@@ -1,0 +1,311 @@
+LDS-Features: metric_compat_gate hidden_substitutes hidden_substitutes_listed local_exact_android
+--- a/chrome/app/chrome_main_delegate.cc
++++ b/chrome/app/chrome_main_delegate.cc
+@@ -40,6 +40,10 @@
+ #include "base/time/time.h"
+ #include "base/timer/timer.h"
+ #include "build/build_config.h"
++
++#if BUILDFLAG(IS_LINUX)
++#include "third_party/skia/src/ports/SkLdsFontMatching.h"
++#endif
+ #include "chrome/common/buildflags.h"
+ #include "chrome/common/channel_info.h"
+ #include "chrome/common/chrome_constants.h"
+@@ -1569,6 +1573,17 @@
+   std::string process_type =
+       command_line.GetSwitchValueASCII(switches::kProcessType);
+ 
++#if BUILDFLAG(IS_LINUX)
++  if (process_type.empty()) {
++    // Configure both browser-side font services before they receive requests.
++    const std::string platform =
++        command_line.GetSwitchValueASCII("lds-font-platform");
++    if (platform == "mac" || platform == "win") {
++      SkLds::SetMetricCompatibleMatches(false);
++    }
++  }
++#endif
++
+ #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID) || \
+     BUILDFLAG(IS_MAC)
+   if (process_type.empty()) {
+--- a/components/services/font/fontconfig_matching.cc
++++ b/components/services/font/fontconfig_matching.cc
+@@ -8,7 +8,9 @@
+ 
+ #include <array>
+ #include <memory>
++#include <string_view>
+ 
++#include "base/command_line.h"
+ #include "base/compiler_specific.h"
+ #include "base/files/file.h"
+ #include "base/posix/eintr_wrapper.h"
+@@ -16,6 +18,36 @@
+ 
+ namespace font_service {
+ 
++namespace {
++
++// Local Device Studio (patch 0037, hidden_substitutes_listed): whether the profile's fontconfig renames a
++// request for `family` to "LDS Hidden Family" (lds.runtime.browser.emulation.fontconfig_hidden): a substitute
++// LDS gives a family the device has, which the device does not have under its own name.
++bool LdsHiddenFamily(const char* family) {
++  std::unique_ptr<FcPattern, decltype(&FcPatternDestroy)> pattern(FcPatternCreate(),
++                                                                 FcPatternDestroy);
++  FcPatternAddString(pattern.get(), FC_FAMILY, reinterpret_cast<const FcChar8*>(family));
++  FcConfigSubstitute(nullptr, pattern.get(), FcMatchPattern);
++  FcChar8* first = nullptr;
++  return FcPatternGetString(pattern.get(), FC_FAMILY, 0, &first) == FcResultMatch &&
++         std::string_view(reinterpret_cast<const char*>(first)) == "LDS Hidden Family";
++}
++
++// Local Device Studio (patch 0037): with --lds-font-platform=mac, win or android,
++// local() takes only a face whose PostScript or full name is the one asked for but for case, as
++// CoreText (MatchUniqueFont), DirectWrite and Android's FontTableMatcher (case-folded) compare.
++// fontconfig's listing also ignores blanks ("Gill Sans Ultra Bold" finds "Gill Sans UltraBold").
++bool LdsExactNames() {
++  static const bool exact = [] {
++    const std::string platform =
++        base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII("lds-font-platform");
++    return platform == "mac" || platform == "win" || platform == "android";
++  }();
++  return exact;
++}
++
++}  // namespace
++
+ std::optional<FontConfigLocalMatching::FontConfigMatchResult>
+ FontConfigLocalMatching::FindFontByPostscriptNameOrFullFontName(
+     const std::string& font_name) {
+@@ -58,6 +90,8 @@
+       FcObjectSetCreate(), FcObjectSetDestroy);
+   FcObjectSetAdd(object_set.get(), "file");
+   FcObjectSetAdd(object_set.get(), "index");
++  FcObjectSetAdd(object_set.get(), "family");  // Local Device Studio (patch 0037)
++  FcObjectSetAdd(object_set.get(), fontconfig_parameter_name);  // and LdsExactNames
+ 
+   std::unique_ptr<FcFontSet, void (*)(FcFontSet*)> font_set(
+       FcFontList(nullptr, pattern.get(), object_set.get()), FcFontSetDestroy);
+@@ -66,6 +100,31 @@
+     return std::nullopt;
+ 
+   FcPattern* current = font_set->fonts[0];
++  // Local Device Studio (patch 0037): the first face whose name is exact (LdsExactNames).
++  if (LdsExactNames()) {
++    current = nullptr;
++    for (int i = 0; i < font_set->nfont && !current; ++i) {
++      FcPattern* face = UNSAFE_TODO(font_set->fonts[i]);
++      FcChar8* name = nullptr;
++      for (int n = 0; !current && FcPatternGetString(face, fontconfig_parameter_name, n, &name) ==
++                                      FcResultMatch;
++           ++n) {
++        if (FcStrCmpIgnoreCase(name, fc_font_name) == 0) {
++          current = face;
++        }
++      }
++    }
++    if (!current) {
++      return std::nullopt;
++    }
++  }
++  // Local Device Studio (patch 0037): local() finds no substitute the device lacks under
++  // its own name (LdsHiddenFamily).
++  FcChar8* lds_family = nullptr;
++  if (FcPatternGetString(current, FC_FAMILY, 0, &lds_family) == FcResultMatch &&
++      LdsHiddenFamily(reinterpret_cast<const char*>(lds_family))) {
++    return std::nullopt;
++  }
+ 
+   const char* c_filename;
+   if (FcPatternGetString(current, FC_FILE, 0,
+--- a/content/browser/font_access/font_enumeration_data_source_linux.cc
++++ b/content/browser/font_access/font_enumeration_data_source_linux.cc
+@@ -7,6 +7,7 @@
+ #include <fontconfig/fontconfig.h>
+ 
+ #include <memory>
++#include <string_view>
+ 
+ #include "base/check_op.h"
+ #include "base/compiler_specific.h"
+@@ -24,6 +25,19 @@
+ 
+ namespace {
+ 
++// Local Device Studio (patch 0037, hidden_substitutes_listed): whether the profile's fontconfig renames a
++// request for `family` to "LDS Hidden Family" (lds.runtime.browser.emulation.fontconfig_hidden): a substitute
++// LDS gives a family the device has, which the device does not have under its own name.
++bool LdsHiddenFamily(const char* family) {
++  std::unique_ptr<FcPattern, decltype(&FcPatternDestroy)> pattern(FcPatternCreate(),
++                                                                 FcPatternDestroy);
++  FcPatternAddString(pattern.get(), FC_FAMILY, reinterpret_cast<const FcChar8*>(family));
++  FcConfigSubstitute(nullptr, pattern.get(), FcMatchPattern);
++  FcChar8* first = nullptr;
++  return FcPatternGetString(pattern.get(), FC_FAMILY, 0, &first) == FcResultMatch &&
++         std::string_view(reinterpret_cast<const char*>(first)) == "LDS Hidden Family";
++}
++
+ std::unique_ptr<FcPattern, decltype(&FcPatternDestroy)> CreateFormatPattern(
+     const char* format) {
+   std::unique_ptr<FcPattern, decltype(&FcPatternDestroy)> pattern(
+@@ -111,6 +125,10 @@
+       // Skip incomplete or malformed font.
+       continue;
+     }
++    // Local Device Studio (patch 0037): not a font of the device (LdsHiddenFamily).
++    if (LdsHiddenFamily(family)) {
++      continue;
++    }
+ 
+     char* style = nullptr;
+     if (FcPatternGetString(UNSAFE_TODO(fontset->fonts[i]), FC_STYLE, 0,
+--- /dev/null
++++ b/lds/p_font_matching_unittest.cc
+@@ -0,0 +1,61 @@
++// Local Device Studio (see native/chromium in LDS): --lds-font-platform=mac|win turns off Skia's
++// metric-compatible family matches (patch 0037, metric_compat_gate). With Liberation Sans as the
++// only font and no fontconfig rules (no distribution alias Arial -> Liberation Sans), "Arial"
++// matches it through IsMetricCompatibleReplacement as Chrome on Linux does, and does not once the
++// gate is off, as on macOS and Windows; the family's own name and the generic "sans" still match.
++
++#include <fontconfig/fontconfig.h>
++#include <unistd.h>
++
++#include <string>
++
++#include "testing/gtest/include/gtest/gtest.h"
++#include "third_party/skia/include/core/SkFontStyle.h"
++#include "third_party/skia/include/core/SkString.h"
++#include "third_party/skia/src/ports/SkFontConfigInterface_direct.h"
++#include "third_party/skia/src/ports/SkLdsFontMatching.h"
++
++namespace {
++
++constexpr char kLiberationSans[] =
++    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf";
++
++// The family fontconfig's only font answers `family` with, or "" when Skia rejects the match.
++std::string Match(SkFontConfigInterfaceDirect& fci, const char* family) {
++  SkFontConfigInterface::FontIdentity identity;
++  SkString name;
++  SkFontStyle style;
++  return fci.matchFamilyName(family, SkFontStyle(), &identity, &name, &style)
++             ? std::string(name.c_str())
++             : std::string();
++}
++
++struct GateOff {
++  GateOff() { SkLds::SetMetricCompatibleMatches(false); }
++  ~GateOff() { SkLds::SetMetricCompatibleMatches(true); }
++};
++
++TEST(LdsFontMatching, MetricCompatibleSubstitutesFollowTheGate) {
++  if (access(kLiberationSans, R_OK) != 0) {
++    GTEST_SKIP() << "needs fonts-liberation";
++  }
++  FcConfig* config = FcConfigCreate();
++  ASSERT_TRUE(FcConfigAppFontAddFile(
++      config, reinterpret_cast<const FcChar8*>(kLiberationSans)));
++  SkFontConfigInterfaceDirect fci(config);  // takes the config
++
++  EXPECT_TRUE(SkLds::MetricCompatibleMatches());  // Chrome on Linux
++  EXPECT_EQ(Match(fci, "Arial"), "Liberation Sans");
++  EXPECT_EQ(Match(fci, "Courier New"), "");  // another metric class: never
++  {
++    GateOff mac_or_win;
++    EXPECT_EQ(Match(fci, "Arial"), "");  // absent: CSS takes the next family
++    EXPECT_EQ(Match(fci, "arimo"), "");
++    EXPECT_EQ(Match(fci, "Liberation Sans"), "Liberation Sans");
++    EXPECT_EQ(Match(fci, "liberation sans"), "Liberation Sans");
++    EXPECT_EQ(Match(fci, "sans"), "Liberation Sans");  // a generic request still falls back
++  }
++  EXPECT_EQ(Match(fci, "Arial"), "Liberation Sans");
++}
++
++}  // namespace
+--- a/lds/tests_p.gni
++++ b/lds/tests_p.gni
+@@ -2,8 +2,9 @@
+ # lds_unittests (lds/BUILD.gn, patch 0019). Only this chain's patches change this file.
+ lds_tests_p_sources = [
+   "p_audio_arch_unittest.cc",
++  "p_font_matching_unittest.cc",
+   "p_libm_math_unittest.cc",
+   "p_libm_unittest.cc",
+   "p_raster_arch_unittest.cc",
+ ]
+-lds_tests_p_deps = []
++lds_tests_p_deps = [ "//third_party/fontconfig" ]
+--- a/third_party/skia/src/ports/SkFontConfigInterface_direct.cpp
++++ b/third_party/skia/src/ports/SkFontConfigInterface_direct.cpp
+@@ -19,10 +19,25 @@
+ #include "src/core/SkAutoMalloc.h"
+ #include "src/core/SkBuffer.h"
+ #include "src/ports/SkFontConfigInterface_direct.h"
++#include "src/ports/SkLdsFontMatching.h"
+ 
+ #include <fontconfig/fontconfig.h>
+ #include <unistd.h>
+ 
++#include <atomic>
++
++// LDS patch 0037 (metric_compat_gate): set once in the browser process, read on the font service's
++// sequence.
++static std::atomic<bool> gLdsMetricCompatible{true};
++
++void SkLds::SetMetricCompatibleMatches(bool on) {
++    gLdsMetricCompatible.store(on, std::memory_order_relaxed);
++}
++
++bool SkLds::MetricCompatibleMatches() {
++    return gLdsMetricCompatible.load(std::memory_order_relaxed);
++}
++
+ namespace {
+ 
+ // FontConfig was thread antagonistic until 2.10.91 with known thread safety issues until 2.13.93.
+@@ -554,6 +569,11 @@
+ bool SkFontConfigInterfaceDirect::isAcceptableMatch(FcPattern* match,
+                                                     const char* post_config_family,
+                                                     const SkString& family) {
++    // LDS patch 0037 (hidden_substitutes): a substitute asked for by its own name is not a font of the
++    // device; the profile's fontconfig renamed the request (lds.runtime.browser.emulation.HIDDEN_FAMILY)
++    if (strcmp(post_config_family, "LDS Hidden Family") == 0) {
++        return false;
++    }
+     if (IsFallbackFontAllowed(family)) {
+         return true;
+     }
+@@ -570,9 +590,11 @@
+         //   requested family: "Bitstream Vera Sans"
+         //   post_config_family: "Arial"
+         //   post_match_family: "Bitstream Vera Sans"
++        // LDS patch 0037: no metric-compatible substitute where the device's OS has none
+         acceptable_substitute = (strcasecmp(post_config_family, post_match_family) == 0 ||
+                                  strcasecmp(family.c_str(), post_match_family) == 0 ||
+-                                 IsMetricCompatibleReplacement(family.c_str(), post_match_family));
++                                 (SkLds::MetricCompatibleMatches() &&
++                                  IsMetricCompatibleReplacement(family.c_str(), post_match_family)));
+     }
+ 
+     return acceptable_substitute;
+--- /dev/null
++++ b/third_party/skia/src/ports/SkLdsFontMatching.h
+@@ -0,0 +1,15 @@
++// Local Device Studio (native/chromium, patch 0037): Skia's family matching on Linux as the device's
++// OS does it (--lds-font-platform, chrome/app/chrome_main_delegate.cc).
++
++#ifndef SkLdsFontMatching_DEFINED
++#define SkLdsFontMatching_DEFINED
++
++namespace SkLds {
++// Whether SkFontConfigInterfaceDirect answers a family it lacks with a metric-compatible substitute
++// fontconfig ranks first (Arial with Liberation Sans or Arimo; IsMetricCompatibleReplacement): on by
++// default, as Chrome on Linux; off as on macOS and Windows, where CSS falls through to the next family.
++void SetMetricCompatibleMatches(bool on);
++bool MetricCompatibleMatches();
++}  // namespace SkLds
++
++#endif  // SkLdsFontMatching_DEFINED

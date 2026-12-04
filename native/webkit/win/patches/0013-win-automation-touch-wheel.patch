@@ -1,0 +1,476 @@
+Windows: automation touch wheel
+diff --git a/Source/WebCore/dom/PointerEvent.h b/Source/WebCore/dom/PointerEvent.h
+index a9ad0f77e..4d9cf1f4b 100644
+--- a/Source/WebCore/dom/PointerEvent.h
++++ b/Source/WebCore/dom/PointerEvent.h
+@@ -41,7 +41,7 @@
+ #pragma clang diagnostic pop
+ #endif
+ 
+-#if ENABLE(TOUCH_EVENTS) && (PLATFORM(WPE) || PLATFORM(GTK))
++#if ENABLE(TOUCH_EVENTS) && (PLATFORM(WPE) || PLATFORM(GTK) || PLATFORM(WIN))
+ #include "PlatformTouchEvent.h"
+ #endif
+ 
+@@ -99,13 +99,13 @@ public:
+     static Ref<PointerEvent> create(const AtomString& type, MouseButton, const MouseEvent&, PointerID, const String& pointerType, CanBubble, IsCancelable);
+     static Ref<PointerEvent> create(const AtomString& type, PointerID, const String& pointerType, IsPrimary = IsPrimary::No);
+ 
+-#if ENABLE(TOUCH_EVENTS) && (PLATFORM(IOS_FAMILY) || PLATFORM(WPE) || PLATFORM(GTK))
++#if ENABLE(TOUCH_EVENTS) && (PLATFORM(IOS_FAMILY) || PLATFORM(WPE) || PLATFORM(GTK) || PLATFORM(WIN))
+     static Ref<PointerEvent> create(const PlatformTouchEvent&, const Vector<Ref<PointerEvent>>& coalescedEvents, const Vector<Ref<PointerEvent>>& predictedEvents, unsigned touchIndex, bool isPrimary, Ref<WindowProxy>&&, const DoublePoint& touchDelta = { });
+     static Ref<PointerEvent> create(const PlatformTouchEvent&, const Vector<Ref<PointerEvent>>& coalescedEvents, const Vector<Ref<PointerEvent>>& predictedEvents, CanBubble, IsCancelable, unsigned touchIndex, bool isPrimary, Ref<WindowProxy>&& view, const DoublePoint& touchDelta = { });
+     static Ref<PointerEvent> create(const AtomString& type, const PlatformTouchEvent&, const Vector<Ref<PointerEvent>>& coalescedEvents, const Vector<Ref<PointerEvent>>& predictedEvents, unsigned touchIndex, bool isPrimary, Ref<WindowProxy>&&, const DoublePoint& touchDelta = { });
+ #endif
+ 
+-#if ENABLE(TOUCH_EVENTS) && (PLATFORM(WPE) || PLATFORM(GTK))
++#if ENABLE(TOUCH_EVENTS) && (PLATFORM(WPE) || PLATFORM(GTK) || PLATFORM(WIN))
+     static unsigned pointerIdForTouchPoint(const PlatformTouchPoint&);
+ #endif
+ 
+@@ -194,7 +194,7 @@ private:
+     PointerEvent();
+     PointerEvent(const AtomString&, Init&&, IsTrusted);
+     PointerEvent(const AtomString& type, PointerID, const String& pointerType, IsPrimary);
+-#if ENABLE(TOUCH_EVENTS) && (PLATFORM(IOS_FAMILY) || PLATFORM(WPE) || PLATFORM(GTK))
++#if ENABLE(TOUCH_EVENTS) && (PLATFORM(IOS_FAMILY) || PLATFORM(WPE) || PLATFORM(GTK) || PLATFORM(WIN))
+     PointerEvent(const AtomString& type, const PlatformTouchEvent&, const Vector<Ref<PointerEvent>>& coalescedEvents, const Vector<Ref<PointerEvent>>& predictedEvents, CanBubble canBubble, IsCancelable isCancelable, unsigned touchIndex, bool isPrimary, Ref<WindowProxy>&&, const DoublePoint& touchDelta = { });
+ #endif
+ 
+diff --git a/Source/WebCore/page/EventHandler.cpp b/Source/WebCore/page/EventHandler.cpp
+index 7a949cc80..9c3b7c5a7 100644
+--- a/Source/WebCore/page/EventHandler.cpp
++++ b/Source/WebCore/page/EventHandler.cpp
+@@ -5594,7 +5594,7 @@ Expected<bool, RemoteFrameGeometryTransformer> EventHandler::handleTouchEvent(co
+         if (!targetFrame)
+             continue;
+ 
+-#if PLATFORM(WPE) || PLATFORM(GTK)
++#if PLATFORM(WPE) || PLATFORM(GTK) || PLATFORM(WIN) // LDS (win 0013): pointer events of touches
+         RefPtr<EventTarget> pointerTarget = touchTarget;
+ 
+         if (pointState != PlatformTouchPoint::TouchPressed) {
+diff --git a/Source/WebCore/page/PointerCaptureController.cpp b/Source/WebCore/page/PointerCaptureController.cpp
+index a06664896..0b324cacc 100644
+--- a/Source/WebCore/page/PointerCaptureController.cpp
++++ b/Source/WebCore/page/PointerCaptureController.cpp
+@@ -213,7 +213,7 @@ bool PointerCaptureController::preventsCompatibilityMouseEventsForIdentifier(Poi
+     return capturingData && capturingData->preventsCompatibilityMouseEvents;
+ }
+ 
+-#if ENABLE(TOUCH_EVENTS) && (PLATFORM(IOS_FAMILY) || PLATFORM(WPE) || PLATFORM(GTK))
++#if ENABLE(TOUCH_EVENTS) && (PLATFORM(IOS_FAMILY) || PLATFORM(WPE) || PLATFORM(GTK) || PLATFORM(WIN))
+ static bool hierarchyHasCapturingEventListeners(Element* target, const AtomString& eventName)
+ {
+     for (RefPtr<ContainerNode> currentNode = target; currentNode; currentNode = currentNode->parentInComposedTree()) {
+@@ -383,7 +383,7 @@ void PointerCaptureController::dispatchEventForTouchAtIndex(EventTarget& target,
+     capturingData->state = CapturingData::State::Finished;
+     capturingData->previousTarget = nullptr;
+ }
+-#endif // ENABLE(TOUCH_EVENTS) && (PLATFORM(IOS_FAMILY) || PLATFORM(WPE) || PLATFORM(GTK))
++#endif // ENABLE(TOUCH_EVENTS) && (PLATFORM(IOS_FAMILY) || PLATFORM(WPE) || PLATFORM(GTK) || PLATFORM(WIN))
+ 
+ void PointerCaptureController::clearUnmatchedMouseDown(PointerID pointerID)
+ {
+@@ -571,7 +571,7 @@ void PointerCaptureController::cancelPointer(PointerID pointerId, const IntPoint
+     capturingData->pendingTargetOverride = nullptr;
+     capturingData->state = CapturingData::State::Cancelled;
+ 
+-#if ENABLE(TOUCH_EVENTS) && (PLATFORM(IOS_FAMILY) || PLATFORM(WPE) || PLATFORM(GTK))
++#if ENABLE(TOUCH_EVENTS) && (PLATFORM(IOS_FAMILY) || PLATFORM(WPE) || PLATFORM(GTK) || PLATFORM(WIN))
+     capturingData->previousTarget = nullptr;
+ #endif
+ 
+diff --git a/Source/WebCore/page/PointerCaptureController.h b/Source/WebCore/page/PointerCaptureController.h
+index 118fc0cba..16fc5d8f1 100644
+--- a/Source/WebCore/page/PointerCaptureController.h
++++ b/Source/WebCore/page/PointerCaptureController.h
+@@ -63,7 +63,7 @@ public:
+ 
+     RefPtr<PointerEvent> pointerEventForMouseEvent(const MouseEvent&, PointerID, const String& pointerType);
+ 
+-#if ENABLE(TOUCH_EVENTS) && (PLATFORM(IOS_FAMILY) || PLATFORM(WPE) || PLATFORM(GTK))
++#if ENABLE(TOUCH_EVENTS) && (PLATFORM(IOS_FAMILY) || PLATFORM(WPE) || PLATFORM(GTK) || PLATFORM(WIN))
+     void dispatchEventForTouchAtIndex(EventTarget&, const PlatformTouchEvent&, unsigned, bool isPrimary, WindowProxy&, const DoublePoint&);
+ #endif
+ 
+@@ -88,12 +88,12 @@ private:
+         WeakPtr<Document, WeakPtrImplWithEventTargetData> activeDocument;
+         RefPtr<Element> pendingTargetOverride;
+         RefPtr<Element> targetOverride;
+-#if ENABLE(TOUCH_EVENTS) && (PLATFORM(IOS_FAMILY) || PLATFORM(WPE) || PLATFORM(GTK))
++#if ENABLE(TOUCH_EVENTS) && (PLATFORM(IOS_FAMILY) || PLATFORM(WPE) || PLATFORM(GTK) || PLATFORM(WIN))
+         RefPtr<Element> previousTarget;
+ #endif
+         bool hasAnyElement() const {
+             return pendingTargetOverride || targetOverride
+-#if ENABLE(TOUCH_EVENTS) && (PLATFORM(IOS_FAMILY) || PLATFORM(WPE) || PLATFORM(GTK))
++#if ENABLE(TOUCH_EVENTS) && (PLATFORM(IOS_FAMILY) || PLATFORM(WPE) || PLATFORM(GTK) || PLATFORM(WIN))
+                 || previousTarget
+ #endif
+                 ;
+diff --git a/Source/WebKit/Shared/NativeWebMouseEvent.h b/Source/WebKit/Shared/NativeWebMouseEvent.h
+index c1f47b733..c14456d49 100644
+--- a/Source/WebKit/Shared/NativeWebMouseEvent.h
++++ b/Source/WebKit/Shared/NativeWebMouseEvent.h
+@@ -89,6 +89,7 @@ public:
+     NativeWebMouseEvent(struct wpe_input_pointer_event*, float deviceScaleFactor, WebMouseEventSyntheticClickType = WebMouseEventSyntheticClickType::NoTap);
+ #elif PLATFORM(WIN)
+     NativeWebMouseEvent(HWND, UINT message, WPARAM, LPARAM, bool, float deviceScaleFactor);
++    explicit NativeWebMouseEvent(const WebMouseEvent&); // LDS (win 0013): a synthesized event (a tap's click)
+ #endif
+ 
+ #if USE(APPKIT)
+diff --git a/Source/WebKit/Shared/NativeWebTouchEvent.h b/Source/WebKit/Shared/NativeWebTouchEvent.h
+index 3f4d99b5c..72aa15959 100644
+--- a/Source/WebKit/Shared/NativeWebTouchEvent.h
++++ b/Source/WebKit/Shared/NativeWebTouchEvent.h
+@@ -80,6 +80,7 @@ public:
+ #endif
+ #elif PLATFORM(WIN)
+     NativeWebTouchEvent();
++    NativeWebTouchEvent(WebEventType, OptionSet<WebEventModifier>, Vector<WebPlatformTouchPoint>&&); // LDS (win 0013)
+ #endif
+ 
+ private:
+diff --git a/Source/WebKit/Shared/NativeWebWheelEvent.h b/Source/WebKit/Shared/NativeWebWheelEvent.h
+index b5361fedd..4ea7fa3d8 100644
+--- a/Source/WebKit/Shared/NativeWebWheelEvent.h
++++ b/Source/WebKit/Shared/NativeWebWheelEvent.h
+@@ -77,6 +77,7 @@ public:
+     NativeWebWheelEvent(struct wpe_input_axis_event*, float deviceScaleFactor, WebWheelEvent::Phase, WebWheelEvent::Phase momentumPhase);
+ #elif PLATFORM(WIN)
+     NativeWebWheelEvent(HWND, UINT message, WPARAM, LPARAM, float deviceScaleFactor);
++    explicit NativeWebWheelEvent(const WebWheelEvent&); // LDS (win 0013): a synthesized event (WebDriver's, a drag's)
+ #endif
+ 
+ #if USE(APPKIT)
+diff --git a/Source/WebKit/Shared/win/NativeWebMouseEventWin.cpp b/Source/WebKit/Shared/win/NativeWebMouseEventWin.cpp
+index 3618a7e8d..652518d25 100644
+--- a/Source/WebKit/Shared/win/NativeWebMouseEventWin.cpp
++++ b/Source/WebKit/Shared/win/NativeWebMouseEventWin.cpp
+@@ -37,4 +37,10 @@ NativeWebMouseEvent::NativeWebMouseEvent(HWND hwnd, UINT message, WPARAM wParam,
+ {
+ }
+ 
++NativeWebMouseEvent::NativeWebMouseEvent(const WebMouseEvent& event)
++    : WebMouseEvent(event)
++    , m_nativeEvent { }
++{
++}
++
+ } // namespace WebKit
+diff --git a/Source/WebKit/Shared/win/NativeWebTouchEventWin.cpp b/Source/WebKit/Shared/win/NativeWebTouchEventWin.cpp
+index 1dab9f2b3..960c26b65 100644
+--- a/Source/WebKit/Shared/win/NativeWebTouchEventWin.cpp
++++ b/Source/WebKit/Shared/win/NativeWebTouchEventWin.cpp
+@@ -38,6 +38,11 @@ NativeWebTouchEvent::NativeWebTouchEvent()
+ {
+ }
+ 
++NativeWebTouchEvent::NativeWebTouchEvent(WebEventType type, OptionSet<WebEventModifier> modifiers, Vector<WebPlatformTouchPoint>&& touchPoints)
++    : WebTouchEvent({ type, modifiers, MonotonicTime::now() }, WTF::move(touchPoints), { }, { })
++{
++}
++
+ } // namespace WebKit
+ 
+ #endif // ENABLE(TOUCH_EVENTS)
+diff --git a/Source/WebKit/Shared/win/NativeWebWheelEventWin.cpp b/Source/WebKit/Shared/win/NativeWebWheelEventWin.cpp
+index ade64b0e3..f905e7dbb 100644
+--- a/Source/WebKit/Shared/win/NativeWebWheelEventWin.cpp
++++ b/Source/WebKit/Shared/win/NativeWebWheelEventWin.cpp
+@@ -37,4 +37,10 @@ NativeWebWheelEvent::NativeWebWheelEvent(HWND hwnd, UINT message, WPARAM wParam,
+ {
+ }
+ 
++NativeWebWheelEvent::NativeWebWheelEvent(const WebWheelEvent& event)
++    : WebWheelEvent(event)
++    , m_nativeEvent { }
++{
++}
++
+ } // namespace WebKit
+diff --git a/Source/WebKit/UIProcess/Automation/win/WebAutomationSessionWin.cpp b/Source/WebKit/UIProcess/Automation/win/WebAutomationSessionWin.cpp
+index b0c024f61..31bf9c1d7 100644
+--- a/Source/WebKit/UIProcess/Automation/win/WebAutomationSessionWin.cpp
++++ b/Source/WebKit/UIProcess/Automation/win/WebAutomationSessionWin.cpp
+@@ -28,8 +28,11 @@
+ 
+ #include "NativeWebKeyboardEvent.h"
+ #include "NativeWebMouseEvent.h"
++#include "NativeWebTouchEvent.h"
++#include "NativeWebWheelEvent.h"
+ #include "WebEventFactory.h"
+ #include "WebPageProxy.h"
++#include <WebCore/PlatformWheelEvent.h>
+ #include <WebCore/WindowsKeyboardCodes.h>
+ #include <WebKit/WKEvent.h>
+ #include <wtf/text/MakeString.h>
+@@ -43,7 +46,9 @@ static void doMouseButtonEvent(WebPageProxy& page, MouseInteraction interaction,
+ 
+     UINT message;
+     WPARAM wparam = 0;
+-    LPARAM lparam = MAKELPARAM(locationInView.x(), locationInView.y());
++    // LDS (win 0013): the message's client pixels at the page's scale (stock: CSS pixels, off by the pixel ratio)
++    float scale = page.deviceScaleFactor();
++    LPARAM lparam = MAKELPARAM(std::lround(locationInView.x() * scale), std::lround(locationInView.y() * scale));
+ 
+     if (keyModifiers.contains(WebEventModifier::ShiftKey))
+         wparam |= MK_SHIFT;
+@@ -125,6 +130,91 @@ void WebAutomationSession::platformSimulateMouseInteraction(WebPageProxy& page,
+         doMouseButtonEvent(page, interaction, button, locationInView, keyModifiers);
+ }
+ 
++// LDS (native/webkit/win 0013): wheel and touch input for WebDriver (the live view's), which the port did not have.
++// A wheel scrolls by WebDriver's pixels. A touch sequence goes to the page as touch events and, unless the page takes
++// it (preventDefault: doneWithTouchEvent), does what WebKitGTK's gestures do: a tap is a synthesized click (a
++// one-finger tap: no mouse pointer events), a drag past the threshold scrolls with the finger.
++static void ldsScroll(WebPageProxy& page, const WebCore::IntPoint& location, const WebCore::FloatSize& scrollBy)
++{
++    WebCore::FloatSize delta(-scrollBy.width(), -scrollBy.height());
++    WebWheelEvent wheel({ WebEventType::Wheel, { }, MonotonicTime::now() }, location, location, delta,
++        delta / WebCore::cScrollbarPixelsPerLine, WebWheelEvent::Granularity::ScrollByPixelWheelEvent);
++    page.handleNativeWheelEvent(NativeWebWheelEvent(wheel));
++}
++
++#if ENABLE(WEBDRIVER_WHEEL_INTERACTIONS)
++void WebAutomationSession::platformSimulateWheelInteraction(WebPageProxy& page, const WebCore::IntPoint& locationInViewport, const WebCore::IntSize& delta)
++{
++    ldsScroll(page, locationInViewport, delta);
++}
++#endif
++
++#if ENABLE(WEBDRIVER_TOUCH_INTERACTIONS)
++struct LdsTouchSequence {
++    WebCore::IntPoint start;
++    WebCore::IntPoint last;
++    bool dragging { false };
++    bool grabbed { false };
++};
++
++static LdsTouchSequence& ldsTouchSequence()
++{
++    static NeverDestroyed<LdsTouchSequence> sequence; // shortcut: one finger of one page at a time, as LDS drives it
++    return sequence;
++}
++
++void ldsPageGrabbedTouch()
++{
++    ldsTouchSequence().grabbed = true;
++}
++
++static void ldsTap(WebPageProxy& page, const WebCore::IntPoint& location)
++{
++    auto mouse = [&](WebEventType type, WebMouseEventButton button, unsigned short buttons) {
++        WebMouseEvent event({ type, { }, MonotonicTime::now() }, button, buttons, location, location, 0, 0, 0, 1, 0,
++            WebEventInputSource::UserDriven, WebCore::PlatformMouseEvent::CanInitiateDrag::No, WebMouseEventSyntheticClickType::OneFingerTap);
++        page.handleMouseEvent(NativeWebMouseEvent(event));
++    };
++    mouse(WebEventType::MouseMove, WebMouseEventButton::None, 0);
++    mouse(WebEventType::MouseDown, WebMouseEventButton::Left, 1);
++    mouse(WebEventType::MouseUp, WebMouseEventButton::Left, 0);
++}
++
++void WebAutomationSession::platformSimulateTouchInteraction(WebPageProxy& page, TouchInteraction interaction, const WebCore::IntPoint& locationInView, std::optional<Seconds>, AutomationCompletionHandler&& completionHandler)
++{
++    auto& sequence = ldsTouchSequence();
++    auto type = WebEventType::TouchMove;
++    auto state = WebPlatformTouchPoint::State::Moved;
++    switch (interaction) {
++    case TouchInteraction::TouchDown:
++        sequence = { locationInView, locationInView, false, false };
++        type = WebEventType::TouchStart;
++        state = WebPlatformTouchPoint::State::Pressed;
++        break;
++    case TouchInteraction::MoveTo:
++        break;
++    case TouchInteraction::LiftUp:
++        type = WebEventType::TouchEnd;
++        state = WebPlatformTouchPoint::State::Released;
++        break;
++    }
++    Vector<WebPlatformTouchPoint> points { WebPlatformTouchPoint(0, state, locationInView, locationInView) };
++    page.handleTouchEvent(nullptr, NativeWebTouchEvent(type, { }, WTF::move(points)));
++
++    if (!sequence.grabbed) {
++        auto offset = locationInView - sequence.start;
++        if (interaction == TouchInteraction::MoveTo && !sequence.dragging && std::max(std::abs(offset.width()), std::abs(offset.height())) > 8)
++            sequence.dragging = true; // GTK's drag threshold
++        if (interaction == TouchInteraction::MoveTo && sequence.dragging)
++            ldsScroll(page, locationInView, sequence.last - locationInView);
++        else if (interaction == TouchInteraction::LiftUp && !sequence.dragging)
++            ldsTap(page, locationInView);
++    }
++    sequence.last = locationInView;
++    completionHandler(std::nullopt);
++}
++#endif
++
+ static int keyCodeForVirtualKey(Inspector::Protocol::Automation::VirtualKey key)
+ {
+     switch (key) {
+@@ -299,12 +389,16 @@ static unsigned modifiersForKeyCode(unsigned keyCode)
+ void WebAutomationSession::platformSimulateKeyboardInteraction(WebPageProxy& page, KeyboardInteraction interaction, Variant<VirtualKey, CharKey>&& key)
+ {
+     int keyCode;
++    std::optional<WPARAM> character; // LDS (win 0013): the WM_CHAR TranslateMessage would make (stock: none, no text)
+     WTF::switchOn(key,
+         [&](VirtualKey virtualKey) {
+             keyCode = keyCodeForVirtualKey(virtualKey);
++            if (keyCode == VK_RETURN || keyCode == VK_TAB || keyCode == VK_BACK || keyCode == VK_ESCAPE)
++                character = keyCode == VK_RETURN ? '\r' : keyCode == VK_TAB ? '\t' : keyCode == VK_BACK ? '\b' : 0x1b;
+         },
+         [&](CharKey charKey) {
+             keyCode = keyCodeForCharKey(charKey);
++            character = static_cast<WPARAM>(charKey);
+         }
+     );
+ 
+@@ -331,6 +425,11 @@ void WebAutomationSession::platformSimulateKeyboardInteraction(WebPageProxy& pag
+     auto hwnd = reinterpret_cast<HWND>(page.viewWidget());
+     NativeWebKeyboardEvent event(hwnd, message, wparam, lparam, { });
+     page.handleKeyboardEvent(event);
++    if (character && message == WM_KEYDOWN) {
++        if ((m_currentModifiers & kWKEventModifiersShiftKey) && *character >= 'a' && *character <= 'z')
++            *character -= 'a' - 'A';
++        page.handleKeyboardEvent(NativeWebKeyboardEvent(hwnd, WM_CHAR, *character, lparam, { }));
++    }
+ }
+ 
+ OptionSet<WebEventModifier> WebAutomationSession::platformWebModifiersFromRaw(WebPageProxy&, unsigned modifiers)
+diff --git a/Source/WebKit/UIProcess/win/PageClientImpl.cpp b/Source/WebKit/UIProcess/win/PageClientImpl.cpp
+index 8ae47f42e..2ca57404e 100644
+--- a/Source/WebKit/UIProcess/win/PageClientImpl.cpp
++++ b/Source/WebKit/UIProcess/win/PageClientImpl.cpp
+@@ -341,9 +341,12 @@ void PageClientImpl::beganExitFullScreen(const IntRect& /* initialFrame */, cons
+ #endif // ENABLE(FULLSCREEN_API)
+ 
+ #if ENABLE(TOUCH_EVENTS)
+-void PageClientImpl::doneWithTouchEvent(const WebTouchEvent& event, bool wasEventHandled)
++void ldsPageGrabbedTouch(); // LDS (win 0013): WebAutomationSessionWin.cpp
++
++void PageClientImpl::doneWithTouchEvent(const WebTouchEvent&, bool wasEventHandled)
+ {
+-    notImplemented();
++    if (wasEventHandled)
++        ldsPageGrabbedTouch();
+ }
+ #endif // ENABLE(TOUCH_EVENTS)
+ 
+diff --git a/Source/WebKit/UIProcess/win/WebView.cpp b/Source/WebKit/UIProcess/win/WebView.cpp
+index f3beb2f83..19c9ea169 100644
+--- a/Source/WebKit/UIProcess/win/WebView.cpp
++++ b/Source/WebKit/UIProcess/win/WebView.cpp
+@@ -852,15 +852,29 @@ void WebView::setIsVisible(bool isVisible)
+         m_page->activityStateDidChange(ActivityState::IsVisible);
+ }
+ 
++// LDS (native/webkit/win 0013): LDS_VIEW_ACTIVE=1, the run's view is the device's frontmost browser: its window active and
++// the view focused (document.hasFocus()), as the GTK runner's window in its own display. WebDriver's MiniBrowser window
++// is hidden and never takes the keyboard. Otherwise stock.
++static bool ldsViewActive()
++{
++    static const bool active = [] {
++        const char* value = getenv("LDS_VIEW_ACTIVE");
++        return value && !strcmp(value, "1");
++    }();
++    return active;
++}
++
+ bool WebView::isWindowActive()
+ {
++    if (ldsViewActive())
++        return true;
+     HWND activeWindow = ::GetActiveWindow();
+     return (activeWindow && m_topLevelParentWindow == findTopLevelParentWindow(activeWindow));
+ }
+ 
+ bool WebView::isFocused()
+ {
+-    return ::GetFocus() == m_window;
++    return ldsViewActive() || ::GetFocus() == m_window;
+ }
+ 
+ bool WebView::isVisible()
+diff --git a/Source/WebKit/WebProcess/Automation/WebAutomationSessionProxy.cpp b/Source/WebKit/WebProcess/Automation/WebAutomationSessionProxy.cpp
+index 456d337a1..5816aa963 100644
+--- a/Source/WebKit/WebProcess/Automation/WebAutomationSessionProxy.cpp
++++ b/Source/WebKit/WebProcess/Automation/WebAutomationSessionProxy.cpp
+@@ -435,6 +435,17 @@ void WebAutomationSessionProxy::cancelPendingEvaluateJavaScriptCallbacks()
+     }
+ }
+ 
++// LDS (native/webkit/win 0013): LDS_AUTOMATION_USER_GESTURE=1 (runner_win): every script WebDriver runs is a user gesture,
++// as one WebKitGTK's API evaluates (the GTK runner's: ApplePaySession, fullscreen and the like accept it). Otherwise stock.
++static bool ldsAutomationUserGesture()
++{
++    static const bool enabled = [] {
++        const char* value = getenv("LDS_AUTOMATION_USER_GESTURE");
++        return value && !strcmp(value, "1");
++    }();
++    return enabled;
++}
++
+ void WebAutomationSessionProxy::evaluateJavaScriptFunction(WebCore::PageIdentifier pageID, std::optional<WebCore::FrameIdentifier> optionalFrameID, const String& function, Vector<String> arguments, bool expectsImplicitCallbackArgument, bool forceUserGesture, std::optional<double> callbackTimeout, CompletionHandler<void(String&&, String&&)>&& completionHandler)
+ {
+     RefPtr page = WebProcess::singleton().webPage(pageID);
+@@ -465,13 +476,14 @@ void WebAutomationSessionProxy::evaluateJavaScriptFunction(WebCore::PageIdentifi
+         toJSValue(context, function),
+         toJSArray(context, arguments, toJSValue, &exception),
+         JSValueMakeBoolean(context, expectsImplicitCallbackArgument),
+-        JSValueMakeBoolean(context, forceUserGesture),
++        JSValueMakeBoolean(context, forceUserGesture || ldsAutomationUserGesture()),
+         JSValueMakeNumber(context, frameID.toUInt64()),
+         JSValueMakeNumber(context, callbackID.toUInt64()),
+         JSObjectMakeFunctionWithCallback(context, nullptr, evaluateJavaScriptCallback),
+         JSValueMakeNumber(context, callbackTimeout.value_or(-1))
+     };
+ 
++    forceUserGesture = forceUserGesture || ldsAutomationUserGesture(); // LDS (win 0013)
+     auto isProcessingUserGesture = forceUserGesture ? std::optional { WebCore::IsProcessingUserGesture::Yes } : std::nullopt;
+     WebCore::UserGestureIndicator gestureIndicator { isProcessingUserGesture, frame->coreLocalFrame()->document() };
+     callPropertyFunction(context, scriptObject, "evaluateJavaScriptFunction"_s, std::size(functionArguments), functionArguments, &exception);
+@@ -1015,6 +1027,18 @@ void WebAutomationSessionProxy::setFilesForInputFileUpload(WebCore::PageIdentifi
+     completionHandler(std::nullopt);
+ }
+ 
++// LDS (native/webkit/win 0013): LDS_AUTOMATION_SCREENSHOTS=1 (runner_win): WebDriver's screenshots are at CSS pixels (the
++// live view's frames, as the GTK runner's; the PNG work a ninth at pixel ratio 3), and the document element's is the whole
++// document, unscrolled (the runner's full-page screenshot: WebDriver's own clip to the viewport). Otherwise stock.
++static bool ldsAutomationScreenshots()
++{
++    static const bool enabled = [] {
++        const char* value = getenv("LDS_AUTOMATION_SCREENSHOTS");
++        return value && !strcmp(value, "1");
++    }();
++    return enabled;
++}
++
+ static WebCore::IntRect snapshotElementRectForScreenshot(WebPage& page, WebCore::Element* element, bool clipToViewport)
+ {
+     RefPtr frameView = page.localMainFrameView();
+@@ -1053,7 +1077,10 @@ void WebAutomationSessionProxy::takeScreenshot(WebCore::PageIdentifier pageID, s
+         if (!localMainFrame)
+             return;
+         auto snapshotRect = WebCore::IntRect(protect(localMainFrame->view())->clientToDocumentRect(rect));
+-        RefPtr<WebImage> image = page->scaledSnapshotWithOptions(snapshotRect, 1, SnapshotOption::Shareable);
++        SnapshotOptions options = SnapshotOption::Shareable;
++        if (ldsAutomationScreenshots()) // LDS (win 0013): at CSS pixels
++            options.add(SnapshotOption::ExcludeDeviceScaleFactor);
++        RefPtr<WebImage> image = page->scaledSnapshotWithOptions(snapshotRect, 1, options);
+         if (!image)
+             return completionHandler(std::nullopt, Inspector::Protocol::AutomationHelpers::getEnumConstantValue(Inspector::Protocol::Automation::ErrorMessage::ScreenshotError));
+ 
+@@ -1093,6 +1120,11 @@ void WebAutomationSessionProxy::snapshotRectForScreenshot(WebCore::PageIdentifie
+         }
+     }
+ 
++    if (ldsAutomationScreenshots() && coreElement && coreElement == coreElement->document().documentElement()) {
++        coreElement = nullptr; // LDS (win 0013): the whole document
++        clipToViewport = false;
++    }
++
+     if (coreElement && scrollIntoViewIfNeeded)
+         coreElement->scrollIntoViewIfNotVisible(false);
+ 

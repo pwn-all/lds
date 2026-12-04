@@ -1,0 +1,96 @@
+LDS-Features: swiftshader_webgpu_limits
+--- a/gpu/config/lds_swiftshader.h
++++ b/gpu/config/lds_swiftshader.h
+@@ -3,8 +3,11 @@
+ //   limits  LDS_SWIFTSHADER_LIMITS=1 (patch 0023): SwiftShader reports the limits this build
+ //           supports (framebuffers and 2D/cube textures 32768, 3D textures 16384, 4096 array
+ //           layers, viewports 16384, 16 uniform blocks per stage, MAX_ELEMENT_INDEX 2^32-2;
+-//           patch 0025: 1, 2, 4, 8 and 16 samples)
+-//           instead of its stock ones; --lds-webgl-caps then lowers them to the device's.
++//           patch 0025: 1, 2, 4, 8 and 16 samples; patch 0029: 10 dynamic uniform and 8 dynamic
++//           storage buffers, 32 vertex attributes, no combined fragment output cap below the
++//           per-stage sum, 1024 compute invocations: WebGPU's highest tiers)
++//           instead of its stock ones; --lds-webgl-caps and --lds-webgpu-caps then lower them to
++//           the device's.
+ //   fp16    LDS_SWIFTSHADER_FP16=1 (patch 0024): every float result SPIR-V marks RelaxedPrecision
+ //           (GLSL ES mediump and lowp, Skia's half) is rounded to binary16, as mobile GPUs
+ //           compute it.
+--- a/third_party/swiftshader/src/Vulkan/VkConfig.hpp
++++ b/third_party/swiftshader/src/Vulkan/VkConfig.hpp
+@@ -106,13 +106,19 @@
+ constexpr uint32_t MAX_PUSH_CONSTANT_SIZE = 128;
+ constexpr uint32_t MAX_UPDATE_AFTER_BIND_DESCRIPTORS = 500000;
+ 
+-constexpr uint32_t MAX_DESCRIPTOR_SET_UNIFORM_BUFFERS_DYNAMIC = 8;
+-constexpr uint32_t MAX_DESCRIPTOR_SET_STORAGE_BUFFERS_DYNAMIC = 4;
++// Local Device Studio (patch 0029): room for 10 dynamic uniform and 8 dynamic storage buffers per pipeline layout
++// and 1024 compute invocations per workgroup, WebGPU's highest tiers (third_party/dawn/src/dawn/native/Limits.cpp) as
++// GPUs reach them; reported only with LDS_SWIFTSHADER_LIMITS=1 (VkPhysicalDevice.cpp), else the stock values.
++constexpr uint32_t STOCK_DESCRIPTOR_SET_UNIFORM_BUFFERS_DYNAMIC = 8;
++constexpr uint32_t STOCK_DESCRIPTOR_SET_STORAGE_BUFFERS_DYNAMIC = 4;
++constexpr uint32_t MAX_DESCRIPTOR_SET_UNIFORM_BUFFERS_DYNAMIC = 10;
++constexpr uint32_t MAX_DESCRIPTOR_SET_STORAGE_BUFFERS_DYNAMIC = 8;
+ constexpr uint32_t MAX_DESCRIPTOR_SET_COMBINED_BUFFERS_DYNAMIC =
+     MAX_DESCRIPTOR_SET_UNIFORM_BUFFERS_DYNAMIC +
+     MAX_DESCRIPTOR_SET_STORAGE_BUFFERS_DYNAMIC;
+ 
+-constexpr uint32_t MAX_COMPUTE_WORKGROUP_INVOCATIONS = 256;
++constexpr uint32_t STOCK_COMPUTE_WORKGROUP_INVOCATIONS = 256;
++constexpr uint32_t MAX_COMPUTE_WORKGROUP_INVOCATIONS = 1024;  // workgroups run as coroutines of subgroups: any size
+ 
+ constexpr size_t MAX_INLINE_UNIFORM_BLOCK_SIZE = 256;
+ 
+--- a/third_party/swiftshader/src/Vulkan/VkPhysicalDevice.cpp
++++ b/third_party/swiftshader/src/Vulkan/VkPhysicalDevice.cpp
+@@ -806,6 +806,9 @@
+ 	// Local Device Studio (patch 0023): framebuffers up to 32768 (the rasterizer's spans are 16-bit unsigned),
+ 	// viewports up to 16384 (the edge setup's fixed-point range) placed anywhere within twice the framebuffer's size
+ 	// (as Vulkan's minimum range for a viewport as large as the framebuffer), 16 uniform buffers per stage.
++	// Patch 0029: 10 dynamic uniform and 8 dynamic storage buffers, 32 vertex attributes (every array of them holds
++	// MAX_INTERFACE_COMPONENTS / 4), the fragment stage's storage buffers, storage images and attachments without a
++	// combined cap below their sum, 1024 compute invocations per workgroup: WebGPU's highest tiers.
+ 	static const bool lds = LdsLimits();
+ 	static const uint32_t framebufferDim = lds ? sw::MAX_FRAMEBUFFER_DIM : vk::STOCK_FRAMEBUFFER_DIM;
+ 	static const float viewportDim = lds ? sw::MAX_VIEWPORT_DIM : vk::STOCK_FRAMEBUFFER_DIM;
+@@ -834,13 +837,13 @@
+ 		200,                                         // maxPerStageResources
+ 		576,                                         // maxDescriptorSetSamplers
+ 		90,                                          // maxDescriptorSetUniformBuffers
+-		MAX_DESCRIPTOR_SET_UNIFORM_BUFFERS_DYNAMIC,  // maxDescriptorSetUniformBuffersDynamic
++		lds ? MAX_DESCRIPTOR_SET_UNIFORM_BUFFERS_DYNAMIC : STOCK_DESCRIPTOR_SET_UNIFORM_BUFFERS_DYNAMIC,  // maxDescriptorSetUniformBuffersDynamic
+ 		96,                                          // maxDescriptorSetStorageBuffers
+-		MAX_DESCRIPTOR_SET_STORAGE_BUFFERS_DYNAMIC,  // maxDescriptorSetStorageBuffersDynamic
++		lds ? MAX_DESCRIPTOR_SET_STORAGE_BUFFERS_DYNAMIC : STOCK_DESCRIPTOR_SET_STORAGE_BUFFERS_DYNAMIC,  // maxDescriptorSetStorageBuffersDynamic
+ 		1800,                                        // maxDescriptorSetSampledImages
+ 		144,                                         // maxDescriptorSetStorageImages
+ 		sw::MAX_COLOR_BUFFERS,                       // maxDescriptorSetInputAttachments
+-		16,                                          // maxVertexInputAttributes
++		static_cast<uint32_t>(lds ? sw::MAX_INTERFACE_COMPONENTS / 4 : 16),  // maxVertexInputAttributes
+ 		vk::MAX_VERTEX_INPUT_BINDINGS,               // maxVertexInputBindings
+ 		2047,                                        // maxVertexInputAttributeOffset
+ 		2048,                                        // maxVertexInputBindingStride
+@@ -861,11 +864,11 @@
+ 		sw::MAX_INTERFACE_COMPONENTS,                // maxFragmentInputComponents
+ 		sw::MAX_COLOR_BUFFERS,                       // maxFragmentOutputAttachments
+ 		1,                                           // maxFragmentDualSrcAttachments
+-		28,                                          // maxFragmentCombinedOutputResources
++		static_cast<uint32_t>(lds ? 30 + 16 + sw::MAX_COLOR_BUFFERS : 28),  // maxFragmentCombinedOutputResources (storage buffers, images, attachments)
+ 		32768,                                       // maxComputeSharedMemorySize
+ 		{ 65535, 65535, 65535 },                     // maxComputeWorkGroupCount[3]
+-		vk::MAX_COMPUTE_WORKGROUP_INVOCATIONS,       // maxComputeWorkGroupInvocations
+-		{ 256, 256, 64 },                            // maxComputeWorkGroupSize[3]
++		lds ? vk::MAX_COMPUTE_WORKGROUP_INVOCATIONS : vk::STOCK_COMPUTE_WORKGROUP_INVOCATIONS,  // maxComputeWorkGroupInvocations
++		{ lds ? 1024u : 256u, lds ? 1024u : 256u, 64 },  // maxComputeWorkGroupSize[3]
+ 		vk::SUBPIXEL_PRECISION_BITS,                 // subPixelPrecisionBits
+ 		8,                                           // subTexelPrecisionBits
+ 		6,                                           // mipmapPrecisionBits
+@@ -1415,7 +1418,8 @@
+ 	getSubgroupProperties(&subgroupProperties);
+ 	properties->minSubgroupSize = subgroupProperties.subgroupSize;
+ 	properties->maxSubgroupSize = subgroupProperties.subgroupSize;
+-	properties->maxComputeWorkgroupSubgroups = vk::MAX_COMPUTE_WORKGROUP_INVOCATIONS /
++	properties->maxComputeWorkgroupSubgroups = (vk::LdsLimits() ? vk::MAX_COMPUTE_WORKGROUP_INVOCATIONS
++	                                                             : vk::STOCK_COMPUTE_WORKGROUP_INVOCATIONS) /
+ 	                                           properties->minSubgroupSize;
+ 	properties->requiredSubgroupSizeStages = subgroupProperties.supportedStages;
+ }

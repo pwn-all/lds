@@ -1,0 +1,71 @@
+Subject: [PATCH] LDS: coretext system font family
+
+LDS-Features: coretext_system_font_family
+--- a/Source/WebCore/platform/graphics/skia/FontCacheSkia.cpp
++++ b/Source/WebCore/platform/graphics/skia/FontCacheSkia.cpp
+@@ -39,6 +39,7 @@
+ #include <unicode/uchar.h> // LDS (0084)
+ #include <unicode/uscript.h> // LDS (0084)
+ #include <bit> // LDS (0089)
++#include <set> // LDS (0099)
+ 
+ #if PLATFORM(GTK) || (PLATFORM(WPE) && ENABLE(WPE_PLATFORM))
+ #include "SystemSettings.h"
+@@ -184,6 +185,16 @@
+     return faces.try_emplace(WTF::move(face), WTF::move(typeface)).first->second;
+ }
+ 
++// LDS (0099): Safari finds "System Font", SF's own family (SFNS.ttf), as an ordinary family. Asked by that name ("System
++// Font", "System Font Regular" ...) its fallback is CoreText's for an ordinary sans face, Helvetica's (CTFontCreateForString
++// on the family's font on macOS 27.2: 1 110 345 code points as Helvetica's walk at 48 px), not the system font's cascade
++// that system-ui takes (.PingFang UI, .SF Arabic, .Apple SD Gothic NeoI). Such a face is a typeface of its own.
++static std::set<SkTypefaceID>& ldsNamedSystemFaces()
++{
++    thread_local std::set<SkTypefaceID> faces;
++    return faces;
++}
++
+ static RefPtr<Font> ldsCoreTextFallback(FontCache& cache, const FontDescription& description, const Font& primary, StringView cluster)
+ {
+     if (!LDSCoreText::enabled())
+@@ -212,7 +223,7 @@
+         Ref font = cache.fontForPlatformData(data);
+         return font->glyphForCharacter(character) ? RefPtr<Font> { WTF::move(font) } : nullptr;
+     };
+-    bool system = LDSCoreText::isSystemFont(*face);
++    bool system = LDSCoreText::isSystemFont(*face) && !ldsNamedSystemFaces().contains(face->uniqueID());
+     if (system && emoji)
+         return emojiUI();
+     if (emoji)
+@@ -767,6 +778,22 @@
+ #endif
+     if (!typeface)
+         return nullptr;
++    // LDS (0099): "System Font" by name, a typeface apart from system-ui's (ldsNamedSystemFaces), at fontconfig's position
++    bool namedSystemFont = LDSCoreText::enabled() && LDSCoreText::isSystemFont(*typeface) && startsWithLettersIgnoringASCIICase(family, "system font"_s);
++    if (namedSystemFont) {
++        int index = 0;
++        int count = std::max(typeface->getVariationDesignPosition({ }), 0);
++        Vector<SkFontArguments::VariationPosition::Coordinate> position(count);
++        if (count && typeface->getVariationDesignPosition({ position.mutableSpan().data(), position.size() }) != count)
++            position.clear();
++        if (auto stream = typeface->openStream(&index)) {
++            SkFontArguments arguments;
++            arguments.setCollectionIndex(index);
++            arguments.setVariationDesignPosition({ position.span().data(), static_cast<int>(position.size()) });
++            if (auto own = fontManager().makeFromStream(std::move(stream), arguments))
++                typeface = WTF::move(own);
++        }
++    }
+ #if !OS(ANDROID) && (!PLATFORM(WIN) || USE(SKIA_FONTCONFIG))
+     // LDS (0084): Safari takes the family's face by CSS's weight rule over CoreText's CSS weights, ties by the weight
+     // trait (Chalkboard SE's Light and Regular are both 400: fontconfig matched the Light face, Safari draws Regular)
+@@ -792,6 +819,8 @@
+         typeface = ldsWithOpticalSize(WTF::move(typeface), size, fontDescription);
+     auto features = computeFeatures(fontDescription, fontCreationContext);
+     auto [syntheticBold, syntheticOblique] = computeSynthesisProperties(*typeface, fontDescription, options);
++    if (namedSystemFont)
++        ldsNamedSystemFaces().insert(typeface->uniqueID());
+     FontPlatformData platformData(WTF::move(typeface), size, syntheticBold, syntheticOblique, fontDescription.orientation(), fontDescription.widthVariant(), fontDescription.textRenderingMode(), WTF::move(features));
+ 
+     platformData.updateSizeWithFontSizeAdjust(fontDescription.fontSizeAdjust(), fontDescription.computedSize());

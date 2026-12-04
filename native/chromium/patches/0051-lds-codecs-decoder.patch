@@ -1,0 +1,47 @@
+LDS-Features: codecs_deny_decode
+--- a/media/filters/audio_file_reader.cc
++++ b/media/filters/audio_file_reader.cc
+@@ -24,6 +24,7 @@
+ #include "media/base/audio_bus.h"
+ #include "media/base/audio_sample_types.h"
+ #include "media/base/decoder_buffer.h"
++#include "media/base/lds_media.h"
+ #include "media/base/media_switches.h"
+ #include "media/ffmpeg/ffmpeg_common.h"
+ #include "media/ffmpeg/scoped_av_packet.h"
+@@ -67,6 +68,11 @@
+     return false;
+   }
+ 
++  // Local Device Studio (--lds-codecs-deny, patch 0051): decodeAudioData() fails for it too.
++  if (lds::CodecDenied(GetCodecName(config.codec()))) {
++    return false;
++  }
++
+   // Verify the channel layout is supported by Chrome.  Acts as a sanity check
+   // against invalid files.  See http://crbug.com/171962
+   if (ChannelLayoutToChromeChannelLayout(codec_context_->ch_layout) ==
+--- a/media/filters/decoder_selector.cc
++++ b/media/filters/decoder_selector.cc
+@@ -20,6 +20,7 @@
+ #include "media/base/audio_decoder.h"
+ #include "media/base/cdm_context.h"
+ #include "media/base/demuxer_stream.h"
++#include "media/base/lds_media.h"
+ #include "media/base/media_log.h"
+ #include "media/base/media_switches.h"
+ #include "media/base/video_decoder.h"
+@@ -138,6 +139,13 @@
+     ReturnSelectionError(DecoderStatus::Codes::kUnsupportedConfig);
+     return;
+   }
++
++  // Local Device Studio (--lds-codecs-deny, patch 0051): no decoder for a codec the
++  // device lacks, so <video>, MediaSource and WebCodecs' configure() fail as on the device.
++  if (lds::CodecDenied(GetCodecName(config_.codec()))) {
++    ReturnSelectionError(DecoderStatus::Codes::kUnsupportedConfig);
++    return;
++  }
+ 
+   if (needs_new_decoders) {
+     decode_failure_reinit_cause_ = std::nullopt;

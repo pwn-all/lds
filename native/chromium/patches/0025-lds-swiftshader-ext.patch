@@ -1,0 +1,1277 @@
+LDS-Features: swiftshader_ext swiftshader_msaa
+--- a/content/app/lds_switches_g.inc
++++ b/content/app/lds_switches_g.inc
+@@ -27,10 +27,11 @@
+        }
+        return nullptr;
+      }},
+-    // patches 0023, 0024: SwiftShader's raised limits and fp16 mediump (gpu/config/lds_swiftshader.h)
++    // patches 0023, 0024, 0025: SwiftShader's raised limits, fp16 mediump and the device's
++    // extensions (gpu/config/lds_swiftshader.h)
+     {.name = "lds-swiftshader",
+      .problem = [](std::string_view v) {
+-       return gpu::LdsSwiftShaderModes(v) ? nullptr : "not a comma-separated list of limits, fp16";
++       return gpu::LdsSwiftShaderModes(v) ? nullptr : "not a comma-separated list of limits, fp16, ext";
+      }},
+ };
+ 
+--- a/gpu/config/lds_swiftshader.h
++++ b/gpu/config/lds_swiftshader.h
+@@ -2,11 +2,19 @@
+ // SwiftShader, the software Vulkan device ANGLE renders on with --use-angle=swiftshader:
+ //   limits  LDS_SWIFTSHADER_LIMITS=1 (patch 0023): SwiftShader reports the limits this build
+ //           supports (framebuffers and 2D/cube textures 32768, 3D textures 16384, 4096 array
+-//           layers, viewports 16384, 16 uniform blocks per stage, MAX_ELEMENT_INDEX 2^32-2)
++//           layers, viewports 16384, 16 uniform blocks per stage, MAX_ELEMENT_INDEX 2^32-2;
++//           patch 0025: 1, 2, 4, 8 and 16 samples)
+ //           instead of its stock ones; --lds-webgl-caps then lowers them to the device's.
+ //   fp16    LDS_SWIFTSHADER_FP16=1 (patch 0024): every float result SPIR-V marks RelaxedPrecision
+ //           (GLSL ES mediump and lowp, Skia's half) is rounded to binary16, as mobile GPUs
+ //           compute it.
++//   ext     LDS_SWIFTSHADER_EXT=1 (patch 0025): SwiftShader reports the features this build adds
++//           (dual-source blending, 16-bit UNORM texel buffers, SNORM and RGB9E5 colour
++//           attachments) and ANGLE's Vulkan backend the provoking-vertex convention on it, so
++//           WEBGL_blend_func_extended, EXT_texture_norm16, EXT_render_snorm,
++//           WEBGL_render_shared_exponent and WEBGL_provoking_vertex exist; --lds-webgl-caps
++//           then keeps those the device has. With limits (patch 0025) it also has 2, 8 and 16
++//           samples.
+ // The GPU process sets the variables while still single-threaded and unsets those the switch
+ // does not name, so no value from the browser's own environment reaches SwiftShader.
+ 
+@@ -27,7 +35,7 @@
+ 
+ namespace gpu {
+ 
+-inline constexpr std::string_view kLdsSwiftShaderModes[] = {"limits", "fp16"};
++inline constexpr std::string_view kLdsSwiftShaderModes[] = {"limits", "fp16", "ext"};
+ 
+ // The modes of a switch value; nullopt when one is unknown or empty (an empty value: none).
+ inline std::optional<std::vector<std::string_view>> LdsSwiftShaderModes(std::string_view value) {
+@@ -61,6 +69,7 @@
+   };
+   set("limits", "LDS_SWIFTSHADER_LIMITS");
+   set("fp16", "LDS_SWIFTSHADER_FP16");
++  set("ext", "LDS_SWIFTSHADER_EXT");
+ }
+ 
+ }  // namespace gpu
+--- a/lds/g_unittest.cc
++++ b/lds/g_unittest.cc
+@@ -67,15 +67,17 @@
+ // Patches 0023 and 0024: --lds-swiftshader's modes, checked at startup as the GPU process reads
+ // them (gpu/config/lds_swiftshader.h).
+ TEST(LdsChainGTest, SwiftShaderModes) {
+-  for (const char* good : {"", "limits", "fp16", "limits,fp16", "fp16,limits"}) {
++  for (const char* good :
++       {"", "limits", "fp16", "ext", "limits,fp16", "fp16,limits", "limits,fp16,ext", "ext,limits"}) {
+     EXPECT_TRUE(gpu::LdsSwiftShaderModes(good).has_value()) << good;
+     EXPECT_EQ(lds::LdsSwitchProblem("lds-swiftshader", good), nullptr) << good;
+   }
+   EXPECT_EQ(gpu::LdsSwiftShaderModes("limits,fp16")->size(), 2u);
+-  for (const char* bad : {"highp", "limits,", ",fp16", "limits,,fp16", " limits", "LIMITS"}) {
++  for (const char* bad :
++       {"highp", "limits,", ",fp16", "limits,,fp16", " limits", "LIMITS", "ext,", "extensions"}) {
+     EXPECT_FALSE(gpu::LdsSwiftShaderModes(bad).has_value()) << bad;
+     EXPECT_STREQ(lds::LdsSwitchProblem("lds-swiftshader", bad),
+-                 "not a comma-separated list of limits, fp16")
++                 "not a comma-separated list of limits, fp16, ext")
+         << bad;
+   }
+ }
+--- a/third_party/angle/src/libANGLE/Context.cpp
++++ b/third_party/angle/src/libANGLE/Context.cpp
+@@ -4620,6 +4620,18 @@
+ }
+ }  // namespace
+ 
++namespace
++{
++// Local Device Studio (patch 0025): `variable` is 1 (the GPU process sets it from --lds-swiftshader) and this
++// context renders on SwiftShader.
++bool LdsOnSwiftShader(const egl::Display *display, const char *variable)
++{
++    return angle::GetEnvironmentVar(variable) == "1" &&
++           std::string(display->getBackendRendererDescription()).find("SwiftShader") !=
++               std::string::npos;
++}
++}  // namespace
++
+ void Context::initCaps()
+ {
+     Caps *caps = mState.getMutableCaps();
+@@ -4643,6 +4655,18 @@
+     // TODO (http://anglebug.com/42264543): mSupportedExtensions should not be modified here
+     mSupportedExtensions = generateSupportedExtensions();
+ 
++    // Local Device Studio (patch 0025): what --lds-swiftshader=ext adds to SwiftShader (LDS_SWIFTSHADER_EXT=1) is for
++    // WebGL contexts, which --lds-webgl-caps then filters; Chromium's own contexts (compositor, 2D canvas, Skia) keep
++    // SwiftShader's stock extensions, so their rendering does not change (Skia would blend with two sources).
++    if (!mWebGLContext && LdsOnSwiftShader(mDisplay, "LDS_SWIFTSHADER_EXT"))
++    {
++        mSupportedExtensions.blendFuncExtendedEXT     = false;
++        mSupportedExtensions.textureNorm16EXT         = false;
++        mSupportedExtensions.renderSnormEXT           = false;
++        mSupportedExtensions.renderSharedExponentQCOM = false;
++        mSupportedExtensions.provokingVertexANGLE     = false;
++    }
++
+     if (!mDisplay->getFrontendFeatures().allowCompressedFormats.enabled)
+     {
+         INFO() << "Limiting compressed format support.\n";
+@@ -5178,6 +5202,26 @@
+     {
+         LdsApplyCaps(caps, textureCaps, getClientVersion());
+     }
++    // Local Device Studio (patch 0025): SwiftShader's 2, 8 and 16 samples (LDS_SWIFTSHADER_LIMITS=1, from
++    // --lds-swiftshader=limits) are for WebGL contexts, which LdsApplyCaps lowers to the device's; Chromium's own
++    // contexts (compositor, 2D canvas, Skia) keep SwiftShader's stock 4, so their rendering does not change.
++    else if (LdsOnSwiftShader(mDisplay, "LDS_SWIFTSHADER_LIMITS"))
++    {
++        SupportedSampleSet stock;
++        stock.insert(4);
++        for (GLenum format : GetAllSizedInternalFormats())
++        {
++            TextureCaps formatCaps  = textureCaps->get(format);
++            formatCaps.sampleCounts = formatCaps.sampleCounts & stock;
++            textureCaps->insert(format, formatCaps);
++        }
++        for (GLint *samples : {&caps->maxSamples, &caps->maxColorTextureSamples,
++                               &caps->maxDepthTextureSamples, &caps->maxIntegerSamples,
++                               &caps->maxFramebufferSamples})
++        {
++            *samples = std::min<GLint>(*samples, 4);
++        }
++    }
+ 
+     // If program binary is disabled, blank out the memory cache pointer.
+     if (!mSupportedExtensions.getProgramBinaryOES)
+--- a/third_party/angle/src/libANGLE/renderer/vulkan/ContextVk.cpp
++++ b/third_party/angle/src/libANGLE/renderer/vulkan/ContextVk.cpp
+@@ -6008,6 +6008,9 @@
+                 break;
+             }
+             case gl::state::DIRTY_BIT_PROVOKING_VERTEX:
++                // Local Device Studio (patch 0025): GL_ANGLE_provoking_vertex (vk_caps_utils.cpp)
++                mGraphicsPipelineDesc->updateProvokingVertex(&mGraphicsPipelineTransition,
++                                                             glState.getProvokingVertex());
+                 break;
+             case gl::state::DIRTY_BIT_CLIP_CONTROL:
+                 updateViewport(vk::GetImpl(glState.getDrawFramebuffer()), glState.getViewport(),
+--- a/third_party/angle/src/libANGLE/renderer/vulkan/vk_cache_utils.cpp
++++ b/third_party/angle/src/libANGLE/renderer/vulkan/vk_cache_utils.cpp
+@@ -3423,7 +3423,7 @@
+         mShaders.shaders.bits.depthWrite                        = 0;
+         mShaders.shaders.bits.stencilTest                       = 0;
+         mShaders.shaders.bits.nonZeroStencilWriteMaskWorkaround = 0;
+-        mShaders.shaders.bits.padding                           = 0;
++        mShaders.shaders.bits.provokingVertexFirst              = 0;
+         SetBitField(mShaders.shaders.bits.depthCompareOp, VK_COMPARE_OP_LESS);
+         mShaders.shaders.emulatedDitherControl = 0;
+         mShaders.shaders.padding               = 0;
+@@ -4025,13 +4025,15 @@
+         pNextPtr                                        = &stateOut->rasterLineState.pNext;
+     }
+ 
+-    // Always set provoking vertex mode to last if available.
++    // Always set provoking vertex mode to last if available (Local Device Studio, patch 0025: first
++    // with GL_ANGLE_provoking_vertex's GL_FIRST_VERTEX_CONVENTION).
+     if (context->getFeatures().provokingVertex.enabled)
+     {
+         stateOut->provokingVertexState.sType =
+             VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT;
+         stateOut->provokingVertexState.provokingVertexMode =
+-            VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
++            mShaders.shaders.bits.provokingVertexFirst ? VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT
++                                                       : VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
+         *pNextPtr = &stateOut->provokingVertexState;
+         pNextPtr  = &stateOut->provokingVertexState.pNext;
+     }
+@@ -4406,6 +4408,14 @@
+     transition->set(ANGLE_GET_TRANSITION_BIT(mShaders.shaders.bits));
+ }
+ 
++void GraphicsPipelineDesc::updateProvokingVertex(GraphicsPipelineTransitionBits *transition,
++                                                 gl::ProvokingVertexConvention convention)
++{
++    mShaders.shaders.bits.provokingVertexFirst =
++        convention == gl::ProvokingVertexConvention::FirstVertexConvention;
++    transition->set(ANGLE_GET_TRANSITION_BIT(mShaders.shaders.bits));
++}
++
+ void GraphicsPipelineDesc::updateCullMode(GraphicsPipelineTransitionBits *transition,
+                                           const gl::RasterizerState &rasterState)
+ {
+--- a/third_party/angle/src/libANGLE/renderer/vulkan/vk_cache_utils.h
++++ b/third_party/angle/src/libANGLE/renderer/vulkan/vk_cache_utils.h
+@@ -614,7 +614,8 @@
+         // Whether the pipeline needs access to protected content (shader stages copy)
+         uint32_t isProtectedContext : 1;
+ 
+-        uint32_t padding : 1;
++        // Local Device Studio (patch 0025): GL_FIRST_VERTEX_CONVENTION (GL_ANGLE_provoking_vertex)
++        uint32_t provokingVertexFirst : 1;
+     } bits;
+ 
+     // Affecting specialization constants
+@@ -973,6 +974,8 @@
+ 
+     // Raster states
+     void updatePolygonMode(GraphicsPipelineTransitionBits *transition, gl::PolygonMode polygonMode);
++    void updateProvokingVertex(GraphicsPipelineTransitionBits *transition,
++                               gl::ProvokingVertexConvention convention);
+     void updateCullMode(GraphicsPipelineTransitionBits *transition,
+                         const gl::RasterizerState &rasterState);
+     void updateFrontFace(GraphicsPipelineTransitionBits *transition,
+--- a/third_party/angle/src/libANGLE/renderer/vulkan/vk_caps_utils.cpp
++++ b/third_party/angle/src/libANGLE/renderer/vulkan/vk_caps_utils.cpp
+@@ -1349,6 +1349,17 @@
+ 
+     // GL_EXT_blend_func_extended
+     mNativeExtensions.blendFuncExtendedEXT = mPhysicalDeviceFeatures.dualSrcBlend == VK_TRUE;
++
++    // Local Device Studio (patch 0025): with LDS_SWIFTSHADER_EXT=1 (--lds-swiftshader=ext) SwiftShader
++    // takes the provoking-vertex convention per pipeline (VK_EXT_provoking_vertex), so
++    // GL_ANGLE_provoking_vertex (WEBGL_provoking_vertex) exists, as on ANGLE's Metal, D3D11 and GL
++    // backends; GraphicsPipelineDesc carries the convention.
++    if (getFeatures().provokingVertex.enabled &&
++        IsSwiftshader(mPhysicalDeviceProperties.vendorID, mPhysicalDeviceProperties.deviceID) &&
++        angle::GetEnvironmentVar("LDS_SWIFTSHADER_EXT") == "1")
++    {
++        mNativeExtensions.provokingVertexANGLE = true;
++    }
+     mNativeCaps.maxDualSourceDrawBuffers   = rx::LimitToInt(limitsVk.maxFragmentDualSrcAttachments);
+ 
+     // GL_ANGLE_relaxed_vertex_attribute_type
+--- a/third_party/swiftshader/src/Device/Blitter.cpp
++++ b/third_party/swiftshader/src/Device/Blitter.cpp
+@@ -2192,7 +2192,9 @@
+ 			}
+ 		}
+ 		else
+-			UNSUPPORTED("Samples: %d", samples);
++		{
++			return false;  // Local Device Studio (patch 0025): 2, 8 and 16 samples resolve in the generic blit
++		}
+ 	}
+ 	else
+ 	{
+--- a/third_party/swiftshader/src/Device/Config.hpp
++++ b/third_party/swiftshader/src/Device/Config.hpp
+@@ -32,6 +32,9 @@
+ // The edge setup's 32-bit fixed-point products (SetupRoutine::edge) hold a primitive up to 16384 pixels across with
+ // 8 subpixel bits; vertices are clipped to the viewport, so the viewport bounds every primitive.
+ constexpr int MAX_VIEWPORT_DIM = 16384;
++// Local Device Studio (patch 0025): 1, 2, 4, 8 and 16 samples (Pipeline/Constants.hpp); SwiftShader reports 2, 8 and 16
++// only with LDS_SWIFTSHADER_LIMITS=1, its stock counts stay 1 and 4.
++constexpr int MAX_SAMPLE_COUNT = 16;
+ 
+ }  // namespace sw
+ 
+--- a/third_party/swiftshader/src/Device/Context.cpp
++++ b/third_party/swiftshader/src/Device/Context.cpp
+@@ -553,6 +553,11 @@
+ 	case VK_SAMPLE_COUNT_4_BIT:
+ 		sampleCount = 4;
+ 		break;
++	case VK_SAMPLE_COUNT_2_BIT:  // Local Device Studio (patch 0025)
++	case VK_SAMPLE_COUNT_8_BIT:
++	case VK_SAMPLE_COUNT_16_BIT:
++		sampleCount = static_cast<int>(multisampleState->rasterizationSamples);
++		break;
+ 	default:
+ 		if(!dynamicStateFlags.dynamicRasterizationSamples)
+ 		{
+--- a/third_party/swiftshader/src/Device/QuadRasterizer.cpp
++++ b/third_party/swiftshader/src/Device/QuadRasterizer.cpp
+@@ -134,7 +134,7 @@
+ 
+ 				if(state.enableMultiSampling)
+ 				{
+-					y += SIMD::Float(*Pointer<Float>(constants + OFFSET(Constants, SampleLocationsY) + q * sizeof(float)));
++					y += SIMD::Float(*Pointer<Float>(constants + OFFSET(Constants, SampleLocationsY[SampleTable(state.multiSampleCount)]) + q * sizeof(float)));
+ 				}
+ 
+ 				Dz[q] = SIMD::Float(*Pointer<Float>(primitive + OFFSET(Primitive, z.C))) + y * SIMD::Float(*Pointer<Float>(primitive + OFFSET(Primitive, z.B)));
+@@ -180,8 +180,8 @@
+ 
+ 			// Local Device Studio (patch 0023): the spans are unsigned 16-bit (up to 32768, sw::OUTLINE_RESOLUTION),
+ 			// compared as 32-bit integers.
+-			Int4 xLeft[4];
+-			Int4 xRight[4];
++			Int4 xLeft[MAX_SAMPLE_COUNT];
++			Int4 xRight[MAX_SAMPLE_COUNT];
+ 
+ 			for(unsigned int q = 0; q < state.multiSampleCount; q++)
+ 			{
+@@ -194,7 +194,7 @@
+ 			For(Int x = x0, x < x1, x += 2)
+ 			{
+ 				Int4 xxxx = Int4(x);
+-				Int cMask[4];
++				Int cMask[MAX_SAMPLE_COUNT];
+ 
+ 				for(unsigned int q = 0; q < state.multiSampleCount; q++)
+ 				{
+--- a/third_party/swiftshader/src/Device/QuadRasterizer.hpp
++++ b/third_party/swiftshader/src/Device/QuadRasterizer.hpp
+@@ -39,7 +39,7 @@
+ 	SIMD::Float yFragment;
+ 
+ 	// B * y + C term of interpolants plane equations
+-	SIMD::Float Dz[4];
++	SIMD::Float Dz[MAX_SAMPLE_COUNT];  // Local Device Studio (patch 0025): per sample
+ 	SIMD::Float Dw;
+ 	SIMD::Float Dv[MAX_INTERFACE_COMPONENTS];
+ 	SIMD::Float Df;
+--- a/third_party/swiftshader/src/Device/Renderer.cpp
++++ b/third_party/swiftshader/src/Device/Renderer.cpp
+@@ -394,22 +394,28 @@
+ 		{
+ 			if(ms == 4)
+ 			{
+-				data->a2c0 = 0.2f;
+-				data->a2c1 = 0.4f;
+-				data->a2c2 = 0.6f;
+-				data->a2c3 = 0.8f;
++				data->a2c[0] = 0.2f;
++				data->a2c[1] = 0.4f;
++				data->a2c[2] = 0.6f;
++				data->a2c[3] = 0.8f;
+ 			}
+ 			else if(ms == 2)
+ 			{
+-				data->a2c0 = 0.25f;
+-				data->a2c1 = 0.75f;
++				data->a2c[0] = 0.25f;
++				data->a2c[1] = 0.75f;
+ 			}
+ 			else if(ms == 1)
+ 			{
+-				data->a2c0 = 0.5f;
++				data->a2c[0] = 0.5f;
++			}
++			else  // Local Device Studio (patch 0025): 8 and 16 samples, evenly as the 4
++			{
++				ASSERT(ms <= MAX_SAMPLE_COUNT);
++				for(int q = 0; q < ms; q++)
++				{
++					data->a2c[q] = static_cast<float>(q + 1) / static_cast<float>(ms + 1);
++				}
+ 			}
+-			else
+-				ASSERT(false);
+ 		}
+ 
+ 		if(pixelState.occlusionEnabled)
+--- a/third_party/swiftshader/src/Device/Renderer.hpp
++++ b/third_party/swiftshader/src/Device/Renderer.hpp
+@@ -102,10 +102,7 @@
+ 	int scissorY0;
+ 	int scissorY1;
+ 
+-	float a2c0;
+-	float a2c1;
+-	float a2c2;
+-	float a2c3;
++	float a2c[MAX_SAMPLE_COUNT];  // Local Device Studio (patch 0025): per sample
+ 
+ 	vk::Pipeline::PushConstantStorage pushConstants;
+ 
+--- a/third_party/swiftshader/src/Device/SetupProcessor.hpp
++++ b/third_party/swiftshader/src/Device/SetupProcessor.hpp
+@@ -54,7 +54,7 @@
+ 		bool interpolateW : 1;
+ 		VkFrontFace frontFace : BITS(VK_FRONT_FACE_MAX_ENUM);
+ 		VkCullModeFlags cullMode : BITS(VK_CULL_MODE_FLAG_BITS_MAX_ENUM);
+-		unsigned int multiSampleCount : 3;  // 1, 2 or 4
++		unsigned int multiSampleCount : 5;  // 1, 2, 4, 8 or 16 (Local Device Studio, patch 0025)
+ 		bool enableMultiSampling : 1;
+ 		unsigned int numClipDistances : 4;  // [0 - 8]
+ 		unsigned int numCullDistances : 4;  // [0 - 8]
+--- a/third_party/swiftshader/src/Pipeline/Constants.cpp
++++ b/third_party/swiftshader/src/Pipeline/Constants.cpp
+@@ -275,26 +275,42 @@
+ 		sRGBtoLinearFF_FF00[i] = (unsigned short)(sRGBtoLinear((float)i / 0xFF) * 0xFF00 + 0.5f);
+ 	}
+ 
+-	for(int q = 0; q < 4; q++)
++	constexpr auto subPixB = vk::SUBPIXEL_PRECISION_BITS;
++
++	// Local Device Studio (patch 0025): every sample count's table (Constants.hpp)
++	memset(&this->Xf, 0, sizeof(this->Xf));
++	memset(&this->Yf, 0, sizeof(this->Yf));
++	memset(&this->SampleLocationsX, 0, sizeof(this->SampleLocationsX));
++	memset(&this->SampleLocationsY, 0, sizeof(this->SampleLocationsY));
++	memset(&this->sampleX, 0, sizeof(this->sampleX));
++	memset(&this->sampleY, 0, sizeof(this->sampleY));
++	for(int t = 0, count = 1; t < SAMPLE_TABLES; t++, count *= 2)
+ 	{
+-		for(int c = 0; c < 16; c++)
++		for(int q = 0; q < count; q++)
+ 		{
+-			for(int i = 0; i < 4; i++)
++			SampleLocationsX[t][q] = SampleLocationX(count, q);
++			SampleLocationsY[t][q] = SampleLocationY(count, q);
++			Xf[t][q] = toFixedPoint(SampleLocationsX[t][q], subPixB);
++			Yf[t][q] = toFixedPoint(SampleLocationsY[t][q], subPixB);
++
++			for(int c = 0; c < 16; c++)
+ 			{
+-				sampleX[q][c][i] = c & (1 << i) ? SampleLocationsX[q] : 0.0f;
+-				sampleY[q][c][i] = c & (1 << i) ? SampleLocationsY[q] : 0.0f;
+-				weight[c][i] = c & (1 << i) ? 1.0f : 0.0f;
++				for(int i = 0; i < 4; i++)
++				{
++					sampleX[t][q][c][i] = c & (1 << i) ? SampleLocationsX[t][q] : 0.0f;
++					sampleY[t][q][c][i] = c & (1 << i) ? SampleLocationsY[t][q] : 0.0f;
++				}
+ 			}
+ 		}
+ 	}
+ 
+-	constexpr auto subPixB = vk::SUBPIXEL_PRECISION_BITS;
+-
+-	const int Xf[4] = { toFixedPoint(SampleLocationsX[0], subPixB), toFixedPoint(SampleLocationsX[1], subPixB), toFixedPoint(SampleLocationsX[2], subPixB), toFixedPoint(SampleLocationsX[3], subPixB) };
+-	const int Yf[4] = { toFixedPoint(SampleLocationsY[0], subPixB), toFixedPoint(SampleLocationsY[1], subPixB), toFixedPoint(SampleLocationsY[2], subPixB), toFixedPoint(SampleLocationsY[3], subPixB) };
+-
+-	memcpy(&this->Xf, &Xf, sizeof(Xf));
+-	memcpy(&this->Yf, &Yf, sizeof(Yf));
++	for(int c = 0; c < 16; c++)
++	{
++		for(int i = 0; i < 4; i++)
++		{
++			weight[c][i] = c & (1 << i) ? 1.0f : 0.0f;
++		}
++	}
+ 
+ 	for(int i = 0; i <= 0xFFFF; i++)
+ 	{
+--- a/third_party/swiftshader/src/Pipeline/Constants.hpp
++++ b/third_party/swiftshader/src/Pipeline/Constants.hpp
+@@ -21,35 +21,60 @@
+ 
+ namespace sw {
+ 
+-// VK_SAMPLE_COUNT_4_BIT
+-// https://www.khronos.org/registry/vulkan/specs/1.1/html/vkspec.html#primsrast-multisampling
+-static constexpr float VkSampleLocations4[][2] = {
+-	{ 0.375, 0.125 },
+-	{ 0.875, 0.375 },
+-	{ 0.125, 0.625 },
+-	{ 0.625, 0.875 },
++// Local Device Studio (patch 0025): the standard sample locations of 1, 2, 4, 8 and 16 samples
++// (https://registry.khronos.org/vulkan/specs/latest/html/vkspec.html#primsrast-multisampling, as ANGLE's
++// kSamplePositions), [SampleTable(count)][sample]; VK_SAMPLE_COUNT_4_BIT's are SwiftShader's own.
++constexpr int SAMPLE_TABLES = 5;
++constexpr int SampleTable(int count)
++{
++	return count >= 16 ? 4 : count >= 8 ? 3 : count >= 4 ? 2 : count >= 2 ? 1 : 0;
++}
++static constexpr float VkSampleLocations[SAMPLE_TABLES][MAX_SAMPLE_COUNT][2] = {
++	{ { 0.5, 0.5 } },
++	{ { 0.75, 0.75 }, { 0.25, 0.25 } },
++	{ { 0.375, 0.125 }, { 0.875, 0.375 }, { 0.125, 0.625 }, { 0.625, 0.875 } },
++	{ { 0.5625, 0.3125 }, { 0.4375, 0.6875 }, { 0.8125, 0.5625 }, { 0.3125, 0.1875 }, { 0.1875, 0.8125 }, { 0.0625, 0.4375 },
++	  { 0.6875, 0.9375 }, { 0.9375, 0.0625 } },
++	{ { 0.5625, 0.5625 }, { 0.4375, 0.3125 }, { 0.3125, 0.625 }, { 0.75, 0.4375 }, { 0.1875, 0.375 }, { 0.625, 0.8125 },
++	  { 0.8125, 0.6875 }, { 0.6875, 0.1875 }, { 0.375, 0.875 }, { 0.5, 0.0625 }, { 0.25, 0.125 }, { 0.125, 0.75 }, { 0.0, 0.5 },
++	  { 0.9375, 0.25 }, { 0.875, 0.9375 }, { 0.0625, 0.0 } },
+ };
+ 
+ // Vulkan spec sample positions are relative to 0,0 in top left corner, with Y+ going down.
+ // Convert to our space, with 0,0 in center, and Y+ going up.
+-static constexpr float SampleLocationsX[4] = {
+-	VkSampleLocations4[0][0] - 0.5f,
+-	VkSampleLocations4[1][0] - 0.5f,
+-	VkSampleLocations4[2][0] - 0.5f,
+-	VkSampleLocations4[3][0] - 0.5f,
+-};
+-
+-static constexpr float SampleLocationsY[4] = {
+-	VkSampleLocations4[0][1] - 0.5f,
+-	VkSampleLocations4[1][1] - 0.5f,
+-	VkSampleLocations4[2][1] - 0.5f,
+-	VkSampleLocations4[3][1] - 0.5f,
+-};
++constexpr float SampleLocationX(int count, int q)
++{
++	return VkSampleLocations[SampleTable(count)][q][0] - 0.5f;
++}
++constexpr float SampleLocationY(int count, int q)
++{
++	return VkSampleLocations[SampleTable(count)][q][1] - 0.5f;
++}
+ 
+ // Compute the yMin and yMax multisample offsets so that they are just
+ // large enough (+/- max range - epsilon) to include sample points
+-static constexpr int yMinMultiSampleOffset = sw::toFixedPoint(1, vk::SUBPIXEL_PRECISION_BITS) - sw::toFixedPoint(sw::max(SampleLocationsY[0], SampleLocationsY[1], SampleLocationsY[2], SampleLocationsY[3]), vk::SUBPIXEL_PRECISION_BITS) - 1;
+-static constexpr int yMaxMultiSampleOffset = sw::toFixedPoint(1, vk::SUBPIXEL_PRECISION_BITS) + sw::toFixedPoint(sw::max(SampleLocationsY[0], SampleLocationsY[1], SampleLocationsY[2], SampleLocationsY[3]), vk::SUBPIXEL_PRECISION_BITS) - 1;
++// (Local Device Studio, patch 0025: the largest |y| of the count's samples; the 16 are not symmetric)
++constexpr float MaxSampleOffsetY(int count)
++{
++	float m = 0.0f;
++	for(int q = 0; q < count; q++)
++	{
++		const float y = SampleLocationY(count, q);
++		m = (y < 0 ? -y : y) > m ? (y < 0 ? -y : y) : m;
++	}
++	return m;
++}
++constexpr int yMinMultiSampleOffset(int count)
++{
++	return sw::toFixedPoint(1, vk::SUBPIXEL_PRECISION_BITS) - sw::toFixedPoint(MaxSampleOffsetY(count), vk::SUBPIXEL_PRECISION_BITS) - 1;
++}
++constexpr int yMaxMultiSampleOffset(int count)
++{
++	return sw::toFixedPoint(1, vk::SUBPIXEL_PRECISION_BITS) + sw::toFixedPoint(MaxSampleOffsetY(count), vk::SUBPIXEL_PRECISION_BITS) - 1;
++}
++static_assert(yMinMultiSampleOffset(4) == sw::toFixedPoint(1, vk::SUBPIXEL_PRECISION_BITS) - sw::toFixedPoint(0.375f, vk::SUBPIXEL_PRECISION_BITS) - 1 &&
++                  yMaxMultiSampleOffset(4) == sw::toFixedPoint(1, vk::SUBPIXEL_PRECISION_BITS) + sw::toFixedPoint(0.375f, vk::SUBPIXEL_PRECISION_BITS) - 1,
++              "SwiftShader's own 4 samples");
+ 
+ struct Constants
+ {
+@@ -108,28 +133,19 @@
+ 
+ 	unsigned short sRGBtoLinearFF_FF00[256];
+ 
++	// Local Device Studio (patch 0025): the tables below are [SampleTable(count)][sample]
++
+ 	// Centroid parameters
+-	float4 sampleX[4][16];
+-	float4 sampleY[4][16];
++	float4 sampleX[SAMPLE_TABLES][MAX_SAMPLE_COUNT][16];
++	float4 sampleY[SAMPLE_TABLES][MAX_SAMPLE_COUNT][16];
+ 	float4 weight[16];
+ 
+ 	// Fragment offsets
+-	int Xf[4];
+-	int Yf[4];
++	int Xf[SAMPLE_TABLES][MAX_SAMPLE_COUNT];
++	int Yf[SAMPLE_TABLES][MAX_SAMPLE_COUNT];
+ 
+-	const float SampleLocationsX[4] = {
+-		sw::SampleLocationsX[0],
+-		sw::SampleLocationsX[1],
+-		sw::SampleLocationsX[2],
+-		sw::SampleLocationsX[3],
+-	};
+-
+-	const float SampleLocationsY[4] = {
+-		sw::SampleLocationsY[0],
+-		sw::SampleLocationsY[1],
+-		sw::SampleLocationsY[2],
+-		sw::SampleLocationsY[3],
+-	};
++	float SampleLocationsX[SAMPLE_TABLES][MAX_SAMPLE_COUNT];
++	float SampleLocationsY[SAMPLE_TABLES][MAX_SAMPLE_COUNT];
+ 
+ 	float half2float[65536];
+ };
+--- a/third_party/swiftshader/src/Pipeline/PixelProgram.cpp
++++ b/third_party/swiftshader/src/Pipeline/PixelProgram.cpp
+@@ -66,7 +66,7 @@
+ 	return mask;
+ }
+ 
+-void PixelProgram::setBuiltins(Int &x, Int &y, SIMD::Float (&z)[4], SIMD::Float &w, Int cMask[4], const SampleSet &samples)
++void PixelProgram::setBuiltins(Int &x, Int &y, SIMD::Float (&z)[MAX_SAMPLE_COUNT], SIMD::Float &w, Int cMask[4], const SampleSet &samples)
+ {
+ 	routine.setImmutableInputBuiltins(spirvShader);
+ 
+@@ -82,8 +82,8 @@
+ 	//  the x and y components of FragCoord reflect the location of the center of the fragment."
+ 	if(state.sampleShadingEnabled && state.multiSampleCount > 1)
+ 	{
+-		x0 = VkSampleLocations4[samples[0]][0];
+-		y0 = VkSampleLocations4[samples[0]][1];
++		x0 = VkSampleLocations[SampleTable(state.multiSampleCount)][samples[0]][0];  // Local Device Studio (patch 0025)
++		y0 = VkSampleLocations[SampleTable(state.multiSampleCount)][samples[0]][1];
+ 		x1 = 1.0f + x0;
+ 		y1 = 1.0f + y0;
+ 	}
+@@ -187,9 +187,9 @@
+ 		ASSERT(samples.size() == 1);
+ 		int sampleId = samples[0];
+ 		routine.getVariable(it->second.Id)[it->second.FirstComponent + 0] =
+-		    SIMD::Float((state.multiSampleCount > 1) ? VkSampleLocations4[sampleId][0] : 0.5f);
++		    SIMD::Float(VkSampleLocations[SampleTable(state.multiSampleCount)][sampleId][0]);  // Local Device Studio (patch 0025)
+ 		routine.getVariable(it->second.Id)[it->second.FirstComponent + 1] =
+-		    SIMD::Float((state.multiSampleCount > 1) ? VkSampleLocations4[sampleId][1] : 0.5f);
++		    SIMD::Float(VkSampleLocations[SampleTable(state.multiSampleCount)][sampleId][1]);
+ 	}
+ 
+ 	// Note: all lanes initially active to facilitate derivatives etc. Actual coverage is
+@@ -209,7 +209,21 @@
+ 		c[i].w = routine.outputs[i * 4 + 3];
+ 	}
+ 
++	// Local Device Studio (patch 0025): the Index 1 output (Spirv::OutputLocation), clamped for attachment 0 as c[0]
++	src1.x = routine.outputs[MAX_COLOR_BUFFERS * 4 + 0];
++	src1.y = routine.outputs[MAX_COLOR_BUFFERS * 4 + 1];
++	src1.z = routine.outputs[MAX_COLOR_BUFFERS * 4 + 2];
++	src1.w = routine.outputs[MAX_COLOR_BUFFERS * 4 + 3];
++
+ 	clampColor(c);
++	if(state.colorFormat[0].isUnsignedNormalized() || state.colorFormat[0].isSignedNormalized())
++	{
++		const float low = state.colorFormat[0].isSignedNormalized() ? -1.0f : 0.0f;
++		src1.x = Min(Max(src1.x, low), 1.0f);
++		src1.y = Min(Max(src1.y, low), 1.0f);
++		src1.z = Min(Max(src1.z, low), 1.0f);
++		src1.w = Min(Max(src1.w, low), 1.0f);
++	}
+ 
+ 	if(spirvShader->getAnalysis().ContainsDiscard)
+ 	{
+@@ -327,6 +341,18 @@
+ 			color[index].z = Min(Max(color[index].z, 0.0f), 1.0f);
+ 			color[index].w = Min(Max(color[index].w, 0.0f), 1.0f);
+ 			break;
++		case VK_FORMAT_R8_SNORM:  // Local Device Studio (patch 0025): SNORM attachments (LDS_SWIFTSHADER_EXT=1)
++		case VK_FORMAT_R8G8_SNORM:
++		case VK_FORMAT_R8G8B8A8_SNORM:
++		case VK_FORMAT_R16_SNORM:
++		case VK_FORMAT_R16G16_SNORM:
++		case VK_FORMAT_R16G16B16A16_SNORM:
++			color[index].x = Min(Max(color[index].x, -1.0f), 1.0f);
++			color[index].y = Min(Max(color[index].y, -1.0f), 1.0f);
++			color[index].z = Min(Max(color[index].z, -1.0f), 1.0f);
++			color[index].w = Min(Max(color[index].w, -1.0f), 1.0f);
++			break;
++		case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32:  // Local Device Studio (patch 0025): unclamped, as the other float formats
+ 		case VK_FORMAT_R32_SFLOAT:
+ 		case VK_FORMAT_R32G32_SFLOAT:
+ 		case VK_FORMAT_R32G32B32A32_SFLOAT:
+--- a/third_party/swiftshader/src/Pipeline/PixelProgram.hpp
++++ b/third_party/swiftshader/src/Pipeline/PixelProgram.hpp
+@@ -32,7 +32,7 @@
+ 	virtual ~PixelProgram() {}
+ 
+ protected:
+-	virtual void setBuiltins(Int &x, Int &y, SIMD::Float (&z)[4], SIMD::Float &w, Int cMask[4], const SampleSet &samples);
++	virtual void setBuiltins(Int &x, Int &y, SIMD::Float (&z)[MAX_SAMPLE_COUNT], SIMD::Float &w, Int cMask[4], const SampleSet &samples);
+ 	virtual void executeShader(Int cMask[4], Int sMask[4], Int zMask[4], const SampleSet &samples);
+ 	virtual Bool alphaTest(Int cMask[4], const SampleSet &samples);
+ 	virtual void blendColor(Pointer<Byte> cBuffer[4], Int &x, Int sMask[4], Int zMask[4], Int cMask[4], const SampleSet &samples);
+--- a/third_party/swiftshader/src/Pipeline/PixelRoutine.cpp
++++ b/third_party/swiftshader/src/Pipeline/PixelRoutine.cpp
+@@ -98,9 +98,9 @@
+ {
+ 	const bool earlyFragmentTests = !spirvShader || spirvShader->getExecutionModes().EarlyFragmentTests;
+ 
+-	Int zMask[4];  // Depth mask
+-	Int sMask[4];  // Stencil mask
+-	SIMD::Float unclampedZ[4];
++	Int zMask[MAX_SAMPLE_COUNT];  // Depth mask
++	Int sMask[MAX_SAMPLE_COUNT];  // Stencil mask
++	SIMD::Float unclampedZ[MAX_SAMPLE_COUNT];
+ 
+ 	for(int invocation = 0; invocation < invocationCount; invocation++)
+ 	{
+@@ -133,7 +133,7 @@
+ 
+ 				if(state.enableMultiSampling)
+ 				{
+-					x -= SIMD::Float(*Pointer<Float>(constants + OFFSET(Constants, SampleLocationsX) + q * sizeof(float)));
++					x -= SIMD::Float(*Pointer<Float>(constants + OFFSET(Constants, SampleLocationsX[SampleTable(state.multiSampleCount)]) + q * sizeof(float)));
+ 				}
+ 
+ 				z[q] = interpolate(x, Dz[q], z[q], primitive + OFFSET(Primitive, z), false, false);
+@@ -180,8 +180,8 @@
+ 				for(unsigned int q : samples)
+ 				{
+ 					ASSERT(SIMD::Width == 4);
+-					xCentroid += SIMD::Float(*Pointer<Float4>(constants + OFFSET(Constants, sampleX[q]) + 16 * cMask[q]));
+-					yCentroid += SIMD::Float(*Pointer<Float4>(constants + OFFSET(Constants, sampleY[q]) + 16 * cMask[q]));
++					xCentroid += SIMD::Float(*Pointer<Float4>(constants + OFFSET(Constants, sampleX[SampleTable(state.multiSampleCount)][q]) + 16 * cMask[q]));
++					yCentroid += SIMD::Float(*Pointer<Float4>(constants + OFFSET(Constants, sampleY[SampleTable(state.multiSampleCount)][q]) + 16 * cMask[q]));
+ 					weight += SIMD::Float(*Pointer<Float4>(constants + OFFSET(Constants, weight) + 16 * cMask[q]));
+ 				}
+ 
+@@ -224,8 +224,8 @@
+ 
+ 				if(perSampleShading && (state.multiSampleCount > 1))
+ 				{
+-					xSample += SampleLocationsX[samples[0]];
+-					ySample += SampleLocationsY[samples[0]];
++					xSample += SampleLocationX(state.multiSampleCount, samples[0]);
++					ySample += SampleLocationY(state.multiSampleCount, samples[0]);
+ 				}
+ 
+ 				int packedInterpolant = 0;
+@@ -642,16 +642,9 @@
+ 
+ void PixelRoutine::alphaToCoverage(Int cMask[4], const SIMD::Float &alpha, const SampleSet &samples)
+ {
+-	static const int a2c[4] = {
+-		OFFSET(DrawData, a2c0),
+-		OFFSET(DrawData, a2c1),
+-		OFFSET(DrawData, a2c2),
+-		OFFSET(DrawData, a2c3),
+-	};
+-
+ 	for(unsigned int q : samples)
+ 	{
+-		SIMD::Int coverage = CmpNLT(alpha, SIMD::Float(*Pointer<Float>(data + a2c[q])));
++		SIMD::Int coverage = CmpNLT(alpha, SIMD::Float(*Pointer<Float>(data + OFFSET(DrawData, a2c[q]))));
+ 		Int aMask = SignMask(coverage);
+ 		cMask[q] &= aMask;
+ 	}
+@@ -1302,6 +1295,27 @@
+ 		blendFactor.y = blendConstant(format, 3, OneMinus);
+ 		blendFactor.z = blendConstant(format, 3, OneMinus);
+ 		break;
++	// Local Device Studio (patch 0025): dual-source blending, the second source is clamped as the first (clampColor)
++	case VK_BLEND_FACTOR_SRC1_COLOR:
++		blendFactor.x = src1.x;
++		blendFactor.y = src1.y;
++		blendFactor.z = src1.z;
++		break;
++	case VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR:
++		blendFactor.x = 1.0f - src1.x;
++		blendFactor.y = 1.0f - src1.y;
++		blendFactor.z = 1.0f - src1.z;
++		break;
++	case VK_BLEND_FACTOR_SRC1_ALPHA:
++		blendFactor.x = src1.w;
++		blendFactor.y = src1.w;
++		blendFactor.z = src1.w;
++		break;
++	case VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA:
++		blendFactor.x = 1.0f - src1.w;
++		blendFactor.y = 1.0f - src1.w;
++		blendFactor.z = 1.0f - src1.w;
++		break;
+ 
+ 	default:
+ 		UNSUPPORTED("VkBlendFactor: %d", int(colorBlendFactor));
+@@ -1372,6 +1386,14 @@
+ 	case VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA:
+ 		blendFactorAlpha = blendConstant(format, 3, OneMinus);
+ 		break;
++	case VK_BLEND_FACTOR_SRC1_COLOR:  // Local Device Studio (patch 0025)
++	case VK_BLEND_FACTOR_SRC1_ALPHA:
++		blendFactorAlpha = src1.w;
++		break;
++	case VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR:
++	case VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA:
++		blendFactorAlpha = 1.0f - src1.w;
++		break;
+ 	default:
+ 		UNSUPPORTED("VkBlendFactor: %d", int(alphaBlendFactor));
+ 	}
+@@ -1623,6 +1645,8 @@
+ 		return false;
+ 	case VK_BLEND_FACTOR_SRC_COLOR:
+ 	case VK_BLEND_FACTOR_SRC_ALPHA:
++	case VK_BLEND_FACTOR_SRC1_COLOR:  // Local Device Studio (patch 0025)
++	case VK_BLEND_FACTOR_SRC1_ALPHA:
+ 		// Source values have been clamped after fragment shader execution if the attachment format is normalized.
+ 		return false;
+ 	case VK_BLEND_FACTOR_DST_COLOR:
+@@ -1633,6 +1657,8 @@
+ 	case VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA:
+ 	case VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR:
+ 	case VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA:
++	case VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR:  // Local Device Studio (patch 0025)
++	case VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA:
+ 		// For signed formats, negative values cause the result to exceed 1.0.
+ 		return format.isSignedNormalized();
+ 	case VK_BLEND_FACTOR_SRC_ALPHA_SATURATE:
+@@ -1809,6 +1835,63 @@
+ 		transpose4x3(texelColor.x, texelColor.y, texelColor.z, texelColor.w);
+ 		texelColor.w = 1.0f;
+ 		break;
++	case VK_FORMAT_R8_SNORM:
++	case VK_FORMAT_R8G8_SNORM:
++	case VK_FORMAT_R8G8B8A8_SNORM:
++	case VK_FORMAT_R16_SNORM:
++	case VK_FORMAT_R16G16_SNORM:
++	case VK_FORMAT_R16G16B16A16_SNORM:
++		{
++			// Local Device Studio (patch 0025): SNORM attachments read as max(c / (2^(b-1) - 1), -1), the quad's pixels
++			// (x, y), (x + 1, y), (x, y + 1), (x + 1, y + 1) in the lanes; absent components 1 as above.
++			const int channels = format.componentCount();
++			const int size = static_cast<int>(format.bytes()) / channels;  // 1 or 2 bytes per component
++			const float scale = 1.0f / (size == 1 ? 0x7F : 0x7FFF);
++			buffer += static_cast<int>(format.bytes()) * x;
++			for(int p = 0; p < 4; p++)
++			{
++				Pointer<Byte> pixel = buffer + (p & 1) * static_cast<int>(format.bytes());
++				if(p >= 2)
++				{
++					pixel += pitchB;
++				}
++				for(int c = 0; c < channels; c++)
++				{
++					Float v = (size == 1) ? Float(Int(*Pointer<SByte>(pixel + c))) : Float(Int(*Pointer<Short>(pixel + 2 * c)));
++					texelColor[c] = Insert(texelColor[c], v, p);
++				}
++			}
++			for(int c = 0; c < 4; c++)
++			{
++				if(c < channels)
++				{
++					texelColor[c] = Max(texelColor[c] * Float4(scale), Float4(-1.0f));
++				}
++				else
++				{
++					texelColor[c] = Float4(1.0f);
++				}
++			}
++		}
++		break;
++	case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32:
++		{
++			// Local Device Studio (patch 0025): RGB9E5 attachments, decoded as SamplerCore decodes the format
++			buffer += 4 * x;
++			Float4 bits;
++			bits.x = *Pointer<Float>(buffer + 0);
++			bits.y = *Pointer<Float>(buffer + 4);
++			buffer += pitchB;
++			bits.z = *Pointer<Float>(buffer + 0);
++			bits.w = *Pointer<Float>(buffer + 4);
++			UInt4 t = As<UInt4>(bits);
++			Float4 exponent = Float4(UInt4(1) << ((t >> 27) & UInt4(0x1F))) * Float4(1.0f / (1 << 24));
++			texelColor.x = Float4(t & UInt4(0x1FF)) * exponent;
++			texelColor.y = Float4((t >> 9) & UInt4(0x1FF)) * exponent;
++			texelColor.z = Float4((t >> 18) & UInt4(0x1FF)) * exponent;
++			texelColor.w = 1.0f;
++		}
++		break;
+ 	default:
+ 		{
+ 			// Attempt to read an integer based format and convert it to float
+@@ -2050,6 +2133,49 @@
+ 		color.x = Min(Max(color.x, 0.0f), 1.0f);  // TODO(b/204560089): Omit clamp if redundant
+ 		color.x = As<Float4>(RoundInt(color.x * 0xFFFF));
+ 		break;
++	// Local Device Studio (patch 0025): SNORM colour attachments (LDS_SWIFTSHADER_EXT=1) become the signed integers
++	// round(clamp(c, -1, 1) * (2^(b-1) - 1)) and are stored as the SINT formats of their size.
++	case VK_FORMAT_R8G8B8A8_SNORM:
++		color.w = As<Float4>(RoundInt(Min(Max(color.w, -1.0f), 1.0f) * 0x7F));
++		color.z = As<Float4>(RoundInt(Min(Max(color.z, -1.0f), 1.0f) * 0x7F));
++		// [[fallthrough]]
++	case VK_FORMAT_R8G8_SNORM:
++		color.y = As<Float4>(RoundInt(Min(Max(color.y, -1.0f), 1.0f) * 0x7F));
++		// [[fallthrough]]
++	case VK_FORMAT_R8_SNORM:
++		color.x = As<Float4>(RoundInt(Min(Max(color.x, -1.0f), 1.0f) * 0x7F));
++		break;
++	case VK_FORMAT_R16G16B16A16_SNORM:
++		color.w = As<Float4>(RoundInt(Min(Max(color.w, -1.0f), 1.0f) * 0x7FFF));
++		color.z = As<Float4>(RoundInt(Min(Max(color.z, -1.0f), 1.0f) * 0x7FFF));
++		// [[fallthrough]]
++	case VK_FORMAT_R16G16_SNORM:
++		color.y = As<Float4>(RoundInt(Min(Max(color.y, -1.0f), 1.0f) * 0x7FFF));
++		// [[fallthrough]]
++	case VK_FORMAT_R16_SNORM:
++		color.x = As<Float4>(RoundInt(Min(Max(color.x, -1.0f), 1.0f) * 0x7FFF));
++		break;
++	case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32:
++		{
++			// Local Device Studio (patch 0025): RGB9E5 colour attachments (LDS_SWIFTSHADER_EXT=1), each pixel packed into x as
++			// Blitter::write packs it (Vulkan 1.1.117 section 15.2.1 RGB to Shared Exponent Conversion), stored as R32.
++			constexpr int N = 9;       // mantissa bits per component
++			constexpr int B = 15;      // exponent bias
++			constexpr int E_max = 31;  // maximum biased exponent
++			constexpr float sharedexp_max = ((static_cast<float>(1 << N) - 1) / static_cast<float>(1 << N)) * static_cast<float>(1 << (E_max - B));
++			// Negative values and NaN become 0 (0 < NaN is false).
++			Float4 red = Min(As<Float4>(As<Int4>(color.x) & CmpLT(Float4(0.0f), color.x)), Float4(sharedexp_max));
++			Float4 green = Min(As<Float4>(As<Int4>(color.y) & CmpLT(Float4(0.0f), color.y)), Float4(sharedexp_max));
++			Float4 blue = Min(As<Float4>(As<Int4>(color.z) & CmpLT(Float4(0.0f), color.z)), Float4(sharedexp_max));
++			constexpr int half = 1 << (23 - N);  // rounding into the 9-bit mantissa may carry into the exponent
++			constexpr float min_s = 0.5f / (1 << B);
++			Float4 max_s = Max(Max(As<Float4>(As<Int4>(red) + Int4(half)), As<Float4>(As<Int4>(green) + Int4(half))),
++			                   Max(As<Float4>(As<Int4>(blue) + Int4(half)), Float4(min_s)));
++			Float4 scale = As<Float4>((As<Int4>(max_s) & Int4(0x7F800000)) ^ Int4(0x7F800000)) * Float4(1 << (N - 2));
++			Int4 E5 = (As<Int4>(max_s) >> 23) - Int4(127 - B - 1);
++			color.x = As<Float4>((E5 << 27) | (RoundInt(blue * scale) << 18) | (RoundInt(green * scale) << 9) | RoundInt(red * scale));
++		}
++		break;
+ 	default:
+ 		// TODO(b/204560089): Omit clamp if redundant
+ 		if(format.isUnsignedNormalized())
+@@ -2080,6 +2206,9 @@
+ 	case VK_FORMAT_R8_SINT:
+ 	case VK_FORMAT_R8_UINT:
+ 	case VK_FORMAT_R8_UNORM:
++	case VK_FORMAT_R8_SNORM:                // Local Device Studio (patch 0025)
++	case VK_FORMAT_R16_SNORM:               // Local Device Studio (patch 0025)
++	case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32:  // Local Device Studio (patch 0025)
+ 	case VK_FORMAT_A2B10G10R10_UINT_PACK32:
+ 	case VK_FORMAT_A2R10G10B10_UINT_PACK32:
+ 	case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+@@ -2104,6 +2233,8 @@
+ 	case VK_FORMAT_R8G8_SINT:
+ 	case VK_FORMAT_R8G8_UINT:
+ 	case VK_FORMAT_R8G8_UNORM:
++	case VK_FORMAT_R8G8_SNORM:    // Local Device Studio (patch 0025)
++	case VK_FORMAT_R16G16_SNORM:  // Local Device Studio (patch 0025)
+ 		color.z = color.x;
+ 		color.x = UnpackLow(color.x, color.y);
+ 		color.z = UnpackHigh(color.z, color.y);
+@@ -2125,6 +2256,8 @@
+ 	case VK_FORMAT_R8G8B8A8_SRGB:
+ 	case VK_FORMAT_A8B8G8R8_UNORM_PACK32:
+ 	case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
++	case VK_FORMAT_R8G8B8A8_SNORM:       // Local Device Studio (patch 0025)
++	case VK_FORMAT_R16G16B16A16_SNORM:  // Local Device Studio (patch 0025)
+ 		transpose4x4(color.x, color.y, color.z, color.w);
+ 		break;
+ 	case VK_FORMAT_B8G8R8A8_UNORM:
+@@ -2141,6 +2274,10 @@
+ 		// For BGR formats, flip R and B channels in the channels mask
+ 		writeMask = (writeMask & 0x0000000A) | (writeMask & 0x00000001) << 2 | (writeMask & 0x00000004) >> 2;
+ 	}
++	if(format == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32)  // Local Device Studio (patch 0025): R, G and B share the exponent
++	{
++		writeMask = (writeMask & 0x7) ? 0x1 : 0x0;
++	}
+ 
+ 	Int xMask;  // Combination of all masks
+ 
+@@ -2167,6 +2304,7 @@
+ 	case VK_FORMAT_R32_SFLOAT:
+ 	case VK_FORMAT_R32_SINT:
+ 	case VK_FORMAT_R32_UINT:
++	case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32:  // Local Device Studio (patch 0025)
+ 		if(writeMask & 0x00000001)
+ 		{
+ 			buffer += 4 * x;
+@@ -2225,6 +2363,7 @@
+ 	case VK_FORMAT_R16_UNORM:
+ 	case VK_FORMAT_R16_SINT:
+ 	case VK_FORMAT_R16_UINT:
++	case VK_FORMAT_R16_SNORM:  // Local Device Studio (patch 0025)
+ 		if(writeMask & 0x00000001)
+ 		{
+ 			buffer += 2 * x;
+@@ -2257,6 +2396,7 @@
+ 	case VK_FORMAT_R8_SINT:
+ 	case VK_FORMAT_R8_UINT:
+ 	case VK_FORMAT_R8_UNORM:
++	case VK_FORMAT_R8_SNORM:  // Local Device Studio (patch 0025)
+ 		if(writeMask & 0x00000001)
+ 		{
+ 			buffer += x;
+@@ -2268,7 +2408,7 @@
+ 			xyzw |= UInt(*Pointer<UShort>(buffer)) << 16;
+ 
+ 			Short4 tmpCol = Short4(As<Int4>(color.x));
+-			if(format == VK_FORMAT_R8_SINT)
++			if(format == VK_FORMAT_R8_SINT || format == VK_FORMAT_R8_SNORM)
+ 			{
+ 				tmpCol = As<Short4>(PackSigned(tmpCol, tmpCol));
+ 			}
+@@ -2361,6 +2501,7 @@
+ 	case VK_FORMAT_R16G16_UNORM:
+ 	case VK_FORMAT_R16G16_SINT:
+ 	case VK_FORMAT_R16G16_UINT:
++	case VK_FORMAT_R16G16_SNORM:  // Local Device Studio (patch 0025)
+ 		if((writeMask & 0x00000003) != 0x0)
+ 		{
+ 			buffer += 4 * x;
+@@ -2392,6 +2533,7 @@
+ 	case VK_FORMAT_R8G8_SINT:
+ 	case VK_FORMAT_R8G8_UINT:
+ 	case VK_FORMAT_R8G8_UNORM:
++	case VK_FORMAT_R8G8_SNORM:  // Local Device Studio (patch 0025)
+ 		if((writeMask & 0x00000003) != 0x0)
+ 		{
+ 			buffer += 2 * x;
+@@ -2402,7 +2544,7 @@
+ 			buffer += pitchB;
+ 			xyzw = Insert(xyzw, *Pointer<Int>(buffer), 1);
+ 
+-			if(format == VK_FORMAT_R8G8_SINT)
++			if(format == VK_FORMAT_R8G8_SINT || format == VK_FORMAT_R8G8_SNORM)
+ 			{
+ 				packedCol = As<Int2>(PackSigned(Short4(As<Int4>(color.x)), Short4(As<Int4>(color.y))));
+ 			}
+@@ -2572,6 +2714,7 @@
+ 	case VK_FORMAT_R16G16B16A16_UNORM:
+ 	case VK_FORMAT_R16G16B16A16_SINT:
+ 	case VK_FORMAT_R16G16B16A16_UINT:
++	case VK_FORMAT_R16G16B16A16_SNORM:  // Local Device Studio (patch 0025)
+ 		if((writeMask & 0x0000000F) != 0x0)
+ 		{
+ 			buffer += 8 * x;
+@@ -2610,6 +2753,7 @@
+ 	case VK_FORMAT_R8G8B8A8_SRGB:
+ 	case VK_FORMAT_A8B8G8R8_UNORM_PACK32:
+ 	case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
++	case VK_FORMAT_R8G8B8A8_SNORM:  // Local Device Studio (patch 0025): signed, packed as R8G8B8A8_SINT
+ 		if((writeMask & 0x0000000F) != 0x0)
+ 		{
+ 			UInt2 value, packedCol, mergedMask;
+--- a/third_party/swiftshader/src/Pipeline/PixelRoutine.hpp
++++ b/third_party/swiftshader/src/Pipeline/PixelRoutine.hpp
+@@ -38,15 +38,16 @@
+ protected:
+ 	using SampleSet = std::vector<int>;
+ 
+-	SIMD::Float z[4];  // Multisampled z
++	SIMD::Float z[MAX_SAMPLE_COUNT];  // Multisampled z
+ 	SIMD::Float w;     // Used as is
+ 	SIMD::Float rhw;   // Reciprocal w
++	SIMD::Float4 src1;  // Local Device Studio (patch 0025): the fragment shader's Index 1 output, for the SRC1 blend factors
+ 
+ 	SpirvRoutine routine;
+ 	const vk::Attachments &attachments;
+ 	const vk::DescriptorSet::Bindings &descriptorSets;
+ 
+-	virtual void setBuiltins(Int &x, Int &y, SIMD::Float (&z)[4], SIMD::Float &w, Int cMask[4], const SampleSet &samples) = 0;
++	virtual void setBuiltins(Int &x, Int &y, SIMD::Float (&z)[MAX_SAMPLE_COUNT], SIMD::Float &w, Int cMask[4], const SampleSet &samples) = 0;
+ 	virtual void executeShader(Int cMask[4], Int sMask[4], Int zMask[4], const SampleSet &samples) = 0;
+ 	virtual Bool alphaTest(Int cMask[4], const SampleSet &samples) = 0;
+ 	virtual void blendColor(Pointer<Byte> cBuffer[4], Int &x, Int sMask[4], Int zMask[4], Int cMask[4], const SampleSet &samples) = 0;
+--- a/third_party/swiftshader/src/Pipeline/SetupRoutine.cpp
++++ b/third_party/swiftshader/src/Pipeline/SetupRoutine.cpp
+@@ -165,8 +165,8 @@
+ 
+ 		if(state.enableMultiSampling)
+ 		{
+-			yMin = (yMin + yMinMultiSampleOffset) >> subPixB;
+-			yMax = (yMax + yMaxMultiSampleOffset) >> subPixB;
++			yMin = (yMin + yMinMultiSampleOffset(state.multiSampleCount)) >> subPixB;
++			yMax = (yMax + yMaxMultiSampleOffset(state.multiSampleCount)) >> subPixB;
+ 		}
+ 		else
+ 		{
+@@ -200,8 +200,8 @@
+ 				if(state.enableMultiSampling)
+ 				{
+ 					// The subtraction here is because we're not moving the point, we're testing the edge against it
+-					Xq[i] = Xq[i] - *Pointer<Int>(constants + OFFSET(Constants, Xf) + q * sizeof(int));
+-					Yq[i] = Yq[i] - *Pointer<Int>(constants + OFFSET(Constants, Yf) + q * sizeof(int));
++					Xq[i] = Xq[i] - *Pointer<Int>(constants + OFFSET(Constants, Xf[SampleTable(state.multiSampleCount)]) + q * sizeof(int));
++					Yq[i] = Yq[i] - *Pointer<Int>(constants + OFFSET(Constants, Yf[SampleTable(state.multiSampleCount)]) + q * sizeof(int));
+ 				}
+ 
+ 				i++;
+--- a/third_party/swiftshader/src/Pipeline/SpirvShader.cpp
++++ b/third_party/swiftshader/src/Pipeline/SpirvShader.cpp
+@@ -952,7 +952,7 @@
+ 		VisitInterface(resultId,
+ 		               [&userDefinedInterface](const Decorations &d, AttribType type) {
+ 			               // Populate a single scalar slot in the interface from a collection of decorations and the intended component type.
+-			               int32_t scalarSlot = (d.Location << 2) | d.Component;
++			               int32_t scalarSlot = (OutputLocation(d) << 2) | d.Component;
+ 			               ASSERT(scalarSlot >= 0 &&
+ 			                      scalarSlot < static_cast<int32_t>(userDefinedInterface.size()));
+ 
+@@ -1529,6 +1529,9 @@
+ 		HasComponent = true;
+ 		Component = arg;
+ 		break;
++	case spv::DecorationIndex:  // Local Device Studio (patch 0025)
++		Index = static_cast<int32_t>(arg);
++		break;
+ 	case spv::DecorationBuiltIn:
+ 		HasBuiltIn = true;
+ 		BuiltIn = static_cast<spv::BuiltIn>(arg);
+@@ -1601,6 +1604,11 @@
+ 		Component = src.Component;
+ 	}
+ 
++	if(src.Index)  // Local Device Studio (patch 0025)
++	{
++		Index = src.Index;
++	}
++
+ 	if(src.HasOffset)
+ 	{
+ 		HasOffset = true;
+@@ -2893,7 +2901,7 @@
+ 
+ 				VisitInterface(insn.resultId(),
+ 				               [&](const Decorations &d, AttribType type) {
+-					               auto scalarSlot = d.Location << 2 | d.Component;
++					               auto scalarSlot = OutputLocation(d) << 2 | d.Component;
+ 					               routine->outputs[scalarSlot] = dst[offset++];
+ 				               });
+ 			}
+--- a/third_party/swiftshader/src/Pipeline/SpirvShader.hpp
++++ b/third_party/swiftshader/src/Pipeline/SpirvShader.hpp
+@@ -691,6 +691,11 @@
+ 		return outputBuiltins.find(b) != outputBuiltins.end();
+ 	}
+ 
++	struct Decorations;
++	// Local Device Studio (patch 0025): a fragment output of Index 1 (the second source of dual-source blending, only at
++	// Location 0) takes the interface slot after the colour attachments', MAX_COLOR_BUFFERS.
++	static int32_t OutputLocation(const Decorations &d) { return d.Location + d.Index * MAX_COLOR_BUFFERS; }
++
+ 	struct Decorations
+ 	{
+ 		int32_t Location = -1;
+@@ -699,6 +704,7 @@
+ 		int32_t Offset = -1;
+ 		int32_t ArrayStride = -1;
+ 		int32_t MatrixStride = 1;
++		int32_t Index = 0;  // Local Device Studio (patch 0025): a fragment output's blend source (dual-source blending)
+ 
+ 		bool HasLocation : 1;
+ 		bool HasComponent : 1;
+@@ -725,6 +731,7 @@
+ 		    , Offset{ -1 }
+ 		    , ArrayStride{ -1 }
+ 		    , MatrixStride{ -1 }
++		    , Index{ 0 }
+ 		    , HasLocation{ false }
+ 		    , HasComponent{ false }
+ 		    , HasBuiltIn{ false }
+--- a/third_party/swiftshader/src/Pipeline/SpirvShaderGLSLstd450.cpp
++++ b/third_party/swiftshader/src/Pipeline/SpirvShaderGLSLstd450.cpp
+@@ -1015,8 +1015,9 @@
+ 
+ 		if(multisample)
+ 		{
+-			static constexpr int NUM_SAMPLES = 4;
+-			ASSERT(multiSampleCount == NUM_SAMPLES);
++			// Local Device Studio (patch 0025): the pipeline's count, 2, 4, 8 or 16
++			const int NUM_SAMPLES = static_cast<int>(multiSampleCount);
++			const int table = SampleTable(NUM_SAMPLES);
+ 
+ 			auto sampleOperand = Operand(shader, *this, paramId);
+ 			ASSERT(sampleOperand.componentCount == 1);
+@@ -1028,8 +1029,8 @@
+ 			for(int i = 0; i < SIMD::Width; i++)
+ 			{
+ 				Int sample = Extract(samples, i);
+-				x = Insert(x, *Pointer<Float>(routine->constants + OFFSET(Constants, SampleLocationsX) + sample * sizeof(float)), i);
+-				y = Insert(y, *Pointer<Float>(routine->constants + OFFSET(Constants, SampleLocationsY) + sample * sizeof(float)), i);
++				x = Insert(x, *Pointer<Float>(routine->constants + OFFSET(Constants, SampleLocationsX[table]) + sample * sizeof(float)), i);
++				y = Insert(y, *Pointer<Float>(routine->constants + OFFSET(Constants, SampleLocationsY[table]) + sample * sizeof(float)), i);
+ 			}
+ 		}
+ 
+--- a/third_party/swiftshader/src/Vulkan/VkConfig.hpp
++++ b/third_party/swiftshader/src/Vulkan/VkConfig.hpp
+@@ -82,6 +82,9 @@
+ constexpr uint32_t STOCK_PER_STAGE_UNIFORM_BUFFERS = 15;
+ constexpr uint32_t MAX_PER_STAGE_UNIFORM_BUFFERS = 17;  // ANGLE keeps one per stage: 16 uniform blocks
+ bool LdsLimits();
++// Local Device Studio (patch 0025): dual-source blending, norm16 texel buffers, SNORM and RGB9E5 colour attachments are
++// reported only with LDS_SWIFTSHADER_EXT=1 (--lds-swiftshader=ext), read once.
++bool LdsExt();
+ inline uint32_t ImageLevels2D() { return LdsLimits() ? MAX_IMAGE_LEVELS_2D : STOCK_IMAGE_LEVELS_2D; }
+ inline uint32_t ImageLevels3D() { return LdsLimits() ? MAX_IMAGE_LEVELS_3D : STOCK_IMAGE_LEVELS_3D; }
+ inline uint32_t ImageLevelsCube() { return LdsLimits() ? MAX_IMAGE_LEVELS_CUBE : STOCK_IMAGE_LEVELS_CUBE; }
+--- a/third_party/swiftshader/src/Vulkan/VkFormat.cpp
++++ b/third_party/swiftshader/src/Vulkan/VkFormat.cpp
+@@ -14,6 +14,8 @@
+ 
+ #include "VkFormat.hpp"
+ 
++#include "VkConfig.hpp"  // Local Device Studio (patch 0025): LdsExt()
++
+ #include "System/Debug.hpp"
+ #include "System/Math.hpp"
+ 
+@@ -2654,6 +2656,15 @@
+ 	case VK_FORMAT_A4R4G4B4_UNORM_PACK16:
+ 	case VK_FORMAT_A4B4G4R4_UNORM_PACK16:
+ 		return true;
++	// Local Device Studio (patch 0025): colour attachments only with LDS_SWIFTSHADER_EXT=1 (PhysicalDevice::GetFormatProperties)
++	case VK_FORMAT_R8_SNORM:
++	case VK_FORMAT_R8G8_SNORM:
++	case VK_FORMAT_R8G8B8A8_SNORM:
++	case VK_FORMAT_R16_SNORM:
++	case VK_FORMAT_R16G16_SNORM:
++	case VK_FORMAT_R16G16B16A16_SNORM:
++	case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32:
++		return LdsExt();
+ 	default:
+ 		return false;
+ 	}
+--- a/third_party/swiftshader/src/Vulkan/VkImageView.hpp
++++ b/third_party/swiftshader/src/Vulkan/VkImageView.hpp
+@@ -120,6 +120,9 @@
+ 		{
+ 		case VK_SAMPLE_COUNT_1_BIT: return 1;
+ 		case VK_SAMPLE_COUNT_4_BIT: return 4;
++		case VK_SAMPLE_COUNT_2_BIT: return 2;    // Local Device Studio (patch 0025)
++		case VK_SAMPLE_COUNT_8_BIT: return 8;    // Local Device Studio (patch 0025)
++		case VK_SAMPLE_COUNT_16_BIT: return 16;  // Local Device Studio (patch 0025)
+ 		default:
+ 			UNSUPPORTED("Sample count %d", image->getSampleCount());
+ 			return 1;
+--- a/third_party/swiftshader/src/Vulkan/VkPhysicalDevice.cpp
++++ b/third_party/swiftshader/src/Vulkan/VkPhysicalDevice.cpp
+@@ -43,7 +43,7 @@
+ 		VK_FALSE,  // geometryShader
+ 		VK_FALSE,  // tessellationShader
+ 		VK_TRUE,   // sampleRateShading
+-		VK_FALSE,  // dualSrcBlend
++		LdsExt() ? VK_TRUE : VK_FALSE,  // dualSrcBlend (Local Device Studio (patch 0025): PixelRoutine's SRC1 factors)
+ 		VK_FALSE,  // logicOp
+ 		VK_TRUE,   // multiDrawIndirect
+ 		VK_TRUE,   // drawIndirectFirstInstance
+@@ -769,6 +769,13 @@
+ 
+ VkSampleCountFlags PhysicalDevice::getSampleCounts()
+ {
++	// Local Device Studio (patch 0025): 2, 8 and 16 samples too with LDS_SWIFTSHADER_LIMITS=1, at the standard
++	// sample locations (Pipeline/Constants.hpp)
++	if(LdsLimits())
++	{
++		return VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT | VK_SAMPLE_COUNT_8_BIT |
++		       VK_SAMPLE_COUNT_16_BIT;
++	}
+ 	return VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT;
+ }
+ 
+@@ -784,6 +791,15 @@
+ 	return on;
+ }
+ 
++bool LdsExt()
++{
++	static const bool on = [] {
++		const char *v = std::getenv("LDS_SWIFTSHADER_EXT");
++		return v && std::strcmp(v, "1") == 0;
++	}();
++	return on;
++}
++
+ const VkPhysicalDeviceLimits &PhysicalDevice::getLimits()
+ {
+ 	VkSampleCountFlags sampleCounts = getSampleCounts();
+@@ -2608,6 +2624,34 @@
+ 		break;
+ 	}
+ 
++	// Local Device Studio (patch 0025): with LDS_SWIFTSHADER_EXT=1 the 16-bit UNORM formats are uniform texel buffers
++	// (the sampler reads them as it reads images), and the SNORM and RGB9E5 formats colour attachments: PixelRoutine
++	// writes and blends them (its blend bit: Format::supportsColorAttachmentBlend), the Blitter clears and resolves
++	// them. GL_EXT_texture_norm16, GL_EXT_render_snorm and GL_QCOM_render_shared_exponent need exactly these.
++	if(LdsExt())
++	{
++		switch(format)
++		{
++		case VK_FORMAT_R16_UNORM:
++		case VK_FORMAT_R16G16_UNORM:
++		case VK_FORMAT_R16G16B16A16_UNORM:
++			pFormatProperties->bufferFeatures |= VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT;
++			break;
++		case VK_FORMAT_R8_SNORM:
++		case VK_FORMAT_R8G8_SNORM:
++		case VK_FORMAT_R8G8B8A8_SNORM:
++		case VK_FORMAT_R16_SNORM:
++		case VK_FORMAT_R16G16_SNORM:
++		case VK_FORMAT_R16G16B16A16_SNORM:
++		case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32:
++			pFormatProperties->optimalTilingFeatures |= VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
++			                                            VK_FORMAT_FEATURE_BLIT_DST_BIT;
++			break;
++		default:
++			break;
++		}
++	}
++
+ 	if(pFormatProperties->optimalTilingFeatures)
+ 	{
+ 		// "Formats that are required to support VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT must also support

@@ -1,0 +1,274 @@
+LDS-Features: webrtc_codecs
+--- a/content/app/lds_switches_c.inc
++++ b/content/app/lds_switches_c.inc
+@@ -16,6 +16,7 @@
+ #include "content/browser/speech/lds_speech.h"  // patch 0047
+ #include "content/browser/webauth/lds_webauthn.h"  // patch 0048
+ #include "media/base/lds_media.h"  // patch 0049
++#include "media/base/lds_webrtc_codecs.h"  // patch 0087
+ #include "services/shape_detection/lds_barcode_formats.h"  // patch 0049
+ #include "third_party/blink/public/common/lds_system_colors.h"  // patch 0049
+ #include "third_party/blink/public/common/lds_font_fallback.h"  // patch 0053
+@@ -315,6 +316,14 @@
+                   ? nullptr
+                   : "not none or a comma-separated subset of: canvas webgl audio audio_realtime";
+      }, .needs = "lds-farbling-seed"},
++    // patch 0087 (webrtc_codecs): the device's WebRTC video codecs, base64 JSON {send, receive} of
++    // [name, fmtp] (media/base/lds_webrtc_codecs.h)
++    {.name = "lds-webrtc-codecs",
++     .problem = [](std::string_view v) -> const char* {
++       return media::LdsParseWebRtcCodecs(v)
++                  ? nullptr
++                  : "not base64 JSON {send: [[name, fmtp], ...], receive: [[name, fmtp], ...]}";
++     }, .in_file = true},
+ };
+ 
+ }  // namespace content::lds
+--- a/lds/tests_c.gni
++++ b/lds/tests_c.gni
+@@ -20,6 +20,7 @@
+   "audio_devices_unittest.cc",
+   "raster_vendor_unittest.cc",
+   "variations_client_unittest.cc",
++  "webrtc_codecs_unittest.cc",
+ ]
+ lds_tests_c_deps = [
+   "//third_party/lds_x86_estimates",
+--- /dev/null
++++ b/lds/webrtc_codecs_unittest.cc
+@@ -0,0 +1,46 @@
++// Local Device Studio (see native/chromium in LDS), chain C: patch 0087's parser of
++// --lds-webrtc-codecs (media/base/lds_webrtc_codecs.h) and its row in the startup check.
++
++#include "base/base64.h"
++#include "content/app/lds_switches.h"
++#include "media/base/lds_webrtc_codecs.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace media {
++namespace {
++
++std::string B64(std::string_view json) {
++  return base::Base64Encode(json);
++}
++
++TEST(LdsWebRtcCodecsTest, TheDevicesCodecsByNameAndFmtp) {
++  const std::string v = B64(
++      R"j({"send": [["H264", "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"],)j"
++      R"j( ["VP8", ""]], "receive": [["AV1", "level-idx=5;profile=0;tier=0"], ["VP9", "profile-id=2"]]})j");
++  const auto c = LdsParseWebRtcCodecs(v);
++  ASSERT_TRUE(c);
++  ASSERT_EQ(c->send.size(), 2u);
++  EXPECT_EQ(c->send[0].first, "H264");
++  EXPECT_EQ(c->send[0].second.at("profile-level-id"), "42e01f");
++  EXPECT_EQ(c->send[0].second.size(), 3u);
++  EXPECT_TRUE(c->send[1].second.empty());
++  EXPECT_EQ(c->receive[1].second.at("profile-id"), "2");
++  EXPECT_EQ(content::lds::LdsSwitchProblem("lds-webrtc-codecs", v), nullptr);
++  EXPECT_TRUE(LdsParseWebRtcCodecs(B64(R"j({"send": [], "receive": []})j")));  // a device without video
++}
++
++TEST(LdsWebRtcCodecsTest, MalformedValuesStopTheStart) {
++  for (std::string_view json : std::initializer_list<std::string_view>{
++           R"j([])j", R"j({"send": []})j", R"j({"send": [], "receive": [], "x": []})j",
++           R"j({"send": [["H264"]], "receive": []})j", R"j({"send": [["", ""]], "receive": []})j",
++           R"j({"send": [["VP8", "profile"]], "receive": []})j", R"j({"send": [[1, ""]], "receive": []})j",
++           R"j({"send": "VP8", "receive": []})j"}) {
++    const std::string v = B64(json);
++    EXPECT_FALSE(LdsParseWebRtcCodecs(v)) << json;
++    EXPECT_NE(content::lds::LdsSwitchProblem("lds-webrtc-codecs", v), nullptr) << json;
++  }
++  EXPECT_FALSE(LdsParseWebRtcCodecs("not base64!"));
++}
++
++}  // namespace
++}  // namespace media
+--- /dev/null
++++ b/media/base/lds_webrtc_codecs.h
+@@ -0,0 +1,96 @@
++// Copyright 2026 Local Device Studio. Use of this source code is governed by a BSD-style license.
++//
++// Patch 0087 (feature webrtc_codecs): --lds-webrtc-codecs=BASE64(JSON), the device's WebRTC video
++// codecs as its RTCRtpSender/RTCRtpReceiver.getCapabilities('video') listed them (a capture's), by
++// name and SDP fmtp line:
++//   {"send": [["H264", "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"],
++//             ["VP8", ""]], "receive": [["AV1", "level-idx=5;profile=0;tier=0"], ...]}
++// Blink's encoder and decoder factories (video_codec_factory.cc) then offer only this build's
++// formats that are the same codec as one of the device's (webrtc::SdpVideoFormat::IsSameCodec: the
++// name and its profile), so getCapabilities and every offer and answer lack what the device lacks,
++// and their QueryCodecSupport answers MediaCapabilities' webrtc queries unsupported for it, as the
++// device's Chrome. A codec only the device has stays missing: this host has none for it. RTX, RED
++// and FEC are the engine's own and stay. Cross-platform; no webrtc types here, so the startup check
++// (content/app/lds_switches_c.inc) can parse it.
++
++#ifndef MEDIA_BASE_LDS_WEBRTC_CODECS_H_
++#define MEDIA_BASE_LDS_WEBRTC_CODECS_H_
++
++#include <map>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++#include "base/base64.h"
++#include "base/command_line.h"
++#include "base/json/json_reader.h"
++#include "base/no_destructor.h"
++#include "base/strings/string_split.h"
++#include "base/strings/string_util.h"
++#include "base/values.h"
++
++namespace media {
++
++struct LdsWebRtcCodecs {
++  using Format = std::pair<std::string, std::map<std::string, std::string>>;  // name, fmtp
++  std::vector<Format> send;
++  std::vector<Format> receive;
++};
++
++// The codecs of --lds-webrtc-codecs, or nullopt when the value is malformed.
++inline std::optional<LdsWebRtcCodecs> LdsParseWebRtcCodecs(std::string_view v) {
++  std::string json;
++  if (!base::Base64Decode(v, &json)) {
++    return std::nullopt;
++  }
++  std::optional<base::DictValue> d = base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC);
++  if (!d || d->size() != 2u) {
++    return std::nullopt;
++  }
++  LdsWebRtcCodecs out;
++  for (auto [key, formats] : {std::pair{"send", &out.send}, std::pair{"receive", &out.receive}}) {
++    const base::ListValue* items = d->FindList(key);
++    if (!items || items->size() > 64) {
++      return std::nullopt;
++    }
++    for (const base::Value& item : *items) {
++      const base::ListValue* pair = item.GetIfList();
++      if (!pair || pair->size() != 2u || !(*pair)[0].is_string() || !(*pair)[1].is_string()) {
++        return std::nullopt;
++      }
++      const std::string& name = (*pair)[0].GetString();
++      if (name.empty() || name.size() > 32 || !base::IsStringASCII(name)) {
++        return std::nullopt;
++      }
++      std::map<std::string, std::string> fmtp;
++      for (std::string_view kv : base::SplitStringPiece((*pair)[1].GetString(), ";",
++                                                         base::TRIM_WHITESPACE,
++                                                         base::SPLIT_WANT_NONEMPTY)) {
++        const size_t eq = kv.find('=');
++        if (eq == std::string_view::npos || eq == 0 || !base::IsStringASCII(kv)) {
++          return std::nullopt;
++        }
++        fmtp[std::string(kv.substr(0, eq))] = std::string(kv.substr(eq + 1));
++      }
++      formats->emplace_back(name, std::move(fmtp));
++    }
++  }
++  return out;
++}
++
++// This process's --lds-webrtc-codecs (checked at startup), or nullptr without it.
++inline const LdsWebRtcCodecs* LdsWebRtcCodecsFromSwitch() {
++  static const base::NoDestructor<std::optional<LdsWebRtcCodecs>> codecs([] {
++    const base::CommandLine* cl = base::CommandLine::ForCurrentProcess();
++    return cl->HasSwitch("lds-webrtc-codecs")
++               ? LdsParseWebRtcCodecs(cl->GetSwitchValueASCII("lds-webrtc-codecs"))
++               : std::nullopt;
++  }());
++  return codecs->has_value() ? &codecs->value() : nullptr;
++}
++
++}  // namespace media
++
++#endif  // MEDIA_BASE_LDS_WEBRTC_CODECS_H_
+--- a/third_party/blink/renderer/platform/peerconnection/video_codec_factory.cc
++++ b/third_party/blink/renderer/platform/peerconnection/video_codec_factory.cc
+@@ -15,6 +15,7 @@
+ #include "base/memory/scoped_refptr.h"
+ #include "base/strings/string_util.h"
+ #include "build/build_config.h"
++#include "media/base/lds_webrtc_codecs.h"
+ #include "media/mojo/clients/mojo_video_encoder_metrics_provider.h"
+ #include "media/video/gpu_video_accelerator_factories.h"
+ #include "third_party/blink/public/platform/platform.h"
+@@ -53,6 +54,29 @@
+   return factory && format.IsCodecInList(factory->GetSupportedFormats());
+ }
+ 
++// Patch 0087: whether the device has `format`'s codec (--lds-webrtc-codecs,
++// media/base/lds_webrtc_codecs.h: the same name and profile); every codec without the switch.
++bool LdsDeviceHas(const webrtc::SdpVideoFormat& format, bool send) {
++  const media::LdsWebRtcCodecs* lds = media::LdsWebRtcCodecsFromSwitch();
++  if (!lds) {
++    return true;
++  }
++  std::vector<webrtc::SdpVideoFormat> device;
++  for (const auto& [name, fmtp] : send ? lds->send : lds->receive) {
++    device.emplace_back(name, webrtc::CodecParameterMap(fmtp.begin(), fmtp.end()));
++  }
++  return format.IsCodecInList(device);
++}
++
++// Patch 0087: `formats` (this build's) without the codecs the device lacks.
++std::vector<webrtc::SdpVideoFormat> LdsDeviceFormats(std::vector<webrtc::SdpVideoFormat> formats,
++                                                     bool send) {
++  std::erase_if(formats, [&](const webrtc::SdpVideoFormat& format) {
++    return !LdsDeviceHas(format, send);
++  });
++  return formats;
++}
++
+ // Merge |formats1| and |formats2|, but avoid adding duplicate formats.
+ std::vector<webrtc::SdpVideoFormat> MergeFormats(
+     std::vector<webrtc::SdpVideoFormat> formats1,
+@@ -158,16 +182,20 @@
+   std::vector<webrtc::SdpVideoFormat> GetSupportedFormats() const override {
+     std::vector<webrtc::SdpVideoFormat> software_formats =
+         software_encoder_factory_.GetSupportedFormats();
+-    return hardware_encoder_factory_
+-               ? MergeFormats(software_formats,
+-                              hardware_encoder_factory_->GetSupportedFormats())
+-               : software_formats;
++    return LdsDeviceFormats(  // patch 0087
++        hardware_encoder_factory_
++            ? MergeFormats(software_formats, hardware_encoder_factory_->GetSupportedFormats())
++            : software_formats,
++        /*send=*/true);
+   }
+ 
+   webrtc::VideoEncoderFactory::CodecSupport QueryCodecSupport(
+       const webrtc::SdpVideoFormat& format,
+       std::optional<std::string> scalability_mode,
+       std::optional<webrtc::Resolution> resolution) const override {
++    if (!LdsDeviceHas(format, /*send=*/true)) {  // patch 0087: MediaCapabilities' webrtc answers
++      return webrtc::VideoEncoderFactory::CodecSupport();
++    }
+     webrtc::VideoEncoderFactory::CodecSupport codec_support =
+         hardware_encoder_factory_
+             ? hardware_encoder_factory_->QueryCodecSupport(
+@@ -217,16 +245,20 @@
+   std::vector<webrtc::SdpVideoFormat> GetSupportedFormats() const override {
+     std::vector<webrtc::SdpVideoFormat> software_formats =
+         software_decoder_factory_.GetSupportedFormats();
+-    return hardware_decoder_factory_
+-               ? MergeFormats(software_formats,
+-                              hardware_decoder_factory_->GetSupportedFormats())
+-               : software_formats;
++    return LdsDeviceFormats(  // patch 0087
++        hardware_decoder_factory_
++            ? MergeFormats(software_formats, hardware_decoder_factory_->GetSupportedFormats())
++            : software_formats,
++        /*send=*/false);
+   }
+ 
+   webrtc::VideoDecoderFactory::CodecSupport QueryCodecSupport(
+       const webrtc::SdpVideoFormat& format,
+       bool reference_scaling,
+       std::optional<webrtc::Resolution> resolution) const override {
++    if (!LdsDeviceHas(format, /*send=*/false)) {  // patch 0087: MediaCapabilities' webrtc answers
++      return webrtc::VideoDecoderFactory::CodecSupport();
++    }
+     webrtc::VideoDecoderFactory::CodecSupport codec_support =
+         hardware_decoder_factory_
+             ? hardware_decoder_factory_->QueryCodecSupport(

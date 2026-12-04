@@ -1,0 +1,325 @@
+LDS-Features: coretext_glyph_bounds
+--- /dev/null
++++ b/lds/coretext_bounds_unittest.cc
+@@ -0,0 +1,78 @@
++// Local Device Studio (see native/chromium in LDS): patch 0119's glyph bounds of Chrome on macOS
++// (third_party/blink/public/common/lds_coretext_bounds.h). The expected floats are Chrome 158's on
++// macOS 27.2, canvas measureText of a common emoji probe set in "Npx sans-serif": left is
++// -actualBoundingBoxLeft, top -actualBoundingBoxAscent, right actualBoundingBoxRight (Skia's
++// rect, before Blink's RectF steps). The font-unit boxes are the glyphs' points (HarfBuzz's outlines
++// of the MacBook's fonts; CoreText's are the same).
++
++#include "third_party/blink/public/common/lds_coretext_bounds.h"
++
++#include <array>
++
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace blink::lds {
++namespace {
++
++// A box from its extreme points in font units, drawn as one closed contour.
++CoreTextOutlineBox Box(float left, float bottom, float right, float top) {
++  CoreTextOutlineBox box;
++  box.MoveTo(left, bottom);
++  box.LineTo(right, bottom);
++  box.QuadTo(right, top, left, top);  // the control point counts, as in Skia's path bounds
++  box.LineTo(left, bottom);
++  return box;
++}
++
++TEST(LdsCoreTextBoundsTest, ChromeOnMacOS) {
++  struct Case {
++    float l, b, r, t;  // font units
++    int upem;
++    float size;
++    std::array<float, 3> chrome;  // left, top, right
++  } kCases[] = {
++      // U+2668 in Hiragino Sans W3 (CFF, 1000 units): CoreText 8.49, Fontations' 64 px grid 8.48877
++      {40, -69, 959, 849, 1000, 10, {0.39999997615814209f, -8.4899997711181641f, 9.5900001525878906f}},
++      // (Chrome's right there is 12.467000961303711, the next float: gfx::BoundingRect grows a width
++      // whose x + width misses the right edge)
++      {40, -69, 959, 849, 1000, 13, {0.51999998092651367f, -11.036999702453613f, 12.467000007629395f}},
++      // U+26F7 in STIX Two Math (1000 units)
++      {85, -15, 758, 669, 1000, 13, {1.1050000190734863f, -8.6970005035400391f, 9.8540000915527344f}},
++      // U+2638 in Menlo (TrueType, 2048 units) and U+2702 in Zapf Dingbats (2048 units)
++      {-16, 124, 1249, 1359, 2048, 37.5f, {-0.29296875f, -24.884033203125f, 22.869873046875f}},
++      {68, 166, 1905, 1255, 2048, 13, {0.431640625f, -7.96630859375f, 12.09228515625f}},
++  };
++  for (const Case& c : kCases) {
++    const auto bounds = CoreTextPathBounds(Box(c.l, c.b, c.r, c.t), c.upem, c.size);
++    EXPECT_EQ(bounds[0], c.chrome[0]) << c.size;
++    EXPECT_EQ(bounds[1], c.chrome[1]) << c.size;
++    EXPECT_EQ(bounds[2], c.chrome[2]) << c.size;
++    EXPECT_LT(bounds[1], bounds[3]);  // y down
++  }
++}
++
++TEST(LdsCoreTextBoundsTest, SkiasPathSinkRules) {
++  CoreTextOutlineBox empty;
++  EXPECT_TRUE(empty.empty());
++  // a contour of segments that do not move (SkCTPathGeometrySink drops them): no point
++  CoreTextOutlineBox still;
++  still.MoveTo(500, 500);
++  still.LineTo(500, 500);
++  still.QuadTo(500, 500, 500, 500);
++  still.MoveTo(-100, -100);  // a lone move is no point either
++  EXPECT_TRUE(still.empty());
++  // a contour's start point counts from its first kept segment; control points count
++  CoreTextOutlineBox box;
++  box.MoveTo(10, 20);
++  box.LineTo(10, 20);
++  box.CubicTo(30, -5, 40, 90, 50, 20);
++  box.MoveTo(-300, 0);
++  EXPECT_FALSE(box.empty());
++  EXPECT_EQ(box.left(), 10);
++  EXPECT_EQ(box.bottom(), -5);
++  EXPECT_EQ(box.right(), 50);
++  EXPECT_EQ(box.top(), 90);
++}
++
++}  // namespace
++}  // namespace blink::lds
+--- a/lds/tests_c.gni
++++ b/lds/tests_c.gni
+@@ -15,6 +15,7 @@
+   "mac_wheel_unittest.cc",
+   "cpu_throttling_unittest.cc",
+   "font_fallback_unittest.cc",
++  "coretext_bounds_unittest.cc",
+   "barcode_decoder_unittest.cc",
+   "file_cameras_unittest.cc",
+   "audio_devices_unittest.cc",
+--- /dev/null
++++ b/third_party/blink/public/common/lds_coretext_bounds.h
+@@ -0,0 +1,98 @@
++// Local Device Studio (see native/chromium in LDS), patch 0119 (feature coretext_glyph_bounds): an
++// outline glyph's bounds as Chrome on macOS measures them, for --lds-font-platform=mac. Blink there
++// takes a glyph's path bounds (skia_text_metrics.cc, GetPathBoundsForGlyph: canvas measureText's
++// actualBoundingBox, SVG getBBox, ink overflow). SkFont::getPath asks Skia's CoreText scaler for the
++// path at 64 px, and its points are CoreText's (CTFontCreatePathForGlyph): a point's font units
++// times 64 / upem in double, x times 4 for subpixel positioning; Skia makes them float, divides x by
++// 4 and scales both by size / 64 in float. The bounds are the points' (control points too), with
++// SkCTPathGeometrySink's rule: a segment that does not move is dropped, a contour starts at its
++// first kept segment. Fontations' 64 px path is on a 1/64 px grid instead (8.48877 for CoreText's
++// 8.49 at 10 px). On macOS 27.2 CoreText's 64 px points equal the rule's for every outline
++// of the static system faces; with Blink's RectF steps the rule gives Chrome 158's 1540 canvas
++// bounds of a common emoji probe set at 10 to 200 px bit for bit. Header-only, no Blink or Skia types.
++
++#ifndef THIRD_PARTY_BLINK_PUBLIC_COMMON_LDS_CORETEXT_BOUNDS_H_
++#define THIRD_PARTY_BLINK_PUBLIC_COMMON_LDS_CORETEXT_BOUNDS_H_
++
++#include <algorithm>
++#include <array>
++
++namespace blink::lds {
++
++// The bounds in font units of an outline's points as SkCTPathGeometrySink keeps them.
++class CoreTextOutlineBox {
++ public:
++  void MoveTo(float x, float y) {
++    started_ = false;
++    x_ = x;
++    y_ = y;
++  }
++  void LineTo(float x, float y) {
++    if (Moves(x, y)) {
++      Start(x, y);
++      Add(x, y);
++    }
++  }
++  void QuadTo(float cx, float cy, float x, float y) {
++    if (Moves(cx, cy) || Moves(x, y)) {
++      Start(x, y);
++      Add(cx, cy);
++      Add(x, y);
++    }
++  }
++  void CubicTo(float c1x, float c1y, float c2x, float c2y, float x, float y) {
++    if (Moves(c1x, c1y) || Moves(c2x, c2y) || Moves(x, y)) {
++      Start(x, y);
++      Add(c1x, c1y);
++      Add(c2x, c2y);
++      Add(x, y);
++    }
++  }
++  bool empty() const { return !any_; }
++  float left() const { return left_; }
++  float bottom() const { return bottom_; }
++  float right() const { return right_; }
++  float top() const { return top_; }
++
++ private:
++  bool Moves(float x, float y) const { return x != x_ || y != y_; }
++  // the contour's start point with its first kept segment, then the segment's end is current
++  void Start(float x, float y) {
++    if (!started_) {
++      started_ = true;
++      Add(x_, y_);
++    }
++    x_ = x;
++    y_ = y;
++  }
++  void Add(float x, float y) {
++    if (!any_) {
++      any_ = true;
++      left_ = right_ = x;
++      bottom_ = top_ = y;
++    }
++    left_ = std::min(left_, x);
++    right_ = std::max(right_, x);
++    bottom_ = std::min(bottom_, y);
++    top_ = std::max(top_, y);
++  }
++
++  bool started_ = false;
++  bool any_ = false;
++  float x_ = 0, y_ = 0;
++  float left_ = 0, bottom_ = 0, right_ = 0, top_ = 0;
++};
++
++// The outline's bounds at `size` px as Skia's path of CoreText's gives them: {left, top, right,
++// bottom}, y down (an SkRect's order).
++inline std::array<float, 4> CoreTextPathBounds(const CoreTextOutlineBox& box, int upem, float size) {
++  const double em = 64.0 / upem;  // CoreText's scale of the 64 px font
++  const float scale = size / 64;  // SkFont::setupForAsPaths
++  auto x = [&](float units) { return static_cast<float>(units * em * 4) * 0.25f * scale; };
++  auto y = [&](float units) { return -static_cast<float>(units * em) * scale; };
++  return {x(box.left()), y(box.top()), x(box.right()), y(box.bottom())};
++}
++
++}  // namespace blink::lds
++
++#endif  // THIRD_PARTY_BLINK_PUBLIC_COMMON_LDS_CORETEXT_BOUNDS_H_
+--- a/third_party/blink/renderer/platform/fonts/skia/skia_text_metrics.cc
++++ b/third_party/blink/renderer/platform/fonts/skia/skia_text_metrics.cc
+@@ -16,6 +16,11 @@
+ #include "third_party/blink/renderer/platform/fonts/lds_font_platform.h"  // Local Device Studio
+ #include "third_party/skia/include/core/SkString.h"                    // Local Device Studio
+ #include "third_party/skia/include/core/SkTypeface.h"                  // Local Device Studio
++#include <hb-ot.h>                                                       // Local Device Studio
++#include "third_party/blink/public/common/lds_coretext_bounds.h"         // patch 0119
++#include "third_party/blink/renderer/platform/fonts/shaping/harfbuzz_face_from_typeface.h"  // 0119
++#include "third_party/blink/renderer/platform/wtf/std_lib_extras.h"    // patch 0119
++#include "third_party/blink/renderer/platform/wtf/thread_specific.h"   // patch 0119
+ 
+ namespace blink {
+ 
+@@ -78,15 +83,98 @@
+   return SkRect::Make(box);
+ }
+ 
++// Local Device Studio (patch 0119): a typeface's hb-ot font at the scale of its em, which draws
++// outlines in font units; null for one whose bounds CoreText gives otherwise or unverified: with
++// variations (CoreText's path at 64 px takes the instance of that size), with color glyphs (Skia
++// asks CoreText for no path), without in-memory data. The last 8 typefaces of each thread.
++static hb_font_t* LdsFontUnitsFont(SkTypeface& typeface) {
++  struct Cache {
++    std::array<SkTypefaceID, 8> ids = {};  // 0 is no typeface's
++    std::array<hb::unique_ptr<hb_font_t>, 8> fonts;
++    size_t next = 0;
++  };
++  DEFINE_THREAD_SAFE_STATIC_LOCAL(ThreadSpecific<Cache>, caches, ());
++  Cache& cache = *caches;
++  for (size_t i = 0; i < cache.ids.size(); ++i) {
++    if (cache.ids[i] == typeface.uniqueID()) {
++      return cache.fonts[i].get();
++    }
++  }
++  hb::unique_ptr<hb_font_t> font;
++  hb::unique_ptr<hb_face_t> face = HbFaceFromSkTypeface(sk_ref_sp(&typeface));
++  auto has = [&](hb_tag_t tag) {
++    return hb_blob_get_length(hb::unique_ptr<hb_blob_t>(hb_face_reference_table(face, tag))) > 0;
++  };
++  if (face && !hb_ot_var_has_data(face) && !has(HB_TAG('C', 'O', 'L', 'R')) &&
++      !has(HB_TAG('s', 'b', 'i', 'x')) && !has(HB_TAG('C', 'B', 'D', 'T')) &&
++      !has(HB_TAG('S', 'V', 'G', ' '))) {
++    font = hb::unique_ptr<hb_font_t>(hb_font_create(face));
++    hb_ot_font_set_funcs(font);
++  }
++  const size_t slot = cache.next++ % cache.ids.size();
++  cache.ids[slot] = typeface.uniqueID();
++  cache.fonts[slot] = std::move(font);
++  return cache.fonts[slot].get();
++}
++
++// Local Device Studio (patch 0119, --lds-font-platform=mac): an outline glyph's bounds as Chrome on
++// macOS takes them from CoreText's 64 px path (lds_coretext_bounds.h), from the font units HarfBuzz
++// draws; false where LdsFontUnitsFont has no font, for a skewed, stretched or emboldened font (the
++// path's own transform, unverified) and for a glyph without outline.
++static bool LdsCoreTextOutlineBounds(const SkFont& font, Glyph glyph, SkRect* bounds) {
++  if (!font.getTypeface() || font.getSkewX() != 0 || font.getScaleX() != 1 || font.isEmbolden()) {
++    return false;
++  }
++  hb_font_t* units = LdsFontUnitsFont(*font.getTypeface());
++  if (!units) {
++    return false;
++  }
++  static hb_draw_funcs_t* const kFuncs = [] {
++    using Box = lds::CoreTextOutlineBox;
++    hb_draw_funcs_t* funcs = hb_draw_funcs_create();
++    hb_draw_funcs_set_move_to_func(
++        funcs, [](hb_draw_funcs_t*, void* box, hb_draw_state_t*, float x, float y, void*) {
++          static_cast<Box*>(box)->MoveTo(x, y);
++        }, nullptr, nullptr);
++    hb_draw_funcs_set_line_to_func(
++        funcs, [](hb_draw_funcs_t*, void* box, hb_draw_state_t*, float x, float y, void*) {
++          static_cast<Box*>(box)->LineTo(x, y);
++        }, nullptr, nullptr);
++    hb_draw_funcs_set_quadratic_to_func(
++        funcs, [](hb_draw_funcs_t*, void* box, hb_draw_state_t*, float cx, float cy, float x,
++                  float y, void*) { static_cast<Box*>(box)->QuadTo(cx, cy, x, y); },
++        nullptr, nullptr);
++    hb_draw_funcs_set_cubic_to_func(
++        funcs, [](hb_draw_funcs_t*, void* box, hb_draw_state_t*, float c1x, float c1y, float c2x,
++                  float c2y, float x, float y,
++                  void*) { static_cast<Box*>(box)->CubicTo(c1x, c1y, c2x, c2y, x, y); },
++        nullptr, nullptr);
++    hb_draw_funcs_make_immutable(funcs);
++    return funcs;
++  }();
++  lds::CoreTextOutlineBox box;
++  hb_font_draw_glyph(units, glyph, kFuncs, &box);
++  if (box.empty()) {
++    return false;
++  }
++  const auto [left, top, right, bottom] =
++      lds::CoreTextPathBounds(box, hb_face_get_upem(hb_font_get_face(units)), font.getSize());
++  *bounds = SkRect::MakeLTRB(left, top, right, bottom);
++  return true;
++}
++
+ // Local Device Studio (patch 0033, --lds-font-platform=mac): a glyph's bounds as Blink on
+-// macOS takes them (IS_APPLE below): its outline's (fractional; FreeType's boxes are whole pixels),
+-// an Apple Color Emoji glyph's CoreText box; false with another platform's rules.
++// macOS takes them (IS_APPLE below): its outline's (fractional; FreeType's boxes are whole pixels;
++// CoreText's since patch 0119), an Apple Color Emoji glyph's CoreText box; false with another
++// platform's rules.
+ static bool LdsMacGlyphBounds(const SkFont& font, Glyph glyph, SkRect* bounds) {
+   if (GetLdsFontPlatform() != LdsFontPlatform::kMac) {
+     return false;
+   }
+   if (LdsIsAppleColorEmoji(font.getTypeface())) {
+     *bounds = LdsMacEmojiBounds(font, glyph);
++  } else if (LdsCoreTextOutlineBounds(font, glyph, bounds)) {
++    // patch 0119's
+   } else if (const auto path = font.getPath(glyph)) {
+     *bounds = path->getBounds();
+   } else {
+--- a/third_party/harfbuzz/BUILD.gn
++++ b/third_party/harfbuzz/BUILD.gn
+@@ -508,9 +508,11 @@
+       # Buffer verification not used in production build.
+       "HB_NO_BUFFER_VERIFY",
+ 
+-      # We're not using HarfBuzz' drawing functions or debug tools in this
+-      # build.
+-      "HB_NO_DRAW",
++      # Local Device Studio (patch 0119): HarfBuzz draws a glyph's outline in
++      # font units for a Mac identity's glyph bounds (skia_text_metrics.cc), so
++      # no HB_NO_DRAW (which also took CFF out of the hb-ot font functions);
++      # still no outline helpers (synthetic bold, hb-outline.cc is unused).
++      "HB_NO_OUTLINE",
+ 
+       # Don't ship experimental extensions.
+       "HB_NO_BORING_EXPANSION",

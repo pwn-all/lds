@@ -1,0 +1,351 @@
+Subject: [PATCH] LDS: webrtc network
+
+--- a/Source/WebKit/NetworkProcess/webrtc/rice/RiceBackend.cpp
++++ b/Source/WebKit/NetworkProcess/webrtc/rice/RiceBackend.cpp
+@@ -31,12 +31,15 @@
+ #include <array>
+ #include <rice-io.h>
+ #include <wtf/CompletionHandler.h>
++#include <wtf/MainThread.h>
+ #include <wtf/StdLibExtras.h>
+ #include <wtf/TZoneMallocInlines.h>
++#include <wtf/Threading.h>
+ #include <wtf/glib/GUniquePtr.h>
+ #include <wtf/glib/RunLoopSourcePriority.h>
+ #include <wtf/glib/WTFGType.h>
+ #include <wtf/text/StringBuilder.h>
++#include <wtf/text/StringToIntegerConversion.h>
+ 
+ struct SocketAllocationData {
+     ThreadSafeWeakPtr<WebKit::RiceBackend> backend;
+@@ -55,6 +58,141 @@
+ namespace WebKit {
+ using namespace WebCore;
+ 
++// LDS (native/webkit 0009): ICE through the profile's network. With LDS_WEBRTC_UDP_RELAY=<port> every UDP datagram of
++// the ICE agents goes to the LDS relay on 127.0.0.1:<port> with the destination in an RFC 1928 UDP request header (as
++// LDS Chromium patch 0003 sends WebRTC's), and the relay sends it through the profile's network; host names resolve
++// there too (its name request), never with this host's resolver. Each stream gets its UDP sockets on loopback, which
++// the agent knows as ldsPlaceholderHost (librice ignores loopback bases): no interface of this host is offered, and
++// there is no ICE-TCP. Any other value than a port: nothing is sent (fail closed). Unset: stock behaviour.
++static constexpr auto ldsPlaceholderHost = "192.0.2.1"_s;
++
++static std::optional<uint16_t> ldsRelayPort()
++{
++    static std::optional<uint16_t> port = []() -> std::optional<uint16_t> {
++        const char* value = g_getenv("LDS_WEBRTC_UDP_RELAY");
++        if (!value || !*value)
++            return std::nullopt;
++        return parseInteger<uint16_t>(StringView::fromLatin1(value)).value_or(0);
++    }();
++    return port;
++}
++
++static String ldsWithHost(ASCIILiteral host, const String& address)
++{
++    auto colon = address.reverseFind(':');
++    return colon == notFound ? String() : makeString(host, address.substring(colon));
++}
++
++static String ldsAddressString(std::span<const uint8_t> bytes, uint16_t port)
++{
++    StringBuilder builder;
++    if (bytes.size() == 4) {
++        for (unsigned i = 0; i < 4; i++) {
++            if (i)
++                builder.append('.');
++            builder.append(static_cast<int>(bytes[i]));
++        }
++    } else {
++        builder.append('[');
++        for (unsigned i = 0; i < bytes.size(); i++) {
++            if (i && !(i % 2))
++                builder.append(':');
++            builder.append(hex(bytes[i], 2));
++        }
++        builder.append(']');
++    }
++    builder.append(':', port);
++    return builder.toString();
++}
++
++// The RFC 1928 UDP request header for `to`, then the payload.
++static bool ldsFrame(const String& to, std::span<const uint8_t> payload, Vector<uint8_t>& out)
++{
++    auto address = riceAddressFromString(to);
++    if (!address)
++        return false;
++    std::array<uint8_t, 16> bytes;
++    auto size = rice_address_get_address_bytes(address.get(), bytes.data());
++    if (size != 4 && size != 16)
++        return false;
++    auto port = rice_address_get_port(address.get());
++    std::array<uint8_t, 4> header { 0, 0, 0, static_cast<uint8_t>(size == 4 ? 1 : 4) };
++    std::array<uint8_t, 2> portBytes { static_cast<uint8_t>(port >> 8), static_cast<uint8_t>(port & 0xff) };
++    out.append(std::span<const uint8_t>(header));
++    out.append(std::span<const uint8_t>(bytes).first(size));
++    out.append(std::span<const uint8_t>(portBytes));
++    out.append(payload);
++    return true;
++}
++
++// A datagram of the relay: its sender (`from`) out of the header and the payload after it; anything else is dropped.
++static bool ldsUnframe(const RiceAddress* sender, uint16_t relay, std::span<const uint8_t>& payload, String& from)
++{
++    std::array<uint8_t, 16> bytes;
++    auto size = rice_address_get_address_bytes(sender, bytes.data());
++    if (size != 4 || bytes[0] != 127 || bytes[1] || bytes[2] || bytes[3] != 1 || rice_address_get_port(sender) != relay)
++        return false;
++    if (payload.size() < 4 || payload[0] || payload[1] || payload[2])
++        return false;
++    size_t length = payload[3] == 1 ? 4 : payload[3] == 4 ? 16 : 0;
++    if (!length || payload.size() < 4 + length + 2)
++        return false;
++    uint16_t port = (payload[4 + length] << 8) | payload[5 + length];
++    from = ldsAddressString(payload.subspan(4, length), port);
++    payload = payload.subspan(6 + length);
++    return true;
++}
++
++// The relay's name request (\0\0\xfe\x03, length, name) and its answer (\0\0\xfe, count, then type 1 and 4 bytes or
++// type 4 and 16 bytes per address): the first address, or why there is none.
++static Expected<String, String> ldsRelayLookup(uint16_t relay, const String& name)
++{
++    if (!name.containsOnlyASCII() || name.isEmpty() || name.length() > 255)
++        return makeUnexpected(makeString("LDS relay: cannot resolve "_s, name));
++    auto ascii = name.ascii();
++    GUniqueOutPtr<GError> error;
++    auto socket = adoptGRef(g_socket_new(G_SOCKET_FAMILY_IPV4, G_SOCKET_TYPE_DATAGRAM, G_SOCKET_PROTOCOL_UDP, &error.outPtr()));
++    if (!socket)
++        return makeUnexpected(makeString("LDS relay: "_s, String::fromUTF8(error->message)));
++    g_socket_set_timeout(socket.get(), 10);
++    auto loopback = adoptGRef(g_inet_address_new_loopback(G_SOCKET_FAMILY_IPV4));
++    auto target = adoptGRef(g_inet_socket_address_new(loopback.get(), relay));
++    Vector<uint8_t> request { 0, 0, 0xfe, 3, static_cast<uint8_t>(ascii.length()) };
++    request.append(byteCast<uint8_t>(ascii.span()));
++    if (g_socket_send_to(socket.get(), target.get(), reinterpret_cast<const char*>(request.span().data()), request.size(), nullptr, &error.outPtr()) < 0)
++        return makeUnexpected(makeString("LDS relay: "_s, String::fromUTF8(error->message)));
++    std::array<uint8_t, 512> reply;
++    auto received = g_socket_receive(socket.get(), reinterpret_cast<char*>(reply.data()), reply.size(), nullptr, &error.outPtr());
++    if (received < 4 || reply[0] || reply[1] || reply[2] != 0xfe)
++        return makeUnexpected(makeString("LDS relay: no answer for "_s, name));
++    for (size_t i = 0, p = 4; i < reply[3] && p < static_cast<size_t>(received); i++) {
++        size_t length = reply[p] == 1 ? 4 : reply[p] == 4 ? 16 : 0;
++        if (!length || p + 1 + length > static_cast<size_t>(received))
++            break;
++        auto address = adoptGRef(g_inet_address_new_from_bytes(reply.data() + p + 1, length == 4 ? G_SOCKET_FAMILY_IPV4 : G_SOCKET_FAMILY_IPV6));
++        GUniquePtr<char> text(g_inet_address_to_string(address.get()));
++        return String::fromUTF8(text.get());
++    }
++    return makeUnexpected(makeString("Unable to resolve address through the profile network: "_s, name));
++}
++
++// One UDP socket on loopback, its address as the agent knows it (the placeholder host); none without a valid relay port.
++static String ldsAddRelaySocket(RiceSockets* sockets, Vector<GUniquePtr<RiceAddress>>& udpAddresses)
++{
++    auto relay = ldsRelayPort();
++    if (!relay || !*relay)
++        return { };
++    GUniquePtr<RiceAddress> loopback(rice_address_new_from_string("127.0.0.1:0"));
++    auto socket = loopback ? rice_udp_socket_new(loopback.get()) : nullptr;
++    if (!socket)
++        return { };
++    GUniquePtr<RiceAddress> localAddress(rice_udp_socket_local_addr(socket));
++    auto address = ldsWithHost(ldsPlaceholderHost, riceAddressToString(localAddress.get()));
++    udpAddresses.append(WTF::move(localAddress));
++    rice_sockets_add_udp(sockets, socket);
++    return address;
++}
++
+ struct RecvSource {
+     GSource source;
+     Atomic<bool> needsDispatch;
+@@ -215,6 +353,22 @@
+ 
+ void RiceBackend::resolveAddress(const String& address, CompletionHandler<void(Expected<String, WebCore::ExceptionData>&&)>&& completionHandler)
+ {
++    if (auto relay = ldsRelayPort()) {
++        if (adoptGRef(g_inet_address_new_from_string(address.utf8().data()))) {
++            completionHandler(String(address));
++            return;
++        }
++        Thread::create("LDS ICE resolver"_s, [relay = *relay, address = address.isolatedCopy(), completionHandler = WTF::move(completionHandler)] mutable {
++            auto result = ldsRelayLookup(relay, address);
++            callOnMainRunLoop([result = crossThreadCopy(WTF::move(result)), completionHandler = WTF::move(completionHandler)] mutable {
++                if (result)
++                    completionHandler(WTF::move(*result));
++                else
++                    completionHandler(makeUnexpected(ExceptionData { ExceptionCode::NetworkError, WTF::move(result.error()) }));
++            });
++        })->detach();
++        return;
++    }
+     auto data = createResolveAddressData();
+     data->resolver = adoptGRef(g_resolver_get_default());
+     data->address = address;
+@@ -252,6 +406,18 @@
+ 
+ void RiceBackend::resolveAddressSync(const String& address, CompletionHandler<void(Expected<String, WebCore::ExceptionData>&&)>&& completionHandler)
+ {
++    if (auto relay = ldsRelayPort()) { // LDS: STUN and TURN names (2.54 resolves them here) through the relay
++        if (adoptGRef(g_inet_address_new_from_string(address.utf8().data()))) {
++            completionHandler(String(address));
++            return;
++        }
++        auto result = ldsRelayLookup(*relay, address);
++        if (result)
++            completionHandler(WTF::move(*result));
++        else
++            completionHandler(makeUnexpected(ExceptionData { ExceptionCode::NetworkError, WTF::move(result.error()) }));
++        return;
++    }
+     auto resolver = adoptGRef(g_resolver_get_default());
+     GUniqueOutPtr<GError> error;
+     GList* addresses = g_resolver_lookup_by_name(resolver.get(), address.utf8().data(), nullptr, &error.outPtr());
+@@ -273,8 +439,11 @@
+     if (!sockets) [[unlikely]]
+         return;
+ 
+-    const auto riceFrom = ensureRiceAddressFromCache(from);
+-    const auto riceTo = ensureRiceAddressFromCache(to);
++    auto relay = ldsRelayPort();
++    if (relay && (protocol != RTCIceProtocol::Udp || !*relay))
++        return; // LDS: no ICE-TCP through the relay, and nothing at all with an invalid relay port
++    const auto riceFrom = ensureRiceAddressFromCache(relay ? ldsWithHost("127.0.0.1"_s, from) : from); // LDS: the placeholder base's socket
++    const auto riceTo = ensureRiceAddressFromCache(relay ? makeString("127.0.0.1:"_s, *relay) : to);
+ 
+     RiceTransportType transport;
+     switch (protocol) {
+@@ -291,7 +460,14 @@
+         return;
+ 
+     auto buffer = sharedMemory->createSharedBuffer(sharedMemory->size());
+-    auto result = rice_sockets_send(sockets.get(), transport, riceFrom, riceTo, buffer->span().data(), buffer->size());
++    auto data = buffer->span();
++    Vector<uint8_t> framed;
++    if (relay) {
++        if (!riceFrom || !ldsFrame(to, data, framed))
++            return;
++        data = framed.span();
++    }
++    auto result = rice_sockets_send(sockets.get(), transport, riceFrom, riceTo, data.data(), data.size());
+     if (result != RICE_ERROR_SUCCESS)
+         g_printerr("Failed to send data, error code: %d\n", static_cast<uint32_t>(result));
+ }
+@@ -351,8 +527,13 @@
+ 
+     Vector<GUniquePtr<RiceAddress>> udpAddresses;
+ 
++    // LDS: the relay's sockets (ICE, TURN) instead of the interfaces
++    if (auto address = ldsAddRelaySocket(sockets.get(), udpAddresses); !address.isEmpty())
++        gatheredAddresses.add({ address, RTCIceProtocol::Udp }, emptyString());
++    if (auto address = ldsAddRelaySocket(sockets.get(), udpAddresses); !address.isEmpty())
++        turnAddresses.append({ address, RTCIceProtocol::Udp });
+     size_t totalInterfaces = 0;
+-    auto interfaces = rice_interfaces(&totalInterfaces);
++    auto interfaces = ldsRelayPort() ? nullptr : rice_interfaces(&totalInterfaces);
+     std::span<RiceAddress*> interfaceAddresses = WTF::unsafeMakeSpan(interfaces, totalInterfaces);
+ 
+     // FIXME: Handle minRtpPort and maxRtpPort. https://bugs.webkit.org/show_bug.cgi?id=312255
+@@ -415,7 +596,8 @@
+         m_tcpListeners.append(WTF::move(tcpListener));
+     }
+ 
+-    rice_addresses_free(interfaces, totalInterfaces);
++    if (interfaces)
++        rice_addresses_free(interfaces, totalInterfaces);
+ 
+     auto source = recvSourceNew();
+     auto recvData = createRecvSourceData();
+@@ -442,8 +624,15 @@
+         case RICE_IO_RECV_DATA: {
+             auto from = riceAddressToString(recv.data.from);
+             auto to = riceAddressToString(recv.data.to);
++            auto payload = std::span<const uint8_t> { data }.first(recv.data.len);
++            if (auto relay = ldsRelayPort()) {
++                // LDS: only the relay talks to these sockets, and its datagrams name their sender in the header
++                if (!ldsUnframe(recv.data.from, *relay, payload, from))
++                    break;
++                to = ldsWithHost(ldsPlaceholderHost, to);
++            }
+             auto protocol = toRTCIceProtocol(recv.data.transport);
+-            auto handle = SharedMemoryHandle::createCopy(std::span { data }.first(recv.data.len), SharedMemoryProtection::ReadOnly);
++            auto handle = SharedMemoryHandle::createCopy(payload, SharedMemoryProtection::ReadOnly);
+             if (!handle) [[unlikely]]
+                 break;
+             backend->notifyIncomingData(sourceData->streamId, protocol, WTF::move(from), WTF::move(to), WTF::move(*handle));
+@@ -493,6 +682,8 @@
+ 
+     if (protocol == WebCore::RTCIceProtocol::Udp)
+         return;
++    if (ldsRelayPort())
++        return; // LDS: no ICE-TCP through the relay (2.54 connects ICE-TCP's active sockets here)
+ 
+     GUniquePtr<RiceAddress> remoteAddress(riceAddressFromString(to));
+ 
+--- a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerIceAgent.cpp
++++ b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerIceAgent.cpp
+@@ -41,6 +41,7 @@
+ #include <wtf/TZoneMalloc.h>
+ #include <wtf/URL.h>
+ #include <wtf/URLHash.h>
++#include <wtf/UUID.h>
+ #include <wtf/glib/GMallocString.h>
+ #include <wtf/glib/GThreadSafeWeakPtr.h>
+ #include <wtf/glib/WTFGType.h>
+@@ -113,6 +114,7 @@
+ 
+     GRefPtr<GSource> recvSource;
+     bool forceRelay { false };
++    String ldsMdnsName;
+ } WebKitGstIceAgentPrivate;
+ 
+ typedef struct _WebKitGstIceAgent {
+@@ -127,6 +129,38 @@
+ GST_DEBUG_CATEGORY(webkit_webrtc_rice_debug);
+ #define GST_CAT_DEFAULT webkit_webrtc_rice_debug
+ 
++// LDS (native/webkit 0009): with ICE through the LDS relay (LDS_WEBRTC_UDP_RELAY, read by the network process), a page
++// gets host candidates as Safari gives them without capture permission, under an mDNS name (one per agent), and the
++// other candidates without their base (raddr 0.0.0.0 rport 0, as libwebrtc hides an obfuscated host). The agent's own
++// candidates keep their placeholder base.
++static bool ldsObfuscatesCandidates()
++{
++    static bool enabled = [] {
++        const char* value = g_getenv("LDS_WEBRTC_UDP_RELAY");
++        return value && *value;
++    }();
++    return enabled;
++}
++
++static String ldsCandidateForPage(String& mdnsName, const String& candidate)
++{
++    auto tokens = candidate.split(' ');
++    if (tokens.size() < 8 || tokens[6] != "typ"_s)
++        return candidate;
++    if (tokens[7] == "host"_s) {
++        if (mdnsName.isEmpty())
++            mdnsName = makeString(createVersion4UUIDString(), ".local"_s);
++        tokens[4] = mdnsName;
++    }
++    for (size_t i = 8; i + 1 < tokens.size(); i++) {
++        if (tokens[i] == "raddr"_s)
++            tokens[i + 1] = "0.0.0.0"_s;
++        else if (tokens[i] == "rport"_s)
++            tokens[i + 1] = "0"_s;
++    }
++    return makeStringByJoining(tokens.span(), " "_s);
++}
++
+ WEBKIT_DEFINE_TYPE_WITH_CODE(WebKitGstIceAgent, webkit_gst_webrtc_ice_backend, GST_TYPE_WEBRTC_ICE, GST_DEBUG_CATEGORY_INIT(webkit_webrtc_rice_debug, "webkitwebrtcrice", 0, "WebRTC Rice ICE backend"))
+ 
+ using namespace WebCore;
+@@ -918,6 +952,8 @@
+         GST_DEBUG_OBJECT(agent, "Notifying candidate %s", sdp.utf8());
+         ASSERT(startsWith(sdp.span(), "a="_s));
+         String strippedSdp(sdp.span().subspan(2));
++        if (ldsObfuscatesCandidates())
++            strippedSdp = ldsCandidateForPage(priv->ldsMdnsName, strippedSdp);
+         priv->onCandidate(GST_WEBRTC_ICE(agent), streamId, strippedSdp.utf8().data(), priv->onCandidateData);
+         webkitGstWebRTCIceStreamAddLocalGatheredCandidate(stream, candidate.gathered);
+     });

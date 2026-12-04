@@ -1,0 +1,318 @@
+LDS-Features: camera_formats
+--- a/lds/file_cameras_unittest.cc
++++ b/lds/file_cameras_unittest.cc
+@@ -34,6 +34,28 @@
+   }
+ }
+ 
++TEST(LdsFileCamerasTest, TheDevicesModes) {  // patch 0067: a MacBook Air camera's, the capture's
++  const auto mac = LdsParseFileCameras(B64(
++      R"([{"file": "/c.mjpeg", "name": "Камера MacBook Air", "model": "0000:0001",)"
++      R"( "formats": [[1280, 720, 30], [640, 480, 30], [1920, 1080, 30], [1760, 1328, 30.0]]},)"
++      R"( {"file": "/c.mjpeg", "name": "camera 3, facing front", "formats": [[640, 480, 60]]}])"));
++  ASSERT_TRUE(mac);
++  ASSERT_EQ((*mac)[0].formats.size(), 4u);
++  EXPECT_EQ((*mac)[0].formats[3].width, 1760);
++  EXPECT_EQ((*mac)[0].formats[3].height, 1328);
++  EXPECT_FLOAT_EQ((*mac)[1].formats[0].fps, 60.0f);
++  EXPECT_TRUE(LdsParseFileCameras(B64(R"([{"file": "/c.mjpeg", "name": "c"}])")).value()[0].formats.empty());
++  for (std::string_view json : std::initializer_list<std::string_view>{
++           R"([{"file": "/c.mjpeg", "name": "c", "formats": []}])",
++           R"([{"file": "/c.mjpeg", "name": "c", "formats": [[640, 480]]}])",
++           R"([{"file": "/c.mjpeg", "name": "c", "formats": [[641, 480, 30]]}])",
++           R"([{"file": "/c.mjpeg", "name": "c", "formats": [[640, 480, 0]]}])",
++           R"([{"file": "/c.mjpeg", "name": "c", "formats": [[9000, 480, 30]]}])",
++           R"([{"file": "/c.mjpeg", "name": "c", "formats": [["640", 480, 30]]}])"}) {
++    EXPECT_FALSE(LdsParseFileCameras(B64(json))) << json;
++  }
++}
++
+ TEST(LdsFileCamerasTest, MalformedValuesStopTheStart) {
+   std::string seventeen = "[";
+   for (int i = 0; i < 17; ++i) {
+--- a/media/capture/video/create_video_capture_device_factory.cc
++++ b/media/capture/video/create_video_capture_device_factory.cc
+@@ -16,6 +16,7 @@
+ #if !BUILDFLAG(IS_ANDROID)
+ #include "base/files/file_path.h"
+ #include "base/logging.h"
++#include "base/strings/string_number_conversions.h"
+ #include "base/threading/scoped_blocking_call.h"
+ #include "media/capture/video/file_video_capture_device.h"
+ #include "media/capture/video/file_video_capture_device_factory.h"
+@@ -77,10 +78,11 @@
+   VideoCaptureErrorOrDevice CreateDevice(
+       const VideoCaptureDeviceDescriptor& descriptor) override {
+     base::ScopedBlockingCall blocking(FROM_HERE, base::BlockingType::MAY_BLOCK);
+-    for (const LdsFileCamera& cam : cameras_) {
+-      if (cam.file == descriptor.device_id) {
+-        return VideoCaptureErrorOrDevice(
+-            std::make_unique<FileVideoCaptureDevice>(base::FilePath::FromUTF8Unsafe(cam.file)));
++    for (size_t i = 0; i < cameras_.size(); ++i) {
++      const LdsFileCamera& cam = cameras_[i];
++      if (DeviceId(i) == descriptor.device_id) {
++        return VideoCaptureErrorOrDevice(std::make_unique<FileVideoCaptureDevice>(
++            base::FilePath::FromUTF8Unsafe(cam.file), Formats(cam)));
+       }
+     }
+     return VideoCaptureErrorOrDevice(
+@@ -90,7 +92,8 @@
+   void GetDevicesInfo(GetDevicesInfoCallback callback) override {
+     base::ScopedBlockingCall blocking(FROM_HERE, base::BlockingType::MAY_BLOCK);
+     std::vector<VideoCaptureDeviceInfo> out;
+-    for (const LdsFileCamera& cam : cameras_) {
++    for (size_t i = 0; i < cameras_.size(); ++i) {
++      const LdsFileCamera& cam = cameras_[i];
+       VideoCaptureFormat format;
+       if (!FileVideoCaptureDevice::GetVideoCaptureFormat(
+               base::FilePath::FromUTF8Unsafe(cam.file), &format)) {
+@@ -102,7 +105,7 @@
+           : cam.facing == LdsFileCamera::Facing::kEnvironment ? MEDIA_VIDEO_FACING_ENVIRONMENT
+                                                               : MEDIA_VIDEO_FACING_NONE;
+       out.emplace_back(VideoCaptureDeviceDescriptor(
+-          cam.name, cam.file, cam.model,
++          cam.name, DeviceId(i), cam.model,
+ #if BUILDFLAG(IS_WIN)
+           VideoCaptureApi::WIN_MEDIA_FOUNDATION,
+ #elif BUILDFLAG(IS_MAC)
+@@ -114,12 +117,26 @@
+ #endif
+           VideoCaptureControlSupport(),  // no pan, tilt or zoom: a laptop's or phone's camera
+           VideoCaptureTransportType::OTHER_TRANSPORT, facing));
+-      out.back().supported_formats.push_back(format);
++      if (cam.formats.empty()) {
++        out.back().supported_formats.push_back(format);
++      } else {
++        out.back().supported_formats = Formats(cam);  // patch 0067: the device's modes
++      }
+     }
+     std::move(callback).Run(std::move(out));
+   }
+ 
+  private:
++  // Patch 0067: each camera's id is its place in the list (cameras may share a file).
++  static std::string DeviceId(size_t i) { return "lds_file_camera_" + base::NumberToString(i); }
++  static std::vector<VideoCaptureFormat> Formats(const LdsFileCamera& cam) {
++    std::vector<VideoCaptureFormat> out;
++    for (const LdsFileCamera::Format& f : cam.formats) {
++      out.emplace_back(gfx::Size(f.width, f.height), f.fps, PIXEL_FORMAT_I420);
++    }
++    return out;
++  }
++
+   const std::vector<LdsFileCamera> cameras_;
+ };
+ #endif  // !BUILDFLAG(IS_ANDROID)
+--- a/media/capture/video/file_video_capture_device.cc
++++ b/media/capture/video/file_video_capture_device.cc
+@@ -7,6 +7,7 @@
+ #include <stddef.h>
+ 
+ #include <algorithm>
++#include <cmath>
+ #include <cstdint>
+ #include <memory>
+ #include <optional>
+@@ -346,7 +347,9 @@
+ 
+   *final_pixel_format = capture_format_.pixel_format;
+ 
+-  const gfx::Size& frame_size = capture_format_.frame_size;
++  // LDS (patch 0067): a started format of another size than the file's decodes at the file's size
++  const gfx::Size& frame_size =
++      lds_file_size_.IsEmpty() ? capture_format_.frame_size : lds_file_size_;
+   uint32_t fourcc;
+   base::HeapArray<uint8_t> jpeg_to_i420_buffer_;
+   switch (capture_format_.pixel_format) {
+@@ -395,16 +398,29 @@
+       return {};
+   }
+ 
+-  // Crop zoomed region.
+-  const int crop_width = (zoom_max_levels_ - zoom_) * aspect_ratio_numerator_;
++  // Crop zoomed region. LDS (patch 0067): of a started format's aspect, the frame's centre (the
++  // file camera has no pan, tilt or zoom).
++  const gfx::Size& out_size = capture_format_.frame_size;
++  const bool lds = !lds_file_size_.IsEmpty();
++  const int64_t out_w = out_size.width(), out_h = out_size.height();
++  const bool lds_wider = lds && out_w * frame_size.height() > out_h * frame_size.width();
++  const int crop_width =
++      !lds ? (zoom_max_levels_ - zoom_) * aspect_ratio_numerator_
++      : lds_wider ? frame_size.width()
++                  : static_cast<int>(frame_size.height() * out_w / out_h) & ~1;
+   const int crop_height =
+-      (zoom_max_levels_ - zoom_) * aspect_ratio_denominator_;
++      !lds ? (zoom_max_levels_ - zoom_) * aspect_ratio_denominator_
++      : lds_wider ? static_cast<int>(frame_size.width() * out_h / out_w) & ~1
++                  : frame_size.height();
+   const gfx::Size crop_size(crop_width, crop_height);
+   const int crop_x =
+-      std::min(pan_ * aspect_ratio_numerator_, frame_size.width() - crop_width);
++      lds ? ((frame_size.width() - crop_width) / 2) & ~1
++          : std::min(pan_ * aspect_ratio_numerator_,
++                     frame_size.width() - crop_width);
+   const int crop_y =
+-      std::min((zoom_max_levels_ - 1 - tilt_) * aspect_ratio_denominator_,
+-               frame_size.height() - crop_height);
++      lds ? ((frame_size.height() - crop_height) / 2) & ~1
++          : std::min((zoom_max_levels_ - 1 - tilt_) * aspect_ratio_denominator_,
++                     frame_size.height() - crop_height);
+   const size_t crop_buffer_size =
+       VideoFrame::AllocationSize(PIXEL_FORMAT_I420, crop_size);
+   std::vector<uint8_t> crop_frame(crop_buffer_size);
+@@ -432,12 +448,12 @@
+     return {};
+   }
+ 
+-  if (crop_size == frame_size) {
++  if (crop_size == out_size) {
+     return crop_frame;
+   }
+ 
+-  // Scale cropped region to original size.
+-  const auto& scale_size = frame_size;
++  // Scale cropped region to original size (LDS, patch 0067: the started format's).
++  const auto& scale_size = out_size;
+   const size_t scale_buffer_size =
+       VideoFrame::AllocationSize(PIXEL_FORMAT_I420, scale_size);
+   std::vector<uint8_t> scale_frame(scale_buffer_size);
+@@ -471,6 +487,13 @@
+ FileVideoCaptureDevice::FileVideoCaptureDevice(const base::FilePath& file_path)
+     : capture_thread_("CaptureThread"), file_path_(file_path) {}
+ 
++FileVideoCaptureDevice::FileVideoCaptureDevice(
++    const base::FilePath& file_path,
++    std::vector<VideoCaptureFormat> formats)
++    : capture_thread_("CaptureThread"),
++      file_path_(file_path),
++      lds_formats_(std::move(formats)) {}
++
+ FileVideoCaptureDevice::~FileVideoCaptureDevice() {
+   DCHECK(thread_checker_.CalledOnValidThread());
+   // Check if the thread is running.
+@@ -640,6 +663,21 @@
+   pan_ = 0;
+   tilt_ = zoom_max_levels_ - 1;
+ 
++  if (!lds_formats_.empty()) {  // LDS (patch 0067): the offered format asked for, else the first
++    const VideoCaptureFormat* chosen = &lds_formats_.front();
++    for (const VideoCaptureFormat& f : lds_formats_) {
++      if (f.frame_size == params.requested_format.frame_size &&
++          (chosen->frame_size != f.frame_size ||
++           std::abs(f.frame_rate - params.requested_format.frame_rate) <
++               std::abs(chosen->frame_rate - params.requested_format.frame_rate))) {
++        chosen = &f;
++      }
++    }
++    lds_file_size_ = capture_format_.frame_size;
++    capture_format_.frame_size = chosen->frame_size;
++    capture_format_.frame_rate = chosen->frame_rate;
++  }
++
+   DVLOG(1) << "Opened video file " << capture_format_.frame_size.ToString()
+            << ", fps: " << capture_format_.frame_rate;
+   client_->OnStarted();
+@@ -652,6 +690,7 @@
+ void FileVideoCaptureDevice::OnStopAndDeAllocate() {
+   DCHECK(capture_thread_.task_runner()->BelongsToCurrentThread());
+   file_parser_.reset();
++  lds_file_size_ = gfx::Size();  // the next start parses the file again
+   client_.reset();
+   next_frame_time_ = base::TimeTicks();
+ }
+--- a/media/capture/video/file_video_capture_device.h
++++ b/media/capture/video/file_video_capture_device.h
+@@ -8,6 +8,7 @@
+ #include <stdint.h>
+ 
+ #include <memory>
++#include <vector>
+ 
+ #include "base/containers/queue.h"
+ #include "base/files/file.h"
+@@ -44,6 +45,11 @@
+   // Constructor of the class, with a fully qualified file path as input, which
+   // represents the Y4M or MJPEG file to stream repeatedly.
+   explicit FileVideoCaptureDevice(const base::FilePath& file_path);
++  // LDS (patch 0067, --lds-file-cameras "formats"): the device offers |formats| (a captured camera's modes)
++  // and gives each started one its size and rate: the file's frames centre-cropped to its aspect and
++  // scaled (as CropPTZRegion scales), at its frame rate. Empty: the file's own format, as above.
++  FileVideoCaptureDevice(const base::FilePath& file_path,
++                         std::vector<VideoCaptureFormat> formats);
+ 
+   FileVideoCaptureDevice(const FileVideoCaptureDevice&) = delete;
+   FileVideoCaptureDevice& operator=(const FileVideoCaptureDevice&) = delete;
+@@ -95,6 +101,10 @@
+   const base::FilePath file_path_;
+   std::unique_ptr<VideoFileParser> file_parser_;
+   VideoCaptureFormat capture_format_;
++  // LDS (patch 0067): the formats offered, and the file's own frame size once one of them started
++  // (capture_format_ then has the started format's size and rate); empty: the file's format.
++  const std::vector<VideoCaptureFormat> lds_formats_;
++  gfx::Size lds_file_size_;
+ 
+   // The max zoom-able integer level that can be zoomed-in with respect to
+   // aspect ratio of original file.
+--- a/media/capture/video/lds_file_cameras.h
++++ b/media/capture/video/lds_file_cameras.h
+@@ -5,6 +5,9 @@
+ // with the device's own label and facing:
+ //   [{"file": "/abs/cam.mjpeg", "name": "FaceTime HD Camera", "model": "05ac:8514",
+ //     "facing": "user"}, ...]
++// Patch 0067 (feature camera_formats): "formats": [[width, height, fps], ...] (1..32), the modes the
++// device's camera offers (the capture's), each started one given that size and rate from the file;
++// each camera's device id is its index, so several cameras can play one file.
+ // The page's label is the name, and " (model)" when there is a model (GetNameAndModel). The list
+ // replaces the machine's cameras, so a profile never sees this machine's webcam; [] or an empty
+ // value: a profile without a camera. Cross-platform (Linux, Windows, macOS): no V4L2, no root, and
+@@ -27,10 +30,16 @@
+ 
+ struct LdsFileCamera {
+   enum class Facing { kNone, kUser, kEnvironment };
++  struct Format {
++    int width;
++    int height;
++    float fps;
++  };
+   std::string file;
+   std::string name;
+   std::string model;
+   Facing facing = Facing::kNone;
++  std::vector<Format> formats;  // patch 0067; empty: the file's own format
+ };
+ 
+ // The cameras of --lds-file-cameras, or nullopt when the value is malformed.
+@@ -53,7 +62,8 @@
+     const std::string* name = d ? d->FindString("name") : nullptr;
+     const std::string* model = d ? d->FindString("model") : nullptr;
+     const std::string* facing = d ? d->FindString("facing") : nullptr;
+-    if (!file || !name || d->size() != 2u + !!model + !!facing) {
++    const base::ListValue* formats = d ? d->FindList("formats") : nullptr;
++    if (!file || !name || d->size() != 2u + !!model + !!facing + !!formats) {
+       return std::nullopt;
+     }
+     const std::string lower = base::ToLowerASCII(*file);
+@@ -71,6 +81,23 @@
+     } else if (facing && !facing->empty()) {
+       return std::nullopt;
+     }
++    if (formats && (formats->empty() || formats->size() > 32)) {
++      return std::nullopt;
++    }
++    for (size_t i = 0; formats && i < formats->size(); ++i) {  // patch 0067
++      const base::Value& f = (*formats)[i];
++      const base::ListValue* wh = f.GetIfList();
++      if (!wh || wh->size() != 3u || !(*wh)[0].is_int() || !(*wh)[1].is_int() ||
++          !((*wh)[2].is_int() || (*wh)[2].is_double())) {
++        return std::nullopt;
++      }
++      const int w = (*wh)[0].GetInt(), h = (*wh)[1].GetInt();
++      const double fps = (*wh)[2].GetDouble();
++      if (w < 2 || h < 2 || w > 8192 || h > 8192 || w % 2 || h % 2 || !(fps >= 1 && fps <= 120)) {
++        return std::nullopt;
++      }
++      cam.formats.push_back({w, h, static_cast<float>(fps)});
++    }
+     out.push_back(std::move(cam));
+   }
+   return out;

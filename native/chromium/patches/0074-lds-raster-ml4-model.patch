@@ -1,0 +1,646 @@
+LDS-Features: raster_ml4_model
+--- a/skia/BUILD.gn
++++ b/skia/BUILD.gn
+@@ -1103,6 +1103,24 @@
+   }
+ }
+ 
++# Local Device Studio (native/chromium, patch 0074): --lds-raster-arch=x64-ml4 on a CPU without
++# AVX-512: Skia's AVX-512 raster pipeline compiled for x86-64-v3 with a bit-exact model of the
++# instructions it calls (src/opts/lds_ml4/SkOpts_lds_ml4.h).
++if (current_cpu == "x64") {
++  skia_source_set("skia_opts_lds_ml4") {
++    sources = [ "//third_party/skia/src/opts/lds_ml4/SkRasterPipeline_lds_ml4.cpp" ]
++    cflags = [
++      "-mavx2",  # skia_opts_ml3's: the model's code is x86-64-v3
++      "-mbmi",
++      "-mbmi2",
++      "-mf16c",
++      "-mfma",
++      "-Wno-psabi",  # 512-bit vectors passed between the model's own stages without AVX-512
++    ]
++    visibility = [ ":skia_opts" ]
++  }
++}
++
+ # Local Device Studio (native/chromium, patch 0032): --lds-libm=bionic. The process's sin, cos and
+ # sincos, bionic's FreeBSD code unchanged (src/opts/lds_a64/libm), compiled as bionic does: no
+ # builtins, no FP contraction (Chromium's default).
+@@ -1221,6 +1239,7 @@
+       deps += [
+         ":skia_lds_libm",  # patch 0032
+         ":skia_opts_lds_a64",  # patch 0031
++        ":skia_opts_lds_ml4",  # patch 0074
+       ]
+     }
+     deps += [ "//third_party/lds_x86_estimates" ]  # patch 0071
+--- a/third_party/skia/src/opts/lds_a64/SkRasterPipeline_lds_a64.cpp
++++ b/third_party/skia/src/opts/lds_a64/SkRasterPipeline_lds_a64.cpp
+@@ -5,7 +5,8 @@
+ //            SkSwizzler compiled from their NEON code with lds_a64/arm_neon.h: an arm64 device's
+ //            arithmetic on any x86-64 CPU;
+ //   x64-ml3  the x86-64-v3 (AVX2, FMA) raster pipeline, also on an AVX-512 CPU;
+-//   x64-ml4  the x86-64-v4 (AVX-512) raster pipeline; the CPU must have it.
++//   x64-ml4  the x86-64-v4 (AVX-512) raster pipeline: the instructions where the CPU has them, else
++//            their model on an x86-64-v3 CPU (patch 0074, src/opts/lds_ml4), which draws the same.
+ 
+ #include "src/opts/lds_a64/SkLdsRasterArch.h"
+ 
+@@ -17,6 +18,7 @@
+ namespace SkOpts {
+ void Init_ml3();
+ void Init_ml4();
++void Init_RasterPipeline_lds_ml4();  // patch 0074
+ void Init_BlitRow_lds_a64();
+ void Init_BlitMask_lds_a64();
+ void Init_BitmapProcState_lds_a64();
+@@ -47,11 +49,9 @@
+     if (arch == "x64-ml3") {
+         return SkCpu::Supports(SkX64::ML3);
+     }
+-#if defined(SK_ENABLE_AVX512_OPTS) && !defined(SK_DISABLE_AVX512_OPTS)
+-    if (arch == "x64-ml4") {
+-        return SkCpu::Supports(SkX64::ML4);
++    if (arch == "x64-ml4") {  // the instructions, or their model on x86-64-v3 (patch 0074)
++        return SkCpu::Supports(SkX64::ML3);
+     }
+-#endif
+     return false;
+ }
+ 
+@@ -69,8 +69,12 @@
+         Init_ml3();
+     } else {
+ #if defined(SK_ENABLE_AVX512_OPTS) && !defined(SK_DISABLE_AVX512_OPTS)
+-        Init_ml4();
++        if (SkCpu::Supports(SkX64::ML4)) {
++            Init_ml4();
++            return true;
++        }
+ #endif
++        Init_RasterPipeline_lds_ml4();  // no AVX-512 here: the model, bit for bit the same
+     }
+     return true;
+ }
+--- /dev/null
++++ b/third_party/skia/src/opts/lds_ml4/SkOpts_lds_ml4.h
+@@ -0,0 +1,436 @@
++// Local Device Studio (native/chromium, patch 0074): compiles Skia's AVX-512 (x86-64-v4, SkX64::ML4) raster pipeline
++// for a CPU without AVX-512, so --lds-raster-arch=x64-ml4 draws on any x86-64-v3 CPU (AVX2, FMA) what an AVX-512
++// computer's Chrome draws. Include this, then src/opts/SkRasterPipeline_opts.h: its SKRP_CPU_ML4 code is compiled
++// into namespace lds_ml4 with every AVX-512 intrinsic it calls replaced by a model of the instruction on AVX2.
++//
++// Each model returns, bit for bit, what the AVX-512 instruction returns (MXCSR as Chrome leaves it: round to nearest,
++// no DAZ or FTZ): the 512-bit arithmetic is two 256-bit halves of the same instruction (IEEE: the same results, also
++// for NaNs and zeros; FMA fused), the rest lane by lane. VRCP14PS and VRSQRT14PS are Intel's reference
++// approximation (piecewise linear over 64 and 2x32 intervals of the input fraction; the coefficients, fitted here to
++// the output of an AVX-512 CPU over all 2^23 fractions, are those of Intel's reference code), which Intel's and AMD's
++// AVX-512 CPUs both return. The generic vector code around them is the compiler's for 16 lanes either way, but for
++// one difference the compiler's lowering shows: a float to uint32 conversion is VCVTTPS2UDQ with AVX-512 (4294967295
++// for NaN and out of range), so that conversion is that instruction's here too (ConvertVector below).
++// native/chromium/tests/ml4_model checks the stages and both estimates against an AVX-512 CPU.
++
++#ifndef SkOpts_lds_ml4_DEFINED
++#define SkOpts_lds_ml4_DEFINED
++
++#include "include/core/SkSpan.h"
++#include "include/core/SkTypes.h"
++#include "include/private/SkFeatures.h"
++#include "include/private/SkMalloc.h"
++#include "include/private/SkTemplates.h"
++#include "modules/skcms/skcms.h"
++#include "src/core/SkColorData.h"
++#include "src/core/SkMSAN.h"
++#include "src/core/SkOpts.h"
++#include "src/core/SkRasterPipeline.h"
++#include "src/core/SkRasterPipelineContextUtils.h"
++#include "src/core/SkUtils.h"
++#include "src/core/SkVx.h"
++#include "src/shaders/SkPerlinNoiseShaderType.h"
++#include "src/sksl/tracing/SkSLTraceHook.h"
++
++#include <cstdint>
++#include <cstring>
++#include <type_traits>
++
++#include <immintrin.h>
++
++#if !defined(SK_CPU_X86) || defined(__AVX512F__)
++#error "the x64-ml4 model is for x86-64-v3 code; an AVX-512 build runs the instructions themselves"
++#endif
++
++// The 512-bit types, where the compiler's headers leave them out without AVX-512 (clang-cl's immintrin.h)
++#if !defined(__AVX512FINTRIN_H)
++typedef float __m512 __attribute__((__vector_size__(64), __aligned__(64)));
++typedef double __m512d __attribute__((__vector_size__(64), __aligned__(64)));
++typedef long long __m512i __attribute__((__vector_size__(64), __aligned__(64)));
++typedef unsigned short __mmask16;
++typedef unsigned char __mmask8;
++#endif
++
++namespace lds_ml4 {
++
++#define LDS_ML4 static inline __attribute__((always_inline))
++
++template <typename H, typename W>
++LDS_ML4 H Lo(W v) {
++    H h;
++    std::memcpy(&h, &v, sizeof(h));
++    return h;
++}
++template <typename H, typename W>
++LDS_ML4 H Hi(W v) {
++    H h;
++    std::memcpy(&h, reinterpret_cast<const char*>(&v) + sizeof(h), sizeof(h));
++    return h;
++}
++template <typename W, typename H>
++LDS_ML4 W Join(H lo, H hi) {
++    static_assert(2 * sizeof(H) == sizeof(W));
++    W w;
++    std::memcpy(&w, &lo, sizeof(lo));
++    std::memcpy(reinterpret_cast<char*>(&w) + sizeof(lo), &hi, sizeof(hi));
++    return w;
++}
++template <typename T, typename V>
++LDS_ML4 T Lane(V v, int i) {
++    T t;
++    std::memcpy(&t, reinterpret_cast<const char*>(&v) + i * sizeof(T), sizeof(T));
++    return t;
++}
++template <typename T, typename V>
++LDS_ML4 void SetLane(V* v, int i, T t) {
++    std::memcpy(reinterpret_cast<char*>(v) + i * sizeof(T), &t, sizeof(T));
++}
++
++// Two halves of one AVX2 instruction: what the 512-bit one computes lane by lane.
++#define LDS_ML4_PS1(name, op)                                                    \
++    LDS_ML4 __m512 name(__m512 a) {                                              \
++        return Join<__m512>(op(Lo<__m256>(a)), op(Hi<__m256>(a)));               \
++    }
++#define LDS_ML4_PS2(name, op)                                                    \
++    LDS_ML4 __m512 name(__m512 a, __m512 b) {                                    \
++        return Join<__m512>(op(Lo<__m256>(a), Lo<__m256>(b)), op(Hi<__m256>(a), Hi<__m256>(b))); \
++    }
++#define LDS_ML4_PS3(name, op)                                                    \
++    LDS_ML4 __m512 name(__m512 a, __m512 b, __m512 c) {                          \
++        return Join<__m512>(op(Lo<__m256>(a), Lo<__m256>(b), Lo<__m256>(c)),     \
++                            op(Hi<__m256>(a), Hi<__m256>(b), Hi<__m256>(c)));    \
++    }
++#define LDS_ML4_SI1(name, op)                                                    \
++    LDS_ML4 __m512i name(__m512i a) {                                            \
++        return Join<__m512i>(op(Lo<__m256i>(a)), op(Hi<__m256i>(a)));            \
++    }
++#define LDS_ML4_SI2(name, op)                                                    \
++    LDS_ML4 __m512i name(__m512i a, __m512i b) {                                 \
++        return Join<__m512i>(op(Lo<__m256i>(a), Lo<__m256i>(b)), op(Hi<__m256i>(a), Hi<__m256i>(b))); \
++    }
++
++LDS_ML4_PS3(fmadd_ps, _mm256_fmadd_ps)
++LDS_ML4_PS3(fnmadd_ps, _mm256_fnmadd_ps)
++LDS_ML4_PS2(min_ps, _mm256_min_ps)
++LDS_ML4_PS2(max_ps, _mm256_max_ps)
++LDS_ML4_PS2(sub_ps, _mm256_sub_ps)
++LDS_ML4_PS2(and_ps, _mm256_and_ps)
++LDS_ML4_PS1(sqrt_ps, _mm256_sqrt_ps)
++LDS_ML4_PS1(floor_ps, _mm256_floor_ps)  // VRNDSCALEPS imm 1 and VROUNDPS imm 1: the same results
++LDS_ML4_PS1(ceil_ps, _mm256_ceil_ps)
++LDS_ML4_SI1(abs_epi32, _mm256_abs_epi32)
++LDS_ML4_SI2(min_epi32, _mm256_min_epi32)
++LDS_ML4_SI2(max_epi32, _mm256_max_epi32)
++LDS_ML4_SI2(min_epu32, _mm256_min_epu32)
++LDS_ML4_SI2(max_epu32, _mm256_max_epu32)
++LDS_ML4_SI2(and_si512, _mm256_and_si256)
++
++LDS_ML4 __m512i cvtps_epi32(__m512 a) {  // round to nearest; NaN and out of range: 0x80000000, as VCVTPS2DQ
++    return Join<__m512i>(_mm256_cvtps_epi32(Lo<__m256>(a)), _mm256_cvtps_epi32(Hi<__m256>(a)));
++}
++LDS_ML4 __m512 cvtph_ps(__m256i h) {
++    return Join<__m512>(_mm256_cvtph_ps(Lo<__m128i>(h)), _mm256_cvtph_ps(Hi<__m128i>(h)));
++}
++template <int kRounding>
++LDS_ML4 __m256i cvtps_ph(__m512 a) {
++    static_assert(kRounding == _MM_FROUND_CUR_DIRECTION, "Skia converts with the current rounding only");
++    return Join<__m256i>(_mm256_cvtps_ph(Lo<__m256>(a), _MM_FROUND_CUR_DIRECTION),
++                         _mm256_cvtps_ph(Hi<__m256>(a), _MM_FROUND_CUR_DIRECTION));
++}
++LDS_ML4 __m512i srli_epi32(__m512i a, unsigned int n) {
++    return Join<__m512i>(_mm256_srli_epi32(Lo<__m256i>(a), (int)n), _mm256_srli_epi32(Hi<__m256i>(a), (int)n));
++}
++LDS_ML4 __m256i cvtepi32_epi16(__m512i a) {  // VPMOVDW: each lane truncated to its low 16 bits
++    __m256i r;
++    for (int i = 0; i < 16; i++) SetLane<uint16_t>(&r, i, static_cast<uint16_t>(Lane<uint32_t>(a, i)));
++    return r;
++}
++
++LDS_ML4 __m512 set1_ps(float f) { return __m512{f, f, f, f, f, f, f, f, f, f, f, f, f, f, f, f}; }
++LDS_ML4 __m512i set1_epi32(int x) {
++    __m512i r;
++    for (int i = 0; i < 16; i++) SetLane<int32_t>(&r, i, x);
++    return r;
++}
++LDS_ML4 __m512i setr_epi32(int e0, int e1, int e2, int e3, int e4, int e5, int e6, int e7, int e8, int e9, int e10,
++                           int e11, int e12, int e13, int e14, int e15) {
++    const int32_t e[16] = {e0, e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11, e12, e13, e14, e15};
++    __m512i r;
++    std::memcpy(&r, e, 64);
++    return r;
++}
++LDS_ML4 __m512i setr_epi64(long long e0, long long e1, long long e2, long long e3, long long e4, long long e5,
++                           long long e6, long long e7) {
++    return __m512i{e0, e1, e2, e3, e4, e5, e6, e7};
++}
++LDS_ML4 __m512 setzero() { return __m512{}; }
++
++LDS_ML4 __m512 castps128_ps512(__m128 a) {  // the upper lanes are undefined there: zero here
++    __m512 r{};
++    std::memcpy(&r, &a, 16);
++    return r;
++}
++LDS_ML4 __m512i castsi256_si512(__m256i a) { return Join<__m512i>(a, __m256i{}); }
++LDS_ML4 __m256i castsi512_si256(__m512i a) { return Lo<__m256i>(a); }
++LDS_ML4 __m256i extract_half(__m512i a, int imm) { return imm & 1 ? Hi<__m256i>(a) : Lo<__m256i>(a); }
++LDS_ML4 __m512 insertf32x4(__m512 a, __m128 b, int imm) {
++    std::memcpy(reinterpret_cast<char*>(&a) + 16 * (imm & 3), &b, 16);
++    return a;
++}
++LDS_ML4 __m512i inserti64x4(__m512i a, __m256i b, int imm) {
++    std::memcpy(reinterpret_cast<char*>(&a) + 32 * (imm & 1), &b, 32);
++    return a;
++}
++
++LDS_ML4 __m512 i32gather_ps(__m512i ix, const void* base, int scale) {
++    __m512 r;
++    for (int i = 0; i < 16; i++) {
++        float f;
++        std::memcpy(&f, static_cast<const char*>(base) + (int64_t)Lane<int32_t>(ix, i) * scale, 4);
++        SetLane<float>(&r, i, f);
++    }
++    return r;
++}
++LDS_ML4 __m512i i32gather_epi32(__m512i ix, const void* base, int scale) {
++    __m512i r;
++    for (int i = 0; i < 16; i++) {
++        uint32_t u;
++        std::memcpy(&u, static_cast<const char*>(base) + (int64_t)Lane<int32_t>(ix, i) * scale, 4);
++        SetLane<uint32_t>(&r, i, u);
++    }
++    return r;
++}
++LDS_ML4 __m512i i32gather_epi64(__m256i ix, const void* base, int scale) {
++    __m512i r;
++    for (int i = 0; i < 8; i++) {
++        uint64_t u;
++        std::memcpy(&u, static_cast<const char*>(base) + (int64_t)Lane<int32_t>(ix, i) * scale, 8);
++        SetLane<uint64_t>(&r, i, u);
++    }
++    return r;
++}
++
++LDS_ML4 __m512 mask_blend_ps(__mmask16 k, __m512 a, __m512 b) {
++    for (int i = 0; i < 16; i++) {
++        if (k >> i & 1) SetLane<float>(&a, i, Lane<float>(b, i));
++    }
++    return a;
++}
++LDS_ML4 __m512i mask_blend_epi32(__mmask16 k, __m512i a, __m512i b) {
++    for (int i = 0; i < 16; i++) {
++        if (k >> i & 1) SetLane<uint32_t>(&a, i, Lane<uint32_t>(b, i));
++    }
++    return a;
++}
++LDS_ML4 __mmask16 test_epi32_mask(__m512i a, __m512i b) {
++    unsigned k = 0;
++    for (int i = 0; i < 16; i++) k |= (Lane<uint32_t>(a, i) & Lane<uint32_t>(b, i)) != 0 ? 1u << i : 0u;
++    return static_cast<__mmask16>(k);
++}
++
++LDS_ML4 __m512 permutexvar_ps(__m512i ix, __m512 a) {
++    __m512 r;
++    for (int i = 0; i < 16; i++) SetLane<float>(&r, i, Lane<float>(a, Lane<uint32_t>(ix, i) & 15));
++    return r;
++}
++LDS_ML4 __m512i permutexvar_epi64(__m512i ix, __m512i a) {
++    __m512i r;
++    for (int i = 0; i < 8; i++) SetLane<uint64_t>(&r, i, Lane<uint64_t>(a, Lane<uint64_t>(ix, i) & 7));
++    return r;
++}
++LDS_ML4 __m512d permutexvar_pd(__m512i ix, __m512d a) {
++    __m512d r;
++    for (int i = 0; i < 8; i++) SetLane<double>(&r, i, Lane<double>(a, Lane<uint64_t>(ix, i) & 7));
++    return r;
++}
++LDS_ML4 __m512d permutex2var_pd(__m512d a, __m512i ix, __m512d b) {
++    __m512d r;
++    for (int i = 0; i < 8; i++) {
++        const uint64_t j = Lane<uint64_t>(ix, i);
++        SetLane<double>(&r, i, Lane<double>(j & 8 ? b : a, j & 7));
++    }
++    return r;
++}
++// The unpacks work within each 128-bit lane: two 256-bit unpacks are the 512-bit one.
++LDS_ML4_PS2(unpacklo_ps, _mm256_unpacklo_ps)
++LDS_ML4_PS2(unpackhi_ps, _mm256_unpackhi_ps)
++LDS_ML4 __m512d unpacklo_pd(__m512d a, __m512d b) {
++    return Join<__m512d>(_mm256_unpacklo_pd(Lo<__m256d>(a), Lo<__m256d>(b)),
++                         _mm256_unpacklo_pd(Hi<__m256d>(a), Hi<__m256d>(b)));
++}
++LDS_ML4 __m512d unpackhi_pd(__m512d a, __m512d b) {
++    return Join<__m512d>(_mm256_unpackhi_pd(Lo<__m256d>(a), Lo<__m256d>(b)),
++                         _mm256_unpackhi_pd(Hi<__m256d>(a), Hi<__m256d>(b)));
++}
++LDS_ML4 void storeu_ps(void* p, __m512 a) { std::memcpy(p, &a, 64); }
++
++// AVX-512VL's 256-bit conversions to and from uint32
++LDS_ML4 __m256d cvtepu32_pd(__m128i a) {  // exact
++    __m256d r;
++    for (int i = 0; i < 4; i++) SetLane<double>(&r, i, static_cast<double>(Lane<uint32_t>(a, i)));
++    return r;
++}
++LDS_ML4 uint32_t TruncToU32(double d) {  // VCVTTPD2UDQ: NaN and out of range give 0xFFFFFFFF
++    return d > -1.0 && d < 4294967296.0 ? static_cast<uint32_t>(d) : 0xffffffffu;
++}
++LDS_ML4 __m128i cvttpd_epu32(__m256d a) {
++    __m128i r;
++    for (int i = 0; i < 4; i++) SetLane<uint32_t>(&r, i, TruncToU32(Lane<double>(a, i)));
++    return r;
++}
++
++#include "src/opts/lds_ml4/lds_ml4_estimates.inc"  // Rcp14, Rsqrt14
++
++LDS_ML4 __m512 rcp14_ps(__m512 a) {
++    __m512 r;
++    for (int i = 0; i < 16; i++) SetLane<uint32_t>(&r, i, Rcp14(Lane<uint32_t>(a, i)));
++    return r;
++}
++LDS_ML4 __m512 rsqrt14_ps(__m512 a) {
++    __m512 r;
++    for (int i = 0; i < 16; i++) SetLane<uint32_t>(&r, i, Rsqrt14(Lane<uint32_t>(a, i)));
++    return r;
++}
++
++// __builtin_convertvector from float lanes to uint32 lanes, as the compiler emits it with AVX-512 (VCVTTPS2UDQ:
++// 0xFFFFFFFF for NaN and out of range); every other conversion is the builtin's.
++template <typename To, typename From>
++LDS_ML4 To ConvertVector(From v) {
++    using FromLane = std::remove_cvref_t<decltype(v[0])>;
++    using ToLane = std::remove_cvref_t<decltype(To{}[0])>;
++    if constexpr (std::is_same_v<FromLane, float> && std::is_same_v<ToLane, uint32_t>) {
++        constexpr int kLanes = static_cast<int>(sizeof(From) / sizeof(float));
++        To r;
++        for (int i = 0; i < kLanes; i++) {
++            const float f = v[i];
++            r[i] = f > -1.0f && f < 4294967296.0f ? static_cast<uint32_t>(f) : 0xffffffffu;
++        }
++        return r;
++    } else {
++        return __builtin_convertvector(v, To);
++    }
++}
++
++#undef LDS_ML4_PS1
++#undef LDS_ML4_PS2
++#undef LDS_ML4_PS3
++#undef LDS_ML4_SI1
++#undef LDS_ML4_SI2
++}  // namespace lds_ml4
++
++// Every AVX-512 intrinsic Skia's ML4 code calls, renamed to its model (some are macros in the compiler's headers).
++#undef _mm512_abs_epi32
++#define _mm512_abs_epi32 ::lds_ml4::abs_epi32
++#undef _mm512_and_ps
++#define _mm512_and_ps ::lds_ml4::and_ps
++#undef _mm512_and_si512
++#define _mm512_and_si512 ::lds_ml4::and_si512
++#undef _mm512_castps128_ps512
++#define _mm512_castps128_ps512 ::lds_ml4::castps128_ps512
++#undef _mm512_castsi256_si512
++#define _mm512_castsi256_si512 ::lds_ml4::castsi256_si512
++#undef _mm512_castsi512_si256
++#define _mm512_castsi512_si256 ::lds_ml4::castsi512_si256
++#undef _mm512_ceil_ps
++#define _mm512_ceil_ps ::lds_ml4::ceil_ps
++#undef _mm512_cvtepi32_epi16
++#define _mm512_cvtepi32_epi16 ::lds_ml4::cvtepi32_epi16
++#undef _mm512_cvtph_ps
++#define _mm512_cvtph_ps ::lds_ml4::cvtph_ps
++#undef _mm512_cvtps_epi32
++#define _mm512_cvtps_epi32 ::lds_ml4::cvtps_epi32
++#undef _mm512_cvtps_ph
++#define _mm512_cvtps_ph(a, r) ::lds_ml4::cvtps_ph<(r)>(a)
++#undef _mm512_extracti32x8_epi32
++#define _mm512_extracti32x8_epi32 ::lds_ml4::extract_half
++#undef _mm512_extracti64x4_epi64
++#define _mm512_extracti64x4_epi64 ::lds_ml4::extract_half
++#undef _mm512_floor_ps
++#define _mm512_floor_ps ::lds_ml4::floor_ps
++#undef _mm512_fmadd_ps
++#define _mm512_fmadd_ps ::lds_ml4::fmadd_ps
++#undef _mm512_fnmadd_ps
++#define _mm512_fnmadd_ps ::lds_ml4::fnmadd_ps
++#undef _mm512_i32gather_epi32
++#define _mm512_i32gather_epi32 ::lds_ml4::i32gather_epi32
++#undef _mm512_i32gather_epi64
++#define _mm512_i32gather_epi64 ::lds_ml4::i32gather_epi64
++#undef _mm512_i32gather_ps
++#define _mm512_i32gather_ps ::lds_ml4::i32gather_ps
++#undef _mm512_insertf32x4
++#define _mm512_insertf32x4 ::lds_ml4::insertf32x4
++#undef _mm512_inserti64x4
++#define _mm512_inserti64x4 ::lds_ml4::inserti64x4
++#undef _mm512_mask_blend_epi32
++#define _mm512_mask_blend_epi32 ::lds_ml4::mask_blend_epi32
++#undef _mm512_mask_blend_ps
++#define _mm512_mask_blend_ps ::lds_ml4::mask_blend_ps
++#undef _mm512_max_epi32
++#define _mm512_max_epi32 ::lds_ml4::max_epi32
++#undef _mm512_max_epu32
++#define _mm512_max_epu32 ::lds_ml4::max_epu32
++#undef _mm512_max_ps
++#define _mm512_max_ps ::lds_ml4::max_ps
++#undef _mm512_min_epi32
++#define _mm512_min_epi32 ::lds_ml4::min_epi32
++#undef _mm512_min_epu32
++#define _mm512_min_epu32 ::lds_ml4::min_epu32
++#undef _mm512_min_ps
++#define _mm512_min_ps ::lds_ml4::min_ps
++#undef _mm512_permutex2var_pd
++#define _mm512_permutex2var_pd ::lds_ml4::permutex2var_pd
++#undef _mm512_permutexvar_epi64
++#define _mm512_permutexvar_epi64 ::lds_ml4::permutexvar_epi64
++#undef _mm512_permutexvar_pd
++#define _mm512_permutexvar_pd ::lds_ml4::permutexvar_pd
++#undef _mm512_permutexvar_ps
++#define _mm512_permutexvar_ps ::lds_ml4::permutexvar_ps
++#undef _mm512_rcp14_ps
++#define _mm512_rcp14_ps ::lds_ml4::rcp14_ps
++#undef _mm512_rsqrt14_ps
++#define _mm512_rsqrt14_ps ::lds_ml4::rsqrt14_ps
++#undef _mm512_set1_epi32
++#define _mm512_set1_epi32 ::lds_ml4::set1_epi32
++#undef _mm512_set1_ps
++#define _mm512_set1_ps ::lds_ml4::set1_ps
++#undef _mm512_setr_epi32
++#define _mm512_setr_epi32 ::lds_ml4::setr_epi32
++#undef _mm512_setr_epi64
++#define _mm512_setr_epi64 ::lds_ml4::setr_epi64
++#undef _mm512_setzero
++#define _mm512_setzero ::lds_ml4::setzero
++#undef _mm512_sqrt_ps
++#define _mm512_sqrt_ps ::lds_ml4::sqrt_ps
++#undef _mm512_srli_epi32
++#define _mm512_srli_epi32 ::lds_ml4::srli_epi32
++#undef _mm512_storeu_ps
++#define _mm512_storeu_ps ::lds_ml4::storeu_ps
++#undef _mm512_sub_ps
++#define _mm512_sub_ps ::lds_ml4::sub_ps
++#undef _mm512_test_epi32_mask
++#define _mm512_test_epi32_mask ::lds_ml4::test_epi32_mask
++#undef _mm512_unpackhi_pd
++#define _mm512_unpackhi_pd ::lds_ml4::unpackhi_pd
++#undef _mm512_unpackhi_ps
++#define _mm512_unpackhi_ps ::lds_ml4::unpackhi_ps
++#undef _mm512_unpacklo_pd
++#define _mm512_unpacklo_pd ::lds_ml4::unpacklo_pd
++#undef _mm512_unpacklo_ps
++#define _mm512_unpacklo_ps ::lds_ml4::unpacklo_ps
++// AVX-512VL's 256-bit ones: AVX2's equivalents, or the model
++#undef _mm256_cvtepu32_pd
++#define _mm256_cvtepu32_pd ::lds_ml4::cvtepu32_pd
++#undef _mm256_cvttpd_epu32
++#define _mm256_cvttpd_epu32 ::lds_ml4::cvttpd_epu32
++#undef _mm256_permutex_epi64
++#define _mm256_permutex_epi64(a, imm) _mm256_permute4x64_epi64((a), (imm))
++#undef _mm256_permutexvar_epi32
++#define _mm256_permutexvar_epi32(ix, a) _mm256_permutevar8x32_epi32((a), (ix))
++
++#define __builtin_convertvector(v, T) ::lds_ml4::ConvertVector<T>(v)
++#undef SK_CPU_X64_LEVEL
++#define SK_CPU_X64_LEVEL SK_CPU_X64_LEVEL_ML4
++#define SKRP_CPU_ML4 1
++#define SK_OPTS_NS lds_ml4
++
++#endif  // SkOpts_lds_ml4_DEFINED
+--- /dev/null
++++ b/third_party/skia/src/opts/lds_ml4/SkRasterPipeline_lds_ml4.cpp
+@@ -0,0 +1,27 @@
++// Local Device Studio (native/chromium, patch 0074): --lds-raster-arch=x64-ml4 on a CPU without AVX-512: Skia's
++// AVX-512 raster pipeline (highp and lowp, as SkOpts_ml4.cpp installs it) compiled for x86-64-v3 through the model of
++// its instructions (SkOpts_lds_ml4.h), so it draws what the instructions draw (src/opts/lds_a64's LdsSetRasterArch
++// takes the instructions themselves where the CPU has them).
++
++#include "src/opts/lds_ml4/SkOpts_lds_ml4.h"
++
++#include "src/opts/SkRasterPipeline_opts.h"
++
++namespace SkOpts {
++void Init_RasterPipeline_lds_ml4() {
++    raster_pipeline_lowp_stride  = lds_ml4::raster_pipeline_lowp_stride();
++    raster_pipeline_highp_stride = lds_ml4::raster_pipeline_highp_stride();
++
++#define M(st) ops_highp[(int)SkRasterPipelineOp::st] = (StageFn)lds_ml4::st;
++    SK_RASTER_PIPELINE_OPS_ALL(M)
++    just_return_highp = (StageFn)lds_ml4::just_return;
++    start_pipeline_highp = lds_ml4::start_pipeline;
++#undef M
++
++#define M(st) ops_lowp[(int)SkRasterPipelineOp::st] = (StageFn)lds_ml4::lowp::st;
++    SK_RASTER_PIPELINE_OPS_LOWP(M)
++    just_return_lowp = (StageFn)lds_ml4::lowp::just_return;
++    start_pipeline_lowp = lds_ml4::lowp::start_pipeline;
++#undef M
++}
++}  // namespace SkOpts
+--- /dev/null
++++ b/third_party/skia/src/opts/lds_ml4/lds_ml4_estimates.inc
+@@ -0,0 +1,90 @@
++// Local Device Studio (native/chromium, patch 0074): the x64-ml4 model's VRCP14PS and VRSQRT14PS on one float's
++// bits, included into namespace lds_ml4 (SkOpts_lds_ml4.h; native/chromium/tests/ml4_model/estimates_test.cc checks
++// them against an AVX-512 CPU over all 2^32 inputs). LDS_ML4 is the model's static inline always_inline.
++
++// VRCP14PS and VRSQRT14PS: Intel's reference approximation. sig17 = ((a << 8) - b * (f - 512)) >> 9 for the 16 top
++// fraction bits (rcp; f their low 10 bits, the interval their top 6), ((a << 7) - b * (f - 512)) >> 9 for the 15 top
++// (rsqrt; an (a, b) for an odd and for an even exponent); denormals are normalized first, a denormal result is
++// shifted (truncated), an exact power of two gives its exact reciprocal (rsqrt: for an odd exponent).
++inline constexpr int32_t kRcp14[64][2] = {
++    {260119, 1009}, {256148, 977}, {252296, 949}, {248558, 921}, {244929, 893}, {241405, 869}, {237981, 843},
++    {234652, 821}, {231416, 797}, {228266, 777}, {225202, 755}, {222220, 735}, {219314, 717}, {216485, 699},
++    {213727, 681}, {211038, 663}, {208417, 647}, {205859, 631}, {203364, 617}, {200929, 601}, {198551, 587},
++    {196229, 573}, {193960, 561}, {191743, 547}, {189576, 535}, {187458, 523}, {185387, 513}, {183360, 501},
++    {181377, 491}, {179439, 479}, {177540, 469}, {175681, 459}, {173860, 451}, {172077, 441}, {170330, 433},
++    {168618, 423}, {166940, 415}, {165295, 407}, {163682, 399}, {162101, 391}, {160550, 385}, {159027, 377},
++    {157535, 369}, {156069, 363}, {154631, 357}, {153219, 349}, {151832, 343}, {150470, 337}, {149133, 331},
++    {147819, 325}, {146528, 319}, {145260, 315}, {144012, 309}, {142787, 303}, {141582, 299}, {140397, 293},
++    {139232, 289}, {138085, 285}, {136959, 279}, {135853, 275}, {134763, 271}, {133689, 267}, {132631, 263},
++    {131589, 259},
++};
++inline constexpr int32_t kRsqrt14[32][4] = {  // odd exponent (a, b), even exponent (a, b)
++    {520261, 1001, 367881, 707}, {512437, 955, 362349, 675}, {504953, 915, 357056, 647},
++    {497790, 877, 351992, 619},  {490922, 841, 347136, 595}, {484331, 807, 342475, 571},
++    {478001, 775, 337997, 549},  {471909, 747, 333693, 527}, {466046, 719, 329545, 509},
++    {460397, 693, 325551, 491},  {454947, 669, 321697, 473}, {449688, 647, 317977, 457},
++    {444606, 625, 314385, 441},  {439694, 603, 310910, 427}, {434939, 585, 307549, 413},
++    {430335, 567, 304295, 401},  {425875, 549, 301139, 389}, {421551, 533, 298079, 377},
++    {417355, 517, 295115, 365},  {413284, 501, 292237, 355}, {409329, 487, 289439, 345},
++    {405487, 473, 286722, 335},  {401748, 461, 284080, 325}, {398111, 449, 281508, 317},
++    {394571, 437, 279006, 309},  {391127, 425, 276569, 301}, {387770, 415, 274195, 293},
++    {384498, 403, 271882, 285},  {381307, 393, 269625, 279}, {378194, 385, 267425, 271},
++    {375155, 375, 265276, 265},  {372190, 367, 263178, 259},
++};
++
++LDS_ML4 uint32_t Rcp14(uint32_t x) {
++    const uint32_t s = x & 0x80000000u, m0 = x & 0x7fffffu;
++    int32_t e = static_cast<int32_t>((x >> 23) & 0xffu);
++    uint32_t m = m0;
++    if (e == 0xff) return m ? (x | 0x400000u) : s;  // a NaN quietened; infinity: a signed zero
++    if (e == 0) {
++        if (m == 0) return s | 0x7f800000u;  // zero: a signed infinity
++        const int shift = __builtin_clz(m) - 8;  // a denormal, normalized
++        m = (m << shift) & 0x7fffffu;
++        e = 1 - shift;
++    }
++    int32_t re = 253 - e;
++    uint32_t frac = 0;
++    if (m == 0) {
++        re++;
++    } else {
++        const uint32_t f16 = m >> 7;
++        const int32_t* c = kRcp14[f16 >> 10];
++        const int32_t sig = ((c[0] << 8) - c[1] * (static_cast<int32_t>(f16 & 0x3ff) - 512)) >> 9;
++        frac = static_cast<uint32_t>(sig - 0x10000) << 7;
++    }
++    if (re >= 0xff) return s | 0x7f800000u;
++    if (re <= 0) {
++        frac = (frac | 0x800000u) >> (1 - re);
++        re = 0;
++    }
++    return s | static_cast<uint32_t>(re) << 23 | frac;
++}
++LDS_ML4 uint32_t Rsqrt14(uint32_t x) {
++    const uint32_t s = x >> 31;
++    int32_t e = static_cast<int32_t>((x >> 23) & 0xffu);
++    uint32_t m = x & 0x7fffffu;
++    if (e == 0xff) {
++        if (m) return x | 0x400000u;  // a NaN quietened
++        return s ? 0xffc00000u : 0u;  // -inf: the default NaN; +inf: +0
++    }
++    if (e == 0) {
++        if (m == 0) return s << 31 | 0x7f800000u;  // zero: a signed infinity
++        const int shift = __builtin_clz(m) - 8;
++        m = (m << shift) & 0x7fffffu;
++        e = 1 - shift;
++    }
++    if (s) return 0xffc00000u;
++    const bool odd = (e & 1) != 0;
++    int32_t re = 0x7e - ((e - 0x7f) >> 1);  // an arithmetic shift: the floor of a negative half
++    uint32_t frac = 0;
++    if (m == 0 && odd) {
++        re++;
++    } else {
++        const uint32_t f15 = m >> 8;
++        const int32_t* c = kRsqrt14[f15 >> 10] + (odd ? 0 : 2);
++        const int32_t sig = ((c[0] << 7) - c[1] * (static_cast<int32_t>(f15 & 0x3ff) - 512)) >> 9;
++        frac = static_cast<uint32_t>(sig - 0x10000);
++    }
++    return static_cast<uint32_t>(re) * 0x800000u + (frac << 7);  // packFloat32: a fraction may carry
++}

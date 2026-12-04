@@ -1,0 +1,552 @@
+LDS-Features: webgpu_software webgpu_caps webgpu_canvas_gl
+--- a/content/app/content_main_runner_impl.cc
++++ b/content/app/content_main_runner_impl.cc
+@@ -628,10 +628,11 @@
+       command_line->GetSwitchValueASCII(switches::kProcessType);
+   // Local Device Studio: a GPU process forked by the unsandboxed zygote, as Initialize() does for
+   // one started on its own: LDS_ANGLE_CAPS before any other thread (gpu/config/lds_webgl_caps.h),
+-  // and LDS_SWIFTSHADER_* (gpu/config/lds_swiftshader.h).
++  // LDS_SWIFTSHADER_* (gpu/config/lds_swiftshader.h) and LDS_DAWN_LIMITS (gpu/config/lds_webgpu.h).
+   if (process_type == switches::kGpuProcess) {
+     gpu::LdsExportAngleCaps();
+     gpu::LdsExportSwiftShader();
++    gpu::LdsExportDawnLimits();
+   }
+   CreateChildThreadPool(process_type);
+ 
+@@ -887,10 +888,12 @@
+   // Local Device Studio: ANGLE takes the WebGL limits, precision and sample counts of
+   // --lds-webgl-caps from LDS_ANGLE_CAPS (gpu/config/lds_webgl_caps.h), set while single-threaded
+   // (RunZygote() for a GPU process the zygote forks); SwiftShader its modes of --lds-swiftshader
+-  // from LDS_SWIFTSHADER_* (gpu/config/lds_swiftshader.h).
++  // from LDS_SWIFTSHADER_* (gpu/config/lds_swiftshader.h); Dawn the WebGPU limits of
++  // --lds-webgpu-caps from LDS_DAWN_LIMITS (gpu/config/lds_webgpu.h).
+   if (process_type == switches::kGpuProcess) {
+     gpu::LdsExportAngleCaps();
+     gpu::LdsExportSwiftShader();
++    gpu::LdsExportDawnLimits();
+   }
+ 
+ #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+--- a/content/app/lds_switches_g.inc
++++ b/content/app/lds_switches_g.inc
+@@ -4,6 +4,7 @@
+ 
+ #include "base/strings/string_split.h"
+ #include "gpu/config/lds_swiftshader.h"
++#include "gpu/config/lds_webgpu.h"
+ 
+ namespace content::lds {
+ 
+@@ -40,6 +41,15 @@
+                   ? nullptr
+                   : "not a comma-separated list of math and one filter<1..16>[floor]";
+      }},
++    // patch 0028: WebGPU on SwiftShader at the safe level, the device's adapter shape
++    // (gpu/config/lds_webgpu.h); the caps name the device's features and limits, so they may
++    // come through --lds-switches-file
++    {.name = "lds-webgpu-software", .problem = NoValue},
++    {.name = "lds-webgpu-caps",
++     .problem = [](std::string_view v) {
++       return gpu::LdsParseWebGPUCaps(v) ? nullptr : "not base64 JSON of the documented shape";
++     },
++     .in_file = true},
+     // patch 0026: getTranslatedShaderSource in the device class's language
+     {.name = "lds-angle-shader-output",
+      .problem = [](std::string_view v) {
+--- a/gpu/command_buffer/service/shared_image/gl_texture_image_backing.cc
++++ b/gpu/command_buffer/service/shared_image/gl_texture_image_backing.cc
+@@ -25,6 +25,7 @@
+ #include "gpu/command_buffer/service/shared_image/shared_image_format_service_utils.h"
+ #include "gpu/command_buffer/service/shared_image/shared_image_representation.h"
+ #include "gpu/command_buffer/service/skia_utils.h"
++#include "gpu/config/lds_webgpu.h"  // Local Device Studio
+ #include "third_party/skia/include/core/SkColorSpace.h"
+ #include "third_party/skia/include/gpu/ganesh/SkSurfaceGanesh.h"
+ #include "third_party/skia/include/private/chromium/GrPromiseImageTexture.h"
+@@ -421,10 +422,14 @@
+ 
+   // TODO (crbug.com/1434885) - Delete this code path if it's not used.
+   // Otherwise optimize this path with a GPU copy.
+-  SCOPED_CRASH_KEY_STRING256("", "GLSharedImage_DebugLabel", debug_label());
+-  SCOPED_CRASH_KEY_STRING32("", "GLSharedImage_Usage",
+-                            base::NumberToString(uint32_t(usage())));
+-  base::debug::DumpWithoutCrashing();
++  // Local Device Studio (patch 0028): the path a WebGPU canvas takes with --lds-webgpu-software
++  // (gl_texture_image_backing_factory.cc), so no crash report of it.
++  if (!LdsWebGPUSoftware()) {
++    SCOPED_CRASH_KEY_STRING256("", "GLSharedImage_DebugLabel", debug_label());
++    SCOPED_CRASH_KEY_STRING32("", "GLSharedImage_Usage",
++                              base::NumberToString(uint32_t(usage())));
++    base::debug::DumpWithoutCrashing();
++  }
+ 
+ #if BUILDFLAG(USE_DAWN)
+   // This is a slow path with a GPU<=>CPU<=>GPU copy.
+--- a/gpu/command_buffer/service/shared_image/gl_texture_image_backing_factory.cc
++++ b/gpu/command_buffer/service/shared_image/gl_texture_image_backing_factory.cc
+@@ -15,6 +15,7 @@
+ #include "gpu/command_buffer/service/shared_image/gl_texture_image_backing.h"
+ #include "gpu/config/gpu_finch_features.h"
+ #include "gpu/config/gpu_preferences.h"
++#include "gpu/config/lds_webgpu.h"  // Local Device Studio
+ #include "ui/gl/gl_gl_api_implementation.h"
+ #include "ui/gl/gl_implementation.h"
+ #include "ui/gl/progress_reporter.h"
+@@ -157,7 +158,14 @@
+   }
+ 
+   // Only supports WebGPU usages on ANGLE/GL on a Skia/GL context
+-  if (usage.HasAny(kWebGPUUsages)) {
++  // Local Device Studio (patch 0028): and with --lds-webgpu-software, Dawn on SwiftShader's Vulkan
++  // beside Skia's GL on ANGLE's SwiftShader: a GL texture takes a WebGPU canvas and Dawn reaches it
++  // through DawnFallbackImageRepresentation's copies (memory to memory: SwiftShader is the CPU). No
++  // other backing does on every OS: Windows' D3DImageBacking needs a D3D11 device, and Linux's
++  // ExternalVkImageBacking needs Chromium's Vulkan, which also moves Skia's raster (every 2D
++  // canvas) onto Vulkan, so a canvas drew otherwise on Linux than on Windows.
++  if (usage.HasAny(kWebGPUUsages) &&
++      !(LdsWebGPUSoftware() && gr_context_type == GrContextType::kGL)) {
+ #if BUILDFLAG(USE_DAWN) && BUILDFLAG(DAWN_ENABLE_BACKEND_OPENGLES)
+ #if BUILDFLAG(USE_WEBGPU_ON_VULKAN_VIA_GL_INTEROP)
+     if (enable_webgpu_on_vk_via_gl_interop_) {
+--- a/gpu/command_buffer/service/webgpu_decoder_impl.cc
++++ b/gpu/command_buffer/service/webgpu_decoder_impl.cc
+@@ -53,6 +53,7 @@
+ #include "gpu/config/gpu_feature_info.h"
+ #include "gpu/config/gpu_finch_features.h"
+ #include "gpu/config/gpu_preferences.h"
++#include "gpu/config/lds_webgpu.h"  // Local Device Studio
+ #include "gpu/config/webgpu_blocklist_impl.h"
+ #include "gpu/webgpu/callback.h"
+ #include "third_party/blink/public/common/tokens/tokens.h"
+@@ -1294,6 +1295,25 @@
+ }
+ 
+ bool WebGPUDecoderImpl::IsFeatureExposed(wgpu::FeatureName feature) const {
++  // Local Device Studio: the allow-list contains WebGPU API names. Dawn's
++  // native table spells these two float32 features without hyphens.
++  const dawn::native::FeatureInfo* lds = dawn::native::GetFeatureInfo(feature);
++  if (lds) {
++    std::string_view name = lds->name;
++    switch (feature) {
++      case wgpu::FeatureName::Float32Blendable:
++        name = "float32-blendable";
++        break;
++      case wgpu::FeatureName::Float32Filterable:
++        name = "float32-filterable";
++        break;
++      default:
++        break;
++    }
++    if (!LdsWebGPUFeatureExposed(name)) {
++      return false;
++    }
++  }
+   switch (feature) {
+     case wgpu::FeatureName::ChromiumExperimentalTimestampQueryInsidePasses:
+     case wgpu::FeatureName::ChromiumExperimentalSamplingResourceTable:
+@@ -1362,6 +1382,15 @@
+     options = &default_options;
+   }
+ 
++  // Local Device Studio: an adapter reported as a GPU's (gpu/config/lds_webgpu.h) leaves no
++  // fallback adapter to ask for, as on a device whose Chrome runs WebGPU on its GPU.
++  if (options->forceFallbackAdapter && LdsWebGPUFallback() == false) {
++    callback_info.callback(WGPURequestAdapterStatus_Unavailable, nullptr,
++                           MakeStringView("No available adapters."),
++                           callback_info.userdata1, callback_info.userdata2);
++    return {};
++  }
++
+   bool force_fallback_adapter = force_fallback_adapter_;
+   if (use_webgpu_adapter_ == WebGPUAdapterName::kSwiftShader) {
+     force_fallback_adapter = true;
+@@ -1688,8 +1717,9 @@
+     bool webgpu_on_vk_gl_interop) const {
+   // The fallback adapter is SwiftShader, which is only allowed with
+   // --enable-unsafe-webgpu. Don't make Dawn load it otherwise.
++  // Local Device Studio: or with --lds-webgpu-software, at the safe level (gpu/config/lds_webgpu.h).
+   const bool allow_fallback_adapter =
+-      safety_level_ == webgpu::SafetyLevel::kUnsafe;
++      safety_level_ == webgpu::SafetyLevel::kUnsafe || LdsWebGPUSoftware();
+   if (force_fallback && !allow_fallback_adapter) {
+     return nullptr;
+   }
+@@ -1837,7 +1867,14 @@
+     wgpu::AdapterInfo adapter_info = {};
+     adapter.GetInfo(&adapter_info);
+ 
+-    if (use_blocklist() && IsWebGPUAdapterBlocklisted(adapter).blocked) {
++    // Local Device Studio: with --lds-webgpu-software SwiftShader is this GPU process's adapter;
++    // every other reason of the blocklist still applies.
++    WebGPUBlocklistOptions lds_blocklist;
++    if (LdsWebGPUSoftware()) {
++      lds_blocklist.ignores = WebGPUBlocklistReason::CPUAdapter;
++    }
++    if (use_blocklist() &&
++        IsWebGPUAdapterBlocklisted(adapter, lds_blocklist).blocked) {
+       return false;
+     }
+ 
+--- /dev/null
++++ b/gpu/config/lds_webgpu.h
+@@ -0,0 +1,168 @@
++// Local Device Studio (see native/chromium in LDS): WebGPU of the profile's device (patch 0028,
++// feature webgpu_software).
++//
++// --lds-webgpu-software: a GPU process whose WebGPU status is Software (no GPU renders here:
++//   WebGL on SwiftShader) offers SwiftShader's Vulkan adapter, as --enable-unsafe-webgpu would,
++//   but at the safe level: no unsafe features, the blocklist and timestamp quantization stay; the
++//   blocklist ignores only its CPUAdapter reason (gpu/command_buffer/service/webgpu_decoder_impl.cc).
++//   LDS passes the stock --use-webgpu-adapter=swiftshader with it, so the backend is Vulkan, not
++//   Null.
++// --lds-webgpu-caps=<base64 JSON>, all keys optional (null = absent):
++//   {"features": [WebGPU feature names], "limits": {"maxTextureDimension2D": 16384, ...},
++//    "canvas_format": "bgra8unorm", "fallback": false}
++//   features       the GPU process exposes only these of the adapter's (GPUAdapter.features;
++//                  requestDevice refuses the others, as it refuses any unexposed feature); none
++//                  is ever added.
++//   limits         Dawn lowers the adapter's limits to these (LDS_DAWN_LIMITS, which the GPU
++//                  process sets while single-threaded; third_party/dawn/src/dawn/native/
++//                  Limits.cpp): a maximum to min(own, value), an alignment to max(own, value);
++//                  a value worse than WebGPU's default, or an alignment that is no power of two,
++//                  is ignored. GPUAdapter.limits reports them and requestDevice refuses more.
++//   canvas_format  navigator.gpu.getPreferredCanvasFormat() (Blink: rgba8unorm on Android and
++//                  Linux, bgra8unorm elsewhere).
++//   fallback       GPUAdapterInfo.isFallbackAdapter as reported; false also makes
++//                  requestAdapter({forceFallbackAdapter: true}) resolve null, as on a device whose
++//                  adapter is a GPU (Chrome has no fallback adapter there without unsafe WebGPU).
++// The renderer, the GPU process and the browser's check at startup use this one parser.
++
++#ifndef GPU_CONFIG_LDS_WEBGPU_H_
++#define GPU_CONFIG_LDS_WEBGPU_H_
++
++#include <algorithm>
++#include <functional>
++#include <memory>
++#include <optional>
++#include <string>
++#include <string_view>
++
++#include "base/base64.h"
++#include "base/command_line.h"
++#include "base/environment.h"
++#include "base/json/json_reader.h"
++#include "base/logging.h"
++#include "base/no_destructor.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/values.h"
++#include "gpu/config/lds_webgl_caps.h"
++
++namespace gpu {
++
++inline constexpr std::string_view kLdsCanvasFormats[] = {"bgra8unorm", "rgba8unorm"};
++
++// A WebGPU feature name (texture-compression-bc) or limit name (maxTextureDimension2D).
++inline bool LdsWebGPUName(std::string_view name, bool limit) {
++  return !name.empty() && name.size() <= 64 && std::ranges::all_of(name, [&](char c) {
++    return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
++           (limit ? (c >= 'A' && c <= 'Z') : c == '-');
++  });
++}
++
++// A value of --lds-webgpu-caps as a JSON object; nullopt when it is malformed.
++inline std::optional<base::DictValue> LdsParseWebGPUCaps(std::string_view value) {
++  std::string json;
++  std::optional<base::DictValue> caps;
++  if (base::Base64Decode(value, &json)) {
++    caps = base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC);
++  }
++  if (!caps) {
++    return std::nullopt;
++  }
++  auto has = [&](const char* key, auto valid) {
++    const base::Value* v = caps->Find(key);
++    return !v || v->is_none() || valid(*v);  // null counts as absent
++  };
++  auto features = [](const base::Value& v) {
++    return v.is_list() && v.GetList().size() <= 128 &&
++           std::ranges::all_of(v.GetList(), [](const base::Value& f) {
++             return f.is_string() && LdsWebGPUName(f.GetString(), false);
++           });
++  };
++  auto limits = [](const base::Value& v) {
++    return v.is_dict() && std::ranges::all_of(v.GetDict(), [](const auto& kv) {
++             const std::optional<int64_t> n = LdsInteger(kv.second);
++             return LdsWebGPUName(kv.first, true) && n && *n >= 0;
++           });
++  };
++  auto format = [](const base::Value& v) {
++    return v.is_string() && std::ranges::contains(kLdsCanvasFormats, v.GetString());
++  };
++  if (!has("features", features) || !has("limits", limits) || !has("canvas_format", format) ||
++      !has("fallback", std::mem_fn(&base::Value::is_bool))) {
++    return std::nullopt;
++  }
++  return caps;
++}
++
++// The switch, parsed once per process; nullptr when it is absent or malformed (logged), so a bad
++// switch never applies in part.
++inline const base::DictValue* LdsWebGPUCaps() {
++  static const base::NoDestructor<std::optional<base::DictValue>> caps([] {
++    std::optional<base::DictValue> out;
++    if (base::CommandLine::InitializedForCurrentProcess() &&
++        base::CommandLine::ForCurrentProcess()->HasSwitch("lds-webgpu-caps")) {
++      out = LdsParseWebGPUCaps(
++          base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII("lds-webgpu-caps"));
++      LOG_IF(ERROR, !out) << "--lds-webgpu-caps ignored: not base64 JSON of the expected shape";
++    }
++    return out;
++  }());
++  return caps->has_value() ? &**caps : nullptr;
++}
++
++inline bool LdsWebGPUSoftware() {
++  static const bool software = base::CommandLine::InitializedForCurrentProcess() &&
++                               base::CommandLine::ForCurrentProcess()->HasSwitch(
++                                   "lds-webgpu-software");
++  return software;
++}
++
++// Whether the page may see the adapter feature `name` (a Dawn feature name, which is the WebGPU
++// one): every feature without a list.
++inline bool LdsWebGPUFeatureExposed(std::string_view name) {
++  const base::DictValue* caps = LdsWebGPUCaps();
++  const base::ListValue* list = caps ? caps->FindList("features") : nullptr;
++  return !list || std::ranges::any_of(*list, [&](const base::Value& f) {
++    return f.GetString() == name;
++  });
++}
++
++// The reported isFallbackAdapter; nullopt: the adapter's own.
++inline std::optional<bool> LdsWebGPUFallback() {
++  const base::DictValue* caps = LdsWebGPUCaps();
++  return caps ? caps->FindBool("fallback") : std::nullopt;
++}
++
++// navigator.gpu.getPreferredCanvasFormat(); nullptr: the build's own.
++inline const std::string* LdsWebGPUCanvasFormat() {
++  const base::DictValue* caps = LdsWebGPUCaps();
++  return caps ? caps->FindString("canvas_format") : nullptr;
++}
++
++// LDS_DAWN_LIMITS for Dawn, which has no JSON parser: comma-separated name=value of the limits.
++inline std::string LdsDawnLimits(const base::DictValue& caps) {
++  std::string out;
++  if (const base::DictValue* limits = caps.FindDict("limits")) {
++    for (const auto [name, v] : *limits) {
++      out += (out.empty() ? "" : ",") + name + "=" + base::NumberToString(*LdsInteger(v));
++    }
++  }
++  return out;
++}
++
++// GPU process, still single-threaded (content/app/content_main_runner_impl.cc, next to
++// LdsExportAngleCaps): LDS_DAWN_LIMITS from the switch, or unset, so that no value from the
++// browser's own environment reaches Dawn.
++inline void LdsExportDawnLimits() {
++  std::unique_ptr<base::Environment> env = base::Environment::Create();
++  const base::DictValue* caps = LdsWebGPUCaps();
++  const std::string value = caps ? LdsDawnLimits(*caps) : "";
++  if (value.empty()) {
++    env->UnSetVar("LDS_DAWN_LIMITS");
++  } else {
++    env->SetVar("LDS_DAWN_LIMITS", value);
++  }
++}
++
++}  // namespace gpu
++
++#endif  // GPU_CONFIG_LDS_WEBGPU_H_
+--- a/lds/g_unittest.cc
++++ b/lds/g_unittest.cc
+@@ -7,6 +7,7 @@
+ #include "content/app/lds_switches.h"
+ #include "gpu/config/lds_swiftshader.h"
+ #include "gpu/config/lds_webgl_caps.h"
++#include "gpu/config/lds_webgpu.h"
+ #include "testing/gtest/include/gtest/gtest.h"
+ 
+ namespace content {
+@@ -114,5 +115,49 @@
+   }
+ }
+ 
++// Patch 0028: --lds-webgpu-software and --lds-webgpu-caps, checked at startup as the renderer and
++// the GPU process read them; LDS_DAWN_LIMITS as Dawn gets the limits (gpu/config/lds_webgpu.h).
++TEST(LdsChainGTest, WebGPUCaps) {
++  EXPECT_EQ(lds::LdsSwitchProblem("lds-webgpu-software", ""), nullptr);
++  EXPECT_STREQ(lds::LdsSwitchProblem("lds-webgpu-software", "1"), "takes no value");
++  EXPECT_TRUE(LdsIsFileSwitch("lds-webgpu-caps"));
++  EXPECT_FALSE(LdsIsFileSwitch("lds-webgpu-software"));
++  const std::string good = base::Base64Encode(
++      R"({"features": ["texture-compression-astc", "shader-f16"], "canvas_format": "rgba8unorm",
++          "limits": {"maxTextureDimension2D": 16384, "maxBufferSize": 4294967292,
++                     "minUniformBufferOffsetAlignment": 256}, "fallback": false})");
++  EXPECT_EQ(lds::LdsSwitchProblem("lds-webgpu-caps", good), nullptr);
++  const std::optional<base::DictValue> caps = gpu::LdsParseWebGPUCaps(good);
++  ASSERT_TRUE(caps.has_value());
++  EXPECT_EQ(gpu::LdsDawnLimits(*caps),
++            "maxBufferSize=4294967292,maxTextureDimension2D=16384,minUniformBufferOffsetAlignment=256");
++  EXPECT_EQ(gpu::LdsDawnLimits(*gpu::LdsParseWebGPUCaps(base::Base64Encode(R"({"features": []})"))),
++            "");
++  for (const char* ok : {R"({})", R"({"features": null, "limits": null, "canvas_format": null})",
++                         R"({"canvas_format": "bgra8unorm", "fallback": true})"}) {
++    EXPECT_EQ(lds::LdsSwitchProblem("lds-webgpu-caps", base::Base64Encode(ok)), nullptr) << ok;
++  }
++  for (const char* bad : {
++           R"({"features": ["Shader-F16"]})",
++           R"({"features": ["shader_f16"]})",
++           R"({"features": "shader-f16"})",
++           R"({"features": [16]})",
++           R"({"limits": {"maxTextureDimension2D": -1}})",
++           R"({"limits": {"maxTextureDimension2D": 4096.5}})",
++           R"({"limits": {"max-texture": 1}})",  // LDS_DAWN_LIMITS could not carry it
++           R"({"limits": {"maxTextureDimension2D=1,x": 1}})",
++           R"({"canvas_format": "rgba16float"})",
++           R"({"fallback": 0})",
++           R"([])",
++       }) {
++    EXPECT_FALSE(gpu::LdsParseWebGPUCaps(base::Base64Encode(bad)).has_value()) << bad;
++    EXPECT_STREQ(lds::LdsSwitchProblem("lds-webgpu-caps", base::Base64Encode(bad)),
++                 "not base64 JSON of the documented shape")
++        << bad;
++  }
++  EXPECT_STREQ(lds::LdsSwitchProblem("lds-webgpu-caps", "not base64!"),
++               "not base64 JSON of the documented shape");
++}
++
+ }  // namespace
+ }  // namespace content
+--- a/third_party/blink/renderer/modules/webgpu/gpu.cc
++++ b/third_party/blink/renderer/modules/webgpu/gpu.cc
+@@ -12,6 +12,7 @@
+ #include "base/synchronization/waitable_event.h"
+ #include "gpu/command_buffer/client/webgpu_interface.h"
+ #include "gpu/config/gpu_finch_features.h"
++#include "gpu/config/lds_webgpu.h"  // Local Device Studio
+ #include "mojo/public/cpp/bindings/remote.h"
+ #include "third_party/blink/public/common/thread_safe_browser_interface_broker_proxy.h"
+ #include "third_party/blink/public/mojom/gpu/gpu.mojom-blink.h"
+@@ -397,6 +398,13 @@
+ }
+ 
+ V8GPUTextureFormat GPU::getPreferredCanvasFormat() {
++  // Local Device Studio: the device's (--lds-webgpu-caps "canvas_format", gpu/config/lds_webgpu.h),
++  // only as pages read it: GetPreferredCanvasFormat() stays the build's, the swap buffers' format
++  // (gpu_canvas_context.cc copies a BGRA canvas into RGBA ones on Linux).
++  if (const std::string* lds = gpu::LdsWebGPUCanvasFormat()) {
++    return FromDawnEnum(*lds == "bgra8unorm" ? wgpu::TextureFormat::BGRA8Unorm
++                                             : wgpu::TextureFormat::RGBA8Unorm);
++  }
+   return FromDawnEnum(GetPreferredCanvasFormat());
+ }
+ 
+--- a/third_party/blink/renderer/modules/webgpu/gpu_adapter.cc
++++ b/third_party/blink/renderer/modules/webgpu/gpu_adapter.cc
+@@ -6,6 +6,7 @@
+ 
+ #include "base/command_line.h"  // Local Device Studio
+ #include "gpu/config/lds_webgl_identity.h"  // Local Device Studio
++#include "gpu/config/lds_webgpu.h"           // Local Device Studio
+ #include "services/metrics/public/cpp/ukm_builders.h"
+ #include "third_party/blink/renderer/bindings/core/v8/script_promise_resolver.h"
+ #include "third_party/blink/renderer/bindings/core/v8/v8_object_builder.h"
+@@ -148,6 +149,9 @@
+ 
+ GPUAdapterInfo* GPUAdapter::CreateAdapterInfoForAdapter() {
+   bool is_fallback_adapter = adapter_type_ == wgpu::AdapterType::CPU;
++  // Local Device Studio: SwiftShader reported as the device's GPU (--lds-webgpu-caps "fallback",
++  // gpu/config/lds_webgpu.h).
++  is_fallback_adapter = gpu::LdsWebGPUFallback().value_or(is_fallback_adapter);
+ 
+   GPUAdapterInfo* info;
+   if (RuntimeEnabledFeatures::WebGPUDeveloperFeaturesEnabled()) {
+--- a/third_party/dawn/src/dawn/native/Adapter.cpp
++++ b/third_party/dawn/src/dawn/native/Adapter.cpp
+@@ -109,6 +109,8 @@
+     if (mTogglesState.IsEnabled(Toggle::GLLimitTextureImageUnitsTo13)) {
+         LimitGLTextureImageUnits(&mLimits);
+     }
++    // Local Device Studio: the device's limits, lowered (patch 0028, Limits.cpp).
++    ApplyLdsLimits(&mLimits);
+ }
+ 
+ const CombinedLimits& AdapterBase::GetLimits() const {
+--- a/third_party/dawn/src/dawn/native/Limits.cpp
++++ b/third_party/dawn/src/dawn/native/Limits.cpp
+@@ -29,6 +29,9 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <cstdlib>
++#include <limits>
++#include <string_view>
+ 
+ #include "src/dawn/common/Constants.h"
+ #include "src/dawn/common/Math.h"
+@@ -276,6 +279,51 @@
+     return {};
+ }
+ 
++// Local Device Studio (see native/chromium in LDS, patch 0028): LDS_DAWN_LIMITS, comma-separated
++// name=value pairs that the GPU process sets from --lds-webgpu-caps (gpu/config/lds_webgpu.h),
++// lowers an adapter's limits to a device's: a maximum to min(own, value), an alignment to
++// max(own, value). A value worse than WebGPU's default (the "base" column above), an alignment
++// that is no power of two, an unknown name or a malformed pair is ignored, so nothing is raised
++// and nothing goes below what WebGPU guarantees. GPUAdapter.limits reports the result and
++// requestDevice validates required limits against it (AdapterBase::GetLimits).
++void ApplyLdsLimits(CombinedLimits* limits) {
++    const char* env = std::getenv("LDS_DAWN_LIMITS");
++    std::string_view rest = env ? env : "";
++    while (!rest.empty()) {
++        const size_t comma = rest.find(',');
++        const std::string_view item = rest.substr(0, comma);
++        rest = comma == std::string_view::npos ? std::string_view() : rest.substr(comma + 1);
++        const size_t eq = item.find('=');
++        const std::string_view name = item.substr(0, eq);
++        const std::string_view digits =
++            eq == std::string_view::npos ? std::string_view() : item.substr(eq + 1);
++        if (digits.empty() || digits.size() > 19 ||  // at most 19 digits: no overflow
++            !std::all_of(digits.begin(), digits.end(), [](char c) { return c >= '0' && c <= '9'; })) {
++            continue;
++        }
++        uint64_t value = 0;
++        for (char c : digits) {
++            value = value * 10 + static_cast<uint64_t>(c - '0');
++        }
++#define X(Scope, Class, limitName, compat, base, ...)                                           \
++    if (name == #limitName) {                                                                   \
++        using T = decltype(limits->Scope.limitName);                                            \
++        using Check = detail::CheckLimit<detail::LimitClass::Class>;                            \
++        const bool alignment = detail::LimitClass::Class == detail::LimitClass::Alignment;      \
++        if (value <= std::numeric_limits<T>::max() &&                                           \
++            !Check::IsBetter(static_cast<uint64_t>(base), value) &&                             \
++            (!alignment || IsPowerOfTwo(value)) &&                                              \
++            Check::IsBetter(limits->Scope.limitName, static_cast<T>(value))) {                  \
++            limits->Scope.limitName = static_cast<T>(value);                                    \
++        }                                                                                       \
++        continue;                                                                               \
++    }
++        LIMITS(X)
++#undef X
++    }
++    NormalizeLimits(limits);
++}
++
+ CombinedLimits ApplyLimitTiers(const CombinedLimits& limits) {
+     CombinedLimits limitsCopy = limits;
+     ApplyLimitTiers(&limitsCopy);
+--- a/third_party/dawn/src/dawn/native/Limits.h
++++ b/third_party/dawn/src/dawn/native/Limits.h
+@@ -144,6 +144,9 @@
+ // Returns a copy of |limits| where limit tiers are applied.
+ CombinedLimits ApplyLimitTiers(const CombinedLimits& limits);
+ 
++// Local Device Studio (patch 0028): lowers |limits| to a device's, from LDS_DAWN_LIMITS.
++void ApplyLdsLimits(CombinedLimits* limits);
++
+ // If there are new limit member needed at shader compilation time
+ // Simply append a new X(type, name) here.
+ #define LIMITS_FOR_COMPILATION_REQUEST_MEMBERS(X)  \

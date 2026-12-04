@@ -1,0 +1,41 @@
+Subject: [PATCH] LDS: no wheel events touch
+
+--- a/Source/WebCore/dom/Element.cpp
++++ b/Source/WebCore/dom/Element.cpp
+@@ -182,6 +182,7 @@
+ #include <wtf/TZoneMallocInlines.h>
+ #include <wtf/text/CString.h>
+ #include <wtf/text/MakeString.h>
++#include <wtf/text/StringToIntegerConversion.h>
+ #include <wtf/text/TextStream.h>
+ 
+ #if ENABLE(MATHML)
+@@ -608,6 +609,19 @@
+     return { didNotSwallowEvent ? Element::EventIsDispatched::Yes : Element::EventIsDispatched::No, eventIsDefaultPrevented };
+ }
+ 
++// LDS device-lab: a touch device (0007's LDS_MAX_TOUCH_POINTS above 0) has no wheel, and Safari on iOS fires no wheel
++// event: what a finger scrolls (WebKitGTK's and the Windows port's touch drags, which scroll with wheel events, mac 0024's
++// pans) and a session's wheel reach no listener; the default handler still scrolls. Otherwise stock.
++static bool ldsWheelEventsHidden()
++{
++    static const bool hidden = [] {
++        const char* value = getenv("LDS_MAX_TOUCH_POINTS");
++        auto points = value ? parseInteger<int>(StringView::fromLatin1(value)) : std::nullopt;
++        return points && *points > 0 && *points <= 10;
++    }();
++    return hidden;
++}
++
+ bool Element::dispatchWheelEvent(const PlatformWheelEvent& platformEvent, OptionSet<EventHandling>& processing, Event::IsCancelable isCancelable)
+ {
+     Ref event = WheelEvent::create(platformEvent, document().windowProxy(), isCancelable);
+@@ -618,7 +632,7 @@
+     // event handler, and our platform code will correctly handle the phase changes. Calling stopPropagation()
+     // will prevent the event from being sent to the DOM, but will still call the default event handler.
+     // FIXME: Move this logic into WheelEvent::create.
+-    if (platformEvent.delta().isZero())
++    if (platformEvent.delta().isZero() || ldsWheelEventsHidden())
+         event->stopPropagation();
+     else
+         processing.add(EventHandling::DispatchedToDOM);

@@ -1,0 +1,277 @@
+LDS-Features: noise_surfaces noise_source_snapshot noise_source_transfer
+--- a/third_party/blink/renderer/core/canvas_interventions/lds_noise.h
++++ b/third_party/blink/renderer/core/canvas_interventions/lds_noise.h
+@@ -49,6 +49,7 @@
+ #include "base/numerics/byte_conversions.h"
+ #include "base/numerics/checked_math.h"
+ #include "base/strings/string_number_conversions.h"
++#include "base/strings/string_split.h"
+ #include "build/build_config.h"
+ #include "crypto/hmac.h"
+ #include "third_party/skia/include/core/SkBitmap.h"
+@@ -100,6 +101,38 @@
+   return key;
+ }
+ 
++// Patch 0079 (noise_surfaces): the surfaces the "profile" noise mode covers.
++// --lds-noise-surfaces=canvas,webgl,audio (a subset, or none) keeps it to the listed ones: canvas
++// the 2D rules (a 2D canvas's exports and VideoFrame copies, getImageData with patch 0059), webgl
++// the WebGL rule (a WebGL canvas's exports and VideoFrame copies, default-framebuffer readPixels),
++// audio the audio rule. Without the switch every surface. The startup check refuses any other
++// value, and the switch without the seed.
++enum class LdsNoiseSurface { kCanvas = 1, kWebGL = 2, kAudio = 4 };
++
++// K on `surface`: nullopt in "device" mode and on a surface --lds-noise-surfaces leaves out.
++inline std::optional<uint64_t> LdsFarblingKey(LdsNoiseSurface surface) {
++  static const int on = [] {
++    if (!base::CommandLine::InitializedForCurrentProcess() ||
++        !base::CommandLine::ForCurrentProcess()->HasSwitch("lds-noise-surfaces")) {
++      return 7;
++    }
++    const std::string list =
++        base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII("lds-noise-surfaces");
++    int bits = 0;  // "none": no surface
++    for (std::string_view s :
++         base::SplitStringPiece(list, ",", base::KEEP_WHITESPACE, base::SPLIT_WANT_NONEMPTY)) {
++      bits |= s == "canvas" ? 1 : s == "webgl" ? 2 : s == "audio" ? 4 : 0;
++    }
++    return bits;
++  }();
++  return on & static_cast<int>(surface) ? LdsFarblingKey() : std::nullopt;
++}
++
++// The surface of a pixel rule: canvas for the 2D rules, webgl for the WebGL rule.
++inline LdsNoiseSurface LdsNoiseSurfaceOf(bool webgl) {
++  return webgl ? LdsNoiseSurface::kWebGL : LdsNoiseSurface::kCanvas;
++}
++
+ // K when getImageData() gets the export rules too (--lds-farbling-readback, patch 0059),
+ // else nullopt: by default getImageData() stays exact. The startup check
+ // refuses the switch without the seed.
+@@ -107,7 +140,7 @@
+   static const bool readback =
+       base::CommandLine::InitializedForCurrentProcess() &&
+       base::CommandLine::ForCurrentProcess()->HasSwitch("lds-farbling-readback");
+-  return readback ? LdsFarblingKey() : std::nullopt;
++  return readback ? LdsFarblingKey(LdsNoiseSurface::kCanvas) : std::nullopt;
+ }
+ 
+ inline uint64_t LdsNoisePixelKey(uint64_t key) {
+@@ -954,7 +987,7 @@
+ // The audio rule with this profile's key, nothing without one. Offline render, AudioWorklet and
+ // analyser threads all call this.
+ inline void LdsNoiseAudio(base::span<float> data) {
+-  if (const std::optional<uint64_t> key = LdsFarblingKey()) {
++  if (const std::optional<uint64_t> key = LdsFarblingKey(LdsNoiseSurface::kAudio)) {
+ #if defined(ARCH_CPU_ARM64)
+     // Patch 0078: arm64 has no vector 64-bit multiply, so the scalar hash cost an offline render
+     // 5 % (Apple M5: 0.65-1.17 ns a sample over a render of 15); the profile key's table, made once
+--- a/third_party/blink/renderer/core/canvas_interventions/lds_farbling.h
++++ b/third_party/blink/renderer/core/canvas_interventions/lds_farbling.h
+@@ -4,6 +4,8 @@
+ // getImageData stay exact.
+ //  - Pixels: toDataURL, toBlob, convertToBlob (8-bit and float16 canvases); WebGL
+ //    default-framebuffer RGBA8 readPixels; VideoFrame(canvas).copyTo (video_frame.cc).
++//  - With --lds-farbling-readback: getImageData() (patch 0059) and a 2D canvas used as a source
++//    (LdsNoiseSourceImage, patch 0079).
+ //  - Audio: OfflineAudioContext data.
+ 
+ #ifndef THIRD_PARTY_BLINK_RENDERER_CORE_CANVAS_INTERVENTIONS_LDS_FARBLING_H_
+@@ -29,7 +31,8 @@
+ inline scoped_refptr<StaticBitmapImage> LdsFarbleImage(scoped_refptr<StaticBitmapImage> image,
+                                                        LdsNoiseRule rule,
+                                                        bool png) {
+-  const std::optional<uint64_t> key = LdsFarblingKey();
++  const std::optional<uint64_t> key =
++      LdsFarblingKey(LdsNoiseSurfaceOf(rule == LdsNoiseRule::kWebGL));  // patch 0079
+   if (!key || !image) {
+     return image;
+   }
+@@ -51,6 +54,19 @@
+   return UnacceleratedStaticBitmapImage::Create(bitmap->asImage(), image->Orientation());
+ }
+ 
++// patch 0079: with --lds-farbling-readback, a 2D canvas's snapshot used as a source
++// (WebGL texImage2D/texSubImage2D, createImageBitmap, WebGPU copyExternalImageToTexture, new
++// VideoFrame; a 2D OffscreenCanvas's transferToImageBitmap, whose bitmap feeds the same and a
++// bitmaprenderer) is what getImageData() of the canvas gives: the 2D rules on its pixels,
++// unpremultiplied, so a texture read back with readPixels agrees with the canvas's reads and
++// exports. drawImage() into a 2D canvas keeps the exact snapshot: the target's own reads apply the
++// same rules. Without the switch (or with the canvas left out by --lds-noise-surfaces) `image` as
++// it is; nullptr when the noise cannot be applied: the caller fails as on a source it cannot read.
++inline scoped_refptr<StaticBitmapImage> LdsNoiseSourceImage(scoped_refptr<StaticBitmapImage> image) {
++  return LdsFarblingReadbackKey() ? LdsFarbleImage(std::move(image), LdsNoiseRule::k2D, /*png=*/false)
++                                  : image;
++}
++
+ }  // namespace blink
+ 
+ #endif  // THIRD_PARTY_BLINK_RENDERER_CORE_CANVAS_INTERVENTIONS_LDS_FARBLING_H_
+--- a/third_party/blink/renderer/core/html/canvas/canvas_async_blob_creator.cc
++++ b/third_party/blink/renderer/core/html/canvas/canvas_async_blob_creator.cc
+@@ -236,7 +236,7 @@
+ CanvasAsyncBlobCreator::~CanvasAsyncBlobCreator() = default;
+ 
+ void CanvasAsyncBlobCreator::LdsAddNoise(bool webgl) {
+-  const std::optional<uint64_t> key = LdsFarblingKey();
++  const std::optional<uint64_t> key = LdsFarblingKey(LdsNoiseSurfaceOf(webgl));  // patch 0079
+   if (!static_bitmap_image_loaded_ || !key ||
+       !LdsNoiseCovers(src_data_.colorType(), mime_type_ == kMimeTypePng)) {
+     return;  // e.g. a float16 JPEG: unchanged
+--- a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
++++ b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
+@@ -5559,7 +5559,8 @@
+     const bool noise = !framebuffer && format == GL_RGBA && type == GL_UNSIGNED_BYTE &&
+                        read_buffer_of_default_framebuffer_ != GL_NONE &&
+                        pack.skip_pixels + width <= (pack.row_length > 0 ? pack.row_length : width) &&
+-                       from_x < to_x && from_y < to_y && LdsFarblingKey();
++                       from_x < to_x && from_y < to_y &&
++                       LdsFarblingKey(LdsNoiseSurface::kWebGL);  // patch 0079
+     const bool shared = pixels->IsShared();
+     const bool whole = !shared && from_x == 0 && from_y == 0 && to_x == size.width() &&
+                        to_y == size.height();
+@@ -6702,6 +6703,14 @@
+       &source_image_status, gfx::SizeF(*params.width, *params.height));
+   if (source_image_status != kNormalSourceImageStatus)
+     return;
++  // Local Device Studio (patch 0079): a 2D canvas as getImageData() reads it (lds_farbling.h).
++  if (context_host->IsRenderingContext2D()) {
++    image = LdsNoiseSourceImage(To<StaticBitmapImage>(image.get()));
++    if (!image) {
++      SynthesizeGLError(GL_OUT_OF_MEMORY, func_name, "out of memory");
++      return;
++    }
++  }
+ 
+   // The implementation of GetSourceImageForCanvas for both subclasses of
+   // CanvasRenderingContextHost (HTMLCanvasElement and OffscreenCanvas) always
+--- a/third_party/blink/renderer/modules/webcodecs/video_frame.cc
++++ b/third_party/blink/renderer/modules/webcodecs/video_frame.cc
+@@ -123,7 +123,10 @@
+   }
+   base::AutoLock lock(LdsCanvasFramesLock());
+   const auto it = LdsCanvasFrames().find(frame.unique_id().GetUnsafeValue());
+-  return it == LdsCanvasFrames().end() ? std::nullopt : std::optional<bool>(it->second);
++  // patch 0079: none on a surface --lds-noise-surfaces leaves out
++  return it == LdsCanvasFrames().end() || !LdsFarblingKey(LdsNoiseSurfaceOf(it->second))
++             ? std::nullopt
++             : std::optional<bool>(it->second);
+ }
+ 
+ // Set during the copy LdsCanvasFrameCopy makes for itself.
+@@ -785,6 +788,14 @@
+ 
+   SourceImageStatus status = kInvalidSourceImageStatus;
+   auto image = image_source->GetSourceImageForCanvas(&status, source_size);
++  // Local Device Studio (patch 0079): a 2D canvas's frame as getImageData() reads it.
++  if (image && status == kNormalSourceImageStatus &&
++      ((source->IsHTMLCanvasElement() &&
++        source->GetAsHTMLCanvasElement()->IsRenderingContext2D()) ||
++       (source->IsOffscreenCanvas() &&
++        source->GetAsOffscreenCanvas()->IsRenderingContext2D()))) {
++    image = LdsNoiseSourceImage(To<StaticBitmapImage>(image.get()));
++  }
+   if (!image || status != kNormalSourceImageStatus) {
+     exception_state.ThrowDOMException(DOMExceptionCode::kInvalidStateError,
+                                       "Invalid source state");
+--- a/content/app/lds_switches_c.inc
++++ b/content/app/lds_switches_c.inc
+@@ -302,6 +302,18 @@
+      .problem = [](std::string_view v) -> const char* {
+        return v == "intel" || v == "amd" ? nullptr : "not intel or amd";
+      }},
++    // patch 0079 (noise_surfaces): the "profile" noise mode on the listed surfaces only
++    // (third_party/blink/renderer/core/canvas_interventions/lds_noise.h); only with the seed
++    {.name = "lds-noise-surfaces",
++     .problem = [](std::string_view v) -> const char* {
++       const std::vector<std::string_view> list =
++           base::SplitStringPiece(v, ",", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL);
++       return v == "none" || (!v.empty() && std::ranges::all_of(list, [](std::string_view s) {
++                return s == "canvas" || s == "webgl" || s == "audio";
++              }))
++                  ? nullptr
++                  : "not none or a comma-separated subset of: canvas webgl audio";
++     }, .needs = "lds-farbling-seed"},
+ };
+ 
+ }  // namespace content::lds
+--- a/third_party/blink/renderer/core/imagebitmap/image_bitmap.cc
++++ b/third_party/blink/renderer/core/imagebitmap/image_bitmap.cc
+@@ -22,6 +22,7 @@
+ #include "third_party/blink/renderer/bindings/core/v8/script_promise_resolver.h"
+ #include "third_party/blink/renderer/bindings/core/v8/to_v8_traits.h"
+ #include "third_party/blink/renderer/bindings/core/v8/v8_throw_dom_exception.h"
++#include "third_party/blink/renderer/core/canvas_interventions/lds_farbling.h"
+ #include "third_party/blink/renderer/core/dom/dom_exception.h"
+ #include "third_party/blink/renderer/core/html/canvas/html_canvas_element.h"
+ #include "third_party/blink/renderer/core/html/canvas/image_data.h"
+@@ -369,6 +370,10 @@
+     return;
+   scoped_refptr<StaticBitmapImage> input =
+       To<StaticBitmapImage>(image_input.get());
++  // Local Device Studio (patch 0079): a 2D canvas as getImageData() reads it.
++  if (canvas->IsRenderingContext2D() && !(input = LdsNoiseSourceImage(input))) {
++    return;
++  }
+ 
+   const ParsedOptions parsed_options = ParseOptions(options, crop_rect, input);
+   if (DstBufferSizeHasOverflow(parsed_options))
+@@ -394,6 +399,10 @@
+ 
+   if (status != kNormalSourceImageStatus)
+     return;
++  // Local Device Studio (patch 0079): a 2D canvas as getImageData() reads it.
++  if (offscreen_canvas->IsRenderingContext2D() && !(input = LdsNoiseSourceImage(input))) {
++    return;
++  }
+ 
+   const ParsedOptions parsed_options = ParseOptions(options, crop_rect, input);
+   if (DstBufferSizeHasOverflow(parsed_options))
+--- a/third_party/blink/renderer/modules/webgpu/external_image_utils.cc
++++ b/third_party/blink/renderer/modules/webgpu/external_image_utils.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "third_party/blink/renderer/modules/webgpu/external_image_utils.h"
+ 
++#include "third_party/blink/renderer/core/canvas_interventions/lds_farbling.h"
+ #include "third_party/blink/renderer/core/html/canvas/canvas_rendering_context_host.h"
+ #include "third_party/blink/renderer/core/html/canvas/element_image.h"
+ #include "third_party/blink/renderer/core/html/canvas/html_canvas_element.h"
+@@ -156,8 +157,15 @@
+     return {};
+   }
+ 
+-  return GetExternalImageSourceFromCanvasImageSource(canvas, dst_info,
+-                                                     exception_state);
++  std::optional<ExternalImageSource> source =
++      GetExternalImageSourceFromCanvasImageSource(canvas, dst_info, exception_state);
++  // Local Device Studio (patch 0079): a 2D canvas as getImageData() reads it.
++  if (source && source->image && canvas->IsRenderingContext2D() &&
++      !(source->image = LdsNoiseSourceImage(source->image))) {
++    exception_state.ThrowRangeError("Out of memory");
++    return {};
++  }
++  return source;
+ }
+ 
+ static constexpr uint64_t kDawnBytesPerRowAlignmentBits = 8;
+--- a/third_party/blink/renderer/modules/canvas/offscreencanvas2d/offscreen_canvas_rendering_context_2d.cc
++++ b/third_party/blink/renderer/modules/canvas/offscreencanvas2d/offscreen_canvas_rendering_context_2d.cc
+@@ -15,6 +15,7 @@
+ #include "third_party/blink/renderer/bindings/modules/v8/v8_canvas_font_stretch.h"
+ #include "third_party/blink/renderer/bindings/modules/v8/v8_canvas_text_rendering.h"
+ #include "third_party/blink/renderer/bindings/modules/v8/v8_union_offscreen_rendering_context.h"
++#include "third_party/blink/renderer/core/canvas_interventions/lds_farbling.h"
+ #include "third_party/blink/renderer/core/css/offscreen_font_selector.h"
+ #include "third_party/blink/renderer/core/css/parser/css_parser.h"
+ #include "third_party/blink/renderer/core/css/resolver/font_style_resolver.h"
+@@ -339,6 +340,9 @@
+     return nullptr;
+   }
+   scoped_refptr<StaticBitmapImage> image = GetImage();
++  // Local Device Studio (patch 0079): the bitmap as getImageData() reads the canvas,
++  // as createImageBitmap(offscreenCanvas) gives it (lds_farbling.h).
++  image = LdsNoiseSourceImage(std::move(image));
+   if (!image)
+     return nullptr;
+   image->SetOriginClean(OriginClean());

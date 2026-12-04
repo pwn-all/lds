@@ -1,0 +1,26 @@
+LDS-Features:
+Windows: popup frame
+--- a/chrome/browser/ui/views/frame/browser_frame_view_win.cc
++++ b/chrome/browser/ui/views/frame/browser_frame_view_win.cc
+@@ -260,6 +260,21 @@
+     const gfx::Rect& client_bounds) const {
+   HWND hwnd = views::HWNDForWidget(browser_widget());
+   if (!GetBrowserView()->GetTabStripVisible() && hwnd) {
++    // Local Device Studio (win-0041): the window is its client area (the window less the insets
++    // Windows, or the headless window, gives it in the window's scale factor) with this view's
++    // titlebar on top (LayoutClientView). Measure those insets on the window itself:
++    // AdjustWindowRectEx's are pixels at the system's DPI, so with a scale factor of 2 a popup's
++    // page was 10 px taller headless, 3 px wider and taller in a window, than window.open asked.
++    const gfx::Rect window = browser_widget()->GetWindowBoundsInScreen();
++    const gfx::Rect client = browser_widget()->GetClientAreaBoundsInScreen();
++    if (!client.IsEmpty() && window.Contains(client)) {
++      gfx::Rect rect = client_bounds;
++      rect.Inset(-gfx::Insets::TLBR(client.y() - window.y() + GetTopInset(false),
++                                     client.x() - window.x(),
++                                     window.bottom() - client.bottom(),
++                                     window.right() - client.right()));
++      return rect;
++    }
+     // If we don't have a tabstrip, we're either a popup or an app window, in
+     // which case we have a standard size non-client area and can just use
+     // AdjustWindowRectEx to obtain it. We check for a non-null window handle in

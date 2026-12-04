@@ -1,0 +1,257 @@
+LDS-Features: coretext_cascade
+--- a/third_party/blink/public/common/lds_font_fallback.h
++++ b/third_party/blink/public/common/lds_font_fallback.h
+@@ -438,6 +438,132 @@
+   return std::nullopt;
+ }
+ 
++// Local Device Studio (patch 0111, feature coretext_cascade, --lds-font-platform=mac): CoreText's
++// default cascade list of a font on macOS 27.2 (CTFontCopyDefaultCascadeListForLanguages), which
++// Chrome on macOS falls back through for a character neither the page's families nor its standard
++// font have (CTFontCreateForString of the primary font, mac/font_cache_mac.mm GetSubstituteFont).
++// The list is the one of the font's class less the font itself: monospace (the mono trait), serif
++// (CoreText's stylistic classes 1-7), script (10), ornamental (9), else sans; Apple's families of
++// the classes below by name (their OS/2 sFamilyClass is 0), any other font by its OS/2
++// sFamilyClass, as CoreText classes a web font (Liberation Serif 0x105 serif, DejaVu Serif 0 sans).
++// As macOS 27.2 gives it for the 184 families of two Macs (a MacBook Air M4 and a desktop Mac), and
++// the system's languages en-US (Chrome's renderer keeps them whatever its UI language): every
++// family's list was its class's less itself; walked to the first face with the character, the
++// lists give Chrome 158's CSS.getPlatformFontsForNode of 24 characters of 13 scripts after each of
++// the 161 families in 13 UI languages (standard font first) for 2955 of 2976 (the rest: the face's
++// own name reported). Under a Japanese, Korean or Traditional Chinese system CoreText puts that
++// language's CJK faces first: shortcut, en-US only, until a device of such a system is captured.
++enum class LdsCoreTextClass { kSans, kSerif, kScript, kOrnamental, kMono };
++
++inline LdsCoreTextClass LdsCoreTextClassOf(std::string_view family, bool fixed_pitch,
++                                           int os2_family_class) {
++  // CoreText's mono trait: Apple's monospaced families (Courier's and Monaco's post tables say
++  // proportional), any other font by its post table's isFixedPitch
++  static constexpr const char* kMono[] = {"Andale Mono", "Courier", "Courier New", "Menlo", "Monaco",
++                                          "PT Mono"};
++  if (fixed_pitch || std::find(std::begin(kMono), std::end(kMono), family) != std::end(kMono)) {
++    return LdsCoreTextClass::kMono;
++  }
++  static constexpr const char* kSerif[] = {
++      "Academy Engraved LET", "AppleMyungjo", "Big Caslon", "Bodoni 72", "Bodoni 72 Oldstyle",
++      "Bodoni 72 Smallcaps", "Cochin", "Copperplate", "Devanagari MT", "Didot", "Gujarati MT",
++      "Hoefler Text", "ITF Devanagari", "ITF Devanagari Marathi", "Kannada MN", "Khmer MN",
++      "Lao MN", "Malayalam MN", "Mshtakan", "Myanmar MN", "Oriya MN", "Palatino", "Party LET",
++      "Plantagenet Cherokee", "Raanana", "STIX Two Math", "STIX Two Text", "STSong", "Savoye LET",
++      "Sinhala MN", "Songti SC", "Songti TC", "Tamil MN", "Telugu MN", "Times"};
++  static constexpr const char* kScript[] = {
++      "Apple Chancery", "Bradley Hand", "Chalkboard", "Chalkboard SE", "Kokonor", "Luminari",
++      "Marker Felt", "Noteworthy", "SignPainter", "Snell Roundhand"};
++  if (std::find(std::begin(kSerif), std::end(kSerif), family) != std::end(kSerif)) {
++    return LdsCoreTextClass::kSerif;
++  }
++  if (std::find(std::begin(kScript), std::end(kScript), family) != std::end(kScript)) {
++    return LdsCoreTextClass::kScript;
++  }
++  if (family == "Herculanum") {
++    return LdsCoreTextClass::kOrnamental;
++  }
++  return os2_family_class >= 1 && os2_family_class <= 7 ? LdsCoreTextClass::kSerif
++         : os2_family_class == 9                        ? LdsCoreTextClass::kOrnamental
++         : os2_family_class == 10                       ? LdsCoreTextClass::kScript
++                                                        : LdsCoreTextClass::kSans;
++}
++
++// The face a list entry stands for with character `c`, nullopt for one no set has: ".Times Fallback"
++// is CoreText's Times New Roman less its Arabic (U+0600-06FF, 0750-077F, FB50-FDFF, FE70-FEFF) and
++// the joiners (U+200C, 200D): measured with CTFontCopyCharacterSet on macOS 27.2, nothing else
++// differs; ".Apple Symbols Fallback" (Dingbats U+2701-27BF and U+F8FF, Apple Symbols has neither)
++// and the other hidden faces are not in a set (shortcut: their characters go on down the list,
++// until a Mac's set can name such a face).
++inline std::optional<std::string_view> LdsCoreTextFace(std::string_view entry, UChar32 c) {
++  if (entry == ".Times Fallback") {
++    const bool arabic = (c >= 0x600 && c <= 0x6FF) || (c >= 0x750 && c <= 0x77F) ||
++                        (c >= 0xFB50 && c <= 0xFDFF) || (c >= 0xFE70 && c <= 0xFEFF) ||
++                        c == 0x200C || c == 0x200D;
++    return arabic ? std::nullopt : std::optional<std::string_view>("Times New Roman");
++  }
++  return entry.starts_with('.') ? std::nullopt : std::optional<std::string_view>(entry);
++}
++
++// The class's list in CoreText's order (a family named twice only once), entries as CoreText names
++// them (LdsCoreTextFace).
++inline base::span<const char* const> LdsCoreTextCascade(LdsCoreTextClass k) {
++  static constexpr const char* kSans[] = {
++      "Helvetica", "Lucida Grande", ".Apple Symbols Fallback", "PingFang SC", "PingFang TC",
++      "PingFang HK", "PingFang MO", "Hiragino Sans", "Hiragino Sans GB", "Apple SD Gothic Neo",
++      "Geeza Pro", "Noto Nastaliq Urdu", "Noto Sans Myanmar", "Noto Sans Zawgyi", "Thonburi",
++      "Kohinoor Devanagari", "Kailasa", "Kohinoor Bangla", "Kohinoor Gujarati", "Mukta Mahee",
++      "Noto Sans Kannada", "Khmer Sangam MN", "Lao Sangam MN", "Malayalam Sangam MN",
++      "Noto Sans Oriya", "Sinhala Sangam MN", "Tamil Sangam MN", "Kohinoor Telugu",
++      "Noto Sans Armenian", "Euphemia UCAS", "Menlo", "Apple Symbols", "STIX Two Math", "Galvji",
++      "Kefa III", "Apple Color Emoji"};
++  static constexpr const char* kSerif[] = {
++      ".Times Fallback", ".Apple Symbols Fallback", "Lucida Grande", "Geeza Pro",
++      "Noto Nastaliq Urdu", "Kokonor", "Songti SC", "Songti TC", "Hiragino Mincho ProN",
++      "AppleMyungjo", "Noto Serif Myanmar", "Noto Sans Zawgyi", "Thonburi", "ITF Devanagari",
++      "Kohinoor Bangla", "Kohinoor Gujarati", "Mukta Mahee", "Kannada MN", "Khmer MN", "Lao MN",
++      "Malayalam MN", "Oriya MN", "Sinhala MN", "Tamil Sangam MN", "Kohinoor Telugu",
++      "Noto Sans Armenian", "Euphemia UCAS", "Helvetica", "Menlo", "Apple Symbols", "STIX Two Math",
++      "Galvji", "Kefa III", "Apple Color Emoji"};
++  static constexpr const char* kScript[] = {
++      "Apple Chancery", "Snell Roundhand", ".Apple Symbols Fallback", "Geeza Pro",
++      "Noto Nastaliq Urdu", "Kokonor", "Songti SC", "Songti TC", "Hiragino Mincho ProN",
++      "AppleMyungjo", "Noto Serif Myanmar", "Noto Sans Zawgyi", "Thonburi", "Kohinoor Devanagari",
++      "Kohinoor Bangla", "Kohinoor Gujarati", "Mukta Mahee", "Kannada MN", "Khmer MN", "Lao MN",
++      "Malayalam MN", "Oriya MN", "Sinhala MN", "Tamil Sangam MN", "Kohinoor Telugu",
++      "Noto Sans Armenian", "Euphemia UCAS", "Helvetica", "Menlo", "Apple Symbols", "STIX Two Math",
++      "Galvji", "Kefa III", "Apple Color Emoji"};
++  static constexpr const char* kOrnamental[] = {
++      "Zapfino", ".Apple Symbols Fallback", "Geeza Pro", "Noto Nastaliq Urdu", "Kokonor",
++      "Songti SC", "Songti TC", "Hiragino Mincho ProN", "AppleMyungjo", "Noto Serif Myanmar",
++      "Noto Sans Zawgyi", "Thonburi", "Kohinoor Devanagari", "Kohinoor Bangla", "Kohinoor Gujarati",
++      "Mukta Mahee", "Kannada MN", "Khmer MN", "Lao MN", "Malayalam MN", "Oriya MN", "Sinhala MN",
++      "Tamil Sangam MN", "Kohinoor Telugu", "Noto Sans Armenian", "Euphemia UCAS", "Helvetica",
++      "Menlo", "Apple Symbols", "STIX Two Math", "Galvji", "Kefa III", "Apple Color Emoji"};
++  static constexpr const char* kMono[] = {
++      "Menlo", "Monaco", ".Apple Symbols Fallback", "Courier New", "Helvetica", "Lucida Grande",
++      "PingFang SC", "PingFang TC", "PingFang HK", "PingFang MO", "Hiragino Sans",
++      "Hiragino Sans GB", "Apple SD Gothic Neo", "Geeza Pro", "Noto Nastaliq Urdu",
++      "Noto Sans Myanmar", "Noto Sans Zawgyi", "Ayuthaya", "Kohinoor Devanagari", "Kailasa",
++      "Kohinoor Bangla", "Kohinoor Gujarati", "Mukta Mahee", "Noto Sans Kannada", "Khmer Sangam MN",
++      "Lao Sangam MN", "Malayalam Sangam MN", "Noto Sans Oriya", "Sinhala Sangam MN",
++      "Tamil Sangam MN", "Kohinoor Telugu", "Noto Sans Armenian", "Euphemia UCAS", "Apple Symbols",
++      "STIX Two Math", "Galvji", "Kefa III", "Apple Color Emoji"};
++  switch (k) {
++    case LdsCoreTextClass::kSerif:
++      return kSerif;
++    case LdsCoreTextClass::kScript:
++      return kScript;
++    case LdsCoreTextClass::kOrnamental:
++      return kOrnamental;
++    case LdsCoreTextClass::kMono:
++      return kMono;
++    case LdsCoreTextClass::kSans:
++      return kSans;
++  }
++  return kSans;
++}
++
+ }  // namespace blink::lds
+ 
+ #endif  // THIRD_PARTY_BLINK_PUBLIC_COMMON_LDS_FONT_FALLBACK_H_
+--- a/third_party/blink/renderer/platform/fonts/linux/font_cache_linux.cc
++++ b/third_party/blink/renderer/platform/fonts/linux/font_cache_linux.cc
+@@ -212,6 +212,58 @@
+     }
+   }
+ 
++  // Local Device Studio (patch 0111, --lds-font-platform=mac): a character of another script in the
++  // face CoreText's CTFontCreateForString takes after the primary font, as Chrome on macOS asks it
++  // once the page's families and its standard font lack the character (mac/font_cache_mac.mm): the
++  // first face of the primary's default cascade list (lds::LdsCoreTextCascade, by the primary's
++  // class) the set has, under its own name, with the character, the primary itself skipped (hidden
++  // entries by lds::LdsCoreTextFace). Where the set's PingFang is an alias (no stack here draws its
++  // hvgl outlines) the list goes on past it: 0099's stand-ins have kana and symbols PingFang has not. fontconfig's sort had no primary font (
++  // after every family Arial Hebrew, Arial, Tahoma, AppleGothic, Hiragino Maru Gothic ProN where
++  // CoreText takes Lucida Grande or Times New Roman, Geeza Pro, Thonburi, Apple SD Gothic Neo or
++  // AppleMyungjo, Hiragino Sans or Songti SC; under a Chinese UI, whose standard font PingFang SC has
++  // no Cyrillic, Cyrillic took fontconfig's face where CoreText's is Helvetica). Not after the system
++  // font (its .SF faces) nor for emoji; none of the list with it: fontconfig's, below.
++  if (GetLdsFontPlatform() == LdsFontPlatform::kMac &&
++      fallback_priority == FontFallbackPriority::kText && font_data_to_substitute &&
++      font_data_to_substitute->PlatformData().Typeface()) {
++    UErrorCode status = U_ZERO_ERROR;
++    auto own_family = [](const SimpleFontData* data) {  // as 0099's: the typeface's family name
++      SkString name;
++      data->PlatformData().Typeface()->getFamilyName(&name);
++      return std::string(name.c_str(), name.size());
++    };
++    const SkTypeface& primary_face = *font_data_to_substitute->PlatformData().Typeface();
++    const std::string primary = own_family(font_data_to_substitute);
++    if (uscript_getScript(c, &status) != USCRIPT_HAN && primary != "System Font") {
++      uint8_t os2_class = 0;  // OS/2 sFamilyClass's class byte
++      if (primary_face.getTableData(SkSetFourByteTag('O', 'S', '/', '2'), 30, 1, &os2_class) != 1) {
++        os2_class = 0;
++      }
++      // post.isFixedPitch, CoreText's mono trait (Skia's Fontations typefaces all say isFixedPitch())
++      uint8_t post[4] = {};
++      const bool fixed_pitch =
++          primary_face.getTableData(SkSetFourByteTag('p', 'o', 's', 't'), 12, 4, post) == 4 &&
++          (post[0] | post[1] | post[2] | post[3]) != 0;
++      auto face = [&](std::string_view family) -> const SimpleFontData* {
++        const SimpleFontData* data = GetFontData(
++            font_description, AtomicString::FromUtf8(family));
++        return data && own_family(data) == family && data->GlyphForCharacter(c) ? data : nullptr;
++      };
++      for (std::string_view entry : lds::LdsCoreTextCascade(lds::LdsCoreTextClassOf(
++               primary, fixed_pitch, os2_class))) {
++        const std::optional<std::string_view> visible = lds::LdsCoreTextFace(entry, c);
++        if (!visible || *visible == primary) {
++          continue;
++        }
++        const std::string_view family = *visible;
++        if (const SimpleFontData* data = face(family)) {
++          return data;
++        }
++      }
++    }
++  }
++
+   // Local Device Studio (patch 0102, --lds-font-platform=win): Chrome on Windows' own choices
+   // (lds::LdsWindowsFallbackFamilies, the families of fonts/win/font_fallback_win.cc), the first
+   // the set has with the character; fontconfig's fallback below stands in for DirectWrite's after
+--- a/lds/font_fallback_unittest.cc
++++ b/lds/font_fallback_unittest.cc
+@@ -148,6 +148,57 @@
+   EXPECT_FALSE(LdsWindowsFamilySuffix(" heavy"));
+ }
+ 
++TEST(LdsFontFallbackTest, CoreTextCascade) {
++  // patch 0111: CoreText's classes on macOS 27.2: Apple's families by name, others by OS/2
++  using enum LdsCoreTextClass;
++  EXPECT_EQ(LdsCoreTextClassOf("Big Caslon", false, 0), kSerif);
++  EXPECT_EQ(LdsCoreTextClassOf("Times", false, 0), kSerif);
++  EXPECT_EQ(LdsCoreTextClassOf("Georgia", false, 4), kSerif);   // sFamilyClass 0x403
++  EXPECT_EQ(LdsCoreTextClassOf("Liberation Serif", false, 1), kSerif);
++  EXPECT_EQ(LdsCoreTextClassOf("DejaVu Serif", false, 0), kSans);  // CoreText's too
++  EXPECT_EQ(LdsCoreTextClassOf("Al Nile", false, 0), kSans);
++  EXPECT_EQ(LdsCoreTextClassOf("Noto Sans Armenian", false, 0), kSans);
++  EXPECT_EQ(LdsCoreTextClassOf("Bradley Hand", false, 0), kScript);
++  EXPECT_EQ(LdsCoreTextClassOf("Zapfino", false, 10), kScript);
++  EXPECT_EQ(LdsCoreTextClassOf("Herculanum", false, 0), kOrnamental);
++  EXPECT_EQ(LdsCoreTextClassOf("Courier", false, 5), kMono);  // its post table says proportional
++  EXPECT_EQ(LdsCoreTextClassOf("Monaco", false, 8), kMono);
++  EXPECT_EQ(LdsCoreTextClassOf("Liberation Mono", true, 8), kMono);
++  // the hidden entries: .Times Fallback is Times New Roman but for Arabic; the others in no set
++  EXPECT_EQ(LdsCoreTextFace(".Times Fallback", 0x5E9), "Times New Roman");  // Hebrew
++  EXPECT_EQ(LdsCoreTextFace(".Times Fallback", 0x416), "Times New Roman");  // Cyrillic
++  EXPECT_FALSE(LdsCoreTextFace(".Times Fallback", 0x645));                  // Arabic: Geeza Pro's
++  EXPECT_FALSE(LdsCoreTextFace(".Times Fallback", 0xFEE1));
++  EXPECT_FALSE(LdsCoreTextFace(".Apple Symbols Fallback", 0x2702));
++  EXPECT_EQ(LdsCoreTextFace("Geeza Pro", 0x645), "Geeza Pro");
++  // each list as CoreText orders it, a family once
++  auto starts = [](LdsCoreTextClass k, std::vector<std::string_view> head) {
++    const auto list = LdsCoreTextCascade(k);
++    return std::equal(head.begin(), head.end(), list.begin());
++  };
++  EXPECT_TRUE(starts(kSans, {"Helvetica", "Lucida Grande", ".Apple Symbols Fallback", "PingFang SC"}));
++  EXPECT_TRUE(starts(kSerif, {".Times Fallback", ".Apple Symbols Fallback", "Lucida Grande", "Geeza Pro"}));
++  EXPECT_TRUE(starts(kScript, {"Apple Chancery", "Snell Roundhand", ".Apple Symbols Fallback"}));
++  EXPECT_TRUE(starts(kOrnamental, {"Zapfino", ".Apple Symbols Fallback", "Geeza Pro"}));
++  EXPECT_TRUE(starts(kMono, {"Menlo", "Monaco", ".Apple Symbols Fallback", "Courier New"}));
++  for (LdsCoreTextClass k : {kSans, kSerif, kScript, kOrnamental, kMono}) {
++    const auto list = LdsCoreTextCascade(k);
++    EXPECT_EQ(std::set<std::string_view>(list.begin(), list.end()).size(), list.size());
++    EXPECT_EQ(std::string_view(list.back()), "Apple Color Emoji");
++  }
++  // Thai in a sans face's list is Thonburi, in a monospace one's Ayuthaya; Devanagari after a serif
++  // face ITF Devanagari, after a script face Kohinoor Devanagari
++  auto has = [](LdsCoreTextClass k, std::string_view f) {
++    const auto list = LdsCoreTextCascade(k);
++    return std::find(list.begin(), list.end(), f) != list.end();
++  };
++  EXPECT_TRUE(has(kSans, "Thonburi") && !has(kSans, "Ayuthaya"));
++  EXPECT_TRUE(has(kMono, "Ayuthaya") && !has(kMono, "Thonburi"));
++  EXPECT_TRUE(has(kSerif, "ITF Devanagari") && !has(kSerif, "Kohinoor Devanagari"));
++  EXPECT_TRUE(has(kScript, "Kohinoor Devanagari") && !has(kScript, "ITF Devanagari"));
++  EXPECT_TRUE(has(kSerif, "Noto Serif Myanmar") && has(kSans, "Noto Sans Myanmar"));
++}
++
+ TEST(LdsFontFallbackTest, TheSwitchIsChecked) {
+   EXPECT_EQ(content::lds::LdsSwitchProblem("lds-font-fallback", base::Base64Encode(kChain)),
+             nullptr);

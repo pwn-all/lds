@@ -1,0 +1,90 @@
+Subject: [PATCH] LDS: coretext cjk language
+
+LDS-Features: coretext_cjk_language
+--- a/Source/WebCore/platform/graphics/skia/FontCacheSkia.cpp
++++ b/Source/WebCore/platform/graphics/skia/FontCacheSkia.cpp
+@@ -344,6 +344,11 @@
+             return named(family);
+ #if !OS(ANDROID) && (!PLATFORM(WIN) || USE(SKIA_FONTCONFIG))
+         auto chosen = LDSCoreText::faceByTrait(family, primaryTrait, slanted, { }, static_cast<int>(description.weight()));
++        // LDS (0105): after the system font a CJK family's own weight steps, as Safari draws them
++        if (auto step = LDSCoreText::systemCJKFace(family, static_cast<int>(description.weight())); system && !step.empty()) {
++            if (auto exact = ldsFaceByPostScriptName(std::string(step).c_str()); exact && chosen)
++                chosen = LDSCoreText::Face { exact->first, exact->second, chosen->weight, std::string(step), false };
++        }
+         auto hidden = chosen ? cache.fontManager().makeFromFile(chosen->file.c_str(), chosen->index & 0xFFFF) : nullptr;
+         if (!hidden)
+             return nullptr;
+@@ -382,7 +387,12 @@
+             // Safari 27.2's 永 after system-ui is that face at every size (15.875 px at 16 px, its trak; 0.99125 em at
+             // 20 px, where CoreText's own walk turns to Display) and its box follows the CSS weight from 100 to 900
+ #if !OS(ANDROID) && (!PLATFORM(WIN) || USE(SKIA_FONTCONFIG))
+-            if (auto text = ldsFaceByPostScriptName(".PingFangUITextSC-Regular")) {
++            // LDS (0105): the content language's region first (zh-Hant TC's), then SC's, TC's and HK's
++            auto first = LDSCoreText::pingFangUIText(description.computedLocale().string().utf8().data());
++            for (auto name : { first, std::string(".PingFangUITextSC-Regular"), std::string(".PingFangUITextTC-Regular"), std::string(".PingFangUITextHK-Regular") }) {
++                auto text = ldsFaceByPostScriptName(name.c_str());
++                if (!text)
++                    continue;
+                 if (auto face = cache.fontManager().makeFromFile(text->first.c_str(), text->second & 0xFFFF)) {
+                     face = ldsWithTraitVariations(WTF::move(face), description, true);
+                     face = ldsSharedFace(WTF::move(face), text->first + ' ' + std::to_string(text->second & 0xFFFF));
+--- a/Source/WebCore/platform/graphics/skia/LDSCoreText.h
++++ b/Source/WebCore/platform/graphics/skia/LDSCoreText.h
+@@ -1549,23 +1549,49 @@
+ }
+ 
+ // The system font's CJK faces a content language puts first, where the table's face is one of them (macOS 27.2,
+-// CTFontCreateForStringWithLanguage after the system font: ja .Hiragino Kaku Gothic Interface, then .Hiragino Sans GB
+-// Interface; ko .Apple SD Gothic NeoI, each 48236 of 48236 CJK code points; traditional Chinese .CJK Symbols Fallback
+-// TC, its PingFang not drawn here)
++// CTFontCreateForStringWithLanguage after the system font: ja .Hiragino Kaku Gothic Interface; ko .Apple SD Gothic
++// NeoI, each 48236 of 48236 CJK code points). LDS (0105): Safari 27.2 itself, each of 1462 code points at 9 weights:
++// in ja what .Hiragino Kaku Gothic Interface lacks stays the table's face (Han in .PingFang UI, 15.88 px at 16 px), not
++// .Hiragino Sans GB Interface's (14.77); traditional Chinese puts no face first (kana and symbols in .Hiragino Kaku
++// Gothic Interface, not .CJK Symbols Fallback TC: its PingFang is TC's, pingFangUIText)
+ inline std::span<const std::string_view> systemCJKFirst(std::string_view family, std::string_view locale)
+ {
+     static constexpr std::string_view cjk[] = { ".PingFang", ".CJK Symbols Fallback SC", ".Hiragino Kaku Gothic Interface",
+         ".Apple SD Gothic NeoI", ".Hiragino Sans GB Interface" };
+-    static constexpr std::string_view ja[] = { ".Hiragino Kaku Gothic Interface", ".Hiragino Sans GB Interface" };
++    static constexpr std::string_view ja[] = { ".Hiragino Kaku Gothic Interface" };
+     static constexpr std::string_view ko[] = { ".Apple SD Gothic NeoI" };
+-    static constexpr std::string_view tc[] = { ".CJK Symbols Fallback TC" };
+     if (std::ranges::find(cjk, family) == std::end(cjk))
+         return { };
+     auto tag = lowerTag(locale);
+     auto language = std::string_view(tag).substr(0, tag.find('-'));
+-    auto pingFang = pingFangFor(tag);
+     return language == "ja" ? std::span<const std::string_view>(ja) : language == "ko" ? std::span<const std::string_view>(ko)
+-        : !pingFang.empty() && pingFang != "PingFang SC" ? std::span<const std::string_view>(tc) : std::span<const std::string_view>();
++        : std::span<const std::string_view>();
++}
++
++// LDS (0105): .PingFang UI's Text face after the system font for a content language: TC, HK or MO's for traditional
++// Chinese (pingFangFor), else SC's (Safari 27.2 in zh-Hant: 、 and 。 centred, TC's glyphs of 108 of 1462 code points)
++inline std::string pingFangUIText(std::string_view locale)
++{
++    auto pingFang = pingFangFor(lowerTag(locale));
++    auto region = pingFang.empty() ? std::string_view("SC") : pingFang.substr(pingFang.size() - 2);
++    return ".PingFangUIText" + std::string(region) + "-Regular";
++}
++
++// LDS (0105): the face Safari 27.2 draws a hidden CJK family in after the system font at a CSS weight, the family's own
++// steps rather than CSS's rule (faceByTrait's): .Hiragino Kaku Gothic Interface W0 at 100, W2 at 300, W5 at 600, W8 at
++// 900; .Apple SD Gothic NeoI's Heavy from 800 (Safari 27.2 on macOS 27.2, glyph boxes of 永 and う at 16 px against each
++// face's, 9 of 9 weights each). Empty: faceByTrait's.
++inline std::string_view systemCJKFace(std::string_view family, int cssWeight)
++{
++    static constexpr std::string_view hiragino[] = { ".HiraKakuInterface-W0", ".HiraKakuInterface-W1", ".HiraKakuInterface-W2",
++        ".HiraKakuInterface-W4", ".HiraKakuInterface-W5", ".HiraKakuInterface-W5", ".HiraKakuInterface-W6",
++        ".HiraKakuInterface-W7", ".HiraKakuInterface-W8" };
++    static constexpr std::string_view gothic[] = { ".AppleSDGothicNeoI-Thin", ".AppleSDGothicNeoI-UltraLight",
++        ".AppleSDGothicNeoI-Light", ".AppleSDGothicNeoI-Regular", ".AppleSDGothicNeoI-Medium", ".AppleSDGothicNeoI-SemiBold",
++        ".AppleSDGothicNeoI-Bold", ".AppleSDGothicNeoI-Heavy", ".AppleSDGothicNeoI-Heavy" };
++    int step = std::clamp((cssWeight + 50) / 100, 1, 9) - 1; // Safari's mapWeight buckets: 150 to 249 is 200's
++    return family == ".Hiragino Kaku Gothic Interface" ? hiragino[step] : family == ".Apple SD Gothic NeoI" ? gothic[step]
++        : std::string_view();
+ }
+ 
+ // Safari's synthetic bold (FontCoreText.cpp Font::platformInit): a face without CoreText's bold trait (its weight

@@ -1,0 +1,205 @@
+LDS-Features:
+Windows: speech
+--- a/content/browser/speech/tts_win.cc
++++ b/content/browser/speech/tts_win.cc
+@@ -27,6 +27,7 @@
+ #include "base/threading/sequence_bound.h"
+ #include "base/values.h"
+ #include "base/win/scoped_co_mem.h"
++#include "content/browser/speech/lds_tts_platform.h"  // Local Device Studio
+ #include "content/browser/speech/tts_platform_impl.h"
+ #include "content/browser/speech/tts_win_utils.h"
+ #include "content/public/browser/browser_task_traits.h"
+@@ -719,6 +720,9 @@
+ 
+ // static
+ TtsPlatformImpl* TtsPlatformImpl::GetInstance() {
++  if (LdsTtsPlatform* lds = LdsTtsPlatform::GetInstance()) {
++    return lds;  // Local Device Studio (--lds-speech-voices, win-0047): SAPI is never asked
++  }
+   return TtsPlatformImplWin::GetInstance();
+ }
+ 
+--- /dev/null
++++ b/content/browser/speech/lds_tts_platform.h
+@@ -0,0 +1,180 @@
++// Copyright 2026 Local Device Studio. Use of this source code is governed by a BSD-style license.
++//
++// Local Device Studio (native/chromium/win, win-0047): patch 0047's --lds-speech-voices for the OSes
++// whose speech file the series does not change (Windows): the device's voices, spoken silently
++// with a word event at about 14 characters a second, as 0047 does inside TtsPlatformImplLinux. The
++// OS's speech service (SAPI) is never asked, so none of this machine's voices reaches a page.
++// shortcut: a second copy of 0047's code until the series is rebased; then tts_linux.cc uses this.
++
++#ifndef CONTENT_BROWSER_SPEECH_LDS_TTS_PLATFORM_H_
++#define CONTENT_BROWSER_SPEECH_LDS_TTS_PLATFORM_H_
++
++#include <algorithm>
++#include <memory>
++#include <optional>
++#include <string>
++#include <vector>
++
++#include "base/command_line.h"
++#include "base/functional/bind.h"
++#include "base/no_destructor.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/time/time.h"
++#include "base/timer/timer.h"
++#include "content/browser/speech/lds_speech.h"
++#include "content/browser/speech/tts_platform_impl.h"
++#include "content/public/browser/browser_task_traits.h"
++#include "content/public/browser/browser_thread.h"
++#include "content/public/browser/tts_controller.h"
++
++namespace content {
++
++class LdsTtsPlatform : public TtsPlatformImpl {
++ public:
++  // The platform --lds-speech-voices asks for (checked at startup, lds_switches_c.inc), or null.
++  static LdsTtsPlatform* GetInstance() {
++    static base::NoDestructor<std::unique_ptr<LdsTtsPlatform>> instance([] {
++      const base::CommandLine& cl = *base::CommandLine::ForCurrentProcess();
++      std::optional<std::vector<LdsVoice>> voices;
++      if (cl.HasSwitch("lds-speech-voices")) {
++        voices = LdsParseSpeechVoices(cl.GetSwitchValueASCII("lds-speech-voices"));
++      }
++      return voices ? std::make_unique<LdsTtsPlatform>(std::move(*voices)) : nullptr;
++    }());
++    return instance->get();
++  }
++
++  explicit LdsTtsPlatform(std::vector<LdsVoice> voices) : voices_(std::move(voices)) {}
++
++  bool PlatformImplSupported() override { return true; }
++  bool PlatformImplInitialized() override { return true; }
++
++  void Speak(int utterance_id,
++             const std::string& utterance,
++             const std::string& lang,
++             const VoiceData& voice,
++             const UtteranceContinuousParameters& params,
++             base::OnceCallback<void(bool)> on_speak_finished) override {
++    timer_.Stop();
++    utterance_id_ = utterance_id;
++    paused_ = false;
++    TtsController::GetInstance()->StripSSML(
++        utterance, base::BindOnce(&LdsTtsPlatform::SpeakParsed, base::Unretained(this),
++                                  utterance_id, static_cast<float>(params.rate),
++                                  std::move(on_speak_finished)));
++  }
++
++  bool StopSpeaking() override {
++    timer_.Stop();
++    paused_ = false;
++    is_speaking_ = false;
++    utterance_id_ = kNone;
++    return true;
++  }
++
++  bool IsSpeaking() override { return is_speaking_; }
++
++  void GetVoices(std::vector<VoiceData>* out_voices) override {
++    for (const LdsVoice& v : voices_) {  // in the device's order: the first is the default
++      VoiceData& voice = out_voices->emplace_back();
++      voice.native = true;
++      voice.name = v.name;
++      voice.lang = v.lang;
++      voice.remote = !v.local;
++      voice.events = {TTS_EVENT_START, TTS_EVENT_END,   TTS_EVENT_WORD,
++                      TTS_EVENT_PAUSE, TTS_EVENT_RESUME, TTS_EVENT_CANCELLED};
++    }
++  }
++
++  void Pause() override {
++    if (paused_ || !is_speaking_) {
++      return;
++    }
++    timer_.Stop();
++    paused_ = true;
++    Event(TTS_EVENT_PAUSE, last_, -1);
++  }
++
++  void Resume() override {
++    if (!paused_ || !is_speaking_) {
++      return;
++    }
++    paused_ = false;
++    Event(TTS_EVENT_RESUME, last_, -1);
++    NextEvent();
++  }
++
++  void Shutdown() override { timer_.Stop(); }
++
++ private:
++  static constexpr int kNone = -1;
++
++  void SpeakParsed(int utterance_id,
++                   float rate,
++                   base::OnceCallback<void(bool)> on_speak_finished,
++                   const std::string& parsed_utterance) {
++    if (utterance_id != utterance_id_) {  // stopped while the SSML was stripped
++      std::move(on_speak_finished).Run(false);
++      return;
++    }
++    // about 14 characters a second at the normal rate; Blink's rate is 0.1..10, 1 by default
++    char_seconds_ = 1.0 / (14.0 * (rate > 0 ? std::clamp(rate, 0.1f, 10.0f) : 1.0f));
++    text_ = base::UTF8ToUTF16(parsed_utterance);
++    next_ = last_ = 0;
++    is_speaking_ = true;
++    std::move(on_speak_finished).Run(true);
++    Event(TTS_EVENT_START, 0, -1);
++    NextEvent();
++  }
++
++  void Event(TtsEventType type, int char_index, int length) {
++    GetUIThreadTaskRunner({})->PostTask(
++        FROM_HERE, base::BindOnce(&TtsController::OnTtsEvent,
++                                  base::Unretained(TtsController::GetInstance()), utterance_id_,
++                                  type, char_index, length, std::string()));
++  }
++
++  // The next word's boundary or the end, at the time its first character is reached.
++  void NextEvent() {
++    const auto space = [](char16_t c) { return c == ' ' || (c >= '\t' && c <= '\r'); };
++    size_t start = next_;
++    while (start < text_.size() && space(text_[start])) {
++      ++start;
++    }
++    const bool end = start >= text_.size();
++    const size_t at = end ? text_.size() : start;
++    size_t stop = start;
++    while (stop < text_.size() && !space(text_[stop])) {
++      ++stop;
++    }
++    timer_.Start(FROM_HERE, base::Seconds((at - last_) * char_seconds_),
++                 base::BindOnce(
++                     [](LdsTtsPlatform* self, bool end, size_t at, size_t stop) {
++                       self->last_ = at;
++                       if (end) {
++                         self->Event(TTS_EVENT_END, at, 0);
++                         self->is_speaking_ = false;
++                         self->utterance_id_ = kNone;
++                         return;
++                       }
++                       self->Event(TTS_EVENT_WORD, at, stop - at);
++                       self->next_ = stop;
++                       self->NextEvent();
++                     },
++                     base::Unretained(this), end, at, stop));
++  }
++
++  const std::vector<LdsVoice> voices_;
++  int utterance_id_ = kNone;
++  bool is_speaking_ = false;
++  bool paused_ = false;
++  std::u16string text_;
++  size_t next_ = 0;  // where the next word may start
++  size_t last_ = 0;  // the character of the last event: the time spoken so far
++  double char_seconds_ = 0;
++  base::OneShotTimer timer_;
++};
++
++}  // namespace content
++
++#endif  // CONTENT_BROWSER_SPEECH_LDS_TTS_PLATFORM_H_

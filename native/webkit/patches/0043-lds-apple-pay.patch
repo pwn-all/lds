@@ -1,0 +1,728 @@
+Subject: [PATCH] LDS: apple pay
+
+LDS-Features: apple_pay
+--- a/Source/WebCore/CMakeLists.txt
++++ b/Source/WebCore/CMakeLists.txt
+@@ -354,6 +354,8 @@
+ set(WebCore_NON_SVG_IDL_FILES
+     Modules/airplay/WebKitPlaybackTargetAvailabilityEvent.idl
+ 
++    Modules/applepay/lds/ApplePaySession.idl
++
+     Modules/async-clipboard/Clipboard.idl
+     Modules/async-clipboard/ClipboardItem.idl
+ 
+--- a/Source/WebCore/Modules/applepay/ApplePaySession.h
++++ b/Source/WebCore/Modules/applepay/ApplePaySession.h
+@@ -178,4 +178,9 @@
+ 
+ SPECIALIZE_TYPE_TRAITS_EVENTTARGET(ApplePaySession)
+ 
++#else
++
++// LDS device-lab: Safari's ApplePaySession on a port without PassKit (LDS_APPLE_PAY, native/webkit 0043)
++#include "lds/LDSApplePay.h"
++
+ #endif
+--- /dev/null
++++ b/Source/WebCore/Modules/applepay/lds/ApplePaySession.idl
+@@ -0,0 +1,77 @@
++/*
++ * Copyright (C) 2026 LDS contributors
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS ``AS IS'' AND ANY
++ * EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR
++ * CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
++ * EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
++ * PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
++ * PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
++ * OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++// LDS device-lab: Safari's ApplePaySession (WebKit's Modules/applepay/ApplePaySession.idl, Apple Pay JS version 15,
++// applePayCapabilities of Safari 18+) on a port without PassKit, present only with LDS_APPLE_PAY (native/webkit 0043).
++// Answer-only: canMakePayments() is the device's answer, and a session that begins is cancelled, as Safari's is when
++// the person dismisses the payment sheet. The request and update arguments are not converted (any/object).
++[
++    ActiveDOMObject,
++    EnabledByDeprecatedGlobalSetting=LdsApplePayEnabled,
++    Exposed=Window,
++    SkipVTableValidation
++] interface ApplePaySession : EventTarget {
++    [CallWith=CurrentDocument] constructor(unsigned long version, object paymentRequest);
++
++    const unsigned short STATUS_SUCCESS = 0;
++    const unsigned short STATUS_FAILURE = 1;
++    const unsigned short STATUS_INVALID_BILLING_POSTAL_ADDRESS = 2;
++    const unsigned short STATUS_INVALID_SHIPPING_POSTAL_ADDRESS = 3;
++    const unsigned short STATUS_INVALID_SHIPPING_CONTACT = 4;
++    const unsigned short STATUS_PIN_REQUIRED = 5;
++    const unsigned short STATUS_PIN_INCORRECT = 6;
++    const unsigned short STATUS_PIN_LOCKOUT = 7;
++
++    [CallWith=CurrentDocument] static boolean supportsVersion(unsigned long version);
++    [CallWith=CurrentDocument] static boolean canMakePayments();
++    [CallWith=CurrentDocument] static Promise<boolean> canMakePaymentsWithActiveCard(DOMString merchantIdentifier);
++    [CallWith=CurrentDocument] static Promise<boolean> openPaymentSetup(DOMString merchantIdentifier);
++    [CallWith=CurrentDocument] static Promise<ApplePayPaymentCredentialStatusResponse> applePayCapabilities(DOMString merchantIdentifier);
++
++    undefined begin();
++    undefined abort();
++    undefined completeMerchantValidation(any merchantSession);
++    // Safari's overloads (an update dictionary, or the version 1 arguments) as one operation each: the same lengths
++    undefined completeShippingMethodSelection(any update, optional any newTotal, optional any newLineItems);
++    undefined completeShippingContactSelection(any update, optional any newShippingMethods, optional any newTotal, optional any newLineItems);
++    undefined completePaymentMethodSelection(any update, optional any newLineItems);
++    undefined completeCouponCodeChange(any update);
++    undefined completePayment(any result);
++
++    attribute EventHandler onvalidatemerchant;
++    attribute EventHandler onpaymentmethodselected;
++    attribute EventHandler onpaymentauthorized;
++    attribute EventHandler onshippingmethodselected;
++    attribute EventHandler onshippingcontactselected;
++    attribute EventHandler oncouponcodechanged;
++    attribute EventHandler oncancel;
++};
++
++// applePayCapabilities()'s answer (Apple's PaymentCredentialStatusResponse)
++[
++    JSGenerateToJSObject
++] dictionary ApplePayPaymentCredentialStatusResponse {
++    required DOMString paymentCredentialStatus;
++};
+--- /dev/null
++++ b/Source/WebCore/Modules/applepay/lds/LDSApplePay.cpp
+@@ -0,0 +1,318 @@
++/*
++ * Copyright (C) 2026 LDS contributors
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS ``AS IS'' AND ANY
++ * EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR
++ * CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
++ * EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
++ * PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
++ * PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
++ * OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#include "config.h"
++#include "LDSApplePay.h"
++
++#if !ENABLE(APPLE_PAY)
++
++#include "ContextDestructionObserverInlines.h"
++#include "DeprecatedGlobalSettings.h"
++#include "Document.h"
++#include "DocumentLoader.h"
++#include "DocumentPage.h"
++#include "Event.h"
++#include "EventNames.h"
++#include "FrameDestructionObserverInlines.h"
++#include "FrameLoader.h"
++#include "JSApplePaySession.h"
++#include "JSDOMConvertBoolean.h"
++#include "JSDOMPromiseDeferred.h"
++#include "LocalFrame.h"
++#include "PermissionsPolicy.h"
++#include "UserGestureIndicator.h"
++#include <wtf/TZoneMallocInlines.h>
++#include <wtf/text/MakeString.h>
++
++#if ENABLE(PAYMENT_REQUEST)
++#include "AddressErrors.h"
++#include "PayerErrorFields.h"
++#include "PaymentComplete.h"
++#include "PaymentHandler.h"
++#include "PaymentValidationErrors.h"
++#endif
++
++namespace WebCore {
++
++// Safari's Apple Pay JS version since Safari 18 (PaymentAPIVersionCocoa.mm: "should not be changed anymore").
++static constexpr unsigned ldsApplePayVersion = 15;
++
++// Safari's PaymentSession::isSecureForSession: the frame's document came over https.
++// shortcut: no check of the certificate chain for non-root SHA-1 signatures; add one if a page shows the difference.
++static bool isSecureForSession(const Frame* frame)
++{
++    auto* localFrame = dynamicDowncast<LocalFrame>(frame);
++    auto* loader = localFrame ? localFrame->loader().activeDocumentLoader() : nullptr;
++    return loader && loader->response().url().protocolIs("https"_s);
++}
++
++ExceptionOr<void> ldsApplePayCanCreateSession(Document& document)
++{
++    if (!PermissionsPolicy::isFeatureEnabled(PermissionsPolicy::Feature::Payment, document))
++        return Exception { ExceptionCode::SecurityError, "Third-party iframes are not allowed to request payments unless explicitly allowed via Feature-Policy (payment)"_s };
++
++    RefPtr<Frame> currentFrame = document.frame();
++    if (!currentFrame)
++        return Exception { ExceptionCode::InvalidAccessError, "Trying to start an Apple Pay session from an inactive document."_s };
++
++    if (!isSecureForSession(currentFrame.get()))
++        return Exception { ExceptionCode::InvalidAccessError, "Trying to start an Apple Pay session from an insecure document."_s };
++
++    if (!document.isTopDocument()) {
++        do {
++            RefPtr parent = currentFrame->tree().parent();
++            if (!parent) {
++                if (!currentFrame->isMainFrame())
++                    return Exception { ExceptionCode::InvalidAccessError, "Trying to start an Apple Pay session from a document in an unparented frame"_s };
++                return { };
++            }
++
++            if (!isSecureForSession(parent.get()))
++                return Exception { ExceptionCode::InvalidAccessError, "Trying to start an Apple Pay session from a document with an insecure parent frame."_s };
++
++            if (parent->isMainFrame())
++                break;
++
++            currentFrame = WTF::move(parent);
++        } while (true);
++    }
++
++    return { };
++}
++
++WTF_MAKE_TZONE_ALLOCATED_IMPL(ApplePaySession);
++
++ExceptionOr<Ref<ApplePaySession>> ApplePaySession::create(Document& document, unsigned version, JSC::Strong<JSC::JSObject>&&)
++{
++    auto canCall = ldsApplePayCanCreateSession(document);
++    if (canCall.hasException())
++        return canCall.releaseException();
++
++    if (!UserGestureIndicator::processingUserGesture())
++        return Exception { ExceptionCode::InvalidAccessError, "Must create a new ApplePaySession from a user gesture handler."_s };
++
++    if (!document.page())
++        return Exception { ExceptionCode::InvalidAccessError, "Frame is detached"_s };
++
++    // Safari's request validation starts with the version (ApplePayRequestBase.cpp); the request is not validated here.
++    if (!version || version > ldsApplePayVersion)
++        return Exception { ExceptionCode::InvalidAccessError, makeString('"', version, "\" is not a supported version."_s) };
++
++    auto session = adoptRef(*new ApplePaySession(document));
++    session->suspendIfNeeded();
++    return session;
++}
++
++ApplePaySession::ApplePaySession(Document& document)
++    : ActiveDOMObject { document }
++{
++}
++
++ApplePaySession::~ApplePaySession() = default;
++
++ScriptExecutionContext* ApplePaySession::scriptExecutionContext() const
++{
++    return ActiveDOMObject::scriptExecutionContext();
++}
++
++static ExceptionOr<void> checkCanCall(Document& document)
++{
++    auto result = ldsApplePayCanCreateSession(document);
++    if (result.hasException())
++        return result.releaseException();
++    if (!document.page())
++        return Exception { ExceptionCode::InvalidAccessError };
++    return { };
++}
++
++ExceptionOr<bool> ApplePaySession::supportsVersion(Document& document, unsigned version)
++{
++    if (!version)
++        return Exception { ExceptionCode::InvalidAccessError };
++
++    auto result = checkCanCall(document);
++    if (result.hasException())
++        return result.releaseException();
++
++    return version <= ldsApplePayVersion;
++}
++
++ExceptionOr<bool> ApplePaySession::canMakePayments(Document& document)
++{
++    auto result = checkCanCall(document);
++    if (result.hasException())
++        return result.releaseException();
++
++    return DeprecatedGlobalSettings::ldsApplePayCanMakePayments();
++}
++
++// Safari's answer when it does not disclose the person's cards (Private Browsing, scripts it treats as trackers):
++// canMakePayments(). There is no Wallet here to ask.
++ExceptionOr<void> ApplePaySession::canMakePaymentsWithActiveCard(Document& document, const String&, Ref<DeferredPromise>&& promise)
++{
++    auto result = checkCanCall(document);
++    if (result.hasException())
++        return result.releaseException();
++
++    promise->resolve<IDLBoolean>(DeprecatedGlobalSettings::ldsApplePayCanMakePayments());
++    return { };
++}
++
++// Safari opens Wallet's card setup; here the person sets up no card.
++ExceptionOr<void> ApplePaySession::openPaymentSetup(Document& document, const String&, Ref<DeferredPromise>&& promise)
++{
++    auto result = ldsApplePayCanCreateSession(document);
++    if (result.hasException())
++        return result.releaseException();
++
++    if (!UserGestureIndicator::processingUserGesture())
++        return Exception { ExceptionCode::InvalidAccessError, "Must call ApplePaySession.openPaymentSetup from a user gesture handler."_s };
++
++    if (!document.page())
++        return Exception { ExceptionCode::InvalidAccessError };
++
++    promise->resolve<IDLBoolean>(false);
++    return { };
++}
++
++// Apple's values: Apple Pay is supported but Wallet's cards are not known here, or the device has no Apple Pay.
++ExceptionOr<void> ApplePaySession::applePayCapabilities(Document& document, const String&, Ref<DeferredPromise>&& promise)
++{
++    auto result = checkCanCall(document);
++    if (result.hasException())
++        return result.releaseException();
++
++    auto status = DeprecatedGlobalSettings::ldsApplePayCanMakePayments() ? "paymentCredentialStatusUnknown"_s : "applePayUnsupported"_s;
++    promise->resolve<IDLDictionary<PaymentCredentialStatusResponse>>({ status });
++    return { };
++}
++
++ExceptionOr<void> ApplePaySession::begin()
++{
++    if (m_state != State::Idle)
++        return Exception { ExceptionCode::InvalidAccessError, "Payment session is already active."_s };
++
++    m_state = State::Active;
++    // No payment sheet here: the session is cancelled, as Safari's is when the person dismisses the sheet.
++    // shortcut: a plain Event, not Safari's ApplePayCancelEvent (sessionError {code: "unknown"}); add that interface
++    // if a page reads it.
++    queueTaskKeepingObjectAlive(*this, TaskSource::Payment, [](auto& session) {
++        if (session.m_state != State::Active)
++            return;
++        session.m_state = State::Canceled;
++        session.dispatchEvent(Event::create(eventNames().cancelEvent, Event::CanBubble::No, Event::IsCancelable::No));
++    });
++    return { };
++}
++
++ExceptionOr<void> ApplePaySession::abort()
++{
++    if (m_state != State::Active)
++        return Exception { ExceptionCode::InvalidAccessError };
++
++    m_state = State::Aborted;
++    return { };
++}
++
++// No merchant validation, selection or authorization ever starts: Safari refuses each completion then.
++ExceptionOr<void> ApplePaySession::completeMerchantValidation(JSC::JSValue)
++{
++    return Exception { ExceptionCode::InvalidAccessError };
++}
++
++ExceptionOr<void> ApplePaySession::completeShippingMethodSelection(JSC::JSValue, JSC::JSValue, JSC::JSValue)
++{
++    return Exception { ExceptionCode::InvalidAccessError };
++}
++
++ExceptionOr<void> ApplePaySession::completeShippingContactSelection(JSC::JSValue, JSC::JSValue, JSC::JSValue, JSC::JSValue)
++{
++    return Exception { ExceptionCode::InvalidAccessError };
++}
++
++ExceptionOr<void> ApplePaySession::completePaymentMethodSelection(JSC::JSValue, JSC::JSValue)
++{
++    return Exception { ExceptionCode::InvalidAccessError };
++}
++
++ExceptionOr<void> ApplePaySession::completeCouponCodeChange(JSC::JSValue)
++{
++    return Exception { ExceptionCode::InvalidAccessError };
++}
++
++ExceptionOr<void> ApplePaySession::completePayment(JSC::JSValue)
++{
++    return Exception { ExceptionCode::InvalidAccessError };
++}
++
++#if ENABLE(PAYMENT_REQUEST)
++
++bool ldsApplePayHandlesIdentifier(const PaymentRequest::MethodIdentifier& identifier)
++{
++    auto* url = std::get_if<URL>(&identifier);
++    return url && DeprecatedGlobalSettings::ldsApplePayEnabled() && url->host() == "apple.com"_s && url->path() == "/apple-pay"_s;
++}
++
++// The method's data is not validated (Safari converts it to an ApplePayRequest); no sheet is shown.
++class LDSApplePayPaymentHandler final : public PaymentHandler {
++public:
++    explicit LDSApplePayPaymentHandler(PaymentRequest& paymentRequest)
++        : m_paymentRequest(paymentRequest)
++    {
++    }
++
++private:
++    ExceptionOr<void> convertData(Document&, JSC::JSValue) final { return { }; }
++
++    // As Safari's request when the person dismisses the sheet: show() rejects with an AbortError.
++    ExceptionOr<void> show(Document&) final
++    {
++        ActiveDOMObject::queueTaskKeepingObjectAlive(m_paymentRequest.get(), TaskSource::Payment, [](auto& request) {
++            request.cancel();
++        });
++        return { };
++    }
++
++    bool canAbortSession() final { return true; }
++    void hide() final { }
++    void canMakePayment(Document&, Function<void(bool)>&& completionHandler) final { completionHandler(DeprecatedGlobalSettings::ldsApplePayCanMakePayments()); }
++    ExceptionOr<void> detailsUpdated(PaymentRequest::UpdateReason, String&&, AddressErrors&&, PayerErrorFields&&, JSC::JSObject*) final { return { }; }
++    ExceptionOr<void> merchantValidationCompleted(JSC::JSValue&&) final { return { }; }
++    ExceptionOr<void> complete(Document&, std::optional<PaymentComplete>&&, String&&) final { return { }; }
++    ExceptionOr<void> retry(PaymentValidationErrors&&) final { return { }; }
++
++    const Ref<PaymentRequest> m_paymentRequest;
++};
++
++RefPtr<PaymentHandler> ldsApplePayPaymentHandler(PaymentRequest& paymentRequest)
++{
++    return adoptRef(*new LDSApplePayPaymentHandler(paymentRequest));
++}
++
++#endif // ENABLE(PAYMENT_REQUEST)
++
++} // namespace WebCore
++
++#endif // !ENABLE(APPLE_PAY)
+--- /dev/null
++++ b/Source/WebCore/Modules/applepay/lds/LDSApplePay.h
+@@ -0,0 +1,125 @@
++/*
++ * Copyright (C) 2026 LDS contributors
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS ``AS IS'' AND ANY
++ * EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR
++ * CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
++ * EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
++ * PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
++ * PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
++ * OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#pragma once
++
++#if !ENABLE(APPLE_PAY)
++
++#include "ActiveDOMObject.h"
++#include "EventTarget.h"
++#include "EventTargetInterfaces.h"
++#include "ExceptionOr.h"
++#include <JavaScriptCore/JSCJSValue.h>
++#include <JavaScriptCore/Strong.h>
++#include <wtf/RefCounted.h>
++
++#if ENABLE(PAYMENT_REQUEST)
++#include "PaymentRequest.h"
++#endif
++
++namespace JSC {
++class JSObject;
++}
++
++namespace WebCore {
++
++class DeferredPromise;
++class Document;
++class PaymentHandler;
++
++// LDS device-lab (LDS_APPLE_PAY, native/webkit 0043): Safari's ApplePaySession and PaymentRequest's Apple
++// Pay method on a port without PassKit or a payment coordinator, answer-only, as LDS's FairPlay (0034): the device's
++// canMakePayments() answer, and sessions that end as Safari's do when the person dismisses the payment sheet.
++
++// Safari's PaymentSession::canCreateSession (Modules/applepay/PaymentSession.cpp): the payment permissions policy, an
++// https document whose ancestors are https.
++ExceptionOr<void> ldsApplePayCanCreateSession(Document&);
++
++class ApplePaySession final : public ActiveDOMObject, public EventTarget, public RefCounted<ApplePaySession> {
++    WTF_MAKE_TZONE_ALLOCATED(ApplePaySession);
++public:
++    static ExceptionOr<Ref<ApplePaySession>> create(Document&, unsigned version, JSC::Strong<JSC::JSObject>&& paymentRequest);
++    virtual ~ApplePaySession();
++
++    // ContextDestructionObserver.
++    void ref() const final { RefCounted::ref(); }
++    void deref() const final { RefCounted::deref(); }
++    USING_CAN_MAKE_WEAKPTR(EventTarget);
++
++    static constexpr unsigned short STATUS_SUCCESS = 0;
++    static constexpr unsigned short STATUS_FAILURE = 1;
++    static constexpr unsigned short STATUS_INVALID_BILLING_POSTAL_ADDRESS = 2;
++    static constexpr unsigned short STATUS_INVALID_SHIPPING_POSTAL_ADDRESS = 3;
++    static constexpr unsigned short STATUS_INVALID_SHIPPING_CONTACT = 4;
++    static constexpr unsigned short STATUS_PIN_REQUIRED = 5;
++    static constexpr unsigned short STATUS_PIN_INCORRECT = 6;
++    static constexpr unsigned short STATUS_PIN_LOCKOUT = 7;
++
++    struct PaymentCredentialStatusResponse {
++        String paymentCredentialStatus;
++    };
++
++    static ExceptionOr<bool> supportsVersion(Document&, unsigned version);
++    static ExceptionOr<bool> canMakePayments(Document&);
++    static ExceptionOr<void> canMakePaymentsWithActiveCard(Document&, const String& merchantIdentifier, Ref<DeferredPromise>&&);
++    static ExceptionOr<void> openPaymentSetup(Document&, const String& merchantIdentifier, Ref<DeferredPromise>&&);
++    static ExceptionOr<void> applePayCapabilities(Document&, const String& merchantIdentifier, Ref<DeferredPromise>&&);
++
++    ExceptionOr<void> begin();
++    ExceptionOr<void> abort();
++    ExceptionOr<void> completeMerchantValidation(JSC::JSValue);
++    ExceptionOr<void> completeShippingMethodSelection(JSC::JSValue, JSC::JSValue, JSC::JSValue);
++    ExceptionOr<void> completeShippingContactSelection(JSC::JSValue, JSC::JSValue, JSC::JSValue, JSC::JSValue);
++    ExceptionOr<void> completePaymentMethodSelection(JSC::JSValue, JSC::JSValue);
++    ExceptionOr<void> completeCouponCodeChange(JSC::JSValue);
++    ExceptionOr<void> completePayment(JSC::JSValue);
++
++private:
++    explicit ApplePaySession(Document&);
++
++    // ActiveDOMObject: an active session's cancel event is still to come.
++    bool virtualHasPendingActivity() const final { return m_state == State::Active; }
++
++    // EventTarget.
++    void refEventTarget() final { ref(); }
++    void derefEventTarget() final { deref(); }
++    enum EventTargetInterfaceType eventTargetInterface() const final { return EventTargetInterfaceType::ApplePaySession; }
++    ScriptExecutionContext* scriptExecutionContext() const final;
++
++    enum class State : uint8_t { Idle, Active, Aborted, Canceled };
++    State m_state { State::Idle };
++};
++
++#if ENABLE(PAYMENT_REQUEST)
++// PaymentRequest's Apple Pay method ("https://apple.com/apple-pay") with LDS_APPLE_PAY (PaymentHandler.cpp).
++bool ldsApplePayHandlesIdentifier(const PaymentRequest::MethodIdentifier&);
++RefPtr<PaymentHandler> ldsApplePayPaymentHandler(PaymentRequest&);
++#endif
++
++} // namespace WebCore
++
++SPECIALIZE_TYPE_TRAITS_EVENTTARGET(ApplePaySession)
++
++#endif // !ENABLE(APPLE_PAY)
+--- a/Source/WebCore/Modules/paymentrequest/PaymentHandler.cpp
++++ b/Source/WebCore/Modules/paymentrequest/PaymentHandler.cpp
+@@ -34,6 +34,10 @@
+ 
+ #if ENABLE(APPLE_PAY)
+ #include "ApplePayPaymentHandler.h"
++#else
++// LDS device-lab: Safari's Apple Pay method on a port without PassKit (LDS_APPLE_PAY, native/webkit 0043)
++#include "DeprecatedGlobalSettings.h"
++#include "lds/LDSApplePay.h"
+ #endif
+ 
+ namespace WebCore {
+@@ -43,6 +47,9 @@
+ #if ENABLE(APPLE_PAY)
+     if (ApplePayPaymentHandler::handlesIdentifier(identifier))
+         return adoptRef(new ApplePayPaymentHandler(document, identifier, paymentRequest));
++#else
++    if (ldsApplePayHandlesIdentifier(identifier))
++        return ldsApplePayPaymentHandler(paymentRequest);
+ #endif
+ 
+ #if ENABLE(APPLE_PAY_AMS_UI)
+@@ -63,7 +70,11 @@
+     if (result.hasException())
+         return Exception { ExceptionCode::SecurityError, result.releaseException().releaseMessage() };
+ #else
+-    UNUSED_PARAM(document);
++    if (DeprecatedGlobalSettings::ldsApplePayEnabled()) {
++        auto result = ldsApplePayCanCreateSession(document);
++        if (result.hasException())
++            return Exception { ExceptionCode::SecurityError, result.releaseException().releaseMessage() };
++    }
+ #endif
+ 
+     return { };
+--- a/Source/WebCore/Sources.txt
++++ b/Source/WebCore/Sources.txt
+@@ -90,6 +90,7 @@
+ Modules/WebGPU/Implementation/WebGPUXRViewImpl.cpp
+ Modules/WebGPU/WGSLLanguageFeatures.cpp
+ Modules/airplay/WebKitPlaybackTargetAvailabilityEvent.cpp
++Modules/applepay/lds/LDSApplePay.cpp @no-unify
+ Modules/applicationmanifest/ApplicationManifestParser.cpp
+ Modules/async-clipboard/Clipboard.cpp
+ Modules/async-clipboard/ClipboardImageReader.cpp
+--- a/Source/WebCore/dom/EventNames.json
++++ b/Source/WebCore/dom/EventNames.json
+@@ -70,7 +70,7 @@
+     "cookiechange": { },
+     "coordinatorstatechange": { },
+     "copy": { },
+-    "couponcodechanged": {"conditional": "ENABLE(APPLE_PAY_COUPON_CODE)"},
++    "couponcodechanged": { },
+     "cuechange": { },
+     "currententrychange": { },
+     "cut": { },
+--- a/Source/WebCore/dom/EventTargetFactory.in
++++ b/Source/WebCore/dom/EventTargetFactory.in
+@@ -4,7 +4,7 @@
+ 
+ 
+ AbortSignal
+-ApplePaySession conditional=APPLE_PAY
++ApplePaySession
+ AudioNode conditional=WEB_AUDIO
+ AudioTrackList conditional=VIDEO
+ BackgroundFetchRegistration
+--- a/Source/WebCore/dom/TrustedType.cpp
++++ b/Source/WebCore/dom/TrustedType.cpp
+@@ -27,6 +27,7 @@
+ #include "TrustedType.h"
+ 
+ #include "ContentSecurityPolicy.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "Document.h"
+ #include "EventNames.h"
+ #include "HTMLElement.h"
+@@ -230,6 +231,17 @@
+     );
+ }
+ 
++// LDS device-lab: Safari's oncouponcodechanged (ApplePaySession, native/webkit 0043) is an event handler attribute
++// only with LDS_APPLE_PAY.
++static bool ldsIsEventHandlerAttributeName(StringView name)
++{
++#if !ENABLE(APPLE_PAY_COUPON_CODE)
++    if (name == "oncouponcodechanged"_s && !DeprecatedGlobalSettings::ldsApplePayEnabled())
++        return false;
++#endif
++    return isEventHandlerAttributeName(name);
++}
++
+ AttributeTypeAndSink trustedTypeForAttribute(const String& elementName, const String& attributeName, const String& elementNamespace, const String& attributeNamespace)
+ {
+     // TrustedTypePolicyFactory is Exposed=(Window,Worker), so this runs on worker threads too. It
+@@ -248,7 +260,7 @@
+     bool hasNoAttributeNamespace = attributeNamespace.isEmpty();
+ 
+     if (hasNoAttributeNamespace && !attributeName.isNull() && (elementNS == xhtmlNamespace || elementNS == svgNamespace || elementNS == mathmlNamespace)) {
+-        if (attributeName.startsWith("on"_s) && isEventHandlerAttributeName(attributeName)) {
++        if (attributeName.startsWith("on"_s) && ldsIsEventHandlerAttributeName(attributeName)) {
+             returnValues.sink = makeString("Element "_s, attributeName);
+             returnValues.attributeType = trustedTypeToString(TrustedType::TrustedScript);
+             return returnValues;
+@@ -368,7 +380,7 @@
+     if (!attributeName.localName().startsWith("on"_s))
+         return false;
+ 
+-    return isEventHandlerAttributeName(attributeName.localName());
++    return ldsIsEventHandlerAttributeName(attributeName.localName());
+ }
+ 
+ ExceptionOr<AtomString> trustedTypesCompliantAttributeValue(ScriptExecutionContext& scriptExecutionContext, const String& attributeType, const TrustedTypeOrString& value, const String& sink)
+--- a/Source/WebCore/page/DeprecatedGlobalSettings.cpp
++++ b/Source/WebCore/page/DeprecatedGlobalSettings.cpp
+@@ -136,6 +136,30 @@
+     return value && *value ? value : nullptr;
+ }
+ 
++// LDS_APPLE_PAY (0043): "can-pay" or "cannot-pay", the device's ApplePaySession.canMakePayments(); another value: none
++static std::optional<bool> ldsApplePay()
++{
++    static const std::optional<bool> canPay = []() -> std::optional<bool> {
++        const char* value = ldsEnvironment("LDS_APPLE_PAY");
++        if (value && !strcmp(value, "can-pay"))
++            return true;
++        if (value && !strcmp(value, "cannot-pay"))
++            return false;
++        return std::nullopt;
++    }();
++    return canPay;
++}
++
++bool DeprecatedGlobalSettings::ldsApplePayEnabled()
++{
++    return ldsApplePay().has_value();
++}
++
++bool DeprecatedGlobalSettings::ldsApplePayCanMakePayments()
++{
++    return ldsApplePay().value_or(false);
++}
++
+ bool DeprecatedGlobalSettings::ldsWebPageNamespaceEnabled()
+ {
+     static const bool enabled = ldsEnvironment("LDS_WEB_PAGE_NAMESPACE");
+--- a/Source/WebCore/page/DeprecatedGlobalSettings.h
++++ b/Source/WebCore/page/DeprecatedGlobalSettings.h
+@@ -113,6 +113,8 @@
+     static bool arePDFImagesEnabled() { return singleton().m_arePDFImagesEnabled; }
+ 
+     // LDS device-lab: Safari's API set (native/webkit 0030-0032), from the web process environment; unset: absent.
++    WEBCORE_EXPORT static bool ldsApplePayEnabled(); // LDS_APPLE_PAY (0043): ApplePaySession, PaymentRequest's Apple Pay method
++    static bool ldsApplePayCanMakePayments(); // LDS_APPLE_PAY=can-pay: canMakePayments() is true
+     static bool ldsWebPageNamespaceEnabled(); // LDS_WEB_PAGE_NAMESPACE: window.browser
+     static bool ldsWebAuthnEnabled(); // LDS_WEBAUTHN: Credential, CredentialsContainer, PublicKeyCredential, navigator.credentials (0042)
+     static bool ldsAirPlayEnabled(); // LDS_AIRPLAY: AirPlay's media element surface, no receiver
+--- a/Source/WebKit/WebProcess/WebPage/WebPage.cpp
++++ b/Source/WebKit/WebProcess/WebPage/WebPage.cpp
+@@ -5362,8 +5362,11 @@
+ 
+     m_selectionFlippingEnabled = store.getBoolValueForKey(WebPreferencesKey::selectionFlippingEnabledKey());
+ #endif
+-#if ENABLE(PAYMENT_REQUEST)
++#if ENABLE(PAYMENT_REQUEST) && ENABLE(APPLE_PAY)
+     settings.setPaymentRequestEnabled(store.getBoolValueForKey(WebPreferencesKey::applePayEnabledKey()));
++#elif ENABLE(PAYMENT_REQUEST)
++    // LDS device-lab: Safari's PaymentRequest follows its Apple Pay switch; here LDS_APPLE_PAY (native/webkit 0043)
++    settings.setPaymentRequestEnabled(DeprecatedGlobalSettings::ldsApplePayEnabled());
+ #endif
+ 
+ #if PLATFORM(IOS_FAMILY)

@@ -1,0 +1,562 @@
+LDS-Features: audio_live
+--- a/content/app/lds_switches_c.inc
++++ b/content/app/lds_switches_c.inc
+@@ -266,8 +266,8 @@
+      .problem = [](std::string_view v) -> const char* {
+        return media::LdsParseAudioDevices(v)
+                   ? nullptr
+-                  : "not base64 JSON {inputs: [{name, file}], outputs: [name], sample_rate, channels, "
+-                    "default_named}";
++                  : "not base64 JSON {inputs: [{name, file | live}], outputs: [name], sample_rate, "
++                    "channels, default_named, output?: {sample_rate, channels}}";
+      }, .in_file = true},
+ };
+ 
+--- a/lds/audio_devices_unittest.cc
++++ b/lds/audio_devices_unittest.cc
+@@ -2,6 +2,10 @@
+ // --lds-audio-devices (media/audio/lds_audio_devices.h) and its row in the startup check.
+ 
+ #include "base/base64.h"
++#include "base/files/file.h"
++#include "base/files/file_util.h"
++#include "base/files/scoped_temp_dir.h"
++#include "base/numerics/byte_conversions.h"
+ #include "content/app/lds_switches.h"
+ #include "media/audio/lds_audio_devices.h"
+ #include "testing/gtest/include/gtest/gtest.h"
+@@ -69,5 +73,84 @@
+   EXPECT_FALSE(LdsParseAudioDevices(""));
+ }
+ 
++TEST(LdsAudioDevicesTest, ALiveMicrophoneAndTheProfilesOutput) {  // patch 0068
++  const auto d = LdsParseAudioDevices(B64(
++      R"j({"inputs": [{"name": "Microphone", "live": "/run/lds/a/mic.ring"},)j"
++      R"j( {"name": "USB Mic", "file": "/run/lds/usb.wav"}], "outputs": ["Speakers"],)j"
++      R"j( "sample_rate": 48000, "channels": 1, "default_named": true,)j"
++      R"j( "output": {"sample_rate": 44100, "channels": 2}})j"));
++  ASSERT_TRUE(d);
++  ASSERT_TRUE(d->FindInput("default"));
++  EXPECT_TRUE(d->FindInput("default")->live);
++  EXPECT_EQ(*d->InputFile("default"), "/run/lds/a/mic.ring");
++  EXPECT_FALSE(d->FindInput(LdsAudioDevices::InputId(1))->live);
++  ASSERT_TRUE(d->output);
++  EXPECT_EQ((std::pair{d->output->sample_rate, d->output->channels}), (std::pair{44100, 2}));
++  for (std::string_view json : std::initializer_list<std::string_view>{
++           R"j({"inputs": [{"name": "m", "live": "mic.ring"}],)j"
++               R"j( "outputs": [], "sample_rate": 48000, "channels": 1, "default_named": true})j",
++           R"j({"inputs": [{"name": "m", "live": "/m.ring", "file": "/m.wav"}],)j"
++               R"j( "outputs": [], "sample_rate": 48000, "channels": 1, "default_named": true})j",
++           R"j({"inputs": [], "outputs": [], "sample_rate": 48000, "channels": 1,)j"
++               R"j( "default_named": true, "output": {"sample_rate": 48000, "channels": 9}})j",
++           R"j({"inputs": [], "outputs": [], "sample_rate": 48000, "channels": 1,)j"
++               R"j( "default_named": true, "output": {"sample_rate": 48000}})j",
++           R"j({"inputs": [], "outputs": [], "sample_rate": 48000, "channels": 1,)j"
++               R"j( "default_named": true, "output": 48000})j"}) {
++    EXPECT_FALSE(LdsParseAudioDevices(B64(json))) << json;
++  }
++}
++
++// A ring as lds/media/audio.py AudioRing writes it: 8 frames, mono; sample i is i + 1.
++std::vector<uint8_t> Ring(uint32_t rate, uint32_t capacity, uint64_t written) {
++  std::vector<uint8_t> out(LdsAudioRing::kHeader + capacity * 2);
++  base::span<uint8_t> b(out);
++  b.copy_prefix_from(base::byte_span_from_cstring("LDSA"));
++  b.subspan<4, 4>().copy_from(base::U32ToLittleEndian(1));
++  b.subspan<8, 4>().copy_from(base::U32ToLittleEndian(rate));
++  b.subspan<12, 4>().copy_from(base::U32ToLittleEndian(1));
++  b.subspan<16, 4>().copy_from(base::U32ToLittleEndian(capacity));
++  b.subspan<24, 8>().copy_from(base::U64ToLittleEndian(written));
++  for (uint32_t i = 0; i < capacity; ++i) {
++    b.subspan(LdsAudioRing::kHeader + i * 2, 2u).copy_from(base::U16ToLittleEndian(static_cast<uint16_t>(i + 1)));
++  }
++  return out;
++}
++
++// LDS's next write: the count of frames written (the ring stays mapped: written in place).
++void SetWritten(const base::FilePath& path, uint64_t written) {
++  base::File file(path, base::File::FLAG_OPEN | base::File::FLAG_WRITE);
++  ASSERT_TRUE(file.WriteAndCheck(24, base::U64ToLittleEndian(written)));
++}
++
++TEST(LdsAudioDevicesTest, TheRingGivesWhatArrivedLagBehind) {  // patch 0068
++  base::ScopedTempDir dir;
++  ASSERT_TRUE(dir.CreateUniqueTempDir());
++  const base::FilePath path = dir.GetPath().AppendASCII("mic.ring");
++  // 1000 Hz: a lag of 60 frames, at most 300 behind; a capacity of 600 frames
++  ASSERT_TRUE(base::WriteFile(path, Ring(1000, 600, 0)));
++  LdsAudioRing ring;
++  EXPECT_FALSE(ring.Open(path, 48000));  // another rate
++  ASSERT_TRUE(ring.Open(path, 1000));    // its channels are its own: a stereo stream may read it
++  EXPECT_EQ(ring.channels(), 1);
++  base::span<const uint8_t> first, second;
++  EXPECT_FALSE(ring.Next(10, &first, &second));  // nothing written yet: silence
++  SetWritten(path, 59);
++  EXPECT_FALSE(ring.Next(10, &first, &second));  // less than the lag
++  SetWritten(path, 60);
++  ASSERT_TRUE(ring.Next(10, &first, &second));  // from frame 0
++  EXPECT_EQ(first.size(), 20u);
++  EXPECT_TRUE(second.empty());
++  EXPECT_EQ(base::U16FromLittleEndian(first.first<2>()), 1u);
++  ASSERT_TRUE(ring.Next(50, &first, &second));  // frames 10..59
++  EXPECT_FALSE(ring.Next(10, &first, &second));  // caught up: silence until the lag is back
++  SetWritten(path, 600 + 30);  // 570 behind: skips ahead
++  ASSERT_TRUE(ring.Next(40, &first, &second));  // frames 570..609: the ring wraps at 600
++  EXPECT_EQ(base::U16FromLittleEndian(first.first<2>()), 571u);
++  EXPECT_EQ(first.size(), 60u);
++  EXPECT_EQ(second.size(), 20u);
++  EXPECT_EQ(base::U16FromLittleEndian(second.first<2>()), 1u);
++}
++
+ }  // namespace
+ }  // namespace media
+--- a/media/audio/audio_manager_base.cc
++++ b/media/audio/audio_manager_base.cc
+@@ -566,7 +566,7 @@
+   const LdsAudioDevices* lds = AudioDeviceDescription::IsLoopbackDevice(device_id)
+                                    ? nullptr
+                                    : LdsAudioDevicesFromSwitch();
+-  const std::string* lds_file = lds ? lds->InputFile(device_id) : nullptr;
++  const LdsAudioDevices::Input* lds_input = lds ? lds->FindInput(device_id) : nullptr;
+   switch (lds ? AudioParameters::AUDIO_FAKE : params.format()) {
+     case AudioParameters::AUDIO_PCM_LINEAR:
+       stream = MakeLinearInputStream(params, device_id, log_callback);
+@@ -576,9 +576,10 @@
+       break;
+     case AudioParameters::AUDIO_FAKE:
+       stream = !lds ? FakeAudioInputStream::MakeFakeStream(this, params)
+-               : lds_file ? FakeAudioInputStream::MakeLdsFileStream(
+-                                this, params, base::FilePath::FromUTF8Unsafe(*lds_file))
+-                          : nullptr;
++               : lds_input ? FakeAudioInputStream::MakeLdsFileStream(
++                                 this, params, base::FilePath::FromUTF8Unsafe(lds_input->file),
++                                 lds_input->live)  // patch 0068: a ring
++                           : nullptr;
+       break;
+     default:
+       stream = nullptr;
+@@ -657,9 +658,11 @@
+   // as our input parameters.
+   AudioParameters output_params = params;
+ 
+-  // If audio has been disabled force usage of a fake audio stream.
++  // If audio has been disabled force usage of a fake audio stream. Patch 0068: as the profile's
++  // output (--lds-audio-devices "output") is, of its format (ComputeOutputParameters).
++  const LdsAudioDevices* lds_out = LdsAudioDevicesFromSwitch();
+   if (base::CommandLine::ForCurrentProcess()->HasSwitch(
+-          switches::kDisableAudioOutput)) {
++          switches::kDisableAudioOutput) || (lds_out && lds_out->output)) {
+     output_params.set_format(AudioParameters::AUDIO_FAKE);
+   }
+ 
+--- a/media/audio/audio_system_helper.cc
++++ b/media/audio/audio_system_helper.cc
+@@ -61,7 +61,9 @@
+ void AudioSystemHelper::HasOutputDevices(
+     AudioSystem::OnBoolCallback on_has_devices_cb) {
+   DCHECK(audio_manager_->GetTaskRunner()->BelongsToCurrentThread());
+-  std::move(on_has_devices_cb).Run(audio_manager_->HasAudioOutputDevices());
++  const LdsAudioDevices* lds = LdsAudioDevicesFromSwitch();  // patch 0068: the profile's output
++  std::move(on_has_devices_cb)
++      .Run((lds && lds->output) || audio_manager_->HasAudioOutputDevices());
+ }
+ 
+ void AudioSystemHelper::GetDeviceDescriptions(
+@@ -141,6 +143,19 @@
+     const std::string& device_id) {
+   DCHECK(audio_manager_->GetTaskRunner()->BelongsToCurrentThread());
+ 
++  // Patch 0068: the profile's output format (--lds-audio-devices "output") for the default output
++  // and each speaker of the list, with the stock --audio-buffer-size or 512 frames (the buffer of
++  // Chromium's PulseAudio output); none for an output not in the list.
++  const LdsAudioDevices* lds = LdsAudioDevicesFromSwitch();
++  if (lds && lds->output) {
++    if (!AudioDeviceDescription::IsDefaultDevice(device_id) && !lds->IsOutput(device_id)) {
++      return std::nullopt;
++    }
++    return AudioParameters(AudioParameters::AUDIO_PCM_LOW_LATENCY,
++                           ChannelLayoutConfig::Guess(lds->output->channels), lds->output->sample_rate,
++                           LdsOutputFrames());
++  }
++
+   // TODO(olka): remove this when
+   // AudioManager::GetOutputStreamParameters() returns invalid
+   // parameters if the device is not found.
+@@ -148,7 +163,6 @@
+     return std::optional<AudioParameters>();
+ 
+   // Patch 0066: a speaker of --lds-audio-devices is the machine's default output.
+-  const LdsAudioDevices* lds = LdsAudioDevicesFromSwitch();
+   std::string effective_device_id =
+       AudioDeviceDescription::IsDefaultDevice(device_id) || (lds && lds->IsOutput(device_id))
+           ? audio_manager_->GetDefaultOutputDeviceID()
+--- a/media/audio/fake_audio_input_stream.cc
++++ b/media/audio/fake_audio_input_stream.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "media/audio/fake_audio_input_stream.h"
+ 
++#include <algorithm>
+ #include <memory>
+ #include <string>
+ 
+@@ -24,8 +25,11 @@
+ #include "base/threading/thread.h"
+ #include "base/time/time.h"
+ #include "media/audio/audio_manager_base.h"
++#include "media/audio/lds_audio_devices.h"
+ #include "media/audio/simple_sources.h"
+ #include "media/base/audio_bus.h"
++#include "media/base/audio_glitch_info.h"
++#include "media/base/audio_sample_types.h"
+ #include "media/base/audio_parameters.h"
+ #include "media/base/media_switches.h"
+ 
+@@ -33,7 +37,55 @@
+ 
+ namespace {
+ std::atomic<bool> g_fake_input_streams_are_muted;
+-}
++
++// Patch 0068: a live microphone of --lds-audio-devices, the ring LDS writes (LdsAudioRing): what
++// arrived ~60 ms ago, silence while nothing arrives. A ring not there yet is looked for every second.
++class LdsLiveSource : public AudioOutputStream::AudioSourceCallback {
++ public:
++  LdsLiveSource(const AudioParameters& params, const base::FilePath& ring)
++      : params_(params), path_(ring) {}
++
++  int OnMoreData(base::TimeDelta /*delay*/,
++                 base::TimeTicks /*delay_timestamp*/,
++                 const AudioGlitchInfo& /*glitch_info*/,
++                 AudioBus* dest) override {
++    dest->Zero();
++    if (!open_ && retry_ > 0) {
++      --retry_;
++      return dest->frames();
++    }
++    if (!open_ && !(open_ = ring_.Open(path_, params_.sample_rate()))) {
++      retry_ = params_.sample_rate() / std::max(1, dest->frames());  // look again in a second
++      return dest->frames();
++    }
++    if (!ring_bus_ || ring_bus_->channels() != ring_.channels() || ring_bus_->frames() != dest->frames()) {
++      ring_bus_ = AudioBus::Create(ring_.channels(), dest->frames());
++    }
++    base::span<const uint8_t> first, second;
++    if (ring_.Next(static_cast<size_t>(dest->frames()), &first, &second)) {
++      ring_bus_->FromInterleavedBytesPartial<SignedInt16SampleTypeTraits>(first, 0);
++      ring_bus_->FromInterleavedBytesPartial<SignedInt16SampleTypeTraits>(
++          second, first.size() / (2 * static_cast<size_t>(ring_.channels())));
++      // The ring's channels onto the stream's: a mono ring in both of a stereo stream; a stereo ring
++      // in a mono stream gives its left one, as a mono device of two capsules picks one.
++      for (int c = 0; c < dest->channels(); ++c) {
++        dest->channel(c).copy_from(ring_bus_->channel(c % ring_bus_->channels()));
++      }
++    }
++    return dest->frames();
++  }
++
++  void OnError(ErrorType /*type*/) override {}
++
++ private:
++  const AudioParameters params_;
++  const base::FilePath path_;
++  LdsAudioRing ring_;
++  std::unique_ptr<AudioBus> ring_bus_;
++  bool open_ = false;
++  int retry_ = 0;
++};
++}  // namespace
+ 
+ AudioInputStream* FakeAudioInputStream::MakeFakeStream(
+     AudioManagerBase* manager,
+@@ -44,9 +96,11 @@
+ AudioInputStream* FakeAudioInputStream::MakeLdsFileStream(
+     AudioManagerBase* manager,
+     const AudioParameters& params,
+-    const base::FilePath& wav_file) {
++    const base::FilePath& wav_file,
++    bool live) {
+   auto* stream = new FakeAudioInputStream(manager, params);
+   stream->lds_file_ = wav_file;
++  stream->lds_live_ = live;
+   return stream;
+ }
+ 
+@@ -190,6 +244,9 @@
+ std::unique_ptr<AudioSourceCallback> FakeAudioInputStream::ChooseSource() {
+   DCHECK(capture_thread_->task_runner()->BelongsToCurrentThread());
+ 
++  if (!lds_file_.empty() && lds_live_) {  // patch 0068
++    return std::make_unique<LdsLiveSource>(params_, lds_file_);
++  }
+   if (!lds_file_.empty()) {  // patch 0066
+     return std::make_unique<FileSource>(params_, lds_file_, /*loop=*/true);
+   }
+--- a/media/audio/fake_audio_input_stream.h
++++ b/media/audio/fake_audio_input_stream.h
+@@ -34,10 +34,12 @@
+  public:
+   static AudioInputStream* MakeFakeStream(AudioManagerBase* manager,
+                                           const AudioParameters& params);
+-  // LDS (patch 0066): a stream that plays `wav_file` in a loop, a microphone of --lds-audio-devices.
++  // LDS (patch 0066): a stream that plays `wav_file` in a loop, a microphone of --lds-audio-devices;
++  // `live` (patch 0068): the file is a ring LDS writes as the sound arrives (LdsAudioRing).
+   static AudioInputStream* MakeLdsFileStream(AudioManagerBase* manager,
+                                              const AudioParameters& params,
+-                                             const base::FilePath& wav_file);
++                                             const base::FilePath& wav_file,
++                                             bool live = false);
+ 
+   FakeAudioInputStream(const FakeAudioInputStream&) = delete;
+   FakeAudioInputStream& operator=(const FakeAudioInputStream&) = delete;
+@@ -85,6 +87,7 @@
+   raw_ptr<AudioInputCallback> callback_ GUARDED_BY(callback_lock_);
+   AudioParameters params_;
+   base::FilePath lds_file_;  // patch 0066: the microphone's file, else empty
++  bool lds_live_ = false;    // patch 0068: lds_file_ is a ring
+ 
+   std::unique_ptr<FakeAudioWorker> fake_audio_worker_;
+   std::unique_ptr<AudioOutputStream::AudioSourceCallback> audio_source_;
+--- a/media/audio/lds_audio_devices.h
++++ b/media/audio/lds_audio_devices.h
+@@ -13,10 +13,20 @@
+ // the machine's default output. Cross-platform (Linux, Windows, macOS) in AudioManagerBase: no
+ // PulseAudio, no driver, no root. The audio service reads the files: unsandboxed on Linux by
+ // default; on Windows and macOS LDS adds --disable-features=AudioServiceSandbox with this switch.
++//
++// Patch 0068 (feature audio_live): a microphone {"name", "live": "/abs/mic.ring"} is live, the sound
++// LDS writes into a ring file as it arrives (a stream ffmpeg decodes: LdsAudioRing below), and an
++// optional "output": {"sample_rate", "channels"} is the profile's audio output: every output stream
++// is a silent one of that format (FakeAudioOutputStream, as --disable-audio-output's) and pages see
++// its rate, channels and buffer (the stock --audio-buffer-size, else 512 frames), as from the null
++// sink of the PulseAudio server LDS ran before; this machine's audio devices are never opened.
+ 
+ #ifndef MEDIA_AUDIO_LDS_AUDIO_DEVICES_H_
+ #define MEDIA_AUDIO_LDS_AUDIO_DEVICES_H_
+ 
++#include <algorithm>
++#include <atomic>
++#include <memory>
+ #include <optional>
+ #include <string>
+ #include <string_view>
+@@ -25,8 +35,11 @@
+ 
+ #include "base/base64.h"
+ #include "base/command_line.h"
++#include "base/files/file_path.h"
++#include "base/files/memory_mapped_file.h"
+ #include "base/json/json_reader.h"
+ #include "base/no_destructor.h"
++#include "base/numerics/byte_conversions.h"
+ #include "base/strings/string_number_conversions.h"
+ #include "base/strings/string_util.h"
+ #include "base/values.h"
+@@ -37,27 +50,39 @@
+   struct Input {
+     std::string name;
+     std::string file;
++    bool live = false;  // patch 0068: `file` is a ring LDS writes (LdsAudioRing), not a WAV
++  };
++  struct Output {  // patch 0068
++    int sample_rate = 48000;
++    int channels = 2;
+   };
+   std::vector<Input> inputs;
+   std::vector<std::string> outputs;
+   int sample_rate = 48000;
+   int channels = 1;
+   bool default_named = true;
++  std::optional<Output> output;  // patch 0068: the profile's output format, silent; none: the machine's
+ 
+   // The raw ids: "default" is the first device of a kind; the pages see them hashed, as any.
+   static std::string InputId(size_t i) { return "lds_in_" + base::NumberToString(i); }
+   static std::string OutputId(size_t i) { return "lds_out_" + base::NumberToString(i); }
+ 
+-  // The file of input `id` ("default": the first), or nullptr for an id not in the list.
+-  const std::string* InputFile(std::string_view id) const {
++  // Input `id` ("default": the first), or nullptr for an id not in the list.
++  const Input* FindInput(std::string_view id) const {
+     for (size_t i = 0; i < inputs.size(); ++i) {
+       if ((i == 0 && id == "default") || id == InputId(i)) {
+-        return &inputs[i].file;
++        return &inputs[i];
+       }
+     }
+     return nullptr;
+   }
+ 
++  // The file of input `id`, or nullptr for an id not in the list.
++  const std::string* InputFile(std::string_view id) const {
++    const Input* input = FindInput(id);
++    return input ? &input->file : nullptr;
++  }
++
+   bool IsOutput(std::string_view id) const {
+     for (size_t i = 0; i < outputs.size(); ++i) {
+       if (id == OutputId(i)) {
+@@ -72,10 +97,15 @@
+ inline bool LdsDeviceName(const std::string* name) {
+   return name && !name->empty() && name->size() <= 127 && base::IsStringUTF8(*name);
+ }
++inline bool LdsAbsolutePath(const std::string* file) {
++  return file && file->size() <= 4096 &&
++         (file->starts_with('/') || (file->size() > 2 && (*file)[1] == ':'));
++}
+ }  // namespace lds_audio_internal
+ 
+ // The devices of --lds-audio-devices, or nullopt when the value is malformed.
+ inline std::optional<LdsAudioDevices> LdsParseAudioDevices(std::string_view v) {
++  using lds_audio_internal::LdsAbsolutePath;
+   using lds_audio_internal::LdsDeviceName;
+   std::string json;
+   if (!base::Base64Decode(v, &json)) {
+@@ -87,24 +117,35 @@
+   const std::optional<int> rate = d ? d->FindInt("sample_rate") : std::nullopt;
+   const std::optional<int> channels = d ? d->FindInt("channels") : std::nullopt;
+   const std::optional<bool> named = d ? d->FindBool("default_named") : std::nullopt;
+-  if (!inputs || !outputs || !rate || !channels || !named || d->size() != 5u || inputs->size() > 8 ||
+-      outputs->size() > 8 || *rate < 8000 || *rate > 192000 || *channels < 1 || *channels > 2) {
++  const base::DictValue* output = d ? d->FindDict("output") : nullptr;  // patch 0068
++  if (!inputs || !outputs || !rate || !channels || !named || d->size() != (output ? 6u : 5u) ||
++      inputs->size() > 8 || outputs->size() > 8 || *rate < 8000 || *rate > 192000 || *channels < 1 ||
++      *channels > 2) {
+     return std::nullopt;
+   }
+   LdsAudioDevices out;
+   out.sample_rate = *rate;
+   out.channels = *channels;
+   out.default_named = *named;
++  if (output) {
++    const std::optional<int> out_rate = output->FindInt("sample_rate");
++    const std::optional<int> out_channels = output->FindInt("channels");
++    if (!out_rate || !out_channels || output->size() != 2u || *out_rate < 8000 || *out_rate > 192000 ||
++        *out_channels < 1 || *out_channels > 8) {
++      return std::nullopt;
++    }
++    out.output = LdsAudioDevices::Output{*out_rate, *out_channels};
++  }
+   for (const base::Value& item : *inputs) {
+     const base::DictValue* in = item.GetIfDict();
+     const std::string* name = in ? in->FindString("name") : nullptr;
+     const std::string* file = in ? in->FindString("file") : nullptr;
+-    if (!LdsDeviceName(name) || !file || in->size() != 2u || file->size() > 4096 ||
+-        !(file->starts_with('/') || (file->size() > 2 && (*file)[1] == ':')) ||
+-        !base::ToLowerASCII(*file).ends_with(".wav")) {
++    const std::string* live = in ? in->FindString("live") : nullptr;  // patch 0068
++    if (!LdsDeviceName(name) || in->size() != 2u || !LdsAbsolutePath(file ? file : live) ||
++        (file && !base::ToLowerASCII(*file).ends_with(".wav"))) {
+       return std::nullopt;
+     }
+-    out.inputs.push_back({*name, *file});
++    out.inputs.push_back({*name, file ? *file : *live, /*live=*/!file});
+   }
+   for (const base::Value& item : *outputs) {
+     if (!LdsDeviceName(item.GetIfString())) {
+@@ -115,6 +156,106 @@
+   return out;
+ }
+ 
++// Patch 0068: a live microphone's ring file, which LDS writes (lds/media/audio.py AudioRing) and the
++// audio service maps read-only. Little-endian: 0 "LDSA", 4 u32 version 1, 8 u32 sample rate, 12 u32
++// channels, 16 u32 capacity in frames, 20 u32 0, 24 u64 frames written so far (stored after them),
++// 32 capacity * channels int16 samples. A reader starts kLagMs behind the writer, as a microphone
++// gives what it hears now (no old sound); with less than a buffer ahead it gives silence until
++// kLagMs are there again (the sound resumes where it stopped); more than kMaxLagMs behind (this
++// machine stalled), it skips ahead. Platform-neutral: base::MemoryMappedFile.
++class LdsAudioRing {
++ public:
++  static constexpr size_t kHeader = 32;
++  static constexpr int kLagMs = 60;
++  static constexpr int kMaxLagMs = 300;
++
++  LdsAudioRing();
++  ~LdsAudioRing();
++
++  // False: no such ring, or one of another rate. Its channels are its own (1 to 8): the audio
++  // service may open a mono device in stereo (LdsLiveSource maps them).
++  bool Open(const base::FilePath& path, int sample_rate) {
++    auto file = std::make_unique<base::MemoryMappedFile>();
++    if (!file->Initialize(path) || file->length() < kHeader) {
++      return false;
++    }
++    const base::span<const uint8_t> b = file->bytes();
++    const uint32_t channels = base::U32FromLittleEndian(b.subspan<12, 4>());
++    const uint32_t capacity = base::U32FromLittleEndian(b.subspan<16, 4>());
++    if (b.first<4>() != base::byte_span_from_cstring("LDSA") ||
++        base::U32FromLittleEndian(b.subspan<4, 4>()) != 1u ||
++        base::U32FromLittleEndian(b.subspan<8, 4>()) != static_cast<uint32_t>(sample_rate) ||
++        channels < 1u || channels > 8u || capacity < static_cast<uint32_t>(sample_rate) / 2 ||
++        capacity > 60u * sample_rate || file->length() < kHeader + size_t{capacity} * channels * 2) {
++      return false;
++    }
++    file_ = std::move(file);
++    capacity_ = capacity;
++    frame_bytes_ = static_cast<size_t>(channels) * 2;
++    lag_ = static_cast<uint64_t>(sample_rate) * kLagMs / 1000;
++    max_lag_ = static_cast<uint64_t>(sample_rate) * kMaxLagMs / 1000;
++    starved_ = true;
++    pos_ = Written() > lag_ ? Written() - lag_ : 0;
++    return true;
++  }
++
++  int channels() const { return static_cast<int>(frame_bytes_ / 2); }
++
++  // The next `frames` frames as one or two spans of the ring (the second when they wrap), or false:
++  // nothing to play now (silence).
++  bool Next(size_t frames,
++            base::span<const uint8_t>* first,
++            base::span<const uint8_t>* second) {
++    const uint64_t written = Written();
++    if (written < pos_ || written - pos_ > max_lag_) {  // a new writer, or far behind
++      pos_ = written > lag_ ? written - lag_ : 0;
++      starved_ = true;
++    }
++    const uint64_t ahead = written - pos_;
++    if ((starved_ && ahead < lag_) || ahead < frames || frames > capacity_) {
++      starved_ = true;
++      return false;
++    }
++    starved_ = false;
++    const size_t at = static_cast<size_t>(pos_ % capacity_);
++    const size_t head = std::min<size_t>(frames, capacity_ - at);
++    const base::span<const uint8_t> ring = file_->bytes().subspan(kHeader, size_t{capacity_} * frame_bytes_);
++    *first = ring.subspan(at * frame_bytes_, head * frame_bytes_);
++    *second = ring.first((frames - head) * frame_bytes_);
++    pos_ += frames;
++    return true;
++  }
++
++ private:
++  uint64_t Written() const {
++    const uint64_t written = base::U64FromLittleEndian(file_->bytes().subspan<24, 8>());
++    std::atomic_thread_fence(std::memory_order_acquire);  // the frames before it are LDS's
++    return written;
++  }
++
++  std::unique_ptr<base::MemoryMappedFile> file_;
++  uint32_t capacity_ = 0;
++  size_t frame_bytes_ = 2;
++  uint64_t lag_ = 0;
++  uint64_t max_lag_ = 0;
++  uint64_t pos_ = 0;
++  bool starved_ = true;
++};
++
++inline LdsAudioRing::LdsAudioRing() = default;
++inline LdsAudioRing::~LdsAudioRing() = default;
++
++// Patch 0068: the profile's output buffer in frames, the stock --audio-buffer-size, else 512 (the
++// buffer of Chromium's PulseAudio output).
++inline int LdsOutputFrames() {
++  int frames = 0;
++  return base::StringToInt(
++             base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII("audio-buffer-size"), &frames) &&
++                 frames > 0
++             ? frames
++             : 512;
++}
++
+ // This process's --lds-audio-devices (checked at startup by content/app/lds_switches_c.inc), or
+ // nullptr without it.
+ inline const LdsAudioDevices* LdsAudioDevicesFromSwitch() {

@@ -1,0 +1,157 @@
+macOS: media types cocoa
+--- a/Source/WebCore/platform/graphics/MediaPlayer.cpp
++++ b/Source/WebCore/platform/graphics/MediaPlayer.cpp
+@@ -1270,8 +1270,71 @@
+     return protect(m_private)->shouldGetNativeImageForCanvasDrawing();
+ }
+ 
++// LDS device-lab (mac 0016, 0033's counterpart): the media types the captured device's browser answers, not this Mac's
++// AVFoundation's and VideoToolbox's. LDS_MEDIA_TYPES (decoding: canPlayType, MediaSource.isTypeSupported,
++// MediaCapabilities.decodingInfo, all through supportsType below, and WebCodecs' decoders) and LDS_MEDIA_ENCODE_TYPES
++// (encoding: MediaRecorder.isTypeSupported, WebCodecs' encoders) are 0033's space-separated lists of "<container>" or
++// "<container>:<codec>" items (case-insensitive): a type is allowed when its container is listed and each of its
++// codecs starts with a codec listed for that container (the whole codec or up to a '.'); a type without codecs needs
++// its container only; a codec alone (WebCodecs) is allowed when any container lists it. Everything else is not
++// supported, and an allowed type still needs this Mac's engines: LDS never claims a type the engine cannot play.
++// Unset or empty: stock (true).
++static bool ldsMediaAllows(const String& containerType, const Vector<String>& codecs, bool encoding)
++{
++    using Items = Vector<std::pair<String, String>>; // (container, codec or empty)
++    auto parse = [](const char* name) -> std::optional<Items> {
++        const char* value = getenv(name);
++        if (!value || !*value)
++            return std::nullopt;
++        Items items;
++        for (auto item : StringView::fromLatin1(value).split(' ')) {
++            auto colon = item.find(':');
++            auto container = (colon == notFound ? item : item.left(colon)).convertToASCIILowercase();
++            auto codec = colon == notFound ? String() : item.substring(colon + 1).convertToASCIILowercase();
++            if (!container.isEmpty())
++                items.append({ WTF::move(container), WTF::move(codec) });
++        }
++        return items;
++    };
++    static NeverDestroyed<std::optional<Items>> decoding = parse("LDS_MEDIA_TYPES");
++    static NeverDestroyed<std::optional<Items>> encodingTypes = parse("LDS_MEDIA_ENCODE_TYPES");
++    auto& items = encoding ? encodingTypes.get() : decoding.get();
++    if (!items)
++        return true;
++    auto container = containerType.convertToASCIILowercase(); // empty: a codec alone, under any container
++    if (!container.isEmpty() && std::ranges::none_of(*items, [&](auto& item) { return item.first == container; }))
++        return false;
++    for (auto& codec : codecs) {
++        size_t slash = codec.find('/');
++        auto name = (slash == notFound ? codec : codec.substring(slash + 1)).convertToASCIILowercase();
++        bool listed = std::ranges::any_of(*items, [&](auto& item) {
++            auto& listed = item.second;
++            return (container.isEmpty() || item.first == container) && !listed.isEmpty()
++                && (name == listed || (name.startsWith(listed) && name.length() > listed.length() && name[listed.length()] == '.'));
++        });
++        if (!listed)
++            return false;
++    }
++    return true;
++}
++
++bool ldsMediaTypeAllowed(const ContentType&, bool encoding); // also MediaRecorder.cpp's
++bool ldsMediaTypeAllowed(const ContentType& type, bool encoding)
++{
++    return ldsMediaAllows(type.containerType(), type.codecs(), encoding);
++}
++
++bool ldsMediaCodecAllowed(const String& codec, bool encoding); // WebCodecs' (Modules/webcodecs, AudioDecoder.cpp)
++bool ldsMediaCodecAllowed(const String& codec, bool encoding)
++{
++    return ldsMediaAllows(String(), { codec }, encoding);
++}
++
+ MediaPlayer::SupportsType MediaPlayer::supportsType(const MediaEngineSupportParameters& parameters, const MediaPlayerEngineSelection& selection)
+ {
++    if (!ldsMediaTypeAllowed(parameters.type, false)) // LDS device-lab: the device's media types (mac 0016)
++        return SupportsType::IsNotSupported;
++
+     // 4.8.10.3 MIME types - The canPlayType(type) method must return the empty string if type is a type that the
+     // user agent knows it cannot render or is the type "application/octet-stream"
+     AtomString containerType { parameters.type.containerType() };
+--- a/Source/WebCore/Modules/mediarecorder/MediaRecorder.cpp
++++ b/Source/WebCore/Modules/mediarecorder/MediaRecorder.cpp
+@@ -56,6 +56,10 @@
+ 
+ MediaRecorder::CreatorFunction MediaRecorder::m_customCreator = nullptr;
+ 
++#if PLATFORM(COCOA)
++bool ldsMediaTypeAllowed(const ContentType&, bool encoding); // LDS device-lab (mac 0016): MediaPlayer.cpp's
++#endif
++
+ bool MediaRecorder::isTypeSupported(Document& document, const String& value)
+ {
+ #if PLATFORM(COCOA) || USE(GSTREAMER)
+@@ -64,6 +68,8 @@
+ 
+     ContentType mimeType(value);
+ #if PLATFORM(COCOA)
++    if (!ldsMediaTypeAllowed(mimeType, true)) // LDS device-lab: the device's recorder types (mac 0016)
++        return false;
+     return MediaRecorderPrivateAVFImpl::isTypeSupported(document, mimeType);
+ #elif USE(GSTREAMER)
+     UNUSED_PARAM(document);
+--- a/Source/WebCore/Modules/webcodecs/WebCodecsVideoDecoder.cpp
++++ b/Source/WebCore/Modules/webcodecs/WebCodecsVideoDecoder.cpp
+@@ -72,8 +72,12 @@
+ 
+ WebCodecsVideoDecoder::~WebCodecsVideoDecoder() = default;
+ 
++bool ldsMediaCodecAllowed(const String& codec, bool encoding); // LDS device-lab (mac 0016): MediaPlayer.cpp's
++
+ static bool isSupportedDecoderCodec(const String& codec, const SettingsValues& settings)
+ {
++    if (!ldsMediaCodecAllowed(codec, false)) // LDS device-lab: the device's decoders
++        return false;
+     return codec.startsWith("vp8"_s) || codec.startsWith("vp09.00"_s) || codec.startsWith("avc1."_s)
+ #if ENABLE(WEB_RTC)
+         || (codec.startsWith("vp09.02"_s) && settings.webRTCVP9Profile2CodecEnabled)
+--- a/Source/WebCore/Modules/webcodecs/WebCodecsVideoEncoder.cpp
++++ b/Source/WebCore/Modules/webcodecs/WebCodecsVideoEncoder.cpp
+@@ -74,8 +74,12 @@
+ 
+ WebCodecsVideoEncoder::~WebCodecsVideoEncoder() = default;
+ 
++bool ldsMediaCodecAllowed(const String& codec, bool encoding); // LDS device-lab (mac 0016): MediaPlayer.cpp's
++
+ static bool isSupportedEncoderCodec(const WebCodecsVideoEncoderConfig& config, const SettingsValues& settings)
+ {
++    if (!ldsMediaCodecAllowed(config.codec, true)) // LDS device-lab: the device's encoders
++        return false;
+     constexpr size_t maxFrameDimension = 32767;
+     if (config.width > maxFrameDimension || config.height > maxFrameDimension)
+         return false;
+--- a/Source/WebCore/Modules/webcodecs/WebCodecsAudioEncoder.cpp
++++ b/Source/WebCore/Modules/webcodecs/WebCodecsAudioEncoder.cpp
+@@ -77,8 +77,12 @@
+ 
+ WebCodecsAudioEncoder::~WebCodecsAudioEncoder() = default;
+ 
++bool ldsMediaCodecAllowed(const String& codec, bool encoding); // LDS device-lab (mac 0016): MediaPlayer.cpp's
++
+ static bool isSupportedEncoderCodec(const WebCodecsAudioEncoderConfig& config)
+ {
++    if (!ldsMediaCodecAllowed(config.codec, true)) // LDS device-lab: the device's encoders
++        return false;
+     // FIXME: Check codec more accurately.
+     const auto& codec = config.codec;
+     bool isMPEG4AAC = codec == "mp4a.40.2"_s || codec == "mp4a.40.02"_s || codec == "mp4a.40.5"_s
+--- a/Source/WebCore/platform/AudioDecoder.cpp
++++ b/Source/WebCore/platform/AudioDecoder.cpp
+@@ -43,8 +43,12 @@
+ 
+ namespace WebCore {
+ 
++bool ldsMediaCodecAllowed(const String& codec, bool encoding); // LDS device-lab (mac 0016): MediaPlayer.cpp's
++
+ bool AudioDecoder::isCodecSupported(const StringView& codec)
+ {
++    if (!ldsMediaCodecAllowed(codec.toString(), false)) // LDS device-lab: the device's decoders
++        return false;
+     bool isMPEG4AAC = codec == "mp4a.40.2"_s || codec == "mp4a.40.02"_s || codec == "mp4a.40.5"_s
+         || codec == "mp4a.40.05"_s || codec == "mp4a.40.29"_s || codec == "mp4a.40.42"_s;
+     bool isCodecAllowed = isMPEG4AAC || codec == "mp3"_s || codec == "opus"_s

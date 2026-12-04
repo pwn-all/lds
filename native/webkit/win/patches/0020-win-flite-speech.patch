@@ -1,0 +1,55 @@
+Windows: flite speech
+diff --git a/Source/WebCore/platform/gstreamer/WebKitFliteSourceGStreamer.cpp b/Source/WebCore/platform/gstreamer/WebKitFliteSourceGStreamer.cpp
+index 0fe35c488..444cbf01c 100644
+--- a/Source/WebCore/platform/gstreamer/WebKitFliteSourceGStreamer.cpp
++++ b/Source/WebCore/platform/gstreamer/WebKitFliteSourceGStreamer.cpp
+@@ -24,7 +24,12 @@
+ #include "GStreamerCommon.h"
+ #include "GUniquePtrFlite.h"
+ #include "PlatformSpeechSynthesisVoice.h"
++#if OS(WINDOWS)
++#include <string>
++#include <windows.h>
++#else
+ #include <dlfcn.h>
++#endif
+ #include <wtf/DataMutex.h>
+ #include <wtf/glib/WTFGType.h>
+ 
+@@ -45,6 +50,28 @@ struct FliteLibrary {
+ 
+ static void* fliteSymbol(const char* library, const char* symbol)
+ {
++#if OS(WINDOWS)
++    // LDS (native/webkit/win 0020): Flite is one flite.dll beside WebKit's DLLs (build-flite.ps1): the library, US
++    // English, the CMU lexicon and the four voices that are libflite*.so.1 libraries of their own on Linux
++    UNUSED_PARAM(library);
++    static HMODULE handle = [] {
++        HMODULE self = nullptr;
++        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
++            reinterpret_cast<LPCWSTR>(&fliteSymbol), &self);
++        wchar_t path[MAX_PATH];
++        std::wstring file(path, GetModuleFileNameW(self, path, MAX_PATH));
++        file = file.substr(0, file.find_last_of(L"\\/") + 1) + L"flite.dll";
++        return LoadLibraryExW(file.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
++    }();
++    if (!handle) {
++        g_warning("Speech synthesis is unavailable: flite.dll did not load (error %lu)", GetLastError());
++        return nullptr;
++    }
++    void* address = reinterpret_cast<void*>(GetProcAddress(handle, symbol));
++    if (!address)
++        g_warning("Speech synthesis is unavailable: flite.dll has no %s", symbol);
++    return address;
++#else
+     void* handle = dlopen(library, RTLD_NOW | RTLD_LOCAL);
+     if (!handle) {
+         g_warning("Speech synthesis is unavailable: %s", dlerror());
+@@ -54,6 +81,7 @@ static void* fliteSymbol(const char* library, const char* symbol)
+     if (!address)
+         g_warning("Speech synthesis is unavailable: %s", dlerror());
+     return address;
++#endif
+ }
+ 
+ static const FliteLibrary* fliteLibrary()

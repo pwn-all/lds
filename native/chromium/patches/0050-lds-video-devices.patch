@@ -1,0 +1,138 @@
+LDS-Features: video_devices
+--- a/media/capture/video/linux/lds_camera_facing.h
++++ b/media/capture/video/linux/lds_camera_facing.h
+@@ -6,17 +6,25 @@
+ // then a phone's. At most 16 cameras, names of 1..127 bytes. A camera not named has none, as
+ // this machine's webcams. Header-only: the startup check (content/app/lds_switches_c.inc) refuses
+ // what LdsParseCameraFacing does not accept.
++//
++// Patch 0050 (feature video_devices): --lds-video-devices=PATH[,PATH], the only V4L2
++// devices the profile sees (GetDevicesInfo), /dev/videoN of its own cameras (at most 16); an empty
++// value: none, a profile without a camera. Without the switch every camera of this machine.
+ 
+ #ifndef MEDIA_CAPTURE_VIDEO_LINUX_LDS_CAMERA_FACING_H_
+ #define MEDIA_CAPTURE_VIDEO_LINUX_LDS_CAMERA_FACING_H_
+ 
++#include <algorithm>
+ #include <optional>
+ #include <string>
+ #include <string_view>
+ 
+ #include "base/base64.h"
+ #include "base/containers/flat_map.h"
++#include "base/containers/flat_set.h"
+ #include "base/json/json_reader.h"
++#include "base/strings/string_split.h"
++#include "base/strings/string_util.h"
+ #include "base/values.h"
+ 
+ namespace media {
+@@ -43,6 +51,27 @@
+   }
+   return out;
+ }
++
++// The device paths of --lds-video-devices (patch 0050), or nullopt when malformed.
++inline std::optional<base::flat_set<std::string>> LdsParseVideoDevices(std::string_view v) {
++  base::flat_set<std::string> out;
++  if (v.empty()) {
++    return out;
++  }
++  for (std::string_view p :
++       base::SplitStringPiece(v, ",", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL)) {
++    constexpr std::string_view kVideo = "/dev/video";
++    const std::string_view n = p.starts_with(kVideo) ? p.substr(kVideo.size()) : "";
++    if (n.empty() || n.size() > 3 || !std::ranges::all_of(n, base::IsAsciiDigit<char>)) {
++      return std::nullopt;
++    }
++    out.emplace(p);
++  }
++  if (out.size() > 16) {
++    return std::nullopt;
++  }
++  return out;
++}
+ 
+ }  // namespace media
+ 
+--- a/media/capture/video/linux/video_capture_device_factory_v4l2.cc
++++ b/media/capture/video/linux/video_capture_device_factory_v4l2.cc
+@@ -167,6 +167,17 @@
+   std::vector<VideoCaptureDeviceInfo> devices_info;
+   std::vector<std::string> filepaths;
+   device_provider_->GetDeviceIds(&filepaths);
++  // Local Device Studio (--lds-video-devices, patch 0050): only the profile's own
++  // cameras, not every V4L2 device of this machine (other profiles' v4l2loopback devices, webcams).
++  static const base::NoDestructor<std::optional<base::flat_set<std::string>>> lds_devices([] {
++    const base::CommandLine& cl = *base::CommandLine::ForCurrentProcess();
++    return cl.HasSwitch("lds-video-devices")  // checked at startup (lds_switches_c.inc)
++               ? LdsParseVideoDevices(cl.GetSwitchValueASCII("lds-video-devices"))
++               : std::nullopt;
++  }());
++  if (lds_devices->has_value()) {
++    std::erase_if(filepaths, [](const std::string& id) { return !(*lds_devices)->contains(id); });
++  }
+   for (auto& unique_id : filepaths) {
+     const ScopedV4L2DeviceFD fd(
+         v4l2_.get(), HANDLE_EINTR(v4l2_->open(unique_id.c_str(), O_RDONLY)));
+--- a/content/app/lds_switches_c.inc
++++ b/content/app/lds_switches_c.inc
+@@ -221,6 +221,12 @@
+      .problem = [](std::string_view v) -> const char* {
+        return Int(v, 1, 240) ? nullptr : "not an integer 1..240";
+      }},
++    // patch 0050 (video_devices): the profile's own V4L2 cameras, PATH[,PATH] or empty
++    // (media/capture/video/linux/lds_camera_facing.h)
++    {.name = "lds-video-devices",
++     .problem = [](std::string_view v) -> const char* {
++       return media::LdsParseVideoDevices(v) ? nullptr : "not empty or 1..16 paths /dev/videoN";
++     }},
+ };
+ 
+ }  // namespace content::lds
+--- /dev/null
++++ b/lds/video_devices_unittest.cc
+@@ -0,0 +1,34 @@
++// Local Device Studio (see native/chromium in LDS), chain C: patch 0050's parser of
++// --lds-video-devices (media/capture/video/linux/lds_camera_facing.h) and its row in the startup
++// check.
++
++#include "content/app/lds_switches.h"
++#include "media/capture/video/linux/lds_camera_facing.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace media {
++namespace {
++
++TEST(LdsVideoDevicesTest, OnlyTheProfilesOwnCameras) {
++  const auto two = LdsParseVideoDevices("/dev/video12,/dev/video3");
++  ASSERT_TRUE(two);
++  EXPECT_EQ(two->size(), 2u);
++  EXPECT_TRUE(two->contains("/dev/video12") && two->contains("/dev/video3"));
++  EXPECT_FALSE(two->contains("/dev/video1"));
++  const auto none = LdsParseVideoDevices("");  // a profile without a camera
++  ASSERT_TRUE(none);
++  EXPECT_TRUE(none->empty());
++  EXPECT_EQ(content::lds::LdsSwitchProblem("lds-video-devices", ""), nullptr);
++  EXPECT_EQ(content::lds::LdsSwitchProblem("lds-video-devices", "/dev/video0"), nullptr);
++  for (const char* v : {"video0", "/dev/video", "/dev/video1234", "/dev/video0,", ",/dev/video0",
++                        "/dev/video0 ", "/dev/v4l/by-id/usb-cam", "/dev/videoX",
++                        "/dev/video1,/dev/video2,/dev/video3,/dev/video4,/dev/video5,/dev/video6,"
++                        "/dev/video7,/dev/video8,/dev/video9,/dev/video10,/dev/video11,/dev/video12,"
++                        "/dev/video13,/dev/video14,/dev/video15,/dev/video16,/dev/video17"}) {
++    EXPECT_FALSE(LdsParseVideoDevices(v)) << v;
++    EXPECT_NE(content::lds::LdsSwitchProblem("lds-video-devices", v), nullptr) << v;
++  }
++}
++
++}  // namespace
++}  // namespace media
+--- a/lds/tests_c.gni
++++ b/lds/tests_c.gni
+@@ -11,5 +11,6 @@
+   "speech_unittest.cc",
+   "webauthn_unittest.cc",
+   "platform_media_unittest.cc",
++  "video_devices_unittest.cc",
+ ]
+ lds_tests_c_deps = []

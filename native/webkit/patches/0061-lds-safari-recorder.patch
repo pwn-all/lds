@@ -1,0 +1,86 @@
+Subject: [PATCH] LDS: safari recorder
+
+--- a/Source/WebCore/platform/mediarecorder/MediaRecorderPrivateGStreamer.cpp
++++ b/Source/WebCore/platform/mediarecorder/MediaRecorderPrivateGStreamer.cpp
+@@ -43,6 +43,24 @@
+ GST_DEBUG_CATEGORY(webkit_media_recorder_debug);
+ #define GST_CAT_DEFAULT webkit_media_recorder_debug
+ 
++// LDS device-lab (0061): LDS_MEDIA_RECORDER=safari, a Safari device's recorder defaults (MediaRecorderPrivateAVFImpl):
++// MP4 with "avc1.42000a" and "mp4a.40.2", and the bit rates computeBitRates() gives (192 kbit/s, 10 Mbit/s) reported
++// to the page and given to the encoders; stock WebKitGTK reports 0 and names "avc1.4d002a,mp4a".
++static bool ldsSafariRecorder()
++{
++    static const bool safari = [] {
++        const char* value = getenv("LDS_MEDIA_RECORDER");
++        return value && !strcmp(value, "safari");
++    }();
++    return safari;
++}
++
++// Safari's H.264 name; its encoder gets Baseline at a level every camera mode fits (Level 1.0 is 176x144)
++static String ldsEncoderCodec(const String& codec)
++{
++    return ldsSafariRecorder() && codec == "avc1.42000a"_s ? "avc1.42002a"_s : codec;
++}
++
+ std::unique_ptr<MediaRecorderPrivateGStreamer> MediaRecorderPrivateGStreamer::create(MediaStreamPrivate& stream, const MediaRecorderPrivateOptions& options)
+ {
+     ensureGStreamerInitialized();
+@@ -142,9 +160,9 @@
+         containerType = selectedTracks.videoTrack ? "video/mp4"_s : "audio/mp4"_s;
+         if (codecs.isEmpty()) {
+             if (selectedTracks.videoTrack)
+-                codecs.append("avc1.4d002a"_s);
++                codecs.append(ldsSafariRecorder() ? "avc1.42000a"_s : "avc1.4d002a"_s);
+             if (selectedTracks.audioTrack)
+-                codecs.append("mp4a"_s);
++                codecs.append(ldsSafariRecorder() ? "mp4a.40.2"_s : "mp4a"_s);
+         }
+     }
+ 
+@@ -191,7 +209,8 @@
+     if (!m_pipeline)
+         preparePipeline();
+     GST_DEBUG_OBJECT(m_pipeline.get(), "Starting");
+-    callback(String(mimeType()), 0, 0);
++    auto bitRates = ldsSafariRecorder() ? MediaRecorderPrivate::computeBitRates(m_options, &m_stream) : MediaRecorderPrivate::BitRates { 0, 0 };
++    callback(String(mimeType()), bitRates.audio, bitRates.video);
+     gst_element_set_state(m_pipeline.get(), GST_STATE_PLAYING);
+     m_positionTimer.startRepeating(100_ms);
+ }
+@@ -374,7 +393,7 @@
+             }
+         } else
+             m_videoCodec = codecs.first();
+-        auto [_, videoCaps] = GStreamerCodecUtilities::capsFromCodecString(m_videoCodec, { });
++        auto [_, videoCaps] = GStreamerCodecUtilities::capsFromCodecString(ldsEncoderCodec(m_videoCodec), { });
+         GST_DEBUG("Creating video encoding profile for caps %" GST_PTR_FORMAT, videoCaps.get());
+         gst_encoding_container_profile_add_profile(profile.get(), GST_ENCODING_PROFILE(gst_encoding_video_profile_new(videoCaps.get(), nullptr, nullptr, 1)));
+     }
+@@ -486,6 +505,8 @@
+         bitRate = *m_options.audioBitsPerSecond;
+     else if (m_options.bitsPerSecond)
+         bitRate = *m_options.bitsPerSecond;
++    else if (ldsSafariRecorder())
++        bitRate = MediaRecorderPrivate::computeBitRates(m_options, &m_stream).audio;
+ 
+     if (bitRate)
+         g_object_set(element, "bitrate", bitRate, nullptr);
+@@ -494,14 +515,14 @@
+ void MediaRecorderPrivateBackend::configureVideoEncoder(GstElement* element)
+ {
+     auto encoder = WEBKIT_VIDEO_ENCODER(element);
+-    videoEncoderSetCodec(encoder, { m_videoCodec, false }, { }, { }, true);
++    videoEncoderSetCodec(encoder, { ldsEncoderCodec(m_videoCodec), false }, { }, { }, true);
+ 
+     auto bitrate = [options = m_options]() -> unsigned {
+         if (options.videoBitsPerSecond)
+             return *options.videoBitsPerSecond;
+         if (options.bitsPerSecond)
+             return *options.bitsPerSecond;
+-        return 0;
++        return ldsSafariRecorder() ? MediaRecorderPrivate::computeBitRates(options).video : 0;
+     }();
+ 
+     if (bitrate)

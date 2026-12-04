@@ -1,0 +1,194 @@
+Subject: [PATCH] LDS: webgl msl
+
+--- a/Source/ThirdParty/ANGLE/PlatformGTK.cmake
++++ b/Source/ThirdParty/ANGLE/PlatformGTK.cmake
+@@ -27,4 +27,9 @@
+         ANGLE_ENABLE_OPENGL
+     )
+ 
++    # Local Device Studio (native/webkit 0019): ANGLE's Metal (MSL) translator, as a translator only: no Metal
++    # renderer. WEBGL_debug_shaders gives its output, as Safari's ANGLE Metal backend does.
++    list(APPEND ANGLE_SOURCES ${angle_translator_lib_msl_sources})
++    list(APPEND ANGLE_DEFINITIONS ANGLE_LDS_MSL_TRANSLATOR)
++
+ endif ()
+--- a/Source/ThirdParty/ANGLE/src/compiler/translator/CodeGen.cpp
++++ b/Source/ThirdParty/ANGLE/src/compiler/translator/CodeGen.cpp
+@@ -22,7 +22,7 @@
+ #    include "compiler/translator/spirv/TranslatorSPIRV.h"
+ #endif  // ANGLE_ENABLE_VULKAN
+ 
+-#ifdef ANGLE_ENABLE_METAL
++#if defined(ANGLE_ENABLE_METAL) || defined(ANGLE_LDS_MSL_TRANSLATOR)  // LDS: MSL translator only (native/webkit 0019)
+ #    include "compiler/translator/msl/TranslatorMSL.h"
+ #endif  // ANGLE_ENABLE_METAL
+ 
+@@ -75,7 +75,7 @@
+     }
+ #endif  // ANGLE_ENABLE_VULKAN
+ 
+-#ifdef ANGLE_ENABLE_METAL
++#if defined(ANGLE_ENABLE_METAL) || defined(ANGLE_LDS_MSL_TRANSLATOR)  // LDS: MSL translator only (native/webkit 0019)
+     if (IsOutputMSL(output))
+     {
+         return new TranslatorMSL(type, spec, output);
+--- a/Source/ThirdParty/ANGLE/src/compiler/translator/Compiler.h
++++ b/Source/ThirdParty/ANGLE/src/compiler/translator/Compiler.h
+@@ -36,7 +36,7 @@
+ #ifdef ANGLE_ENABLE_HLSL
+ class TranslatorHLSL;
+ #endif  // ANGLE_ENABLE_HLSL
+-#ifdef ANGLE_ENABLE_METAL
++#if defined(ANGLE_ENABLE_METAL) || defined(ANGLE_LDS_MSL_TRANSLATOR)  // LDS: MSL translator only (native/webkit 0019)
+ class TranslatorMSL;
+ #endif  // ANGLE_ENABLE_METAL
+ 
+@@ -63,7 +63,7 @@
+ #ifdef ANGLE_ENABLE_HLSL
+     virtual TranslatorHLSL *getAsTranslatorHLSL() { return nullptr; }
+ #endif  // ANGLE_ENABLE_HLSL
+-#ifdef ANGLE_ENABLE_METAL
++#if defined(ANGLE_ENABLE_METAL) || defined(ANGLE_LDS_MSL_TRANSLATOR)  // LDS: MSL translator only (native/webkit 0019)
+     virtual TranslatorMSL *getAsTranslatorMSL() { return nullptr; }
+ #endif  // ANGLE_ENABLE_METAL
+ 
+--- a/Source/ThirdParty/ANGLE/src/compiler/translator/msl/TranslatorMSL.h
++++ b/Source/ThirdParty/ANGLE/src/compiler/translator/msl/TranslatorMSL.h
+@@ -180,7 +180,7 @@
+   public:
+     TranslatorMSL(sh::GLenum type, ShShaderSpec spec, ShShaderOutput output);
+ 
+-#ifdef ANGLE_ENABLE_METAL
++#if defined(ANGLE_ENABLE_METAL) || defined(ANGLE_LDS_MSL_TRANSLATOR)  // LDS: MSL translator only (native/webkit 0019)
+     TranslatorMSL *getAsTranslatorMSL() override { return this; }
+ #endif
+ 
+--- a/Source/ThirdParty/ANGLE/src/compiler/translator/tree_ops/msl/EnsureLoopForwardProgress.h
++++ b/Source/ThirdParty/ANGLE/src/compiler/translator/tree_ops/msl/EnsureLoopForwardProgress.h
+@@ -18,7 +18,7 @@
+ class TCompiler;
+ class TIntermNode;
+ 
+-#ifdef ANGLE_ENABLE_METAL
++#if defined(ANGLE_ENABLE_METAL) || defined(ANGLE_LDS_MSL_TRANSLATOR)  // LDS: MSL translator only (native/webkit 0019)
+ [[nodiscard]] bool EnsureLoopForwardProgress(TCompiler *compiler, TIntermNode *root);
+ #else
+ [[nodiscard]] ANGLE_INLINE bool EnsureLoopForwardProgress(TCompiler *compiler, TIntermNode *root)
+--- a/Source/ThirdParty/ANGLE/src/libANGLE/Shader.cpp
++++ b/Source/ThirdParty/ANGLE/src/libANGLE/Shader.cpp
+@@ -11,6 +11,9 @@
+ #include "libANGLE/Shader.h"
+ #include "common/unsafe_buffers.h"
+ 
++#include <stdlib.h>
++#include <string.h>
++
+ #include <functional>
+ #include <sstream>
+ 
+@@ -41,6 +44,36 @@
+ {
+ constexpr uint32_t kShaderCacheIdentifier = 0x12345678;
+ 
++// Local Device Studio (native/webkit 0019): the options a WebGL shader is translated to MSL with on Safari, the
++// front end's for a WebGL context (Shader::compile, isHardenedContext) and those of ANGLE's Metal backend
++// (ShaderMtl.mm, which the WebKitGTK tarball leaves out; its binding indices are mtl_common.h's).
++ShCompileOptions LdsMetalCompileOptions(const Context *context, ShaderType type)
++{
++    ShCompileOptions options                        = {};
++    options.objectCode                              = true;
++    options.emulateGLDrawID                         = true;
++    options.initGLPosition                          = true;
++    options.limitCallStackDepth                     = true;
++    options.limitExpressionComplexity               = true;
++    options.initSharedVariables                     = true;
++    options.rejectWebglShadersWithLargeVariables    = true;
++    options.rejectWebglShadersWithUndefinedBehavior = true;
++    options.expandFragmentOutputsToVec4             = true;
++    if (context->getFrontendFeatures().allowExtensionDisableAfterNonPpTokens.enabled)
++    {
++        options.allowExtensionDisableAfterNonPPTokensInWebGL = true;
++    }
++    options.initializeUninitializedLocals = true;
++    options.initOutputVariables           = type != ShaderType::Compute;
++    options.clampPointSize                = true;
++    options.rewriteRowMajorMatrices       = true;
++    constexpr int kDefaultAttribsBindingIndex  = MAX_VERTEX_ATTRIBS;  // after the vertex buffers
++    options.metal.driverUniformsBindingIndex   = kDefaultAttribsBindingIndex + 1;
++    options.metal.defaultUniformsBindingIndex  = kDefaultAttribsBindingIndex + 3;
++    options.metal.UBOArgumentBufferBindingIndex = kDefaultAttribsBindingIndex + 3 + 1 + 4 + 1;
++    return options;
++}
++
+ // Environment variable (and associated Android property) for the path to read and write shader
+ // dumps
+ constexpr char kShaderDumpPathVarName[]       = "ANGLE_SHADER_DUMP_PATH";
+@@ -571,7 +604,7 @@
+ {
+     resolveCompile(context);
+ 
+-    const std::string &debugInfo = mImplementation->getDebugInfo();
++    const std::string &debugInfo = ldsDebugInfo(context);
+     if (debugInfo.empty())
+     {
+         return 0;
+@@ -611,10 +644,43 @@
+                                               char *buffer)
+ {
+     resolveCompile(context);
+-    const std::string &debugInfo = mImplementation->getDebugInfo();
++    const std::string &debugInfo = ldsDebugInfo(context);
+     GetSourceImpl(debugInfo, bufSize, length, buffer);
+ }
+ 
++// Local Device Studio (native/webkit 0019): with LDS_WEBGL_TRANSLATED_SOURCE=msl a WebGL shader's translated source
++// (WEBGL_debug_shaders) is ANGLE's Metal translation of its source, as Safari's ANGLE Metal backend gives it, with
++// this context's built-in resources (0018's caps); rendering keeps the GL backend's GLSL. Translated once per
++// compile; empty where the GL backend has none (the shader did not compile) or MSL translation fails.
++std::string Shader::ldsDebugInfo(const Context *context)
++{
++    std::string debugInfo = mImplementation->getDebugInfo();  // a value: rx::ShaderImpl returns it by value
++    const char *mode      = getenv("LDS_WEBGL_TRANSLATED_SOURCE");
++    if (!mode || strcmp(mode, "msl") != 0 || !context->isWebGL() || debugInfo.empty())
++    {
++        return debugInfo;
++    }
++    if (mLdsMSLState != mState.mCompiledState)
++    {
++        mLdsMSLState = mState.mCompiledState;  // held: a recompile's state can never take its address
++        mLdsMSL.clear();
++        const ShaderType type = mState.getShaderType();
++        ShHandle handle =
++            sh::ConstructCompiler(ToGLenum(type), Compiler::SelectShaderSpec(context->getState()),
++                                  SH_MSL_METAL_OUTPUT, &context->getCompiler()->getBuiltInResources());
++        if (handle)
++        {
++            const char *source = mState.getSource().c_str();
++            if (sh::Compile(handle, &source, 1, LdsMetalCompileOptions(context, type)))
++            {
++                mLdsMSL = sh::GetObjectCode(handle);
++            }
++            sh::Destruct(handle);
++        }
++    }
++    return mLdsMSL;
++}
++
+ void Shader::compile(const Context *context, angle::JobResultExpectancy resultExpectancy)
+ {
+     resolveCompile(context);
+--- a/Source/ThirdParty/ANGLE/src/libANGLE/Shader.h
++++ b/Source/ThirdParty/ANGLE/src/libANGLE/Shader.h
+@@ -211,6 +211,12 @@
+                       const ShShaderOutput &outputType,
+                       const ShBuiltInResources &resources);
+ 
++    // Local Device Studio (native/webkit 0019): the translated source WEBGL_debug_shaders gives (a copy: the stock
++    // one is rx::ShaderImpl::getDebugInfo's value), and its MSL translation of the compile in mLdsMSLState.
++    std::string ldsDebugInfo(const Context *context);
++    std::string mLdsMSL;
++    SharedCompiledShaderState mLdsMSLState;
++
+     ShaderState mState;
+     std::unique_ptr<rx::ShaderImpl> mImplementation;
+     const gl::Limitations mRendererLimitations;

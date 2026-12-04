@@ -1,0 +1,195 @@
+Subject: [PATCH] LDS: capture files
+
+--- a/Source/WebCore/platform/mock/MockRealtimeMediaSourceCenter.cpp
++++ b/Source/WebCore/platform/mock/MockRealtimeMediaSourceCenter.cpp
+@@ -39,7 +39,9 @@
+ #include "NotImplemented.h"
+ #include "RealtimeMediaSourceSettings.h"
+ #include <math.h>
++#include <wtf/JSONValues.h>
+ #include <wtf/NeverDestroyed.h>
++#include <wtf/text/Base64.h>
+ #include <algorithm>
+ #include <wtf/text/MakeString.h>
+ #include <wtf/text/StringView.h>
+@@ -147,8 +149,66 @@
+     return result;
+ }
+ 
++// LDS device-lab (0056, portable: no driver, no root): LDS_CAPTURE_LIST, base64 of JSON [{"kind": "camera" or
++// "microphone", "label": the device's own (UTF-8), "facing": "user" or "environment", "file": an absolute MJPEG
++// path}], the same mock devices as LDS_CAPTURE_DEVICES with any label; a camera with a file plays it in a loop
++// (MockRealtimeVideoSource) instead of the test pattern: a photo (one frame) or a video. Read in every process (the
++// environment), so the camera's file needs no IPC. Malformed: null, and LDS_CAPTURE_DEVICES applies.
++struct LDSCaptureList {
++    Vector<MockMediaDevice> devices;
++    HashMap<String, String> files; // persistent ID -> MJPEG file
++};
++
++static const std::optional<LDSCaptureList>& ldsCaptureList()
++{
++    static NeverDestroyed<std::optional<LDSCaptureList>> list = [] () -> std::optional<LDSCaptureList> {
++        const char* value = getenv("LDS_CAPTURE_LIST");
++        auto json = value && *value ? base64Decode(StringView::fromLatin1(value)) : std::nullopt;
++        RefPtr parsed = json ? JSON::Value::parseJSON(String::fromUTF8(json->span())) : nullptr;
++        RefPtr items = parsed ? parsed->asArray() : nullptr;
++        if (!items || items->length() > 16)
++            return std::nullopt;
++        auto stock = stockDefaultDevices();
++        auto camera = std::ranges::find_if(stock, [](auto& device) { return device.isCamera(); });
++        if (camera == stock.end())
++            return std::nullopt;
++        LDSCaptureList result;
++        bool firstCamera = true;
++        bool firstMicrophone = true;
++        uint32_t index = 0;
++        for (auto& item : *items) {
++            RefPtr object = item->asObject();
++            auto kind = object ? object->getString("kind"_s) : String();
++            auto label = object ? object->getString("label"_s) : String();
++            if (label.isEmpty() || label.length() > 127)
++                return std::nullopt;
++            auto persistentId = makeString("lds-capture-device-"_s, ++index);
++            if (kind == "camera"_s) {
++                auto properties = std::get<MockCameraProperties>(camera->properties);
++                properties.facingMode = object->getString("facing"_s) == "environment"_s ? VideoFacingMode::Environment : VideoFacingMode::User;
++                if (auto file = object->getString("file"_s); !file.isEmpty())
++                    result.files.add(persistentId, WTF::move(file));
++                result.devices.append(MockMediaDevice { WTF::move(persistentId), WTF::move(label), { }, std::exchange(firstCamera, false), WTF::move(properties) });
++            } else if (kind == "microphone"_s)
++                result.devices.append(MockMediaDevice { WTF::move(persistentId), WTF::move(label), { }, std::exchange(firstMicrophone, false), MockMicrophoneProperties { 48000, { }, index } });
++            else
++                return std::nullopt;
++        }
++        return result;
++    }();
++    return list.get();
++}
++
++String MockRealtimeMediaSourceCenter::ldsCaptureFile(const String& persistentID)
++{
++    auto& list = ldsCaptureList();
++    return list ? list->files.get(persistentID) : String();
++}
++
+ static inline Vector<MockMediaDevice> defaultDevices()
+ {
++    if (auto& list = ldsCaptureList())
++        return list->devices;
+     if (const char* value = getenv("LDS_CAPTURE_DEVICES"); value && *value)
+         return ldsCaptureDevices(StringView::fromLatin1(value));
+     return stockDefaultDevices();
+--- a/Source/WebCore/platform/mock/MockRealtimeMediaSourceCenter.h
++++ b/Source/WebCore/platform/mock/MockRealtimeMediaSourceCenter.h
+@@ -62,6 +62,8 @@
+     WEBCORE_EXPORT static Vector<CaptureDevice>& displayDevices();
+ 
+     static std::optional<MockMediaDevice> mockDeviceWithPersistentID(const String&);
++    // LDS (0056): the MJPEG file an LDS camera plays (LDS_CAPTURE_LIST), or a null string
++    static String ldsCaptureFile(const String& persistentID);
+     static std::optional<MockMediaDevice> mockMicrophoneFromDeviceID(uint32_t);
+     static std::optional<CaptureDevice> captureDeviceWithPersistentID(CaptureDevice::DeviceType, const String&);
+ 
+--- a/Source/WebCore/platform/mock/MockRealtimeVideoSource.cpp
++++ b/Source/WebCore/platform/mock/MockRealtimeVideoSource.cpp
+@@ -36,6 +36,7 @@
+ #include "FillLightMode.h"
+ #include "FontSelector.h"
+ #include "GraphicsContext.h"
++#include "ImageDecoder.h"
+ #include "ImageUtilities.h"
+ #include "IntRect.h"
+ #include "Logging.h"
+@@ -44,6 +45,7 @@
+ #include "NotImplemented.h"
+ #include "PlatformLayer.h"
+ #include "RealtimeMediaSourceSettings.h"
++#include "SharedBuffer.h"
+ #include "TextRun.h"
+ #include "ThreadGlobalData.h"
+ #include "VideoFrame.h"
+@@ -169,6 +171,45 @@
+     setFrameRate(properties.defaultFrameRate);
+     setFacingMode(properties.facingMode);
+     m_fillColor = properties.fillColor;
++    m_ldsFile = MockRealtimeMediaSourceCenter::ldsCaptureFile(persistentID());
++}
++
++// LDS (0056): the next frame of the camera's MJPEG file (JPEG pictures one after another, as ffmpeg's mjpeg muxer and
++// Chromium's file camera have them), decoded with WebCore's own image decoders and scaled to the capture size; a
++// one-frame file (a photo) is decoded once. False when the file cannot be read: the test pattern.
++bool MockRealtimeVideoSource::drawLDSFile(GraphicsContext& context)
++{
++    if (!m_ldsData) {
++        m_ldsData = SharedBuffer::createWithContentsOfFile(m_ldsFile, FileSystem::MappedFileMode::Private);
++        auto bytes = m_ldsData ? m_ldsData->span() : std::span<const uint8_t> { };
++        for (size_t start = 0, i = 2; i + 1 < bytes.size(); ++i) {
++            if (bytes[i] == 0xFF && bytes[i + 1] == 0xD9 && (i + 3 >= bytes.size() || (bytes[i + 2] == 0xFF && bytes[i + 3] == 0xD8))) {
++                if (bytes[start] == 0xFF && bytes[start + 1] == 0xD8)
++                    m_ldsFrames.append({ start, i + 2 - start });
++                start = i + 2;
++                ++i;
++            }
++        }
++        if (m_ldsFrames.isEmpty()) {
++            RELEASE_LOG_ERROR(WebRTC, "LDS_CAPTURE_LIST: no JPEG frame in the camera's file");
++            m_ldsFile = String();
++            return false;
++        }
++    }
++    if (!m_ldsImage || m_ldsFrames.size() > 1) {
++        auto [offset, size] = m_ldsFrames[m_ldsFrame++ % m_ldsFrames.size()];
++        Ref frame = SharedBuffer::create(m_ldsData->span().subspan(offset, size));
++        RefPtr decoder = ImageDecoder::create(frame.get(), "image/jpeg"_s, AlphaOption::Premultiplied, GammaAndColorProfileOption::Applied);
++        if (decoder) {
++            decoder->setData(frame.get(), true);
++            if (auto image = decoder->createFrameImageAtIndex(0))
++                m_ldsImage = NativeImage::create(WTF::move(image));
++        }
++    }
++    if (!m_ldsImage)
++        return false;
++    context.drawNativeImage(*m_ldsImage, FloatRect { { }, captureSize() }, FloatRect { { }, m_ldsImage->size() });
++    return true;
+ }
+ 
+ MockRealtimeVideoSource::~MockRealtimeVideoSource()
+@@ -694,7 +735,12 @@
+ 
+     context.fillRect(FloatRect(FloatPoint(), captureSize()), zoom() >=  2 ? m_fillColorWithZoom : m_fillColor);
+ 
+-    if (!muted() || mutedForPhotoCapture()) {
++    if (!m_ldsFile.isNull()) {
++        if (!muted() || mutedForPhotoCapture()) {
++            drawLDSFile(context);
++            ++m_frameNumber; // drawText's count, which times the frames (MockRealtimeVideoSourceGStreamer)
++        }
++    } else if (!muted() || mutedForPhotoCapture()) {
+         drawText(context);
+         drawAnimation(context);
+         drawBoxes(context);
+--- a/Source/WebCore/platform/mock/MockRealtimeVideoSource.h
++++ b/Source/WebCore/platform/mock/MockRealtimeVideoSource.h
+@@ -46,6 +46,8 @@
+ 
+ class FloatRect;
+ class GraphicsContext;
++class NativeImage;
++class SharedBuffer;
+ 
+ enum class VideoFrameRotation : uint16_t;
+ 
+@@ -170,6 +172,13 @@
+     Color m_fillColor { Color::black };
+     Color m_fillColorWithZoom { Color::red };
+     MockMediaDevice m_device;
++    // LDS (0056): the MJPEG file the device's camera plays, its frames (offset, size) and the last decoded one
++    String m_ldsFile;
++    RefPtr<SharedBuffer> m_ldsData WTF_GUARDED_BY_LOCK(m_imageBufferLock);
++    Vector<std::pair<size_t, size_t>> m_ldsFrames WTF_GUARDED_BY_LOCK(m_imageBufferLock);
++    size_t m_ldsFrame WTF_GUARDED_BY_LOCK(m_imageBufferLock) { 0 };
++    RefPtr<NativeImage> m_ldsImage WTF_GUARDED_BY_LOCK(m_imageBufferLock);
++    bool drawLDSFile(GraphicsContext&) WTF_REQUIRES_LOCK(m_imageBufferLock);
+     std::optional<VideoPreset> m_preset;
+     VideoFrameRotation m_deviceOrientation;
+ 

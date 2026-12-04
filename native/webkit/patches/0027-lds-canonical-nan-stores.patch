@@ -1,0 +1,122 @@
+Subject: [PATCH] LDS: canonical nan stores
+
+LDS-Features: nan_canonical
+--- a/Source/JavaScriptCore/bytecode/InlineCacheCompiler.cpp
++++ b/Source/JavaScriptCore/bytecode/InlineCacheCompiler.cpp
+@@ -2803,6 +2803,8 @@
+ #if USE(JSVALUE64)
+             m_failAndRepatch.append(jit.branchIfNotNumber(valueRegs.payloadGPR()));
+             jit.unboxDoubleWithoutAssertions(valueRegs.payloadGPR(), scratchGPR, m_scratchFPR);
++            if (Options::ldsCanonicalNaNStores()) // LDS device-lab: a NaN is stored as ARM's default NaN
++                jit.purifyNaN(m_scratchFPR, m_scratchFPR);
+ #else
+             m_failAndRepatch.append(jit.branch32(CCallHelpers::Above, valueRegs.tagGPR(), CCallHelpers::TrustedImm32(JSValue::LowestTag)));
+             jit.unboxDouble(valueRegs, m_scratchFPR);
+--- a/Source/JavaScriptCore/dfg/DFGSpeculativeJIT.cpp
++++ b/Source/JavaScriptCore/dfg/DFGSpeculativeJIT.cpp
+@@ -4028,6 +4028,11 @@
+     GPRReg storageReg = storage.gpr();
+ 
+     Jump outOfBounds = jumpForTypedArrayOutOfBounds(node, baseReg, propertyReg, scratchGPR, scratch2GPR);
++    if (Options::ldsCanonicalNaNStores()) {
++        // LDS device-lab: a NaN is stored as ARM's default NaN (TypedArrayAdaptors.h, ldsCanonicalNaNStore)
++        purifyNaN(valueFPR, scratchFPR);
++        valueFPR = scratchFPR;
++    }
+     switch (elementSize(type)) {
+     case 2: {
+         convertDoubleToFloat16(valueFPR, scratchFPR);
+--- a/Source/JavaScriptCore/dfg/DFGSpeculativeJIT64.cpp
++++ b/Source/JavaScriptCore/dfg/DFGSpeculativeJIT64.cpp
+@@ -6626,7 +6626,7 @@
+         case DoubleRepUse:
+             doubleValue.emplace(this, valueEdge);
+             valueFPR = doubleValue->fpr();
+-            if (data.byteSize < 8) {
++            if (data.byteSize < 8 || Options::ldsCanonicalNaNStores()) {
+                 fprTemporary.emplace(this);
+                 tempFPR = fprTemporary->fpr();
+             }
+@@ -6685,6 +6685,11 @@
+         if (data.isFloatingPoint) {
+             ASSERT(valueEdge.useKind() == DoubleRepUse);
+             RELEASE_ASSERT(valueFPR != InvalidFPRReg);
++            if (Options::ldsCanonicalNaNStores()) {
++                // LDS device-lab: a NaN is stored as ARM's default NaN (TypedArrayAdaptors.h, ldsCanonicalNaNStore)
++                purifyNaN(valueFPR, tempFPR);
++                valueFPR = tempFPR;
++            }
+             if (data.byteSize == 2) {
+                 RELEASE_ASSERT(tempFPR != InvalidFPRReg);
+                 convertDoubleToFloat16(valueFPR, tempFPR);
+--- a/Source/JavaScriptCore/ftl/FTLLowerDFGToB3.cpp
++++ b/Source/JavaScriptCore/ftl/FTLLowerDFGToB3.cpp
+@@ -7647,6 +7647,8 @@
+                 } else {
+                     /* !isInt(type) */
+                     value = lowDouble(child3);
++                    if (Options::ldsCanonicalNaNStores()) // LDS device-lab: a NaN is stored as ARM's default NaN
++                        value = m_out.purifyNaN(value);
+                 }
+ 
+                 auto storeValue = [&](LValue value, TypedPointer pointer) {
+@@ -21658,6 +21660,8 @@
+             break;
+         case DoubleRepUse:
+             valueToStore = lowDouble(valueEdge);
++            if (Options::ldsCanonicalNaNStores()) // LDS device-lab: a NaN is stored as ARM's default NaN
++                valueToStore = m_out.purifyNaN(valueToStore);
+             break;
+         case Int52RepUse:
+             valueToStore = lowStrictInt52(valueEdge);
+--- a/Source/JavaScriptCore/runtime/OptionsList.h
++++ b/Source/JavaScriptCore/runtime/OptionsList.h
+@@ -672,6 +672,7 @@
+     v(Bool, useSharedArrayBuffer, false, Normal, nullptr) \
+     /* Not sourced from UnifiedWebPreferences.yaml: shares its semantics with the WebCore-bound TrustedTypes feature. */ \
+     v(Bool, useTrustedTypes, true, Normal, "Enable trusted types eval protection feature."_s) \
++    v(Bool, ldsCanonicalNaNStores, false, Normal, "LDS device-lab: a NaN stored into a float typed array or a DataView is the positive quiet NaN, ARM's default NaN (x86's has the sign bit set)"_s) \
+ 
+ 
+ 
+--- a/Source/JavaScriptCore/runtime/TypedArrayAdaptors.h
++++ b/Source/JavaScriptCore/runtime/TypedArrayAdaptors.h
+@@ -30,10 +30,20 @@
+ #include <JavaScriptCore/MathCommon.h>
+ #include <JavaScriptCore/TypedArrayAdaptersForwardDeclarations.h>
+ #include <JavaScriptCore/TypedArrayType.h>
++#include <JavaScriptCore/Options.h>
+ #include <wtf/MathExtras.h>
+ 
+ namespace JSC {
+ 
++// LDS device-lab (JSC option ldsCanonicalNaNStores): a NaN stored into a float typed array or a DataView becomes the
++// positive quiet NaN, ARM's default NaN (x86's default NaN has the sign bit set: fingerprinting scripts read it as the CPU's
++// architecture). Loads already purify NaN, so every NaN a script can store is then ARM's. The JITs do the same
++// (purifyNaN before their float stores).
++ALWAYS_INLINE double ldsCanonicalNaNStore(double value)
++{
++    return Options::ldsCanonicalNaNStores() ? purifyNaN(value) : value;
++}
++
+ template<
+     typename TypeArg, typename ViewTypeArg, typename JSViewTypeArg,
+     TypedArrayType typeValueArg>
+@@ -152,7 +162,7 @@
+ 
+     static Type toNativeFromDouble(double value)
+     {
+-        return static_cast<Type>(value);
++        return static_cast<Type>(ldsCanonicalNaNStore(value));
+     }
+ 
+     static Type toNativeFromUndefined()
+@@ -384,7 +394,7 @@
+ 
+     static Type toNativeFromDouble(double value)
+     {
+-        return value;
++        return ldsCanonicalNaNStore(value);
+     }
+ 
+     static Type toNativeFromUndefined()

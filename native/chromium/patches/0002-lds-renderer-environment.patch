@@ -1,0 +1,210 @@
+LDS-Features: platform hardware_concurrency device_memory color_depth timezone color_media
+--- a/third_party/blink/renderer/core/frame/navigator_concurrent_hardware.cc
++++ b/third_party/blink/renderer/core/frame/navigator_concurrent_hardware.cc
+@@ -4,11 +4,27 @@
+ 
+ #include "third_party/blink/renderer/core/frame/navigator_concurrent_hardware.h"
+ 
++#include "base/command_line.h"
++#include "base/strings/string_number_conversions.h"
+ #include "base/system/sys_info.h"
+ 
+ namespace blink {
+ 
+ unsigned NavigatorConcurrentHardware::hardwareConcurrency() const {
++  // Local Device Studio: the value the profile declares (--lds-hardware-concurrency).
++  // It changes what is reported, not how many CPUs the renderer may use.
++  static const int lds_value = [] {
++    int v = 0;
++    if (base::CommandLine::InitializedForCurrentProcess()) {
++      base::StringToInt(base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
++                            "lds-hardware-concurrency"),
++                        &v);
++    }
++    return v;
++  }();
++  if (lds_value > 0) {
++    return static_cast<unsigned>(lds_value);
++  }
+   return static_cast<unsigned>(base::SysInfo::NumberOfProcessors());
+ }
+ 
+--- a/third_party/blink/common/device_memory/approximated_device_memory.cc
++++ b/third_party/blink/common/device_memory/approximated_device_memory.cc
+@@ -6,6 +6,8 @@
+ 
+ #include "base/byte_size.h"
+ #include "base/check_op.h"
++#include "base/command_line.h"
++#include "base/strings/string_number_conversions.h"
+ #include "base/feature_list.h"
+ #include "base/system/sys_info.h"
+ #include "third_party/blink/public/common/features.h"
+@@ -20,6 +22,17 @@
+ void ApproximatedDeviceMemory::Initialize() {
+   if (approximated_device_memory_gb_ > 0.0)
+     return;
++  // Local Device Studio: the bucket the profile declares (--lds-device-memory, GiB).
++  if (base::CommandLine::InitializedForCurrentProcess()) {
++    double lds_gb = 0;
++    if (base::StringToDouble(base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
++                                 "lds-device-memory"),
++                             &lds_gb) &&
++        lds_gb > 0) {
++      approximated_device_memory_gb_ = static_cast<float>(lds_gb);
++      return;
++    }
++  }
+   DCHECK_EQ(0, physical_memory_mb_);
+   physical_memory_mb_ = ::base::SysInfo::AmountOfTotalPhysicalMemory().InMiB();
+   CalculateAndSetApproximatedDeviceMemory();
+--- a/third_party/blink/renderer/core/frame/screen.cc
++++ b/third_party/blink/renderer/core/frame/screen.cc
+@@ -28,6 +28,9 @@
+ 
+ #include "third_party/blink/renderer/core/frame/screen.h"
+ 
++#include "base/command_line.h"
++#include "base/strings/string_number_conversions.h"
++
+ #include "base/numerics/safe_conversions.h"
+ #include "services/network/public/mojom/permissions_policy/permissions_policy_feature.mojom-blink.h"
+ #include "third_party/blink/renderer/core/dom/document.h"
+@@ -106,6 +109,23 @@
+   // https://drafts.csswg.org/cssom-view/#dom-screen-colordepth
+   unsigned unknown_color_depth = 24u;
+ 
++  // Local Device Studio: the depth the profile declares (--lds-color-depth), the current screen's;
++  // another of the device's screens (getScreenDetails(), --lds-screens, patch 0041) keeps its own.
++  static const int lds_depth = [] {
++    int v = 0;
++    if (base::CommandLine::InitializedForCurrentProcess()) {
++      base::StringToInt(
++          base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII("lds-color-depth"), &v);
++    }
++    return v;
++  }();
++  LocalFrame* frame = DomWindow() ? DomWindow()->GetFrame() : nullptr;
++  if (lds_depth > 0 &&
++      (!frame ||
++       display_id_ == frame->GetChromeClient().GetScreenInfos(*frame).current_display_id)) {
++    return static_cast<unsigned>(lds_depth);
++  }
++
+   if (!DomWindow()) {
+     return unknown_color_depth;
+   }
+--- a/third_party/blink/renderer/core/timezone/timezone_controller.cc
++++ b/third_party/blink/renderer/core/timezone/timezone_controller.cc
+@@ -6,6 +6,7 @@
+ 
+ #include "base/command_line.h"
+ #include "base/feature_list.h"
++#include "base/no_destructor.h"
+ #include "mojo/public/cpp/bindings/pending_remote.h"
+ #include "mojo/public/cpp/bindings/remote.h"
+ #include "third_party/blink/public/common/features.h"
+@@ -117,6 +118,18 @@
+   Platform::Current()->GetBrowserInterfaceBroker()->GetInterface(
+       monitor.BindNewPipeAndPassReceiver());
+   monitor->AddClient(instance().receiver_.BindNewPipeAndPassRemote());
++
++  // Local Device Studio: the profile's timezone (--lds-timezone), held for the
++  // lifetime of the renderer like a DevTools override that is never released.
++  const base::CommandLine& cl = *base::CommandLine::ForCurrentProcess();
++  if (cl.HasSwitch("lds-timezone")) {
++    static base::NoDestructor<std::unique_ptr<TimeZoneOverride>> lds_override;
++    TimeZoneOverrideResult result = SetTimeZoneOverride(
++        String::FromUtf8(cl.GetSwitchValueASCII("lds-timezone")));
++    if (result.status == TimeZoneOverrideStatus::kSuccess && result.handle) {
++      *lds_override = std::move(result.handle);
++    }
++  }
+ }
+ 
+ // static
+--- a/third_party/blink/renderer/core/execution_context/navigator_base.cc
++++ b/third_party/blink/renderer/core/execution_context/navigator_base.cc
+@@ -4,7 +4,9 @@
+ 
+ #include "third_party/blink/renderer/core/execution_context/navigator_base.h"
+ 
++#include "base/command_line.h"
+ #include "base/feature_list.h"
++#include "base/no_destructor.h"
+ #include "build/build_config.h"
+ #include "third_party/blink/public/common/features.h"
+ #include "third_party/blink/renderer/core/execution_context/execution_context.h"
+@@ -67,6 +69,15 @@
+ }
+ 
+ String NavigatorBase::platform() const {
++  // Local Device Studio: the platform the profile declares (--lds-platform), for
++  // pages and workers alike; a DevTools override still takes precedence in pages.
++  static const base::NoDestructor<std::string> lds_platform(
++      base::CommandLine::InitializedForCurrentProcess()
++          ? base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII("lds-platform")
++          : std::string());
++  if (!lds_platform->empty()) {
++    return String::FromUtf8(*lds_platform);
++  }
+ #if BUILDFLAG(IS_ANDROID)
+   // We need to check the ReduceUserAgentMinorVersion feature flag for
+   // Android WebView, which does not currently ship a reduced User-Agent.
+--- a/third_party/blink/renderer/core/css/media_values.cc
++++ b/third_party/blink/renderer/core/css/media_values.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "third_party/blink/renderer/core/css/media_values.h"
+ 
++#include "base/command_line.h"
++#include "base/strings/string_number_conversions.h"
+ #include "third_party/blink/public/common/css/scripting.h"
+ #include "third_party/blink/renderer/core/css/css_resolution_units.h"
+ #include "third_party/blink/renderer/core/css/css_to_length_conversion_data.h"
+@@ -33,6 +35,24 @@
+ 
+ namespace blink {
+ 
++namespace {
++
++// Local Device Studio: the colour depth the profile declares (--lds-color-depth, bits per
++// pixel, as screen.colorDepth reports it); 0 when unset.
++int LdsColorDepth() {
++  static const int depth = [] {
++    int v = 0;
++    if (base::CommandLine::InitializedForCurrentProcess()) {
++      base::StringToInt(
++          base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII("lds-color-depth"), &v);
++    }
++    return v > 0 ? v : 0;
++  }();
++  return depth;
++}
++
++}  // namespace
++
+ ForcedColors CSSValueIDToForcedColors(CSSValueID id) {
+   switch (id) {
+     case CSSValueID::kActive:
+@@ -208,6 +228,10 @@
+ int MediaValues::CalculateColorBitsPerComponent(LocalFrame* frame) {
+   DCHECK(frame);
+   DCHECK(frame->GetPage());
++  // Local Device Studio: (color) agrees with screen.colorDepth (three components).
++  if (LdsColorDepth()) {
++    return LdsColorDepth() / 3;
++  }
+   const display::ScreenInfo& screen_info =
+       frame->GetPage()->GetChromeClient().GetScreenInfo(*frame);
+   if (screen_info.is_monochrome) {
+@@ -219,6 +243,9 @@
+ int MediaValues::CalculateMonochromeBitsPerComponent(LocalFrame* frame) {
+   DCHECK(frame);
+   DCHECK(frame->GetPage());
++  if (LdsColorDepth()) {
++    return 0;  // Local Device Studio: a colour screen, as (color) above
++  }
+   const display::ScreenInfo& screen_info =
+       frame->GetPage()->GetChromeClient().GetScreenInfo(*frame);
+   if (!screen_info.is_monochrome) {

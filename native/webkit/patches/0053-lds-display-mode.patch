@@ -1,0 +1,100 @@
+Subject: [PATCH] LDS: display mode
+
+--- a/Source/WebCore/css/CSSValueKeywords.in
++++ b/Source/WebCore/css/CSSValueKeywords.in
+@@ -1746,10 +1746,10 @@
+ fallback
+ optional
+ 
+-fullscreen enable-if=ENABLE_APPLICATION_MANIFEST
+-standalone enable-if=ENABLE_APPLICATION_MANIFEST
+-minimal-ui enable-if=ENABLE_APPLICATION_MANIFEST
+-browser enable-if=ENABLE_APPLICATION_MANIFEST
++fullscreen
++standalone
++minimal-ui
++browser
+ 
+ // text-decoration-line
+ grammar-error
+--- a/Source/WebCore/css/query/MediaQueryFeatures.cpp
++++ b/Source/WebCore/css/query/MediaQueryFeatures.cpp
+@@ -33,6 +33,7 @@
+ #include "DocumentQuirks.h"
+ #include "DocumentView.h"
+ #include "FrameDestructionObserverInlines.h"
++#include "LDSApple.h"
+ #include "LocalFrame.h"
+ #include "LocalFrameView.h"
+ #include "MediaQueryEvaluator.h"
+@@ -743,7 +744,6 @@
+     return schema;
+ }
+ 
+-#if ENABLE(APPLICATION_MANIFEST)
+ static const IdentifierSchema& displayModeFeatureSchema()
+ {
+     static MainThreadNeverDestroyed<IdentifierSchema> schema {
+@@ -751,6 +751,14 @@
+         FixedVector { CSSValueFullscreen, CSSValueStandalone, CSSValueMinimalUi, CSSValueBrowser },
+         OptionSet<MediaQueryDynamicDependency>(),
+         [](auto& context) {
++#if !ENABLE(APPLICATION_MANIFEST)
++            // Local Device Studio (0053): a port without web app manifests (GTK) had no display-mode at all; Safari,
++            // a page outside an installed web app, answers browser. Without LDS_APPLE_CSS (0036) no mode matches.
++            UNUSED_PARAM(context);
++            if (ldsAppleCSS() == LDSApplePlatform::None)
++                return MatchingIdentifiers { };
++            return MatchingIdentifiers { CSSValueBrowser };
++#else
+             auto identifier = [&] {
+                 Ref frame = *context.document->frame();
+                 auto manifest = frame->page() ? frame->page()->applicationManifest() : std::nullopt;
+@@ -772,11 +780,11 @@
+             }();
+ 
+             return MatchingIdentifiers { identifier };
++#endif
+         }
+     };
+     return schema;
+ }
+-#endif
+ 
+ static const IdentifierSchema& overflowBlockFeatureSchema()
+ {
+@@ -1020,12 +1028,10 @@
+     return widthFeatureSchema();
+ }
+ 
+-#if ENABLE(APPLICATION_MANIFEST)
+ const FeatureSchema& displayMode()
+ {
+     return displayModeFeatureSchema();
+ }
+-#endif
+ 
+ const FeatureSchema& overflowBlock()
+ {
+@@ -1081,9 +1087,7 @@
+         &update(),
+         &videoPlayableInline(),
+         &width(),
+-#if ENABLE(APPLICATION_MANIFEST)
+         &displayMode(),
+-#endif
+ #if ENABLE(DARK_MODE_CSS)
+         &prefersColorScheme(),
+ #endif
+--- a/Source/WebCore/css/query/MediaQueryFeatures.h
++++ b/Source/WebCore/css/query/MediaQueryFeatures.h
+@@ -71,9 +71,7 @@
+ const FeatureSchema& update();
+ const FeatureSchema& videoPlayableInline();
+ const FeatureSchema& width();
+-#if ENABLE(APPLICATION_MANIFEST)
+ const FeatureSchema& displayMode();
+-#endif
+ #if ENABLE(DARK_MODE_CSS)
+ const FeatureSchema& prefersColorScheme();
+ #endif

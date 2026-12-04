@@ -1,0 +1,219 @@
+LDS-Features: touch_input
+--- a/content/app/lds_switches_c.inc
++++ b/content/app/lds_switches_c.inc
+@@ -61,6 +61,19 @@
+     // patch 0041 (orientation_lock): screen.orientation.lock() as on Android
+     // (content/browser/screen_orientation/screen_orientation_provider.cc)
+     {.name = "lds-orientation-lock", .problem = NoValue, .needs = "lds-mobile"},
++    // patch 0042 (touch_input): a phone's touches from the mouse, RADIUS,FORCE,DX,DY
++    // (content/browser/renderer_host/input/lds_touch_input.h)
++    {.name = "lds-touch-input",
++     .problem = [](std::string_view v) -> const char* {
++       const std::vector<std::string_view> p =
++           base::SplitStringPiece(v, ",", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL);
++       double radius = 0, force = 0;
++       return p.size() == 4 && base::StringToDouble(p[0], &radius) && radius > 0 &&
++                      radius <= 100 && base::StringToDouble(p[1], &force) && force > 0 &&
++                      force <= 1 && Int(p[2], -16384, 16384) && Int(p[3], -16384, 16384)
++                  ? nullptr
++                  : "not RADIUS,FORCE,DX,DY (radius in (0, 100], force in (0, 1], integers)";
++     }},
+ };
+ 
+ }  // namespace content::lds
+--- a/content/browser/devtools/protocol/emulation_handler.cc
++++ b/content/browser/devtools/protocol/emulation_handler.cc
+@@ -7,6 +7,7 @@
+ #include <utility>
+ 
+ #include "base/check_deref.h"
++#include "content/browser/renderer_host/input/lds_touch_input.h"  // Local Device Studio
+ #include "base/functional/bind.h"
+ #include "base/functional/callback_helpers.h"
+ #include "base/notreached.h"
+@@ -1143,7 +1144,14 @@
+   } else {
+     if (auto* touch_emulator = host_->GetRenderWidgetHost()->GetTouchEmulator(
+             /*create_if_necessary=*/true)) {
+-      touch_emulator->Disable();
++      // Local Device Studio (patch 0042): a client that ends its touch emulation leaves the
++      // profile's phone touches on (lds_touch_input.h), not the mouse.
++      if (GetLdsTouchInput().on) {
++        touch_emulator->Enable(input::TouchEmulator::Mode::kEmulatingTouchFromMouse,
++                               ui::GestureProviderConfigType::GENERIC_MOBILE);
++      } else {
++        touch_emulator->Disable();
++      }
+     }
+   }
+   if (WebContentsImpl* web_contents = GetWebContents()) {
+--- a/content/browser/devtools/protocol/input_handler.cc
++++ b/content/browser/devtools/protocol/input_handler.cc
+@@ -30,6 +30,7 @@
+ #include "content/browser/devtools/protocol/native_input_event_builder.h"
+ #include "content/browser/devtools/protocol/protocol.h"
+ #include "content/browser/renderer_host/data_transfer_util.h"
++#include "content/browser/renderer_host/input/lds_touch_input.h"  // Local Device Studio
+ #include "content/browser/renderer_host/input/touch_emulator_impl.h"
+ #include "content/browser/renderer_host/render_frame_host_impl.h"
+ #include "content/browser/renderer_host/render_widget_host_impl.h"
+@@ -768,7 +769,9 @@
+     if (!weak_this) {
+       return;
+     }
+-    if (!input_queued_) {
++    // Local Device Studio (patch 0042): with a phone's touches (lds_touch_input.h) the touch
++    // emulator turned the event into touches, which no mouse acknowledgement follows: done now.
++    if (!input_queued_ || GetLdsTouchInput().on) {
+       pending_mouse_callbacks_.back()->sendSuccess();
+       pending_mouse_callbacks_.pop_back();
+       MaybeSelfDestruct();
+--- /dev/null
++++ b/content/browser/renderer_host/input/lds_touch_input.h
+@@ -0,0 +1,58 @@
++// Local Device Studio (see native/chromium in LDS), patch 0042 (feature touch_input):
++// --lds-touch-input=RADIUS,FORCE,DX,DY. A phone has a touch screen and no mouse: every top-level
++// tab turns mouse input (the X display, LDS's live view, DevTools' Input domain) into the touches
++// a finger makes, with Chromium's own touch emulator in its mobile gesture configuration (as
++// DevTools' touch emulation for a phone): touchstart/touchmove/touchend and pointerType "touch",
++// taps, long presses and scrolls from Android's gesture detector, and no hover or mousemove
++// without a press. Each touch point has RADIUS (CSS px, radiusX/radiusY and the pointer's
++// width/height) and FORCE (0..1) of a fingertip, and its screenX/screenY are clientX/clientY plus
++// (DX, DY), where the page's view starts on the device's screen (below its status bar and
++// toolbar). The startup check (content/app/lds_switches_c.inc) refuses other values.
++
++#ifndef CONTENT_BROWSER_RENDERER_HOST_INPUT_LDS_TOUCH_INPUT_H_
++#define CONTENT_BROWSER_RENDERER_HOST_INPUT_LDS_TOUCH_INPUT_H_
++
++#include <array>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "base/command_line.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_split.h"
++#include "ui/gfx/geometry/vector2d_f.h"
++
++namespace content {
++
++struct LdsTouchInput {
++  bool on = false;
++  float radius = 0;
++  float force = 0;
++  gfx::Vector2dF offset;
++};
++
++inline const LdsTouchInput& GetLdsTouchInput() {
++  static const LdsTouchInput input = [] {
++    LdsTouchInput t;
++    if (!base::CommandLine::InitializedForCurrentProcess()) {
++      return t;
++    }
++    const std::vector<std::string> p = base::SplitString(
++        base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII("lds-touch-input"), ",",
++        base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL);
++    std::array<double, 4> v;
++    for (size_t i = 0; i < v.size(); ++i) {
++      if (p.size() != 4 || !base::StringToDouble(p[i], &v[i])) {
++        return t;
++      }
++    }
++    t = {true, static_cast<float>(v[0]), static_cast<float>(v[1]),
++         gfx::Vector2dF(static_cast<float>(v[2]), static_cast<float>(v[3]))};
++    return t;
++  }();
++  return input;
++}
++
++}  // namespace content
++
++#endif  // CONTENT_BROWSER_RENDERER_HOST_INPUT_LDS_TOUCH_INPUT_H_
+--- a/content/browser/renderer_host/input/touch_emulator_impl.cc
++++ b/content/browser/renderer_host/input/touch_emulator_impl.cc
+@@ -13,6 +13,7 @@
+ #include "components/input/events_helper.h"
+ #include "components/input/render_widget_host_view_input.h"
+ #include "components/input/web_touch_event_traits.h"
++#include "content/browser/renderer_host/input/lds_touch_input.h"  // Local Device Studio
+ #include "content/browser/renderer_host/input/motion_event_web.h"
+ #include "content/grit/content_resources.h"
+ #include "content/public/common/content_client.h"
+@@ -629,6 +630,13 @@
+   point.SetPositionInWidget(pos_in_root);
+   point.SetPositionInScreen(mouse_event.PositionInScreen().x(),
+                             mouse_event.PositionInScreen().y());
++  // Local Device Studio (patch 0042, lds_touch_input.h): a fingertip's size and force, and the
++  // screen of the phone whose view starts at (DX, DY), not this host's window.
++  if (const LdsTouchInput& lds = GetLdsTouchInput(); lds.on) {
++    point.radius_x = point.radius_y = lds.radius;
++    point.force = eventType == WebInputEvent::Type::kTouchEnd ? 0.f : lds.force;
++    point.SetPositionInScreen(pos_in_root + lds.offset);
++  }
+   point.tilt_x = 0;
+   point.tilt_y = 0;
+   point.pointer_type = blink::WebPointerProperties::PointerType::kTouch;
+--- a/content/browser/web_contents/web_contents_impl.cc
++++ b/content/browser/web_contents/web_contents_impl.cc
+@@ -106,6 +106,7 @@
+ #include "content/browser/renderer_host/cross_process_frame_connector.h"
+ #include "content/browser/renderer_host/frame_token_message_queue.h"
+ #include "content/browser/renderer_host/frame_tree_node.h"
++#include "content/browser/renderer_host/input/lds_touch_input.h"  // Local Device Studio
+ #include "content/browser/renderer_host/input/touch_emulator_impl.h"
+ #include "content/browser/renderer_host/media/media_stream_manager.h"
+ #include "content/browser/renderer_host/navigation_entry_impl.h"
+@@ -8522,10 +8523,17 @@
+     bool create_if_necessary) {
+   CHECK(rwh_input_event_router_);
+ 
+-  if (!touch_emulator_ && create_if_necessary) {
++  // Local Device Studio (patch 0042, lds_touch_input.h): a top-level tab's mouse input becomes a
++  // phone's touches from the first event on.
++  const bool lds_touch = GetLdsTouchInput().on && !GetOuterWebContents();
++  if (!touch_emulator_ && (create_if_necessary || lds_touch)) {
+     touch_emulator_ = std::make_unique<TouchEmulatorImpl>(
+         rwh_input_event_router_.get(),
+         rwh_input_event_router_->last_device_scale_factor());
++    if (lds_touch) {
++      touch_emulator_->Enable(input::TouchEmulator::Mode::kEmulatingTouchFromMouse,
++                              ui::GestureProviderConfigType::GENERIC_MOBILE);
++    }
+   }
+ 
+   return touch_emulator_.get();
+--- a/lds/tests_c.gni
++++ b/lds/tests_c.gni
+@@ -3,5 +3,6 @@
+ lds_tests_c_sources = [
+   "api_platform_unittest.cc",
+   "screen_window_unittest.cc",
++  "touch_input_unittest.cc",
+ ]
+ lds_tests_c_deps = []
+--- /dev/null
++++ b/lds/touch_input_unittest.cc
+@@ -0,0 +1,23 @@
++// Local Device Studio (see native/chromium in LDS), chain C: the startup check's row of patch 0042
++// (content/app/lds_switches_c.inc): --lds-touch-input=RADIUS,FORCE,DX,DY.
++
++#include "content/app/lds_switches.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace content {
++namespace {
++
++TEST(LdsTouchInputTest, TheSwitchIsAFingertipAndAnOffset) {
++  for (const char* v : {"11.5,0.42,0,80", "1,1,0,0", "100,0.01,-10,2000"}) {
++    EXPECT_EQ(lds::LdsSwitchProblem("lds-touch-input", v), nullptr) << v;
++  }
++  for (const char* v : {"", "11.5,0.42,0", "0,0.4,0,0", "101,0.4,0,0", "10,0,0,0", "10,1.5,0,0",
++                        "10,0.4,0.5,0", "10,0.4,0,0,0", "nan,0.4,0,0"}) {
++    EXPECT_STREQ(lds::LdsSwitchProblem("lds-touch-input", v),
++                 "not RADIUS,FORCE,DX,DY (radius in (0, 100], force in (0, 1], integers)")
++        << v;
++  }
++}
++
++}  // namespace
++}  // namespace content

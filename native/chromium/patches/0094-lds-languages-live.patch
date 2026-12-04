@@ -1,0 +1,106 @@
+LDS-Features: languages_live
+--- a/chrome/browser/chrome_browser_main.cc
++++ b/chrome/browser/chrome_browser_main.cc
+@@ -20,6 +20,7 @@
+ #include "base/metrics/histogram_macros.h"
+ #include "base/path_service.h"
+ #include "base/strings/strcat.h"
++#include "base/strings/string_split.h"  // Local Device Studio, patch 0094
+ #include "base/task/current_thread.h"
+ #include "base/task/single_thread_task_runner.h"
+ #include "base/task/thread_pool.h"
+@@ -670,6 +671,62 @@
+ }
+ #endif
+ 
++// Local Device Studio (patch 0094, feature languages_live): under --lds-languages-file the
++// profile's languages follow that file, read every second (the languages of a new exit's country
++// the LDS backend found mid-session). Its second line is the languages: intl.selected_languages and
++// intl.accept_languages, which Chrome's own observers carry to every page's navigator.languages
++// (with its languagechange event) and to Accept-Language, as when a user changes them in the
++// settings. Its first line, the start's Intl locale, is not read: Chrome's Intl locale is its UI
++// locale, which a change of languages leaves alone until a restart (Chrome for Testing 158: open
++// and new tabs alike), so every renderer keeps --lds-locale.
++class LdsLanguagesFollower : public base::SupportsUserData::Data {
++ public:
++  LdsLanguagesFollower(PrefService* prefs, base::FilePath file)
++      : prefs_(prefs), file_(std::move(file)) {
++    Read();
++  }
++
++  static constexpr char kKey[] = "lds_languages_follower";
++
++ private:
++  void Read() {
++    base::ThreadPool::PostTaskAndReplyWithResult(
++        FROM_HERE,
++        {base::MayBlock(), base::TaskShutdownBehavior::SKIP_ON_SHUTDOWN},
++        base::BindOnce(
++            [](const base::FilePath& file) {
++              std::string text;
++              base::ReadFileToStringWithMaxSize(file, &text, 4096);
++              return text;
++            },
++            file_),
++        base::BindOnce(&LdsLanguagesFollower::Apply,
++                       weak_factory_.GetWeakPtr()));
++  }
++
++  void Apply(std::string text) {
++    std::vector<std::string> lines = base::SplitString(
++        text, "\n", base::TRIM_WHITESPACE, base::SPLIT_WANT_ALL);
++    if (lines.size() >= 2 && !lines[1].empty()) {
++      for (const char* pref : {language::prefs::kSelectedLanguages,
++                               language::prefs::kAcceptLanguages}) {
++        if (prefs_->GetString(pref) != lines[1]) {
++          prefs_->SetString(pref, lines[1]);
++        }
++      }
++    }
++    content::GetUIThreadTaskRunner({})->PostDelayedTask(
++        FROM_HERE,
++        base::BindOnce(&LdsLanguagesFollower::Read,
++                       weak_factory_.GetWeakPtr()),
++        base::Seconds(1));
++  }
++
++  raw_ptr<PrefService> prefs_;
++  const base::FilePath file_;
++  base::WeakPtrFactory<LdsLanguagesFollower> weak_factory_{this};
++};
++
+ // A small ChromeBrowserMainExtraParts that invokes a callback when threads are
+ // ready. Used to initialize ChromeContentBrowserClient data that needs the UI
+ // thread.
+@@ -1611,6 +1668,16 @@
+     chrome_extra_part->PostProfileInit(profile, is_initial_profile);
+   }
+ 
++  // Local Device Studio (patch 0094): the profile's languages and locale follow its file. The
++  // user data goes with the profile, before its prefs (ProfileImpl's ClearAllUserData).
++  const base::CommandLine& lds_cl = *base::CommandLine::ForCurrentProcess();
++  if (is_initial_profile && lds_cl.HasSwitch("lds-languages-file")) {
++    profile->SetUserData(
++        LdsLanguagesFollower::kKey,
++        std::make_unique<LdsLanguagesFollower>(
++            profile->GetPrefs(), lds_cl.GetSwitchValuePath("lds-languages-file")));
++  }
++
+ #if BUILDFLAG(IS_WIN)
+   // Verify that the profile is not on a network share and if so prepare to show
+   // notification to the user.
+--- a/content/app/lds_switches_c.inc
++++ b/content/app/lds_switches_c.inc
+@@ -335,6 +335,12 @@
+     // network, a VPN, a namespace): Chrome's one mDNS host candidate, announced nowhere, the sockets
+     // on this machine's default route (services/network/p2p/socket_udp.cc)
+     {.name = "lds-webrtc-placeholder", .problem = NoValue},
++    // patch 0094 (languages_live): the file the browser reads the profile's languages (second
++    // line; the first, the Intl locale, stays the start's) every second (chrome_browser_main.cc)
++    {.name = "lds-languages-file",
++     .problem = [](std::string_view v) -> const char* {
++       return base::FilePath::FromUTF8Unsafe(v).IsAbsolute() ? nullptr : "not an absolute path";
++     }},
+ };
+ 
+ }  // namespace content::lds

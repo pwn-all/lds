@@ -1,0 +1,615 @@
+LDS-Features: quic_udp_relay webtransport_udp_relay
+--- a/net/http/http_stream_factory_job.cc
++++ b/net/http/http_stream_factory_job.cc
+@@ -43,6 +43,7 @@
+ #include "net/log/net_log_source_type.h"
+ #include "net/proxy_resolution/proxy_resolution_service.h"
+ #include "net/quic/bidirectional_stream_quic_impl.h"
++#include "net/quic/lds_quic_relay.h"  // Local Device Studio
+ #include "net/quic/quic_http_stream.h"
+ #include "net/quic/quic_session_key.h"
+ #include "net/socket/client_socket_handle.h"
+@@ -739,8 +740,10 @@
+ int HttpStreamFactory::Job::DoInitConnectionImpl() {
+   DCHECK(!connection_->is_initialized());
+ 
++  // Local Device Studio: also to a SOCKS5 proxy with --lds-quic-relay (lds_quic_relay.h).
+   if (using_quic_ && !proxy_info_.is_direct() &&
+-      !proxy_info_.proxy_chain().Last().is_quic()) {
++      !proxy_info_.proxy_chain().Last().is_quic() &&
++      !LdsQuicRelayCarries(proxy_info_.proxy_chain())) {
+     // QUIC can not be spoken to non-QUIC proxies.  This error should not be
+     // user visible, because the non-alternative Job should be resumed.
+     return ERR_NO_SUPPORTED_PROXIES;
+@@ -872,7 +875,8 @@
+     // destination. The error for an invalid condition should not be user
+     // visible, because the non-alternative Job should be resumed.
+     if (proxy_chain.AnyProxy(
+-            [](const ProxyServer& s) { return !s.is_quic(); })) {
++            [](const ProxyServer& s) { return !s.is_quic(); }) &&
++        !LdsQuicRelayCarries(proxy_chain)) {
+       return ERR_NO_SUPPORTED_PROXIES;
+     }
+   }
+--- a/net/quic/dedicated_web_transport_http3_client.cc
++++ b/net/quic/dedicated_web_transport_http3_client.cc
+@@ -29,6 +29,7 @@
+ #include "net/proxy_resolution/proxy_resolution_request.h"
+ #include "net/quic/address_utils.h"
+ #include "net/quic/crypto/proof_verifier_chromium.h"
++#include "net/quic/lds_quic_relay.h"  // Local Device Studio
+ #include "net/quic/quic_chromium_alarm_factory.h"
+ #include "net/quic/web_transport_send_stats_tracker.h"
+ #include "net/spdy/spdy_http_utils.h"
+@@ -754,8 +755,9 @@
+   if (rv != OK)
+     return rv;
+ 
+-  // If a proxy is configured, we fail the connection.
+-  if (!proxy_info_.is_direct())
++  // If a proxy is configured, we fail the connection. Local Device Studio: unless it is one SOCKS5
++  // proxy whose UDP the profile's relay carries (lds_quic_relay.h).
++  if (!proxy_info_.is_direct() && !LdsQuicRelayCarries(proxy_info_.proxy_chain()))
+     return ERR_TUNNEL_CONNECTION_FAILED;
+ 
+   next_connect_state_ = CONNECT_STATE_RESOLVE_HOST;
+@@ -764,6 +766,12 @@
+ 
+ int DedicatedWebTransportHttp3Client::DoResolveHost() {
+   next_connect_state_ = CONNECT_STATE_RESOLVE_HOST_COMPLETE;
++  // Local Device Studio: through the SOCKS5 proxy, the relay resolves (lds_quic_relay.h).
++  if (LdsQuicRelayCarries(proxy_info_.proxy_chain())) {
++    resolve_host_request_ = LdsQuicRelayResolve(url::SchemeHostPort(url_));
++    return resolve_host_request_->Start(base::BindOnce(
++        &DedicatedWebTransportHttp3Client::DoLoop, base::Unretained(this)));
++  }
+   HostResolver::ResolveHostParameters parameters;
+   resolve_host_request_ = context_->host_resolver()->CreateRequest(
+       url::SchemeHostPort(url_), anonymization_key_, target_network_, net_log_,
+@@ -814,6 +822,10 @@
+   if (quic_context_->params()->enable_socket_recv_optimization)
+     socket_->EnableRecvOptimization();
+   socket_->UseNonBlockingIO();
++  // Local Device Studio: with --lds-quic-relay no QUIC datagram leaves but through the relay.
++  if (LdsQuicRelayPort()) {
++    socket_ = LdsQuicRelaySocket(std::move(socket_));
++  }
+ 
+   IPEndPoint server_address =
+       resolve_host_request_->GetAddressResults().front();
+--- /dev/null
++++ b/net/quic/lds_quic_relay.h
+@@ -0,0 +1,87 @@
++// Local Device Studio (see native/chromium in LDS): --lds-quic-relay (feature quic_udp_relay)
++// carries QUIC (HTTP/3) of a profile behind its SOCKS5 proxy through the profile's UDP relay
++// (--lds-udp-relay=PORT, patch 0003). Stock Chromium never speaks QUIC through a SOCKS proxy.
++// With the switch:
++// - an Alt-Svc QUIC job may run for a chain of one SOCKS5 proxy (http_stream_factory_job.cc);
++//   its session key keeps that chain, so it never migrates and never pools with direct sessions;
++// - its host name is resolved by the relay through the proxy, never by this machine's DNS
++//   (quic_session_pool_direct_job.cc);
++// - every QUIC socket of the network stack, direct ones included, sends only to the relay on
++//   loopback, each datagram framed as a SOCKS5 UDP request naming the peer (RFC 1928, section 7),
++//   and accepts only the relay's replies from that peer (quic_session_pool.cc), one per read
++//   (quic_chromium_packet_reader.cc: kQuicUseReadMultiple, on by default on Linux since 158);
++// - WebTransport over HTTP/3 (feature webtransport_udp_relay) may run for a chain of one SOCKS5
++//   proxy too: its name resolved by the relay, its socket the relay's
++//   (dedicated_web_transport_http3_client.cc; the client never migrates).
++// DNS HTTPS records stay as stock behind a proxy: off. Without it: stock.
++
++#ifndef NET_QUIC_LDS_QUIC_RELAY_H_
++#define NET_QUIC_LDS_QUIC_RELAY_H_
++
++#include <cstdint>
++#include <memory>
++#include <vector>
++
++#include "base/command_line.h"
++#include "base/containers/span.h"
++#include "base/strings/string_number_conversions.h"
++#include "net/base/ip_address.h"
++#include "net/base/ip_endpoint.h"
++#include "net/base/proxy_chain.h"
++#include "net/base/proxy_server.h"
++#include "net/dns/host_resolver.h"
++#include "net/socket/datagram_client_socket.h"
++#include "url/scheme_host_port.h"
++
++namespace net {
++
++// `socket` sending only to the relay, each datagram framed for the peer it is connected to
++// (quic_session_pool.cc).
++std::unique_ptr<DatagramClientSocket> LdsQuicRelaySocket(std::unique_ptr<DatagramClientSocket> socket);
++
++// A lookup of `destination` by the relay through the proxy, never this machine's DNS
++// (quic_session_pool_direct_job.cc).
++std::unique_ptr<HostResolver::ResolveHostRequest> LdsQuicRelayResolve(
++    const url::SchemeHostPort& destination);
++
++// The relay's port, or 0 when QUIC is not relayed.
++inline uint16_t LdsQuicRelayPort() {
++  static const uint16_t port = [] {
++    unsigned value = 0;
++    if (base::CommandLine::InitializedForCurrentProcess() &&
++        base::CommandLine::ForCurrentProcess()->HasSwitch("lds-quic-relay")) {
++      base::StringToUint(
++          base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII("lds-udp-relay"), &value);
++    }
++    return static_cast<uint16_t>(value <= 65535 ? value : 0);
++  }();
++  return port;
++}
++
++// Whether QUIC to the origin through `chain` goes through the relay: one SOCKS5 proxy.
++inline bool LdsQuicRelayCarries(const ProxyChain& chain) {
++  return LdsQuicRelayPort() && chain.IsValid() && chain.is_single_proxy() &&
++         chain.First().scheme() == ProxyServer::SCHEME_SOCKS5;
++}
++
++// SOCKS5 UDP header naming the peer: RSV(2) FRAG ATYP DST.ADDR DST.PORT.
++inline std::vector<uint8_t> LdsQuicRelayHeader(const IPEndPoint& peer) {
++  const IPAddress& ip = peer.address();
++  std::vector<uint8_t> header = {0, 0, 0, static_cast<uint8_t>(ip.IsIPv4() ? 1 : 4)};
++  header.insert(header.end(), ip.bytes().begin(), ip.bytes().end());
++  header.push_back(static_cast<uint8_t>(peer.port() >> 8));
++  header.push_back(static_cast<uint8_t>(peer.port() & 0xff));
++  return header;
++}
++
++// Length of the relay's header when it names `peer`, else 0 (fragments, names, other senders).
++inline size_t LdsQuicRelayHeaderFrom(base::span<const uint8_t> data, const IPEndPoint& peer) {
++  const std::vector<uint8_t> header = LdsQuicRelayHeader(peer);
++  return data.size() >= header.size() && data.first(header.size()) == base::span<const uint8_t>(header)
++             ? header.size()
++             : 0;
++}
++
++}  // namespace net
++
++#endif  // NET_QUIC_LDS_QUIC_RELAY_H_
+--- a/net/quic/quic_chromium_packet_reader.cc
++++ b/net/quic/quic_chromium_packet_reader.cc
+@@ -12,6 +12,7 @@
+ #include "net/base/features.h"
+ #include "net/base/net_errors.h"
+ #include "net/quic/address_utils.h"
++#include "net/quic/lds_quic_relay.h"  // Local Device Studio
+ #include "net/socket/diff_serv_code_point.h"
+ #include "net/third_party/quiche/src/quiche/quic/core/quic_clock.h"
+ #include "net/third_party/quiche/src/quiche/quic/core/quic_types.h"
+@@ -41,8 +42,10 @@
+     const NetLogWithSource& net_log)
+     : socket_(std::move(socket)),
+       visitor_(visitor),
++      // Local Device Studio: the relay's socket (lds_quic_relay.h) reads one datagram at a time.
+       use_read_multiple_(
+-          base::FeatureList::IsEnabled(features::kQuicUseReadMultiple)),
++          base::FeatureList::IsEnabled(features::kQuicUseReadMultiple) &&
++          !LdsQuicRelayPort()),
+       clock_(clock),
+       yield_after_packets_(yield_after_packets),
+       yield_after_duration_(yield_after_duration),
+--- a/net/quic/quic_session_pool.cc
++++ b/net/quic/quic_session_pool.cc
+@@ -59,6 +59,7 @@
+ #include "net/nqe/network_quality_estimator.h"
+ #include "net/quic/address_utils.h"
+ #include "net/quic/crypto/proof_verifier_chromium.h"
++#include "net/quic/lds_quic_relay.h"  // Local Device Studio
+ #include "net/quic/properties_based_quic_server_info.h"
+ #include "net/quic/quic_chromium_alarm_factory.h"
+ #include "net/quic/quic_chromium_client_session.h"
+@@ -408,8 +409,189 @@
+   return quic::kMaxOutgoingPacketSize * 20;
+ }
+ 
++// Local Device Studio (net/quic/lds_quic_relay.h): a QUIC socket connected to the profile's UDP
++// relay on loopback instead of the peer. It frames each datagram with the peer's SOCKS5 UDP
++// header and passes on only the relay's datagrams from that peer, so to QUIC it is a socket
++// connected to the peer.
++class LdsRelayUdpClientSocket : public DatagramClientSocket {
++ public:
++  explicit LdsRelayUdpClientSocket(std::unique_ptr<DatagramClientSocket> socket)
++      : socket_(std::move(socket)) {}
++  ~LdsRelayUdpClientSocket() override = default;
++
++  int Connect(const IPEndPoint& address) override {
++    peer_ = address;
++    return socket_->Connect(Relay());
++  }
++  int ConnectUsingNetwork(handles::NetworkHandle network,
++                          const IPEndPoint& address) override {
++    peer_ = address;
++    return socket_->ConnectUsingNetwork(network, Relay());
++  }
++  int ConnectUsingDefaultNetwork(const IPEndPoint& address) override {
++    peer_ = address;
++    return socket_->ConnectUsingDefaultNetwork(Relay());
++  }
++  int ConnectAsync(const IPEndPoint& address,
++                   CompletionOnceCallback callback) override {
++    peer_ = address;
++    return socket_->ConnectAsync(Relay(), std::move(callback));
++  }
++  int ConnectUsingNetworkAsync(handles::NetworkHandle network,
++                               const IPEndPoint& address,
++                               CompletionOnceCallback callback) override {
++    peer_ = address;
++    return socket_->ConnectUsingNetworkAsync(network, Relay(), std::move(callback));
++  }
++  int ConnectUsingDefaultNetworkAsync(const IPEndPoint& address,
++                                      CompletionOnceCallback callback) override {
++    peer_ = address;
++    return socket_->ConnectUsingDefaultNetworkAsync(Relay(), std::move(callback));
++  }
++
++  int Read(IOBuffer* buf, int buf_len, CompletionOnceCallback callback) override {
++    const int rv = ReadFromRelay(buf, buf_len);
++    if (rv == ERR_IO_PENDING) {
++      read_buf_ = buf;
++      read_buf_len_ = buf_len;
++      read_callback_ = std::move(callback);
++    }
++    return rv;
++  }
++  base::expected<DatagramsMetadata, Error> ReadMultiple(
++      IOBuffer* buf,
++      size_t buf_len,
++      size_t max_message_size,
++      base::OnceCallback<void(base::expected<DatagramsMetadata, Error>)> callback) override {
++    return base::unexpected(ERR_NOT_IMPLEMENTED);  // never asked: the packet reader reads one at a time
++  }
++  int Write(IOBuffer* buf,
++            int buf_len,
++            CompletionOnceCallback callback,
++            const NetworkTrafficAnnotationTag& traffic_annotation) override {
++    const std::vector<uint8_t> header = LdsQuicRelayHeader(peer_);
++    auto framed = base::MakeRefCounted<IOBufferWithSize>(header.size() + buf_len);
++    framed->span().first(header.size()).copy_from(header);
++    framed->span().subspan(header.size()).copy_from(buf->first(static_cast<size_t>(buf_len)));
++    const int header_len = static_cast<int>(header.size());
++    const int rv = socket_->Write(
++        framed.get(), static_cast<int>(framed->size()),
++        base::BindOnce(
++            [](int header_len, CompletionOnceCallback callback, int rv) {
++              std::move(callback).Run(rv > 0 ? rv - header_len : rv);
++            },
++            header_len, std::move(callback)),
++        traffic_annotation);
++    return rv > 0 ? rv - header_len : rv;
++  }
++
++  void Close() override { socket_->Close(); }
++  int GetPeerAddress(IPEndPoint* address) const override {
++    if (peer_.address().empty()) {
++      return ERR_SOCKET_NOT_CONNECTED;
++    }
++    *address = peer_;
++    return OK;
++  }
++  int GetLocalAddress(IPEndPoint* address) const override {
++    return socket_->GetLocalAddress(address);
++  }
++  void UseNonBlockingIO() override { socket_->UseNonBlockingIO(); }
++  int SetDoNotFragment() override { return socket_->SetDoNotFragment(); }
++  int SetRecvTos() override { return socket_->SetRecvTos(); }
++  int SetTos(DiffServCodePoint dscp, EcnCodePoint ecn) override {
++    return socket_->SetTos(dscp, ecn);
++  }
++  void SetMsgConfirm(bool confirm) override { socket_->SetMsgConfirm(confirm); }
++  const NetLogWithSource& NetLog() const override { return socket_->NetLog(); }
++  DscpAndEcn GetLastTos() const override { return socket_->GetLastTos(); }
++  int SetReceiveBufferSize(int32_t size) override {
++    return socket_->SetReceiveBufferSize(size);
++  }
++  int SetSendBufferSize(int32_t size) override { return socket_->SetSendBufferSize(size); }
++  handles::NetworkHandle GetBoundNetwork() const override {
++    return socket_->GetBoundNetwork();
++  }
++  void ApplySocketTag(const SocketTag& tag) override { socket_->ApplySocketTag(tag); }
++  void EnableRecvOptimization() override { socket_->EnableRecvOptimization(); }
++  int SetMulticastInterface(uint32_t interface_index) override {
++    return socket_->SetMulticastInterface(interface_index);
++  }
++
++ private:
++  // At most a 22-byte header (IPv6) more than the caller's datagram.
++  static constexpr size_t kMaxHeader = 22;
++
++  IPEndPoint Relay() const {
++    return IPEndPoint(peer_.address().IsIPv4() ? IPAddress::IPv4Localhost()
++                                               : IPAddress::IPv6Localhost(),
++                      LdsQuicRelayPort());
++  }
++
++  // Reads until a datagram of the relay from the peer arrives (its payload's length), or
++  // ERR_IO_PENDING / an error.
++  int ReadFromRelay(IOBuffer* buf, int buf_len) {
++    const size_t size = static_cast<size_t>(buf_len) + kMaxHeader;
++    if (!relay_buf_ || static_cast<size_t>(relay_buf_->size()) < size) {
++      relay_buf_ = base::MakeRefCounted<IOBufferWithSize>(size);
++    }
++    for (;;) {
++      int rv = socket_->Read(
++          relay_buf_.get(), static_cast<int>(relay_buf_->size()),
++          base::BindOnce(&LdsRelayUdpClientSocket::OnRelayRead, base::Unretained(this)));
++      if (rv < 0) {
++        return rv;
++      }
++      rv = Unframe(rv, buf, buf_len);
++      if (rv >= 0 || rv == ERR_MSG_TOO_BIG) {
++        return rv;
++      }
++    }
++  }
++
++  // The payload's length, ERR_MSG_TOO_BIG, or ERR_FAILED to drop the datagram.
++  int Unframe(int rv, IOBuffer* buf, int buf_len) {
++    base::span<const uint8_t> data = relay_buf_->first(static_cast<size_t>(rv));
++    const size_t header_len = LdsQuicRelayHeaderFrom(data, peer_);
++    if (header_len == 0) {
++      return ERR_FAILED;
++    }
++    data = data.subspan(header_len);
++    if (data.size() > static_cast<size_t>(buf_len)) {
++      return ERR_MSG_TOO_BIG;
++    }
++    buf->span().first(data.size()).copy_from(data);
++    return static_cast<int>(data.size());
++  }
++
++  void OnRelayRead(int rv) {
++    if (rv >= 0) {
++      rv = Unframe(rv, read_buf_.get(), read_buf_len_);
++      if (rv == ERR_FAILED) {
++        rv = ReadFromRelay(read_buf_.get(), read_buf_len_);
++        if (rv == ERR_IO_PENDING) {
++          return;
++        }
++      }
++    }
++    read_buf_ = nullptr;
++    std::move(read_callback_).Run(rv);
++  }
++
++  std::unique_ptr<DatagramClientSocket> socket_;
++  IPEndPoint peer_;
++  scoped_refptr<IOBufferWithSize> relay_buf_;
++  scoped_refptr<IOBuffer> read_buf_;
++  int read_buf_len_ = 0;
++  CompletionOnceCallback read_callback_;
++};
++
+ }  // namespace
+ 
++std::unique_ptr<DatagramClientSocket> LdsQuicRelaySocket(std::unique_ptr<DatagramClientSocket> socket) {
++  return std::make_unique<LdsRelayUdpClientSocket>(std::move(socket));
++}
++
+ QuicSessionRequest::QuicSessionRequest(QuicSessionPool* pool) : pool_(pool) {}
+ 
+ QuicSessionRequest::~QuicSessionRequest() {
+@@ -991,11 +1173,15 @@
+   QuicConnectionReuseDetails quic_connection_reuse_details =
+       DetermineQuicConnectionReuseDetails(session_key);
+ 
+-  if (session_key.proxy_chain().is_direct()) {
++  // Local Device Studio: a session through the SOCKS5 proxy is set up like a direct one; its
++  // DirectJob resolves the name and its socket sends through the relay (lds_quic_relay.h).
++  if (session_key.proxy_chain().is_direct() ||
++      LdsQuicRelayCarries(session_key.proxy_chain())) {
+     if (session_key.session_usage() == SessionUsage::kProxy) {
+       proxy_connect_start_time = base::TimeTicks::Now();
+     }
+-    if (base::FeatureList::IsEnabled(features::kAsyncDnsQuicJob)) {
++    if (base::FeatureList::IsEnabled(features::kAsyncDnsQuicJob) &&
++        !LdsQuicRelayCarries(session_key.proxy_chain())) {
+       job = std::make_unique<AsyncDnsJob>(
+           this, quic_version, host_resolver_, std::move(key),
+           CreateCryptoConfigHandle(QuicCryptoClientConfigKey(session_key)),
+@@ -1472,6 +1658,10 @@
+   if (params_.enable_socket_recv_optimization) {
+     socket->EnableRecvOptimization();
+   }
++  // Local Device Studio: with --lds-quic-relay no QUIC datagram leaves but through the relay.
++  if (LdsQuicRelayPort()) {
++    return std::make_unique<LdsRelayUdpClientSocket>(std::move(socket));
++  }
+   return socket;
+ }
+ 
+--- a/net/quic/quic_session_pool_direct_job.cc
++++ b/net/quic/quic_session_pool_direct_job.cc
+@@ -4,8 +4,11 @@
+ 
+ #include "net/quic/quic_session_pool_direct_job.h"
+ 
++#include "base/functional/callback_helpers.h"
+ #include "base/memory/weak_ptr.h"
++#include "base/timer/timer.h"
+ #include "base/trace_event/trace_event.h"
++#include "net/base/address_list.h"
+ #include "net/base/completion_once_callback.h"
+ #include "net/base/ech_mode.h"
+ #include "net/base/network_change_notifier.h"
+@@ -16,15 +19,164 @@
+ #include "net/dns/public/host_resolver_results.h"
+ #include "net/log/net_log_with_source.h"
+ #include "net/quic/address_utils.h"
++#include "net/quic/lds_quic_relay.h"  // Local Device Studio
+ #include "net/quic/quic_crypto_client_config_handle.h"
+ #include "net/quic/quic_http_stream.h"
+ #include "net/quic/quic_session_pool.h"
++#include "net/socket/udp_client_socket.h"
+ #include "net/spdy/multiplexed_session_creation_initiator.h"
+ #include "net/ssl/ssl_config_service.h"
+ #include "net/third_party/quiche/src/quiche/quic/core/quic_versions.h"
++#include "net/traffic_annotation/network_traffic_annotation.h"
+ 
+ namespace net {
+ 
++namespace {
++
++constexpr NetworkTrafficAnnotationTag kLdsQuicResolveAnnotation =
++    DefineNetworkTrafficAnnotation("lds_quic_name_resolution", R"(
++      semantics {
++        sender: "Local Device Studio"
++        description: "Asks the profile's local runtime to resolve an HTTP/3 host name through the profile's proxy."
++        trigger: "A QUIC connection through the profile's SOCKS5 proxy needs the server's address."
++        data: "The host name."
++        destination: LOCAL
++      }
++      policy {
++        cookies_allowed: NO
++        setting: "Only with --lds-quic-relay."
++        policy_exception_justification: "Local IPC over loopback."
++      })");
++
++// Local Device Studio (net/quic/lds_quic_relay.h): the name of a QUIC session through the SOCKS5
++// proxy is resolved by the profile's relay through that proxy, as WebRTC's names are (patch 0003).
++// Request: a SOCKS5 UDP header with FRAG=0xFE and the name; reply: 00 00 FE, a count, then ATYP
++// and address for each. Never this machine's DNS: no reply within 10 s is a failed lookup.
++class LdsRelayResolveHostRequest : public HostResolver::ResolveHostRequest {
++ public:
++  explicit LdsRelayResolveHostRequest(const url::SchemeHostPort& destination)
++      : host_(destination.host()),
++        port_(destination.port()),
++        socket_(DatagramSocket::DEFAULT_BIND,
++                nullptr,
++                NetLogSource(),
++                handles::kInvalidNetworkHandle) {}
++  ~LdsRelayResolveHostRequest() override = default;
++
++  int Start(CompletionOnceCallback callback) override {
++    IPAddress literal;
++    if (ParseURLHostnameToAddress(host_, &literal)) {
++      return Finish({literal});
++    }
++    if (host_.empty() || host_.size() > 255 ||
++        socket_.Connect(IPEndPoint(IPAddress::IPv4Localhost(), LdsQuicRelayPort())) != OK) {
++      return Finish({});
++    }
++    std::vector<uint8_t> request = {0, 0, 0xFE, 3, static_cast<uint8_t>(host_.size())};
++    request.insert(request.end(), host_.begin(), host_.end());
++    request.push_back(0);
++    request.push_back(0);
++    auto buffer = base::MakeRefCounted<IOBufferWithSize>(request.size());
++    buffer->span().copy_from(request);
++    // A lost datagram is not retried: the lookup fails and the request goes over TCP.
++    if (socket_.Write(buffer.get(), static_cast<int>(buffer->size()), base::DoNothing(),
++                      kLdsQuicResolveAnnotation) < 0) {
++      return Finish({});
++    }
++    read_buffer_ = base::MakeRefCounted<IOBufferWithSize>(2048);
++    const int rv = socket_.Read(
++        read_buffer_.get(), static_cast<int>(read_buffer_->size()),
++        base::BindOnce(&LdsRelayResolveHostRequest::OnRead, base::Unretained(this)));
++    if (rv != ERR_IO_PENDING) {
++      return Finish(Parse(rv));
++    }
++    callback_ = std::move(callback);
++    timer_.Start(FROM_HERE, base::Seconds(10),
++                 base::BindOnce(&LdsRelayResolveHostRequest::OnDone, base::Unretained(this),
++                                IPAddressList()));
++    return ERR_IO_PENDING;
++  }
++
++  const AddressList& GetAddressResults() const override { return addresses_; }
++  base::span<const HostResolverEndpointResult> GetEndpointResults() const override {
++    return endpoints_;
++  }
++  base::span<const std::string> GetTextResults() const override { return {}; }
++  base::span<const HostPortPair> GetHostnameResults() const override { return {}; }
++  const std::set<std::string>& GetDnsAliasResults() const override { return aliases_; }
++  ResolveErrorInfo GetResolveErrorInfo() const override { return ResolveErrorInfo(error_); }
++  const std::optional<HostCache::EntryStaleness>& GetStaleInfo() const override {
++    return stale_;
++  }
++  std::optional<ResolutionDetails> GetResolutionDetails() const override {
++    return std::nullopt;
++  }
++
++ private:
++  IPAddressList Parse(int rv) const {
++    IPAddressList result;
++    if (rv < 4) {
++      return result;
++    }
++    base::span<const uint8_t> data = read_buffer_->first(static_cast<size_t>(rv));
++    if (data[0] != 0 || data[1] != 0 || data[2] != 0xFE) {
++      return result;
++    }
++    size_t pos = 4;
++    for (unsigned i = 0; i < data[3] && pos < data.size(); ++i) {
++      const size_t len = data[pos] == 1 ? 4 : (data[pos] == 4 ? 16 : 0);
++      if (len == 0 || pos + 1 + len > data.size()) {
++        break;
++      }
++      result.emplace_back(data.subspan(pos + 1, len));
++      pos += 1 + len;
++    }
++    return result;
++  }
++
++  int Finish(const IPAddressList& ips) {
++    HostResolverEndpointResult endpoint;
++    for (const IPAddress& ip : ips) {
++      endpoint.ip_endpoints.emplace_back(ip, port_);
++    }
++    if (endpoint.ip_endpoints.empty()) {
++      error_ = ERR_NAME_NOT_RESOLVED;
++      return error_;
++    }
++    addresses_ = AddressList(endpoint.ip_endpoints);
++    endpoints_.push_back(std::move(endpoint));
++    error_ = OK;
++    return OK;
++  }
++
++  void OnRead(int rv) { OnDone(Parse(rv)); }
++
++  void OnDone(IPAddressList ips) {
++    timer_.Stop();
++    socket_.Close();
++    std::move(callback_).Run(Finish(ips));
++  }
++
++  const std::string host_;
++  const uint16_t port_;
++  UDPClientSocket socket_;
++  scoped_refptr<IOBufferWithSize> read_buffer_;
++  base::OneShotTimer timer_;
++  CompletionOnceCallback callback_;
++  int error_ = ERR_IO_PENDING;
++  AddressList addresses_;
++  std::vector<HostResolverEndpointResult> endpoints_;
++  std::set<std::string> aliases_;
++  std::optional<HostCache::EntryStaleness> stale_;
++};
++
++}  // namespace
++
++std::unique_ptr<HostResolver::ResolveHostRequest> LdsQuicRelayResolve(
++    const url::SchemeHostPort& destination) {
++  return std::make_unique<LdsRelayResolveHostRequest>(destination);
++}
++
+ QuicSessionPool::DirectJob::DirectJob(
+     QuicSessionPool* pool,
+     quic::ParsedQuicVersion quic_version,
+@@ -137,6 +289,15 @@
+ 
+   io_state_ = STATE_RESOLVE_HOST_COMPLETE;
+ 
++  // Local Device Studio: through the SOCKS5 proxy, the relay resolves (lds_quic_relay.h).
++  if (LdsQuicRelayCarries(key_.session_key().proxy_chain())) {
++    resolve_host_request_ =
++        std::make_unique<LdsRelayResolveHostRequest>(key_.destination());
++    return resolve_host_request_->Start(
++        base::BindOnce(&QuicSessionPool::DirectJob::OnResolveHostComplete,
++                       base::Unretained(this)));
++  }
++
+   HostResolver::ResolveHostParameters parameters;
+   parameters.initial_priority = priority_;
+   parameters.secure_dns_policy = key_.session_key().secure_dns_policy();

@@ -1,0 +1,28 @@
+LDS-Features:
+macOS: cpu throttling
+--- a/content/browser/child_process_launcher_helper_mac.cc
++++ b/content/browser/child_process_launcher_helper_mac.cc
+@@ -16,6 +16,7 @@
+ #include "content/browser/child_process_launcher.h"
+ #include "content/browser/child_process_launcher_helper_posix.h"
+ #include "content/browser/child_process_task_port_provider_mac.h"
++#include "content/common/lds_cpu_throttling.h"  // Local Device Studio, mac-0070
+ #include "content/browser/sandbox_parameters_mac.h"
+ #include "content/browser/sandboxed_process_launcher_delegate.h"
+ #include "content/grit/content_resources.h"
+@@ -237,6 +238,15 @@
+ void ChildProcessLauncherHelper::ApplyProcessPriorityOnLauncherThread(
+     base::Process& process,
+     base::Process::Priority priority) {
++  // Local Device Studio (mac-0070): with 0070's CPU throttling a background renderer is kUserVisible
++  // (a background task role), not kBestEffort, whose App Nap suppression throttles the task's timers
++  // (LATENCY_QOS_TIER_5): the throttling thread's 200 us wake-ups came hundreds of ms late or not
++  // during a whole benchmark, and a hidden tab's JavaScript ran at full speed.
++  static const bool lds_throttles =
++      base::CommandLine::ForCurrentProcess()->HasSwitch(kLdsCpuThrottling);
++  if (lds_throttles && priority == base::Process::Priority::kBestEffort) {
++    priority = base::Process::Priority::kUserVisible;
++  }
+   if (process.CanSetPriority()) {
+     process.SetPriority(ChildProcessTaskPortProvider::GetInstance(), priority);
+   }

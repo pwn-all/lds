@@ -1,0 +1,356 @@
+LDS-Features: angle_shader_output
+--- a/content/app/lds_switches_g.inc
++++ b/content/app/lds_switches_g.inc
+@@ -33,6 +33,13 @@
+      .problem = [](std::string_view v) {
+        return gpu::LdsSwiftShaderModes(v) ? nullptr : "not a comma-separated list of limits, fp16, ext";
+      }},
++    // patch 0026: getTranslatedShaderSource in the device class's language
++    {.name = "lds-angle-shader-output",
++     .problem = [](std::string_view v) {
++       return gpu::LdsShaderOutputValid(v)
++                  ? nullptr
++                  : "not <hlsl|msl|essl>:<nvidia|amd|intel|apple|arm|qualcomm|powervr|other>";
++     }},
+ };
+ 
+ }  // namespace content::lds
+--- a/gpu/config/lds_swiftshader.h
++++ b/gpu/config/lds_swiftshader.h
+@@ -17,6 +17,14 @@
+ //           samples.
+ // The GPU process sets the variables while still single-threaded and unsets those the switch
+ // does not name, so no value from the browser's own environment reaches SwiftShader.
++//
++// --lds-angle-shader-output=<language>:<vendor> (patch 0026), exported the same way as
++// LDS_ANGLE_SHADER_OUTPUT: a WebGL shader's getTranslatedShaderSource (WEBGL_debug_shaders) is
++// what Chrome's ANGLE backend of the device class returns, translated once more from the shader's
++// source by this ANGLE's own translator for that backend, with the compile options that backend
++// adds on that vendor's GPUs (third_party/angle/src/libANGLE/Shader.cpp). Rendering keeps the real
++// backend. Languages: hlsl (D3D11), msl (Metal), essl (OpenGL ES); vendors: those whose ANGLE
++// workarounds change the translation, other for the rest.
+ 
+ #ifndef GPU_CONFIG_LDS_SWIFTSHADER_H_
+ #define GPU_CONFIG_LDS_SWIFTSHADER_H_
+@@ -36,6 +44,17 @@
+ namespace gpu {
+ 
+ inline constexpr std::string_view kLdsSwiftShaderModes[] = {"limits", "fp16", "ext"};
++inline constexpr std::string_view kLdsShaderLanguages[] = {"hlsl", "msl", "essl"};
++inline constexpr std::string_view kLdsShaderVendors[] = {"nvidia", "amd",      "intel",   "apple",
++                                                         "arm",    "qualcomm", "powervr", "other"};
++
++// --lds-angle-shader-output: "<language>:<vendor>", both from the lists above.
++inline bool LdsShaderOutputValid(std::string_view value) {
++  const size_t colon = value.find(':');
++  return colon != std::string_view::npos &&
++         std::ranges::contains(kLdsShaderLanguages, value.substr(0, colon)) &&
++         std::ranges::contains(kLdsShaderVendors, value.substr(colon + 1));
++}
+ 
+ // The modes of a switch value; nullopt when one is unknown or empty (an empty value: none).
+ inline std::optional<std::vector<std::string_view>> LdsSwiftShaderModes(std::string_view value) {
+@@ -70,6 +89,13 @@
+   set("limits", "LDS_SWIFTSHADER_LIMITS");
+   set("fp16", "LDS_SWIFTSHADER_FP16");
+   set("ext", "LDS_SWIFTSHADER_EXT");
++  const std::string output =
++      base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII("lds-angle-shader-output");
++  if (LdsShaderOutputValid(output)) {
++    env->SetVar("LDS_ANGLE_SHADER_OUTPUT", output);
++  } else {
++    env->UnSetVar("LDS_ANGLE_SHADER_OUTPUT");
++  }
+ }
+ 
+ }  // namespace gpu
+--- a/lds/g_unittest.cc
++++ b/lds/g_unittest.cc
+@@ -82,5 +82,20 @@
+   }
+ }
+ 
++// Patch 0026: --lds-angle-shader-output, checked at startup as the GPU process reads it.
++TEST(LdsChainGTest, AngleShaderOutputRow) {
++  for (const char* good : {"hlsl:nvidia", "hlsl:intel", "msl:apple", "essl:arm", "essl:other"}) {
++    EXPECT_TRUE(gpu::LdsShaderOutputValid(good)) << good;
++    EXPECT_EQ(lds::LdsSwitchProblem("lds-angle-shader-output", good), nullptr) << good;
++  }
++  for (const char* bad : {"", "hlsl", "glsl:nvidia", "spirv:arm", "HLSL:nvidia", "hlsl:", ":apple",
++                          "msl:apple:x", "msl:Apple", "essl: arm"}) {
++    EXPECT_FALSE(gpu::LdsShaderOutputValid(bad)) << bad;
++    EXPECT_STREQ(lds::LdsSwitchProblem("lds-angle-shader-output", bad),
++                 "not <hlsl|msl|essl>:<nvidia|amd|intel|apple|arm|qualcomm|powervr|other>")
++        << bad;
++  }
++}
++
+ }  // namespace
+ }  // namespace content
+--- a/third_party/angle/BUILD.gn
++++ b/third_party/angle/BUILD.gn
+@@ -832,7 +832,10 @@
+     }
+   }
+ 
+-  if (angle_enable_hlsl || use_fuzzing_engine) {
++  # Local Device Studio (patch 0026): the HLSL and MSL translators on Linux too, for
++  # getTranslatedShaderSource in the device class's language (src/libANGLE/Shader.cpp). Only the
++  # translator: no D3D or Metal backend.
++  if (angle_enable_hlsl || use_fuzzing_engine || is_linux) {
+     sources += angle_translator_hlsl_sources
+     defines += [ "ANGLE_ENABLE_HLSL" ]
+   }
+@@ -849,7 +852,7 @@
+     defines += [ "ANGLE_ENABLE_VULKAN" ]
+   }
+ 
+-  if (angle_enable_msl) {
++  if (angle_enable_msl || is_linux) {
+     sources += angle_translator_lib_msl_sources
+     defines += [ "ANGLE_ENABLE_METAL" ]
+   }
+--- a/third_party/angle/src/libANGLE/Shader.cpp
++++ b/third_party/angle/src/libANGLE/Shader.cpp
+@@ -16,6 +16,7 @@
+ 
+ #include "GLSLANG/ShaderLang.h"
+ #include "common/angle_version_info.h"
++#include "common/base/anglebase/no_destructor.h"
+ #include "common/span_util.h"
+ #include "common/string_utils.h"
+ #include "common/system_utils.h"
+@@ -567,11 +568,177 @@
+     return static_cast<int>(mState.mCompiledState->translatedSource->length()) + 1;
+ }
+ 
++namespace
++{
++// Local Device Studio (patch 0026): LDS_ANGLE_SHADER_OUTPUT=<language>:<vendor>, set by
++// the GPU process from --lds-angle-shader-output while single-threaded (Chromium's
++// gpu/config/lds_swiftshader.h); read once.
++struct LdsShaderOutput
++{
++    std::string language;  // hlsl, msl or essl; empty: off
++    std::string vendor;
++    ShShaderOutput output = SH_ESSL_OUTPUT;
++};
++
++const LdsShaderOutput &GetLdsShaderOutput()
++{
++    static const angle::base::NoDestructor<LdsShaderOutput> out([] {
++        LdsShaderOutput o;
++        const std::string value = angle::GetEnvironmentVar("LDS_ANGLE_SHADER_OUTPUT");
++        const size_t colon      = value.find(':');
++        if (colon == std::string::npos)
++        {
++            return o;
++        }
++        const std::string language = value.substr(0, colon);
++        o.vendor                   = value.substr(colon + 1);
++        if (language == "hlsl")
++        {
++            o.output = SH_HLSL_4_1_OUTPUT;  // Context11's compiler on feature level 10.0 and above
++        }
++        else if (language == "msl")
++        {
++            o.output = SH_MSL_METAL_OUTPUT;
++        }
++        else if (language != "essl")
++        {
++            return o;
++        }
++        o.language = language;
++        return o;
++    }());
++    return *out;
++}
++
++// The options the device class's backend adds to the front end's in its compile(), with the
++// features its renderer turns on for that vendor: ShaderD3D.cpp with renderer11_utils.cpp
++// (Windows 10, current drivers), ShaderMtl.mm with DisplayMtl.mm (Apple GPU family 1 and above on
++// Apple silicon, the Intel/AMD Macs' GPUs otherwise), ShaderGL.cpp with renderergl_utils.cpp (an
++// Android OpenGL ES driver). Driver-version workarounds of old drivers are left out.
++ShCompileOptions LdsBackendOptions(const Context *context,
++                                   ShaderType type,
++                                   ShCompileOptions o,
++                                   const LdsShaderOutput &out)
++{
++    const bool hardened = context->isHardenedContext();
++    const std::string &v = out.vendor;
++    if (out.language == "hlsl")
++    {
++        o.removeInactiveVariables = true;
++        if (hardened)
++        {
++            o.clampIndirectArrayBounds = true;
++        }
++        o.expandSelectHLSLIntegerPowExpressions        = true;
++        o.HLSLGetDimensionsIgnoresBaseLevel = o.HLSLGetDimensionsIgnoresBaseLevel || (v == "nvidia");
++        o.skipD3DConstantRegisterZero = o.skipD3DConstantRegisterZero || (v == "nvidia" && type == ShaderType::Vertex);
++        o.rewriteTexelFetchOffsetToTexelFetch = o.rewriteTexelFetchOffsetToTexelFetch || (v == "intel");
++        o.allowTranslateUniformBlockToStructuredBuffer = true;
++        o.initializeBuiltinsForInstancedMultiview = o.initializeBuiltinsForInstancedMultiview || (context->getExtensions().multiviewOVR);
++        o.validateAST                                  = false;
++    }
++    else if (out.language == "msl")
++    {
++        const bool appleGpu                 = v == "apple";
++        o.validateAST                       = false;
++        o.simplifyLoopConditions            = true;
++        o.initializeUninitializedLocals     = true;
++        o.separateCompoundStructDeclarations  = true;
++        o.forceDeferNonConstGlobalInitializers = true;
++        if (hardened && type != ShaderType::Compute)
++        {
++            o.initOutputVariables = true;
++        }
++        o.clampPointSize                 = true;
++        o.emulateAlphaToCoverage = o.emulateAlphaToCoverage || (!appleGpu);
++        o.removeInactiveVariables        = true;
++        o.retainInactiveFragmentOutputs  = true;
++        // mtl_common.h: kDefaultAttribsBindingIndex (MAX_VERTEX_ATTRIBS) + 1, + 3, then + 1 + 4
++        o.metal.driverUniformsBindingIndex      = MAX_VERTEX_ATTRIBS + 1;
++        o.metal.defaultUniformsBindingIndex     = MAX_VERTEX_ATTRIBS + 3;
++        o.metal.UBOArgumentBufferBindingIndex   = MAX_VERTEX_ATTRIBS + 3 + 1 + 4;
++        o.preTransformTextureCubeGradDerivatives = o.preTransformTextureCubeGradDerivatives || (appleGpu);
++        o.rescopeGlobalVariables                 = true;
++        o.ensureLoopForwardProgress              = true;
++    }
++    else
++    {
++        o.initGLPosition = true;
++        if (hardened)
++        {
++            o.initOutputVariables = true;
++            if (!context->getState().getEnableFeature(GL_TEXTURE_RECTANGLE_ANGLE))
++            {
++                o.disableARBTextureRectangle = true;
++            }
++        }
++        const bool qualcomm = v == "qualcomm";
++        o.emulateAtan2FloatFunction = o.emulateAtan2FloatFunction || (v == "nvidia");
++        o.initializeUninitializedLocals = o.initializeUninitializedLocals || (!qualcomm);
++        o.clampPointSize                          = true;
++        o.dontUseLoopsToInitializeVariables = o.dontUseLoopsToInitializeVariables || (qualcomm);
++        o.clampFragDepth = o.clampFragDepth || (v == "nvidia");
++        o.rewriteRepeatedAssignToSwizzled = o.rewriteRepeatedAssignToSwizzled || (v == "nvidia");
++        o.clampIndirectArrayBounds                = true;
++        o.removeDynamicIndexingOfSwizzledVector   = true;
++        o.passHighpToPackUnormSnormBuiltins = o.passHighpToPackUnormSnormBuiltins || (qualcomm);
++        o.emulateClipDistanceState = o.emulateClipDistanceState || (qualcomm);
++        o.scalarizeVecAndMatConstructorArgs = o.scalarizeVecAndMatConstructorArgs || (v == "arm" || v == "nvidia");
++        o.avoidComplexExpressionsInStructConstructor = o.avoidComplexExpressionsInStructConstructor || (v == "powervr");
++        o.explicitFragmentLocations = o.explicitFragmentLocations || (qualcomm);
++        o.validatePerStageMaxUniformBlocks = o.validatePerStageMaxUniformBlocks || (v == "powervr");
++        o.limitOutputVaryingsTo256 = o.limitOutputVaryingsTo256 || (v == "powervr");
++    }
++    return o;
++}
++
++// What that backend's getDebugInfo() returns for `source`: ShaderGL and ShaderMtl the translated
++// source, ShaderD3D its INITIAL HLSL block (before a link adds the D3D compiler's input).
++std::string LdsDeviceDebugInfo(const Context *context,
++                               ShaderType type,
++                               const std::string &source,
++                               const ShCompileOptions &frontend)
++{
++    const LdsShaderOutput &out      = GetLdsShaderOutput();
++    const ShCompileOptions options  = LdsBackendOptions(context, type, frontend, out);
++    const ShBuiltInResources &res   = context->getCompiler()->getBuiltInResources();
++    ShHandle handle = sh::ConstructCompiler(ToGLenum(type), Compiler::SelectShaderSpec(context->getState()),
++                                            out.output, &res);
++    if (handle == nullptr)
++    {
++        return "";
++    }
++    const char *text = source.c_str();
++    std::string code = sh::Compile(handle, &text, 1, options) ? sh::GetObjectCode(handle) : "";
++    sh::Destruct(handle);
++    if (out.language == "hlsl" && !code.empty())
++    {
++        code = "// INITIAL HLSL BEGIN\n\n" + code + "\n// INITIAL HLSL END\n\n\n" + "\n// " +
++               GetShaderTypeString(type) + " SHADER END\n";
++    }
++    return code;
++}
++}  // namespace
++
++std::string Shader::ldsDebugInfo(const Context *context)
++{
++    if (!context->isWebGL() || GetLdsShaderOutput().language.empty() || !mLdsSource ||
++        mState.mCompileStatus != CompileStatus::COMPILED)
++    {
++        return mImplementation->getDebugInfo();
++    }
++    if (!mLdsDebugInfo)
++    {
++        mLdsDebugInfo = LdsDeviceDebugInfo(context, mState.getShaderType(), *mLdsSource, mLdsOptions);
++    }
++    return *mLdsDebugInfo;
++}
++
+ int Shader::getTranslatedSourceWithDebugInfoLength(const Context *context)
+ {
+     resolveCompile(context);
+ 
+-    const std::string &debugInfo = mImplementation->getDebugInfo();
++    const std::string debugInfo = ldsDebugInfo(context);
+     if (debugInfo.empty())
+     {
+         return 0;
+@@ -611,7 +778,7 @@
+                                               char *buffer)
+ {
+     resolveCompile(context);
+-    const std::string &debugInfo = mImplementation->getDebugInfo();
++    const std::string debugInfo = ldsDebugInfo(context);
+     GetSourceImpl(debugInfo, bufSize, length, buffer);
+ }
+ 
+@@ -673,6 +840,11 @@
+     options.validateAST = true;
+ #endif
+ 
++    // Local Device Studio (patch 0026): what ldsDebugInfo translates for the device class's backend
++    mLdsSource = mState.mSource;
++    mLdsOptions = options;
++    mLdsDebugInfo.reset();
++
+     // Find a shader in Blob Cache
+     Compiler *compiler = context->getCompiler();
+     setShaderKey(context, options, compiler->getShaderOutputType(),
+--- a/third_party/angle/src/libANGLE/Shader.h
++++ b/third_party/angle/src/libANGLE/Shader.h
+@@ -14,6 +14,7 @@
+ 
+ #include <list>
+ #include <memory>
++#include <optional>
+ #include <string>
+ #include <vector>
+ 
+@@ -205,6 +206,10 @@
+     void passthroughCompile(const Context *context,
+                             angle::JobResultExpectancy resultExpectancy);
+ 
++    // Local Device Studio (patch 0026): the backend's debug info, which getTranslatedShaderSource
++    // returns, or for a WebGL shader with LDS_ANGLE_SHADER_OUTPUT the device class's (Shader.cpp).
++    std::string ldsDebugInfo(const Context *context);
++
+     // Compute a key to uniquely identify the shader object in memory caches.
+     void setShaderKey(const Context *context,
+                       const ShCompileOptions &compileOptions,
+@@ -224,6 +229,12 @@
+     SharedCompileJob mCompileJob;
+     egl::BlobCache::Key mShaderHash;
+ 
++    // Local Device Studio (patch 0026): the source and front-end options of the last compile, and
++    // the device class's debug info translated from them on the first query.
++    std::shared_ptr<const std::string> mLdsSource;
++    ShCompileOptions mLdsOptions;
++    std::optional<std::string> mLdsDebugInfo;
++
+     ShaderProgramManager *mResourceManager;
+ };
+ 

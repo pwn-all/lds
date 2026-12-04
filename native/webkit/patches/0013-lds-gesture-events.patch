@@ -1,0 +1,335 @@
+Subject: [PATCH] LDS: gesture events
+
+--- a/Source/WebCore/CMakeLists.txt
++++ b/Source/WebCore/CMakeLists.txt
+@@ -1156,6 +1156,7 @@
+     dom/FocusOptions.idl
+     dom/FormDataEvent.idl
+     dom/FullscreenOptions.idl
++    dom/GestureEvent.idl
+     dom/GetHTMLOptions.idl
+     dom/HashChangeEvent.idl
+     dom/IdleDeadline.idl
+--- a/Source/WebCore/SourcesGTK.txt
++++ b/Source/WebCore/SourcesGTK.txt
+@@ -112,3 +112,5 @@
+ platform/xdg/MIMETypeRegistryXdg.cpp
+ 
+ rendering/TextAutoSizing.cpp @no-unify
++
++dom/GestureEvent.cpp @no-unify
+--- a/Source/WebCore/bindings/js/WebCoreBuiltinNames.h
++++ b/Source/WebCore/bindings/js/WebCoreBuiltinNames.h
+@@ -267,6 +267,7 @@
+     macro(GeolocationCoordinates) \
+     macro(GeolocationPosition) \
+     macro(GeolocationPositionError) \
++    macro(GestureEvent) \
+     macro(HighlightRegistry) \
+     macro(Highlight) \
+     macro(HTMLAttachmentElement) \
+@@ -681,6 +682,9 @@
+     macro(oncookiechange) \
+     macro(ondevicemotion) \
+     macro(ondeviceorientation) \
++    macro(ongesturechange) \
++    macro(ongestureend) \
++    macro(ongesturestart) \
+     macro(onnotificationclick) \
+     macro(onnotificationclose) \
+     macro(onorientationchange) \
+--- a/Source/WebCore/dom/Document.cpp
++++ b/Source/WebCore/dom/Document.cpp
+@@ -426,9 +426,7 @@
+ #include "NavigatorGeolocation.h"
+ #endif
+ 
+-#if ENABLE(IOS_GESTURE_EVENTS)
+ #include "GestureEvent.h"
+-#endif
+ 
+ #if ENABLE(MATHML)
+ #include "MathMLElement.h"
+@@ -7214,6 +7212,9 @@
+         return Event::createForBindings();
+     if (equalLettersIgnoringASCIICase(type, "focusevent"_s))
+         return Ref<Event> { FocusEvent::createForBindings() };
++    // LDS device-lab: Safari's GestureEvent, with LDS_GESTURE_EVENTS=ios or mac.
++    if (equalLettersIgnoringASCIICase(type, "gestureevent"_s) && DeprecatedGlobalSettings::ldsGestureEventsEnabled())
++        return Ref<Event> { GestureEvent::createForBindings() };
+     if (equalLettersIgnoringASCIICase(type, "hashchangeevent"_s))
+         return Ref<Event> { HashChangeEvent::createForBindings() };
+     if (equalLettersIgnoringASCIICase(type, "keyboardevent"_s))
+--- a/Source/WebCore/dom/Element.idl
++++ b/Source/WebCore/dom/Element.idl
+@@ -81,9 +81,10 @@
+     [NotEnumerable] attribute EventHandler onfocusout;
+ 
+     // Non-standard: https://developer.apple.com/reference/webkitjs/gestureevent.
+-    [NotEnumerable, Conditional=IOS_GESTURE_EVENTS] attribute EventHandler ongesturechange;
+-    [NotEnumerable, Conditional=IOS_GESTURE_EVENTS] attribute EventHandler ongestureend;
+-    [NotEnumerable, Conditional=IOS_GESTURE_EVENTS] attribute EventHandler ongesturestart;
++    // LDS device-lab: present with LDS_GESTURE_EVENTS=ios (Safari on iOS; not on macOS, as in WebKit's own conditions).
++    [NotEnumerable, EnabledByDeprecatedGlobalSetting=LdsGestureEventHandlersEnabled] attribute EventHandler ongesturechange;
++    [NotEnumerable, EnabledByDeprecatedGlobalSetting=LdsGestureEventHandlersEnabled] attribute EventHandler ongestureend;
++    [NotEnumerable, EnabledByDeprecatedGlobalSetting=LdsGestureEventHandlersEnabled] attribute EventHandler ongesturestart;
+ 
+     // Non-standard: https://developer.apple.com/reference/webkitjs/element/1633146-onbeforeload.
+     [NotEnumerable] attribute EventHandler onbeforeload;
+--- a/Source/WebCore/dom/EventInterfaces.in
++++ b/Source/WebCore/dom/EventInterfaces.in
+@@ -95,7 +95,7 @@
+ WebKitMediaKeyNeededEvent conditional=LEGACY_ENCRYPTED_MEDIA
+ TrackEvent conditional=VIDEO
+ SecurityPolicyViolationEvent
+-GestureEvent conditional=IOS_GESTURE_EVENTS|MAC_GESTURE_EVENTS
++GestureEvent
+ WebKitPlaybackTargetAvailabilityEvent conditional=WIRELESS_PLAYBACK_TARGET_AVAILABILITY_API
+ GamepadEvent conditional=GAMEPAD
+ OverconstrainedErrorEvent conditional=MEDIA_STREAM
+--- /dev/null
++++ b/Source/WebCore/dom/GestureEvent.cpp
+@@ -0,0 +1,57 @@
++/*
++ * Copyright (C) 2026 LDS contributors
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS ``AS IS'' AND ANY
++ * EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR
++ * CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
++ * EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
++ * PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
++ * PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
++ * OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#include "config.h"
++#include "GestureEvent.h"
++
++#include <wtf/TZoneMallocInlines.h>
++
++namespace WebCore {
++
++WTF_MAKE_TZONE_ALLOCATED_IMPL(GestureEvent);
++
++GestureEvent::GestureEvent()
++    : UIEvent(EventInterfaceType::GestureEvent)
++{
++}
++
++GestureEvent::~GestureEvent() = default;
++
++void GestureEvent::initGestureEvent(const AtomString& type, bool canBubble, bool cancelable, RefPtr<WindowProxy>&& view, int detail,
++    int, int, int, int, bool ctrlKey, bool altKey, bool shiftKey, bool metaKey, EventTarget*, float scale, float rotation)
++{
++    if (isBeingDispatched())
++        return;
++
++    initUIEvent(type, canBubble, cancelable, WTF::move(view), detail);
++    m_ctrlKey = ctrlKey;
++    m_altKey = altKey;
++    m_shiftKey = shiftKey;
++    m_metaKey = metaKey;
++    m_scale = scale;
++    m_rotation = rotation;
++}
++
++} // namespace WebCore
+--- /dev/null
++++ b/Source/WebCore/dom/GestureEvent.h
+@@ -0,0 +1,67 @@
++/*
++ * Copyright (C) 2026 LDS contributors
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS ``AS IS'' AND ANY
++ * EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR
++ * CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
++ * EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
++ * PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
++ * PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
++ * OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#pragma once
++
++#include "UIEvent.h"
++
++namespace WebCore {
++
++// LDS device-lab: Safari's GestureEvent (GestureEvent.idl); created only by document.createEvent("GestureEvent").
++class GestureEvent final : public UIEvent {
++    WTF_MAKE_TZONE_ALLOCATED(GestureEvent);
++public:
++    static Ref<GestureEvent> createForBindings()
++    {
++        return adoptRef(*new GestureEvent);
++    }
++
++    virtual ~GestureEvent();
++
++    void initGestureEvent(const AtomString& type, bool canBubble, bool cancelable, RefPtr<WindowProxy>&&, int detail,
++        int screenX, int screenY, int clientX, int clientY, bool ctrlKey, bool altKey, bool shiftKey, bool metaKey,
++        EventTarget*, float scale, float rotation);
++
++    float scale() const { return m_scale; }
++    float rotation() const { return m_rotation; }
++    bool ctrlKey() const { return m_ctrlKey; }
++    bool shiftKey() const { return m_shiftKey; }
++    bool altKey() const { return m_altKey; }
++    bool metaKey() const { return m_metaKey; }
++
++private:
++    GestureEvent();
++
++    float m_scale { 0 };
++    float m_rotation { 0 };
++    bool m_ctrlKey { false };
++    bool m_shiftKey { false };
++    bool m_altKey { false };
++    bool m_metaKey { false };
++};
++
++} // namespace WebCore
++
++SPECIALIZE_TYPE_TRAITS_EVENT(GestureEvent)
+--- /dev/null
++++ b/Source/WebCore/dom/GestureEvent.idl
+@@ -0,0 +1,58 @@
++/*
++ * Copyright (C) 2026 LDS contributors
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS ``AS IS'' AND ANY
++ * EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR
++ * CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
++ * EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
++ * PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
++ * PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
++ * OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++// LDS device-lab: Safari's GestureEvent (pinch and rotate on iOS, the trackpad on macOS), whose WebKit sources are
++// Apple-internal (ENABLE_IOS_GESTURE_EVENTS and ENABLE_MAC_GESTURE_EVENTS need Apple's internal SDK). The shape is
++// Apple's published one (Safari DOM Additions: altKey, ctrlKey, metaKey, rotation, scale, shiftKey, target and
++// initGestureEvent). Present only with LDS_GESTURE_EVENTS=ios or mac; this port has no gesture input to dispatch.
++[
++    EnabledByDeprecatedGlobalSetting=LdsGestureEventsEnabled,
++    Exposed=Window
++] interface GestureEvent : UIEvent {
++    readonly attribute EventTarget? target;
++    readonly attribute unrestricted float scale;
++    readonly attribute unrestricted float rotation;
++    readonly attribute boolean ctrlKey;
++    readonly attribute boolean shiftKey;
++    readonly attribute boolean altKey;
++    readonly attribute boolean metaKey;
++
++    undefined initGestureEvent(optional [AtomString] DOMString type = "",
++        optional boolean canBubble = false,
++        optional boolean cancelable = false,
++        optional WindowProxy? view = null,
++        optional long detail = 0,
++        optional long screenX = 0,
++        optional long screenY = 0,
++        optional long clientX = 0,
++        optional long clientY = 0,
++        optional boolean ctrlKey = false,
++        optional boolean altKey = false,
++        optional boolean shiftKey = false,
++        optional boolean metaKey = false,
++        optional EventTarget? target = null,
++        optional unrestricted float scale = 0,
++        optional unrestricted float rotation = 0);
++};
+--- a/Source/WebCore/page/DOMWindow.idl
++++ b/Source/WebCore/page/DOMWindow.idl
+@@ -110,9 +110,10 @@
+     [ImplementedAs=cancelAnimationFrame] undefined webkitCancelRequestAnimationFrame(long id);
+ 
+     // Non-standard: iOS extension - https://developer.apple.com/reference/webkitjs/gestureevent
+-    [NotEnumerable, Conditional=IOS_GESTURE_EVENTS] attribute EventHandler ongesturechange;
+-    [NotEnumerable, Conditional=IOS_GESTURE_EVENTS] attribute EventHandler ongestureend;
+-    [NotEnumerable, Conditional=IOS_GESTURE_EVENTS] attribute EventHandler ongesturestart;
++    // LDS device-lab: present with LDS_GESTURE_EVENTS=ios (Safari on iOS; not on macOS, as in WebKit's own conditions).
++    [NotEnumerable, EnabledByDeprecatedGlobalSetting=LdsGestureEventHandlersEnabled] attribute EventHandler ongesturechange;
++    [NotEnumerable, EnabledByDeprecatedGlobalSetting=LdsGestureEventHandlersEnabled] attribute EventHandler ongestureend;
++    [NotEnumerable, EnabledByDeprecatedGlobalSetting=LdsGestureEventHandlersEnabled] attribute EventHandler ongesturestart;
+ 
+     // Non-standard: For now we expose this to user worlds since Safari is using it, but we plan to remove it.
+     [EnabledForWorld=isUser] CSSRuleList? getMatchedCSSRules(optional Element? element = null, optional DOMString? pseudoElement = null);
+--- a/Source/WebCore/page/DeprecatedGlobalSettings.cpp
++++ b/Source/WebCore/page/DeprecatedGlobalSettings.cpp
+@@ -161,6 +161,24 @@
+     return enabled;
+ }
+ 
++bool DeprecatedGlobalSettings::ldsGestureEventsEnabled()
++{
++    static const bool enabled = [] {
++        const char* value = ldsEnvironment("LDS_GESTURE_EVENTS");
++        return value && (!strcmp(value, "ios") || !strcmp(value, "mac"));
++    }();
++    return enabled;
++}
++
++bool DeprecatedGlobalSettings::ldsGestureEventHandlersEnabled()
++{
++    static const bool enabled = [] {
++        const char* value = ldsEnvironment("LDS_GESTURE_EVENTS");
++        return value && !strcmp(value, "ios");
++    }();
++    return enabled;
++}
++
+ #if ENABLE(WEB_PUSH_NOTIFICATIONS)
+ 
+ bool DeprecatedGlobalSettings::builtInNotificationsEnabled()
+--- a/Source/WebCore/page/DeprecatedGlobalSettings.h
++++ b/Source/WebCore/page/DeprecatedGlobalSettings.h
+@@ -123,6 +123,9 @@
+     static bool ldsAudioSessionEnabled(); // LDS_NAVIGATOR_AUDIO_SESSION is set: navigator.audioSession and AudioSession exist
+     // LDS device-lab: false only for LDS_TOUCH_EVENTS=none (a device without touch: Safari on macOS has no Touch Events API).
+     static bool ldsTouchEventsEnabled();
++    // LDS device-lab: Safari's GestureEvent with LDS_GESTURE_EVENTS=ios or mac; its ongesture* handlers with ios only.
++    static bool ldsGestureEventsEnabled();
++    static bool ldsGestureEventHandlersEnabled();
+ 
+ #if ENABLE(MODEL_ELEMENT)
+     static void setModelDocumentEnabled(bool isEnabled) { singleton().m_modelDocumentEnabled = isEnabled; }

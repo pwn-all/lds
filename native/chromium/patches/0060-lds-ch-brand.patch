@@ -1,0 +1,107 @@
+LDS-Features: ch_brand ch_full_version
+--- a/components/embedder_support/user_agent_utils.cc
++++ b/components/embedder_support/user_agent_utils.cc
+@@ -687,11 +687,34 @@
+   // An absent brand list or full version is the build's own, with the GREASE entry and order
+   // GenerateBrandVersionList gives for this major, as stock Chromium sends them. A given one stays
+   // as given, even empty: an identity of another engine (a Safari UA) has no brands at all.
++  // Local Device Studio (patch 0060, feature ch_brand): "brand", the device's browser's own brand
++  // ("Google Chrome", "Microsoft Edge"...), makes those lists the ones that browser of this build's
++  // version sends: its brand, Chromium and the GREASE entry, in GenerateBrandVersionList's order for
++  // this major, as a branded build's GetUserAgentBrandList gives them. "fullVersion" (feature
++  // ch_full_version), a release of this build's major Google shipped (content/app/lds_switches.h
++  // refuses another major), is the full version of those lists too, as that release sends them.
++  const std::string* own_brand = dict->FindString("brand");
++  const std::string* given_full = dict->FindString("fullVersion");
++  const std::string full = given_full && !given_full->empty()
++                               ? *given_full
++                               : std::string(version_info::GetVersionNumber());
++  auto build_list = [&](blink::UserAgentBrandVersionType type) {
++    if (!own_brand || own_brand->empty()) {
++      return GetUserAgentBrandList(version_info::GetMajorVersionNumber(), full, type,
++                                   std::nullopt);
++    }
++    int major = 0;
++    base::StringToInt(version_info::GetMajorVersionNumber(), &major);
++    const std::string version = type == blink::UserAgentBrandVersionType::kFullVersion
++                                    ? full
++                                    : std::string(version_info::GetMajorVersionNumber());
++    return GenerateBrandVersionList(major, *own_brand, version, type, std::nullopt);
++  };
+   if (!brands("brands", m.brand_version_list)) {
+-    m.brand_version_list = GetUserAgentBrandMajorVersionListInternal(std::nullopt);
++    m.brand_version_list = build_list(blink::UserAgentBrandVersionType::kMajorVersion);
+   }
+   if (!brands("fullVersionList", m.brand_full_version_list)) {
+-    m.brand_full_version_list = GetUserAgentBrandFullVersionListInternal(std::nullopt);
++    m.brand_full_version_list = build_list(blink::UserAgentBrandVersionType::kFullVersion);
+   }
+   if (!str("fullVersion", m.full_version)) {
+     m.full_version = std::string(version_info::GetVersionNumber());
+--- a/content/app/lds_switches.h
++++ b/content/app/lds_switches.h
+@@ -74,6 +74,30 @@
+          Int(s.substr(x + 1), 1, 16384);
+ }
+ 
++// This build's major, which content_main_runner_impl.cc sets before the check (patch 0060); 0
++// (lds_unittests unless a test sets it) checks only the form.
++inline int& LdsBuildMajor() {
++  static int major = 0;
++  return major;
++}
++
++// A full version the build's lists may carry (patch 0060): empty (the build's own), or
++// MAJOR.MINOR.BUILD.PATCH of this build's major.
++inline bool LdsBuildMajorRelease(std::string_view v) {
++  const std::vector<std::string_view> parts =
++      base::SplitStringPiece(v, ".", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL);
++  if (v.empty()) {
++    return true;
++  }
++  return parts.size() == 4 &&
++         std::ranges::all_of(parts,
++                             [](std::string_view p) {
++                               int n = 0;
++                               return base::StringToInt(p, &n) && n >= 0;
++                             }) &&
++         (!LdsBuildMajor() || parts[0] == base::NumberToString(LdsBuildMajor()));
++}
++
+ // --lds-ua-metadata: base64 of a JSON object whose known keys (components/embedder_support/
+ // user_agent_utils.cc) have their types; strings are printable ASCII, as the Sec-CH-UA-*
+ // structured headers carry them. Other keys and nulls are ignored there and here.
+@@ -100,6 +124,15 @@
+           })) {
+         return false;
+       }
++    } else if (key == "brand") {  // patch 0060 (ch_brand): the device's browser's brand
++      if (!text(&value) || value.GetString().empty()) {
++        return false;
++      }
++    } else if (key == "fullVersion" && !dict->FindList("fullVersionList")) {
++      // patch 0060 (ch_full_version): with the lists left to the build, a release of its major
++      if (!text(&value) || !LdsBuildMajorRelease(value.GetString())) {
++        return false;
++      }
+     } else if (key == "mobile" || key == "wow64") {
+       if (!value.is_bool()) {
+         return false;
+--- a/content/app/content_main_runner_impl.cc
++++ b/content/app/content_main_runner_impl.cc
+@@ -58,6 +58,7 @@
+ #include "base/time/default_clock.h"
+ #include "base/time/time.h"
+ #include "base/trace_event/trace_event.h"
++#include "base/version_info/version_info.h"  // patch 0060
+ #include "build/branding_buildflags.h"
+ #include "build/build_config.h"
+ #include "components/discardable_memory/service/discardable_shared_memory_manager.h"
+@@ -1060,6 +1061,7 @@
+ 
+   // Local Device Studio: no browser, zygote or child starts with an unknown or malformed
+   // --lds-* switch (content/app/lds_switches.h); the time zone check needs ICU.
++  lds::LdsBuildMajor() = version_info::GetMajorVersionNumberAsInt();  // patch 0060
+   if (process_type.empty()) {
+     if (std::optional<std::string> error = LdsSwitchError(command_line)) {
+       fprintf(stderr, "%s\n", error->c_str());

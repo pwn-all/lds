@@ -1,0 +1,1670 @@
+LDS-Features: profile_noise profile_noise_v3
+--- /dev/null
++++ b/third_party/blink/renderer/core/canvas_interventions/lds_farbling.h
+@@ -0,0 +1,56 @@
++// Local Device Studio (see native/chromium in LDS): per-profile noise, the "profile" noise mode.
++// The rules are in lds_noise.h; this is what Blink's exports call. Without --lds-farbling-seed
++// nothing here changes anything. Only exports change; what is displayed or played and
++// getImageData stay exact.
++//  - Pixels: toDataURL, toBlob, convertToBlob (8-bit and float16 canvases); WebGL
++//    default-framebuffer RGBA8 readPixels; VideoFrame(canvas).copyTo (video_frame.cc).
++//  - Audio: OfflineAudioContext data.
++
++#ifndef THIRD_PARTY_BLINK_RENDERER_CORE_CANVAS_INTERVENTIONS_LDS_FARBLING_H_
++#define THIRD_PARTY_BLINK_RENDERER_CORE_CANVAS_INTERVENTIONS_LDS_FARBLING_H_
++
++#include <optional>
++#include <utility>
++
++#include "third_party/blink/renderer/core/canvas_interventions/lds_noise.h"
++#include "third_party/blink/renderer/platform/graphics/static_bitmap_image.h"
++#include "third_party/blink/renderer/platform/graphics/unaccelerated_static_bitmap_image.h"
++#include "third_party/blink/renderer/platform/image-encoders/image_encoder_utils.h"
++#include "third_party/skia/include/core/SkBitmap.h"
++#include "third_party/skia/include/core/SkImage.h"
++
++namespace blink {
++
++// toDataURL(): a copy of `image` with the rules applied, read as ImageDataBuffer reads the
++// encoder's input (unpremultiplied, in the encoder's colour space, on the GPU for an accelerated
++// image), so that pixels the rules leave reach the encoder exactly as in device mode. A bitmap the
++// rules do not cover (LdsNoiseCovers) is returned as it is; nullptr when the noise cannot be
++// applied, so that the export fails ("data:,") instead of carrying the exact pixels.
++inline scoped_refptr<StaticBitmapImage> LdsFarbleImage(scoped_refptr<StaticBitmapImage> image,
++                                                       LdsNoiseRule rule,
++                                                       bool png) {
++  const std::optional<uint64_t> key = LdsFarblingKey();
++  if (!key || !image) {
++    return image;
++  }
++  const PaintImage paint_image = image->PaintImageForCurrentFrame();
++  const SkImageInfo info = SkImageInfo::Make(
++      paint_image.GetSkImageInfo().dimensions(),
++      ImageEncoderUtils::GetColorInfoForEncoder(paint_image.GetSkImageInfo().colorInfo(),
++                                                image->GetHdrMetadata()));
++  if (!LdsNoiseCovers(info.colorType(), png)) {
++    return image;
++  }
++  std::optional<SkBitmap> bitmap =
++      LdsNoiseExportBitmap(info, rule, *key, [&](const SkPixmap& pm) {
++        return paint_image.readPixels(pm.info(), pm.writable_addr(), pm.rowBytes(), 0, 0);
++      });
++  if (!bitmap) {
++    return nullptr;
++  }
++  return UnacceleratedStaticBitmapImage::Create(bitmap->asImage(), image->Orientation());
++}
++
++}  // namespace blink
++
++#endif  // THIRD_PARTY_BLINK_RENDERER_CORE_CANVAS_INTERVENTIONS_LDS_FARBLING_H_
+--- a/third_party/blink/renderer/core/html/canvas/html_canvas_element.cc
++++ b/third_party/blink/renderer/core/html/canvas/html_canvas_element.cc
+@@ -61,6 +61,7 @@
+ #include "third_party/blink/renderer/bindings/core/v8/v8_image_encode_options.h"
+ #include "third_party/blink/renderer/bindings/core/v8/v8_union_element_elementimage.h"
+ #include "third_party/blink/renderer/bindings/core/v8/v8_update_element_geometry_options.h"
++#include "third_party/blink/renderer/core/canvas_interventions/lds_farbling.h"
+ #include "third_party/blink/renderer/core/css/css_font_selector.h"
+ #include "third_party/blink/renderer/core/css/style_change_reason.h"
+ #include "third_party/blink/renderer/core/css/style_engine.h"
+@@ -1437,6 +1438,16 @@
+       ImageEncoderUtils::ToEncodingMimeType(mime_type);
+ 
+   scoped_refptr<StaticBitmapImage> image_bitmap = Snapshot(source_buffer);
++  if (source_buffer == kBackBuffer) {  // toDataURL(); Local Device Studio: lds_farbling.h
++    // A transferControlToOffscreen() placeholder exports with the rule of the context that
++    // produced its frame, as its OffscreenCanvas's convertToBlob() does.
++    const bool webgl =
++        HasOffscreenCanvasFrame() ? OffscreenCanvasFrame()->LdsWebGL() : IsWebGL();
++    // nullptr when the noise cannot be applied: the export fails ("data:,").
++    image_bitmap = LdsFarbleImage(std::move(image_bitmap),
++                                  webgl ? LdsNoiseRule::kWebGL : LdsNoiseRule::k2D,
++                                  encoding_mime_type == kMimeTypePng);
++  }
+   if (image_bitmap) {
+     std::unique_ptr<ImageDataBuffer> data_buffer =
+         ImageDataBuffer::Create(image_bitmap);
+@@ -1551,6 +1562,9 @@
+   }
+ 
+   if (async_creator) {
++    // Local Device Studio: lds_farbling.h; a placeholder as in ToDataURLInternal().
++    async_creator->LdsAddNoise(HasOffscreenCanvasFrame() ? OffscreenCanvasFrame()->LdsWebGL()
++                                                         : IsWebGL());
+     async_creator->ScheduleAsyncBlobCreation(quality);
+   } else {
+     GetDocument()
+--- a/third_party/blink/renderer/core/html/canvas/canvas_async_blob_creator.h
++++ b/third_party/blink/renderer/core/html/canvas/canvas_async_blob_creator.h
+@@ -26,6 +26,7 @@
+ 
+ class ExecutionContext;
+ class ImageDataBuffer;
++struct LdsNoiseRowSource;
+ 
+ class CORE_EXPORT CanvasAsyncBlobCreator
+     : public GarbageCollected<CanvasAsyncBlobCreator> {
+@@ -47,6 +48,10 @@
+   };
+ 
+   void ScheduleAsyncBlobCreation(const double& quality);
++  // Local Device Studio: in the "profile" noise mode, the encoded image gets the 2D or WebGL
++  // rules (lds_noise.h); when they cannot be applied, the blob fails. Call before
++  // ScheduleAsyncBlobCreation().
++  void LdsAddNoise(bool webgl);
+ 
+   CanvasAsyncBlobCreator(scoped_refptr<StaticBitmapImage>,
+                          const ImageEncodeOptions* options,
+@@ -102,6 +107,7 @@
+   sk_sp<SkImage> skia_image_;
+   SkPixmap src_data_;  // Holds a raw pointer owned by `skia_ìmage`.
+   std::unique_ptr<ImageEncoder> encoder_;
++  std::unique_ptr<LdsNoiseRowSource> lds_noise_;  // Local Device Studio
+   Vector<unsigned char> encoded_image_;
+   int num_rows_completed_;
+ 
+@@ -138,7 +144,8 @@
+       sk_sp<SkImage>,
+       std::unique_ptr<ImageDataBuffer>,
+       ImageEncodingMimeType,
+-      double quality);
++      double quality,
++      std::unique_ptr<LdsNoiseRowSource>);
+ 
+   void IdleTaskStartTimeoutEvent(double quality);
+   void IdleTaskCompleteTimeoutEvent();
+--- a/third_party/blink/renderer/core/html/canvas/canvas_async_blob_creator.cc
++++ b/third_party/blink/renderer/core/html/canvas/canvas_async_blob_creator.cc
+@@ -11,6 +11,7 @@
+ #include "third_party/blink/public/platform/platform.h"
+ #include "third_party/blink/public/platform/task_type.h"
+ #include "third_party/blink/renderer/bindings/core/v8/script_promise_resolver.h"
++#include "third_party/blink/renderer/core/canvas_interventions/lds_farbling.h"
+ #include "third_party/blink/renderer/core/dom/document.h"
+ #include "third_party/blink/renderer/core/dom/dom_exception.h"
+ #include "third_party/blink/renderer/core/execution_context/execution_context.h"
+@@ -234,6 +235,22 @@
+ 
+ CanvasAsyncBlobCreator::~CanvasAsyncBlobCreator() = default;
+ 
++void CanvasAsyncBlobCreator::LdsAddNoise(bool webgl) {
++  const std::optional<uint64_t> key = LdsFarblingKey();
++  if (!static_bitmap_image_loaded_ || !key ||
++      !LdsNoiseCovers(src_data_.colorType(), mime_type_ == kMimeTypePng)) {
++    return;  // e.g. a float16 JPEG: unchanged
++  }
++  std::optional<LdsNoiseRowSource> noise = LdsNoiseRowSource::Create(
++      skia_image_, src_data_, webgl ? LdsNoiseRule::kWebGL : LdsNoiseRule::k2D, *key);
++  if (!noise) {
++    static_bitmap_image_loaded_ = false;  // the blob fails, as any toBlob() out of memory
++    return;
++  }
++  lds_noise_ = std::make_unique<LdsNoiseRowSource>(std::move(*noise));
++  src_data_ = lds_noise_->dst.pixmap();
++}
++
+ void CanvasAsyncBlobCreator::Dispose() {
+   // Eagerly let go of references to prevent retention of these
+   // resources while any remaining posted tasks are queued.
+@@ -242,6 +259,7 @@
+   script_promise_resolver_.Clear();
+   image_ = nullptr;
+   skia_image_ = nullptr;
++  lds_noise_.reset();
+   encoded_image_.clear();
+ }
+ 
+@@ -315,6 +333,9 @@
+       // we do not need to use background task runner to reduce load on main.
+       // So we just directly encode images on the worker thread.
+       Vector<unsigned char> encoded_image;
++      if (lds_noise_) {
++        lds_noise_->Fill(src_data_.height());
++      }
+       if (!EncodeImage(ImageDataBuffer::Create(src_data_), mime_type_, quality,
+                        &encoded_image)) {
+         context_->GetTaskRunner(TaskType::kCanvasBlobSerialization)
+@@ -339,7 +360,7 @@
+                          &CanvasAsyncBlobCreator::EncodeImageOnEncoderThread,
+                          MakeCrossThreadHandle(this), parent_frame_task_runner_,
+                          skia_image_, ImageDataBuffer::Create(src_data_),
+-                         mime_type_, quality));
++                         mime_type_, quality, std::move(lds_noise_)));
+     }
+   } else {
+     // Progressive encoding case, see (1) in function comment.
+@@ -401,6 +422,9 @@
+       return;
+     }
+ 
++    if (lds_noise_) {
++      lds_noise_->Fill(y + 1);
++    }
+     if (!encoder_->encodeRows(1)) {
+       idle_task_status_ = kIdleTaskFailed;
+       CreateNullAndReturnResult();
+@@ -432,6 +456,9 @@
+ 
+   // Continue encoding from the last completed row
+   for (int y = num_rows_completed_; y < src_data_.height(); ++y) {
++    if (lds_noise_) {
++      lds_noise_->Fill(y + 1);
++    }
+     if (!encoder_->encodeRows(1)) {
+       idle_task_status_ = kIdleTaskFailed;
+       CreateNullAndReturnResult();
+@@ -504,8 +531,12 @@
+     sk_sp<SkImage> skia_image,
+     std::unique_ptr<ImageDataBuffer> data_buffer,
+     ImageEncodingMimeType mime_type,
+-    double quality) {
++    double quality,
++    std::unique_ptr<LdsNoiseRowSource> lds_noise) {
+   DCHECK(!IsMainThread());
++  if (lds_noise) {
++    lds_noise->Fill(lds_noise->src.height());
++  }
+   Vector<unsigned char> encoded_image;
+   if (!EncodeImage(std::move(data_buffer), mime_type, quality,
+                    &encoded_image)) {
+--- a/third_party/blink/renderer/platform/graphics/exported_canvas_resource.h
++++ b/third_party/blink/renderer/platform/graphics/exported_canvas_resource.h
+@@ -39,8 +39,14 @@
+     return GetResourceForTesting()->GetSharedImage();
+   }
+ 
++  // Local Device Studio (lds_farbling.h): whether a WebGL context produced the frame, so that a
++  // transferControlToOffscreen() placeholder exports it with the rule its OffscreenCanvas uses.
++  void LdsSetWebGL(bool webgl) { lds_webgl_ = webgl; }
++  bool LdsWebGL() const { return lds_webgl_; }
++
+  private:
+   scoped_refptr<CanvasResource> resource_;
++  bool lds_webgl_ = false;
+ };
+ 
+ }  // namespace blink
+--- a/third_party/blink/renderer/core/offscreencanvas/offscreen_canvas.cc
++++ b/third_party/blink/renderer/core/offscreencanvas/offscreen_canvas.cc
+@@ -578,6 +578,7 @@
+     auto* async_creator = MakeGarbageCollected<CanvasAsyncBlobCreator>(
+         image_bitmap, options, function_type, start_time, execution_context,
+         resolver);
++    async_creator->LdsAddNoise(IsWebGL());  // Local Device Studio: lds_farbling.h
+     async_creator->ScheduleAsyncBlobCreation(options->quality());
+     return resolver->Promise();
+   }
+@@ -797,6 +798,7 @@
+     return false;
+   }
+   exported_resource->SetOriginClean(OriginClean());
++  exported_resource->LdsSetWebGL(IsWebGL());  // Local Device Studio: lds_farbling.h
+   current_frame_damage_rect_.Intersect(gfx::Rect(Size()));
+ 
+   // We can't submit empty CompositorFrames, but contexts not always obeys it
+--- a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
++++ b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
+@@ -77,6 +77,8 @@
+ #include "third_party/blink/renderer/bindings/core/v8/v8_union_htmlcanvaselement_offscreencanvas.h"
+ #include "third_party/blink/renderer/bindings/modules/v8/v8_webgl_copy_element_image_config.h"
+ #include "third_party/blink/renderer/bindings/modules/v8/webgl_any.h"
++#include "base/containers/heap_array.h"  // Local Device Studio
++#include "third_party/blink/renderer/core/canvas_interventions/lds_farbling.h"
+ #include "third_party/blink/renderer/core/execution_context/execution_context.h"
+ #include "third_party/blink/renderer/core/frame/local_dom_window.h"
+ #include "third_party/blink/renderer/core/frame/local_frame.h"
+@@ -5538,7 +5540,107 @@
+     if (!binder.Succeeded()) {
+       return;
+     }
+-    ContextGL()->ReadPixels(x, y, width, height, format, type, data);
++    // Local Device Studio: in the "profile" noise mode, RGBA8 reads of the default framebuffer
++    // get the WebGL pixel rule (lds_farbling.h), decided over the whole drawing buffer: in place
++    // when the read covers it, otherwise from reads 1 pixel larger on every side (clipped to the
++    // drawing buffer) instead of the requested one, so a read of any part agrees with a read of
++    // the whole and with toDataURL(). Destination pixels outside the drawing buffer, and row
++    // padding, stay as they are. Pack parameters the client rejects and a read buffer of NONE
++    // (which fails, or with antialiasing reads the resolved buffer) are left to the original call.
++    // A SharedArrayBuffer destination, which a worker can read during the call, only ever
++    // receives final values: the rule is applied in the context's own buffer, then copied.
++    const gfx::Size size = GetDrawingBuffer()->Size();
++    auto clip = [](int64_t v, int limit) {
++      return static_cast<int>(std::clamp<int64_t>(v, 0, limit));
++    };
++    const int from_x = clip(x, size.width()), to_x = clip(x + int64_t{width}, size.width()),
++              from_y = clip(y, size.height()), to_y = clip(y + int64_t{height}, size.height());
++    const WebGLImageConversion::PixelStoreParams pack = GetPackPixelStoreParams();
++    const bool noise = !framebuffer && format == GL_RGBA && type == GL_UNSIGNED_BYTE &&
++                       read_buffer_of_default_framebuffer_ != GL_NONE &&
++                       pack.skip_pixels + width <= (pack.row_length > 0 ? pack.row_length : width) &&
++                       from_x < to_x && from_y < to_y && LdsFarblingKey();
++    const bool shared = pixels->IsShared();
++    const bool whole = !shared && from_x == 0 && from_y == 0 && to_x == size.width() &&
++                       to_y == size.height();
++    if (!noise || whole) {
++      ContextGL()->ReadPixels(x, y, width, height, format, type, data);
++    }
++    if (!noise) {
++      return;
++    }
++    // The destination's layout follows the pack state, as for the original call.
++    const size_t row_bytes =
++        (size_t{4} * (pack.row_length > 0 ? pack.row_length : width) + pack.alignment - 1) /
++        pack.alignment * pack.alignment;
++    base::span<uint8_t> dest = pixels->ByteSpanMaybeShared().subspan(
++        static_cast<size_t>(offset_in_bytes.ValueOrDie()) + pack.skip_rows * row_bytes +
++        size_t{4} * pack.skip_pixels);
++    // Where pixel (from_x, from_y) is, and the bytes up to the end of pixel (to_x - 1, to_y - 1).
++    const size_t first = static_cast<size_t>(from_y - int64_t{y}) * row_bytes +
++                         static_cast<size_t>(from_x - int64_t{x}) * 4;
++    const size_t extent = (to_y - from_y - 1) * row_bytes + size_t{4} * (to_x - from_x);
++    base::span<uint8_t> inside = dest.subspan(first, extent);
++    const uint64_t key = *LdsFarblingKey();
++    if (whole) {
++      if (ContextGL()->GetGraphicsResetStatusKHR() == GL_NO_ERROR) {
++        LdsNoiseRows(LdsNoiseRule::kWebGL, key, inside, inside, row_bytes, to_x, to_y,
++                     /*bgra=*/false, 0, to_y);
++      }
++      return;
++    }
++    // Columns from_x..to_x - 1 of rows from_y..to_y - 1 go to the page, read with 1 more pixel on
++    // every side (clipped to the drawing buffer): every pixel LdsNoiseRect reads. The rows are read
++    // in strips through a buffer the context keeps, at most 4 MiB (as large as the largest strip),
++    // so that repeated reads do not pay for fresh pages; each strip reads 1 row more above and
++    // below than it writes, so the result is that of one read. The buffer is all zero between
++    // reads: LdsNoiseRect clears each row after its last read, while it is still in cache, and the
++    // other paths below clear what they used. shortcut: so a read that fails without losing the
++    // context (out of memory) gives zeros where device mode leaves the page's bytes, never an
++    // earlier read's pixels; check the read's result if that ever matters.
++    const int x0 = clip(x - int64_t{1}, size.width()),
++              w = clip(x + int64_t{width} + 1, size.width()) - x0;
++    const size_t stride = size_t{4} * w, run = size_t{4} * (to_x - from_x);
++    const int strip = static_cast<int>(std::max<size_t>((size_t{4} << 20) / stride, 3)) - 2;
++    const size_t kept = stride * (std::min(to_y - from_y, strip) + 2);
++    if (lds_noise_area_.size() < kept) {
++      lds_noise_area_ = base::HeapArray<uint8_t>::WithSize(kept);
++    }
++    ContextGL()->PixelStorei(GL_PACK_ALIGNMENT, 4);
++    if (IsWebGL2()) {
++      ContextGL()->PixelStorei(GL_PACK_ROW_LENGTH, 0);
++      ContextGL()->PixelStorei(GL_PACK_SKIP_PIXELS, 0);
++      ContextGL()->PixelStorei(GL_PACK_SKIP_ROWS, 0);
++    }
++    for (int sy = from_y; sy < to_y; sy += strip) {
++      const int ey = std::min(sy + strip, to_y), ay = std::max(sy - 1, 0),
++                ah = std::min(ey + 1, size.height()) - ay;
++      const base::span<uint8_t> area = lds_noise_area_.first(stride * ah);
++      ContextGL()->ReadPixels(x0, ay, w, ah, GL_RGBA, GL_UNSIGNED_BYTE, area.data());
++      if (ContextGL()->GetGraphicsResetStatusKHR() != GL_NO_ERROR) {
++        std::ranges::fill(area, 0);
++        break;
++      }
++      const base::span<uint8_t> out = inside.subspan((sy - from_y) * row_bytes);
++      if (!shared) {
++        LdsNoiseRect(LdsNoiseRule::kWebGL, key, area, stride, w, ah, /*bgra=*/false,
++                     from_x - x0, to_x - x0, sy - ay, ey - ay, out, row_bytes, /*clear=*/area);
++        continue;
++      }
++      const base::span<uint8_t> rect = area.subspan((sy - ay) * stride + size_t{4} * (from_x - x0));
++      LdsNoiseRect(LdsNoiseRule::kWebGL, key, area, stride, w, ah, /*bgra=*/false, from_x - x0,
++                   to_x - x0, sy - ay, ey - ay, rect, stride);  // in place
++      for (int row = 0; row < ey - sy; ++row) {
++        out.subspan(row * row_bytes, run).copy_from(rect.subspan(row * stride, run));
++      }
++      std::ranges::fill(area, 0);
++    }
++    ContextGL()->PixelStorei(GL_PACK_ALIGNMENT, pack.alignment);
++    if (IsWebGL2()) {
++      ContextGL()->PixelStorei(GL_PACK_ROW_LENGTH, pack.row_length);
++      ContextGL()->PixelStorei(GL_PACK_SKIP_PIXELS, pack.skip_pixels);
++      ContextGL()->PixelStorei(GL_PACK_SKIP_ROWS, pack.skip_rows);
++    }
+   }
+ }
+ 
+--- a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.h
++++ b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.h
+@@ -32,6 +32,7 @@
+ 
+ #include "base/byte_size.h"
+ #include "base/check_op.h"
++#include "base/containers/heap_array.h"
+ #include "base/memory/raw_ptr_exclusion.h"
+ #include "base/memory/scoped_refptr.h"
+ #include "base/numerics/checked_math.h"
+@@ -938,6 +939,9 @@
+   bool draw_buffers_supported_;
+ 
+   GLenum read_buffer_of_default_framebuffer_;
++  // Local Device Studio: what a partial readPixels reads in the "profile" noise mode (at most
++  // 4 MiB at a time).
++  base::HeapArray<uint8_t> lds_noise_area_;
+ 
+   GLint pack_alignment_ = 4;
+   GLint unpack_alignment_ = 4;
+--- a/third_party/blink/renderer/modules/webaudio/offline_audio_context.cc
++++ b/third_party/blink/renderer/modules/webaudio/offline_audio_context.cc
+@@ -35,6 +35,7 @@
+ #include "third_party/blink/renderer/bindings/core/v8/script_promise_resolver.h"
+ #include "third_party/blink/renderer/bindings/modules/v8/v8_offline_audio_context_options.h"
+ #include "third_party/blink/renderer/bindings/modules/v8/v8_union_audiocontextrendersizecategory_unsignedlong.h"
++#include "third_party/blink/renderer/core/canvas_interventions/lds_farbling.h"
+ #include "third_party/blink/renderer/core/dom/dom_exception.h"
+ #include "third_party/blink/renderer/core/execution_context/execution_context.h"
+ #include "third_party/blink/renderer/core/frame/local_dom_window.h"
+@@ -577,6 +578,10 @@
+   Member<AudioBuffer> rendered_buffer = pending_render_targets_.front();
+ 
+   CHECK(rendered_buffer);
++  // Local Device Studio: the "profile" noise mode's audio rule (lds_farbling.h) on the result.
++  for (unsigned i = 0; i < rendered_buffer->numberOfChannels(); ++i) {
++    LdsNoiseAudio(rendered_buffer->getChannelData(i)->AsSpan());
++  }
+   // Keep the target queued across `Resolve()` so synchronous thenable getters
+   // can enqueue more chunks without starting a duplicate render.
+   resolver->Resolve(rendered_buffer.Get());
+--- a/third_party/blink/renderer/modules/webaudio/realtime_analyser.h
++++ b/third_party/blink/renderer/modules/webaudio/realtime_analyser.h
+@@ -70,8 +70,10 @@
+   void GetFloatTimeDomainData(DOMFloat32Array*);
+   void GetByteTimeDomainData(DOMUint8Array*);
+ 
+-  // The audio thread writes input data here.
+-  void WriteInput(AudioBus*, uint32_t frames_to_process);
++  // The audio thread writes input data here. Local Device Studio: `lds_noise` (offline
++  // contexts) applies the "profile" noise mode's audio rule to it first (lds_farbling.h), so
++  // every getter returns data derived from the same samples as the rendered result.
++  void WriteInput(AudioBus*, uint32_t frames_to_process, bool lds_noise = false);
+ 
+   // Allocates internal audio buffers. Returns true on success or false
+   // if memory allocation failed.
+--- a/third_party/blink/renderer/modules/webaudio/realtime_analyser.cc
++++ b/third_party/blink/renderer/modules/webaudio/realtime_analyser.cc
+@@ -33,6 +33,7 @@
+ 
+ #include "base/compiler_specific.h"
+ #include "media/base/audio_bus.h"
++#include "third_party/blink/renderer/core/canvas_interventions/lds_farbling.h"
+ #include "third_party/blink/renderer/platform/audio/audio_bus.h"
+ #include "third_party/blink/renderer/platform/audio/audio_utilities.h"
+ #include "third_party/blink/renderer/platform/audio/vector_math.h"
+@@ -230,7 +231,9 @@
+   }
+ }
+ 
+-void RealtimeAnalyser::WriteInput(AudioBus* bus, uint32_t frames_to_process) {
++void RealtimeAnalyser::WriteInput(AudioBus* bus,
++                                  uint32_t frames_to_process,
++                                  bool lds_noise) {
+   DCHECK(bus);
+   DCHECK_GT(bus->NumberOfChannels(), 0u);
+   DCHECK_GE(bus->Channel(0)->length(), frames_to_process);
+@@ -244,6 +247,9 @@
+   // Then save the result in the m_inputBuffer at the appropriate place.
+   down_mix_bus_->Zero();
+   down_mix_bus_->SumFrom(*bus);
++  if (lds_noise) {
++    LdsNoiseAudio(down_mix_bus_->Channel(0)->MutableSpan().first(frames_to_process));
++  }
+ 
+   base::span<const float> src =
+       down_mix_bus_->Channel(0)->Span().first(frames_to_process);
+--- a/third_party/blink/renderer/modules/webaudio/analyser_handler.cc
++++ b/third_party/blink/renderer/modules/webaudio/analyser_handler.cc
+@@ -64,7 +64,8 @@
+   // Give the analyser the audio which is passing through this
+   // AudioNode.  This must always be done so that the state of the
+   // Analyser reflects the current input.
+-  analyser_.WriteInput(input_bus.get(), frames_to_process);
++  analyser_.WriteInput(input_bus.get(), frames_to_process,
++                       /*lds_noise=*/!Context()->HasRealtimeConstraint());
+ 
+   // Subsequent steps require `output_bus` to be valid.
+   if (!output_bus) {
+--- a/third_party/blink/renderer/modules/webaudio/script_processor_node.cc
++++ b/third_party/blink/renderer/modules/webaudio/script_processor_node.cc
+@@ -33,6 +33,7 @@
+ #include "third_party/blink/public/platform/platform.h"
+ #include "third_party/blink/public/platform/task_type.h"
+ #include "third_party/blink/renderer/bindings/core/v8/active_script_wrappable_creation_key.h"
++#include "third_party/blink/renderer/core/canvas_interventions/lds_farbling.h"
+ #include "third_party/blink/renderer/core/execution_context/execution_context.h"
+ #include "third_party/blink/renderer/core/frame/local_dom_window.h"
+ #include "third_party/blink/renderer/core/inspector/console_message.h"
+@@ -308,6 +309,10 @@
+           channel < backing_input_buffer->numberOfChannels(); ++channel) {
+         external_input_buffer_->getChannelData(channel)->AsSpan().copy_from(
+             backing_input_buffer->getChannelData(channel)->AsSpan());
++        // Local Device Studio: the "profile" noise mode's audio rule (lds_farbling.h).
++        if (!context()->HasRealtimeConstraint()) {
++          LdsNoiseAudio(external_input_buffer_->getChannelData(channel)->AsSpan());
++        }
+       }
+     }
+   }
+--- a/third_party/blink/renderer/modules/webaudio/audio_worklet_handler.h
++++ b/third_party/blink/renderer/modules/webaudio/audio_worklet_handler.h
+@@ -82,6 +82,8 @@
+ 
+   // MUST be set/used by render thread.
+   CrossThreadPersistent<AudioWorkletProcessor> processor_;
++  // Local Device Studio: an offline context's processor gets noised inputs (lds_farbling.h).
++  const bool lds_noise_;
+ 
+   // Keeps the reference of AudioBus objects from AudioNodeInput and
+   // AudioNodeOutput in order to pass them to AudioWorkletProcessor.
+--- a/third_party/blink/renderer/modules/webaudio/audio_worklet_handler.cc
++++ b/third_party/blink/renderer/modules/webaudio/audio_worklet_handler.cc
+@@ -49,6 +49,7 @@
+     const AudioWorkletNodeOptions* options)
+     : AudioHandler(NodeType::kNodeTypeAudioWorklet, node, sample_rate),
+       name_(name),
++      lds_noise_(!node.context()->HasRealtimeConstraint()),
+       param_handler_map_(param_handler_map) {
+   DCHECK(IsMainThread());
+ 
+@@ -274,6 +275,7 @@
+ 
+   if (result.has_value()) {
+     processor_ = result.value();
++    processor_->SetLdsNoise(lds_noise_);
+   } else {
+     // The invocation of the user-supplied constructor failed; see
+     // `AudioWorkletGlobalScope::CreateProcessor()` for the failure modes. That
+--- a/third_party/blink/renderer/modules/webaudio/audio_worklet_processor.h
++++ b/third_party/blink/renderer/modules/webaudio/audio_worklet_processor.h
+@@ -59,6 +59,10 @@
+                Vector<scoped_refptr<AudioBus>>& outputs,
+                const HashMap<String, base::span<const float>>& param_value_map);
+ 
++  // Local Device Studio: when set, the inputs process() reads get the "profile" noise mode's
++  // audio rule (lds_farbling.h).
++  void SetLdsNoise(bool on) { lds_noise_ = on; }
++
+   const String& Name() const { return name_; }
+   const std::optional<AudioWorkletProcessorErrorDetails>& error_details()
+       const {
+@@ -69,6 +73,7 @@
+   void SetErrorDetails(AudioWorkletProcessorErrorDetails error_details);
+ 
+   Member<AudioWorkletGlobalScope> global_scope_;
++  bool lds_noise_ = false;
+   Member<MessagePort> processor_port_;
+   Member<V8BlinkAudioWorkletProcessCallback> cached_process_callback_;
+ 
+--- a/third_party/blink/renderer/modules/webaudio/audio_worklet_processor.cc
++++ b/third_party/blink/renderer/modules/webaudio/audio_worklet_processor.cc
+@@ -12,6 +12,7 @@
+ #include "third_party/blink/renderer/bindings/core/v8/v8_microtasks_scope.h"
+ #include "third_party/blink/renderer/bindings/core/v8/worker_or_worklet_script_controller.h"
+ #include "third_party/blink/renderer/bindings/modules/v8/v8_blink_audio_worklet_process_callback.h"
++#include "third_party/blink/renderer/core/canvas_interventions/lds_farbling.h"
+ #include "third_party/blink/renderer/core/messaging/message_port.h"
+ #include "third_party/blink/renderer/core/typed_arrays/array_buffer/array_buffer_contents.h"
+ #include "third_party/blink/renderer/core/workers/worker_global_scope.h"
+@@ -206,7 +207,8 @@
+ // be identical.
+ void CopyPortToArrayBuffers(v8::Isolate* isolate,
+                             const Vector<scoped_refptr<AudioBus>>& audio_port,
+-                            BackingArrayBuffers& array_buffers) {
++                            BackingArrayBuffers& array_buffers,
++                            bool lds_noise = false) {
+   DCHECK_EQ(audio_port.size(), array_buffers.size());
+ 
+   for (uint32_t bus_index = 0; bus_index < audio_port.size(); ++bus_index) {
+@@ -220,10 +222,14 @@
+                                .Get(isolate)
+                                ->GetBackingStore();
+       DCHECK_EQ(backing_store->ByteLength(), bus_length * sizeof(float));
+-      base::subtle::reinterpret_span<float>(
+-          ArrayBufferContents(std::move(backing_store)).ByteSpan())
+-          .first(bus_length)
+-          .copy_from(audio_bus->Channel(channel_index)->Span());
++      base::span<float> data =
++          base::subtle::reinterpret_span<float>(
++              ArrayBufferContents(std::move(backing_store)).ByteSpan())
++              .first(bus_length);
++      data.copy_from(audio_bus->Channel(channel_index)->Span());
++      if (lds_noise) {  // Local Device Studio: lds_farbling.h
++        LdsNoiseAudio(data);
++      }
+     }
+   }
+ }
+@@ -481,7 +487,7 @@
+   DCHECK_EQ(input_array_buffers_.size(), inputs.size());
+ 
+   // Copies `inputs` to the internal `input_array_buffers_`.
+-  CopyPortToArrayBuffers(isolate, inputs, input_array_buffers_);
++  CopyPortToArrayBuffers(isolate, inputs, input_array_buffers_, lds_noise_);
+ 
+   // 2nd JS arg `outputs_`. Compare `outputs` and `outputs_`. Then allocates the
+   // data container if necessary.
+--- /dev/null
++++ b/third_party/blink/renderer/core/canvas_interventions/lds_noise.h
+@@ -0,0 +1,895 @@
++// Local Device Studio (see native/chromium in LDS): the pixel and audio rules of the "profile"
++// noise mode, with no Blink types, so that lds_unittests tests them (lds_farbling.h is the glue).
++// --lds-farbling-seed=<32 lowercase hex> is the seed stored in the profile; without it nothing here
++// is called. The key K = U64LE(HMAC-SHA256(seed, "lds-noise/profile/v1")[0..8)) has no origin,
++// site, frame, worker, time or process input, so every page, frame and worker of a profile gets
++// the same values on every site, reload and launch.
++//  - Pixel rule (exports, WebGL default-framebuffer RGBA8 readPixels, VideoFrame(canvas).copyTo):
++//    bit 0 of the colour channels that vary around a few gated opaque pixels is set to a keyed
++//    bit. Gate, channels and key are read from the pixel's and its neighbours' alpha == 255 and
++//    value >> 1 only, which the change never alters: the result does not depend on position or
++//    read area, applying it again changes nothing, and it can run in place, row by row.
++//  - Translucent rule (unpremultiplied exports only): a pixel with 0 < alpha < 255 whose
++//    4-neighbours all differ from it in alpha and value >> 1 gets a keyed bit in bit 0 of each
++//    colour channel where that keeps its premultiplied value (within 0.4 of it, so that any
++//    premultiplication rounding within 0.6 of exact keeps it): drawn or composited, the export is
++//    the device's, so an export drawn into a canvas exports the same again.
++//  - 16-bit rule: the pixel rule on the R16G16B16A16 samples of a float16 canvas's PNG export.
++//  - Audio (OfflineAudioContext data): the low 8 mantissa bits of a sample are replaced by a
++//    hash of its other mantissa bits; sign and exponent are kept.
++// The reference model is tests/support/lds_noise_model.py in LDS.
++
++#ifdef UNSAFE_BUFFERS_BUILD
++// The row loops index rows of a bitmap whose bounds the entry points check once (CHECK).
++#pragma allow_unsafe_buffers
++#endif
++
++#ifndef THIRD_PARTY_BLINK_RENDERER_CORE_CANVAS_INTERVENTIONS_LDS_NOISE_H_
++#define THIRD_PARTY_BLINK_RENDERER_CORE_CANVAS_INTERVENTIONS_LDS_NOISE_H_
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <bit>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++#include "base/check.h"
++#include "base/command_line.h"
++#include "base/containers/span.h"
++#include "base/logging.h"
++#include "base/numerics/byte_conversions.h"
++#include "base/numerics/checked_math.h"
++#include "base/strings/string_number_conversions.h"
++#include "build/build_config.h"
++#include "crypto/hmac.h"
++#include "third_party/skia/include/core/SkBitmap.h"
++#include "third_party/skia/include/core/SkImage.h"
++#include "third_party/skia/include/core/SkImageInfo.h"
++#include "third_party/skia/include/core/SkPixmap.h"
++
++#if defined(ARCH_CPU_X86_64)
++#include <cpuid.h>
++
++#include "base/cpu.h"
++#endif
++
++namespace blink {
++
++inline uint64_t LdsFarblingMix(uint64_t z) {  // SplitMix64
++  z += 0x9e3779b97f4a7c15u;
++  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9u;
++  z = (z ^ (z >> 27)) * 0x94d049bb133111ebu;
++  return z ^ (z >> 31);
++}
++
++// K for a seed of 32 lowercase hex characters, or nullopt.
++inline std::optional<uint64_t> LdsFarblingKeyFor(std::string_view hex) {
++  std::array<uint8_t, 16> seed;
++  if (hex.size() != 32 || !std::ranges::all_of(hex, [](char c) {
++        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
++      }) || !base::HexStringToSpan(hex, seed)) {
++    return std::nullopt;
++  }
++  const std::array<uint8_t, 32> mac = crypto::hmac::SignSha256(
++      seed, base::as_byte_span(std::string_view("lds-noise/profile/v1")));
++  return base::U64FromLittleEndian(base::span<const uint8_t, 32>(mac).first<8>());
++}
++
++// K, or nullopt in "device" mode. Computed once per process; read-only afterwards, so any thread
++// may call it. A malformed seed never gets here: the browser does not start with one (patch 0014).
++inline std::optional<uint64_t> LdsFarblingKey() {
++  static const std::optional<uint64_t> key = []() -> std::optional<uint64_t> {
++    if (!base::CommandLine::InitializedForCurrentProcess() ||
++        !base::CommandLine::ForCurrentProcess()->HasSwitch("lds-farbling-seed")) {
++      return std::nullopt;
++    }
++    std::optional<uint64_t> k = LdsFarblingKeyFor(
++        base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII("lds-farbling-seed"));
++    LOG_IF(ERROR, !k) << "--lds-farbling-seed ignored: not 32 lowercase hex characters";
++    return k;
++  }();
++  return key;
++}
++
++inline uint64_t LdsNoisePixelKey(uint64_t key) {
++  return LdsFarblingMix(key ^ 0x706978656c730000u);  // "pixels"
++}
++
++inline uint64_t LdsNoiseAudioKey(uint64_t key) {
++  return LdsFarblingMix(key ^ 0x617564696f000000u);  // "audio"
++}
++
++// An export whose noise could not be applied (a bitmap that could not be allocated or read) fails
++// as a stock export does when it runs out of memory ("data:,", a null blob, a rejected promise)
++// instead of carrying the exact pixels. Each one is logged with the count in this process, which
++// is returned.
++inline int LdsNoiseExportFailed(std::string_view what) {
++  static std::atomic<int> failures{0};
++  const int n = ++failures;
++  LOG(ERROR) << "LDS: profile noise: " << what << " failed, no memory for the noise; " << n
++             << (n == 1 ? " export" : " exports") << " failed so in this process";
++  return n;
++}
++
++// The instruction set the pixel loops use: 2 with AVX-512 (F, BW, DQ, VL), 1 with AVX2, else 0.
++inline int LdsNoiseIsa() {
++#if defined(ARCH_CPU_X86_64)
++  static const int isa = [] {
++    const base::CPU& cpu = base::CPU::GetInstanceNoAllocation();
++    // base::CPU checks that the OS saves the AVX-512 state, but does not report DQ and VL.
++    unsigned eax, ebx = 0, ecx, edx;
++    const bool dq_vl =
++        __get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx) && (ebx >> 17 & 1) && (ebx >> 31 & 1);
++    return cpu.has_avx512_f() && cpu.has_avx512_bw() && dq_vl ? 2 : cpu.has_avx2() ? 1 : 0;
++  }();
++  return isa;
++#else
++  return 0;
++#endif
++}
++
++enum class LdsNoiseRule {
++  k2D,     // 2D canvases: the pixel lies between its left/right or up/down neighbours; 1 in 32
++  kWebGL,  // WebGL: every opaque 8-neighbour differs (none of a flat primitive); 1 in 8
++};
++
++// Whether a bitmap of w x h pixels of `bytes_per_pixel`, `stride` bytes apart, fits in `size`.
++inline bool LdsNoiseFits(size_t size, size_t stride, int w, int h, size_t bytes_per_pixel = 4) {
++  if (w <= 0 || h <= 0) {
++    return false;
++  }
++  base::CheckedNumeric<size_t> row = bytes_per_pixel;
++  row *= static_cast<size_t>(w);
++  base::CheckedNumeric<size_t> need = stride;
++  need *= static_cast<size_t>(h - 1);
++  need += row;
++  return row.IsValid() && stride >= row.ValueOrDie() && need.IsValid() &&
++         need.ValueOrDie() <= size;
++}
++
++// The row loops of LdsNoiseRect: straight loops over one row that the compiler vectorizes, also
++// built for AVX2 and AVX-512 and chosen at run time (the hash's 64-bit multiplies are much faster
++// there).
++namespace lds_noise {
++
++// The per-pixel lambdas must be inlined into the loops for those to be vectorized.
++#define LDS_INLINE __attribute__((always_inline))
++
++// The builtin, unlike a fortified memcpy, leaves the row loops vectorizable.
++[[clang::always_inline]] inline uint32_t Load(const uint8_t* q) {
++  uint32_t v;
++  __builtin_memcpy(&v, q, 4);
++  return v;
++}
++
++[[clang::always_inline]] inline void Store(uint8_t* q, uint32_t v) {
++  __builtin_memcpy(q, &v, 4);
++}
++
++// Alpha (the high byte, in RGBA and BGRA alike) and every colour >> 1: pixels with equal keys are
++// the same to the rule, and an opaque key never equals the key of a non-opaque pixel or of 0.
++constexpr uint32_t kSame = 0xFFFEFEFEu;
++
++[[clang::always_inline]] inline uint32_t Opaque(uint32_t v) {
++  return v >> 24 == 255;
++}
++
++// A pixel's code; `r` and `b` are the byte offsets of red and blue.
++[[clang::always_inline]] inline uint64_t Code(uint32_t v, int r, int b) {
++  return Opaque(v) ? (v >> (8 * r + 1) & 0x7F) | (v >> 9 & 0x7F) << 7 |
++                         uint64_t{v >> (8 * b + 1) & 0x7F} << 14
++                   : 0x400000;
++}
++
++// 0x01 in each colour byte of `v` that is not 0.
++[[clang::always_inline]] inline uint32_t NonZeroBytes(uint32_t v) {
++  return (((v & 0x7F7F7F7Fu) + 0x7F7F7F7Fu) | v) >> 7 & 0x00010101u;
++}
++
++// 0x80 in each byte where a >= b, for bytes below 0x80.
++[[clang::always_inline]] inline uint32_t AtLeast(uint32_t a, uint32_t b) {
++  return ((a | 0x80808080u) - b) & 0x80808080u;
++}
++
++// gate[x] = 1 when pixel x of `row` passes the rule's gate, and lsb[x] = 0x01 in the bytes of the
++// channels that would get the bit (CH); the number of gated pixels. `up` and `down` are all zero
++// outside the bitmap, like the missing neighbours at the ends.
++template <LdsNoiseRule kRule>
++[[clang::always_inline]] inline int GateRow(const uint8_t* __restrict up,
++                                           const uint8_t* __restrict row,
++                                           const uint8_t* __restrict down, int w,
++                                           uint8_t* __restrict gate, uint32_t* __restrict lsb) {
++  auto key = [](const uint8_t* p, int x) LDS_INLINE { return Load(p + 4 * x) & kSame; };
++  auto decide = [](int x, uint32_t c, uint32_t l, uint32_t r, uint32_t u, uint32_t d,
++                   uint32_t ul, uint32_t ur, uint32_t dl, uint32_t dr, uint8_t* gate,
++                   uint32_t* lsb) LDS_INLINE {
++    // Opaque, and no 4-neighbour with an equal key ("common").
++    uint32_t g = Opaque(c) & (c != l) & (c != r) & (c != u) & (c != d), channels;
++    if constexpr (kRule == LdsNoiseRule::kWebGL) {
++      // No equal diagonal neighbour either, some opaque 8-neighbour, and CH where opaque
++      // neighbours differ.
++      g &= (c != ul) & (c != ur) & (c != dl) & (c != dr) &
++           (Opaque(l) | Opaque(r) | Opaque(u) | Opaque(d) | Opaque(ul) | Opaque(ur) |
++            Opaque(dl) | Opaque(dr));
++      uint32_t differ = 0;
++      for (uint32_t q : {l, r, u, d, ul, ur, dl, dr}) {
++        differ |= Opaque(q) ? q ^ c : 0;
++      }
++      channels = NonZeroBytes(differ & 0x00FEFEFEu);
++    } else {
++      // Between an opaque pair of neighbours on some axis; CH where a passing pair differs.
++      auto m = [](uint32_t v) LDS_INLINE { return v >> 1 & 0x007F7F7Fu; };
++      auto between = [&](uint32_t q1, uint32_t q2) LDS_INLINE -> uint32_t {
++        const uint32_t p = m(c), a = m(q1), b = m(q2);
++        const uint32_t in = (AtLeast(p, a) & AtLeast(b, p)) | (AtLeast(p, b) & AtLeast(a, p));
++        return Opaque(q1) & Opaque(q2) & ((in & 0x00808080u) == 0x00808080u);
++      };
++      const uint32_t across = between(l, r), along = between(u, d);
++      g &= across | along;
++      channels = (across ? NonZeroBytes(m(l) ^ m(r)) : 0) | (along ? NonZeroBytes(m(u) ^ m(d)) : 0);
++    }
++    gate[x] = static_cast<uint8_t>(g);
++    lsb[x] = g ? channels : 0;
++    return g;
++  };
++  if (w == 1) {
++    return decide(0, key(row, 0), 0, 0, key(up, 0), key(down, 0), 0, 0, 0, 0, gate, lsb);
++  }
++  int n = decide(0, key(row, 0), 0, key(row, 1), key(up, 0), key(down, 0), 0, key(up, 1), 0,
++                 key(down, 1), gate, lsb) +
++          decide(w - 1, key(row, w - 1), key(row, w - 2), 0, key(up, w - 1), key(down, w - 1),
++                 key(up, w - 2), 0, key(down, w - 2), 0, gate, lsb);
++  for (int x = 1; x < w - 1; ++x) {
++    n += decide(x, key(row, x), key(row, x - 1), key(row, x + 1), key(up, x), key(down, x),
++                key(up, x - 1), key(up, x + 1), key(down, x - 1), key(down, x + 1), gate, lsb);
++  }
++  return n;
++}
++
++// need[x] = 1 when a gated pixel of rows y-1..y+1 reads the term of pixel x of row y; the number
++// of them.
++[[clang::always_inline]] inline int NeedRow(const uint8_t* __restrict above,
++                                           const uint8_t* __restrict same,
++                                           const uint8_t* __restrict below, int w,
++                                           uint8_t* __restrict need) {
++  int n = 0;
++  for (int x = 0; x < w; ++x) {
++    const uint8_t v = above[x] | below[x] | same[x - 1] | same[x + 1];
++    need[x] = v;
++    n += v;
++  }
++  return n;
++}
++
++// A pixel's term in its 4-neighbours' hashes.
++[[clang::always_inline]] inline uint64_t Term(uint32_t v, int r, int b) {
++  return LdsFarblingMix(Code(v, r, b) | 1 << 23);
++}
++
++// h for pixel v with the terms of its 4-neighbours.
++[[clang::always_inline]] inline uint64_t Hash(uint32_t v, int r, int b, uint64_t key_px,
++                                              uint64_t terms) {
++  return LdsFarblingMix(key_px ^ LdsFarblingMix(Code(v, r, b)) ^ terms);
++}
++
++// Pixel o with the bit of hash h set in the lsb channels when the hash selects it.
++[[clang::always_inline]] inline uint32_t Apply(uint32_t o, uint64_t h, uint64_t select,
++                                               uint32_t lsb) {
++  lsb = h >> 8 & select ? 0 : lsb;
++  return (o & ~lsb) | (h >> 2 & 1 ? lsb : 0);
++}
++
++// terms[x + 1] = Term of pixel x, for the whole row.
++template <bool kVector>
++[[clang::always_inline]] inline void TermRow(const uint8_t* __restrict row, int w, int r, int b,
++                                            uint64_t* __restrict terms) {
++  if constexpr (kVector) {
++    for (int x = 0; x < w; ++x) {
++      terms[x + 1] = Term(Load(row + 4 * x), r, b);
++    }
++  } else {
++    // Without AVX2 the 64-bit multiplies are faster in scalar code.
++#pragma clang loop vectorize(disable)
++    for (int x = 0; x < w; ++x) {
++      terms[x + 1] = Term(Load(row + 4 * x), r, b);
++    }
++  }
++}
++
++// The rule applied to the n pixels x0..x0+n-1 of row y: read from `in`, or from `out` itself when
++// `in` is null, and written to `out`. `lsb`, `up`, `mid` and `down` (the terms of rows y-1..y+1,
++// TermRow's layout) start at x0; lsb is 0 where the gate is not met, and only the terms around
++// gated pixels need to be current.
++template <bool kVector, bool kCopy>
++[[clang::always_inline]] inline void ApplyRow(const uint8_t* __restrict in,
++                                             uint8_t* __restrict out, int n, int r, int b,
++                                             uint64_t key_px, uint64_t select,
++                                             const uint64_t* __restrict up,
++                                             const uint64_t* __restrict mid,
++                                             const uint64_t* __restrict down,
++                                             const uint32_t* __restrict lsb) {
++  auto one = [&](int x) LDS_INLINE {
++    const uint32_t o = Load((kCopy ? in : out) + 4 * x);
++    const uint32_t v = Apply(
++        o, Hash(o, r, b, key_px, mid[x + 2] + mid[x] + down[x + 1] + up[x + 1]), select, lsb[x]);
++    Store(out + 4 * x, v);
++  };
++  if constexpr (kVector) {
++    for (int x = 0; x < n; ++x) {
++      one(x);
++    }
++  } else {
++#pragma clang loop vectorize(disable)
++    for (int x = 0; x < n; ++x) {
++      one(x);
++    }
++  }
++}
++
++// The audio rule (LdsNoiseAudio) on n samples in place, without branches.
++template <bool kVector>
++[[clang::always_inline]] inline void AudioRow(float* __restrict data, size_t n, uint64_t key_au) {
++  auto one = [&](size_t i) LDS_INLINE {
++    uint32_t bits;
++    __builtin_memcpy(&bits, data + i, 4);
++    // A low byte that is not 0 (so the sample is not 0) and an exponent below all ones (finite).
++    const bool change = (bits & 0xFFu) && (bits & 0x7F800000u) != 0x7F800000u;
++    const uint32_t h = static_cast<uint8_t>(LdsFarblingMix(key_au ^ ((bits & 0x7FFFFFu) >> 8)));
++    bits = change ? (bits & ~0xFFu) | h : bits;
++    __builtin_memcpy(data + i, &bits, 4);
++  };
++  if constexpr (kVector) {
++    for (size_t i = 0; i < n; ++i) {
++      one(i);
++    }
++  } else {
++#pragma clang loop vectorize(disable)
++    for (size_t i = 0; i < n; ++i) {
++      one(i);
++    }
++  }
++}
++
++using GateFn = int (*)(const uint8_t*, const uint8_t*, const uint8_t*, int, uint8_t*, uint32_t*);
++struct RowLoops {
++  GateFn gate[2];  // by LdsNoiseRule
++  int (*need)(const uint8_t*, const uint8_t*, const uint8_t*, int, uint8_t*);
++  void (*terms)(const uint8_t*, int, int, int, uint64_t*);
++  // ApplyRow in place (in = nullptr) and from `in`.
++  void (*apply[2])(const uint8_t*, uint8_t*, int, int, int, uint64_t, uint64_t, const uint64_t*,
++                   const uint64_t*, const uint64_t*, const uint32_t*);
++  int dense;  // a row's loops run over all of it when at least 1 in `dense` of its pixels count
++  void (*audio)(float*, size_t, uint64_t);
++};
++
++#define LDS_NOISE_LOOPS(name, attr, vector)                                                     \
++  attr inline int name##Gate2D(const uint8_t* u, const uint8_t* m, const uint8_t* d, int w,    \
++                               uint8_t* g, uint32_t* l) {                                      \
++    return GateRow<LdsNoiseRule::k2D>(u, m, d, w, g, l);                                       \
++  }                                                                                            \
++  attr inline int name##GateWebGL(const uint8_t* u, const uint8_t* m, const uint8_t* d, int w, \
++                                  uint8_t* g, uint32_t* l) {                                   \
++    return GateRow<LdsNoiseRule::kWebGL>(u, m, d, w, g, l);                                    \
++  }                                                                                            \
++  attr inline int name##Need(const uint8_t* u, const uint8_t* m, const uint8_t* d, int w,      \
++                             uint8_t* n) {                                                     \
++    return NeedRow(u, m, d, w, n);                                                             \
++  }                                                                                            \
++  attr inline void name##Terms(const uint8_t* row, int w, int r, int b, uint64_t* t) {         \
++    TermRow<vector>(row, w, r, b, t);                                                          \
++  }                                                                                            \
++  attr inline void name##Apply(const uint8_t* in, uint8_t* out, int w, int r, int b,          \
++                               uint64_t key_px, uint64_t select, const uint64_t* up,           \
++                               const uint64_t* mid, const uint64_t* down, const uint32_t* l) { \
++    ApplyRow<vector, false>(in, out, w, r, b, key_px, select, up, mid, down, l);               \
++  }                                                                                            \
++  attr inline void name##ApplyCopy(const uint8_t* in, uint8_t* out, int w, int r, int b,      \
++                                   uint64_t key_px, uint64_t select, const uint64_t* up,       \
++                                   const uint64_t* mid, const uint64_t* down,                  \
++                                   const uint32_t* l) {                                        \
++    ApplyRow<vector, true>(in, out, w, r, b, key_px, select, up, mid, down, l);                \
++  }                                                                                            \
++  attr inline void name##Audio(float* data, size_t n, uint64_t key_au) {                       \
++    AudioRow<vector>(data, n, key_au);                                                         \
++  }
++LDS_NOISE_LOOPS(Baseline, , false)
++#if defined(ARCH_CPU_X86_64)
++LDS_NOISE_LOOPS(Avx2, __attribute__((target("avx2"))), true)
++LDS_NOISE_LOOPS(Avx512, __attribute__((target("avx512f,avx512bw,avx512dq,avx512vl"))), true)
++#endif
++#undef LDS_NOISE_LOOPS
++
++// The loops of instruction set `isa` (LdsNoiseIsa's numbers); the CPU must have it.
++inline RowLoops LoopsFor(int isa) {
++  switch (isa) {
++#if defined(ARCH_CPU_X86_64)
++    case 2:
++      return RowLoops{{Avx512Gate2D, Avx512GateWebGL}, Avx512Need, Avx512Terms,
++                      {Avx512Apply, Avx512ApplyCopy}, 16, Avx512Audio};
++    case 1:
++      return RowLoops{{Avx2Gate2D, Avx2GateWebGL}, Avx2Need, Avx2Terms,
++                      {Avx2Apply, Avx2ApplyCopy}, 4, Avx2Audio};
++#endif
++    default:
++      return RowLoops{{BaselineGate2D, BaselineGateWebGL}, BaselineNeed, BaselineTerms,
++                      {BaselineApply, BaselineApplyCopy}, 2, BaselineAudio};
++  }
++}
++
++inline const RowLoops& Loops() {
++  static const RowLoops loops = LoopsFor(LdsNoiseIsa());
++  return loops;
++}
++
++// Calls f(x) for each x < w with mask[x] set; the mask holds 0 or 1 per pixel and is zero from w
++// to the next multiple of 8.
++template <typename F>
++[[clang::always_inline]] inline void ForEachSet(const uint8_t* mask, int w, F f) {
++  for (int x0 = 0; x0 < w; x0 += 8) {
++    uint64_t bits;
++    memcpy(&bits, mask + x0, 8);
++    for (; bits; bits &= bits - 1) {
++      f(x0 + std::countr_zero(bits) / 8);
++    }
++  }
++}
++
++}  // namespace lds_noise
++
++// Applies the pixel rule with key K to rows [y0, y1) of a w x h bitmap of 8-bit RGBA (BGRA when
++// `bgra`) pixels, `stride` bytes apart, deciding from `src` (the whole bitmap). Columns [x0, x1)
++// of row y are written to `dst` + (y - y0) * `dst_stride`, which may be those pixels of `src`
++// itself. Positions outside the bitmap count as non-opaque. `clear`, when given, is `src` (apart
++// from `dst`): every row the rule reads, [y0 - 1, y1 + 1) inside the bitmap, is zeroed after its
++// last read, while it is still in cache. The layouts are checked once (CHECK): the loops then
++// index rows without further checks.
++inline void LdsNoiseRect(LdsNoiseRule rule,
++                         uint64_t key,
++                         base::span<const uint8_t> src,
++                         size_t stride,
++                         int w,
++                         int h,
++                         bool bgra,
++                         int x0,
++                         int x1,
++                         int y0,
++                         int y1,
++                         base::span<uint8_t> dst,
++                         size_t dst_stride,
++                         base::span<uint8_t> clear = {},
++                         const lds_noise::RowLoops& loops = lds_noise::Loops()) {
++  using namespace lds_noise;
++  if (y0 >= y1 || x0 >= x1) {
++    return;
++  }
++  CHECK(x0 >= 0 && x1 <= w && y0 >= 0 && y1 <= h);
++  CHECK(LdsNoiseFits(src.size(), stride, w, h));
++  CHECK(LdsNoiseFits(dst.size(), dst_stride, x1 - x0, y1 - y0));
++  CHECK(clear.empty() || (clear.data() == src.data() && clear.size() >= src.size()));
++  const uint8_t* const pixels_in = src.data();
++  uint8_t* const out_base = dst.data();
++  uint8_t* const clear_base = clear.empty() ? nullptr : clear.data();
++  const uint64_t key_px = LdsNoisePixelKey(key);
++  const uint64_t select = rule == LdsNoiseRule::k2D ? 31 : 7;  // 1 in 32 or 8
++  const int r = bgra ? 2 : 0, b = 2 - r;
++  const GateFn gate_row = loops.gate[rule == LdsNoiseRule::kWebGL];
++  // Row by row, with what the rule reads around row y kept in rolling buffers: the gates and CH
++  // of rows y..y+2 (none outside [y0, y1) x [x0, x1)), and the terms of rows y-1..y+1 wherever a
++  // gated pixel reads them. Rows with many gated pixels get their terms and hashes in straight
++  // loops over the row, the others only where needed; the result is the same, since each term
++  // and hash is a function of the pixels alone.
++  const size_t wp = (size_t(w) + 16) & ~size_t{7};  // [-1, w] and zeros to a multiple of 8
++  std::vector<uint8_t> bytes(6 * wp, 0);       // 4 rolling gates, no gate (zeros), need
++  std::vector<uint32_t> lsbs(4 * wp);          // CH of the 4 rolling gates
++  std::vector<uint64_t> words(4 * (wp + 2));   // 3 rolling term rows, outside
++  std::vector<uint8_t> zeros(size_t{4} * w, 0);
++  auto slot = [&](int y) { return (y - y0) & 3; };
++  auto gate = [&](int y) -> const uint8_t* {
++    return bytes.data() + (y < y0 || y >= y1 ? 4 : slot(y)) * wp + 1;
++  };
++  uint8_t* const need = bytes.data() + 5 * wp;
++  auto terms = [&](int y) { return words.data() + ((y - y0 + 3) % 3) * (wp + 2); };
++  uint64_t* const outside = words.data() + 3 * (wp + 2);
++  std::fill(outside, outside + wp + 2, LdsFarblingMix(0x400000 | 1 << 23));
++  int counts[4] = {};  // gated pixels per gate slot (rows outside [y0, y1) have none)
++  auto count = [&](int y) { return y < y0 || y >= y1 ? 0 : counts[slot(y)]; };
++  auto pixels = [&](int y) -> const uint8_t* {
++    return y < 0 || y >= h ? zeros.data() : pixels_in + y * stride;
++  };
++  auto fill_gate = [&](int y) {
++    if (y < y0 || y >= y1) {
++      return;
++    }
++    uint8_t* g = bytes.data() + slot(y) * wp + 1;
++    counts[slot(y)] =
++        gate_row(pixels(y - 1), pixels(y), pixels(y + 1), w, g, lsbs.data() + slot(y) * wp);
++    std::fill(g, g + x0, 0);
++    std::fill(g + x1, g + w, 0);
++  };
++  auto fill_terms = [&](int y) {
++    if (y < 0 || y >= h) {
++      return;
++    }
++    const uint8_t* row = pixels_in + y * stride;
++    uint64_t* t = terms(y);
++    t[0] = t[w + 1] = outside[0];
++    if ((count(y - 1) + count(y) + count(y + 1)) * loops.dense >= w ||
++        loops.need(gate(y - 1), gate(y), gate(y + 1), w, need) * loops.dense >= w) {
++      loops.terms(row, w, r, b, t);
++    } else {
++      ForEachSet(need, w,
++                 [&](int x) LDS_INLINE { t[x + 1] = Term(Load(row + 4 * x), r, b); });
++    }
++  };
++  fill_gate(y0);
++  fill_gate(y0 + 1);
++  fill_terms(y0 - 1);
++  fill_terms(y0);
++  for (int y = y0; y < y1; ++y) {
++    fill_gate(y + 2);
++    fill_terms(y + 1);
++    const uint8_t* in = pixels_in + y * stride + size_t{4} * x0;
++    uint8_t* out = out_base + (y - y0) * dst_stride;
++    const uint64_t* up = y > 0 ? terms(y - 1) : outside;
++    const uint64_t* mid = terms(y);
++    const uint64_t* down = y + 1 < h ? terms(y + 1) : outside;
++    const uint32_t* lsb = lsbs.data() + slot(y) * wp;
++    if (count(y) * loops.dense >= w) {
++      // Every pixel of the row is written.
++      loops.apply[out != in](out != in ? in : nullptr, out, x1 - x0, r, b, key_px, select,
++                             up + x0, mid + x0, down + x0, lsb + x0);
++    } else {
++      if (out != in) {
++        memcpy(out, in, size_t{4} * (x1 - x0));
++      }
++      ForEachSet(gate(y), w, [&](int x) LDS_INLINE {
++        uint8_t* p = out + size_t{4} * (x - x0);
++        const uint32_t o = Load(p);
++        const uint32_t v = Apply(
++            o, Hash(o, r, b, key_px, mid[x + 2] + mid[x] + down[x + 1] + up[x + 1]), select,
++            lsb[x]);
++        Store(p, v);
++      });
++    }
++    if (clear_base) {  // no later step reads row y
++      memset(clear_base + y * stride, 0, size_t{4} * w);
++    }
++  }
++  for (const int y : {y0 - 1, y1}) {
++    if (clear_base && y >= 0 && y < h) {
++      memset(clear_base + y * stride, 0, size_t{4} * w);
++    }
++  }
++}
++
++// LdsNoiseRect over whole rows, written to the same rows of `dst` (same layout; may be `src`).
++inline void LdsNoiseRows(LdsNoiseRule rule,
++                         uint64_t key,
++                         base::span<const uint8_t> src,
++                         base::span<uint8_t> dst,
++                         size_t stride,
++                         int w,
++                         int h,
++                         bool bgra,
++                         int y0,
++                         int y1,
++                         const lds_noise::RowLoops& loops = lds_noise::Loops()) {
++  if (y0 < y1) {
++    CHECK(y0 >= 0 && size_t(y0) * stride <= dst.size());
++    LdsNoiseRect(rule, key, src, stride, w, h, bgra, 0, w, y0, y1, dst.subspan(y0 * stride),
++                 stride, {}, loops);
++  }
++}
++
++// The translucent rule with key K on rows [y0, y1) of an unpremultiplied w x h bitmap of 8-bit
++// RGBA (BGRA when `bgra`) pixels, `stride` bytes apart, in place. It reads only the 4-neighbours'
++// alpha and value >> 1 and changes only translucent pixels, so it runs after the pixel rule on
++// the same rows, and rows may be done in any order.
++inline void LdsNoiseTranslucentRows(uint64_t key,
++                                    base::span<uint8_t> px,
++                                    size_t stride,
++                                    int w,
++                                    int h,
++                                    bool bgra,
++                                    int y0,
++                                    int y1) {
++  using namespace lds_noise;
++  if (y0 >= y1) {
++    return;
++  }
++  CHECK(y0 >= 0 && y1 <= h);
++  CHECK(LdsNoiseFits(px.size(), stride, w, h));
++  uint8_t* const base = px.data();
++  const uint64_t key_px = LdsNoisePixelKey(key);
++  const int r = bgra ? 2 : 0, b = 2 - r;
++  auto at = [&](int x, int y) -> uint32_t {
++    return x < 0 || y < 0 || x >= w || y >= h ? 0 : Load(base + y * stride + size_t{4} * x);
++  };
++  for (int y = y0; y < y1; ++y) {
++    uint8_t* row = base + y * stride;
++    for (int x = 0; x < w; ++x) {
++      const uint32_t v = Load(row + size_t{4} * x), a = v >> 24;
++      if (a == 0 || a == 255) {
++        continue;
++      }
++      const uint32_t k = v & kSame, left = at(x - 1, y), right = at(x + 1, y),
++                     up = at(x, y - 1), down = at(x, y + 1);
++      if ((left & kSame) == k || (right & kSame) == k || (up & kSame) == k ||
++          (down & kSame) == k) {
++        continue;
++      }
++      const uint64_t own = uint64_t{1} << 30 | uint64_t{a} << 21 | (v >> (8 * r + 1) & 0x7F) |
++                           (v >> 9 & 0x7F) << 7 | uint64_t{v >> (8 * b + 1) & 0x7F} << 14;
++      const uint64_t hh =
++          LdsFarblingMix(key_px ^ LdsFarblingMix(own) ^
++                         (Term(left, r, b) + Term(right, r, b) + Term(up, r, b) + Term(down, r, b)));
++      const uint32_t bit = hh >> 2 & 1;
++      uint8_t* p = row + size_t{4} * x;
++      for (int c = 0; c < 3; ++c) {
++        const int value = p[c], t = (value & 0xFE) | static_cast<int>(bit),
++                  premul = (value * static_cast<int>(a) + 127) / 255;
++        if (std::abs(t * static_cast<int>(a) - 255 * premul) <= 101) {
++          p[c] = static_cast<uint8_t>(t);
++        }
++      }
++    }
++  }
++}
++
++// The pixel rule with key K on rows [y0, y1) of a w x h bitmap of 16-bit RGBA samples
++// (R16G16B16A16, what the PNG encoder writes for a float16 canvas), `stride` samples apart, in
++// place: as LdsNoiseRect, with 65535 as the opaque alpha and 15-bit codes. Scalar: float16 canvases
++// are rare.
++inline void LdsNoiseRows16(LdsNoiseRule rule,
++                           uint64_t key,
++                           base::span<uint16_t> px,
++                           size_t stride,
++                           int w,
++                           int h,
++                           int y0,
++                           int y1) {
++  if (y0 >= y1) {
++    return;
++  }
++  CHECK(y0 >= 0 && y1 <= h);
++  CHECK(LdsNoiseFits(px.size(), stride, w, h, 4));
++  uint16_t* const base = px.data();
++  const uint64_t key_px = LdsNoisePixelKey(key);
++  const uint64_t select = rule == LdsNoiseRule::k2D ? 31 : 7;
++  constexpr uint64_t kNonOpaque = uint64_t{1} << 46;  // as 0x400000 for 8 bits: 1 << (3 * 15 + 1)
++  auto at = [&](int x, int y) -> uint16_t* {
++    return x < 0 || y < 0 || x >= w || y >= h ? nullptr : base + y * stride + size_t{4} * x;
++  };
++  auto opaque = [](const uint16_t* q) { return q && q[3] == 0xFFFF; };
++  auto m = [](const uint16_t* q, int c) { return q[c] >> 1; };
++  auto code = [&](const uint16_t* q) -> uint64_t {
++    return opaque(q) ? uint64_t(m(q, 0)) | uint64_t(m(q, 1)) << 15 | uint64_t(m(q, 2)) << 30
++                     : kNonOpaque;
++  };
++  auto same = [&](const uint16_t* p, const uint16_t* q) {
++    return opaque(q) && m(q, 0) == m(p, 0) && m(q, 1) == m(p, 1) && m(q, 2) == m(p, 2);
++  };
++  for (int y = y0; y < y1; ++y) {
++    for (int x = 0; x < w; ++x) {
++      uint16_t* p = at(x, y);
++      if (!opaque(p)) {
++        continue;
++      }
++      const std::array<const uint16_t*, 4> n4 = {at(x + 1, y), at(x - 1, y), at(x, y + 1),
++                                                 at(x, y - 1)};
++      if (std::ranges::any_of(n4, [&](const uint16_t* q) { return same(p, q); })) {
++        continue;
++      }
++      int mask = 0;
++      if (rule == LdsNoiseRule::k2D) {
++        bool passed = false;
++        for (const auto& [q1, q2] : {std::pair(n4[0], n4[1]), std::pair(n4[2], n4[3])}) {
++          if (!opaque(q1) || !opaque(q2)) {
++            continue;
++          }
++          bool between = true;
++          for (int c = 0; c < 3; ++c) {
++            between &= std::min(m(q1, c), m(q2, c)) <= m(p, c) &&
++                       m(p, c) <= std::max(m(q1, c), m(q2, c));
++          }
++          if (between) {
++            passed = true;
++            for (int c = 0; c < 3; ++c) {
++              mask |= (m(q1, c) != m(q2, c)) << c;
++            }
++          }
++        }
++        if (!passed) {
++          continue;
++        }
++      } else {
++        bool any = false, equal = false;
++        for (int dy = -1; dy <= 1; ++dy) {
++          for (int dx = -1; dx <= 1; ++dx) {
++            const uint16_t* q = (dx || dy) ? at(x + dx, y + dy) : nullptr;
++            if (!opaque(q)) {
++              continue;
++            }
++            any = true;
++            equal |= same(p, q);
++            for (int c = 0; c < 3; ++c) {
++              mask |= (m(q, c) != m(p, c)) << c;
++            }
++          }
++        }
++        if (!any || equal) {
++          continue;
++        }
++      }
++      uint64_t total = 0;
++      for (const uint16_t* q : n4) {
++        total += LdsFarblingMix(code(q) | kNonOpaque << 1);
++      }
++      const uint64_t hh = LdsFarblingMix(key_px ^ LdsFarblingMix(code(p)) ^ total);
++      if (hh >> 8 & select) {
++        continue;
++      }
++      const uint16_t bit = hh >> 2 & 1;
++      for (int c = 0; c < 3; ++c) {
++        if (mask >> c & 1) {
++          p[c] = static_cast<uint16_t>((p[c] & ~1) | bit);
++        }
++      }
++    }
++  }
++}
++
++// Exports: which bitmaps the rules cover. 8-bit RGBA/BGRA (sRGB-encoded too) get the pixel rule
++// and, unless opaque, the translucent rule. A float16 bitmap gets the 16-bit rule on the samples
++// of its 16-bit PNG; in JPEG or WebP, 8 bits per channel, such a change cannot show, so those stay
++// as they are. `png` is whether the export is a PNG.
++inline bool LdsNoiseCovers(SkColorType type, bool png) {
++  switch (type) {
++    case kRGBA_8888_SkColorType:
++    case kBGRA_8888_SkColorType:
++    case kSRGBA_8888_SkColorType:
++      return true;
++    case kRGBA_F16_SkColorType:
++      return png;
++    default:
++      return false;
++  }
++}
++
++// What the export encodes, for a covered bitmap of `info`: the same 8-bit type, or the PNG's
++// R16G16B16A16 samples for float16; unpremultiplied (opaque stays opaque, as the encoder keeps it).
++inline SkImageInfo LdsNoiseExportInfo(const SkImageInfo& info) {
++  return info
++      .makeColorType(info.colorType() == kRGBA_F16_SkColorType ? kR16G16B16A16_unorm_SkColorType
++                                                               : info.colorType())
++      .makeAlphaType(info.alphaType() == kOpaque_SkAlphaType ? kOpaque_SkAlphaType
++                                                             : kUnpremul_SkAlphaType);
++}
++
++// The rules with key K on rows [y0, y1) of `pm` (an LdsNoiseExportInfo bitmap), in place; every
++// row the rules read, [y0 - 1, y1 + 1) inside the bitmap, must hold the export's pixels.
++inline void LdsNoiseExportRows(LdsNoiseRule rule, uint64_t key, const SkPixmap& pm, int y0, int y1) {
++  if (pm.width() <= 0 || pm.height() <= 0 || y0 >= y1) {
++    return;
++  }
++  const size_t size = pm.computeByteSize();
++  if (pm.colorType() == kR16G16B16A16_unorm_SkColorType) {
++    LdsNoiseRows16(rule, key,
++                   base::span(static_cast<uint16_t*>(pm.writable_addr()), size / 2),
++                   pm.rowBytes() / 2, pm.width(), pm.height(), y0, y1);
++    return;
++  }
++  const base::span<uint8_t> px(static_cast<uint8_t*>(pm.writable_addr()), size);
++  const bool bgra = pm.colorType() == kBGRA_8888_SkColorType;
++  LdsNoiseRows(rule, key, px, px, pm.rowBytes(), pm.width(), pm.height(), bgra, y0, y1);
++  if (pm.alphaType() == kUnpremul_SkAlphaType) {
++    LdsNoiseTranslucentRows(key, px, pm.rowBytes(), pm.width(), pm.height(), bgra, y0, y1);
++  }
++}
++
++// toDataURL(): the bitmap an export encodes, with the rules applied, for a covered `info` (the
++// encoder's input: unpremultiplied, in its colour space). `read` fills a pixmap of a given info
++// with the image (false when it cannot); a float16 image is read as such, then converted to its
++// PNG's samples as the encoder converts it. nullopt when a bitmap cannot be allocated or read:
++// counted by LdsNoiseExportFailed, and the caller fails the export. `allocator` is for tests.
++template <typename Read>
++std::optional<SkBitmap> LdsNoiseExportBitmap(const SkImageInfo& info,
++                                             LdsNoiseRule rule,
++                                             uint64_t key,
++                                             Read read,
++                                             SkBitmap::Allocator* allocator = nullptr) {
++  SkBitmap image, out;
++  if (!image.setInfo(info) || !image.tryAllocPixels(allocator) || !read(image.pixmap())) {
++    LdsNoiseExportFailed("an export");
++    return std::nullopt;
++  }
++  if (info.colorType() == kRGBA_F16_SkColorType) {
++    if (!out.setInfo(LdsNoiseExportInfo(info)) || !out.tryAllocPixels(allocator) ||
++        !image.pixmap().readPixels(out.pixmap())) {
++      LdsNoiseExportFailed("an export");
++      return std::nullopt;
++    }
++  } else {
++    out = std::move(image);
++  }
++  LdsNoiseExportRows(rule, key, out.pixmap(), 0, out.height());
++  out.setImmutable();
++  return out;
++}
++
++// toBlob()/convertToBlob(): the encoder reads `dst`, whose rows are converted from `src` (the
++// snapshot, never written) to LdsNoiseExportInfo as the encoder would convert them itself, with
++// the rules applied as encoding reaches them, so the noise runs in the asynchronous encode.
++struct LdsNoiseRowSource {
++  sk_sp<SkImage> image;  // owns src's pixels
++  SkPixmap src;
++  SkBitmap dst;
++  LdsNoiseRule rule;
++  uint64_t key;
++  int converted = 0, done = 0;
++
++  // dst for `src`, or nullopt when it cannot be allocated (counted by LdsNoiseExportFailed).
++  static std::optional<LdsNoiseRowSource> Create(sk_sp<SkImage> image,
++                                                 const SkPixmap& src,
++                                                 LdsNoiseRule rule,
++                                                 uint64_t key,
++                                                 SkBitmap::Allocator* allocator = nullptr) {
++    LdsNoiseRowSource s;
++    if (!s.dst.setInfo(LdsNoiseExportInfo(src.info())) || !s.dst.tryAllocPixels(allocator)) {
++      LdsNoiseExportFailed("toBlob/convertToBlob");
++      return std::nullopt;
++    }
++    s.image = std::move(image);
++    s.src = src;
++    s.rule = rule;
++    s.key = key;
++    return s;
++  }
++
++  // Fills the rows of `dst` before `end`, at least 64 at a time.
++  void Fill(int end) {
++    end = std::min(std::max(end, done + 64), src.height());
++    const int need = std::min(end + 1, src.height());  // the rules read one row below
++    if (need > converted) {
++      SkPixmap rows;
++      CHECK(src.extractSubset(&rows, SkIRect::MakeLTRB(0, converted, src.width(), need)));
++      CHECK(rows.readPixels(dst.info().makeWH(src.width(), need - converted),
++                            dst.getAddr(0, converted), dst.rowBytes()));
++      converted = need;
++    }
++    if (end > done) {
++      LdsNoiseExportRows(rule, key, dst.pixmap(), done, end);
++      done = end;
++    }
++  }
++};
++
++// Audio: replaces the low 8 mantissa bits of each finite, non-zero sample whose low 8 bits are
++// not all 0 by the low byte of Mix(K_au ^ its other 15 mantissa bits), so f(f(x)) = f(x),
++// f(-x) = -f(x) and f(2x) = 2f(x); the relative change is below 2^-15.
++inline void LdsNoiseAudioWith(uint64_t key,
++                              base::span<float> data,
++                              const lds_noise::RowLoops& loops = lds_noise::Loops()) {
++  loops.audio(data.data(), data.size(), LdsNoiseAudioKey(key));
++}
++
++// The audio rule with this profile's key, nothing without one. Offline render, AudioWorklet and
++// analyser threads all call this.
++inline void LdsNoiseAudio(base::span<float> data) {
++  if (const std::optional<uint64_t> key = LdsFarblingKey()) {
++    LdsNoiseAudioWith(*key, data);
++  }
++}
++
++#undef LDS_INLINE
++
++}  // namespace blink
++
++#endif  // THIRD_PARTY_BLINK_RENDERER_CORE_CANVAS_INTERVENTIONS_LDS_NOISE_H_
+--- a/third_party/blink/renderer/modules/webcodecs/video_frame.cc
++++ b/third_party/blink/renderer/modules/webcodecs/video_frame.cc
+@@ -5,9 +5,18 @@
+ #include "third_party/blink/renderer/modules/webcodecs/video_frame.h"
+ 
+ #include <limits>
++#include <map>
+ #include <utility>
+ 
+ #include "base/containers/span.h"
++#include "base/functional/bind.h"
++#include "base/no_destructor.h"
++#include "base/synchronization/lock.h"
++#include "third_party/blink/renderer/bindings/core/v8/v8_dom_rect_init.h"
++#include "third_party/blink/renderer/core/canvas_interventions/lds_farbling.h"
++#include "third_party/blink/renderer/core/html/canvas/html_canvas_element.h"
++#include "third_party/blink/renderer/core/offscreencanvas/offscreen_canvas.h"
++#include "third_party/blink/renderer/platform/graphics/exported_canvas_resource.h"
+ #include "base/debug/crash_logging.h"
+ #include "base/debug/dump_without_crashing.h"
+ #include "base/functional/callback_helpers.h"
+@@ -79,6 +88,47 @@
+ 
+ namespace {
+ 
++// Local Device Studio (lds_farbling.h): in the "profile" noise mode, copyTo() of a frame made
++// from a canvas exports with the rule of the canvas's context. These are such media frames in
++// this process, by unique_id, and whether the canvas was WebGL; an entry leaves with its frame.
++// Frames that share the media frame (clones, transfers, new VideoFrame(frame), a track's frames)
++// are found too.
++base::Lock& LdsCanvasFramesLock() {
++  static base::NoDestructor<base::Lock> lock;
++  return *lock;
++}
++
++std::map<uint64_t, bool>& LdsCanvasFrames() {
++  static base::NoDestructor<std::map<uint64_t, bool>> frames;
++  return *frames;
++}
++
++void LdsMarkCanvasFrame(media::VideoFrame& frame, bool webgl) {
++  const uint64_t id = frame.unique_id().GetUnsafeValue();
++  {
++    base::AutoLock lock(LdsCanvasFramesLock());
++    LdsCanvasFrames()[id] = webgl;
++  }
++  frame.AddDestructionObserver(base::BindOnce(
++      [](uint64_t id) {
++        base::AutoLock lock(LdsCanvasFramesLock());
++        LdsCanvasFrames().erase(id);
++      },
++      id));
++}
++
++std::optional<bool> LdsCanvasFrameWebGL(const media::VideoFrame& frame) {
++  if (!LdsFarblingKey()) {
++    return std::nullopt;
++  }
++  base::AutoLock lock(LdsCanvasFramesLock());
++  const auto it = LdsCanvasFrames().find(frame.unique_id().GetUnsafeValue());
++  return it == LdsCanvasFrames().end() ? std::nullopt : std::optional<bool>(it->second);
++}
++
++// Set during the copy LdsCanvasFrameCopy makes for itself.
++constinit thread_local bool lds_inner_copy = false;
++
+ media::VideoPixelFormat ToMediaPixelFormat(V8VideoPixelFormat::Enum fmt) {
+   switch (fmt) {
+     case V8VideoPixelFormat::Enum::kI420:
+@@ -701,6 +751,10 @@
+                 .transformation.value_or(media::kNoTransformation)
+                 .add(transformation);
+       }
++      // Local Device Studio: a canvas's frame stays one under a new visible rect or size.
++      if (const std::optional<bool> webgl = LdsCanvasFrameWebGL(*source_frame)) {
++        LdsMarkCanvasFrame(*wrapped_frame, *webgl);
++      }
+       source_frame = std::move(wrapped_frame);
+     }
+ 
+@@ -917,6 +971,19 @@
+     frame->set_hdr_metadata(paint_image.GetHDRMetadata());
+   }
+ 
++  // Local Device Studio: copyTo() of a canvas's frame exports with the canvas's rule; a
++  // transferControlToOffscreen() placeholder with that of its OffscreenCanvas's context.
++  if (LdsFarblingKey()) {
++    if (source->IsHTMLCanvasElement()) {
++      const HTMLCanvasElement* canvas = source->GetAsHTMLCanvasElement();
++      LdsMarkCanvasFrame(*frame, canvas->HasOffscreenCanvasFrame()
++                                     ? canvas->OffscreenCanvasFrame()->LdsWebGL()
++                                     : canvas->IsWebGL());
++    } else if (source->IsOffscreenCanvas()) {
++      LdsMarkCanvasFrame(*frame, source->GetAsOffscreenCanvas()->IsWebGL());
++    }
++  }
++
+   return MakeGarbageCollected<VideoFrame>(
+       base::MakeRefCounted<VideoFrameHandle>(
+           std::move(frame), std::move(sk_image), /*timestamp=*/std::nullopt,
+@@ -1428,6 +1495,68 @@
+     return CopyToPromise();
+   }
+ 
++  // Local Device Studio (lds_farbling.h): a canvas's frame copied as 8-bit RGBA/BGRA(X) gets the
++  // canvas's pixel rule, decided over the whole frame (the canvas) from a copy of the rect with
++  // 1 more pixel on every side (clipped to the frame), made by this same function into a buffer
++  // of its own; so a copy of any rect agrees with a copy of the whole, and on opaque pixels with
++  // the canvas's toDataURL(). The destination only ever receives final values. The frame itself,
++  // and so drawImage(frame) and what is displayed, stay exact.
++  const media::VideoPixelFormat lds_format = dest_layout.Format();
++  const std::optional<bool> lds_webgl =
++      lds_inner_copy || src_rect.IsEmpty() ? std::nullopt : LdsCanvasFrameWebGL(*local_frame);
++  if (lds_webgl &&
++      (lds_format == media::PIXEL_FORMAT_ARGB || lds_format == media::PIXEL_FORMAT_XRGB ||
++       lds_format == media::PIXEL_FORMAT_ABGR || lds_format == media::PIXEL_FORMAT_XBGR)) {
++    gfx::Rect area = src_rect;
++    area.Outset(1);
++    area.Intersect(gfx::Rect(local_frame->coded_size()));
++    DOMArrayBuffer* scratch = DOMArrayBuffer::CreateOrNull(
++        static_cast<size_t>(area.width()) * area.height(), 4);
++    if (!scratch) {
++      LdsNoiseExportFailed("VideoFrame.copyTo");
++      exception_state.ThrowDOMException(DOMExceptionCode::kInvalidStateError,
++                                        "Failed to read VideoFrame data.");
++      return CopyToPromise();
++    }
++    auto* inner = VideoFrameCopyToOptions::Create();
++    auto* rect = DOMRectInit::Create();
++    rect->setX(area.x());
++    rect->setY(area.y());
++    rect->setWidth(area.width());
++    rect->setHeight(area.height());
++    inner->setRect(rect);
++    if (options->hasFormat()) {
++      inner->setFormat(options->format());
++    }
++    if (options->hasColorSpace()) {
++      inner->setColorSpace(options->colorSpace());
++    }
++    lds_inner_copy = true;
++    copyTo(script_state, MakeGarbageCollected<AllowSharedBufferSource>(scratch), inner,
++           exception_state);
++    lds_inner_copy = false;
++    if (exception_state.HadException()) {
++      return CopyToPromise();
++    }
++    const base::span<uint8_t> px = scratch->ByteSpan();
++    const size_t stride = size_t{4} * area.width(), run = size_t{4} * src_rect.width();
++    const int x0 = src_rect.x() - area.x(), y0 = src_rect.y() - area.y();
++    const base::span<uint8_t> copied = px.subspan(y0 * stride + size_t{4} * x0);
++    // media ARGB/XRGB are B, G, R, A in memory.
++    const bool bgra =
++        lds_format == media::PIXEL_FORMAT_ARGB || lds_format == media::PIXEL_FORMAT_XRGB;
++    LdsNoiseRect(*lds_webgl ? LdsNoiseRule::kWebGL : LdsNoiseRule::k2D, *LdsFarblingKey(), px,
++                 stride, area.width(), area.height(), bgra, x0, x0 + src_rect.width(), y0,
++                 y0 + src_rect.height(), copied, stride);  // in place
++    const base::span<uint8_t> dest = buffer.subspan(dest_layout.Offset(0));
++    for (int row = 0; row < src_rect.height(); ++row) {
++      dest.subspan(row * dest_layout.Stride(0), run)
++          .copy_from(copied.subspan(row * stride, run));
++    }
++    return ToResolvedPromise<IDLSequence<PlaneLayout>>(script_state,
++                                                       ConvertLayout(dest_layout));
++  }
++
+   if (options->hasFormat()) {
+     if (!media::IsRGB(dest_layout.Format())) {
+       exception_state.ThrowDOMException(

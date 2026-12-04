@@ -1,0 +1,840 @@
+Subject: [PATCH] LDS: profile noise
+
+--- /dev/null
++++ b/Source/WebCore/platform/graphics/LDSNoise.h
+@@ -0,0 +1,480 @@
++// Local Device Studio (see native/webkit in LDS): per-profile noise, the "profile" noise mode; the
++// WebKitGTK port of LDS Chromium patch 0007 (lds_farbling.h), with the same rules bit for bit.
++// LDS_NOISE_KEY=<16 lowercase hex> in the web process environment is K = U64LE(HMAC-SHA256(seed,
++// "lds-noise/profile/v1")[0..8)), which LDS computes from the profile's seed; without it, or with a
++// malformed one, nothing here changes anything. K has no origin, site, frame, worker, time or
++// process input, so every page, frame and worker of a profile gets the same values on every site,
++// reload and launch. Only exports change; what is displayed or played and getImageData stay exact.
++//  - Pixels (toDataURL, toBlob, convertToBlob; WebGL default-framebuffer RGBA8 readPixels):
++//    bit 0 of the colour channels that vary around a few gated opaque pixels is set to a keyed
++//    bit. Gate, channels and key are read from the pixel's and its neighbours' alpha == 255 and
++//    value >> 1 only, which the change never alters: the result does not depend on position or
++//    read area, applying it again changes nothing, and it can run in place, row by row.
++//  - Audio (OfflineAudioContext data): the low 8 mantissa bits of a sample are replaced by a
++//    hash of its other mantissa bits; sign and exponent are kept.
++// The reference model is tests/support/lds_noise_model.py in LDS.
++
++#pragma once
++
++#include "ImageBuffer.h"
++#include "PixelBuffer.h"
++#include <algorithm>
++#include <bit>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <optional>
++#include <span>
++#include <vector>
++#include <wtf/DataLog.h>
++
++WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
++
++namespace WebCore {
++
++inline uint64_t ldsNoiseMix(uint64_t z) // SplitMix64
++{
++    z += 0x9e3779b97f4a7c15u;
++    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9u;
++    z = (z ^ (z >> 27)) * 0x94d049bb133111ebu;
++    return z ^ (z >> 31);
++}
++
++// K, or nullopt in "device" mode. Read once per process; read-only afterwards, so any thread may
++// call it.
++inline std::optional<uint64_t> ldsNoiseKey()
++{
++    static const std::optional<uint64_t> key = []() -> std::optional<uint64_t> {
++        const char* hex = getenv("LDS_NOISE_KEY");
++        if (!hex || !*hex)
++            return std::nullopt;
++        uint64_t k = 0;
++        size_t n = 0;
++        for (; hex[n]; ++n) {
++            const char c = hex[n];
++            if (n == 16 || !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
++                dataLogLn("LDS_NOISE_KEY ignored: not 16 lowercase hex digits");
++                return std::nullopt;
++            }
++            k = k << 4 | static_cast<uint64_t>(c <= '9' ? c - '0' : c - 'a' + 10);
++        }
++        if (n != 16) {
++            dataLogLn("LDS_NOISE_KEY ignored: not 16 lowercase hex digits");
++            return std::nullopt;
++        }
++        return k;
++    }();
++    return key;
++}
++
++// The instruction set the pixel loops use: 2 with AVX-512 (F, BW, DQ, VL), 1 with AVX2, else 0.
++inline int ldsNoiseIsa()
++{
++#if CPU(X86_64)
++    static const int isa = [] {
++        __builtin_cpu_init();
++        if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512dq") && __builtin_cpu_supports("avx512vl"))
++            return 2;
++        return __builtin_cpu_supports("avx2") ? 1 : 0;
++    }();
++    return isa;
++#else
++    return 0;
++#endif
++}
++
++enum class LDSNoiseRule : uint8_t {
++    Canvas2D, // 2D canvases: the pixel lies between its left/right or up/down neighbours; 1 in 32
++    WebGL, // WebGL: every opaque 8-neighbour differs (none of a flat primitive); 1 in 8
++};
++
++// The row loops of ldsNoiseRect: straight loops over one row that the compiler vectorizes, also
++// built for AVX2 and AVX-512 and chosen at run time (the hash's 64-bit multiplies are much faster
++// there).
++namespace lds_noise {
++
++// The per-pixel lambdas must be inlined into the loops for those to be vectorized.
++#define LDS_INLINE __attribute__((always_inline))
++
++// The builtin, unlike a fortified memcpy, leaves the row loops vectorizable.
++[[clang::always_inline]] inline uint32_t load(const uint8_t* q)
++{
++    uint32_t v;
++    __builtin_memcpy(&v, q, 4);
++    return v;
++}
++
++[[clang::always_inline]] inline void store(uint8_t* q, uint32_t v)
++{
++    __builtin_memcpy(q, &v, 4);
++}
++
++// Alpha (the high byte, in RGBA and BGRA alike) and every colour >> 1: pixels with equal keys are
++// the same to the rule, and an opaque key never equals the key of a non-opaque pixel or of 0.
++constexpr uint32_t same = 0xFFFEFEFEu;
++
++[[clang::always_inline]] inline uint32_t opaque(uint32_t v)
++{
++    return v >> 24 == 255;
++}
++
++// A pixel's code; `r` and `b` are the byte offsets of red and blue.
++[[clang::always_inline]] inline uint64_t code(uint32_t v, int r, int b)
++{
++    return opaque(v) ? (v >> (8 * r + 1) & 0x7F) | (v >> 9 & 0x7F) << 7 | uint64_t { v >> (8 * b + 1) & 0x7F } << 14 : 0x400000;
++}
++
++// 0x01 in each colour byte of `v` that is not 0.
++[[clang::always_inline]] inline uint32_t nonZeroBytes(uint32_t v)
++{
++    return (((v & 0x7F7F7F7Fu) + 0x7F7F7F7Fu) | v) >> 7 & 0x00010101u;
++}
++
++// 0x80 in each byte where a >= b, for bytes below 0x80.
++[[clang::always_inline]] inline uint32_t atLeast(uint32_t a, uint32_t b)
++{
++    return ((a | 0x80808080u) - b) & 0x80808080u;
++}
++
++// gate[x] = 1 when pixel x of `row` passes the rule's gate, and lsb[x] = 0x01 in the bytes of the
++// channels that would get the bit (CH); the number of gated pixels. `up` and `down` are all zero
++// outside the bitmap, like the missing neighbours at the ends.
++template<LDSNoiseRule rule>
++[[clang::always_inline]] inline int gateRow(const uint8_t* __restrict up, const uint8_t* __restrict row, const uint8_t* __restrict down, int w, uint8_t* __restrict gate, uint32_t* __restrict lsb)
++{
++    auto key = [](const uint8_t* p, int x) LDS_INLINE { return load(p + 4 * x) & same; };
++    auto decide = [](int x, uint32_t c, uint32_t l, uint32_t r, uint32_t u, uint32_t d, uint32_t ul, uint32_t ur, uint32_t dl, uint32_t dr, uint8_t* gate, uint32_t* lsb) LDS_INLINE {
++        // Opaque, and no 4-neighbour with an equal key ("common").
++        uint32_t g = opaque(c) & (c != l) & (c != r) & (c != u) & (c != d), channels;
++        if constexpr (rule == LDSNoiseRule::WebGL) {
++            // No equal diagonal neighbour either, some opaque 8-neighbour, and CH where opaque
++            // neighbours differ.
++            g &= (c != ul) & (c != ur) & (c != dl) & (c != dr) & (opaque(l) | opaque(r) | opaque(u) | opaque(d) | opaque(ul) | opaque(ur) | opaque(dl) | opaque(dr));
++            uint32_t differ = 0;
++            for (uint32_t q : { l, r, u, d, ul, ur, dl, dr })
++                differ |= opaque(q) ? q ^ c : 0;
++            channels = nonZeroBytes(differ & 0x00FEFEFEu);
++        } else {
++            // Between an opaque pair of neighbours on some axis; CH where a passing pair differs.
++            auto m = [](uint32_t v) LDS_INLINE { return v >> 1 & 0x007F7F7Fu; };
++            auto between = [&](uint32_t q1, uint32_t q2) LDS_INLINE -> uint32_t {
++                const uint32_t p = m(c), a = m(q1), b = m(q2);
++                const uint32_t in = (atLeast(p, a) & atLeast(b, p)) | (atLeast(p, b) & atLeast(a, p));
++                return opaque(q1) & opaque(q2) & ((in & 0x00808080u) == 0x00808080u);
++            };
++            const uint32_t across = between(l, r), along = between(u, d);
++            g &= across | along;
++            channels = (across ? nonZeroBytes(m(l) ^ m(r)) : 0) | (along ? nonZeroBytes(m(u) ^ m(d)) : 0);
++        }
++        gate[x] = static_cast<uint8_t>(g);
++        lsb[x] = g ? channels : 0;
++        return g;
++    };
++    if (w == 1)
++        return decide(0, key(row, 0), 0, 0, key(up, 0), key(down, 0), 0, 0, 0, 0, gate, lsb);
++    int n = decide(0, key(row, 0), 0, key(row, 1), key(up, 0), key(down, 0), 0, key(up, 1), 0, key(down, 1), gate, lsb)
++        + decide(w - 1, key(row, w - 1), key(row, w - 2), 0, key(up, w - 1), key(down, w - 1), key(up, w - 2), 0, key(down, w - 2), 0, gate, lsb);
++    for (int x = 1; x < w - 1; ++x)
++        n += decide(x, key(row, x), key(row, x - 1), key(row, x + 1), key(up, x), key(down, x), key(up, x - 1), key(up, x + 1), key(down, x - 1), key(down, x + 1), gate, lsb);
++    return n;
++}
++
++// need[x] = 1 when a gated pixel of rows y-1..y+1 reads the term of pixel x of row y; the number
++// of them.
++[[clang::always_inline]] inline int needRow(const uint8_t* __restrict above, const uint8_t* __restrict same, const uint8_t* __restrict below, int w, uint8_t* __restrict need)
++{
++    int n = 0;
++    for (int x = 0; x < w; ++x) {
++        const uint8_t v = above[x] | below[x] | same[x - 1] | same[x + 1];
++        need[x] = v;
++        n += v;
++    }
++    return n;
++}
++
++// A pixel's term in its 4-neighbours' hashes.
++[[clang::always_inline]] inline uint64_t term(uint32_t v, int r, int b)
++{
++    return ldsNoiseMix(code(v, r, b) | 1 << 23);
++}
++
++// h for pixel v with the terms of its 4-neighbours.
++[[clang::always_inline]] inline uint64_t hash(uint32_t v, int r, int b, uint64_t keyPx, uint64_t terms)
++{
++    return ldsNoiseMix(keyPx ^ ldsNoiseMix(code(v, r, b)) ^ terms);
++}
++
++// Pixel o with the bit of hash h set in the lsb channels when the hash selects it.
++[[clang::always_inline]] inline uint32_t apply(uint32_t o, uint64_t h, uint64_t select, uint32_t lsb)
++{
++    lsb = h >> 8 & select ? 0 : lsb;
++    return (o & ~lsb) | (h >> 2 & 1 ? lsb : 0);
++}
++
++// terms[x + 1] = term of pixel x, for the whole row.
++template<bool vector>
++[[clang::always_inline]] inline void termRow(const uint8_t* __restrict row, int w, int r, int b, uint64_t* __restrict terms)
++{
++    if constexpr (vector) {
++        for (int x = 0; x < w; ++x)
++            terms[x + 1] = term(load(row + 4 * x), r, b);
++    } else {
++        // Without AVX2 the 64-bit multiplies are faster in scalar code.
++#pragma clang loop vectorize(disable)
++        for (int x = 0; x < w; ++x)
++            terms[x + 1] = term(load(row + 4 * x), r, b);
++    }
++}
++
++// The rule applied to the n pixels x0..x0+n-1 of row y: read from `in`, or from `out` itself when
++// `in` is null, and written to `out`. `lsb`, `up`, `mid` and `down` (the terms of rows y-1..y+1,
++// termRow's layout) start at x0; lsb is 0 where the gate is not met, and only the terms around
++// gated pixels need to be current.
++template<bool vector, bool copy>
++[[clang::always_inline]] inline void applyRow(const uint8_t* __restrict in, uint8_t* __restrict out, int n, int r, int b, uint64_t keyPx, uint64_t select, const uint64_t* __restrict up, const uint64_t* __restrict mid, const uint64_t* __restrict down, const uint32_t* __restrict lsb)
++{
++    auto one = [&](int x) LDS_INLINE {
++        const uint32_t o = load((copy ? in : out) + 4 * x);
++        store(out + 4 * x, apply(o, hash(o, r, b, keyPx, mid[x + 2] + mid[x] + down[x + 1] + up[x + 1]), select, lsb[x]));
++    };
++    if constexpr (vector) {
++        for (int x = 0; x < n; ++x)
++            one(x);
++    } else {
++#pragma clang loop vectorize(disable)
++        for (int x = 0; x < n; ++x)
++            one(x);
++    }
++}
++
++// The audio rule (ldsNoiseAudio) on n samples in place, without branches.
++template<bool vector>
++[[clang::always_inline]] inline void audioRow(float* __restrict data, size_t n, uint64_t keyAu)
++{
++    auto one = [&](size_t i) LDS_INLINE {
++        uint32_t bits;
++        __builtin_memcpy(&bits, data + i, 4);
++        // A low byte that is not 0 (so the sample is not 0) and an exponent below all ones (finite).
++        const bool change = (bits & 0xFFu) && (bits & 0x7F800000u) != 0x7F800000u;
++        const uint32_t h = static_cast<uint8_t>(ldsNoiseMix(keyAu ^ ((bits & 0x7FFFFFu) >> 8)));
++        bits = change ? (bits & ~0xFFu) | h : bits;
++        __builtin_memcpy(data + i, &bits, 4);
++    };
++    if constexpr (vector) {
++        for (size_t i = 0; i < n; ++i)
++            one(i);
++    } else {
++#pragma clang loop vectorize(disable)
++        for (size_t i = 0; i < n; ++i)
++            one(i);
++    }
++}
++
++using GateFunction = int (*)(const uint8_t*, const uint8_t*, const uint8_t*, int, uint8_t*, uint32_t*);
++struct RowLoops {
++    GateFunction gate[2]; // by LDSNoiseRule
++    int (*need)(const uint8_t*, const uint8_t*, const uint8_t*, int, uint8_t*);
++    void (*terms)(const uint8_t*, int, int, int, uint64_t*);
++    // applyRow in place (in = nullptr) and from `in`.
++    void (*apply[2])(const uint8_t*, uint8_t*, int, int, int, uint64_t, uint64_t, const uint64_t*, const uint64_t*, const uint64_t*, const uint32_t*);
++    int dense; // a row's loops run over all of it when at least 1 in `dense` of its pixels count
++    void (*audio)(float*, size_t, uint64_t);
++};
++
++#define LDS_NOISE_LOOPS(name, attr, vector) \
++    attr inline int name##Gate2D(const uint8_t* u, const uint8_t* m, const uint8_t* d, int w, uint8_t* g, uint32_t* l) { return gateRow<LDSNoiseRule::Canvas2D>(u, m, d, w, g, l); } \
++    attr inline int name##GateWebGL(const uint8_t* u, const uint8_t* m, const uint8_t* d, int w, uint8_t* g, uint32_t* l) { return gateRow<LDSNoiseRule::WebGL>(u, m, d, w, g, l); } \
++    attr inline int name##Need(const uint8_t* u, const uint8_t* m, const uint8_t* d, int w, uint8_t* n) { return needRow(u, m, d, w, n); } \
++    attr inline void name##Terms(const uint8_t* row, int w, int r, int b, uint64_t* t) { termRow<vector>(row, w, r, b, t); } \
++    attr inline void name##Apply(const uint8_t* in, uint8_t* out, int w, int r, int b, uint64_t keyPx, uint64_t select, const uint64_t* up, const uint64_t* mid, const uint64_t* down, const uint32_t* l) { applyRow<vector, false>(in, out, w, r, b, keyPx, select, up, mid, down, l); } \
++    attr inline void name##ApplyCopy(const uint8_t* in, uint8_t* out, int w, int r, int b, uint64_t keyPx, uint64_t select, const uint64_t* up, const uint64_t* mid, const uint64_t* down, const uint32_t* l) { applyRow<vector, true>(in, out, w, r, b, keyPx, select, up, mid, down, l); } \
++    attr inline void name##Audio(float* data, size_t n, uint64_t keyAu) { audioRow<vector>(data, n, keyAu); }
++LDS_NOISE_LOOPS(baseline, , false)
++#if CPU(X86_64)
++LDS_NOISE_LOOPS(avx2, __attribute__((target("avx2"))), true)
++LDS_NOISE_LOOPS(avx512, __attribute__((target("avx512f,avx512bw,avx512dq,avx512vl"))), true)
++#endif
++#undef LDS_NOISE_LOOPS
++
++inline const RowLoops& loops()
++{
++    static const RowLoops loops = [] {
++        switch (ldsNoiseIsa()) {
++#if CPU(X86_64)
++        case 2:
++            return RowLoops { { avx512Gate2D, avx512GateWebGL }, avx512Need, avx512Terms, { avx512Apply, avx512ApplyCopy }, 16, avx512Audio };
++        case 1:
++            return RowLoops { { avx2Gate2D, avx2GateWebGL }, avx2Need, avx2Terms, { avx2Apply, avx2ApplyCopy }, 4, avx2Audio };
++#endif
++        default:
++            return RowLoops { { baselineGate2D, baselineGateWebGL }, baselineNeed, baselineTerms, { baselineApply, baselineApplyCopy }, 2, baselineAudio };
++        }
++    }();
++    return loops;
++}
++
++// Calls f(x) for each x < w with mask[x] set; the mask holds 0 or 1 per pixel and is zero from w
++// to the next multiple of 8.
++template<typename F>
++[[clang::always_inline]] inline void forEachSet(const uint8_t* mask, int w, F f)
++{
++    for (int x0 = 0; x0 < w; x0 += 8) {
++        uint64_t bits;
++        memcpy(&bits, mask + x0, 8);
++        for (; bits; bits &= bits - 1)
++            f(x0 + std::countr_zero(bits) / 8);
++    }
++}
++
++} // namespace lds_noise
++
++// Applies the pixel rule to rows [y0, y1) of a w x h bitmap of 8-bit RGBA (BGRA when `bgra`)
++// pixels, `stride` bytes apart, deciding from `src` (the whole bitmap). Columns [x0, x1) of row y
++// are written to `dst` + (y - y0) * `dstStride`, which may be those pixels of `src` itself.
++// Positions outside the bitmap count as non-opaque.
++inline void ldsNoiseRect(LDSNoiseRule rule, const uint8_t* src, size_t stride, int w, int h, bool bgra, int x0, int x1, int y0, int y1, uint8_t* dst, size_t dstStride)
++{
++    const std::optional<uint64_t> key = ldsNoiseKey();
++    if (!key || y0 >= y1 || x0 >= x1)
++        return;
++    const uint64_t keyPx = ldsNoiseMix(*key ^ 0x706978656c730000u); // "pixels"
++    const uint64_t select = rule == LDSNoiseRule::Canvas2D ? 31 : 7; // 1 in 32 or 8
++    const int r = bgra ? 2 : 0, b = 2 - r;
++    const lds_noise::RowLoops& rowLoops = lds_noise::loops();
++    const lds_noise::GateFunction gateRowFunction = rowLoops.gate[rule == LDSNoiseRule::WebGL];
++    // Row by row, with what the rule reads around row y kept in rolling buffers: the gates and CH
++    // of rows y..y+2 (none outside [y0, y1) x [x0, x1)), and the terms of rows y-1..y+1 wherever a
++    // gated pixel reads them. Rows with many gated pixels get their terms and hashes in straight
++    // loops over the row, the others only where needed; the result is the same, since each term
++    // and hash is a function of the pixels alone.
++    const size_t wp = (size_t(w) + 16) & ~size_t { 7 }; // [-1, w] and zeros to a multiple of 8
++    std::vector<uint8_t> bytes(6 * wp, 0); // 4 rolling gates, no gate (zeros), need
++    std::vector<uint32_t> lsbs(4 * wp); // CH of the 4 rolling gates
++    std::vector<uint64_t> words(4 * (wp + 2)); // 3 rolling term rows, outside
++    std::vector<uint8_t> zeros(size_t { 4 } * w, 0);
++    auto slot = [&](int y) { return (y - y0) & 3; };
++    auto gate = [&](int y) -> const uint8_t* {
++        return bytes.data() + (y < y0 || y >= y1 ? 4 : slot(y)) * wp + 1;
++    };
++    uint8_t* const need = bytes.data() + 5 * wp;
++    auto terms = [&](int y) { return words.data() + ((y - y0 + 3) % 3) * (wp + 2); };
++    uint64_t* const outside = words.data() + 3 * (wp + 2);
++    std::fill(outside, outside + wp + 2, ldsNoiseMix(0x400000 | 1 << 23));
++    int counts[4] = { }; // gated pixels per gate slot (rows outside [y0, y1) have none)
++    auto count = [&](int y) { return y < y0 || y >= y1 ? 0 : counts[slot(y)]; };
++    auto pixels = [&](int y) -> const uint8_t* {
++        return y < 0 || y >= h ? zeros.data() : src + y * stride;
++    };
++    auto fillGate = [&](int y) {
++        if (y < y0 || y >= y1)
++            return;
++        uint8_t* g = bytes.data() + slot(y) * wp + 1;
++        counts[slot(y)] = gateRowFunction(pixels(y - 1), pixels(y), pixels(y + 1), w, g, lsbs.data() + slot(y) * wp);
++        std::fill(g, g + x0, 0);
++        std::fill(g + x1, g + w, 0);
++    };
++    auto fillTerms = [&](int y) {
++        if (y < 0 || y >= h)
++            return;
++        const uint8_t* row = src + y * stride;
++        uint64_t* t = terms(y);
++        t[0] = t[w + 1] = outside[0];
++        if ((count(y - 1) + count(y) + count(y + 1)) * rowLoops.dense >= w || rowLoops.need(gate(y - 1), gate(y), gate(y + 1), w, need) * rowLoops.dense >= w)
++            rowLoops.terms(row, w, r, b, t);
++        else
++            lds_noise::forEachSet(need, w, [&](int x) LDS_INLINE { t[x + 1] = lds_noise::term(lds_noise::load(row + 4 * x), r, b); });
++    };
++    fillGate(y0);
++    fillGate(y0 + 1);
++    fillTerms(y0 - 1);
++    fillTerms(y0);
++    for (int y = y0; y < y1; ++y) {
++        fillGate(y + 2);
++        fillTerms(y + 1);
++        const uint8_t* in = src + y * stride + size_t { 4 } * x0;
++        uint8_t* out = dst + (y - y0) * dstStride;
++        const uint64_t* up = y > 0 ? terms(y - 1) : outside;
++        const uint64_t* mid = terms(y);
++        const uint64_t* down = y + 1 < h ? terms(y + 1) : outside;
++        const uint32_t* lsb = lsbs.data() + slot(y) * wp;
++        if (count(y) * rowLoops.dense >= w) {
++            // Every pixel of the row is written.
++            rowLoops.apply[out != in](out != in ? in : nullptr, out, x1 - x0, r, b, keyPx, select, up + x0, mid + x0, down + x0, lsb + x0);
++        } else {
++            if (out != in)
++                memcpy(out, in, size_t { 4 } * (x1 - x0));
++            lds_noise::forEachSet(gate(y), w, [&](int x) LDS_INLINE {
++                uint8_t* p = out + size_t { 4 } * (x - x0);
++                const uint32_t o = lds_noise::load(p);
++                lds_noise::store(p, lds_noise::apply(o, lds_noise::hash(o, r, b, keyPx, mid[x + 2] + mid[x] + down[x + 1] + up[x + 1]), select, lsb[x]));
++            });
++        }
++    }
++}
++
++// ldsNoiseRect over whole rows, written to the same rows of `dst` (same layout; may be `src`).
++inline void ldsNoiseRows(LDSNoiseRule rule, const uint8_t* src, uint8_t* dst, size_t stride, int w, int h, bool bgra, int y0, int y1)
++{
++    if (y0 < y1)
++        ldsNoiseRect(rule, src, stride, w, h, bgra, 0, w, y0, y1, dst + y0 * stride, stride);
++}
++
++#undef LDS_INLINE
++
++// What an export (toDataURL, toBlob, convertToBlob) of `source` encodes in the "profile" mode: an
++// unaccelerated copy with the pixel rule applied to its premultiplied pixels, which the encoder
++// then reads as it reads `source` (opaque pixels, the only ones the rule reads or changes, are the
++// same premultiplied or not). nullptr without a key, and for buffers the rule does not cover (not
++// 8-bit, e.g. float16, or not at scale 1): the caller exports `source` unchanged.
++inline RefPtr<ImageBuffer> ldsNoiseImageBuffer(ImageBuffer& source, LDSNoiseRule rule)
++{
++    const PixelFormat pixelFormat = source.pixelFormat();
++    if (!ldsNoiseKey() || source.resolutionScale() != 1 || (pixelFormat != PixelFormat::BGRA8 && pixelFormat != PixelFormat::BGRX8))
++        return nullptr;
++    const IntRect rect { { }, source.truncatedLogicalSize() };
++    if (rect.isEmpty())
++        return nullptr;
++    RefPtr pixels = source.getPixelBuffer({ AlphaPremultiplication::Premultiplied, PixelFormat::BGRA8, source.colorSpace() }, rect);
++    RefPtr copy = ImageBuffer::create(rect.size(), RenderingMode::Unaccelerated, RenderingPurpose::Unspecified, 1, source.colorSpace(), pixelFormat);
++    if (!pixels || !copy)
++        return nullptr;
++    uint8_t* data = pixels->bytes().data();
++    ldsNoiseRows(rule, data, data, size_t { 4 } * rect.width(), rect.width(), rect.height(), /* bgra */ true, 0, rect.height());
++    copy->putPixelBuffer(*pixels, rect, { }, AlphaPremultiplication::Premultiplied);
++    return copy;
++}
++
++// Audio: replaces the low 8 mantissa bits of each finite, non-zero sample whose low 8 bits are
++// not all 0 by the low byte of Mix(K_au ^ its other 15 mantissa bits), so f(f(x)) = f(x),
++// f(-x) = -f(x) and f(2x) = 2f(x); the relative change is below 2^-15. Offline render, AudioWorklet
++// and analyser threads all call this.
++inline void ldsNoiseAudio(std::span<float> data)
++{
++    const std::optional<uint64_t> key = ldsNoiseKey();
++    if (!key)
++        return;
++    const uint64_t keyAu = ldsNoiseMix(*key ^ 0x617564696f000000u); // "audio"
++#if CPU(ARM64)
++    // arm64 has no 64-bit vector multiply, and Mix per sample cost a render 6%: Mix's low byte for each of the 2^15
++    // mantissa values the rule hashes, once per process (the key is), bit for bit the loop's (Chromium 0078's way)
++    static const uint8_t* const table = [keyAu] {
++        auto* t = new uint8_t[1 << 15];
++        for (uint32_t x = 0; x < (1u << 15); ++x)
++            t[x] = static_cast<uint8_t>(ldsNoiseMix(keyAu ^ x));
++        return t;
++    }();
++    for (float& sample : data) {
++        uint32_t bits;
++        __builtin_memcpy(&bits, &sample, 4);
++        const bool change = (bits & 0xFFu) && (bits & 0x7F800000u) != 0x7F800000u;
++        bits = change ? (bits & ~0xFFu) | table[(bits & 0x7FFFFFu) >> 8] : bits;
++        __builtin_memcpy(&sample, &bits, 4);
++    }
++#else
++    lds_noise::loops().audio(data.data(), data.size(), keyAu);
++#endif
++}
++
++} // namespace WebCore
++
++WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
+--- a/Source/WebCore/html/HTMLCanvasElement.cpp
++++ b/Source/WebCore/html/HTMLCanvasElement.cpp
+@@ -57,6 +57,7 @@
+ #include "InspectorInstrumentation.h"
+ #include "JSDOMConvertDictionary.h"
+ #include "JSNodeCustomInlines.h"
++#include "LDSNoise.h"
+ #include "LocalFrame.h"
+ #include "LocalFrameLoaderClient.h"
+ #include "Logging.h"
+@@ -666,6 +667,24 @@
+     return qualityNumber;
+ }
+ 
++// Local Device Studio (LDSNoise.h): the pixel rule of an export. A transferControlToOffscreen()
++// placeholder gets the 2D rule: WebKitGTK offers WebGL to an OffscreenCanvas only with
++// AllowWebGLInWorkers, which is off.
++static LDSNoiseRule ldsNoiseRule(CanvasRenderingContext* context)
++{
++    return context && context->isWebGL() ? LDSNoiseRule::WebGL : LDSNoiseRule::Canvas2D;
++}
++
++// Local Device Studio: the export's buffer with the profile noise rule applied (the buffer itself without a noise key).
++static RefPtr<ImageBuffer> ldsNoised(RefPtr<ImageBuffer>&& buffer, CanvasRenderingContext* context)
++{
++    if (buffer) {
++        if (RefPtr noised = ldsNoiseImageBuffer(*buffer, ldsNoiseRule(context)))
++            return noised;
++    }
++    return WTF::move(buffer);
++}
++
+ ExceptionOr<UncachedString> HTMLCanvasElement::toDataURL(const String& mimeType, JSC::JSValue qualityValue)
+ {
+     if (!originClean())
+@@ -695,7 +714,7 @@
+         protect(canvasBaseScriptExecutionContext())->addConsoleMessage(MessageSource::Rendering, MessageLevel::Info, consoleMessage);
+         return UncachedString { url };
+     }
+-    return UncachedString { encodeDataURL(makeRenderingResultsAvailable(), encodingMIMEType, quality) };
++    return UncachedString { encodeDataURL(ldsNoised(makeRenderingResultsAvailable(), m_context.get()), encodingMIMEType, quality) };
+ }
+ 
+ ExceptionOr<UncachedString> HTMLCanvasElement::toDataURL(const String& mimeType)
+@@ -726,7 +745,7 @@
+         blobData = encodeData(imageData->byteArrayPixelBuffer().get(), encodingMIMEType, quality);
+ #endif
+     else
+-        blobData = encodeData(makeRenderingResultsAvailable(), encodingMIMEType, quality);
++        blobData = encodeData(ldsNoised(makeRenderingResultsAvailable(), m_context.get()), encodingMIMEType, quality);
+ 
+     RefPtr<Blob> blob;
+     if (!blobData.isEmpty())
+--- a/Source/WebCore/html/OffscreenCanvas.cpp
++++ b/Source/WebCore/html/OffscreenCanvas.cpp
+@@ -47,6 +47,7 @@
+ #include "JSDOMConvertDictionary.h"
+ #include "JSDOMConvertInterface.h"
+ #include "JSDOMPromiseDeferred.h"
++#include "LDSNoise.h"
+ #include "MIMETypeRegistry.h"
+ #include "OffscreenCanvasRenderingContext2D.h"
+ #include "Page.h"
+@@ -331,8 +332,13 @@
+     Vector<uint8_t> blobData;
+     if (context && context->requiresScriptTrackingPrivacyProtection(ScriptTrackingPrivacyCategory::Canvas))
+         blobData = encodeData(createImageForNoiseInjection(), encodingMIMEType, quality);
+-    else
+-        blobData = encodeData(makeRenderingResultsAvailable(), encodingMIMEType, quality);
++    else {
++        RefPtr buffer = makeRenderingResultsAvailable();
++        // Local Device Studio: the "profile" noise mode's pixel rule (LDSNoise.h).
++        if (RefPtr noised = buffer ? ldsNoiseImageBuffer(*buffer, m_context && m_context->isWebGL() ? LDSNoiseRule::WebGL : LDSNoiseRule::Canvas2D) : nullptr)
++            buffer = WTF::move(noised);
++        blobData = encodeData(WTF::move(buffer), encodingMIMEType, quality);
++    }
+ 
+     if (blobData.isEmpty()) {
+         promise->reject(ExceptionCode::EncodingError);
+--- a/Source/WebCore/html/canvas/WebGLRenderingContextBase.cpp
++++ b/Source/WebCore/html/canvas/WebGLRenderingContextBase.cpp
+@@ -74,6 +74,7 @@
+ #include "JSDOMPromiseDeferred.h"
+ #include "JSExecState.h"
+ #include "KHRParallelShaderCompile.h"
++#include "LDSNoise.h"
+ #include "LocalDOMWindow.h"
+ #include "LocalFrame.h"
+ #include "LocalFrameLoaderClient.h"
+@@ -3042,7 +3043,62 @@
+     clearIfComposited(CallerTypeOther);
+     auto data = pixels.mutableSpan().subspan(packSizes->initialSkipBytes, packSizes->imageBytes);
+     const bool packReverseRowOrder = false;
+-    protect(graphicsContextGL())->readPixels(rect, format, type, data, m_packParameters.alignment, m_packParameters.rowLength, packReverseRowOrder);
++    // Local Device Studio: in the "profile" noise mode, RGBA8 reads of the default framebuffer get
++    // the WebGL pixel rule (LDSNoise.h), decided over the whole drawing buffer: in place when the
++    // read covers it, otherwise from reads 1 pixel larger on every side (clipped to the drawing
++    // buffer) instead of the requested one, so a read of any part agrees with a read of the whole
++    // and with toDataURL(). Destination pixels outside the drawing buffer, and row padding, stay as
++    // they are (validateReadPixelsDimensions() has rejected pack states whose rows overlap); a read
++    // buffer of NONE is left to the original call. A SharedArrayBuffer destination, which a worker
++    // can read during the call, only ever receives final values: the rule is applied in a buffer of
++    // this thread, then copied.
++    const IntSize size { drawingBufferWidth(), drawingBufferHeight() };
++    auto clip = [](int64_t v, int limit) {
++        return static_cast<int>(std::clamp<int64_t>(v, 0, limit));
++    };
++    const int fromX = clip(x, size.width()), toX = clip(int64_t { x } + width, size.width());
++    const int fromY = clip(y, size.height()), toY = clip(int64_t { y } + height, size.height());
++    const bool noise = ldsNoiseKey() && format == GraphicsContextGL::RGBA && type == GraphicsContextGL::UNSIGNED_BYTE
++        && !getFramebufferBinding(isWebGL2() ? GraphicsContextGL::READ_FRAMEBUFFER : GraphicsContextGL::FRAMEBUFFER) && fromX < toX && fromY < toY
++        && (!isWebGL2() || graphicsContextGL()->getInteger(GraphicsContextGL::READ_BUFFER) != GraphicsContextGL::NONE);
++    const bool shared = pixels.isShared();
++    if (!noise || (!shared && !x && !y && width == size.width() && height == size.height())) {
++        graphicsContextGL()->readPixels(rect, format, type, data, m_packParameters.alignment, m_packParameters.rowLength, packReverseRowOrder);
++        // shortcut: a read that fails without losing the context (out of memory) gets the rule on the
++        // page's own bytes; check the read's result if that ever matters.
++        if (noise)
++            ldsNoiseRows(LDSNoiseRule::WebGL, data.data(), data.data(), packSizes->alignedRowBytes, width, height, /* bgra */ false, 0, height);
++        return;
++    }
++    // Columns fromX..toX - 1 of rows fromY..toY - 1 go to the page, read with 1 more pixel on every
++    // side (clipped to the drawing buffer): every pixel ldsNoiseRect reads. The rows are read in
++    // strips through a buffer this thread keeps, at most 4 MiB (as large as the largest strip), so
++    // that repeated reads do not pay for fresh pages; each strip reads 1 row more above and below
++    // than it writes, so the result is that of one read. The buffer is all zero between reads, so a
++    // read that fails gives zeros, never an earlier read's pixels.
++    WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN // the rows of a destination whose bounds readPixels validated
++    const size_t rowBytes = packSizes->alignedRowBytes;
++    const int areaX = clip(int64_t { x } - 1, size.width()), areaWidth = clip(int64_t { x } + width + 1, size.width()) - areaX;
++    const size_t stride = size_t { 4 } * areaWidth, run = size_t { 4 } * (toX - fromX);
++    const int strip = static_cast<int>(std::max<size_t>((size_t { 4 } << 20) / stride, 3)) - 2;
++    static thread_local std::vector<uint8_t> area;
++    area.resize(std::max(area.size(), stride * (std::min(toY - fromY, strip) + 2)));
++    uint8_t* inside = data.data() + static_cast<size_t>(fromY - int64_t { y }) * rowBytes + static_cast<size_t>(fromX - int64_t { x }) * 4;
++    for (int stripY = fromY; stripY < toY; stripY += strip) {
++        const int endY = std::min(stripY + strip, toY), areaY = std::max(stripY - 1, 0), areaHeight = std::min(endY + 1, size.height()) - areaY;
++        graphicsContextGL()->readPixels({ areaX, areaY, areaWidth, areaHeight }, GraphicsContextGL::RGBA, GraphicsContextGL::UNSIGNED_BYTE, std::span { area.data(), stride * areaHeight }, 4, 0, false);
++        uint8_t* out = inside + static_cast<size_t>(stripY - fromY) * rowBytes;
++        if (!shared)
++            ldsNoiseRect(LDSNoiseRule::WebGL, area.data(), stride, areaWidth, areaHeight, /* bgra */ false, fromX - areaX, toX - areaX, stripY - areaY, endY - areaY, out, rowBytes);
++        else {
++            uint8_t* rows = area.data() + static_cast<size_t>(stripY - areaY) * stride + size_t { 4 } * (fromX - areaX);
++            ldsNoiseRect(LDSNoiseRule::WebGL, area.data(), stride, areaWidth, areaHeight, /* bgra */ false, fromX - areaX, toX - areaX, stripY - areaY, endY - areaY, rows, stride); // in place
++            for (int row = 0; row < endY - stripY; ++row)
++                memcpy(out + row * rowBytes, rows + row * stride, run);
++        }
++        memset(area.data(), 0, stride * areaHeight);
++    }
++    WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
+ }
+ 
+ void WebGLRenderingContextBase::renderbufferStorage(GCGLenum target, GCGLenum internalformat, GCGLsizei width, GCGLsizei height)
+--- a/Source/WebCore/Modules/webaudio/OfflineAudioDestinationNode.cpp
++++ b/Source/WebCore/Modules/webaudio/OfflineAudioDestinationNode.cpp
+@@ -37,6 +37,7 @@
+ #include "AudioWorkletMessagingProxy.h"
+ #include "Exception.h"
+ #include "HRTFDatabaseLoader.h"
++#include "LDSNoise.h"
+ #include "OfflineAudioContext.h"
+ #include "WorkerRunLoop.h"
+ #include <JavaScriptCore/GenericTypedArrayViewInlines.h>
+@@ -187,6 +188,8 @@
+             auto source = m_renderBus->channel(channelIndex)->span().first(framesAvailableToCopy);
+             auto destination = m_renderTarget->channelData(channelIndex)->typedMutableSpan();
+             memcpySpan(destination.subspan(m_destinationOffset), source);
++            // Local Device Studio: the "profile" noise mode's audio rule (LDSNoise.h) on the result.
++            ldsNoiseAudio(destination.subspan(m_destinationOffset, framesAvailableToCopy));
+         }
+         
+         m_destinationOffset += framesAvailableToCopy;
+--- a/Source/WebCore/Modules/webaudio/RealtimeAnalyser.h
++++ b/Source/WebCore/Modules/webaudio/RealtimeAnalyser.h
+@@ -64,7 +64,10 @@
+     void getByteTimeDomainData(JSC::Uint8Array&);
+ 
+     // The audio thread writes input data here.
+-    void writeInput(AudioBus&, size_t framesToProcess);
++    // Local Device Studio: `ldsNoise` (offline contexts) applies the "profile" noise mode's audio
++    // rule to the input first (LDSNoise.h), so every getter returns data derived from the same
++    // samples as the rendered result.
++    void writeInput(AudioBus&, size_t framesToProcess, bool ldsNoise = false);
+ 
+     static constexpr double DefaultSmoothingTimeConstant { 0.8 };
+     static constexpr double DefaultMinDecibels { -100 };
+--- a/Source/WebCore/Modules/webaudio/RealtimeAnalyser.cpp
++++ b/Source/WebCore/Modules/webaudio/RealtimeAnalyser.cpp
+@@ -32,6 +32,7 @@
+ #include "AudioNode.h"
+ #include "AudioUtilities.h"
+ #include "FFTFrame.h"
++#include "LDSNoise.h"
+ #include "VectorMath.h"
+ #include <JavaScriptCore/Float32Array.h>
+ #include <JavaScriptCore/Uint8Array.h>
+@@ -74,7 +75,7 @@
+     return true;
+ }
+ 
+-void RealtimeAnalyser::writeInput(AudioBus& bus, size_t framesToProcess)
++void RealtimeAnalyser::writeInput(AudioBus& bus, size_t framesToProcess, bool ldsNoise)
+ {
+     bool isBusGood = bus.numberOfChannels() > 0 && bus.channel(0)->length() >= framesToProcess;
+     ASSERT(isBusGood);
+@@ -94,6 +95,8 @@
+     // Then save the result in the m_inputBuffer at the appropriate place.
+     m_downmixBus->zero();
+     m_downmixBus->sumFrom(bus);
++    if (ldsNoise)
++        ldsNoiseAudio(m_downmixBus->channel(0)->mutableSpan().first(framesToProcess));
+     memcpySpan(destination, m_downmixBus->channel(0)->span().first(framesToProcess));
+ 
+     m_writeIndex += framesToProcess;
+--- a/Source/WebCore/Modules/webaudio/AnalyserNode.cpp
++++ b/Source/WebCore/Modules/webaudio/AnalyserNode.cpp
+@@ -87,7 +87,7 @@
+ 
+     // Give the analyser the audio which is passing through this AudioNode. This must always
+     // be done so that the state of the Analyser reflects the current input.
+-    m_analyser.writeInput(inputBus.get(), framesToProcess);
++    m_analyser.writeInput(inputBus.get(), framesToProcess, /* ldsNoise */ context().isOfflineContext());
+ 
+     if (!input(0)->isConnected()) {
+         outputBus->zero();
+--- a/Source/WebCore/Modules/webaudio/ScriptProcessorNode.cpp
++++ b/Source/WebCore/Modules/webaudio/ScriptProcessorNode.cpp
+@@ -39,6 +39,7 @@
+ #include "EventNames.h"
+ #include "EventTargetInlines.h"
+ #include "ExceptionOr.h"
++#include "LDSNoise.h"
+ #include <JavaScriptCore/Float32Array.h>
+ #include <wtf/MainThread.h>
+ #include <wtf/TZoneMallocInlines.h>
+@@ -247,6 +248,13 @@
+     double playbackTime = (context().currentSampleFrame() + m_bufferSize) / static_cast<double>(context().sampleRate());
+ 
+     auto inputBufferForJS = createInputBufferForJS(inputBuffer);
++    // Local Device Studio: the "profile" noise mode's audio rule (LDSNoise.h) on an offline context's input.
++    if (inputBufferForJS && context().isOfflineContext()) {
++        for (unsigned channel = 0; channel < inputBufferForJS->numberOfChannels(); ++channel) {
++            if (RefPtr data = inputBufferForJS->channelData(channel))
++                ldsNoiseAudio(data->typedMutableSpan());
++        }
++    }
+     auto outputBufferForJS = createOutputBufferForJS(*outputBuffer);
+ 
+     // Call the JavaScript event handler which will do the audio processing.
+--- a/Source/WebCore/Modules/webaudio/AudioWorkletProcessor.h
++++ b/Source/WebCore/Modules/webaudio/AudioWorkletProcessor.h
+@@ -65,6 +65,9 @@
+     MessagePort& port() LIFETIME_BOUND { return m_port.get(); }
+ 
+     bool process(const Vector<RefPtr<AudioBus>>& inputs, Vector<Ref<AudioBus>>& outputs, const MemoryCompactLookupOnlyRobinHoodHashMap<String, std::unique_ptr<AudioFloatArray>>& paramValuesMap, bool& threwException);
++    // Local Device Studio: when set (offline contexts), the inputs process() reads get the "profile"
++    // noise mode's audio rule (LDSNoise.h).
++    void setLDSNoise(bool on) { m_ldsNoise = on; }
+ 
+     JSValueInWrappedObject& jsInputsWrapper() LIFETIME_BOUND { return m_jsInputs; }
+     JSValueInWrappedObject& jsOutputsWrapper() LIFETIME_BOUND { return m_jsOutputs; }
+@@ -80,6 +83,7 @@
+     JSValueInWrappedObject m_jsInputs;
+     JSValueInWrappedObject m_jsOutputs;
+     JSValueInWrappedObject m_jsParamValues;
++    bool m_ldsNoise { false };
+ };
+ 
+ WebCoreOpaqueRoot NODELETE root(AudioWorkletProcessor*);
+--- a/Source/WebCore/Modules/webaudio/AudioWorkletProcessor.cpp
++++ b/Source/WebCore/Modules/webaudio/AudioWorkletProcessor.cpp
+@@ -38,6 +38,7 @@
+ #include "JSCallbackData.h"
+ #include "JSDOMExceptionHandling.h"
+ #include "JSValueInWrappedObjectInlines.h"
++#include "LDSNoise.h"
+ #include "MessagePort.h"
+ #include "ScriptWrappableInlines.h"
+ #include "WebCoreOpaqueRoot.h"
+@@ -119,7 +120,7 @@
+ enum class ShouldPopulateWithBusData : bool { No, Yes };
+ 
+ template <typename T>
+-static JSArray* constructFrozenJSArray(VM& vm, JSGlobalObject& globalObject, const T& bus, ShouldPopulateWithBusData shouldPopulateWithBusData)
++static JSArray* constructFrozenJSArray(VM& vm, JSGlobalObject& globalObject, const T& bus, ShouldPopulateWithBusData shouldPopulateWithBusData, bool ldsNoise = false)
+ {
+     auto scope = DECLARE_THROW_SCOPE(vm);
+ 
+@@ -129,6 +130,8 @@
+         auto* channel = bus->channel(j);
+         auto array = constructJSFloat32Array(vm, globalObject, channel->length(), shouldPopulateWithBusData == ShouldPopulateWithBusData::Yes ? channel->span() : std::span<const float> { });
+         RETURN_IF_EXCEPTION(scope, nullptr);
++        if (ldsNoise) // Local Device Studio: LDSNoise.h
++            ldsNoiseAudio(array->typedSpan());
+         channelsData->setIndexQuickly(vm, j, array);
+     }
+     JSC::objectConstructorFreeze(&globalObject, channelsData);
+@@ -137,12 +140,12 @@
+ }
+ 
+ template <typename T>
+-static JSArray* constructFrozenJSArray(VM& vm, JSGlobalObject& globalObject, const Vector<T>& buses, ShouldPopulateWithBusData shouldPopulateWithBusData)
++static JSArray* constructFrozenJSArray(VM& vm, JSGlobalObject& globalObject, const Vector<T>& buses, ShouldPopulateWithBusData shouldPopulateWithBusData, bool ldsNoise = false)
+ {
+     auto scope = DECLARE_THROW_SCOPE(vm);
+     auto* array = JSArray::create(vm, globalObject.originalArrayStructureForIndexingType(ArrayWithContiguous), buses.size());
+     for (unsigned i = 0; i < buses.size(); ++i) {
+-        auto* innerArray = constructFrozenJSArray(vm, globalObject, buses[i], shouldPopulateWithBusData);
++        auto* innerArray = constructFrozenJSArray(vm, globalObject, buses[i], shouldPopulateWithBusData, ldsNoise);
+         RETURN_IF_EXCEPTION(scope, nullptr);
+         array->setIndexQuickly(vm, i, innerArray);
+     }
+@@ -176,7 +179,7 @@
+     }
+ }
+ 
+-static bool copyDataFromBusesToJSArray(VM& vm, JSGlobalObject& globalObject, const Vector<RefPtr<AudioBus>>& buses, JSArray* jsArray)
++static bool copyDataFromBusesToJSArray(VM& vm, JSGlobalObject& globalObject, const Vector<RefPtr<AudioBus>>& buses, JSArray* jsArray, bool ldsNoise)
+ {
+     auto scope = DECLARE_THROW_SCOPE(vm);
+ 
+@@ -197,6 +200,8 @@
+             if (!jsChannelArray || jsChannelArray->isShared() || jsChannelArray->length() != channel->length())
+                 return false;
+             memcpySpan(jsChannelArray->typedSpan(), channel->mutableSpan().first(jsChannelArray->length()));
++            if (ldsNoise) // Local Device Studio: LDSNoise.h
++                ldsNoiseAudio(jsChannelArray->typedSpan());
+         }
+     }
+     return true;
+@@ -272,10 +277,12 @@
+ {
+     auto scope = DECLARE_THROW_SCOPE(vm);
+     // For performance reasons, we cache the arrays passed to JS and reconstruct them only when the topology changes.
+-    bool success = copyDataFromBusesToJSArray(vm, globalObject, inputs, toJSArray(m_jsInputs));
++    // Local Device Studio: an offline context's processor reads its inputs with the "profile" noise
++    // mode's audio rule (LDSNoise.h).
++    bool success = copyDataFromBusesToJSArray(vm, globalObject, inputs, toJSArray(m_jsInputs), m_ldsNoise);
+     RETURN_IF_EXCEPTION(scope, void());
+     if (!success) {
+-        auto* array = constructFrozenJSArray(vm, globalObject, inputs, ShouldPopulateWithBusData::Yes);
++        auto* array = constructFrozenJSArray(vm, globalObject, inputs, ShouldPopulateWithBusData::Yes, m_ldsNoise);
+         RETURN_IF_EXCEPTION(scope, void());
+         m_jsInputs.set(globalObject, wrapper(), array);
+     }
+--- a/Source/WebCore/Modules/webaudio/AudioWorkletNode.cpp
++++ b/Source/WebCore/Modules/webaudio/AudioWorkletNode.cpp
+@@ -249,6 +249,7 @@
+     }
+ 
+     bool threwException = false;
++    m_processor->setLDSNoise(context().isOfflineContext()); // Local Device Studio: LDSNoise.h
+     if (!m_processor->process(m_inputs, m_outputs, m_paramValuesMap, threwException))
+         didFinishProcessingOnRenderingThread(threwException);
+ }

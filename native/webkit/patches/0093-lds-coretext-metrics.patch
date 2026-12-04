@@ -1,0 +1,495 @@
+Subject: [PATCH] LDS: coretext metrics
+
+LDS-Features: coretext_metrics
+--- a/Source/WebCore/platform/graphics/ComplexTextController.cpp
++++ b/Source/WebCore/platform/graphics/ComplexTextController.cpp
+@@ -721,6 +721,7 @@
+     FloatPoint ldsTextOrigin;
+     bool ldsTextOrder = LDSCoreText::enabled() && ldsSafariPath != FontCascade::CodePath::Complex; // LDS (0091)
+     Vector<unsigned, 64> ldsStringOffsets; // LDS (0091): each adjusted glyph's character in the text
++    Vector<std::pair<float, float>, 64> ldsShaped; // LDS (0093): each adjusted glyph's shaped advance and synthetic bold
+ #endif
+     // We are iterating in glyph order, not string order. Compare this to WidthIterator::advanceInternal()
+     for (size_t runIndex = 0; runIndex < runCount; ++runIndex) {
+@@ -805,6 +806,10 @@
+                     advance.expand(-origins[0].x(), -origins[0].y());
+             }
+ 
++#if USE(SKIA)
++            if (ldsTextOrder)
++                ldsShaped.append({ advance.width(), advance.width() ? font->syntheticBoldOffset() : 0 });
++#endif
+             // Only embolden glyphs that advance the pen, like the "zero width lurkers" guard below.
+             if (advance.width())
+                 advance.expand(font->syntheticBoldOffset(), 0);
+@@ -944,9 +949,93 @@
+             width += m_adjustedBaseAdvances[i].width();
+         m_totalAdvance.setWidth(width);
+     }
++    if (ldsTextOrder)
++        ldsApplyWidthIteratorRules(hasExtraSpacing, ldsStringOffsets, ldsShaped);
+ #endif
+ }
+ 
++#if USE(SKIA)
++// LDS (0093): the rest of Safari's WidthIterator for text it takes as simple (FontCascade::codePath). Its width: each
++// character's unshaped advance (its font's cmap glyph's widthForGlyph) in the text's order, each font range's shaping
++// difference (after minus before, a space's advance put back) where the range ends, then each glyph's synthetic bold
++// (applyCSSVisibilityRules), float sums in that order (Skia at 700 and 48 px, 'Ha': 66.29948425292969; the shaped and
++// emboldened advances summed, 66.29947662353516). Its glyph boxes (GlyphBounds::computeIfNeeded, run before the range
++// is shaped): each character's cmap glyph, not the glyph shaping made of it, the vertical extent of all of them, the
++// first character's left overflow and the last one's right overflow past its unshaped advance (Didot maps digits to
++// oldstyle figures that its morx makes lining: Safari's '0' at 48 px has the oldstyle figure's box, descent 0.609375,
++// not the lining one's 0.671875; Marker Felt's, Zapfino's and Chalkboard SE's contextual forms alike).
++void ComplexTextController::ldsApplyWidthIteratorRules(bool hasExtraSpacing, std::span<const unsigned> stringOffsets, std::span<const std::pair<float, float>> shaped)
++{
++    struct Character {
++        unsigned offset;
++        char32_t character;
++        const Font* font;
++    };
++    Vector<Character, 64> characters;
++    for (auto& run : m_complexTextRuns) {
++        auto span = run->characters();
++        for (unsigned i = run->indexBegin(); i < run->indexEnd();) {
++            unsigned start = i;
++            char32_t character;
++            U16_NEXT(span, i, run->indexEnd(), character);
++            characters.append({ run->stringLocation() + start, character, &run->font() });
++        }
++    }
++    if (characters.isEmpty())
++        return;
++    std::ranges::stable_sort(characters.mutableSpan(), { }, &Character::offset);
++    bool plain = !hasExtraSpacing && m_fontCascade->textAutospace().isNoAutospace() && shaped.size() == stringOffsets.size()
++        && m_run->horizontalGlyphStretch() == 1;
++    Vector<unsigned, 64> glyphOrder(stringOffsets.size(), [](size_t i) { return static_cast<unsigned>(i); });
++    std::ranges::stable_sort(glyphOrder.mutableSpan(), { }, [&](unsigned i) { return stringOffsets[i]; });
++    float width = 0, before = 0, minY = std::numeric_limits<float>::max(), maxY = std::numeric_limits<float>::lowest();
++    float left = 0, right = 0;
++    const Font* rangeFont = nullptr;
++    unsigned rangeStart = 0;
++    auto commitRange = [&](unsigned end) {
++        float after = 0;
++        for (auto i : glyphOrder) {
++            if (stringOffsets[i] >= rangeStart && stringOffsets[i] < end)
++                after += shaped[i].first;
++        }
++        width += after - before;
++        before = 0;
++        rangeStart = end;
++    };
++    for (auto& [offset, character, font] : characters) {
++        if (character == tabCharacter || character == newlineCharacter || character == carriageReturn || isControlCharacter(character))
++            plain = false;
++        Glyph glyph = font->glyphForCharacter(character);
++        if (!glyph && isDefaultIgnorableCodePoint(character))
++            continue;
++        if (font != rangeFont) {
++            if (rangeFont)
++                commitRange(offset);
++            rangeFont = font;
++            rangeStart = offset;
++        }
++        float advance = font->widthForGlyph(glyph, Font::SyntheticBoldInclusion::Exclude);
++        width += advance;
++        before += advance;
++        auto bounds = font->boundsForGlyph(glyph);
++        if (!offset)
++            left = std::max<float>(0, -bounds.x());
++        maxY = std::max(maxY, bounds.maxY());
++        minY = std::min(minY, bounds.y());
++        right = std::max<float>(0, bounds.maxX() - advance);
++    }
++    commitRange(m_run->length());
++    for (auto i : glyphOrder)
++        width += shaped[i].second;
++    if (plain)
++        m_totalAdvance.setWidth(width);
++    m_minGlyphBoundingBoxY = minY;
++    m_maxGlyphBoundingBoxY = maxY;
++    m_minGlyphBoundingBoxX = -left;
++    m_ldsRightOverflow = right;
++}
++#endif
++
+ // Missing glyphs run constructor. Core Text will not generate a run of missing glyphs, instead falling back on
+ // glyphs from LastResort. We want to use the primary font's missing glyph in order to match the fast text code path.
+ ComplexTextController::ComplexTextRun::ComplexTextRun(const Font& font, std::span<const char16_t> characters, unsigned stringLocation, unsigned indexBegin, unsigned indexEnd, bool ltr)
+--- a/Source/WebCore/platform/graphics/ComplexTextController.h
++++ b/Source/WebCore/platform/graphics/ComplexTextController.h
+@@ -82,6 +82,9 @@
+     float maxGlyphBoundingBoxX() const { return m_maxGlyphBoundingBoxX; }
+     float minGlyphBoundingBoxY() const { return m_minGlyphBoundingBoxY; }
+     float maxGlyphBoundingBoxY() const { return m_maxGlyphBoundingBoxY; }
++#if USE(SKIA)
++    std::optional<float> ldsRightOverflow() const { return m_ldsRightOverflow; } // LDS (0093)
++#endif
+ 
+     class ComplexTextRun : public RefCounted<ComplexTextRun> {
+     public:
+@@ -217,6 +220,10 @@
+     float m_maxGlyphBoundingBoxX { std::numeric_limits<float>::lowest() };
+     float m_minGlyphBoundingBoxY { std::numeric_limits<float>::max() };
+     float m_maxGlyphBoundingBoxY { std::numeric_limits<float>::min() };
++#if USE(SKIA)
++    void ldsApplyWidthIteratorRules(bool hasExtraSpacing, std::span<const unsigned> stringOffsets, std::span<const std::pair<float, float>> shaped);
++    std::optional<float> m_ldsRightOverflow; // LDS (0093): Safari's WidthIterator's, past the text's width
++#endif
+ 
+     bool m_isLTROnly { true };
+     bool m_mayUseNaturalWritingDirection { false };
+--- a/Source/WebCore/platform/graphics/FontCascade.cpp
++++ b/Source/WebCore/platform/graphics/FontCascade.cpp
+@@ -37,6 +37,9 @@
+ #include "TextRun.h"
+ #include "TextShapingResultAndDisplayList.h"
+ #include "WidthIterator.h"
++#if USE(SKIA)
++#include "LDSCoreText.h" // LDS (0093)
++#endif
+ #include <ranges>
+ #include <wtf/MainThread.h>
+ #include <wtf/MathExtras.h>
+@@ -362,6 +365,10 @@
+             glyphOverflow->bottom = std::max<double>(glyphOverflow->bottom, controller.maxGlyphBoundingBoxY() - (glyphOverflow->computeBounds ? 0 : metricsOfPrimaryFont().descent()));
+             glyphOverflow->left = std::max<double>(0, -controller.minGlyphBoundingBoxX());
+             glyphOverflow->right = std::max<double>(0, controller.maxGlyphBoundingBoxX() - controller.totalAdvance().width());
++#if USE(SKIA)
++            if (auto right = controller.ldsRightOverflow()) // LDS (0093): WidthIterator's last-character rule
++                glyphOverflow->right = *right;
++#endif
+         }
+         return controller.totalAdvance().width();
+     }
+@@ -720,6 +727,13 @@
+ #if !USE(FONT_VARIANT_VIA_FEATURES) && !USE(FREETYPE)
+     if (run.length() > 1 && (enableKerning() || requiresShaping()))
+         return CodePath::Complex;
++#if USE(SKIA)
++    // LDS (0093): this port's WidthIterator does not shape (no Font::applyTransforms): a Safari identity's lone
++    // character is shaped as GTK shapes it, in ComplexTextController (Didot's '0' is morx's lining figure, 8.32 px wide
++    // at 16 px as in Safari, not its cmap's oldstyle one, 8.896)
++    if (run.length() == 1 && LDSCoreText::enabled() && (enableKerning() || requiresShaping()))
++        return CodePath::Complex;
++#endif
+ #endif
+ 
+     if (!run.characterScanForCodePath())
+--- a/Source/WebCore/platform/graphics/skia/FontCacheSkia.cpp
++++ b/Source/WebCore/platform/graphics/skia/FontCacheSkia.cpp
+@@ -326,7 +326,9 @@
+     float slope = static_cast<float>(description.fontStyleSlope().value_or(normalItalicValue()));
+     float gxWidth = width <= 125 ? width / 100 : width <= 150 ? (width + 125) / 200 : (width + 400) / 400;
+     if (traits) {
+-        set(SkSetFourByteTag('w', 'g', 'h', 't'), gx ? (weight + 109.3f) / 523.7f : weight);
++        // LDS (0093): denormalizeGXWeight's double literals (FontMetricsNormalization.h): CSS 900 is wght 1.927248477935791,
++        // not float's 1.9272483587265015
++        set(SkSetFourByteTag('w', 'g', 'h', 't'), gx ? static_cast<float>((weight + 109.3) / 523.7) : weight);
+         set(SkSetFourByteTag('w', 'd', 't', 'h'), gx ? gxWidth : width);
+         if (description.fontStyleAxis() == FontStyleAxis::ital)
+             set(SkSetFourByteTag('i', 't', 'a', 'l'), 1);
+--- a/Source/WebCore/platform/graphics/skia/FontSkia.cpp
++++ b/Source/WebCore/platform/graphics/skia/FontSkia.cpp
+@@ -53,10 +53,9 @@
+ 
+     const auto& font = m_platformData.skFont();
+     // LDS (0084): CoreText's exact box; 0092: the outline from the HarfBuzz font's face, not Skia's 64 px path
+-    if (auto coreText = LDSCoreText::bounds(font, glyph, LDSCoreText::enabled() && m_platformData.skiaHarfBuzzFont() ? m_platformData.hbFont() : nullptr)) {
+-        coreText->fRight += m_syntheticBoldOffset; // LDS (0085): and a synthetic bold's width, as FontCoreText.cpp
+-        return *coreText;
+-    }
++    // LDS (0085): and a synthetic bold's width, as FontCoreText.cpp; 0093: its FloatRect from CoreText's CGRect
++    if (auto coreText = LDSCoreText::cocoaRect(font, glyph, LDSCoreText::enabled() && m_platformData.skiaHarfBuzzFont() ? m_platformData.hbFont() : nullptr, m_syntheticBoldOffset))
++        return FloatRect((*coreText)[0], (*coreText)[1], (*coreText)[2], (*coreText)[3]);
+     SkRect bounds = font.getBounds(glyph, nullptr);
+     if (!font.isSubpixel()) {
+         SkIRect rect;
+@@ -78,13 +77,14 @@
+     font.getBounds(glyphs.span(), bounds.mutableSpan(), nullptr);
+     if (LDSCoreText::enabled()) { // LDS (0084): CoreText's exact boxes
+         auto* hbFont = m_platformData.skiaHarfBuzzFont() ? m_platformData.hbFont() : nullptr; // LDS (0092): the outlines from its face
++        Vector<FloatRect, inlineGlyphRunCapacity> rects;
+         for (size_t i = 0; i < glyphs.size(); ++i) {
+-            if (auto coreText = LDSCoreText::bounds(font, glyphs[i], hbFont)) {
+-                bounds[i] = *coreText;
+-                bounds[i].fRight += m_syntheticBoldOffset; // LDS (0085)
+-            }
++            if (auto coreText = LDSCoreText::cocoaRect(font, glyphs[i], hbFont, m_syntheticBoldOffset)) // LDS (0085, 0093)
++                rects.append(FloatRect((*coreText)[0], (*coreText)[1], (*coreText)[2], (*coreText)[3]));
++            else
++                rects.append(bounds[i]);
+         }
+-        return bounds.map<Vector<FloatRect, inlineGlyphRunCapacity>>([](const auto& rect) -> FloatRect { return rect; });
++        return rects;
+     }
+     return bounds.map<Vector<FloatRect, inlineGlyphRunCapacity>>([&](const auto& boundsRect) -> auto {
+         if (font.isSubpixel())
+--- a/Source/WebCore/platform/graphics/skia/LDSCoreText.h
++++ b/Source/WebCore/platform/graphics/skia/LDSCoreText.h
+@@ -23,6 +23,7 @@
+ #include "LDSApple.h"
+ #include "LDSCoreTextFallback.h" // LDS (0085): kCoreTextSystemRanges, kCoreTextLastRanges
+ #include <algorithm>
++#include <array>
+ #include <cctype>
+ #include <map>
+ #include <tuple>
+@@ -355,7 +356,9 @@
+ inline std::optional<double> exactAdvance(const SkFont& font, uint16_t glyph, bool withTracking = true)
+ {
+     const SkTypeface* face = font.getTypeface();
+-    if (!enabled() || !face || font.isEmbolden() || font.getSkewX() || font.getScaleX() != 1)
++    // LDS (0093): a synthetic oblique is measured upright; Safari skews only its drawing (FontCascadeCoreText.cpp's
++    // text matrix: Skia and Kefa III italic as wide and as high as upright)
++    if (!enabled() || !face || font.isEmbolden() || font.getScaleX() != 1)
+         return std::nullopt;
+     auto upem = unitsPerEm(*face);
+     double size = font.getSize();
+@@ -370,6 +373,7 @@
+         if (size <= 0)
+             return 0.;
+         SkFont linear(font);
++        linear.setSkewX(0);
+         linear.setSubpixel(true);
+         linear.setHinting(SkFontHinting::kNone);
+         linear.setLinearMetrics(true);
+@@ -441,7 +445,12 @@
+ // em's middle; from 24 px on (s + 0.0001) / s as large (LDS Chromium 0033's rule); shifted right by W times the face's
+ // 'trak' value / 2.5 em (`trackUnits`, trackingUnits(): macOS 27.2, 1 to 100 px in quarter pixels, AppleColorEmoji and
+ // .AppleColorEmojiUI, 794 of 794 boxes; the regular face's trak is 0 from 29 px on).
+-inline SkRect emojiBox(double size, const SkRect& unit, double trackUnits, double upem)
++// LDS (0093): a box as CoreText's CGRect, in doubles, y up: origin (the minimum corner) and size
++struct CGBox {
++    double x, y, width, height;
++};
++
++inline CGBox emojiBox(double size, const SkRect& unit, double trackUnits, double upem)
+ {
+     double x0 = unit.left(), y0 = -unit.bottom(), w0 = unit.width(), h0 = unit.height();
+     double wide = emojiWidth(size), x, y, w, h;
+@@ -459,7 +468,7 @@
+         h = h0 * t;
+     }
+     x += (wide > size ? wide : size + 0.0001) * trackUnits / (2.5 * upem);
+-    return SkRect::MakeXYWH(x, -(y + h), w, h); // y down
++    return { x, y, w, h };
+ }
+ 
+ // HarfBuzz's drawing of an outline into a Skia path, y down (LDS 0092)
+@@ -495,16 +504,17 @@
+ // 16 px: 13.328125 as WebKit's LayoutUnit, CoreText's 13.328 is 13.3125). CoreText's box is the outline's rounded out
+ // to whole font units, its varied points in 1/64 unit (SF's 'g' at 24 px: its path -371.8125 to 1066.734375, its box
+ // -372 to 1067; a static face's points are whole units)
+-inline std::optional<SkRect> bounds(const SkFont& font, uint16_t glyph, hb_font_t* hbFont = nullptr)
++inline std::optional<CGBox> coreTextBox(const SkFont& font, uint16_t glyph, hb_font_t* hbFont = nullptr)
+ {
+     const SkTypeface* face = font.getTypeface();
+-    if (!enabled() || !face || font.isEmbolden() || font.getSkewX() || font.getScaleX() != 1)
++    if (!enabled() || !face || font.isEmbolden() || font.getScaleX() != 1) // LDS (0093): an oblique's upright box
+         return std::nullopt;
+     auto upem = unitsPerEm(*face);
+     if (!upem)
+         return std::nullopt;
+     double size = font.getSize();
+     SkFont em(font);
++    em.setSkewX(0);
+     em.setSize(*upem); // the outline's points in font units (Skia's path: from its canonical size, above)
+     em.setSubpixel(true);
+     em.setHinting(SkFontHinting::kNone);
+@@ -512,7 +522,7 @@
+     if (emojiFace(*face) != Emoji::None) {
+         SkRect e = em.getBounds(glyph, nullptr);
+         if (e.isEmpty())
+-            return SkRect::MakeEmpty();
++            return CGBox { };
+         SkRect unit = SkRect::MakeLTRB(0, -1, 1, 0); // an image: the em square
+         if (auto path = em.getPath(glyph); path && !path->isEmpty())
+             unit = SkRect::MakeLTRB(path->computeTightBounds().left() / *upem, path->computeTightBounds().top() / *upem,
+@@ -524,20 +534,47 @@
+         hb_font_draw_glyph(unscaled, glyph, pathDrawing(), &outline);
+         int scale = 0;
+         hb_font_get_scale(unscaled, &scale, nullptr);
+-        auto b = outline.isEmpty() || scale <= 0 ? std::nullopt : outline.computeTightBounds();
++        // LDS (0093): the box of all the outline's points, off-curve ones too (CoreText's: a TrueType face's glyf header box;
++        // Marker Felt's 'g' -191 units, its curve -184.875; Zapfino's 'm' right 17.32 px at 16 px, its curve 17.224)
++        auto b = outline.isEmpty() || scale <= 0 ? std::nullopt : std::optional<SkRect>(outline.computeBounds());
+         if (b) {
+             double k = size / scale, units = static_cast<double>(*upem) / scale;
+             auto down = [&](float v) { return std::floor(std::round(v * units * 64) / 64) / units; };
+             auto up = [&](float v) { return std::ceil(std::round(v * units * 64) / 64) / units; };
+-            return SkRect::MakeLTRB(down(b->left()) * k, down(b->top()) * k, up(b->right()) * k, up(b->bottom()) * k);
++            // LDS (0093): scaled corner by corner, as CGRectApplyAffineTransform (y up)
++            double left = down(b->left()) * k, right = up(b->right()) * k, bottom = -up(b->bottom()) * k, top = -down(b->top()) * k;
++            return CGBox { left, bottom, right - left, top - bottom };
+         }
+     }
+     auto path = em.getPath(glyph); // a variable face's too: FreeType draws its instance
+     if (!path)
+         return std::nullopt;
+-    SkRect b = path->computeTightBounds();
++    SkRect b = path->getBounds(); // LDS (0093): all points, as above
+     double k = size / *upem;
+-    return SkRect::MakeLTRB(b.left() * k, b.top() * k, b.right() * k, b.bottom() * k);
++    double left = b.left() * k, right = b.right() * k, bottom = -b.bottom() * k, top = -b.top() * k;
++    return CGBox { left, bottom, right - left, top - bottom };
++}
++
++// CoreText's box of `glyph` (y down) for HarfBuzz's extents; nullopt where Skia's stays
++inline std::optional<SkRect> bounds(const SkFont& font, uint16_t glyph, hb_font_t* hbFont = nullptr)
++{
++    auto b = coreTextBox(font, glyph, hbFont);
++    if (!b)
++        return std::nullopt;
++    return SkRect::MakeLTRB(b->x, -(b->y + b->height), b->x + b->width, -b->y);
++}
++
++// LDS (0093): WebKit's FloatRect of CoreText's box as FontCoreText.cpp's platformBoundsForGlyph makes it: each CGFloat
++// to float, then y = -maxY in float (x, y, width, height, y down; `boldOffset` added to the width). A rectangle of the
++// float edges loses the last bit (Zapfino's 'g' at 48 px: maxX 34.80000305175781 so, 34.79999542236328 from its edges:
++// a right overflow of 6 px, not 5.984375)
++inline std::optional<std::array<float, 4>> cocoaRect(const SkFont& font, uint16_t glyph, hb_font_t* hbFont, float boldOffset)
++{
++    auto b = coreTextBox(font, glyph, hbFont);
++    if (!b)
++        return std::nullopt;
++    float x = b->x, y = b->y, width = b->width, height = b->height;
++    return std::array<float, 4> { x, -(y + height), width + boldOffset, height };
+ }
+ 
+ struct VerticalMetrics {
+@@ -547,11 +584,15 @@
+     float lineSpacing;
+ };
+ 
+-// CoreText's value of a metric in font units at `size`: in 1/4096 px, rounded (CTFontGetAscent of TrueType faces on
+-// macOS 27.2: Songti SC's 1060 units at 16 px are 16.9599609, Snell Roundhand's ascent and descent 20.176025 together)
+-inline double fixed4096(double units, double size, double upem)
++// CoreText's value of a metric in font units at `size` (CTFontGetAscent, CTFontGetDescent and CTFontGetLeading of every
++// face in macOS 27.2's font folders at 9 sizes): a TrueType face's value a 16.16 fraction of the em, a CFF face's the
++// units times the font's scale 1 / upem rounded up in 1/2^27 (1000 units: 1 + 17 / 2^23, Hiragino Sans' 880 at 16 px
++// 14.080028533935547), back in units, then times size / upem. LDS (0093): 0084 rounded the pixels to 1/4096, which
++// is the same only at 16 px (Optima's ascent and descent at 32 px: 37.984375 in CoreText, 37.98388671875 so).
++inline double coreTextMetric(double units, double size, unsigned upem, bool truetype)
+ {
+-    return std::round(units * size / upem * 4096) / 4096;
++    double em = truetype ? std::round(units * 65536 / upem) / 65536 : units * std::ceil(134217728.0 / upem) / 134217728;
++    return em * upem * (size / upem);
+ }
+ 
+ // Font::platformInit's metrics as FontCoreText.cpp computes them from CoreText's (macOS): hhea's ascent, descent and
+@@ -569,28 +610,31 @@
+     if (!upem || !a || !d || !g || (!*a && !*d))
+         return std::nullopt;
+     double size = font.getSize();
+-    double ascentUnits = *a, descentUnits = -*d, gapUnits = *g;
++    double scaled = emojiFace(*face) == Emoji::Regular ? (emojiWidth(size) > size ? emojiWidth(size) : size + 0.0001) : size;
++    bool truetype = face->getTableSize(tag('g', 'l', 'y', 'f')) > 0 || emojiFace(*face) != Emoji::None;
++    // LDS (0093): CoreText's descent is the descender's magnitude (a positive one too)
++    auto metric = [&](double units) { return coreTextMetric(std::abs(units), scaled, *upem, truetype); };
++    // In CGFloat (double) until the end, as FontCoreText.cpp
++    double ascent = metric(*a), descent = metric(*d), lineGap = metric(*g);
++    // A MATH font's OS/2 typo values: FontCoreText.cpp's scaleEmToUnits(units, upem) * pointSize, in float
+     if (face->getTableSize(tag('M', 'A', 'T', 'H'))) {
+         constexpr auto os2 = tag('O', 'S', '/', '2');
+         auto ta = tableS16(*face, os2, 68), td = tableS16(*face, os2, 70), tg = tableS16(*face, os2, 72);
+         if (ta && td && tg) {
+-            ascentUnits = *ta;
+-            descentUnits = -*td;
+-            gapUnits = *tg;
++            float pointSize = size;
++            ascent = static_cast<float>(*ta) / *upem * pointSize;
++            descent = -(static_cast<float>(*td) / *upem) * pointSize;
++            lineGap = static_cast<float>(*tg) / *upem * pointSize;
+         }
+     }
+-    double scaled = emojiFace(*face) == Emoji::Regular ? (emojiWidth(size) > size ? emojiWidth(size) : size + 0.0001) : size;
+-    bool truetype = face->getTableSize(tag('g', 'l', 'y', 'f')) > 0 || emojiFace(*face) != Emoji::None;
+-    auto metric = [&](double units) { return truetype ? fixed4096(units, scaled, *upem) : units * scaled / *upem; };
+-    float ascent = metric(ascentUnits), descent = metric(descentUnits), lineGap = metric(gapUnits);
+     auto family = familyName(*face);
+     // LDS (0088): Safari draws .Hiragino Kaku Gothic Interface only as a face of the system font's cascade list entry
+     // .AppleJapaneseFont, a composite font whose metrics are the system font's (CoreText on macOS 27.2: SF's hhea, 1980
+     // and 432 of 2048, no line gap; the face's own: 13.0, 1.77 and 7.39 at 16 px), so kana, U+261D and U+2702 after
+     // system-ui keep the system font's line (18 at 16 px, not 22)
+     if (family == ".Hiragino Kaku Gothic Interface") {
+-        float a = fixed4096(1980, size, 2048), d = fixed4096(432, size, 2048);
+-        return VerticalMetrics { a, d, 0, static_cast<float>(std::lround(a) + std::lround(d)) };
++        double a = coreTextMetric(1980, size, 2048, true), d = coreTextMetric(432, size, 2048, true);
++        return VerticalMetrics { static_cast<float>(a), static_cast<float>(d), 0, static_cast<float>(std::lround(a) + std::lround(d)) };
+     }
+     if (local && (family == "Times" || family == "Helvetica" || family == "Courier"))
+         ascent += std::round((ascent + descent) * 0.15f);
+@@ -604,7 +648,7 @@
+         lineGap -= 3 - descent;
+         descent = 3;
+     }
+-    return VerticalMetrics { ascent, descent, lineGap, lineSpacing };
++    return VerticalMetrics { static_cast<float>(ascent), static_cast<float>(descent), static_cast<float>(lineGap), lineSpacing };
+ }
+ 
+ enum class Class : uint8_t { Sans, Serif, Script, Ornamental, Mono };
+@@ -1048,6 +1092,26 @@
+ // STAT: 0.8 per the axis' span above its default, Skia on macOS 27.2: wght 0.9725 -0.0100, 1.95 0.3458, 3.2 0.8007;
+ // OpenType: its CSS weight's), else macOS's own for its faces or its OS/2 weight class's (FreeType names a varied
+ // instance "Skia_.97249wght", which the table has not)
++// Whether `face` is a TrueType GX font (no STAT) at a wght other than its default (LDS 0093)
++inline bool variedGX(const SkTypeface& face)
++{
++    int count = face.getVariationDesignParameters({ });
++    if (count <= 0 || face.getTableSize(tag('S', 'T', 'A', 'T')))
++        return false;
++    std::vector<SkFontParameters::Variation::Axis> axes(count);
++    std::vector<SkFontArguments::VariationPosition::Coordinate> position(count);
++    if (face.getVariationDesignParameters({ axes.data(), axes.size() }) != count
++        || face.getVariationDesignPosition({ position.data(), position.size() }) != count)
++        return false;
++    for (auto& axis : axes) {
++        for (auto& coordinate : position) {
++            if (axis.tag == tag('w', 'g', 'h', 't') && coordinate.axis == axis.tag && coordinate.value != axis.def)
++                return true;
++        }
++    }
++    return false;
++}
++
+ inline double weightTrait(const SkTypeface& face)
+ {
+     int count = face.getVariationDesignParameters({ });
+@@ -1212,7 +1276,10 @@
+ // 175.631 as Safari's, not 166.742; at 900 (trait 0.337) none.
+ inline bool boldTrait(const SkTypeface& face)
+ {
+-    return weightTrait(face) >= 0.3 - 1e-6;
++    // LDS (0093): a varied TrueType GX instance has CoreText's bold bit from a lower trait (Skia on macOS 27.2:
++    // kCTFontTraitBold from wght 1.657, trait 0.2389 by weightTrait(), not at 1.6565: CSS 800, wght 1.736, is bold, no
++    // synthetic bold; 700, wght 1.545, is not)
++    return weightTrait(face) >= (variedGX(face) ? 0.2388 : 0.3 - 1e-6);
+ }
+ 
+ inline float syntheticBoldOffset(float size)
+@@ -1287,6 +1354,10 @@
+                         if (c.axis == axes[a].tag)
+                             v = c.value;
+                     }
++                    // LDS (0093): at most the axis' extremes as CoreText lists them (4 decimals, truncated: Skia's
++                    // wdth 1.3, not 1.3000031), where Safari's GX instance is (UnrealizedCoreTextFont.cpp: at font-stretch
++                    // 150%, wdth 1.375, 'r'+next -52 as at 1.3; CoreText at 1.3000031 -53)
++                    v = std::clamp<double>(v, std::trunc(axes[a].min * 10000) / 10000, std::trunc(axes[a].max * 10000) / 10000);
+                     v = std::clamp<double>(v, axes[a].min, axes[a].max);
+                     coordinates[a] = v > axes[a].def ? (v - axes[a].def) / (axes[a].max - axes[a].def)
+                         : v < axes[a].def ? (v - axes[a].def) / (axes[a].def - axes[a].min) : 0;
+@@ -1336,10 +1407,10 @@
+         int value = static_cast<int16_t>(bigEndian(bytes, values + 2 * index, 2));
+         if (!subtable.tuple)
+             base += value;
+-        else if (*subtable.tuple < last->scalars.size())
+-            variation += last->scalars[*subtable.tuple] * value;
++        else if (*subtable.tuple < last->scalars.size()) // LDS (0093): each subtable's toward zero (Skia's 'r'+next at
++            variation += std::trunc(last->scalars[*subtable.tuple] * value); // wdth 0.75: -35 + 1, not -35 + 1.32 -> -33)
+     }
+-    return AppleKern { static_cast<int>(std::trunc(base + variation)), base };
++    return AppleKern { static_cast<int>(base + variation), base };
+ }
+ 
+ } // namespace WebCore::LDSCoreText

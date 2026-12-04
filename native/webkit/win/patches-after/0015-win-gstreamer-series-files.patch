@@ -1,0 +1,106 @@
+Windows: gstreamer series files
+diff --git a/Source/WebCore/platform/graphics/gstreamer/GStreamerCommon.cpp b/Source/WebCore/platform/graphics/gstreamer/GStreamerCommon.cpp
+index 37f7895ef..de7537615 100644
+--- a/Source/WebCore/platform/graphics/gstreamer/GStreamerCommon.cpp
++++ b/Source/WebCore/platform/graphics/gstreamer/GStreamerCommon.cpp
+@@ -38,7 +38,9 @@
+ #include "SharedBuffer.h"
+ #include "VideoSinkGStreamer.h"
+ #include "WebKitAudioSinkGStreamer.h"
++#if !OS(WINDOWS) // LDS (win 0015): GStreamerCommon.h's fnmatch on Windows
+ #include <fnmatch.h>
++#endif
+ #include <mutex>
+ #include <wtf/FileSystem.h>
+ #include <wtf/HashMap.h>
+@@ -498,13 +500,29 @@ bool ensureGStreamerInitialized()
+         int argc = parameters.size() + 1;
+         char** argv = g_new0(char*, argc + 1);
+         auto argvSpan = unsafeMakeSpan(argv, argc);
++#if OS(WINDOWS) // LDS (win 0015): WTF's currentExecutableName() is GLib's
++        argvSpan[0] = g_strdup("WebKit");
++#else
+         argvSpan[0] = g_strdup(FileSystem::currentExecutableName().data());
++#endif
+         for (auto [arg, parameter] : zippedRange(argvSpan.subspan(1), parameters))
+             arg = g_strdup(parameter.utf8().data());
+ 
+         GUniqueOutPtr<GError> error;
+         isGStreamerInitialized = gst_init_check(&argc, &argv, &error.outPtr());
+         s_webkitGstInitTime = gst_util_get_timestamp();
++#if OS(WINDOWS)
++        // LDS (native/webkit/win 0015): this code posts to GLib's default main context (bus watches, idle and timeout
++        // sources), which GTK's main loop runs; the Windows port runs its message loop, so the main thread runs the
++        // context's ready sources every few milliseconds (a Windows timer's resolution: about 16 ms).
++        callOnMainThread([] {
++            static NeverDestroyed<RunLoop::Timer> pump(RunLoop::mainSingleton(), "LDSGLibContextPump"_s, [] {
++                while (g_main_context_iteration(nullptr, FALSE)) { }
++            });
++            if (!pump->isActive())
++                pump->startRepeating(4_ms);
++        });
++#endif
+         ASSERT_WITH_MESSAGE(isGStreamerInitialized, "GStreamer initialization failed: %s", error ? error->message : "unknown error occurred");
+         g_strfreev(argv);
+         GST_DEBUG_CATEGORY_INIT(webkit_gst_common_debug, "webkitcommon", 0, "WebKit Common utilities");
+@@ -1218,10 +1236,12 @@ IGNORE_WARNINGS_BEGIN("cast-align")
+             GST_DEBUG("Set media.role as %s on %" GST_PTR_FORMAT, role->utf8().data(), GST_ELEMENT_CAST(object));
+ IGNORE_WARNINGS_END
+         }
++#if !OS(WINDOWS) // LDS (win 0015): PulseAudio's client name; Windows' sinks have none
+         if (g_object_class_find_property(objectClass, "client-name")) {
+             auto& clientName = getApplicationName();
+             g_object_set(object, "client-name", clientName.ascii().data(), nullptr);
+         }
++#endif
+     }), role.isolatedCopy().releaseImpl().leakRef(), static_cast<GClosureNotify>([](gpointer userData, GClosure*) {
+         if (auto* roleImpl = reinterpret_cast<StringImpl*>(userData))
+             roleImpl->deref();
+diff --git a/Source/WebCore/platform/graphics/gstreamer/GStreamerRegistryScanner.cpp b/Source/WebCore/platform/graphics/gstreamer/GStreamerRegistryScanner.cpp
+index 0320d5a52..580209dbc 100644
+--- a/Source/WebCore/platform/graphics/gstreamer/GStreamerRegistryScanner.cpp
++++ b/Source/WebCore/platform/graphics/gstreamer/GStreamerRegistryScanner.cpp
+@@ -27,7 +27,9 @@
+ #include "GStreamerCommon.h"
+ #include "PlatformScreen.h"
+ #include "ScreenProperties.h"
++#if !OS(WINDOWS) // LDS (win 0015): GStreamerCommon.h's fnmatch on Windows
+ #include <fnmatch.h>
++#endif
+ #include <gst/pbutils/codec-utils.h>
+ #include <wtf/NeverDestroyed.h>
+ #include <wtf/PrintStream.h>
+diff --git a/Source/WebCore/platform/graphics/gstreamer/MediaPlayerPrivateGStreamer.cpp b/Source/WebCore/platform/graphics/gstreamer/MediaPlayerPrivateGStreamer.cpp
+index 7de4757c1..10b7deabe 100644
+--- a/Source/WebCore/platform/graphics/gstreamer/MediaPlayerPrivateGStreamer.cpp
++++ b/Source/WebCore/platform/graphics/gstreamer/MediaPlayerPrivateGStreamer.cpp
+@@ -25,6 +25,10 @@
+ 
+ #include "config.h"
+ #include "MediaPlayerPrivateGStreamer.h"
++
++#if USE(TEXTURE_MAPPER) // LDS (win 0015): GTK gets it through its own headers
++#include "TextureMapperFlags.h"
++#endif
+ #include "TrackPrivateBaseGStreamer.h"
+ 
+ #if ENABLE(VIDEO) && USE(GSTREAMER)
+@@ -99,7 +103,9 @@
+ #include <wtf/StringPrintStream.h>
+ #include <wtf/TZoneMallocInlines.h>
+ #include <wtf/URL.h>
++#if !OS(WINDOWS) // LDS (win 0015): nothing of it is used here
+ #include <wtf/UniStdExtras.h>
++#endif
+ #include <wtf/WallTime.h>
+ #include <wtf/glib/GMallocString.h>
+ #include <wtf/glib/GSpanExtras.h>
+@@ -2879,6 +2885,8 @@ void MediaPlayerPrivateGStreamer::configureDownloadBuffer(GstElement* element)
+     auto mediaDiskCachePath = GMallocString::unsafeAdoptFromUTF8(g_strdup(std::getenv("WPE_SHELL_MEDIA_DISK_CACHE_PATH")));
+     if (mediaDiskCachePath.isEmpty())
+         mediaDiskCachePath = GMallocString::unsafeAdoptFromUTF8(g_build_filename(G_DIR_SEPARATOR_S, "var", "tmp", nullptr));
++#elif OS(WINDOWS) // LDS (win 0015): the media download cache in the temporary directory (no /var/tmp)
++    auto mediaDiskCachePath = GMallocString::unsafeAdoptFromUTF8(g_strdup(g_get_tmp_dir()));
+ #else
+     auto mediaDiskCachePath = GMallocString::unsafeAdoptFromUTF8(g_build_filename(G_DIR_SEPARATOR_S, "var", "tmp", nullptr));
+ #endif

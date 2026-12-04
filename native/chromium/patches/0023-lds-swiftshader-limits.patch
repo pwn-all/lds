@@ -1,0 +1,610 @@
+LDS-Features: swiftshader_limits swiftshader_point_lod swiftshader_viewport
+--- a/content/app/content_main_runner_impl.cc
++++ b/content/app/content_main_runner_impl.cc
+@@ -627,9 +627,11 @@
+   std::string process_type =
+       command_line->GetSwitchValueASCII(switches::kProcessType);
+   // Local Device Studio: a GPU process forked by the unsandboxed zygote, as Initialize() does for
+-  // one started on its own: LDS_ANGLE_CAPS before any other thread (gpu/config/lds_webgl_caps.h).
++  // one started on its own: LDS_ANGLE_CAPS before any other thread (gpu/config/lds_webgl_caps.h),
++  // and LDS_SWIFTSHADER_* (gpu/config/lds_swiftshader.h).
+   if (process_type == switches::kGpuProcess) {
+     gpu::LdsExportAngleCaps();
++    gpu::LdsExportSwiftShader();
+   }
+   CreateChildThreadPool(process_type);
+ 
+@@ -884,9 +886,11 @@
+   LdsApplyFileSwitches(*base::CommandLine::ForCurrentProcess());
+   // Local Device Studio: ANGLE takes the WebGL limits, precision and sample counts of
+   // --lds-webgl-caps from LDS_ANGLE_CAPS (gpu/config/lds_webgl_caps.h), set while single-threaded
+-  // (RunZygote() for a GPU process the zygote forks).
++  // (RunZygote() for a GPU process the zygote forks); SwiftShader its modes of --lds-swiftshader
++  // from LDS_SWIFTSHADER_* (gpu/config/lds_swiftshader.h).
+   if (process_type == switches::kGpuProcess) {
+     gpu::LdsExportAngleCaps();
++    gpu::LdsExportSwiftShader();
+   }
+ 
+ #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+--- a/content/app/lds_switches_g.inc
++++ b/content/app/lds_switches_g.inc
+@@ -3,6 +3,7 @@
+ // chain's patches change this file; the headers its checks need go above the namespace.
+ 
+ #include "base/strings/string_split.h"
++#include "gpu/config/lds_swiftshader.h"
+ 
+ namespace content::lds {
+ 
+@@ -26,6 +27,11 @@
+        }
+        return nullptr;
+      }},
++    // patches 0023, 0024: SwiftShader's raised limits and fp16 mediump (gpu/config/lds_swiftshader.h)
++    {.name = "lds-swiftshader",
++     .problem = [](std::string_view v) {
++       return gpu::LdsSwiftShaderModes(v) ? nullptr : "not a comma-separated list of limits, fp16";
++     }},
+ };
+ 
+ }  // namespace content::lds
+--- /dev/null
++++ b/gpu/config/lds_swiftshader.h
+@@ -0,0 +1,68 @@
++// Local Device Studio (see native/chromium in LDS): --lds-swiftshader=<comma-separated modes> for
++// SwiftShader, the software Vulkan device ANGLE renders on with --use-angle=swiftshader:
++//   limits  LDS_SWIFTSHADER_LIMITS=1 (patch 0023): SwiftShader reports the limits this build
++//           supports (framebuffers and 2D/cube textures 32768, 3D textures 16384, 4096 array
++//           layers, viewports 16384, 16 uniform blocks per stage, MAX_ELEMENT_INDEX 2^32-2)
++//           instead of its stock ones; --lds-webgl-caps then lowers them to the device's.
++//   fp16    LDS_SWIFTSHADER_FP16=1 (patch 0024): every float result SPIR-V marks RelaxedPrecision
++//           (GLSL ES mediump and lowp, Skia's half) is rounded to binary16, as mobile GPUs
++//           compute it.
++// The GPU process sets the variables while still single-threaded and unsets those the switch
++// does not name, so no value from the browser's own environment reaches SwiftShader.
++
++#ifndef GPU_CONFIG_LDS_SWIFTSHADER_H_
++#define GPU_CONFIG_LDS_SWIFTSHADER_H_
++
++#include <algorithm>
++#include <memory>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "base/command_line.h"
++#include "base/environment.h"
++#include "base/strings/cstring_view.h"
++#include "base/strings/string_split.h"
++
++namespace gpu {
++
++inline constexpr std::string_view kLdsSwiftShaderModes[] = {"limits", "fp16"};
++
++// The modes of a switch value; nullopt when one is unknown or empty (an empty value: none).
++inline std::optional<std::vector<std::string_view>> LdsSwiftShaderModes(std::string_view value) {
++  std::vector<std::string_view> modes;
++  if (value.empty()) {
++    return modes;
++  }
++  for (std::string_view m :
++       base::SplitStringPiece(value, ",", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL)) {
++    if (!std::ranges::contains(kLdsSwiftShaderModes, m)) {
++      return std::nullopt;
++    }
++    modes.push_back(m);
++  }
++  return modes;
++}
++
++// GPU process, single-threaded (content/app/content_main_runner_impl.cc, next to
++// LdsExportAngleCaps): the variables of the switch's modes set to 1, the others unset.
++inline void LdsExportSwiftShader() {
++  const std::string value =
++      base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII("lds-swiftshader");
++  const auto modes = LdsSwiftShaderModes(value).value_or(std::vector<std::string_view>());
++  std::unique_ptr<base::Environment> env = base::Environment::Create();
++  const auto set = [&](std::string_view mode, base::cstring_view variable) {
++    if (std::ranges::contains(modes, mode)) {
++      env->SetVar(variable, "1");
++    } else {
++      env->UnSetVar(variable);
++    }
++  };
++  set("limits", "LDS_SWIFTSHADER_LIMITS");
++  set("fp16", "LDS_SWIFTSHADER_FP16");
++}
++
++}  // namespace gpu
++
++#endif  // GPU_CONFIG_LDS_SWIFTSHADER_H_
+--- a/lds/g_unittest.cc
++++ b/lds/g_unittest.cc
+@@ -5,6 +5,7 @@
+ 
+ #include "base/base64.h"
+ #include "content/app/lds_switches.h"
++#include "gpu/config/lds_swiftshader.h"
+ #include "gpu/config/lds_webgl_caps.h"
+ #include "testing/gtest/include/gtest/gtest.h"
+ 
+@@ -63,5 +64,21 @@
+   }
+ }
+ 
++// Patches 0023 and 0024: --lds-swiftshader's modes, checked at startup as the GPU process reads
++// them (gpu/config/lds_swiftshader.h).
++TEST(LdsChainGTest, SwiftShaderModes) {
++  for (const char* good : {"", "limits", "fp16", "limits,fp16", "fp16,limits"}) {
++    EXPECT_TRUE(gpu::LdsSwiftShaderModes(good).has_value()) << good;
++    EXPECT_EQ(lds::LdsSwitchProblem("lds-swiftshader", good), nullptr) << good;
++  }
++  EXPECT_EQ(gpu::LdsSwiftShaderModes("limits,fp16")->size(), 2u);
++  for (const char* bad : {"highp", "limits,", ",fp16", "limits,,fp16", " limits", "LIMITS"}) {
++    EXPECT_FALSE(gpu::LdsSwiftShaderModes(bad).has_value()) << bad;
++    EXPECT_STREQ(lds::LdsSwitchProblem("lds-swiftshader", bad),
++                 "not a comma-separated list of limits, fp16")
++        << bad;
++  }
++}
++
+ }  // namespace
+ }  // namespace content
+--- a/third_party/angle/src/libANGLE/renderer/vulkan/vk_caps_utils.cpp
++++ b/third_party/angle/src/libANGLE/renderer/vulkan/vk_caps_utils.cpp
+@@ -643,6 +643,16 @@
+     // 2^30-1 is chosen as an arbitrary value larger than the minimum requirement, but
+     // avoiding integer limits and overflows in math.
+     mNativeCaps.maxElementIndex = (1 << 30) - 1;
++    // Local Device Studio (patch 0023): with LDS_SWIFTSHADER_LIMITS=1 (set by the GPU process from
++    // --lds-swiftshader=limits) SwiftShader, whose maxDrawIndexedIndexValue is 2^32-1, takes the
++    // front end's 2^32-2 (Context::initCaps keeps UINT_MAX out), as ANGLE's Metal and D3D11
++    // backends report, so a device's MAX_ELEMENT_INDEX above 2^30-1 can be shown by lowering.
++    if (IsSwiftshader(mPhysicalDeviceProperties.vendorID, mPhysicalDeviceProperties.deviceID) &&
++        angle::GetEnvironmentVar("LDS_SWIFTSHADER_LIMITS") == "1")
++    {
++        mNativeCaps.maxElementIndex =
++            std::min<GLint64>(limitsVk.maxDrawIndexedIndexValue, std::numeric_limits<GLuint>::max()) - 1;
++    }
+ 
+     mNativeCaps.max3DTextureSize = rx::LimitToInt(limitsVk.maxImageDimension3D);
+     mNativeCaps.max2DTextureSize =
+@@ -678,6 +688,16 @@
+     mNativeCaps.maxColorAttachments  = rx::LimitToInt(limitsVk.maxColorAttachments);
+     mNativeCaps.maxViewportWidth     = rx::LimitToInt(limitsVk.maxViewportDimensions[0]);
+     mNativeCaps.maxViewportHeight    = rx::LimitToInt(limitsVk.maxViewportDimensions[1]);
++    // Local Device Studio (patch 0023, feature swiftshader_viewport): with LDS_SWIFTSHADER_LIMITS=1
++    // SwiftShader reports viewports up to 65536 (a Mali's MAX_VIEWPORT_DIMS), which --lds-webgl-caps
++    // lowers to the device's (Direct3D 11's 32767). GL clamps a viewport to what it reports; the one
++    // ContextVk::getCorrectedViewport gives Vulkan stays within maxViewportDimensions (16384: the
++    // edge setup's fixed-point range), so a viewport wider than that is drawn 16384 wide.
++    if (IsSwiftshader(mPhysicalDeviceProperties.vendorID, mPhysicalDeviceProperties.deviceID) &&
++        angle::GetEnvironmentVar("LDS_SWIFTSHADER_LIMITS") == "1")
++    {
++        mNativeCaps.maxViewportWidth = mNativeCaps.maxViewportHeight = 65536;
++    }
+     mNativeCaps.maxSampleMaskWords   = rx::LimitToInt(limitsVk.maxSampleMaskWords);
+     mNativeCaps.maxColorTextureSamples =
+         vk_gl::GetMaxSampleCount(limitsVk.sampledImageColorSampleCounts);
+--- a/third_party/swiftshader/src/Device/Config.hpp
++++ b/third_party/swiftshader/src/Device/Config.hpp
+@@ -17,8 +17,10 @@
+ 
+ namespace sw {
+ 
+-constexpr int OUTLINE_RESOLUTION = 8192;  // Maximum vertical resolution of the render target
+-constexpr int MIPMAP_LEVELS = 15;
++// Local Device Studio (patch 0023): 32768 rows and 16 mip levels (32768 texels), which SwiftShader reports only
++// with LDS_SWIFTSHADER_LIMITS=1 (vk::LdsLimits); its stock limits stay 8192 and 15 levels.
++constexpr int OUTLINE_RESOLUTION = 32768;  // Maximum vertical resolution of the render target
++constexpr int MIPMAP_LEVELS = 16;
+ constexpr int MAX_CLIP_DISTANCES = 8;
+ constexpr int MAX_CULL_DISTANCES = 8;
+ constexpr int MIN_TEXEL_OFFSET = -8;
+@@ -27,7 +29,9 @@
+ constexpr int MAX_COLOR_BUFFERS = 8;
+ constexpr int MAX_INTERFACE_COMPONENTS = 32 * 4;  // Must be multiple of 4 for 16-byte alignment.
+ constexpr int MAX_FRAMEBUFFER_DIM = OUTLINE_RESOLUTION;
+-constexpr int MAX_VIEWPORT_DIM = MAX_FRAMEBUFFER_DIM;
++// The edge setup's 32-bit fixed-point products (SetupRoutine::edge) hold a primitive up to 16384 pixels across with
++// 8 subpixel bits; vertices are clipped to the viewport, so the viewport bounds every primitive.
++constexpr int MAX_VIEWPORT_DIM = 16384;
+ 
+ }  // namespace sw
+ 
+--- a/third_party/swiftshader/src/Device/QuadRasterizer.cpp
++++ b/third_party/swiftshader/src/Device/QuadRasterizer.cpp
+@@ -98,27 +98,27 @@
+ 
+ 	Do
+ 	{
+-		Int x0a = Int(*Pointer<Short>(primitive + OFFSET(Primitive, outline->left) + (y + 0) * sizeof(Primitive::Span)));
+-		Int x0b = Int(*Pointer<Short>(primitive + OFFSET(Primitive, outline->left) + (y + 1) * sizeof(Primitive::Span)));
++		Int x0a = Int(*Pointer<UShort>(primitive + OFFSET(Primitive, outline->left) + (y + 0) * sizeof(Primitive::Span)));
++		Int x0b = Int(*Pointer<UShort>(primitive + OFFSET(Primitive, outline->left) + (y + 1) * sizeof(Primitive::Span)));
+ 		Int x0 = Min(x0a, x0b);
+ 
+ 		for(unsigned int q = 1; q < state.multiSampleCount; q++)
+ 		{
+-			x0a = Int(*Pointer<Short>(primitive + q * sizeof(Primitive) + OFFSET(Primitive, outline->left) + (y + 0) * sizeof(Primitive::Span)));
+-			x0b = Int(*Pointer<Short>(primitive + q * sizeof(Primitive) + OFFSET(Primitive, outline->left) + (y + 1) * sizeof(Primitive::Span)));
++			x0a = Int(*Pointer<UShort>(primitive + q * sizeof(Primitive) + OFFSET(Primitive, outline->left) + (y + 0) * sizeof(Primitive::Span)));
++			x0b = Int(*Pointer<UShort>(primitive + q * sizeof(Primitive) + OFFSET(Primitive, outline->left) + (y + 1) * sizeof(Primitive::Span)));
+ 			x0 = Min(x0, Min(x0a, x0b));
+ 		}
+ 
+ 		x0 &= 0xFFFFFFFE;
+ 
+-		Int x1a = Int(*Pointer<Short>(primitive + OFFSET(Primitive, outline->right) + (y + 0) * sizeof(Primitive::Span)));
+-		Int x1b = Int(*Pointer<Short>(primitive + OFFSET(Primitive, outline->right) + (y + 1) * sizeof(Primitive::Span)));
++		Int x1a = Int(*Pointer<UShort>(primitive + OFFSET(Primitive, outline->right) + (y + 0) * sizeof(Primitive::Span)));
++		Int x1b = Int(*Pointer<UShort>(primitive + OFFSET(Primitive, outline->right) + (y + 1) * sizeof(Primitive::Span)));
+ 		Int x1 = Max(x1a, x1b);
+ 
+ 		for(unsigned int q = 1; q < state.multiSampleCount; q++)
+ 		{
+-			x1a = Int(*Pointer<Short>(primitive + q * sizeof(Primitive) + OFFSET(Primitive, outline->right) + (y + 0) * sizeof(Primitive::Span)));
+-			x1b = Int(*Pointer<Short>(primitive + q * sizeof(Primitive) + OFFSET(Primitive, outline->right) + (y + 1) * sizeof(Primitive::Span)));
++			x1a = Int(*Pointer<UShort>(primitive + q * sizeof(Primitive) + OFFSET(Primitive, outline->right) + (y + 0) * sizeof(Primitive::Span)));
++			x1b = Int(*Pointer<UShort>(primitive + q * sizeof(Primitive) + OFFSET(Primitive, outline->right) + (y + 1) * sizeof(Primitive::Span)));
+ 			x1 = Max(x1, Max(x1a, x1b));
+ 		}
+ 
+@@ -178,21 +178,22 @@
+ 				}
+ 			}
+ 
+-			Short4 xLeft[4];
+-			Short4 xRight[4];
++			// Local Device Studio (patch 0023): the spans are unsigned 16-bit (up to 32768, sw::OUTLINE_RESOLUTION),
++			// compared as 32-bit integers.
++			Int4 xLeft[4];
++			Int4 xRight[4];
+ 
+ 			for(unsigned int q = 0; q < state.multiSampleCount; q++)
+ 			{
+-				xLeft[q] = *Pointer<Short4>(primitive + q * sizeof(Primitive) + OFFSET(Primitive, outline) + y * sizeof(Primitive::Span));
+-				xRight[q] = xLeft[q];
++				Int4 span = Int4(*Pointer<UShort4>(primitive + q * sizeof(Primitive) + OFFSET(Primitive, outline) + y * sizeof(Primitive::Span)));
+ 
+-				xLeft[q] = Swizzle(xLeft[q], 0x0022) - Short4(1, 2, 1, 2);
+-				xRight[q] = Swizzle(xRight[q], 0x1133) - Short4(0, 1, 0, 1);
++				xLeft[q] = Swizzle(span, 0x0022) - Int4(1, 2, 1, 2);
++				xRight[q] = Swizzle(span, 0x1133) - Int4(0, 1, 0, 1);
+ 			}
+ 
+ 			For(Int x = x0, x < x1, x += 2)
+ 			{
+-				Short4 xxxx = Short4(x);
++				Int4 xxxx = Int4(x);
+ 				Int cMask[4];
+ 
+ 				for(unsigned int q = 0; q < state.multiSampleCount; q++)
+@@ -200,8 +201,8 @@
+ 					if(state.multiSampleMask & (1 << q))
+ 					{
+ 						unsigned int i = state.enableMultiSampling ? q : 0;
+-						Short4 mask = CmpGT(xxxx, xLeft[i]) & CmpGT(xRight[i], xxxx);
+-						cMask[q] = SignMask(PackSigned(mask, mask)) & 0x0000000F;
++						Int4 mask = CmpGT(xxxx, xLeft[i]) & CmpGT(xRight[i], xxxx);
++						cMask[q] = SignMask(mask) & 0x0000000F;
+ 					}
+ 				}
+ 
+--- a/third_party/swiftshader/src/Device/Renderer.cpp
++++ b/third_party/swiftshader/src/Device/Renderer.cpp
+@@ -336,8 +336,10 @@
+ 
+ 		int x0 = renderArea.offset.x;
+ 		int y0 = renderArea.offset.y;
+-		int x1 = x0 + renderArea.extent.width;
+-		int y1 = y0 + renderArea.extent.height;
++		// Local Device Studio (patch 0023): never past the rasterizer's spans (Primitive::outline), whatever the
++		// render area (an attachment may be larger than maxFramebufferWidth/Height, as a cube face can be).
++		int x1 = sw::min(x0 + static_cast<int>(renderArea.extent.width), sw::MAX_FRAMEBUFFER_DIM);
++		int y1 = sw::min(y0 + static_cast<int>(renderArea.extent.height), sw::OUTLINE_RESOLUTION);
+ 		data->scissorX0 = clamp<int>(scissor.offset.x, x0, x1);
+ 		data->scissorX1 = clamp<int>(scissor.offset.x + scissor.extent.width, x0, x1);
+ 		data->scissorY0 = clamp<int>(scissor.offset.y, y0, y1);
+@@ -1175,7 +1177,7 @@
+ 	const DrawData &data = *draw.data;
+ 	const int clipFlags = draw.depthClipEnable ? Clipper::CLIP_FRUSTUM : Clipper::CLIP_SIDES;
+ 
+-	const float pSize = clamp(v.pointSize, 1.0f, static_cast<float>(vk::MAX_POINT_SIZE));
++	const float pSize = clamp(v.pointSize, 1.0f, vk::PointSize());  // patch 0023: 1024 with its limits
+ 	const float X = pSize * v.position.w * data.halfPixelX;
+ 	const float Y = pSize * v.position.w * data.halfPixelY;
+ 
+--- a/third_party/swiftshader/src/Pipeline/SamplerCore.cpp
++++ b/third_party/swiftshader/src/Pipeline/SamplerCore.cpp
+@@ -118,7 +118,8 @@
+ 		if(function == Bias)
+ 		{
+ 			// Add SPIR-V Bias operand to the sampler provided bias and clamp to maxSamplerLodBias limit.
+-			bias = Min(Max(bias + lodOrBias, -vk::MAX_SAMPLER_LOD_BIAS), vk::MAX_SAMPLER_LOD_BIAS);
++			// Local Device Studio (patch 0023): +-126 with its limits (vk::SamplerLodBias), as reported
++			bias = Min(Max(bias + lodOrBias, -vk::SamplerLodBias()), vk::SamplerLodBias());
+ 		}
+ 
+ 		lod += bias;
+@@ -1600,12 +1601,10 @@
+ 	{
+ 		vvvv = MulHigh(As<UShort4>(vvvv), UShort4(*Pointer<UInt4>(mipmap + OFFSET(Mipmap, height))));
+ 
+-		Short4 uv0uv1 = As<Short4>(UnpackLow(uuuu, vvvv));
+-		Short4 uv2uv3 = As<Short4>(UnpackHigh(uuuu, vvvv));
+-		Int2 i01 = MulAdd(uv0uv1, *Pointer<Short4>(mipmap + OFFSET(Mipmap, onePitchP)));
+-		Int2 i23 = MulAdd(uv2uv3, *Pointer<Short4>(mipmap + OFFSET(Mipmap, onePitchP)));
+-
+-		indices = UInt4(As<UInt2>(i01), As<UInt2>(i23));
++		// Local Device Studio (patch 0023): u + v * pitch in 32 bits, as a row may be longer than 32767 texels
++		// (sw::MIPMAP_LEVELS 16: 32768 wide); the 16-bit multiply-add gave the same for shorter rows.
++		indices = UInt4(Int4(As<UShort4>(uuuu))) +
++		          UInt4(Int4(As<UShort4>(vvvv))) * *Pointer<UInt4>(mipmap + OFFSET(Mipmap, pitchP));
+ 	}
+ 
+ 	if(state.is3D())
+--- a/third_party/swiftshader/src/Vulkan/VkConfig.hpp
++++ b/third_party/swiftshader/src/Vulkan/VkConfig.hpp
+@@ -67,12 +67,31 @@
+ 
+ constexpr uint32_t MEMORY_TYPE_GENERIC_BIT = 0x1;  // Generic system memory.
+ 
++// Local Device Studio (patch 0023): what this build supports; SwiftShader reports it only with
++// LDS_SWIFTSHADER_LIMITS=1 in the environment (LdsLimits(), read once), else its stock values (STOCK_*).
+ constexpr uint32_t MAX_IMAGE_LEVELS_1D = 15;
+-constexpr uint32_t MAX_IMAGE_LEVELS_2D = 15;
+-constexpr uint32_t MAX_IMAGE_LEVELS_3D = 12;
+-constexpr uint32_t MAX_IMAGE_LEVELS_CUBE = 15;
+-constexpr uint32_t MAX_IMAGE_ARRAY_LAYERS = 2048;
++constexpr uint32_t MAX_IMAGE_LEVELS_2D = 16;
++constexpr uint32_t MAX_IMAGE_LEVELS_3D = 15;
++constexpr uint32_t MAX_IMAGE_LEVELS_CUBE = 16;
++constexpr uint32_t MAX_IMAGE_ARRAY_LAYERS = 4096;
++constexpr uint32_t STOCK_IMAGE_LEVELS_2D = 15;
++constexpr uint32_t STOCK_IMAGE_LEVELS_3D = 12;
++constexpr uint32_t STOCK_IMAGE_LEVELS_CUBE = 15;
++constexpr uint32_t STOCK_IMAGE_ARRAY_LAYERS = 2048;
++constexpr uint32_t STOCK_FRAMEBUFFER_DIM = 8192;
++constexpr uint32_t STOCK_PER_STAGE_UNIFORM_BUFFERS = 15;
++constexpr uint32_t MAX_PER_STAGE_UNIFORM_BUFFERS = 17;  // ANGLE keeps one per stage: 16 uniform blocks
++bool LdsLimits();
++inline uint32_t ImageLevels2D() { return LdsLimits() ? MAX_IMAGE_LEVELS_2D : STOCK_IMAGE_LEVELS_2D; }
++inline uint32_t ImageLevels3D() { return LdsLimits() ? MAX_IMAGE_LEVELS_3D : STOCK_IMAGE_LEVELS_3D; }
++inline uint32_t ImageLevelsCube() { return LdsLimits() ? MAX_IMAGE_LEVELS_CUBE : STOCK_IMAGE_LEVELS_CUBE; }
++inline uint32_t ImageArrayLayers() { return LdsLimits() ? MAX_IMAGE_ARRAY_LAYERS : STOCK_IMAGE_ARRAY_LAYERS; }
+ constexpr float MAX_SAMPLER_LOD_BIAS = 15.0;
++// Local Device Studio (patch 0023, feature swiftshader_point_lod): with LDS_SWIFTSHADER_LIMITS=1 a shader's LOD bias
++// is clamped to +-126 (a Mali GPU's MAX_TEXTURE_LOD_BIAS) and points are drawn up to 1024 pixels across (Direct3D
++// 11's and a phone GPU's): both are only clamps, which the float LOD and the clipped point quad hold; stock 15, 1023.
++constexpr float LDS_SAMPLER_LOD_BIAS = 126.0;
++inline float SamplerLodBias() { return LdsLimits() ? LDS_SAMPLER_LOD_BIAS : MAX_SAMPLER_LOD_BIAS; }
+ 
+ static_assert(MAX_IMAGE_LEVELS_1D <= sw::MIPMAP_LEVELS);
+ static_assert(MAX_IMAGE_LEVELS_2D <= sw::MIPMAP_LEVELS);
+@@ -95,6 +114,8 @@
+ constexpr size_t MAX_INLINE_UNIFORM_BLOCK_SIZE = 256;
+ 
+ constexpr float MAX_POINT_SIZE = 1023.0;
++constexpr float LDS_POINT_SIZE = 1024.0;  // patch 0023 (swiftshader_point_lod), as SamplerLodBias()
++inline float PointSize() { return LdsLimits() ? LDS_POINT_SIZE : MAX_POINT_SIZE; }
+ 
+ constexpr int MAX_SAMPLER_ALLOCATION_COUNT = 4000;
+ 
+--- a/third_party/swiftshader/src/Vulkan/VkDescriptorSetLayout.cpp
++++ b/third_party/swiftshader/src/Vulkan/VkDescriptorSetLayout.cpp
+@@ -324,10 +324,12 @@
+ 	mipmap.height = sw::uint4(height);
+ 	mipmap.depth = sw::uint4(depth);
+ 
++	// Local Device Studio (patch 0023): rows may be longer than a short (32768 texels); the sampler addresses them
++	// with pitchP (SamplerCore::computeIndices), so this 16-bit copy is only kept in range.
+ 	mipmap.onePitchP[0] = 1;
+-	mipmap.onePitchP[1] = sw::assert_cast<short>(pitchP);
++	mipmap.onePitchP[1] = static_cast<short>(std::min(pitchP, 0x7FFFu));
+ 	mipmap.onePitchP[2] = 1;
+-	mipmap.onePitchP[3] = sw::assert_cast<short>(pitchP);
++	mipmap.onePitchP[3] = static_cast<short>(std::min(pitchP, 0x7FFFu));
+ 
+ 	mipmap.pitchP = sw::uint4(pitchP);
+ 	mipmap.sliceP = sw::uint4(sliceP);
+--- a/third_party/swiftshader/src/Vulkan/VkImageView.cpp
++++ b/third_party/swiftshader/src/Vulkan/VkImageView.cpp
+@@ -109,7 +109,7 @@
+ 	b = static_cast<uint32_t>(state.mapping.b);
+ 	a = static_cast<uint32_t>(state.mapping.a);
+ 	minLod = state.minLod;
+-	maxLod = state.maxLod;
++	maxLod = state.maxLod - 1;  // Local Device Studio (patch 0023): 1..16 in 4 bits (VkImageView.hpp)
+ 	singleMipLevel = state.singleMipLevel;
+ }
+ 
+@@ -122,7 +122,7 @@
+ 		       static_cast<VkComponentSwizzle>(b),
+ 		       static_cast<VkComponentSwizzle>(a) },
+ 		     static_cast<uint8_t>(minLod),
+-		     static_cast<uint8_t>(maxLod),
++		     static_cast<uint8_t>(maxLod + 1),
+ 		     static_cast<bool>(singleMipLevel) };
+ }
+ 
+--- a/third_party/swiftshader/src/Vulkan/VkImageView.hpp
++++ b/third_party/swiftshader/src/Vulkan/VkImageView.hpp
+@@ -62,8 +62,9 @@
+ private:
+ 	void pack(const State &data);
+ 
+-	// Identifier is a union of this struct and the integer below.
+-	static_assert(sw::MIPMAP_LEVELS <= 15);
++	// Identifier is a union of this struct and the integer below. Local Device Studio (patch 0023): maxLod (the
++	// view's last level + 1, at most MIPMAP_LEVELS) is stored minus one, so 16 levels fit its 4 bits.
++	static_assert(sw::MIPMAP_LEVELS <= 16);
+ 	struct
+ 	{
+ 		uint32_t imageViewType : 3;
+--- a/third_party/swiftshader/src/Vulkan/VkPhysicalDevice.cpp
++++ b/third_party/swiftshader/src/Vulkan/VkPhysicalDevice.cpp
+@@ -19,6 +19,7 @@
+ #include "Pipeline/SpirvShader.hpp"  // sw::SIMD::Width
+ #include "Reactor/Reactor.hpp"
+ 
++#include <cstdlib>
+ #include <cstring>
+ #include <limits>
+ 
+@@ -771,16 +772,34 @@
+ 	return VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT;
+ }
+ 
++// Local Device Studio (patch 0023): the limits this build supports (VkConfig.hpp, Device/Config.hpp) are reported
++// only with LDS_SWIFTSHADER_LIMITS=1, which the GPU process sets from --lds-swiftshader=limits while it is still
++// single-threaded; read once.
++bool LdsLimits()
++{
++	static const bool on = [] {
++		const char *v = std::getenv("LDS_SWIFTSHADER_LIMITS");
++		return v && std::strcmp(v, "1") == 0;
++	}();
++	return on;
++}
++
+ const VkPhysicalDeviceLimits &PhysicalDevice::getLimits()
+ {
+ 	VkSampleCountFlags sampleCounts = getSampleCounts();
++	// Local Device Studio (patch 0023): framebuffers up to 32768 (the rasterizer's spans are 16-bit unsigned),
++	// viewports up to 16384 (the edge setup's fixed-point range) placed anywhere within twice the framebuffer's size
++	// (as Vulkan's minimum range for a viewport as large as the framebuffer), 16 uniform buffers per stage.
++	static const bool lds = LdsLimits();
++	static const uint32_t framebufferDim = lds ? sw::MAX_FRAMEBUFFER_DIM : vk::STOCK_FRAMEBUFFER_DIM;
++	static const float viewportDim = lds ? sw::MAX_VIEWPORT_DIM : vk::STOCK_FRAMEBUFFER_DIM;
+ 
+ 	static const VkPhysicalDeviceLimits limits = {
+ 		1 << (vk::MAX_IMAGE_LEVELS_1D - 1),          // maxImageDimension1D
+-		1 << (vk::MAX_IMAGE_LEVELS_2D - 1),          // maxImageDimension2D
+-		1 << (vk::MAX_IMAGE_LEVELS_3D - 1),          // maxImageDimension3D
+-		1 << (vk::MAX_IMAGE_LEVELS_CUBE - 1),        // maxImageDimensionCube
+-		vk::MAX_IMAGE_ARRAY_LAYERS,                  // maxImageArrayLayers
++		1u << (vk::ImageLevels2D() - 1),             // maxImageDimension2D
++		1u << (vk::ImageLevels3D() - 1),             // maxImageDimension3D
++		1u << (vk::ImageLevelsCube() - 1),           // maxImageDimensionCube
++		vk::ImageArrayLayers(),                      // maxImageArrayLayers
+ 		65536,                                       // maxTexelBufferElements
+ 		65536,                                       // maxUniformBufferRange
+ 		vk::MAX_MEMORY_ALLOCATION_SIZE,              // maxStorageBufferRange
+@@ -791,7 +810,7 @@
+ 		0,                                           // sparseAddressSpaceSize (unsupported)
+ 		MAX_BOUND_DESCRIPTOR_SETS,                   // maxBoundDescriptorSets
+ 		64,                                          // maxPerStageDescriptorSamplers
+-		15,                                          // maxPerStageDescriptorUniformBuffers
++		lds ? vk::MAX_PER_STAGE_UNIFORM_BUFFERS : vk::STOCK_PER_STAGE_UNIFORM_BUFFERS,  // maxPerStageDescriptorUniformBuffers
+ 		30,                                          // maxPerStageDescriptorStorageBuffers
+ 		200,                                         // maxPerStageDescriptorSampledImages
+ 		16,                                          // maxPerStageDescriptorStorageImages
+@@ -836,13 +855,13 @@
+ 		6,                                           // mipmapPrecisionBits
+ 		UINT32_MAX,                                  // maxDrawIndexedIndexValue
+ 		UINT32_MAX,                                  // maxDrawIndirectCount
+-		vk::MAX_SAMPLER_LOD_BIAS,                    // maxSamplerLodBias
++		vk::SamplerLodBias(),                        // maxSamplerLodBias (patch 0023)
+ 		16,                                          // maxSamplerAnisotropy
+ 		MAX_VIEWPORTS,                               // maxViewports
+-		{ sw::MAX_VIEWPORT_DIM,
+-		  sw::MAX_VIEWPORT_DIM },  // maxViewportDimensions[2]
+-		{ -2 * sw::MAX_VIEWPORT_DIM,
+-		  2 * sw::MAX_VIEWPORT_DIM - 1 },                 // viewportBoundsRange[2]
++		{ static_cast<uint32_t>(viewportDim),
++		  static_cast<uint32_t>(viewportDim) },  // maxViewportDimensions[2]
++		{ -2.0f * framebufferDim,
++		  2.0f * framebufferDim - 1 },                    // viewportBoundsRange[2]: a viewport reaches the far end
+ 		0,                                                // viewportSubPixelBits
+ 		vk::MIN_MEMORY_MAP_ALIGNMENT,                     // minMemoryMapAlignment
+ 		vk::MIN_TEXEL_BUFFER_OFFSET_ALIGNMENT,            // minTexelBufferOffsetAlignment
+@@ -855,8 +874,8 @@
+ 		-0.5,                                             // minInterpolationOffset
+ 		0.5,                                              // maxInterpolationOffset
+ 		4,                                                // subPixelInterpolationOffsetBits
+-		sw::MAX_FRAMEBUFFER_DIM,                          // maxFramebufferWidth
+-		sw::MAX_FRAMEBUFFER_DIM,                          // maxFramebufferHeight
++		framebufferDim,                                   // maxFramebufferWidth
++		framebufferDim,                                   // maxFramebufferHeight
+ 		256,                                              // maxFramebufferLayers
+ 		sampleCounts,                                     // framebufferColorSampleCounts
+ 		sampleCounts,                                     // framebufferDepthSampleCounts
+@@ -875,7 +894,7 @@
+ 		sw::MAX_CULL_DISTANCES,                           // maxCullDistances
+ 		sw::MAX_CLIP_DISTANCES + sw::MAX_CULL_DISTANCES,  // maxCombinedClipAndCullDistances
+ 		2,                                                // discreteQueuePriorities
+-		{ 1.0, vk::MAX_POINT_SIZE },                      // pointSizeRange[2]
++		{ 1.0, vk::PointSize() },                         // pointSizeRange[2] (patch 0023)
+ 		{ 1.0, 1.0 },                                     // lineWidthRange[2] (unsupported)
+ 		0.0,                                              // pointSizeGranularity (unsupported)
+ 		0.0,                                              // lineWidthGranularity (unsupported)
+@@ -2620,7 +2639,7 @@
+                                               VkImageFormatProperties *pImageFormatProperties) const
+ {
+ 	pImageFormatProperties->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+-	pImageFormatProperties->maxArrayLayers = vk::MAX_IMAGE_ARRAY_LAYERS;
++	pImageFormatProperties->maxArrayLayers = vk::ImageArrayLayers();  // Local Device Studio: as getLimits()
+ 	pImageFormatProperties->maxExtent.depth = 1;
+ 
+ 	switch(type)
+@@ -2633,15 +2652,15 @@
+ 	case VK_IMAGE_TYPE_2D:
+ 		if(flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT)
+ 		{
+-			pImageFormatProperties->maxMipLevels = vk::MAX_IMAGE_LEVELS_CUBE;
+-			pImageFormatProperties->maxExtent.width = 1 << (vk::MAX_IMAGE_LEVELS_CUBE - 1);
+-			pImageFormatProperties->maxExtent.height = 1 << (vk::MAX_IMAGE_LEVELS_CUBE - 1);
++			pImageFormatProperties->maxMipLevels = vk::ImageLevelsCube();
++			pImageFormatProperties->maxExtent.width = 1u << (vk::ImageLevelsCube() - 1);
++			pImageFormatProperties->maxExtent.height = 1u << (vk::ImageLevelsCube() - 1);
+ 		}
+ 		else
+ 		{
+-			pImageFormatProperties->maxMipLevels = vk::MAX_IMAGE_LEVELS_2D;
+-			pImageFormatProperties->maxExtent.width = 1 << (vk::MAX_IMAGE_LEVELS_2D - 1);
+-			pImageFormatProperties->maxExtent.height = 1 << (vk::MAX_IMAGE_LEVELS_2D - 1);
++			pImageFormatProperties->maxMipLevels = vk::ImageLevels2D();
++			pImageFormatProperties->maxExtent.width = 1u << (vk::ImageLevels2D() - 1);
++			pImageFormatProperties->maxExtent.height = 1u << (vk::ImageLevels2D() - 1);
+ 
+ 			VkFormatProperties props;
+ 			GetFormatProperties(format, &props);
+@@ -2654,10 +2673,10 @@
+ 		}
+ 		break;
+ 	case VK_IMAGE_TYPE_3D:
+-		pImageFormatProperties->maxMipLevels = vk::MAX_IMAGE_LEVELS_3D;
+-		pImageFormatProperties->maxExtent.width = 1 << (vk::MAX_IMAGE_LEVELS_3D - 1);
+-		pImageFormatProperties->maxExtent.height = 1 << (vk::MAX_IMAGE_LEVELS_3D - 1);
+-		pImageFormatProperties->maxExtent.depth = 1 << (vk::MAX_IMAGE_LEVELS_3D - 1);
++		pImageFormatProperties->maxMipLevels = vk::ImageLevels3D();
++		pImageFormatProperties->maxExtent.width = 1u << (vk::ImageLevels3D() - 1);
++		pImageFormatProperties->maxExtent.height = 1u << (vk::ImageLevels3D() - 1);
++		pImageFormatProperties->maxExtent.depth = 1u << (vk::ImageLevels3D() - 1);
+ 		pImageFormatProperties->maxArrayLayers = 1;  // no 3D + layers
+ 		break;
+ 	default:
+--- a/third_party/angle/src/libANGLE/renderer/vulkan/ContextVk.cpp
++++ b/third_party/angle/src/libANGLE/renderer/vulkan/ContextVk.cpp
+@@ -4922,12 +4922,15 @@
+     // Clamp the viewport values to what Vulkan specifies
+ 
+     // width must be greater than 0.0 and less than or equal to
+-    // VkPhysicalDeviceLimits::maxViewportDimensions[0]
+-    int correctedWidth = std::min<int>(viewport.width, caps.maxViewportWidth);
++    // VkPhysicalDeviceLimits::maxViewportDimensions[0] (Local Device Studio, patch 0023: also when
++    // the caps report more, as SwiftShader's with LDS_SWIFTSHADER_LIMITS=1 do: vk_caps_utils.cpp)
++    int correctedWidth = std::min<int>({viewport.width, caps.maxViewportWidth,
++                                        rx::LimitToInt(limitsVk.maxViewportDimensions[0])});
+     correctedWidth     = std::max<int>(correctedWidth, 0);
+     // height must be greater than 0.0 and less than or equal to
+     // VkPhysicalDeviceLimits::maxViewportDimensions[1]
+-    int correctedHeight = std::min<int>(viewport.height, caps.maxViewportHeight);
++    int correctedHeight = std::min<int>({viewport.height, caps.maxViewportHeight,
++                                         rx::LimitToInt(limitsVk.maxViewportDimensions[1])});
+     correctedHeight     = std::max<int>(correctedHeight, 0);
+     // x and y must each be between viewportBoundsRange[0] and viewportBoundsRange[1], inclusive.
+     // Viewport size cannot be 0 so ensure there is always size for a 1x1 viewport

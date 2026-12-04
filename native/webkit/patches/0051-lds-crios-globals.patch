@@ -1,0 +1,236 @@
+Subject: [PATCH] LDS: crios globals
+
+LDS-Features: crios_globals
+--- a/Source/WebCore/loader/FrameLoader.cpp
++++ b/Source/WebCore/loader/FrameLoader.cpp
+@@ -152,6 +152,7 @@
+ #include <ranges>
+ #include <wtf/CheckedPtr.h>
+ #include <wtf/CompletionHandler.h>
++#include <wtf/NeverDestroyed.h>
+ #include <wtf/Ref.h>
+ #include <wtf/SetForScope.h>
+ #include <wtf/StdLibExtras.h>
+@@ -159,6 +160,7 @@
+ #include <wtf/URL.h>
+ #include <wtf/text/CString.h>
+ #include <wtf/text/MakeString.h>
++#include <wtf/text/StringBuilder.h>
+ #include <wtf/text/WTFString.h>
+ #include "FrameDestructionObserverInlines.h"
+ 
+@@ -4902,6 +4904,201 @@
+         dispatchDidClearWindowObjectInWorld(world);
+ }
+ 
++// Local Device Studio (0051): Chrome for iOS's page-world scripts, LDS_CRIOS_SCRIPTS (its feature ids, comma-separated,
++// in injection order: the device's _injected_<id> globals). Chrome injects each as a WKUserScript at document start,
++// wrapped by MakeScriptInjectableOnce (ios/web/js_messaging/page_script_util.mm): `if (typeof _injected_<id> ===
++// 'undefined') { var _injected_<id> = true; <script> }`. gcrweb is its bundle of gcrweb.ts (window.__gCrWeb, a CrWeb,
++// and the module's global gcrweb), setup_frame registers the frame; the other features' own code is not reproduced.
++static const char ldsGCrWebScript[] = R"LDSJS(var gcrweb = (function (exports) {
++  'use strict';
++  function generateRandomId() {
++    const components = new Uint32Array(4);
++    window.crypto.getRandomValues(components);
++    return components.reduce((id = '', component) => id + component.toString(16).padStart(8, '0'), '');
++  }
++  function sendWebKitMessage(handlerName, message) {
++    try {
++      const oldWebkit = window.webkit;
++      delete window['webkit'];
++      window.webkit.messageHandlers[handlerName].postMessage(message);
++      window.webkit = oldWebkit;
++    } catch (err) {
++    }
++  }
++  function catchAndReportErrors(apiName, closure, closureArgs) {
++    try {
++      return closure.apply(null, closureArgs);
++    } catch (error) {
++      let errorMessage = '';
++      let errorStack = '';
++      if (error && error instanceof Error) {
++        errorMessage = error.message;
++        if (error.stack) {
++          errorStack = error.stack;
++        }
++      }
++      if (errorMessage && errorStack) {
++        const stackFrames = errorStack.split('\n');
++        if (stackFrames?.length > 0 && stackFrames[0]?.includes('@http')) {
++          errorMessage = 'JS error in webpage script.';
++        }
++        sendWebKitMessage('WindowErrorResultHandler', {'message': errorMessage, 'stack': errorStack, 'api': apiName, 'crashKeys': {}});
++      }
++    }
++    return undefined;
++  }
++  class CrWebError extends Error {
++    constructor(message) {
++      super(message);
++      this.name = 'CrWebError';
++    }
++  }
++  class CrWeb {
++    constructor() {
++      this.registeredApis = {};
++      this.frameId = generateRandomId();
++      this.registerFrameCallback = null;
++      const crweb = new CrWebApi('crweb');
++      crweb.addFunction('getFrameId', this.getFrameId.bind(this));
++      crweb.addFunction('registerFrame', this.registerFrame.bind(this));
++      this.registerApi(crweb);
++    }
++    hasRegisteredApi(apiIdentifier) {
++      return apiIdentifier in this.registeredApis;
++    }
++    registerApi(api) {
++      if (this.hasRegisteredApi(api.getApiName())) {
++        throw new CrWebError(`API ${api.getApiName()} already registered.`);
++      }
++      this.registeredApis[api.getApiName()] = api;
++    }
++    getRegisteredApi(apiIdentifier) {
++      if (!this.hasRegisteredApi(apiIdentifier)) {
++        throw new CrWebError(`API ${apiIdentifier} is not registered in CrWeb.`);
++      }
++      return this.registeredApis[apiIdentifier];
++    }
++    getFrameId() {
++      if (!this.frameId) {
++        this.frameId = generateRandomId();
++      }
++      return this.frameId;
++    }
++    registerFrame() {
++      if (!document.documentElement) {
++        return;
++      }
++      const payload = {'crwFrameId': this.getFrameId()};
++      if (this.registerFrameCallback) {
++        this.registerFrameCallback(payload);
++      }
++      sendWebKitMessage('FrameBecameAvailable', payload);
++    }
++    getExistingFrames() {
++      this.registerFrame();
++      const framecount = window.frames.length;
++      for (let i = 0; i < framecount; i++) {
++        const frame = window.frames[i];
++        if (!frame) {
++          continue;
++        }
++        frame.postMessage({type: 'org.chromium.registerForFrameMessaging'}, '*');
++      }
++    }
++    callFunctionInGcrWeb(apiName, funcOrPropName, args) {
++      const registeredApi = gCrWeb.getRegisteredApi(apiName);
++      if (registeredApi.hasFunction(funcOrPropName)) {
++        const func = registeredApi.getFunction(funcOrPropName);
++        return func(...args);
++      }
++      return registeredApi.getProperty(funcOrPropName);
++    }
++  }
++  class CrWebApi {
++    constructor(apiName) {
++      this.apiName = apiName;
++      this.functions = {};
++      this.properties = {};
++    }
++    getApiName() {
++      return this.apiName;
++    }
++    addFunction(funcName, func) {
++      const apiName = this.getApiName() + '.' + funcName;
++      this.functions[funcName] = function(...args) {
++        return catchAndReportErrors.apply(null, [apiName, func, args]);
++      };
++    }
++    addProperty(propertyName, property) {
++      this.properties[propertyName] = property;
++    }
++    getFunction(funcName) {
++      if (!this.hasFunction(funcName)) {
++        throw new CrWebError(`Function ${funcName} is not available.`);
++      }
++      return this.functions[funcName];
++    }
++    getProperty(propertyName) {
++      if (!this.hasProperty(propertyName)) {
++        throw new CrWebError(`Property ${propertyName} is not available.`);
++      }
++      return this.properties[propertyName];
++    }
++    hasFunction(funcName) {
++      return funcName in this.functions;
++    }
++    hasProperty(propertyName) {
++      return propertyName in this.properties;
++    }
++  }
++  if (!window.__gCrWeb) {
++    window.__gCrWeb = new CrWeb();
++  }
++  const gCrWeb = window.__gCrWeb;
++  function setRegisterCallback(callback) {
++    gCrWeb.registerFrameCallback = callback;
++  }
++  exports.CrWebApi = CrWebApi;
++  exports.gCrWeb = gCrWeb;
++  exports.setRegisterCallback = setRegisterCallback;
++  return exports;
++})({});
++)LDSJS";
++
++static bool ldsIsCriOSScriptId(const String& id)
++{
++    if (id.isEmpty() || id.length() > 64)
++        return false;
++    for (unsigned i = 0; i < id.length(); ++i) {
++        char16_t c = id[i];
++        if (!isASCIILower(c) && !isASCIIDigit(c) && c != '_')
++            return false;
++    }
++    return true;
++}
++
++static const String& ldsCriOSPageScripts()
++{
++    static NeverDestroyed<String> source = [] {
++        const char* value = getenv("LDS_CRIOS_SCRIPTS");
++        if (!value || !*value)
++            return String();
++        StringBuilder out;
++        for (auto& id : String::fromUTF8(value).split(',')) {
++            if (!ldsIsCriOSScriptId(id))
++                continue;
++            String body;
++            if (id == "gcrweb"_s)
++                body = String::fromUTF8(ldsGCrWebScript);
++            else if (id == "setup_frame"_s)
++                body = "(function (gcrweb_js) { 'use strict'; gcrweb_js.gCrWeb.registerFrame(); })(gcrweb);"_s;
++            out.append("if (typeof _injected_"_s, id, " === 'undefined') { var _injected_"_s, id, " = true; "_s, body, " }\n"_s);
++        }
++        return out.toString();
++    }();
++    return source;
++}
++
+ void FrameLoader::dispatchDidClearWindowObjectInWorld(DOMWrapperWorld& world)
+ {
+     Ref frame = m_frame.get();
+@@ -4910,6 +5107,12 @@
+ 
+     m_client->dispatchDidClearWindowObjectInWorld(world);
+ 
++    // LDS (0051): Chrome for iOS's page-world globals, in every frame's page world, before the page's own scripts
++    if (&world == &mainThreadNormalWorldSingleton()) {
++        if (auto& source = ldsCriOSPageScripts(); !source.isEmpty())
++            protect(frame->script())->evaluateIgnoringException(ScriptSourceCode(source, JSC::SourceTaintedOrigin::Untainted));
++    }
++
+     if (RefPtr page = frame->page())
+         page->inspectorController().didClearWindowObjectInWorld(frame, world);
+ 

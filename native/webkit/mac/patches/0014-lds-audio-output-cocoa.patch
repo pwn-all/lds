@@ -1,0 +1,61 @@
+macOS: audio output cocoa
+--- a/Source/WebCore/platform/audio/cocoa/AudioDestinationCocoa.cpp
++++ b/Source/WebCore/platform/audio/cocoa/AudioDestinationCocoa.cpp
+@@ -38,6 +38,7 @@
+ #include "SpatialAudioExperienceHelper.h"
+ #include <algorithm>
+ #include <pal/cf/CoreAudioExtras.h>
++#include <wtf/text/StringToIntegerConversion.h>
+ 
+ namespace WebCore {
+ 
+@@ -62,14 +63,27 @@
+     });
+ }
+ 
++// LDS device-lab (mac/0013, 0025's counterpart): the device's audio output, not this Mac's. LDS_AUDIO_SAMPLE_RATE
++// (3000-384000) is the rate pages see (AudioContext.sampleRate; baseLatency, 128 frames over it) and the output unit
++// renders at (Core Audio converts to this Mac's device); LDS_AUDIO_CHANNELS (1-32) is destination.maxChannelCount.
++// Unset or out of range: this Mac's.
++static std::optional<int> ldsAudioParameter(const char* name, int min, int max)
++{
++    const char* text = getenv(name);
++    auto value = text ? parseInteger<int>(StringView::fromLatin1(text)) : std::nullopt;
++    return value && *value >= min && *value <= max ? value : std::nullopt;
++}
++
+ float AudioDestination::hardwareSampleRate()
+ {
+-    return AudioSession::singleton().sampleRate();
++    static const std::optional<int> lds = ldsAudioParameter("LDS_AUDIO_SAMPLE_RATE", 3000, 384000);
++    return lds ? static_cast<float>(*lds) : AudioSession::singleton().sampleRate();
+ }
+ 
+ unsigned long AudioDestination::maxChannelCount()
+ {
+-    return AudioSession::singleton().maximumNumberOfOutputChannels();
++    static const std::optional<int> lds = ldsAudioParameter("LDS_AUDIO_CHANNELS", 1, 32);
++    return lds ? *lds : AudioSession::singleton().maximumNumberOfOutputChannels();
+ }
+ 
+ AudioDestinationCocoa::AudioDestinationCocoa(const CreationOptions& options)
+--- a/Source/WebCore/Modules/webaudio/AudioContext.cpp
++++ b/Source/WebCore/Modules/webaudio/AudioContext.cpp
+@@ -212,6 +212,17 @@
+     if (noiseInjectionPolicies())
+         return 512 / sampleRate(); // A fixed, but reasonable value for most platforms.
+ 
++#if PLATFORM(COCOA)
++    // LDS device-lab (mac 0014): with the device's output (LDS_AUDIO_SAMPLE_RATE) WebKit's own fixed value above, as
++    // Safari with fingerprinting protection reports it, never this Mac's output device's latency.
++    static const bool ldsOutput = [] {
++        const char* rate = getenv("LDS_AUDIO_SAMPLE_RATE");
++        return rate && *rate;
++    }();
++    if (ldsOutput)
++        return 512 / sampleRate();
++#endif
++
+     return protect(destination())->outputLatency().toDouble();
+ }
+ 

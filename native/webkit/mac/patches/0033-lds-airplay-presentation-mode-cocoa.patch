@@ -1,0 +1,78 @@
+macOS: airplay presentation mode cocoa
+--- a/Source/WebCore/Modules/airplay/WebMediaSessionManager.mm
++++ b/Source/WebCore/Modules/airplay/WebMediaSessionManager.mm
+@@ -206,6 +206,12 @@
+     : m_taskTimer(RunLoop::currentSingleton(), "WebMediaSessionManager::TaskTimer"_s, this, &WebMediaSessionManager::taskTimerFired)
+     , m_watchdogTimer(RunLoop::currentSingleton(), "WebMediaSessionManager::WatchdogTimer"_s, this, &WebMediaSessionManager::watchdogTimerFired)
+ {
++    // LDS device-lab (mac 0033): with LDS_AIRPLAY (0031) Safari with no AirPlay receiver nearby: WebKit's mock picker, which
++    // has no device, never this Mac's routes (AVFoundation's route detection) or its picker menu. Unset: stock.
++    const char* airPlay = getenv("LDS_AIRPLAY");
++    m_mockPickerEnabled = airPlay && *airPlay;
++    if (m_mockPickerEnabled)
++        RELEASE_LOG(Media, "LDS_AIRPLAY: no AirPlay receiver (WebKit's mock picker, never this Mac's routes)");
+ }
+ 
+ WebMediaSessionManager::~WebMediaSessionManager() = default;
+--- a/Source/WebCore/html/HTMLVideoElement.cpp
++++ b/Source/WebCore/html/HTMLVideoElement.cpp
+@@ -31,6 +31,7 @@
+ #include "CSSPropertyNames.h"
+ #include "Chrome.h"
+ #include "ChromeClient.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "Document.h"
+ #include "DocumentPage.h"
+ #include "DocumentView.h"
+@@ -639,6 +640,11 @@
+ 
+ void HTMLVideoElement::setPresentationMode(VideoPresentationMode mode)
+ {
++    // LDS device-lab (mac 0033): with LDS_VIDEO_PRESENTATION_MODE or LDS_PICTURE_IN_PICTURE no picture-in-picture window,
++    // as on 0031's and 0044's ports: the video stays as it is (never this Mac's AVKit window)
++    if (mode == VideoPresentationMode::PictureInPicture && (DeprecatedGlobalSettings::ldsVideoPresentationModeEnabled() || DeprecatedGlobalSettings::ldsPictureInPictureEnabled()))
++        return;
++
+     if (toPresentationMode(fullscreenMode()) == mode)
+         return;
+ 
+--- a/Source/WebCore/platform/mac/VideoPresentationInterfaceMac.mm
++++ b/Source/WebCore/platform/mac/VideoPresentationInterfaceMac.mm
+@@ -26,6 +26,8 @@
+ #import "config.h"
+ #import "VideoPresentationInterfaceMac.h"
+ 
++#import "DeprecatedGlobalSettings.h"
++
+ #if PLATFORM(MAC) && ENABLE(VIDEO_PRESENTATION_MODE)
+ 
+ #import "IntRect.h"
+@@ -874,6 +876,11 @@
+ 
+ bool supportsPictureInPicture()
+ {
++    // LDS device-lab (mac 0033): with LDS_VIDEO_PRESENTATION_MODE (0031) or LDS_PICTURE_IN_PICTURE (0044) the device's
++    // picture-in-picture (Safari's: supported), never this Mac's PIP framework; a video never enters it
++    // (HTMLVideoElement::setPresentationMode)
++    if (DeprecatedGlobalSettings::ldsVideoPresentationModeEnabled() || DeprecatedGlobalSettings::ldsPictureInPictureEnabled())
++        return true;
+     return PIPLibrary() && getPIPViewControllerClassSingleton();
+ }
+ 
+--- a/Source/WebKit/WebProcess/WebPage/WebPage.cpp
++++ b/Source/WebKit/WebProcess/WebPage/WebPage.cpp
+@@ -5445,6 +5445,14 @@
+     // LDS device-lab: Safari's PaymentRequest follows its Apple Pay switch; here LDS_APPLE_PAY (native/webkit 0043)
+     settings.setPaymentRequestEnabled(DeprecatedGlobalSettings::ldsApplePayEnabled());
+ #endif
++#if PLATFORM(MAC)
++    // LDS device-lab (mac 0033): Safari allows picture-in-picture (WKWebView's macOS default does not): with 0031's or
++    // 0044's switch the element's checks are Safari's, its window none (HTMLVideoElement::setPresentationMode)
++    for (auto* name : { "LDS_VIDEO_PRESENTATION_MODE", "LDS_PICTURE_IN_PICTURE" }) {
++        if (const char* value = getenv(name); value && *value)
++            settings.setAllowsPictureInPictureMediaPlayback(true);
++    }
++#endif
+ 
+ #if PLATFORM(IOS_FAMILY)
+     setForceAlwaysUserScalable(m_forceAlwaysUserScalable || store.getBoolValueForKey(WebPreferencesKey::forceAlwaysUserScalableKey()));

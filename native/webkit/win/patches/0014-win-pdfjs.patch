@@ -1,0 +1,148 @@
+Windows: pdfjs
+diff --git a/Source/WebCore/loader/ResourceLoader.cpp b/Source/WebCore/loader/ResourceLoader.cpp
+index 3e7f03ed2..f399296f5 100644
+--- a/Source/WebCore/loader/ResourceLoader.cpp
++++ b/Source/WebCore/loader/ResourceLoader.cpp
+@@ -30,6 +30,13 @@
+ #include "config.h"
+ #include "ResourceLoader.h"
+ 
++#if PLATFORM(WIN)
++#include "WebCoreInstanceHandle.h"
++#include <wtf/FileSystem.h>
++#include <wtf/SortedArrayMap.h>
++#include <wtf/text/win/WCharStringExtras.h>
++#endif
++
+ #include "AuthenticationChallenge.h"
+ #include "ContentRuleListResults.h"
+ #include "DNS.h"
+@@ -261,6 +268,11 @@ void ResourceLoader::start()
+         loadGResource();
+         return;
+     }
++#elif PLATFORM(WIN) && ENABLE(PDFJS)
++    if (isPDFJSResourceLoad()) {
++        loadPDFJSResource();
++        return;
++    }
+ #endif
+ 
+     RefPtr subresourceLoader = dynamicDowncast<SubresourceLoader>(*this);
+@@ -949,6 +961,45 @@ ResourceMonitor* ResourceLoader::resourceMonitorIfExists()
+ }
+ #endif
+ 
++#if PLATFORM(WIN) && ENABLE(PDFJS)
++// LDS (native/webkit/win 0014): PDF.js's files are a directory beside WebCore.dll (pdfjs\, its extras in pdfjs\extras\),
++// where GTK's are GResources: the same webkit-pdfjs-viewer:// URLs, read from disk, with GTK's content types.
++void ResourceLoader::loadPDFJSResource()
++{
++    wchar_t module[MAX_PATH];
++    auto length = GetModuleFileNameW(instanceHandle(), module, MAX_PATH);
++    auto path = FileSystem::pathByAppendingComponent(FileSystem::parentPath(String(std::span<const char16_t>(ucharFrom(module), length))), "pdfjs"_s);
++    for (auto component : m_request.url().path().split('/')) {
++        if (!component.isEmpty() && component != "."_s && component != ".."_s)
++            path = FileSystem::pathByAppendingComponent(path, component.toString());
++    }
++    callOnMainThread([loader = Ref { *this }, url = m_request.url(), path = WTF::move(path)] mutable {
++        if (loader->reachedTerminalState() || loader->wasCancelled())
++            return;
++        auto data = FileSystem::readEntireFile(path);
++        if (!data) {
++            loader->didFail(ResourceError(errorDomainWebKitInternal, 0, url, "No such PDF.js file"_s));
++            return;
++        }
++        static constexpr SortedArrayMap types { WTF::toArray<std::pair<ComparableLettersLiteral, ASCIILiteral>>({
++            { "css"_s, "text/css"_s }, { "gif"_s, "image/gif"_s }, { "html"_s, "text/html"_s }, { "js"_s, "text/javascript"_s },
++            { "json"_s, "application/json"_s }, { "mjs"_s, "text/javascript"_s }, { "pfb"_s, "application/x-font-type1"_s },
++            { "svg"_s, "image/svg+xml"_s }, { "ttf"_s, "font/ttf"_s },
++        }) };
++        auto name = url.lastPathComponent();
++        auto dot = name.reverseFind('.');
++        auto* known = dot == notFound ? nullptr : types.tryGet(name.substring(dot + 1));
++        ASCIILiteral type = known ? *known : "text/plain"_s;
++        ResourceResponse response { WTF::move(url), String(type), static_cast<long long>(data->size()), String() };
++        response.setHTTPStatusCode(200);
++        response.setHTTPStatusText("OK"_s);
++        response.setHTTPHeaderField(HTTPHeaderName::ContentType, String(type));
++        response.setSource(ResourceResponse::Source::Network);
++        loader->deliverResponseAndData(WTF::move(response), SharedBuffer::create(WTF::move(*data)));
++    });
++}
++#endif
++
+ } // namespace WebCore
+ 
+ #undef RESOURCELOADER_RELEASE_LOG
+diff --git a/Source/WebCore/loader/ResourceLoader.h b/Source/WebCore/loader/ResourceLoader.h
+index 9d9acac98..c804225eb 100644
+--- a/Source/WebCore/loader/ResourceLoader.h
++++ b/Source/WebCore/loader/ResourceLoader.h
+@@ -233,6 +233,9 @@ private:
+ #if USE(SOUP)
+     void loadGResource();
+ #endif
++#if PLATFORM(WIN) && ENABLE(PDFJS)
++    void loadPDFJSResource(); // LDS (win 0014)
++#endif
+ 
+     ResourceRequest m_request;
+     ResourceRequest m_originalRequest; // Before redirects.
+diff --git a/Source/WebKit/PlatformWin.cmake b/Source/WebKit/PlatformWin.cmake
+index 1003cc3cc..62f562432 100644
+--- a/Source/WebKit/PlatformWin.cmake
++++ b/Source/WebKit/PlatformWin.cmake
+@@ -7,6 +7,15 @@ include(Headers.cmake)
+ include(Platform/Curl.cmake)
+ include(Platform/WC.cmake)
+ 
++# Local Device Studio (native/webkit/win 0014): PDF.js's files in bin\pdfjs (its extras in pdfjs\extras), where GTK
++# bundles them as GResources; ResourceLoader reads them for the webkit-pdfjs-viewer:// URLs
++if (ENABLE_PDFJS)
++    add_custom_target(WebKitPdfJSFiles ALL
++        COMMAND ${CMAKE_COMMAND} -E copy_directory ${THIRDPARTY_DIR}/pdfjs ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/pdfjs
++        COMMAND ${CMAKE_COMMAND} -E copy_directory ${WEBCORE_DIR}/Modules/pdfjs-extras ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/pdfjs/extras
++    )
++endif ()
++
+ list(APPEND WebKit_SOURCES
+     GPUProcess/media/win/RemoteMediaPlayerProxyWin.cpp
+ 
+@@ -156,3 +165,36 @@ if (USE_CAIRO)
+ elseif (USE_SKIA)
+     include(Platform/Skia.cmake)
+ endif ()
++
++# Local Device Studio (native/webkit/win 0015): the GTK port's GStreamer media in WebKit
++if (USE_GSTREAMER)
++    list(APPEND WebKit_SOURCES
++        GPUProcess/media/RemoteAudioDestinationManager.cpp # Web Audio's output in the GPU process, as GTK's
++        UIProcess/gstreamer/WebPageProxyGStreamer.cpp # the GPU process's video layer stays the port's own (win/)
++    )
++    list(APPEND WebKit_PRIVATE_INCLUDE_DIRECTORIES
++        "${WEBKIT_DIR}/UIProcess/gstreamer"
++    )
++    if (USE_GSTREAMER_WEBRTC AND USE_LIBRICE) # win/0017: GTK's ICE sockets in the network process
++        list(APPEND WebKit_SOURCES
++            NetworkProcess/webrtc/rice/RiceBackend.cpp
++            WebProcess/Network/webrtc/rice/RiceBackendProxy.cpp
++        )
++        list(APPEND WebKit_PRIVATE_INCLUDE_DIRECTORIES "${WEBKIT_DIR}/WebProcess/Network/webrtc/rice")
++        list(APPEND WebKit_SYSTEM_INCLUDE_DIRECTORIES ${GSTREAMER_WEBRTC_INCLUDE_DIRS} ${GSTREAMER_SDP_INCLUDE_DIRS})
++    endif ()
++    if (ENABLE_MEDIA_STREAM) # GTK's capture manager in the web process (its header only: WebProcess/glib's others are GTK's)
++        list(APPEND WebKit_SOURCES UIProcess/glib/UserMediaPermissionRequestManagerProxyGLib.cpp WebProcess/glib/UserMediaCaptureManager.cpp)
++        list(APPEND WebKit_MESSAGES_IN_FILES WebProcess/glib/UserMediaCaptureManager)
++        file(COPY "${WEBKIT_DIR}/WebProcess/glib/UserMediaCaptureManager.h" DESTINATION "${CMAKE_BINARY_DIR}/LDSWebKitGLibHeaders")
++        list(PREPEND WebKit_PRIVATE_INCLUDE_DIRECTORIES "${CMAKE_BINARY_DIR}/LDSWebKitGLibHeaders") # ahead of cocoa/'s
++    endif ()
++    list(APPEND WebKit_SYSTEM_INCLUDE_DIRECTORIES
++        ${GSTREAMER_INCLUDE_DIRS}
++        ${GSTREAMER_BASE_INCLUDE_DIRS}
++        ${GSTREAMER_PBUTILS_INCLUDE_DIRS}
++        ${GSTREAMER_AUDIO_INCLUDE_DIRS}
++        ${GSTREAMER_VIDEO_INCLUDE_DIRS}
++    )
++    list(APPEND WebKit_LIBRARIES GLib::GLib GLib::Object ${GSTREAMER_LIBRARIES})
++endif ()

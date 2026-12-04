@@ -1,0 +1,649 @@
+LDS-Features:
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -103,6 +103,7 @@
+       "//components:components_unittests",
+       "//components/gwp_asan:gwp_asan_unittests",
+       "//infra/orchestrator:orchestrator_all",
++      "//lds:lds_unittests",  # Local Device Studio
+       "//net:net_unittests",
+       "//sandbox:sandbox_unittests",
+       "//services:services_unittests",
+--- /dev/null
++++ b/lds/BUILD.gn
+@@ -0,0 +1,22 @@
++# Local Device Studio (see native/chromium in LDS): unit tests of the parsers and noise kernels
++# the LDS patches add. The headers they test are header-only, so this target needs only their
++# dependencies. native/chromium/build.sh builds and runs it before it installs a build. A plain
++# executable with its own main: //base/test's support needs test fonts, which the source tarball
++# does not have.
++
++executable("lds_unittests") {
++  testonly = true
++  sources = [
++    "noise_unittest.cc",
++    "run_lds_unittests.cc",
++    "switches_unittest.cc",
++  ]
++  deps = [
++    "//base",
++    "//base:i18n",
++    "//crypto",
++    "//skia",
++    "//testing/gtest",
++    "//third_party/icu",
++  ]
++}
+--- /dev/null
++++ b/lds/noise_unittest.cc
+@@ -0,0 +1,394 @@
++// Local Device Studio (see native/chromium in LDS): the noise kernels of the "profile" noise mode
++// (third_party/blink/renderer/core/canvas_interventions/lds_noise.h, patch 0007). The known
++// answers come from LDS's reference model, tests/support/lds_noise_model.py, for the same
++// generated images; every instruction set this CPU runs is checked against the scalar loops.
++
++#ifdef UNSAFE_BUFFERS_BUILD
++#pragma allow_unsafe_buffers
++#endif
++
++#include "third_party/blink/renderer/core/canvas_interventions/lds_noise.h"
++
++#include <cmath>
++#include <cstring>
++#include <limits>
++#include <string>
++#include <vector>
++
++#include "base/strings/string_number_conversions.h"
++#include "crypto/hash.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "third_party/skia/include/core/SkBitmap.h"
++
++namespace blink {
++namespace {
++
++// A CHECK failure (not official: with its message).
++#define EXPECT_DEATH_IF_CHECK(statement) EXPECT_DEATH(statement, "Check failed")
++
++constexpr char kSeed[] = "0123456789abcdef0123456789abcdef";
++
++uint64_t Key() {
++  return *LdsFarblingKeyFor(kSeed);
++}
++
++// The model's test generator (a 64-bit LCG), so that both sides draw the same images.
++struct Lcg {
++  uint64_t s;
++  uint64_t Next() {
++    s = s * 6364136223846793005u + 1442695040888963407u;
++    return s >> 33;
++  }
++};
++
++// A noisy gradient with transparent and translucent pixels: many candidates for every rule.
++std::vector<uint8_t> Image8(int w, int h, uint64_t seed) {
++  Lcg g{seed};
++  std::vector<uint8_t> out;
++  for (int y = 0; y < h; ++y) {
++    for (int x = 0; x < w; ++x) {
++      const uint8_t r = (x * 7 + g.Next() % 9) & 255, gg = (y * 5 + g.Next() % 9) & 255,
++                    b = (x * y + g.Next() % 9) & 255;
++      const uint64_t n = g.Next() % 10;
++      const uint8_t a = n < 7 ? 255 : n == 7 ? 0 : n == 8 ? 128 : 40;
++      out.insert(out.end(), {r, gg, b, a});
++    }
++  }
++  return out;
++}
++
++std::vector<uint16_t> Image16(int w, int h, uint64_t seed) {
++  Lcg g{seed};
++  std::vector<uint16_t> out;
++  for (int y = 0; y < h; ++y) {
++    for (int x = 0; x < w; ++x) {
++      const uint16_t r = (x * 1800 + g.Next() % 40) & 0xFFFF,
++                     gg = (y * 1300 + g.Next() % 40) & 0xFFFF,
++                     b = (x * y * 300 + g.Next() % 40) & 0xFFFF;
++      const uint16_t a = g.Next() % 10 < 8 ? 65535 : g.Next() % 65535;
++      out.insert(out.end(), {r, gg, b, a});
++    }
++  }
++  return out;
++}
++
++std::string Sha(base::span<const uint8_t> data) {
++  return base::HexEncodeLower(crypto::hash::Sha256(data));
++}
++
++std::vector<uint8_t> SwapRB(std::vector<uint8_t> px) {
++  for (size_t i = 0; i < px.size(); i += 4) {
++    std::swap(px[i], px[i + 2]);
++  }
++  return px;
++}
++
++// The loops of every instruction set this CPU runs, the scalar ones first.
++std::vector<lds_noise::RowLoops> AllLoops() {
++  std::vector<lds_noise::RowLoops> out;
++  for (int isa = 0; isa <= LdsNoiseIsa(); ++isa) {
++    out.push_back(lds_noise::LoopsFor(isa));
++  }
++  return out;
++}
++
++// Both rules of an unpremultiplied 8-bit export, in place.
++void Export8(std::vector<uint8_t>& px, int w, int h, LdsNoiseRule rule, bool translucent,
++             bool bgra = false, const lds_noise::RowLoops& loops = lds_noise::Loops()) {
++  LdsNoiseRows(rule, Key(), px, px, size_t{4} * w, w, h, bgra, 0, h, loops);
++  if (translucent) {
++    LdsNoiseTranslucentRows(Key(), px, size_t{4} * w, w, h, bgra, 0, h);
++  }
++}
++
++TEST(LdsNoiseTest, KeysFromTheSeed) {
++  EXPECT_EQ(LdsFarblingMix(0), 0xe220a8397b1dcdafu);
++  EXPECT_EQ(Key(), 0xc0f039d4a8d2f38du);
++  EXPECT_EQ(LdsNoisePixelKey(Key()), 0x3654127cfa199403u);
++  EXPECT_EQ(LdsNoiseAudioKey(Key()), 0xe364d47070e96819u);
++  for (const char* bad : {"0123", "0123456789ABCDEF0123456789ABCDEF",
++                          "0123456789abcdef0123456789abcdeg", ""}) {
++    EXPECT_FALSE(LdsFarblingKeyFor(bad)) << bad;
++  }
++}
++
++TEST(LdsNoiseTest, KnownAnswersOfTheModel) {
++  const int w = 23, h = 17;
++  const std::vector<uint8_t> img = Image8(w, h, 1);
++  ASSERT_EQ(Sha(img), "cbd96846bcba68fbedf110753debfc33b8ba30d93a68b6bb2d06912f9a68aca5");
++  struct Case {
++    LdsNoiseRule rule;
++    bool translucent;
++    const char* sha;
++  } cases[] = {
++      {LdsNoiseRule::k2D, false, "a95ddbf24cc8e249babf3a062407849b3c41900217c1cd78be7e938628b6814f"},
++      {LdsNoiseRule::kWebGL, false,
++       "77540f533905de972f8a2574f7868192cb269214b00a6a433b3392a6a5508d34"},
++      {LdsNoiseRule::k2D, true, "82e16a98a0bda5d6537d751182a7fdacd85245bf1a07e7c3a328edb82052a317"},
++      {LdsNoiseRule::kWebGL, true,
++       "f0cc7b3ed61411abe968ef29ebef5b15a5a8dd2fc10942dc3d3be632cd9f0673"},
++  };
++  for (const lds_noise::RowLoops& loops : AllLoops()) {
++    for (const Case& c : cases) {
++      for (const bool bgra : {false, true}) {
++        std::vector<uint8_t> px = bgra ? SwapRB(img) : img;
++        Export8(px, w, h, c.rule, c.translucent, bgra, loops);
++        EXPECT_EQ(Sha(bgra ? SwapRB(px) : px), c.sha)
++            << "dense " << loops.dense << " translucent " << c.translucent << " bgra " << bgra;
++      }
++    }
++  }
++  std::vector<uint16_t> v = Image16(w, h, 2);
++  ASSERT_EQ(Sha(base::as_byte_span(v)),
++            "59be33948e962c152923f7c96b19addbabb825f3d72cfe2bba1a13511e7bfe60");
++  for (const auto& [rule, sha] :
++       {std::pair(LdsNoiseRule::k2D,
++                  "1758a0e9991c2d115328569f77a5bb05612eb91d26dacd2b37f162775b13a950"),
++        std::pair(LdsNoiseRule::kWebGL,
++                  "bc624d7215c51f5cfa757955e924cf364684d263ea64a4a452b36a8a50d5a38e")}) {
++    std::vector<uint16_t> px = v;
++    LdsNoiseRows16(rule, Key(), px, size_t{4} * w, w, h, 0, h);
++    EXPECT_EQ(Sha(base::as_byte_span(px)), sha);
++  }
++}
++
++// Every sub-rectangle, read with the rule into a separate buffer, equals that part of the whole
++// in place, for each instruction set; random sizes, including 1-pixel rows and columns.
++TEST(LdsNoiseTest, RectanglesAndInstructionSetsAgree) {
++  Lcg g{7};
++  const std::vector<lds_noise::RowLoops> all = AllLoops();
++  for (int round = 0; round < 300; ++round) {
++    const int w = 1 + g.Next() % 70, h = 1 + g.Next() % 12;
++    const LdsNoiseRule rule = g.Next() % 2 ? LdsNoiseRule::kWebGL : LdsNoiseRule::k2D;
++    const std::vector<uint8_t> img = Image8(w, h, round + 100);
++    std::vector<uint8_t> whole = img;
++    LdsNoiseRows(rule, Key(), whole, whole, size_t{4} * w, w, h, false, 0, h, all[0]);
++    const int x0 = g.Next() % w, x1 = x0 + 1 + g.Next() % (w - x0), y0 = g.Next() % h,
++              y1 = y0 + 1 + g.Next() % (h - y0);
++    for (const lds_noise::RowLoops& loops : all) {
++      std::vector<uint8_t> in_place = img;
++      LdsNoiseRows(rule, Key(), in_place, in_place, size_t{4} * w, w, h, false, 0, h, loops);
++      ASSERT_EQ(in_place, whole) << "dense " << loops.dense << " round " << round;
++      const size_t dst_stride = size_t{4} * (x1 - x0) + 8;
++      std::vector<uint8_t> dst(dst_stride * (y1 - y0), 0x77);
++      LdsNoiseRect(rule, Key(), img, size_t{4} * w, w, h, false, x0, x1, y0, y1, dst, dst_stride,
++                   {}, loops);
++      for (int y = y0; y < y1; ++y) {
++        for (size_t i = 0; i < dst_stride; ++i) {
++          const uint8_t got = dst[(y - y0) * dst_stride + i];
++          ASSERT_EQ(got, i < size_t{4} * (x1 - x0) ? whole[(y * w + x0) * 4 + i] : 0x77)
++              << "dense " << loops.dense << " round " << round;
++        }
++      }
++    }
++  }
++}
++
++TEST(LdsNoiseTest, AudioInstructionSetsAgreeWithTheModel) {
++  float known[] = {0.1f, -0.1f, 0.2f};
++  LdsNoiseAudioWith(Key(), known);
++  EXPECT_EQ(known[0], 0.09999929368495941f);
++  EXPECT_EQ(known[1], -0.09999929368495941f);
++  EXPECT_EQ(known[2], 0.19999858736991882f);
++  Lcg g{11};
++  std::vector<float> samples;
++  for (int i = 0; i < 5000; ++i) {
++    uint32_t bits = static_cast<uint32_t>(g.Next());
++    float f;
++    memcpy(&f, &bits, 4);
++    samples.push_back(f);
++  }
++  samples.insert(samples.end(), {0.0f, -0.0f, 0.5f, std::numeric_limits<float>::infinity(),
++                                 std::numeric_limits<float>::quiet_NaN(), 1e-40f});
++  std::vector<uint32_t> want;
++  for (const lds_noise::RowLoops& loops : AllLoops()) {
++    std::vector<float> s = samples;
++    LdsNoiseAudioWith(Key(), s, loops);
++    std::vector<uint32_t> bits(s.size());
++    memcpy(bits.data(), s.data(), s.size() * 4);
++    if (want.empty()) {
++      want = bits;
++    }
++    EXPECT_EQ(bits, want) << "dense " << loops.dense;
++  }
++}
++
++// What the noise spec requires of the rules: idempotent, bit 0 only, alpha never, a translucent
++// pixel's premultiplied value kept, and translucent changes only at pixels the gate passes.
++TEST(LdsNoiseTest, ChangesAreBoundedIdempotentAndKeepPremultipliedValues) {
++  for (int n = 0; n < 6; ++n) {
++    const int w = 40, h = 24;
++    const std::vector<uint8_t> img = Image8(w, h, n + 20);
++    for (const LdsNoiseRule rule : {LdsNoiseRule::k2D, LdsNoiseRule::kWebGL}) {
++      std::vector<uint8_t> once = img;
++      Export8(once, w, h, rule, true);
++      std::vector<uint8_t> twice = once;
++      Export8(twice, w, h, rule, true);
++      EXPECT_EQ(twice, once);
++      int translucent = 0;
++      for (int i = 0; i < w * h; ++i) {
++        const uint8_t* p = &img[4 * i];
++        const uint8_t* q = &once[4 * i];
++        EXPECT_EQ(p[3], q[3]);
++        for (int c = 0; c < 3; ++c) {
++          EXPECT_LE(p[c] ^ q[c], 1);
++          if (p[c] != q[c] && p[3] != 255) {
++            ++translucent;
++            EXPECT_NE(p[3], 0);
++            EXPECT_EQ((p[c] * p[3] + 127) / 255, (q[c] * q[3] + 127) / 255);
++          }
++        }
++      }
++      EXPECT_GT(translucent, 0);
++    }
++  }
++}
++
++std::vector<uint8_t> MirrorX(const std::vector<uint8_t>& px, int w, int h) {
++  std::vector<uint8_t> out(px.size());
++  for (int y = 0; y < h; ++y) {
++    for (int x = 0; x < w; ++x) {
++      memcpy(&out[4 * (y * w + x)], &px[4 * (y * w + w - 1 - x)], 4);
++    }
++  }
++  return out;
++}
++
++TEST(LdsNoiseTest, MirrorsAndCopiesIntoATransparentSurroundAgree) {
++  const int w = 30, h = 20;
++  const std::vector<uint8_t> img = Image8(w, h, 9);
++  std::vector<uint8_t> out = img;
++  Export8(out, w, h, LdsNoiseRule::k2D, true);
++  std::vector<uint8_t> mirrored = MirrorX(img, w, h);
++  Export8(mirrored, w, h, LdsNoiseRule::k2D, true);
++  EXPECT_EQ(mirrored, MirrorX(out, w, h));
++  const int W = w + 9, H = h + 5, ox = 4, oy = 3;
++  std::vector<uint8_t> big(size_t{4} * W * H, 0);
++  for (int y = 0; y < h; ++y) {
++    memcpy(&big[4 * ((oy + y) * W + ox)], &img[4 * y * w], size_t{4} * w);
++  }
++  Export8(big, W, H, LdsNoiseRule::k2D, true);
++  for (int y = 0; y < h; ++y) {
++    EXPECT_EQ(0, memcmp(&big[4 * ((oy + y) * W + ox)], &out[4 * y * w], size_t{4} * w)) << y;
++  }
++}
++
++TEST(LdsNoiseTest, TranslucentGrayStaysGrayAndFlatAreasStay) {
++  const int w = 24, h = 8;
++  std::vector<uint8_t> px;
++  for (int y = 0; y < h; ++y) {
++    for (int x = 0; x < w; ++x) {
++      const uint8_t v = (x * 11 + y * 3) & 255, a = 1 + (x * 7 + y * 5) % 254;
++      px.insert(px.end(), {v, v, v, a});
++    }
++  }
++  const std::vector<uint8_t> before = px;
++  Export8(px, w, h, LdsNoiseRule::k2D, true);
++  EXPECT_NE(px, before);
++  for (int i = 0; i < w * h; ++i) {
++    EXPECT_TRUE(px[4 * i] == px[4 * i + 1] && px[4 * i + 1] == px[4 * i + 2]) << i;
++  }
++  std::vector<uint8_t> flat(size_t{4} * w * h);
++  for (size_t i = 0; i < flat.size(); i += 4) {
++    flat[i] = 200, flat[i + 1] = 100, flat[i + 2] = 50, flat[i + 3] = 90;
++  }
++  // Every pixel has a 4-neighbour of the same colour and alpha.
++  std::vector<uint8_t> out = flat;
++  Export8(out, w, h, LdsNoiseRule::k2D, true);
++  EXPECT_EQ(out, flat);
++}
++
++TEST(LdsNoiseDeathTest, LayoutsAreChecked) {
++  std::vector<uint8_t> px(4 * 10 * 4), dst(4 * 10 * 4);
++  std::vector<uint16_t> px16(4 * 10 * 4);
++  EXPECT_DEATH_IF_CHECK(LdsNoiseRect(LdsNoiseRule::k2D, 1, px, 36, 10, 4, false, 0, 10, 0, 4, dst,
++                                  40));  // stride below the width
++  EXPECT_DEATH_IF_CHECK(LdsNoiseRect(LdsNoiseRule::k2D, 1, px, 40, 10, 5, false, 0, 10, 0, 4, dst,
++                                  40));  // more rows than the source holds
++  EXPECT_DEATH_IF_CHECK(LdsNoiseRect(LdsNoiseRule::k2D, 1, px, 40, 10, 4, false, 0, 10, 0, 4,
++                                  base::span(dst).first(100u), 40));  // destination too small
++  EXPECT_DEATH_IF_CHECK(LdsNoiseRect(LdsNoiseRule::k2D, 1, px, 40, 10, 4, false, 0, 11, 0, 4, dst,
++                                  44));  // columns outside the bitmap
++  EXPECT_DEATH_IF_CHECK(LdsNoiseRect(LdsNoiseRule::k2D, 1, px, 40, 10, 4, false, 0, 10, 0, 4, dst,
++                                  40, base::span(dst)));  // `clear` is not the source
++  EXPECT_DEATH_IF_CHECK(LdsNoiseTranslucentRows(1, base::span(px).first(150u), 40, 10, 4, false, 0,
++                                             4));
++  EXPECT_DEATH_IF_CHECK(LdsNoiseRows16(LdsNoiseRule::k2D, 1, base::span(px16).first(150u), 40, 10, 4,
++                                    0, 4));
++  EXPECT_DEATH_IF_CHECK(LdsNoiseRows16(LdsNoiseRule::k2D, 1, px16, 40, 10, 4, 2, 5));
++  // A layout that fits exactly passes.
++  LdsNoiseRect(LdsNoiseRule::k2D, 1, base::span(px).first(160u), 40, 10, 4, false, 0, 10,
++               0, 4, base::span(dst).first(160u), 40);
++}
++
++class FailingAllocator : public SkBitmap::Allocator {
++ public:
++  bool allocPixelRef(SkBitmap*) override { return false; }
++};
++
++SkBitmap Bitmap(const std::vector<uint8_t>& rgba, int w, int h, SkAlphaType alpha) {
++  SkBitmap bm;
++  bm.allocPixels(SkImageInfo::Make(w, h, kRGBA_8888_SkColorType, alpha));
++  memcpy(bm.getPixels(), rgba.data(), rgba.size());
++  return bm;
++}
++
++std::vector<uint8_t> Bytes(const SkBitmap& bm) {
++  const auto* p = static_cast<const uint8_t*>(bm.getPixels());
++  return std::vector<uint8_t>(p, p + bm.computeByteSize());
++}
++
++// An export that gets no memory for its noise fails (and is counted) instead of carrying the
++// exact pixels.
++TEST(LdsNoiseTest, ExportsWithoutMemoryFail) {
++  const int w = 16, h = 8;
++  const SkBitmap src = Bitmap(Image8(w, h, 3), w, h, kUnpremul_SkAlphaType);
++  auto read = [&](const SkPixmap& pm) { return src.pixmap().readPixels(pm); };
++  FailingAllocator failing;
++  const int before = LdsNoiseExportFailed("probe");
++  EXPECT_FALSE(LdsNoiseExportBitmap(src.info(), LdsNoiseRule::k2D, Key(), read, &failing));
++  EXPECT_FALSE(LdsNoiseExportBitmap(src.info(), LdsNoiseRule::k2D, Key(),
++                                    [](const SkPixmap&) { return false; }));
++  EXPECT_FALSE(LdsNoiseRowSource::Create(nullptr, src.pixmap(), LdsNoiseRule::k2D, Key(),
++                                         &failing));
++  EXPECT_EQ(LdsNoiseExportFailed("probe"), before + 4);
++  std::optional<SkBitmap> ok = LdsNoiseExportBitmap(src.info(), LdsNoiseRule::k2D, Key(), read);
++  ASSERT_TRUE(ok);
++  std::vector<uint8_t> want = Image8(w, h, 3);
++  Export8(want, w, h, LdsNoiseRule::k2D, true);
++  EXPECT_EQ(Bytes(*ok), want);
++}
++
++// toBlob()'s row source, filled as encoding goes, equals toDataURL()'s whole bitmap: from a
++// premultiplied snapshot (unpremultiplied as the encoder would) and from a float16 one (its PNG's
++// 16-bit samples).
++TEST(LdsNoiseTest, RowSourceEqualsTheWholeExport) {
++  const int w = 21, h = 150;  // more than one fill of 64 rows
++  std::vector<uint8_t> unpremul = Image8(w, h, 5);
++  const SkBitmap straight = Bitmap(unpremul, w, h, kUnpremul_SkAlphaType);
++  SkBitmap premul;
++  premul.allocPixels(straight.info().makeAlphaType(kPremul_SkAlphaType));
++  ASSERT_TRUE(straight.pixmap().readPixels(premul.pixmap()));
++  SkBitmap f16;
++  f16.allocPixels(straight.info().makeColorType(kRGBA_F16_SkColorType));
++  ASSERT_TRUE(straight.pixmap().readPixels(f16.pixmap()));
++  for (const SkBitmap* snapshot : {&premul, &f16}) {
++    const SkImageInfo export_info = snapshot->info().makeAlphaType(kUnpremul_SkAlphaType);
++    std::optional<SkBitmap> whole = LdsNoiseExportBitmap(
++        export_info, LdsNoiseRule::kWebGL, Key(),
++        [&](const SkPixmap& pm) { return snapshot->pixmap().readPixels(pm); });
++    ASSERT_TRUE(whole);
++    EXPECT_EQ(whole->colorType(), snapshot == &f16 ? kR16G16B16A16_unorm_SkColorType
++                                                   : kRGBA_8888_SkColorType);
++    std::optional<LdsNoiseRowSource> rows =
++        LdsNoiseRowSource::Create(nullptr, snapshot->pixmap(), LdsNoiseRule::kWebGL, Key());
++    ASSERT_TRUE(rows);
++    for (int end : {1, 2, 70, 71, 140, h}) {
++      rows->Fill(end);
++    }
++    EXPECT_EQ(Bytes(rows->dst), Bytes(*whole));
++  }
++}
++
++}  // namespace
++}  // namespace blink
+--- /dev/null
++++ b/lds/run_lds_unittests.cc
+@@ -0,0 +1,15 @@
++// Local Device Studio (see native/chromium in LDS): main() of lds_unittests.
++
++#include "base/at_exit.h"
++#include "base/check.h"
++#include "base/command_line.h"
++#include "base/i18n/icu_util.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++int main(int argc, char** argv) {
++  base::AtExitManager at_exit;
++  base::CommandLine::Init(argc, argv);
++  testing::InitGoogleTest(&argc, argv);
++  CHECK(base::i18n::InitializeICU());  // the time zone and language tag checks
++  return RUN_ALL_TESTS();
++}
+--- /dev/null
++++ b/lds/switches_unittest.cc
+@@ -0,0 +1,195 @@
++// Local Device Studio (see native/chromium in LDS): the startup check of the --lds-* switches
++// (content/app/lds_switches.h, patch 0014) and the parsers it shares with the readers
++// (gpu/config/lds_webgl_caps.h, lds_webgl_identity.h).
++
++#include "content/app/lds_switches.h"
++
++#include <sys/stat.h>
++
++#include <string>
++
++#include "base/base64.h"
++#include "base/command_line.h"
++#include "base/environment.h"
++#include "base/files/file_util.h"
++#include "base/files/scoped_temp_dir.h"
++#include "base/strings/string_util.h"
++#include "gpu/config/lds_webgl_caps.h"
++#include "gpu/config/lds_webgl_identity.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace content {
++namespace {
++
++std::string B64(std::string_view json) {
++  return base::Base64Encode(json);
++}
++
++TEST(LdsSwitchesTest, KnownSwitchesAndValues) {
++  const std::string seed = "0123456789abcdef0123456789abcdef";
++  const struct {
++    std::string name, value;
++    bool ok;
++  } cases[] = {
++      {"lds-keep-visible", "", true},
++      {"lds-keep-visible", "1", false},
++      {"lds-proxy-locked", "", true},
++      {"lds-ipv4-only", "yes", false},
++      {"lds-quic-relay", "", true},
++      {"lds-quic-relay", "5000", false},
++      {"lds-switches-file", "/any/path", true},
++      {"lds-max-fps", "30", true},
++      {"lds-max-fps", "0", false},
++      {"lds-max-fps", "1001", false},
++      {"lds-max-fps", "30fps", false},
++      {"lds-platform", "Win32", true},
++      {"lds-platform", "", false},
++      {"lds-platform", "Win\x01", false},
++      {"lds-vendor", std::string(257, 'a'), false},
++      {"lds-locale", "de-DE", true},
++      {"lds-locale", "zh-Hans-CN", true},
++      {"lds-locale", "not a tag", false},
++      {"lds-timezone", "Asia/Tokyo", true},
++      {"lds-timezone", "Etc/GMT-3", true},
++      {"lds-timezone", "Mars/Olympus_Mons", false},
++      {"lds-hardware-concurrency", "8", true},
++      {"lds-hardware-concurrency", "0", false},
++      {"lds-hardware-concurrency", "1025", false},
++      {"lds-device-memory", "0.25", true},
++      {"lds-device-memory", "0", false},
++      {"lds-device-memory", "2048", false},
++      {"lds-color-depth", "30", true},
++      {"lds-color-depth", "32", false},
++      {"lds-udp-relay", "5000", true},
++      {"lds-udp-relay", "70000", false},
++      {"lds-farbling-seed", seed, true},
++      {"lds-farbling-seed", "0123456789ABCDEF0123456789ABCDEF", false},
++      {"lds-farbling-seed", seed.substr(1), false},
++      {"lds-screen", "1920x1080", true},
++      {"lds-viewport", "0x10", false},
++      {"lds-screen", "1920", false},
++      {"lds-color-scheme", "dark", true},
++      {"lds-color-scheme", "blue", false},
++      {"lds-forced-colors", "active", true},
++      {"lds-forced-colors", "on", false},
++      {"lds-geolocation", "-33.86,151.2,100", true},
++      {"lds-geolocation", "91,0,1", false},
++      {"lds-geolocation", "1,2", false},
++      {"lds-geolocation", "nan,0,1", false},
++      {"lds-ua-metadata", B64(R"({"platform": "Windows", "mobile": false, "brands": []})"), true},
++      {"lds-ua-metadata", B64(R"({"mobile": "no"})"), false},
++      {"lds-ua-metadata", B64(R"({"brands": [{"brand": "A"}]})"), false},
++      {"lds-ua-metadata", "not base64!", false},
++      {"lds-webgl-caps", B64(R"({"webgl2": false, "limits": {"MAX_TEXTURE_SIZE": 4096}})"), true},
++      {"lds-webgl-caps", B64(R"({"limits": {"MAX_TEXTURE_SIZE": "big"}})"), false},
++      {"lds-webgl-caps", B64(R"([1, 2])"), false},
++      {"lds-webgl-identity", B64(R"({"masked": true})"), true},
++      {"lds-webgl-identity", B64(R"({"vendor": "WebKit", "performance_caveat": false})"), true},
++      {"lds-webgl-identity", B64(R"({"masked": "yes"})"), false},
++      {"lds-webgl-identity", B64(R"({"vendor": ""})"), false},
++      {"lds-webgl-identity", B64(R"({"webgpu": {"vendor": 3}})"), false},
++      {"lds-no-such-switch", "", false},
++  };
++  for (const auto& c : cases) {
++    EXPECT_EQ(lds::LdsSwitchProblem(c.name, c.value) == nullptr, c.ok) << c.name << "=" << c.value;
++  }
++}
++
++TEST(LdsSwitchesTest, TheErrorNamesTheSwitchNeverItsValue) {
++  base::CommandLine cl(base::CommandLine::NO_PROGRAM);
++  cl.AppendSwitchASCII("lang", "SECRET-1");
++  EXPECT_FALSE(LdsSwitchError(cl));
++  cl.AppendSwitchASCII("lds-farbling-seed", "SECRET-2");
++  const std::optional<std::string> error = LdsSwitchError(cl);
++  ASSERT_TRUE(error);
++  EXPECT_EQ(*error,
++            "LDS: --lds-farbling-seed not 32 lowercase hex characters; the browser does not start");
++  EXPECT_EQ(error->find("SECRET"), std::string::npos);
++}
++
++TEST(LdsSwitchesTest, QuicRelayNeedsTheUdpRelay) {
++  base::CommandLine cl(base::CommandLine::NO_PROGRAM);
++  cl.AppendSwitch("lds-quic-relay");
++  EXPECT_EQ(LdsSwitchError(cl),
++            "LDS: --lds-quic-relay needs --lds-udp-relay; the browser does not start");
++  cl.AppendSwitchASCII("lds-udp-relay", "5000");
++  EXPECT_FALSE(LdsSwitchError(cl));
++}
++
++TEST(LdsSwitchesTest, WebGLParsersShareTheShape) {
++  const gpu::LdsWebGLIdentity id = gpu::LdsParseWebGLIdentity(
++      B64(R"j({"vendor": "WebKit", "unmasked_renderer": "ANGLE (X)", "debug_shaders": true,
++              "performance_caveat": false, "webgpu": {"vendor": "intel"}, "other": 1})j"));
++  EXPECT_TRUE(id.active);
++  EXPECT_EQ(id.vendor, "WebKit");
++  EXPECT_EQ(id.unmasked_renderer, "ANGLE (X)");
++  EXPECT_FALSE(id.renderer);
++  EXPECT_TRUE(id.debug_shaders);
++  EXPECT_FALSE(id.performance_caveat);
++  EXPECT_FALSE(id.masked);
++  EXPECT_EQ(id.webgpu_vendor, "intel");
++  EXPECT_TRUE(gpu::LdsParseWebGLIdentity(B64(R"({"performance_caveat": null})")).performance_caveat);
++  EXPECT_FALSE(gpu::LdsParseWebGLIdentity(B64(std::string(R"({"vendor": ")") +
++                                              std::string(257, 'v') + "\"}"))
++                   .active);
++  const std::optional<base::DictValue> caps =
++      gpu::LdsParseWebGLCaps(B64(R"({"ext1": ["OES_texture_float"], "webgl2": null})"));
++  ASSERT_TRUE(caps);
++  EXPECT_TRUE(caps->FindList("ext1"));
++  EXPECT_FALSE(gpu::LdsParseWebGLCaps(B64(R"({"ext2": [1]})")));
++}
++
++// A file longer than one environment variable may be on Windows (32767 characters) reaches every
++// process whole, in parts that do not cut a UTF-8 character; one above 100 KiB stops the browser.
++TEST(LdsSwitchesTest, ALongSwitchesFileGoesInParts) {
++  base::ScopedTempDir dir;
++  ASSERT_TRUE(dir.CreateUniqueTempDir());
++  const base::FilePath file = dir.GetPath().AppendASCII("switches.json");
++  std::string json = R"({"lds-ua-metadata": ")";
++  for (int i = 0; i < 40000; ++i) {
++    json += "\u00e9";  // two bytes: the first part's end falls inside one
++  }
++  json += "\"}";
++  ASSERT_TRUE(base::WriteFile(file, json));
++  ASSERT_EQ(chmod(file.value().c_str(), 0600), 0);
++  base::CommandLine cl(base::CommandLine::NO_PROGRAM);
++  cl.AppendSwitchPath("lds-switches-file", file);
++  EXPECT_FALSE(LdsExportSwitchesFile(cl));
++  std::unique_ptr<base::Environment> env = base::Environment::Create();
++  for (int part = 0; part < kLdsSwitchesParts; ++part) {
++    const std::string text = env->GetVar(LdsSwitchesVar(part)).value_or("");
++    EXPECT_LE(text.size(), kLdsSwitchesPart);
++    EXPECT_TRUE(base::IsStringUTF8(text));
++  }
++  EXPECT_EQ(LdsSwitchesFromEnv(), json);
++  ASSERT_TRUE(base::WriteFile(file, json + std::string(100 * 1024 - json.size() + 1, ' ')));
++  EXPECT_TRUE(LdsExportSwitchesFile(cl));
++  EXPECT_EQ(LdsSwitchesFromEnv(), "");  // nothing of the file before
++}
++
++// --lds-switches-file: only a regular file of this user that nobody else may read or write.
++TEST(LdsSwitchesTest, SwitchesFileMustBePrivate) {
++  base::ScopedTempDir dir;
++  ASSERT_TRUE(dir.CreateUniqueTempDir());
++  const base::FilePath file = dir.GetPath().AppendASCII("switches.json");
++  const std::string json = R"({"lds-farbling-seed": "0123456789abcdef0123456789abcdef"})";
++  ASSERT_TRUE(base::WriteFile(file, json));
++  base::CommandLine cl(base::CommandLine::NO_PROGRAM);
++  cl.AppendSwitchPath("lds-switches-file", file);
++  ASSERT_EQ(chmod(file.value().c_str(), 0644), 0);
++  EXPECT_TRUE(LdsExportSwitchesFile(cl));
++  ASSERT_EQ(chmod(file.value().c_str(), 0600), 0);
++  EXPECT_FALSE(LdsExportSwitchesFile(cl));
++  EXPECT_EQ(base::Environment::Create()->GetVar(kLdsSwitchesEnv), json);
++  const base::FilePath link = dir.GetPath().AppendASCII("link.json");
++  ASSERT_TRUE(base::CreateSymbolicLink(file, link));
++  base::CommandLine via_link(base::CommandLine::NO_PROGRAM);
++  via_link.AppendSwitchPath("lds-switches-file", link);
++  EXPECT_TRUE(LdsExportSwitchesFile(via_link));
++  ASSERT_TRUE(base::WriteFile(file, R"({"lds-platform": "Win32"})"));
++  EXPECT_TRUE(LdsExportSwitchesFile(cl));  // not a switch the file carries
++  base::Environment::Create()->UnSetVar(kLdsSwitchesEnv);
++}
++
++}  // namespace
++}  // namespace content

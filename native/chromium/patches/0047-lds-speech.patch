@@ -1,0 +1,396 @@
+LDS-Features: speech_voices speech_recognition
+--- /dev/null
++++ b/content/browser/speech/lds_speech.h
+@@ -0,0 +1,65 @@
++// Local Device Studio (see native/chromium in LDS), patch 0047 (features speech_voices,
++// speech_recognition):
++//
++// --lds-speech-voices=<base64 of JSON [{"name": ..., "lang": ..., "local": true|false}, ...]>,
++// speechSynthesis.getVoices() of the profile's device in its order (the first is the default,
++// as Chromium makes it on every platform; voiceURI is the name; localService is "local"), [] for
++// a device with no voices. At most 512 voices, names of 1..256 bytes, languages of 0..35. Nothing
++// is spoken: speak() gives start, a boundary at every word and end at a speaking pace (about 14
++// characters a second at rate 1), silently.
++//
++// --lds-speech-recognition=no-speech: webkitSpeechRecognition hears nobody speak, as a phone
++// that nobody talks to (the error no-speech once its time is up), instead of sending the
++// microphone's audio to Google's speech service (this build has no key for it).
++//
++// Header-only: the startup check (content/app/lds_switches_c.inc) refuses what
++// LdsParseSpeechVoices does not accept.
++
++#ifndef CONTENT_BROWSER_SPEECH_LDS_SPEECH_H_
++#define CONTENT_BROWSER_SPEECH_LDS_SPEECH_H_
++
++#include <optional>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "base/base64.h"
++#include "base/json/json_reader.h"
++#include "base/strings/string_util.h"
++#include "base/values.h"
++
++namespace content {
++
++struct LdsVoice {
++  std::string name;
++  std::string lang;
++  bool local = true;
++};
++
++inline std::optional<std::vector<LdsVoice>> LdsParseSpeechVoices(std::string_view v) {
++  std::string json;
++  std::optional<base::ListValue> list;
++  if (base::Base64Decode(v, &json)) {
++    list = base::JSONReader::ReadList(json, base::JSON_PARSE_RFC);
++  }
++  if (!list || list->size() > 512) {
++    return std::nullopt;
++  }
++  std::vector<LdsVoice> out;
++  for (const base::Value& item : *list) {
++    const base::DictValue* d = item.GetIfDict();
++    const std::string* name = d ? d->FindString("name") : nullptr;
++    const std::string* lang = d ? d->FindString("lang") : nullptr;
++    const std::optional<bool> local = d ? d->FindBool("local") : std::nullopt;
++    if (!name || !lang || !local || d->size() != 3 || name->empty() || name->size() > 256 ||
++        lang->size() > 35 || !base::IsStringUTF8(*name) || !base::IsStringASCII(*lang)) {
++      return std::nullopt;
++    }
++    out.push_back({*name, *lang, *local});
++  }
++  return out;
++}
++
++}  // namespace content
++
++#endif  // CONTENT_BROWSER_SPEECH_LDS_SPEECH_H_
+--- a/content/browser/speech/speech_recognition_manager_impl.cc
++++ b/content/browser/speech/speech_recognition_manager_impl.cc
+@@ -10,6 +10,7 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "base/command_line.h"
+ #include "base/functional/bind.h"
+ #include "base/functional/callback.h"
+ #include "base/location.h"
+@@ -899,6 +900,23 @@
+   }
+ #endif  //! BUILDFLAG(IS_FUCHSIA)
+ 
++  // Local Device Studio (--lds-speech-recognition=no-speech, patch 0047): an engine that receives
++  // the audio and sends it nowhere (no Google speech service); SpeechRecognizerImpl ends the
++  // session with no-speech.
++  if (base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII("lds-speech-recognition") ==
++      "no-speech") {
++    class LdsNoSpeechEngine : public SpeechRecognitionEngine {
++     public:
++      void StartRecognition() override {}
++      void UpdateRecognitionContext(const media::SpeechRecognitionRecognitionContext&) override {}
++      void EndRecognition() override {}
++      void TakeAudioChunk(const AudioChunk&) override {}
++      void AudioChunksEnded() override {}
++      int GetDesiredAudioChunkDurationMs() const override { return 100; }
++    };
++    speech_recognition_engine = std::make_unique<LdsNoSpeechEngine>();
++  }
++
+   if (!speech_recognition_engine) {
+     // A NetworkSpeechRecognitionEngineImpl (and corresponding Config) is
+     // required only when using SpeechRecognizerImpl, which performs the audio
+--- a/content/browser/speech/speech_recognizer_impl.cc
++++ b/content/browser/speech/speech_recognizer_impl.cc
+@@ -9,6 +9,7 @@
+ #include <algorithm>
+ #include <memory>
+ 
++#include "base/command_line.h"
+ #include "base/compiler_specific.h"
+ #include "base/functional/bind.h"
+ #include "base/time/time.h"
+@@ -450,7 +451,12 @@
+ 
+   num_samples_recorded_ += raw_audio.NumSamples();
+ 
+-  if (route_to_endpointer)
++  // Local Device Studio (--lds-speech-recognition=no-speech, patch 0047): nobody speaks to the
++  // device; the endpointer never hears speech, so the session ends with no-speech in time.
++  static const bool lds_no_speech =
++      base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII("lds-speech-recognition") ==
++      "no-speech";
++  if (route_to_endpointer && !lds_no_speech)
+     endpointer_.ProcessAudio(raw_audio, &rms);
+ 
+   if (route_to_vumeter) {
+--- a/content/browser/speech/tts_linux.cc
++++ b/content/browser/speech/tts_linux.cc
+@@ -20,7 +20,10 @@
+ #include "base/task/task_runner.h"
+ #include "base/task/task_traits.h"
+ #include "base/task/thread_pool.h"
++#include "base/strings/utf_string_conversions.h"
+ #include "base/threading/sequence_bound.h"
++#include "base/timer/timer.h"
++#include "content/browser/speech/lds_speech.h"
+ #include "content/browser/speech/tts_platform_impl.h"
+ #include "content/public/browser/browser_task_traits.h"
+ #include "content/public/browser/browser_thread.h"
+@@ -162,6 +165,21 @@
+                      base::OnceCallback<void(bool)> on_speak_finished,
+                      const std::string& parsed_utterance);
+ 
++  // Local Device Studio (--lds-speech-voices, patch 0047): the device's voices, spoken silently.
++  void LdsSpeak(int utterance_id,
++                float rate,
++                base::OnceCallback<void(bool)> on_speak_finished,
++                const std::string& parsed_utterance);
++  void LdsNextEvent();
++  void LdsEvent(TtsEventType type, int char_index, int length);
++  bool lds_ = false;
++  std::vector<LdsVoice> lds_voices_;
++  std::u16string lds_text_;
++  size_t lds_next_ = 0;  // where the next word may start
++  size_t lds_last_ = 0;  // the character of the last event: the time spoken so far
++  double lds_char_seconds_ = 0;
++  base::OneShotTimer lds_timer_;
++
+   // Holds the platform state.
+   bool is_supported_ = false;
+   bool is_initialized_ = false;
+@@ -433,6 +451,16 @@
+         base::NotFatalUntil::M159);
+   const base::CommandLine& command_line =
+       *base::CommandLine::ForCurrentProcess();
++  if (command_line.HasSwitch("lds-speech-voices")) {  // checked at startup (lds_switches_c.inc)
++    if (std::optional<std::vector<LdsVoice>> voices =
++            LdsParseSpeechVoices(command_line.GetSwitchValueASCII("lds-speech-voices"))) {
++      lds_ = true;
++      lds_voices_ = std::move(*voices);
++      is_supported_ = true;
++      is_initialized_ = true;
++      return;  // speech-dispatcher is never asked
++    }
++  }
+   if (!command_line.HasSwitch(switches::kEnableSpeechDispatcher))
+     return;
+ 
+@@ -473,6 +501,15 @@
+   utterance_id_ = utterance_id;
+ 
+   // Parse SSML and process speech.
++  if (lds_) {
++    TtsController::GetInstance()->StripSSML(
++        utterance, base::BindOnce(&TtsPlatformImplLinux::LdsSpeak, base::Unretained(this),
++                                  utterance_id, static_cast<float>(params.rate),
++                                  base::BindOnce(&TtsPlatformImplLinux::OnSpeakScheduled,
++                                                 base::Unretained(this),
++                                                 std::move(on_speak_finished))));
++    return;
++  }
+   TtsController::GetInstance()->StripSSML(
+       utterance,
+       base::BindOnce(&TtsPlatformImplLinux::ProcessSpeech,
+@@ -487,7 +524,11 @@
+         base::NotFatalUntil::M159);
+   CHECK(PlatformImplInitialized(), base::NotFatalUntil::M159);
+ 
+-  worker_.AsyncCall(&TtsPlatformImplBackgroundWorker::StopSpeaking);
++  if (lds_) {
++    lds_timer_.Stop();
++  } else {
++    worker_.AsyncCall(&TtsPlatformImplBackgroundWorker::StopSpeaking);
++  }
+   paused_ = false;
+ 
+   is_speaking_ = false;
+@@ -504,6 +545,12 @@
+   if (paused_ || !is_speaking_)
+     return;
+ 
++  if (lds_) {
++    lds_timer_.Stop();
++    paused_ = true;
++    LdsEvent(TTS_EVENT_PAUSE, lds_last_, -1);
++    return;
++  }
+   worker_.AsyncCall(&TtsPlatformImplBackgroundWorker::Pause);
+   paused_ = true;
+ }
+@@ -516,6 +563,12 @@
+   if (!paused_ || !is_speaking_)
+     return;
+ 
++  if (lds_) {
++    paused_ = false;
++    LdsEvent(TTS_EVENT_RESUME, lds_last_, -1);
++    LdsNextEvent();
++    return;
++  }
+   worker_.AsyncCall(&TtsPlatformImplBackgroundWorker::Resume);
+   paused_ = false;
+ }
+@@ -529,6 +582,18 @@
+         base::NotFatalUntil::M159);
+   CHECK(PlatformImplInitialized(), base::NotFatalUntil::M159);
+ 
++  if (lds_) {  // in the device's order: the first is the default
++    for (const LdsVoice& v : lds_voices_) {
++      VoiceData& voice = out_voices->emplace_back();
++      voice.native = true;
++      voice.name = v.name;
++      voice.lang = v.lang;
++      voice.remote = !v.local;
++      voice.events = {TTS_EVENT_START, TTS_EVENT_END,   TTS_EVENT_WORD,
++                      TTS_EVENT_PAUSE, TTS_EVENT_RESUME, TTS_EVENT_CANCELLED};
++    }
++    return;
++  }
+   for (auto it = voices_.begin(); it != voices_.end(); ++it) {
+     out_voices->push_back(VoiceData());
+     VoiceData& voice = out_voices->back();
+@@ -545,9 +610,61 @@
+ }
+ 
+ void TtsPlatformImplLinux::Shutdown() {
++  lds_timer_.Stop();
+   worker_.AsyncCall(&TtsPlatformImplBackgroundWorker::Shutdown);
+ }
+ 
++void TtsPlatformImplLinux::LdsSpeak(int utterance_id,
++                                    float rate,
++                                    base::OnceCallback<void(bool)> on_speak_finished,
++                                    const std::string& parsed_utterance) {
++  // about 14 characters a second at the normal rate; Blink's rate is 0.1..10, 1 by default
++  lds_char_seconds_ = 1.0 / (14.0 * (rate > 0 ? std::clamp(rate, 0.1f, 10.0f) : 1.0f));
++  lds_text_ = base::UTF8ToUTF16(parsed_utterance);
++  lds_next_ = lds_last_ = 0;
++  std::move(on_speak_finished).Run(true);
++  LdsEvent(TTS_EVENT_START, 0, -1);
++  LdsNextEvent();
++}
++
++void TtsPlatformImplLinux::LdsEvent(TtsEventType type, int char_index, int length) {
++  GetUIThreadTaskRunner({})->PostTask(
++      FROM_HERE, base::BindOnce(&TtsController::OnTtsEvent,
++                                base::Unretained(TtsController::GetInstance()), utterance_id_,
++                                type, char_index, length, std::string()));
++}
++
++// The next word's boundary or the end, at the time its first character is reached.
++void TtsPlatformImplLinux::LdsNextEvent() {
++  const auto space = [](char16_t c) { return c == ' ' || (c >= '\t' && c <= '\r'); };
++  size_t start = lds_next_;
++  while (start < lds_text_.size() && space(lds_text_[start])) {
++    ++start;
++  }
++  const bool end = start >= lds_text_.size();
++  const size_t at = end ? lds_text_.size() : start;
++  size_t stop = start;
++  while (stop < lds_text_.size() && !space(lds_text_[stop])) {
++    ++stop;
++  }
++  lds_timer_.Start(
++      FROM_HERE, base::Seconds((at - lds_last_) * lds_char_seconds_),
++      base::BindOnce(
++          [](TtsPlatformImplLinux* self, bool end, size_t at, size_t stop) {
++            self->lds_last_ = at;
++            if (end) {
++              self->LdsEvent(TTS_EVENT_END, at, 0);
++              self->is_speaking_ = false;
++              self->utterance_id_ = kInvalidUtteranceId;
++              return;
++            }
++            self->LdsEvent(TTS_EVENT_WORD, at, stop - at);
++            self->lds_next_ = stop;
++            self->LdsNextEvent();
++          },
++          base::Unretained(this), end, at, stop));
++}
++
+ void TtsPlatformImplLinux::OnInitialized(bool success, PlatformVoices voices) {
+   CHECK(BrowserThread::CurrentlyOn(content::BrowserThread::UI),
+         base::NotFatalUntil::M159);
+--- /dev/null
++++ b/lds/speech_unittest.cc
+@@ -0,0 +1,39 @@
++// Local Device Studio (see native/chromium in LDS), chain C: patch 0047's parser of
++// --lds-speech-voices (content/browser/speech/lds_speech.h) and the startup check's rows of
++// --lds-speech-voices and --lds-speech-recognition.
++
++#include "base/base64.h"
++#include "content/app/lds_switches.h"
++#include "content/browser/speech/lds_speech.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace content {
++namespace {
++
++TEST(LdsSpeechTest, TheVoicesAreTheDevicesInItsOrder) {
++  const std::string voices = base::Base64Encode(
++      R"([{"name": "English United States", "lang": "en-US", "local": true},)"
++      R"( {"name": "Čeština", "lang": "cs-CZ", "local": false}])");
++  const auto list = LdsParseSpeechVoices(voices);
++  ASSERT_TRUE(list);
++  ASSERT_EQ(list->size(), 2u);
++  EXPECT_EQ((*list)[0].name, "English United States");
++  EXPECT_TRUE((*list)[0].local);
++  EXPECT_EQ((*list)[1].lang, "cs-CZ");
++  EXPECT_FALSE((*list)[1].local);
++  EXPECT_EQ(LdsParseSpeechVoices(base::Base64Encode("[]"))->size(), 0u);  // a device without
++  EXPECT_EQ(lds::LdsSwitchProblem("lds-speech-voices", voices), nullptr);
++  for (const std::string& v :
++       {std::string(), base::Base64Encode("{}"), base::Base64Encode(R"([{"name": "a"}])"),
++        base::Base64Encode(R"([{"name": "", "lang": "en", "local": true}])"),
++        base::Base64Encode(R"([{"name": "a", "lang": "en", "local": 1}])"),
++        base::Base64Encode(R"([{"name": "a", "lang": "en", "local": true, "uri": "a"}])")}) {
++    EXPECT_FALSE(LdsParseSpeechVoices(v)) << v;
++    EXPECT_NE(lds::LdsSwitchProblem("lds-speech-voices", v), nullptr) << v;
++  }
++  EXPECT_EQ(lds::LdsSwitchProblem("lds-speech-recognition", "no-speech"), nullptr);
++  EXPECT_STREQ(lds::LdsSwitchProblem("lds-speech-recognition", "network"), "not no-speech");
++}
++
++}  // namespace
++}  // namespace content
+--- a/content/app/lds_switches_c.inc
++++ b/content/app/lds_switches_c.inc
+@@ -8,6 +8,7 @@
+ #include "content/renderer/lds_connection.h"  // patch 0045
+ #include "services/device/battery/lds_battery.h"  // patch 0045
+ #include "media/capture/video/linux/lds_camera_facing.h"  // patch 0046
++#include "content/browser/speech/lds_speech.h"  // patch 0047
+ 
+ namespace content::lds {
+ 
+@@ -122,6 +123,19 @@
+                   ? nullptr
+                   : "not base64 JSON {camera name: user or environment} of the documented shape";
+      }},
++    // patch 0047 (speech_voices): speechSynthesis.getVoices(), base64 JSON [{name, lang, local}]
++    // (content/browser/speech/lds_speech.h)
++    {.name = "lds-speech-voices",
++     .problem = [](std::string_view v) -> const char* {
++       return LdsParseSpeechVoices(v)
++                  ? nullptr
++                  : "not base64 JSON [{name, lang, local}] of the documented shape";
++     }, .in_file = true},
++    // patch 0047 (speech_recognition): webkitSpeechRecognition's outcome
++    {.name = "lds-speech-recognition",
++     .problem = [](std::string_view v) -> const char* {
++       return v == "no-speech" ? nullptr : "not no-speech";
++     }},
+ };
+ 
+ }  // namespace content::lds
+--- a/lds/tests_c.gni
++++ b/lds/tests_c.gni
+@@ -8,5 +8,6 @@
+   "sensors_unittest.cc",
+   "battery_connection_unittest.cc",
+   "camera_facing_unittest.cc",
++  "speech_unittest.cc",
+ ]
+ lds_tests_c_deps = []

@@ -1,0 +1,274 @@
+Subject: [PATCH] LDS: airplay presentation mode
+
+LDS-Features: airplay video_presentation_mode
+--- a/Source/WebCore/Modules/airplay/WebKitPlaybackTargetAvailabilityEvent.cpp
++++ b/Source/WebCore/Modules/airplay/WebKitPlaybackTargetAvailabilityEvent.cpp
+@@ -26,7 +26,6 @@
+ #include "config.h"
+ #include "WebKitPlaybackTargetAvailabilityEvent.h"
+ 
+-#if ENABLE(WIRELESS_PLAYBACK_TARGET_AVAILABILITY_API)
+ 
+ #include <wtf/NeverDestroyed.h>
+ #include <wtf/TZoneMallocInlines.h>
+@@ -57,4 +56,3 @@
+ 
+ } // namespace WebCore
+ 
+-#endif // ENABLE(WIRELESS_PLAYBACK_TARGET_AVAILABILITY_API)
+--- a/Source/WebCore/Modules/airplay/WebKitPlaybackTargetAvailabilityEvent.h
++++ b/Source/WebCore/Modules/airplay/WebKitPlaybackTargetAvailabilityEvent.h
+@@ -25,7 +25,6 @@
+ 
+ #pragma once
+ 
+-#if ENABLE(WIRELESS_PLAYBACK_TARGET_AVAILABILITY_API)
+ 
+ #include "Event.h"
+ 
+@@ -60,4 +59,3 @@
+ 
+ } // namespace WebCore
+ 
+-#endif // ENABLE(WIRELESS_PLAYBACK_TARGET_AVAILABILITY_API)
+--- a/Source/WebCore/Modules/airplay/WebKitPlaybackTargetAvailabilityEvent.idl
++++ b/Source/WebCore/Modules/airplay/WebKitPlaybackTargetAvailabilityEvent.idl
+@@ -25,7 +25,7 @@
+  */
+ 
+ [
+-    Conditional=WIRELESS_PLAYBACK_TARGET_AVAILABILITY_API,
++    EnabledByDeprecatedGlobalSetting=LdsAirPlayEnabled,
+     Exposed=Window
+ ] interface WebKitPlaybackTargetAvailabilityEvent : Event {
+     constructor([AtomString] DOMString type, optional WebKitPlaybackTargetAvailabilityEventInit eventInitDict = {});
+--- a/Source/WebCore/bindings/js/WebCoreBuiltinNames.h
++++ b/Source/WebCore/bindings/js/WebCoreBuiltinNames.h
+@@ -517,6 +517,7 @@
+     macro(WebKitMediaKeyNeededEvent) \
+     macro(WebKitMediaKeySession) \
+     macro(WebKitMediaKeys) \
++    macro(WebKitPlaybackTargetAvailabilityEvent) \
+     macro(WebKitNodeSnapshot) \
+     macro(WebKitJSHandle) \
+     macro(WebSocket) \
+--- a/Source/WebCore/dom/Element.idl
++++ b/Source/WebCore/dom/Element.idl
+@@ -93,13 +93,13 @@
+     [NotEnumerable, Conditional=LEGACY_ENCRYPTED_MEDIA, EnabledBySetting=LegacyEncryptedMediaAPIEnabled] attribute EventHandler onwebkitneedkey;
+ 
+     // Non-standard: https://developer.apple.com/reference/webkitjs/element/1633943-onwebkitpresentationmodechanged.
+-    [NotEnumerable, Conditional=VIDEO_PRESENTATION_MODE] attribute EventHandler onwebkitpresentationmodechanged;
++    [NotEnumerable, EnabledByDeprecatedGlobalSetting=LdsVideoPresentationModeEnabled] attribute EventHandler onwebkitpresentationmodechanged; // LDS device-lab
+ 
+     // Non-standard: https://developer.apple.com/reference/webkitjs/element/1630042-onwebkitcurrentplaybacktargetisw.
+-    [NotEnumerable, Conditional=WIRELESS_PLAYBACK_TARGET] attribute EventHandler onwebkitcurrentplaybacktargetiswirelesschanged;
++    [NotEnumerable, EnabledByDeprecatedGlobalSetting=LdsAirPlayEnabled] attribute EventHandler onwebkitcurrentplaybacktargetiswirelesschanged; // LDS device-lab
+ 
+     // Non-standard: https://developer.apple.com/reference/webkitjs/element/1629580-onwebkitplaybacktargetavailabili.
+-    [NotEnumerable, Conditional=WIRELESS_PLAYBACK_TARGET] attribute EventHandler onwebkitplaybacktargetavailabilitychanged;
++    [NotEnumerable, EnabledByDeprecatedGlobalSetting=LdsAirPlayEnabled] attribute EventHandler onwebkitplaybacktargetavailabilitychanged; // LDS device-lab
+ 
+     // WebKit extension for DOM wrapper worlds.
+     [EnabledForWorld=allowElementUserInfo, CallWith=CurrentGlobalObject] undefined setUserInfo(any userInfo);
+--- a/Source/WebCore/dom/EventInterfaces.in
++++ b/Source/WebCore/dom/EventInterfaces.in
+@@ -96,7 +96,7 @@
+ TrackEvent conditional=VIDEO
+ SecurityPolicyViolationEvent
+ GestureEvent
+-WebKitPlaybackTargetAvailabilityEvent conditional=WIRELESS_PLAYBACK_TARGET_AVAILABILITY_API
++WebKitPlaybackTargetAvailabilityEvent
+ GamepadEvent conditional=GAMEPAD
+ OverconstrainedErrorEvent conditional=MEDIA_STREAM
+ MediaEncryptedEvent conditional=ENCRYPTED_MEDIA
+--- a/Source/WebCore/html/HTMLMediaElement.cpp
++++ b/Source/WebCore/html/HTMLMediaElement.cpp
+@@ -190,8 +190,8 @@
+ 
+ #if ENABLE(WIRELESS_PLAYBACK_TARGET)
+ #include "RemotePlayback.h"
+-#include "WebKitPlaybackTargetAvailabilityEvent.h"
+ #endif
++#include "WebKitPlaybackTargetAvailabilityEvent.h"
+ 
+ #if ENABLE(MEDIA_SOURCE)
+ #include "MediaSource.h"
+@@ -7452,6 +7452,18 @@
+     enqueuePlaybackTargetAvailabilityChangedEvent(EnqueueBehavior::Always); // Ensure the event listener gets at least one event.
+     return true;
+ #else
++    // LDS device-lab (LDS_AIRPLAY): as on Safari with no AirPlay receiver nearby, each availability listener added
++    // gets one "not-available" event; none on an element with AirPlay disabled, as Safari's code above (its
++    // attributes: isWirelessPlaybackTargetDisabledChanged).
++    if (eventType == eventNames().webkitplaybacktargetavailabilitychangedEvent && DeprecatedGlobalSettings::ldsAirPlayEnabled()) {
++        if (!Node::addEventListener(eventType, WTF::move(listener), options))
++            return false;
++        if (!equalLettersIgnoringASCIICase(attributeWithoutSynchronization(HTMLNames::webkitairplayAttr), "deny"_s)
++            && !hasAttributeWithoutSynchronization(HTMLNames::webkitwirelessvideoplaybackdisabledAttr)
++            && !hasAttributeWithoutSynchronization(HTMLNames::disableremoteplaybackAttr))
++            scheduleEvent(WebKitPlaybackTargetAvailabilityEvent::create(eventType, false));
++        return true;
++    }
+     return Node::addEventListener(eventType, WTF::move(listener), options);
+ #endif // ENABLE(WIRELESS_PLAYBACK_TARGET)
+ }
+--- a/Source/WebCore/html/HTMLMediaElement.h
++++ b/Source/WebCore/html/HTMLMediaElement.h
+@@ -499,6 +499,9 @@
+     bool hasTargetAvailabilityListeners();
+     bool hasEnabledTargetAvailabilityListeners();
+     MediaPlaybackTargetType playbackTargetType() const final;
++#else
++    // LDS device-lab: Safari's AirPlay picker (LDS_AIRPLAY): this port has no AirPlay receiver to offer.
++    void webkitShowPlaybackTargetPicker() { }
+ #endif
+ 
+     bool isPlayingToWirelessPlaybackTarget() const override { return m_isPlayingToWirelessTarget; };
+--- a/Source/WebCore/html/HTMLMediaElement.idl
++++ b/Source/WebCore/html/HTMLMediaElement.idl
+@@ -130,8 +130,9 @@
+ 
+     VideoPlaybackQuality getVideoPlaybackQuality();
+ 
+-    [Conditional=WIRELESS_PLAYBACK_TARGET, EnabledBySetting=WirelessPlaybackTargetAPIEnabled] undefined webkitShowPlaybackTargetPicker();
+-    [Conditional=WIRELESS_PLAYBACK_TARGET, EnabledBySetting=WirelessPlaybackTargetAPIEnabled] readonly attribute boolean webkitCurrentPlaybackTargetIsWireless;
++    // LDS device-lab: Safari's AirPlay surface with LDS_AIRPLAY (no AirPlay receiver on this port).
++    [EnabledByDeprecatedGlobalSetting=LdsAirPlayEnabled] undefined webkitShowPlaybackTargetPicker();
++    [EnabledByDeprecatedGlobalSetting=LdsAirPlayEnabled] readonly attribute boolean webkitCurrentPlaybackTargetIsWireless;
+ 
+     // Internal
+     [EnabledForWorld=isMediaControls, ImplementedAs=mediaControlsHost] readonly attribute MediaControlsHost? controlsHost;
+--- a/Source/WebCore/html/HTMLVideoElement.cpp
++++ b/Source/WebCore/html/HTMLVideoElement.cpp
+@@ -496,6 +496,44 @@
+     return protect(mediaSession())->wirelessVideoPlaybackDisabled();
+ }
+ 
++#else
++
++bool HTMLVideoElement::webkitWirelessVideoPlaybackDisabled() const
++{
++    return hasAttributeWithoutSynchronization(HTMLNames::webkitwirelessvideoplaybackdisabledAttr)
++        || equalLettersIgnoringASCIICase(attributeWithoutSynchronization(HTMLNames::webkitairplayAttr), "deny"_s);
++}
++
++#endif
++
++#if !ENABLE(VIDEO_PRESENTATION_MODE)
++
++bool HTMLVideoElement::webkitSupportsPresentationMode(VideoPresentationMode mode) const
++{
++    if (mode == VideoPresentationMode::Fullscreen)
++        return const_cast<HTMLVideoElement&>(*this).webkitSupportsFullscreen();
++    // Safari's checks (the device supports picture-in-picture): a video with media, not an empty element
++    if (mode == VideoPresentationMode::PictureInPicture) {
++        RefPtr player = this->player();
++        return player && player->hasVideo();
++    }
++    return true;
++}
++
++HTMLVideoElement::VideoPresentationMode HTMLVideoElement::webkitPresentationModeForBindings() const
++{
++    return const_cast<HTMLVideoElement&>(*this).webkitDisplayingFullscreen() ? VideoPresentationMode::Fullscreen : VideoPresentationMode::Inline;
++}
++
++void HTMLVideoElement::webkitSetPresentationMode(VideoPresentationMode mode)
++{
++    if (mode == VideoPresentationMode::Fullscreen) {
++        auto result = webkitEnterFullscreen();
++        UNUSED_VARIABLE(result);
++    } else if (mode == VideoPresentationMode::Inline && webkitDisplayingFullscreen())
++        webkitExitFullscreen();
++}
++
+ #endif
+ 
+ void HTMLVideoElement::didMoveToNewDocument(Document& oldDocument, Document& newDocument)
+--- a/Source/WebCore/html/HTMLVideoElement.h
++++ b/Source/WebCore/html/HTMLVideoElement.h
+@@ -68,6 +68,10 @@
+ 
+ #if ENABLE(WIRELESS_PLAYBACK_TARGET)
+     bool webkitWirelessVideoPlaybackDisabled() const;
++#else
++    // LDS device-lab: Safari's AirPlay surface (LDS_AIRPLAY): the page's x-webkit-wirelessvideoplaybackdisabled
++    // attribute, or x-webkit-airplay="deny".
++    bool webkitWirelessVideoPlaybackDisabled() const;
+ #endif
+ 
+ #if ENABLE(MEDIA_STATISTICS)
+@@ -119,6 +123,13 @@
+ #if ENABLE(PICTURE_IN_PICTURE_API)
+     void NODELETE setPictureInPictureObserver(PictureInPictureObserver*);
+ #endif
++#else
++    // LDS device-lab: Safari's presentation mode API (LDS_VIDEO_PRESENTATION_MODE) on a port without one: inline and
++    // fullscreen are WebKitGTK's own fullscreen; picture-in-picture is supported as on Safari but has no window here.
++    enum class VideoPresentationMode { Inline, Fullscreen, PictureInPicture };
++    bool webkitSupportsPresentationMode(VideoPresentationMode) const;
++    VideoPresentationMode webkitPresentationModeForBindings() const;
++    void webkitSetPresentationMode(VideoPresentationMode);
+ #endif
+ 
+ #if PLATFORM(MAC) && ENABLE(VIDEO_PRESENTATION_MODE)
+--- a/Source/WebCore/html/HTMLVideoElement.idl
++++ b/Source/WebCore/html/HTMLVideoElement.idl
+@@ -50,7 +50,8 @@
+     [ImplementedAs=webkitEnterFullscreen] undefined webkitEnterFullScreen();
+     [ImplementedAs=webkitExitFullscreen] undefined webkitExitFullScreen();
+ 
+-    [Conditional=WIRELESS_PLAYBACK_TARGET, ReflectSetter] attribute boolean webkitWirelessVideoPlaybackDisabled;
++    // LDS device-lab: with LDS_AIRPLAY (the x-webkit-wirelessvideoplaybackdisabled attribute).
++    [EnabledByDeprecatedGlobalSetting=LdsAirPlayEnabled, ReflectSetter] attribute boolean webkitWirelessVideoPlaybackDisabled;
+ 
+     // The number of frames that have been decoded and made available for playback.
+     [Conditional=MEDIA_STATISTICS] readonly attribute unsigned long webkitDecodedFrameCount;
+@@ -61,9 +62,10 @@
+     // https://w3c.github.io/media-playback-quality/#extension-to-the-htmlvideoelement-interface
+     VideoPlaybackQuality getVideoPlaybackQuality();
+ 
+-    [Conditional=VIDEO_PRESENTATION_MODE, EnabledBySetting=VideoPresentationModeAPIEnabled] boolean webkitSupportsPresentationMode(VideoPresentationMode mode);
+-    [ImplementedAs=webkitPresentationModeForBindings, Conditional=VIDEO_PRESENTATION_MODE, EnabledBySetting=VideoPresentationModeAPIEnabled] readonly attribute VideoPresentationMode webkitPresentationMode;
+-    [Conditional=VIDEO_PRESENTATION_MODE, EnabledBySetting=VideoPresentationModeAPIEnabled] undefined webkitSetPresentationMode(VideoPresentationMode mode);
++    // LDS device-lab: Safari's presentation mode API with LDS_VIDEO_PRESENTATION_MODE (no picture-in-picture window on this port).
++    [EnabledByDeprecatedGlobalSetting=LdsVideoPresentationModeEnabled] boolean webkitSupportsPresentationMode(VideoPresentationMode mode);
++    [ImplementedAs=webkitPresentationModeForBindings, EnabledByDeprecatedGlobalSetting=LdsVideoPresentationModeEnabled] readonly attribute VideoPresentationMode webkitPresentationMode;
++    [EnabledByDeprecatedGlobalSetting=LdsVideoPresentationModeEnabled] undefined webkitSetPresentationMode(VideoPresentationMode mode);
+ };
+ 
+-[Conditional=VIDEO_PRESENTATION_MODE] enum VideoPresentationMode { "inline", "fullscreen", "picture-in-picture" };
++enum VideoPresentationMode { "inline", "fullscreen", "picture-in-picture" };
+--- a/Source/WebCore/page/DeprecatedGlobalSettings.cpp
++++ b/Source/WebCore/page/DeprecatedGlobalSettings.cpp
+@@ -142,6 +142,18 @@
+     return enabled;
+ }
+ 
++bool DeprecatedGlobalSettings::ldsAirPlayEnabled()
++{
++    static const bool enabled = ldsEnvironment("LDS_AIRPLAY");
++    return enabled;
++}
++
++bool DeprecatedGlobalSettings::ldsVideoPresentationModeEnabled()
++{
++    static const bool enabled = ldsEnvironment("LDS_VIDEO_PRESENTATION_MODE");
++    return enabled;
++}
++
+ bool DeprecatedGlobalSettings::ldsNavigatorStandaloneEnabled()
+ {
+     return ldsEnvironment("LDS_NAVIGATOR_STANDALONE");
+--- a/Source/WebCore/page/DeprecatedGlobalSettings.h
++++ b/Source/WebCore/page/DeprecatedGlobalSettings.h
+@@ -114,6 +114,8 @@
+ 
+     // LDS device-lab: Safari's API set (native/webkit 0030-0032), from the web process environment; unset: absent.
+     static bool ldsWebPageNamespaceEnabled(); // LDS_WEB_PAGE_NAMESPACE: window.browser
++    static bool ldsAirPlayEnabled(); // LDS_AIRPLAY: AirPlay's media element surface, no receiver
++    static bool ldsVideoPresentationModeEnabled(); // LDS_VIDEO_PRESENTATION_MODE: webkitSetPresentationMode and the rest
+ 
+ #if ENABLE(WEB_PUSH_NOTIFICATIONS)
+     static void setBuiltInNotificationsEnabled(bool isEnabled) { singleton().m_builtInNotificationsEnabled = isEnabled; }

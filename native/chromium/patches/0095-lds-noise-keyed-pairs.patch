@@ -1,0 +1,1163 @@
+LDS-Features: profile_noise_v4
+--- a/lds/noise_unittest.cc
++++ b/lds/noise_unittest.cc
+@@ -1,5 +1,6 @@
+ // Local Device Studio (see native/chromium in LDS): the noise kernels of the "profile" noise mode
+-// (third_party/blink/renderer/core/canvas_interventions/lds_noise.h, patch 0007). The known
++// (third_party/blink/renderer/core/canvas_interventions/lds_noise.h, patch 0007; keyed pairs
++// since patch 0095). The known
+ // answers come from LDS's reference model, tests/support/lds_noise_model.py, for the same
+ // generated images; every instruction set this CPU runs is checked against the scalar loops.
+ 
+@@ -9,7 +10,9 @@
+ 
+ #include "third_party/blink/renderer/core/canvas_interventions/lds_noise.h"
+ 
++#include <array>
+ #include <cmath>
++#include <cstdlib>
+ #include <cstring>
+ #include <limits>
+ #include <string>
+@@ -112,21 +115,22 @@
+   }
+ }
+ 
++// Patch 0095: the keyed pairs' answers (tests/unit/test_noise_model.py, V4_VECTORS).
+ TEST(LdsNoiseTest, KnownAnswersOfTheModel) {
+-  const int w = 23, h = 17;
++  const int w = 64, h = 48;
+   const std::vector<uint8_t> img = Image8(w, h, 1);
+-  ASSERT_EQ(Sha(img), "cbd96846bcba68fbedf110753debfc33b8ba30d93a68b6bb2d06912f9a68aca5");
++  ASSERT_EQ(Sha(img), "a70c7a74361dd1d12dceb0f777276eab62149838a18d4ccafd5d69917f5d1180");
+   struct Case {
+     LdsNoiseRule rule;
+     bool translucent;
+     const char* sha;
+   } cases[] = {
+-      {LdsNoiseRule::k2D, false, "a95ddbf24cc8e249babf3a062407849b3c41900217c1cd78be7e938628b6814f"},
++      {LdsNoiseRule::k2D, false, "338eb36379aacd628b8100af3e1c90e82fad8301389dbcce478b6f30194d7e09"},
+       {LdsNoiseRule::kWebGL, false,
+-       "77540f533905de972f8a2574f7868192cb269214b00a6a433b3392a6a5508d34"},
+-      {LdsNoiseRule::k2D, true, "82e16a98a0bda5d6537d751182a7fdacd85245bf1a07e7c3a328edb82052a317"},
++       "92f49012c5ebaf77ad5720f45d8005352c090a3b56f80d33fb3fddb863acfa0f"},
++      {LdsNoiseRule::k2D, true, "2dff7b922006c73fcd3b60b05fbe01dc20efbae1d842d048416e0624aed5b673"},
+       {LdsNoiseRule::kWebGL, true,
+-       "f0cc7b3ed61411abe968ef29ebef5b15a5a8dd2fc10942dc3d3be632cd9f0673"},
++       "f9584e5d5a6533c7cedea8bc775b3625fc890775d5eb32c929d04a8f403eb3f4"},
+   };
+   for (const lds_noise::RowLoops& loops : AllLoops()) {
+     for (const Case& c : cases) {
+@@ -140,12 +144,12 @@
+   }
+   std::vector<uint16_t> v = Image16(w, h, 2);
+   ASSERT_EQ(Sha(base::as_byte_span(v)),
+-            "59be33948e962c152923f7c96b19addbabb825f3d72cfe2bba1a13511e7bfe60");
++            "dbeae6c046ddf2a1080f470136b8221c068fedf90e2fe397e3f90f25a0f7d3c6");
+   for (const auto& [rule, sha] :
+        {std::pair(LdsNoiseRule::k2D,
+-                  "1758a0e9991c2d115328569f77a5bb05612eb91d26dacd2b37f162775b13a950"),
++                  "fddca821b1393b13dea3064d760d6960ece4a68ff1a03f9a873d8596bdde0a83"),
+         std::pair(LdsNoiseRule::kWebGL,
+-                  "bc624d7215c51f5cfa757955e924cf364684d263ea64a4a452b36a8a50d5a38e")}) {
++                  "04ea9bd35b126f653a7553fab40e755d7a32aae8741951d95baecdb0e2d865d1")}) {
+     std::vector<uint16_t> px = v;
+     LdsNoiseRows16(rule, Key(), px, size_t{4} * w, w, h, 0, h);
+     EXPECT_EQ(Sha(base::as_byte_span(px)), sha);
+@@ -184,12 +188,37 @@
+   }
+ }
+ 
++// Every instruction set's CanonicalRow (table loads, byte shuffles, NEON) gives each colour byte
++// its pair's lo and 0x01 in `paired` where the pair has two values, for every value in every
++// channel and rows with tails of every vector width; alpha stays, with 0 in `paired`.
++TEST(LdsNoiseTest, CanonicalRowsOfEveryInstructionSetAreThePairs) {
++  for (const uint64_t key : {Key(), uint64_t{0}, ~uint64_t{0}, uint64_t{0x8000000000000001u}}) {
++    const LdsNoisePairs pairs(key);
++    for (const int n : {1, 3, 4, 7, 8, 15, 16, 17, 63, 256, 300}) {
++      std::vector<uint8_t> row(4 * n), out(4 * n), paired(4 * n);
++      for (int shift = 0; shift < 256; shift += 37) {
++        for (int i = 0; i < 4 * n; ++i) {
++          row[i] = static_cast<uint8_t>(i / 4 + shift * (i % 4 + 1) + i % 4 * 85);
++        }
++        for (const lds_noise::RowLoops& loops : AllLoops()) {
++          loops.canonical(row.data(), n, pairs, out.data(), paired.data());
++          for (int i = 0; i < 4 * n; ++i) {
++            const bool alpha = i % 4 == 3;
++            ASSERT_EQ(out[i], alpha ? row[i] : pairs.lo[row[i]]) << "dense " << loops.dense;
++            ASSERT_EQ(paired[i], alpha ? 0 : pairs.up[row[i]]) << "dense " << loops.dense;
++          }
++        }
++      }
++    }
++  }
++}
++
+ TEST(LdsNoiseTest, AudioInstructionSetsAgreeWithTheModel) {
+   float known[] = {0.1f, -0.1f, 0.2f};
+   LdsNoiseAudioWith(Key(), known);
+-  EXPECT_EQ(known[0], 0.09999929368495941f);
+-  EXPECT_EQ(known[1], -0.09999929368495941f);
+-  EXPECT_EQ(known[2], 0.19999858736991882f);
++  EXPECT_EQ(known[0], 0.09999921917915344f);  // 0x3dcccc64
++  EXPECT_EQ(known[1], -0.09999921917915344f);
++  EXPECT_EQ(known[2], 0.19999843835830688f);
+   Lcg g{11};
+   std::vector<float> samples;
+   for (int i = 0; i < 5000; ++i) {
+@@ -213,28 +242,126 @@
+   }
+ }
+ 
+-// Patch 0078: the table arm64's profile path takes gives the hash's bytes, for every sample class.
+-TEST(LdsNoiseTest, AudioTableGivesTheHashsBytes) {
++// The model's audio rule for one sample's bits, from the pairs of runs (not LdsNoiseAudioTargets).
++uint32_t ModelAudio(uint32_t b, const std::vector<uint8_t>& starts, uint64_t key_au) {
++  if (!(b & 0x7Fu) || (b >> 23 & 0xFFu) == 0xFFu) {
++    return b;
++  }
++  const uint32_t u = (b & 0x7FFFFFu) >> 7, s = starts[u] ? u : u - 1;
++  const uint32_t size = s + 1 < starts.size() && !starts[s + 1] ? 256 : 128;
++  return (b & ~0x7FFFFFu) |
++         ((s << 7) + (static_cast<uint32_t>(LdsFarblingMix(key_au ^ s)) & (size - 1)));
++}
++
++// One sample in each of the 65536 runs (tests/support/lds_noise_model.py, audio_runs): exponents 0
++// (subnormal), 1, 127, 200 and 254, both signs, low 7 bits 0 (kept) in a third of them.
++std::vector<uint32_t> AudioRuns() {
++  std::vector<uint32_t> out;
++  for (uint32_t u = 0; u < 65536; ++u) {
++    const uint32_t e = std::array<uint32_t, 5>{0, 1, 127, 200, 254}[u % 5];
++    out.push_back((u >> 3 & 1) << 31 | e << 23 | u << 7 | (u % 3 ? (u * 37) % 127 + 1 : 0));
++  }
++  return out;
++}
++
++std::vector<uint32_t> AudioLoop(const lds_noise::RowLoops& loops, std::vector<uint32_t> bits,
++                                const int16_t* targets) {
++  std::vector<float> f(bits.size());
++  memcpy(f.data(), bits.data(), bits.size() * 4);
++  loops.audio(f.data(), f.size(), targets);
++  memcpy(bits.data(), f.data(), bits.size() * 4);
++  return bits;
++}
++
++// Patch 0095's vector audio loops (AVX2 and AVX-512 gathers, NEON lane loads) and the scalar one
++// give every sample of every run the model's value, at every offset and tail length of a vector,
++// for keys whose pairs differ; infinities and NaNs stay. The digest is the model's (V4_AUDIO_RUNS).
++TEST(LdsNoiseTest, AudioRunsOfEveryInstructionSetAreTheModel) {
++  for (const uint64_t key : {Key(), uint64_t{0}, ~uint64_t{0}, uint64_t{0x8000000000000001u}}) {
++    std::vector<uint8_t> starts(65536);
++    LdsNoisePairStarts(key, 0x61, starts);
++    const uint64_t key_au = LdsNoiseAudioKey(key);
++    const std::vector<int16_t> targets = LdsNoiseAudioTargets(key);
++    ASSERT_EQ(targets.size(), 65537u);
++    EXPECT_EQ(targets.back(), 0);
++    std::vector<uint32_t> in = AudioRuns();
++    for (uint32_t u = 0; u < 65536; u += 97) {  // not finite: kept
++      in.push_back(u << 7 | 0x7F800001u);
++      in.push_back(0xFF800000u | u << 7 | (u & 0x7F));
++    }
++    std::vector<uint32_t> want;
++    for (const uint32_t b : in) {
++      want.push_back(ModelAudio(b, starts, key_au));
++    }
++    if (key == Key()) {
++      const std::vector<uint32_t> runs = AudioRuns();
++      std::vector<uint32_t> model(want.begin(), want.begin() + runs.size());
++      EXPECT_EQ(Sha(base::as_byte_span(model)),
++                "9c61f14b3547d7a1b2c52a534a26c7355ee93d97a4b5ff1e8b2d639ab77c2c6c");
++    }
++    for (const lds_noise::RowLoops& loops : AllLoops()) {
++      ASSERT_EQ(AudioLoop(loops, in, targets.data()), want) << "dense " << loops.dense;
++      for (size_t off = 0; off < 17; ++off) {
++        for (size_t len = 0; len < 40; ++len) {
++          const size_t at = (off * 4099 + len * 977) % (in.size() - 64);
++          std::vector<uint32_t> part(in.begin() + at, in.begin() + at + len + 2);
++          part.front() = part.back() = 0x3F80007Fu;  // guards: changed if a loop wrote them
++          std::vector<uint32_t> got = part;
++          std::vector<float> f(got.size());
++          memcpy(f.data(), got.data(), got.size() * 4);
++          loops.audio(f.data() + 1, len, targets.data());
++          memcpy(got.data(), f.data(), got.size() * 4);
++          ASSERT_EQ(got.front(), 0x3F80007Fu);
++          ASSERT_EQ(got.back(), 0x3F80007Fu);
++          for (size_t i = 0; i < len; ++i) {
++            ASSERT_EQ(got[i + 1], want[at + i + 1]) << "dense " << loops.dense << " len " << len;
++          }
++        }
++      }
++    }
++  }
++}
++
++// Patch 0095: the audio rule is idempotent, keeps sign and exponent, moves a sample by less than
++// 256 units of its mantissa, and no mask of the low mantissa bits gives the clean samples back.
++TEST(LdsNoiseTest, AudioKeyedRunsAreBoundedAndNotMaskable) {
+   Lcg g{12};
+-  std::vector<float> hashed;
++  std::vector<float> clean;
+   for (int i = 0; i < 20000; ++i) {
+-    uint32_t bits = static_cast<uint32_t>(g.Next());
++    uint32_t bits = static_cast<uint32_t>(g.Next()) & 0xBF7FFFFFu;  // finite: exponent below 255
+     float f;
+     memcpy(&f, &bits, 4);
+-    hashed.push_back(f);
++    clean.push_back(f);
+   }
+-  hashed.insert(hashed.end(), {0.0f, -0.0f, 0.5f, std::numeric_limits<float>::infinity(),
+-                               std::numeric_limits<float>::quiet_NaN(), 1e-40f, 0.1f, -0.1f});
+-  std::vector<float> looked_up = hashed;
+-  LdsNoiseAudioWith(Key(), hashed);
+-  const std::array<uint8_t, 1 << 15> table = lds_noise::AudioTable(LdsNoiseAudioKey(Key()));
+-  lds_noise::AudioRowTable(looked_up.data(), looked_up.size(), table.data());
+-  EXPECT_EQ(memcmp(hashed.data(), looked_up.data(), hashed.size() * 4), 0);
++  std::vector<float> once = clean;
++  LdsNoiseAudioWith(Key(), once);
++  std::vector<float> twice = once;
++  LdsNoiseAudioWith(Key(), twice);
++  EXPECT_EQ(memcmp(once.data(), twice.data(), once.size() * 4), 0);
++  int changed = 0;
++  for (int bits : {7, 8, 9, 12}) {
++    int differ = 0;
++    for (size_t i = 0; i < clean.size(); ++i) {
++      uint32_t a, b;
++      memcpy(&a, &clean[i], 4);
++      memcpy(&b, &once[i], 4);
++      EXPECT_EQ(a & 0xFF800000u, b & 0xFF800000u);
++      EXPECT_LT(std::abs(static_cast<int>(a & 0x7FFFFFu) - static_cast<int>(b & 0x7FFFFFu)), 256);
++      changed += bits == 8 && a != b;
++      differ += (a >> bits) != (b >> bits);
++    }
++    // A block straddles a multiple of 2^bits less often as bits grow (12: 1 in 70 samples here);
++    // one differing sample is enough to change a hash of the render.
++    EXPECT_GT(differ, bits <= 9 ? 1000 : 100) << bits;
++  }
++  EXPECT_GT(changed, 19000);
+ }
+ 
+-// What the noise spec requires of the rules: idempotent, bit 0 only, alpha never, a translucent
+-// pixel's premultiplied value kept, and translucent changes only at pixels the gate passes.
++// What the noise spec requires of the rules: idempotent, within 1 and inside the value's pair,
++// alpha never, a translucent pixel's premultiplied value kept, and translucent changes only at
++// pixels the gate passes.
+ TEST(LdsNoiseTest, ChangesAreBoundedIdempotentAndKeepPremultipliedValues) {
++  const LdsNoisePairs pairs(Key());
+   for (int n = 0; n < 6; ++n) {
+     const int w = 40, h = 24;
+     const std::vector<uint8_t> img = Image8(w, h, n + 20);
+@@ -250,7 +377,8 @@
+         const uint8_t* q = &once[4 * i];
+         EXPECT_EQ(p[3], q[3]);
+         for (int c = 0; c < 3; ++c) {
+-          EXPECT_LE(p[c] ^ q[c], 1);
++          EXPECT_LE(std::abs(p[c] - q[c]), 1);
++          EXPECT_EQ(pairs.lo[p[c]], pairs.lo[q[c]]);
+           if (p[c] != q[c] && p[3] != 255) {
+             ++translucent;
+             EXPECT_NE(p[3], 0);
+@@ -292,6 +420,30 @@
+   }
+ }
+ 
++// Patch 0095: masking 1-4 low bits of an export no longer gives the clean image back,
++// and two keys' masked exports differ from each other too.
++TEST(LdsNoiseTest, MaskedExportsAreNotTheCleanImage) {
++  const int w = 64, h = 48;
++  const std::vector<uint8_t> img = Image8(w, h, 11);
++  const uint64_t other = *LdsFarblingKeyFor("fedcba9876543210fedcba9876543210");
++  for (const LdsNoiseRule rule : {LdsNoiseRule::k2D, LdsNoiseRule::kWebGL}) {
++    std::vector<uint8_t> a = img, b = img;
++    LdsNoiseRows(rule, Key(), a, a, size_t{4} * w, w, h, false, 0, h);
++    LdsNoiseRows(rule, other, b, b, size_t{4} * w, w, h, false, 0, h);
++    for (int bits = 1; bits <= 4; ++bits) {
++      auto masked = [&](std::vector<uint8_t> px) {
++        for (size_t i = 0; i < px.size(); ++i) {
++          px[i] &= i % 4 == 3 ? 0xFF : static_cast<uint8_t>(0xFF << bits);
++        }
++        return px;
++      };
++      EXPECT_NE(masked(a), masked(img)) << bits;
++      EXPECT_NE(masked(b), masked(img)) << bits;
++      EXPECT_NE(masked(a), masked(b)) << bits;
++    }
++  }
++}
++
+ TEST(LdsNoiseTest, TranslucentGrayStaysGrayAndFlatAreasStay) {
+   const int w = 24, h = 8;
+   std::vector<uint8_t> px;
+--- a/third_party/blink/renderer/core/canvas_interventions/lds_noise.h
++++ b/third_party/blink/renderer/core/canvas_interventions/lds_noise.h
+@@ -19,6 +19,17 @@
+ //    (LdsNoiseReadback); without it getImageData() stays exact.
+ //  - Audio (OfflineAudioContext data): the low 8 mantissa bits of a sample are replaced by a
+ //    hash of its other mantissa bits; sign and exponent are kept.
++// Patch 0095 (profile_noise_v4): keyed pairs. Read as above, a script that masks bit 0 (or the
++// low 8 mantissa bits) got the class's clean values back, the same for every profile of the class
++// (a known attack on low-bit noise). Now the 256 values of a channel are cut into pairs whose
++// boundaries the key places (LdsNoisePairs: from 0 up, a value that starts a pair takes the next
++// with it 3 times in 4, else it stands alone), and every rule reads the lowest value of a pair
++// (lo) where it read value >> 1, in 8-bit code fields; a change writes lo + the keyed bit into a
++// channel whose pair has two values. Changes stay within 1 and inside the pair, so the rules are
++// still idempotent, run in place and decide alike on every read path, but the pairs straddle bit
++// 0 and every higher bit at keyed places, so no mask of low bits gives the clean value back. The
++// 16-bit rule takes pairs of its 65536 values; audio takes pairs of the 65536 runs of 128 values
++// of a mantissa (LdsNoiseAudioTargets).
+ // The reference model is tests/support/lds_noise_model.py in LDS.
+ 
+ #ifdef UNSAFE_BUFFERS_BUILD
+@@ -46,6 +57,7 @@
+ #include "base/command_line.h"
+ #include "base/containers/span.h"
+ #include "base/logging.h"
++#include "base/no_destructor.h"
+ #include "base/numerics/byte_conversions.h"
+ #include "base/numerics/checked_math.h"
+ #include "base/strings/string_number_conversions.h"
+@@ -59,8 +71,11 @@
+ 
+ #if defined(ARCH_CPU_X86_64)
+ #include <cpuid.h>
++#include <immintrin.h>
+ 
+ #include "base/cpu.h"
++#elif defined(ARCH_CPU_ARM64)
++#include <arm_neon.h>
+ #endif
+ 
+ namespace blink {
+@@ -160,6 +175,86 @@
+   return LdsFarblingMix(key ^ 0x617564696f000000u);  // "audio"
+ }
+ 
++// Patch 0095: the keyed pairs of a domain of starts.size() values (`salt`: 8 for 8-bit channels,
++// 16 for 16-bit samples, 0x61 for audio's mantissa runs). starts[v] is 1 when value v begins its
++// pair or stands alone, 0 when it is the second value of the pair of v - 1: from 0 up, a start u
++// takes u + 1 with it when bits 7-8 of Mix(K_pairs ^ salt << 32 ^ u) are not both 0.
++inline void LdsNoisePairStarts(uint64_t key, uint32_t salt, base::span<uint8_t> starts) {
++  const uint64_t k = LdsFarblingMix(key ^ 0x7061697273000000u) ^ uint64_t{salt} << 32;  // "pairs"
++  std::ranges::fill(starts, uint8_t{1});
++  for (size_t u = 0, n = starts.size(); u + 1 < n;) {  // 0, n - 1 always paired: black, white change
++    if (u == 0 || u + 2 == n || (u + 3 != n && (LdsFarblingMix(k ^ u) >> 7 & 3))) {
++      starts[u + 1] = 0;
++      u += 2;
++    } else {
++      u += 1;
++    }
++  }
++}
++
++// The pairs of the 256 values of an 8-bit channel: lo[v] is the lowest value of v's pair, up[v]
++// 1 when the pair has two values (a change may then write lo[v] + 1).
++struct LdsNoisePairs {
++  std::array<uint8_t, 256> lo;
++  std::array<uint8_t, 256> up;
++  // 0x01 in byte k of entry 256 * k + v where v is the second value of its pair (CanonicalRow
++  // subtracts it) and in byte 4 + k where v's pair has two values (`paired`): one load a colour.
++  std::array<uint64_t, 768> steps;
++  // Bit v & 7 of byte v >> 3: v is the second value of its pair (bytes 0-31), v's pair has two
++  // values (bytes 32-63); the vector CanonicalRows' byte shuffles read these.
++  std::array<uint8_t, 64> bits{};
++
++  explicit LdsNoisePairs(uint64_t key) {
++    std::array<uint8_t, 256> starts;
++    LdsNoisePairStarts(key, 8, starts);
++    for (int v = 0; v < 256; ++v) {
++      lo[v] = static_cast<uint8_t>(starts[v] ? v : v - 1);
++      up[v] = !starts[v] || (v < 255 && !starts[v + 1]);
++      for (int k = 0; k < 3; ++k) {
++        steps[256 * k + v] = (uint64_t{!starts[v]} | uint64_t{up[v]} << 32) << 8 * k;
++      }
++      bits[v >> 3] |= static_cast<uint8_t>(!starts[v] << (v & 7));
++      bits[32 + (v >> 3)] |= static_cast<uint8_t>(up[v] << (v & 7));
++    }
++  }
++};
++
++// The same for the 65536 values of a 16-bit sample (a float16 canvas's PNG export).
++struct LdsNoisePairs16 {
++  std::vector<uint16_t> lo;
++  std::vector<uint8_t> up;
++
++  explicit LdsNoisePairs16(uint64_t key) : lo(65536), up(65536) {
++    std::vector<uint8_t> starts(65536);
++    LdsNoisePairStarts(key, 16, starts);
++    for (int v = 0; v < 65536; ++v) {
++      lo[v] = static_cast<uint16_t>(starts[v] ? v : v - 1);
++      up[v] = !starts[v] || (v < 65535 && !starts[v + 1]);
++    }
++  }
++};
++
++// Audio: for each of the 65536 runs u of 128 values of a float32 mantissa, the mantissa its
++// samples become minus u << 7: the first mantissa of its block (the run's pair of runs, or the run
++// alone) plus the low bits of Mix(K_au ^ the block's first run) below the block's size (128 or
++// 256 values, so the change stays below 256 units of the mantissa, as before). One more entry, 0,
++// ends the table: the vector loops gather the 4 bytes at entry u, so u = 65535 reads it too.
++inline std::vector<int16_t> LdsNoiseAudioTargets(uint64_t key) {
++  constexpr uint32_t kRuns = 1 << 16;
++  std::vector<uint8_t> starts(kRuns);
++  LdsNoisePairStarts(key, 0x61, starts);
++  const uint64_t key_au = LdsNoiseAudioKey(key);
++  std::vector<int16_t> targets(kRuns + 1);
++  for (uint32_t u = 0; u < kRuns; ++u) {
++    const uint32_t s = starts[u] ? u : u - 1;
++    const uint32_t size = s + 1 < kRuns && !starts[s + 1] ? 256 : 128;
++    const uint32_t off = static_cast<uint32_t>(LdsFarblingMix(key_au ^ s)) & (size - 1);
++    targets[u] = static_cast<int16_t>(static_cast<int32_t>((s << 7) + off) -
++                                      static_cast<int32_t>(u << 7));
++  }
++  return targets;
++}
++
+ // An export whose noise could not be applied (a bitmap that could not be allocated or read) fails
+ // as a stock export does when it runs out of memory ("data:,", a null blob, a rejected promise)
+ // instead of carrying the exact pixels. Each one is logged with the count in this process, which
+@@ -227,19 +322,128 @@
+   __builtin_memcpy(q, &v, 4);
+ }
+ 
+-// Alpha (the high byte, in RGBA and BGRA alike) and every colour >> 1: pixels with equal keys are
+-// the same to the rule, and an opaque key never equals the key of a non-opaque pixel or of 0.
+-constexpr uint32_t kSame = 0xFFFEFEFEu;
++// Patch 0095: a pixel's canonical form, alpha and each colour's lo (LdsNoisePairs): pixels with
++// equal canonical forms are the same to the rules, which read only these (the rows the gates and
++// terms read are canonical), and an opaque one never equals that of a non-opaque pixel or of 0.
++// A change keeps it, so the rules decide alike before and after it.
++[[clang::always_inline]] inline uint32_t Canonical(uint32_t v, const uint8_t* __restrict lo) {
++  return (v & 0xFF000000u) | lo[v & 0xFF] | uint32_t{lo[v >> 8 & 0xFF]} << 8 |
++         uint32_t{lo[v >> 16 & 0xFF]} << 16;
++}
++
++// `n` pixels of `row` in canonical form into `out`, and into `paired` 0x01 in each colour byte
++// whose pair has two values: done once per row, so that ApplyRow's loop reads no table (a table
++// lookup there kept its hashes from being vectorized: 10 ns a pixel instead of 1).
++inline void CanonicalRow(const uint8_t* __restrict row, int n, const LdsNoisePairs& pairs,
++                         uint8_t* __restrict out, uint8_t* __restrict paired) {
++  const uint64_t* __restrict steps = pairs.steps.data();
++  for (int x = 0; x < n; ++x) {
++    const uint32_t v = Load(row + 4 * x);
++    const uint64_t s =
++        steps[v & 0xFF] | steps[256 + (v >> 8 & 0xFF)] | steps[512 + (v >> 16 & 0xFF)];
++    Store(out + 4 * x, v - static_cast<uint32_t>(s));
++    Store(paired + 4 * x, static_cast<uint32_t>(s >> 32));
++  }
++}
++
++#if defined(ARCH_CPU_X86_64)
++// CanonicalRow with AVX2 and AVX-512: every byte looks its value c up in LdsNoisePairs::bits with
++// byte shuffles (byte (c >> 3) & 15 of the table's half c >> 7, then bit c & 7), so a colour byte
++// becomes c - 1 where c is the second value of its pair and gets 0x01 in `paired` where c's pair
++// has two values; alpha bytes stay as they are, with 0 in `paired`.
++__attribute__((target("avx2"))) inline void CanonicalRowAvx2(const uint8_t* __restrict row, int n,
++                                                             const LdsNoisePairs& pairs,
++                                                             uint8_t* __restrict out,
++                                                             uint8_t* __restrict paired) {
++  const __m128i* bits = reinterpret_cast<const __m128i*>(pairs.bits.data());  // in both lanes
++  const __m256i second0 = _mm256_broadcastsi128_si256(_mm_loadu_si128(bits)),
++                second1 = _mm256_broadcastsi128_si256(_mm_loadu_si128(bits + 1)),
++                two0 = _mm256_broadcastsi128_si256(_mm_loadu_si128(bits + 2)),
++                two1 = _mm256_broadcastsi128_si256(_mm_loadu_si128(bits + 3));
++  const __m256i bit = _mm256_broadcastsi128_si256(
++      _mm_setr_epi8(1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128));
++  const __m256i low4 = _mm256_set1_epi8(15), low3 = _mm256_set1_epi8(7);
++  const __m256i colours = _mm256_set1_epi32(0x00FFFFFF), ones = _mm256_set1_epi32(0x00010101);
++  int x = 0;
++  for (; x + 8 <= n; x += 8) {
++    const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(row + 4 * x));
++    const __m256i at = _mm256_and_si256(_mm256_srli_epi16(v, 3), low4),
++                  b = _mm256_shuffle_epi8(bit, _mm256_and_si256(v, low3));
++    // blendv takes the second half where bit 7 of v is set
++    const __m256i second = _mm256_blendv_epi8(_mm256_shuffle_epi8(second0, at),
++                                              _mm256_shuffle_epi8(second1, at), v),
++                  two = _mm256_blendv_epi8(_mm256_shuffle_epi8(two0, at),
++                                           _mm256_shuffle_epi8(two1, at), v);
++    const __m256i minus =  // 0xFF where c - 1
++        _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(second, b), b), colours);
++    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + 4 * x), _mm256_add_epi8(v, minus));
++    _mm256_storeu_si256(reinterpret_cast<__m256i*>(paired + 4 * x),
++                        _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(two, b), b), ones));
++  }
++  CanonicalRow(row + 4 * x, n - x, pairs, out + 4 * x, paired + 4 * x);
++}
++
++__attribute__((target("avx512f,avx512bw,avx512dq,avx512vl"))) inline void CanonicalRowAvx512(
++    const uint8_t* __restrict row, int n, const LdsNoisePairs& pairs, uint8_t* __restrict out,
++    uint8_t* __restrict paired) {
++  const __m128i* bits = reinterpret_cast<const __m128i*>(pairs.bits.data());  // in every lane
++  const __m512i second0 = _mm512_broadcast_i32x4(_mm_loadu_si128(bits)),
++                second1 = _mm512_broadcast_i32x4(_mm_loadu_si128(bits + 1)),
++                two0 = _mm512_broadcast_i32x4(_mm_loadu_si128(bits + 2)),
++                two1 = _mm512_broadcast_i32x4(_mm_loadu_si128(bits + 3));
++  const __m512i bit = _mm512_broadcast_i32x4(
++      _mm_setr_epi8(1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128));
++  const __m512i low4 = _mm512_set1_epi8(15), low3 = _mm512_set1_epi8(7), one = _mm512_set1_epi8(1);
++  constexpr __mmask64 kColours = 0x7777777777777777u;
++  int x = 0;
++  for (; x + 16 <= n; x += 16) {
++    const __m512i v = _mm512_loadu_si512(row + 4 * x);
++    const __m512i at = _mm512_and_si512(_mm512_srli_epi16(v, 3), low4),
++                  b = _mm512_shuffle_epi8(bit, _mm512_and_si512(v, low3));
++    const __mmask64 high = _mm512_movepi8_mask(v);  // c >= 128: the tables' second halves
++    const __m512i second = _mm512_mask_blend_epi8(high, _mm512_shuffle_epi8(second0, at),
++                                                  _mm512_shuffle_epi8(second1, at)),
++                  two = _mm512_mask_blend_epi8(high, _mm512_shuffle_epi8(two0, at),
++                                               _mm512_shuffle_epi8(two1, at));
++    const __mmask64 minus = _mm512_mask_test_epi8_mask(kColours, second, b);  // c - 1
++    _mm512_storeu_si512(out + 4 * x, _mm512_mask_sub_epi8(v, minus, v, one));
++    _mm512_storeu_si512(paired + 4 * x,
++                        _mm512_maskz_mov_epi8(_mm512_mask_test_epi8_mask(kColours, two, b), one));
++  }
++  CanonicalRow(row + 4 * x, n - x, pairs, out + 4 * x, paired + 4 * x);
++}
++#elif defined(ARCH_CPU_ARM64)
++// CanonicalRow with NEON, as the x86 vector versions: byte c >> 3 of each 32-byte half of
++// LdsNoisePairs::bits, then its bit c & 7 (0.27 ns a pixel on an Apple Silicon core, the scalar loop 0.58).
++inline void CanonicalRowNeon(const uint8_t* __restrict row, int n, const LdsNoisePairs& pairs,
++                             uint8_t* __restrict out, uint8_t* __restrict paired) {
++  const uint8x16x2_t second = {{vld1q_u8(pairs.bits.data()), vld1q_u8(pairs.bits.data() + 16)}};
++  const uint8x16x2_t two = {{vld1q_u8(pairs.bits.data() + 32), vld1q_u8(pairs.bits.data() + 48)}};
++  const uint8x16_t colours = vreinterpretq_u8_u32(vdupq_n_u32(0x00FFFFFF)),
++                   ones = vreinterpretq_u8_u32(vdupq_n_u32(0x00010101));
++  int x = 0;
++  for (; x + 4 <= n; x += 4) {
++    const uint8x16_t v = vld1q_u8(row + 4 * x), at = vshrq_n_u8(v, 3);
++    const uint8x16_t b =
++        vshlq_u8(vdupq_n_u8(1), vreinterpretq_s8_u8(vandq_u8(v, vdupq_n_u8(7))));
++    // + 0xFF: c - 1
++    vst1q_u8(out + 4 * x, vaddq_u8(v, vandq_u8(vtstq_u8(vqtbl2q_u8(second, at), b), colours)));
++    vst1q_u8(paired + 4 * x, vandq_u8(vtstq_u8(vqtbl2q_u8(two, at), b), ones));
++  }
++  CanonicalRow(row + 4 * x, n - x, pairs, out + 4 * x, paired + 4 * x);
++}
++#endif
+ 
+ [[clang::always_inline]] inline uint32_t Opaque(uint32_t v) {
+   return v >> 24 == 255;
+ }
+ 
+-// A pixel's code; `r` and `b` are the byte offsets of red and blue.
++// A canonical pixel's code (with 8-bit fields since patch 0095); `r` and `b` are
++// the byte offsets of red and blue.
+ [[clang::always_inline]] inline uint64_t Code(uint32_t v, int r, int b) {
+-  return Opaque(v) ? (v >> (8 * r + 1) & 0x7F) | (v >> 9 & 0x7F) << 7 |
+-                         uint64_t{v >> (8 * b + 1) & 0x7F} << 14
+-                   : 0x400000;
++  return Opaque(v) ? (v >> (8 * r) & 0xFF) | (v >> 8 & 0xFF) << 8 |
++                         uint64_t{v >> (8 * b) & 0xFF} << 16
++                   : 0x1000000;
+ }
+ 
+ // 0x01 in each colour byte of `v` that is not 0.
+@@ -247,20 +451,25 @@
+   return (((v & 0x7F7F7F7Fu) + 0x7F7F7F7Fu) | v) >> 7 & 0x00010101u;
+ }
+ 
+-// 0x80 in each byte where a >= b, for bytes below 0x80.
+-[[clang::always_inline]] inline uint32_t AtLeast(uint32_t a, uint32_t b) {
+-  return ((a | 0x80808080u) - b) & 0x80808080u;
++// Whether each colour byte of `p` lies between those of `a` and `b` (8-bit values).
++[[clang::always_inline]] inline uint32_t Between(uint32_t p, uint32_t a, uint32_t b) {
++  uint32_t in = 1;
++  for (int s = 0; s < 24; s += 8) {
++    const uint32_t pc = p >> s & 0xFF, ac = a >> s & 0xFF, bc = b >> s & 0xFF;
++    in &= ((ac <= pc) & (pc <= bc)) | ((bc <= pc) & (pc <= ac));
++  }
++  return in;
+ }
+ 
+ // gate[x] = 1 when pixel x of `row` passes the rule's gate, and lsb[x] = 0x01 in the bytes of the
+-// channels that would get the bit (CH); the number of gated pixels. `up` and `down` are all zero
+-// outside the bitmap, like the missing neighbours at the ends.
++// channels that would get the bit (CH); the number of gated pixels. The rows are canonical;
++// `up` and `down` are all zero outside the bitmap, like the missing neighbours at the ends.
+ template <LdsNoiseRule kRule>
+ [[clang::always_inline]] inline int GateRow(const uint8_t* __restrict up,
+                                            const uint8_t* __restrict row,
+                                            const uint8_t* __restrict down, int w,
+                                            uint8_t* __restrict gate, uint32_t* __restrict lsb) {
+-  auto key = [](const uint8_t* p, int x) LDS_INLINE { return Load(p + 4 * x) & kSame; };
++  auto key = [](const uint8_t* p, int x) LDS_INLINE { return Load(p + 4 * x); };
+   auto decide = [](int x, uint32_t c, uint32_t l, uint32_t r, uint32_t u, uint32_t d,
+                    uint32_t ul, uint32_t ur, uint32_t dl, uint32_t dr, uint8_t* gate,
+                    uint32_t* lsb) LDS_INLINE {
+@@ -276,14 +485,12 @@
+       for (uint32_t q : {l, r, u, d, ul, ur, dl, dr}) {
+         differ |= Opaque(q) ? q ^ c : 0;
+       }
+-      channels = NonZeroBytes(differ & 0x00FEFEFEu);
++      channels = NonZeroBytes(differ & 0x00FFFFFFu);
+     } else {
+       // Between an opaque pair of neighbours on some axis; CH where a passing pair differs.
+-      auto m = [](uint32_t v) LDS_INLINE { return v >> 1 & 0x007F7F7Fu; };
++      auto m = [](uint32_t v) LDS_INLINE { return v & 0x00FFFFFFu; };
+       auto between = [&](uint32_t q1, uint32_t q2) LDS_INLINE -> uint32_t {
+-        const uint32_t p = m(c), a = m(q1), b = m(q2);
+-        const uint32_t in = (AtLeast(p, a) & AtLeast(b, p)) | (AtLeast(p, b) & AtLeast(a, p));
+-        return Opaque(q1) & Opaque(q2) & ((in & 0x00808080u) == 0x00808080u);
++        return Opaque(q1) & Opaque(q2) & Between(m(c), m(q1), m(q2));
+       };
+       const uint32_t across = between(l, r), along = between(u, d);
+       g &= across | along;
+@@ -322,25 +529,31 @@
+   return n;
+ }
+ 
+-// A pixel's term in its 4-neighbours' hashes.
++// A canonical pixel's term in its 4-neighbours' hashes.
+ [[clang::always_inline]] inline uint64_t Term(uint32_t v, int r, int b) {
+-  return LdsFarblingMix(Code(v, r, b) | 1 << 23);
++  return LdsFarblingMix(Code(v, r, b) | 1 << 25);
+ }
+ 
+-// h for pixel v with the terms of its 4-neighbours.
++// h for canonical pixel v with the terms of its 4-neighbours.
+ [[clang::always_inline]] inline uint64_t Hash(uint32_t v, int r, int b, uint64_t key_px,
+                                               uint64_t terms) {
+-  return LdsFarblingMix(key_px ^ LdsFarblingMix(Code(v, r, b)) ^ terms);
+-}
+-
+-// Pixel o with the bit of hash h set in the lsb channels when the hash selects it.
+-[[clang::always_inline]] inline uint32_t Apply(uint32_t o, uint64_t h, uint64_t select,
+-                                               uint32_t lsb) {
+-  lsb = h >> 8 & select ? 0 : lsb;
+-  return (o & ~lsb) | (h >> 2 & 1 ? lsb : 0);
++  // Only gated (opaque) pixels' hashes are used: Code() without its check of alpha.
++  const uint64_t fields =
++      (v >> (8 * r) & 0xFF) | (v >> 8 & 0xFF) << 8 | uint64_t{v >> (8 * b) & 0xFF} << 16;
++  return LdsFarblingMix(key_px ^ LdsFarblingMix(fields) ^ terms);
++}
++
++// Pixel o (canonical form c, CanonicalRow's paired bytes `pairs`) with lo + the bit of hash h in
++// the lsb channels whose pair has two values, when the hash selects it.
++[[clang::always_inline]] inline uint32_t Apply(uint32_t o, uint32_t c, uint32_t pairs, uint64_t h,
++                                               uint64_t select, uint32_t lsb) {
++  // Both bits are random: scalar code that branched on them mispredicted (13 ns a pixel, not 7).
++  lsb = __builtin_unpredictable(h >> 8 & select) ? 0 : lsb & pairs;
++  const uint32_t bytes = lsb * 0xFFu;  // lo + 1 of a pair of two never carries
++  return (o & ~bytes) | ((c + (__builtin_unpredictable(h >> 2 & 1) ? lsb : 0)) & bytes);
+ }
+ 
+-// terms[x + 1] = Term of pixel x, for the whole row.
++// terms[x + 1] = Term of pixel x of a canonical row, for the whole row.
+ template <bool kVector>
+ [[clang::always_inline]] inline void TermRow(const uint8_t* __restrict row, int w, int r, int b,
+                                             uint64_t* __restrict terms) {
+@@ -358,9 +571,9 @@
+ }
+ 
+ // The rule applied to the n pixels x0..x0+n-1 of row y: read from `in`, or from `out` itself when
+-// `in` is null, and written to `out`. `lsb`, `up`, `mid` and `down` (the terms of rows y-1..y+1,
+-// TermRow's layout) start at x0; lsb is 0 where the gate is not met, and only the terms around
+-// gated pixels need to be current.
++// `in` is null, and written to `out`. `canon` (the row in canonical form), `lsb`, `up`, `mid` and
++// `down` (the terms of rows y-1..y+1, TermRow's layout) start at x0; lsb is 0 where the gate is not
++// met, and only the terms around gated pixels need to be current. `pairs`: CanonicalRow's paired.
+ template <bool kVector, bool kCopy>
+ [[clang::always_inline]] inline void ApplyRow(const uint8_t* __restrict in,
+                                              uint8_t* __restrict out, int n, int r, int b,
+@@ -368,11 +581,14 @@
+                                              const uint64_t* __restrict up,
+                                              const uint64_t* __restrict mid,
+                                              const uint64_t* __restrict down,
+-                                             const uint32_t* __restrict lsb) {
++                                             const uint32_t* __restrict lsb,
++                                             const uint8_t* __restrict canon,
++                                             const uint8_t* __restrict pairs) {
+   auto one = [&](int x) LDS_INLINE {
+-    const uint32_t o = Load((kCopy ? in : out) + 4 * x);
+-    const uint32_t v = Apply(
+-        o, Hash(o, r, b, key_px, mid[x + 2] + mid[x] + down[x + 1] + up[x + 1]), select, lsb[x]);
++    const uint32_t o = Load((kCopy ? in : out) + 4 * x), c = Load(canon + 4 * x);
++    const uint32_t v =
++        Apply(o, c, Load(pairs + 4 * x),
++              Hash(c, r, b, key_px, mid[x + 2] + mid[x] + down[x + 1] + up[x + 1]), select, lsb[x]);
+     Store(out + 4 * x, v);
+   };
+   if constexpr (kVector) {
+@@ -387,63 +603,119 @@
+   }
+ }
+ 
+-// The audio rule (LdsNoiseAudio) on n samples in place, without branches.
+-template <bool kVector>
+-[[clang::always_inline]] inline void AudioRow(float* __restrict data, size_t n, uint64_t key_au) {
++// The audio rule (LdsNoiseAudio) on n samples in place, without branches: a sample whose low 7
++// mantissa bits are not all 0 (so it is not 0) and whose exponent is below all ones (finite) gets
++// the mantissa LdsNoiseAudioTargets gives its run; sign and exponent are kept.
++[[clang::always_inline]] inline void AudioRow(float* __restrict data, size_t n,
++                                             const int16_t* __restrict targets) {
+   auto one = [&](size_t i) LDS_INLINE {
+     uint32_t bits;
+     __builtin_memcpy(&bits, data + i, 4);
+-    // A low byte that is not 0 (so the sample is not 0) and an exponent below all ones (finite).
+-    const bool change = (bits & 0xFFu) && (bits & 0x7F800000u) != 0x7F800000u;
+-    const uint32_t h = static_cast<uint8_t>(LdsFarblingMix(key_au ^ ((bits & 0x7FFFFFu) >> 8)));
+-    bits = change ? (bits & ~0xFFu) | h : bits;
++    const bool change = (bits & 0x7Fu) && (bits & 0x7F800000u) != 0x7F800000u;
++    const uint32_t u = (bits & 0x7FFFFFu) >> 7;
++    const uint32_t m = static_cast<uint32_t>(static_cast<int32_t>(u << 7) + targets[u]);
++    bits = change ? (bits & ~0x7FFFFFu) | m : bits;
+     __builtin_memcpy(data + i, &bits, 4);
+   };
+-  if constexpr (kVector) {
+-    for (size_t i = 0; i < n; ++i) {
+-      one(i);
+-    }
+-  } else {
+ #pragma clang loop vectorize(disable)
+-    for (size_t i = 0; i < n; ++i) {
+-      one(i);
+-    }
+-  }
+-}
+-
+-// Patch 0078: the audio rule's byte for each of the 2^15 values of a sample's other mantissa bits
+-// (all the rule reads of a sample), for K_au.
+-inline std::array<uint8_t, 1 << 15> AudioTable(uint64_t key_au) {
+-  std::array<uint8_t, 1 << 15> table;
+-  for (uint32_t m = 0; m < table.size(); ++m) {
+-    table[m] = static_cast<uint8_t>(LdsFarblingMix(key_au ^ m));
++  for (size_t i = 0; i < n; ++i) {
++    one(i);
+   }
+-  return table;
+ }
+ 
+-// AudioRow by AudioTable's bytes: a lookup per sample instead of the 64-bit hash, the same output.
+-inline void AudioRowTable(float* __restrict data, size_t n, const uint8_t* __restrict table) {
+-  for (size_t i = 0; i < n; ++i) {
+-    uint32_t bits;
+-    __builtin_memcpy(&bits, data + i, 4);
+-    const bool change = (bits & 0xFFu) && (bits & 0x7F800000u) != 0x7F800000u;
+-    bits = change ? (bits & ~0xFFu) | table[(bits & 0x7FFFFFu) >> 8] : bits;
+-    __builtin_memcpy(data + i, &bits, 4);
++// AudioRow with vector loads of the table: the compiler does not vectorize a lookup of 16-bit
++// entries, and scalar loads cost about 1 ns a sample (an in-place loop's stores slow its loads; a
++// gather 0.3). Same output; the tail takes AudioRow.
++#if defined(ARCH_CPU_X86_64)
++// AVX2 and AVX-512 gather the 4 bytes at targets + 2u, whose low half is targets[u] (the table's
++// extra entry makes u = 65535 safe), and sign-extend it.
++__attribute__((target("avx2"))) inline void AudioRowAvx2(float* __restrict data, size_t n,
++                                                         const int16_t* __restrict targets) {
++  const __m256i mant = _mm256_set1_epi32(0x7FFFFF), expo = _mm256_set1_epi32(0x7F800000),
++                low7 = _mm256_set1_epi32(0x7F), zero = _mm256_setzero_si256();
++  const int* table = reinterpret_cast<const int*>(targets);
++  size_t i = 0;
++  for (; i + 8 <= n; i += 8) {
++    __m256i* at = reinterpret_cast<__m256i*>(data + i);
++    const __m256i b = _mm256_loadu_si256(at);
++    const __m256i u = _mm256_srli_epi32(_mm256_and_si256(b, mant), 7);
++    const __m256i t = _mm256_i32gather_epi32(table, u, 2);
++    const __m256i m =
++        _mm256_add_epi32(_mm256_slli_epi32(u, 7), _mm256_srai_epi32(_mm256_slli_epi32(t, 16), 16));
++    const __m256i keep =  // low 7 bits all 0, or not finite
++        _mm256_or_si256(_mm256_cmpeq_epi32(_mm256_and_si256(b, low7), zero),
++                        _mm256_cmpeq_epi32(_mm256_and_si256(b, expo), expo));
++    _mm256_storeu_si256(
++        at, _mm256_blendv_epi8(_mm256_or_si256(_mm256_andnot_si256(mant, b), m), b, keep));
++  }
++  AudioRow(data + i, n - i, targets);
++}
++
++__attribute__((target("avx512f,avx512bw,avx512dq,avx512vl"))) inline void AudioRowAvx512(
++    float* __restrict data, size_t n, const int16_t* __restrict targets) {
++  const __m512i mant = _mm512_set1_epi32(0x7FFFFF), expo = _mm512_set1_epi32(0x7F800000),
++                low7 = _mm512_set1_epi32(0x7F);
++  size_t i = 0;
++  for (; i + 16 <= n; i += 16) {
++    const __m512i b = _mm512_loadu_si512(data + i);
++    const __m512i u = _mm512_srli_epi32(_mm512_and_si512(b, mant), 7);
++    const __m512i t = _mm512_i32gather_epi32(u, targets, 2);
++    const __m512i m =
++        _mm512_add_epi32(_mm512_slli_epi32(u, 7), _mm512_srai_epi32(_mm512_slli_epi32(t, 16), 16));
++    const __mmask16 change = _mm512_test_epi32_mask(b, low7) &
++                             _mm512_cmpneq_epi32_mask(_mm512_and_si512(b, expo), expo);
++    _mm512_storeu_si512(data + i,
++                        _mm512_mask_mov_epi32(b, change, _mm512_ternarylogic_epi32(
++                                                             b, mant, m, 0xBA)));  // b & ~mant | m
++  }
++  AudioRow(data + i, n - i, targets);
++}
++#elif defined(ARCH_CPU_ARM64)
++// NEON has no gather: the entries of 8 samples are loaded into lanes, all else is vector code.
++inline void AudioRowNeon(float* __restrict data, size_t n, const int16_t* __restrict targets) {
++  const uint32x4_t mant = vdupq_n_u32(0x7FFFFF), expo = vdupq_n_u32(0x7F800000),
++                   low7 = vdupq_n_u32(0x7F);
++  size_t i = 0;
++  for (; i + 8 <= n; i += 8) {
++    uint32_t* at = reinterpret_cast<uint32_t*>(data + i);
++    const uint32x4_t b0 = vld1q_u32(at), b1 = vld1q_u32(at + 4);
++    const uint32x4_t u0 = vshrq_n_u32(vandq_u32(b0, mant), 7),
++                     u1 = vshrq_n_u32(vandq_u32(b1, mant), 7);
++    auto one = [&](uint32x4_t b, uint32x4_t u) LDS_INLINE {
++      int16x4_t t = vdup_n_s16(0);  // two such chains of 4 lane loads run side by side
++      t = vld1_lane_s16(targets + vgetq_lane_u32(u, 0), t, 0);
++      t = vld1_lane_s16(targets + vgetq_lane_u32(u, 1), t, 1);
++      t = vld1_lane_s16(targets + vgetq_lane_u32(u, 2), t, 2);
++      t = vld1_lane_s16(targets + vgetq_lane_u32(u, 3), t, 3);
++      const uint32x4_t m = vaddq_u32(vshlq_n_u32(u, 7), vreinterpretq_u32_s32(vmovl_s16(t)));
++      const uint32x4_t change =
++          vandq_u32(vtstq_u32(b, low7), vmvnq_u32(vceqq_u32(vandq_u32(b, expo), expo)));
++      return vbslq_u32(change, vorrq_u32(vbicq_u32(b, mant), m), b);
++    };
++    const uint32x4_t r0 = one(b0, u0), r1 = one(b1, u1);
++    vst1q_u32(at, r0);
++    vst1q_u32(at + 4, r1);
+   }
++  AudioRow(data + i, n - i, targets);
+ }
++#endif
+ 
+ using GateFn = int (*)(const uint8_t*, const uint8_t*, const uint8_t*, int, uint8_t*, uint32_t*);
++using ApplyFn = void (*)(const uint8_t*, uint8_t*, int, int, int, uint64_t, uint64_t,
++                         const uint64_t*, const uint64_t*, const uint64_t*, const uint32_t*,
++                         const uint8_t*, const uint8_t*);
+ struct RowLoops {
+   GateFn gate[2];  // by LdsNoiseRule
+   int (*need)(const uint8_t*, const uint8_t*, const uint8_t*, int, uint8_t*);
+   void (*terms)(const uint8_t*, int, int, int, uint64_t*);
+-  // ApplyRow in place (in = nullptr) and from `in`.
+-  void (*apply[2])(const uint8_t*, uint8_t*, int, int, int, uint64_t, uint64_t, const uint64_t*,
+-                   const uint64_t*, const uint64_t*, const uint32_t*);
++  ApplyFn apply[2];  // ApplyRow in place (in = nullptr) and from `in`
+   int dense;  // a row's loops run over all of it when at least 1 in `dense` of its pixels count
+-  void (*audio)(float*, size_t, uint64_t);
++  void (*audio)(float*, size_t, const int16_t*);
++  void (*canonical)(const uint8_t*, int, const LdsNoisePairs&, uint8_t*, uint8_t*);
+ };
+ 
++// Terms and Apply pass r = 0 or 2 (b = 2 - r) on as constants, so that Code()'s shifts fold (1 ns a
++// pixel of scalar code).
+ #define LDS_NOISE_LOOPS(name, attr, vector)                                                     \
+   attr inline int name##Gate2D(const uint8_t* u, const uint8_t* m, const uint8_t* d, int w,    \
+                                uint8_t* g, uint32_t* l) {                                      \
+@@ -457,22 +729,22 @@
+                              uint8_t* n) {                                                     \
+     return NeedRow(u, m, d, w, n);                                                             \
+   }                                                                                            \
+-  attr inline void name##Terms(const uint8_t* row, int w, int r, int b, uint64_t* t) {         \
+-    TermRow<vector>(row, w, r, b, t);                                                          \
++  attr inline void name##Terms(const uint8_t* row, int w, int r, int, uint64_t* t) {           \
++    r ? TermRow<vector>(row, w, 2, 0, t) : TermRow<vector>(row, w, 0, 2, t);                  \
+   }                                                                                            \
+-  attr inline void name##Apply(const uint8_t* in, uint8_t* out, int w, int r, int b,          \
++  attr inline void name##Apply(const uint8_t* in, uint8_t* out, int w, int r, int,            \
+                                uint64_t key_px, uint64_t select, const uint64_t* up,           \
+-                               const uint64_t* mid, const uint64_t* down, const uint32_t* l) { \
+-    ApplyRow<vector, false>(in, out, w, r, b, key_px, select, up, mid, down, l);               \
++                               const uint64_t* mid, const uint64_t* down, const uint32_t* l,   \
++                               const uint8_t* c, const uint8_t* p) {                           \
++    r ? ApplyRow<vector, false>(in, out, w, 2, 0, key_px, select, up, mid, down, l, c, p)      \
++      : ApplyRow<vector, false>(in, out, w, 0, 2, key_px, select, up, mid, down, l, c, p);     \
+   }                                                                                            \
+-  attr inline void name##ApplyCopy(const uint8_t* in, uint8_t* out, int w, int r, int b,      \
++  attr inline void name##ApplyCopy(const uint8_t* in, uint8_t* out, int w, int r, int,        \
+                                    uint64_t key_px, uint64_t select, const uint64_t* up,       \
+                                    const uint64_t* mid, const uint64_t* down,                  \
+-                                   const uint32_t* l) {                                        \
+-    ApplyRow<vector, true>(in, out, w, r, b, key_px, select, up, mid, down, l);                \
+-  }                                                                                            \
+-  attr inline void name##Audio(float* data, size_t n, uint64_t key_au) {                       \
+-    AudioRow<vector>(data, n, key_au);                                                         \
++                                   const uint32_t* l, const uint8_t* c, const uint8_t* p) {    \
++    r ? ApplyRow<vector, true>(in, out, w, 2, 0, key_px, select, up, mid, down, l, c, p)       \
++      : ApplyRow<vector, true>(in, out, w, 0, 2, key_px, select, up, mid, down, l, c, p);      \
+   }
+ LDS_NOISE_LOOPS(Baseline, , false)
+ #if defined(ARCH_CPU_X86_64)
+@@ -481,20 +753,29 @@
+ #endif
+ #undef LDS_NOISE_LOOPS
+ 
++inline void BaselineAudio(float* data, size_t n, const int16_t* targets) {
++  AudioRow(data, n, targets);
++}
++
+ // The loops of instruction set `isa` (LdsNoiseIsa's numbers); the CPU must have it.
+ inline RowLoops LoopsFor(int isa) {
+   switch (isa) {
+ #if defined(ARCH_CPU_X86_64)
+     case 2:
+       return RowLoops{{Avx512Gate2D, Avx512GateWebGL}, Avx512Need, Avx512Terms,
+-                      {Avx512Apply, Avx512ApplyCopy}, 16, Avx512Audio};
++                      {Avx512Apply, Avx512ApplyCopy}, 16, AudioRowAvx512, CanonicalRowAvx512};
+     case 1:
+       return RowLoops{{Avx2Gate2D, Avx2GateWebGL}, Avx2Need, Avx2Terms,
+-                      {Avx2Apply, Avx2ApplyCopy}, 4, Avx2Audio};
++                      {Avx2Apply, Avx2ApplyCopy}, 4, AudioRowAvx2, CanonicalRowAvx2};
+ #endif
+     default:
+       return RowLoops{{BaselineGate2D, BaselineGateWebGL}, BaselineNeed, BaselineTerms,
+-                      {BaselineApply, BaselineApplyCopy}, 2, BaselineAudio};
++                      {BaselineApply, BaselineApplyCopy}, 2,
++#if defined(ARCH_CPU_ARM64)
++                      AudioRowNeon, CanonicalRowNeon};
++#else
++                      BaselineAudio, CanonicalRow};
++#endif
+   }
+ }
+ 
+@@ -555,16 +836,20 @@
+   const uint64_t select = rule == LdsNoiseRule::k2D ? 31 : 7;  // 1 in 32 or 8
+   const int r = bgra ? 2 : 0, b = 2 - r;
+   const GateFn gate_row = loops.gate[rule == LdsNoiseRule::kWebGL];
+-  // Row by row, with what the rule reads around row y kept in rolling buffers: the gates and CH
+-  // of rows y..y+2 (none outside [y0, y1) x [x0, x1)), and the terms of rows y-1..y+1 wherever a
+-  // gated pixel reads them. Rows with many gated pixels get their terms and hashes in straight
+-  // loops over the row, the others only where needed; the result is the same, since each term
+-  // and hash is a function of the pixels alone.
++  // Row by row, with what the rule reads around row y kept in rolling buffers: the rows y-1..y+3
++  // in canonical form, the gates and CH of rows y..y+2 (none outside [y0, y1) x [x0, x1)), and the
++  // terms of rows y-1..y+1 wherever a gated pixel reads them. Rows with many gated pixels get their
++  // terms and hashes in straight loops over the row, the others only where needed; the result is
++  // the same, since each term and hash is a function of the pixels alone.
++  const LdsNoisePairs pairs(key);  // 256 hashes: cheap enough for each call (a readPixels rect)
+   const size_t wp = (size_t(w) + 16) & ~size_t{7};  // [-1, w] and zeros to a multiple of 8
+   std::vector<uint8_t> bytes(6 * wp, 0);       // 4 rolling gates, no gate (zeros), need
+   std::vector<uint32_t> lsbs(4 * wp);          // CH of the 4 rolling gates
+   std::vector<uint64_t> words(4 * (wp + 2));   // 3 rolling term rows, outside
+   std::vector<uint8_t> zeros(size_t{4} * w, 0);
++  std::vector<uint8_t> canon(size_t{32} * w);  // 8 rolling canonical rows
++  std::vector<uint8_t> paired(size_t{32} * w);  // and CanonicalRow's paired of each
++  int canon_of[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+   auto slot = [&](int y) { return (y - y0) & 3; };
+   auto gate = [&](int y) -> const uint8_t* {
+     return bytes.data() + (y < y0 || y >= y1 ? 4 : slot(y)) * wp + 1;
+@@ -572,11 +857,28 @@
+   uint8_t* const need = bytes.data() + 5 * wp;
+   auto terms = [&](int y) { return words.data() + ((y - y0 + 3) % 3) * (wp + 2); };
+   uint64_t* const outside = words.data() + 3 * (wp + 2);
+-  std::fill(outside, outside + wp + 2, LdsFarblingMix(0x400000 | 1 << 23));
++  std::fill(outside, outside + wp + 2, LdsFarblingMix(0x1000000 | 1 << 25));
+   int counts[4] = {};  // gated pixels per gate slot (rows outside [y0, y1) have none)
+   auto count = [&](int y) { return y < y0 || y >= y1 ? 0 : counts[slot(y)]; };
++  // Row y in canonical form (zeros outside the bitmap), from the pixels before any change: a
++  // change keeps the canonical form anyway.
+   auto pixels = [&](int y) -> const uint8_t* {
+-    return y < 0 || y >= h ? zeros.data() : pixels_in + y * stride;
++    if (y < 0 || y >= h) {
++      return zeros.data();
++    }
++    uint8_t* c = canon.data() + size_t(y & 7) * 4 * w;
++    if (canon_of[y & 7] != y) {
++      loops.canonical(pixels_in + y * stride, w, pairs, c, paired.data() + size_t(y & 7) * 4 * w);
++      canon_of[y & 7] = y;
++      // The next row's bytes on their way while the rows above are worked on: this pass alone
++      // touches new memory and has little work to hide it behind (4096² in place: 1.3 to 1.15 ns).
++      if (y + 1 < h) {
++        for (size_t i = 0; i < size_t{4} * w; i += 64) {
++          __builtin_prefetch(pixels_in + (y + 1) * stride + i);
++        }
++      }
++    }
++    return c;
+   };
+   auto fill_gate = [&](int y) {
+     if (y < y0 || y >= y1) {
+@@ -592,7 +894,7 @@
+     if (y < 0 || y >= h) {
+       return;
+     }
+-    const uint8_t* row = pixels_in + y * stride;
++    const uint8_t* row = pixels(y);
+     uint64_t* t = terms(y);
+     t[0] = t[w + 1] = outside[0];
+     if ((count(y - 1) + count(y) + count(y + 1)) * loops.dense >= w ||
+@@ -616,20 +918,24 @@
+     const uint64_t* mid = terms(y);
+     const uint64_t* down = y + 1 < h ? terms(y + 1) : outside;
+     const uint32_t* lsb = lsbs.data() + slot(y) * wp;
++    const uint8_t* canon_row = pixels(y);
++    const uint8_t* paired_row = paired.data() + size_t(y & 7) * 4 * w;
+     if (count(y) * loops.dense >= w) {
+       // Every pixel of the row is written.
+       loops.apply[out != in](out != in ? in : nullptr, out, x1 - x0, r, b, key_px, select,
+-                             up + x0, mid + x0, down + x0, lsb + x0);
++                             up + x0, mid + x0, down + x0, lsb + x0,
++                             canon_row + size_t{4} * x0, paired_row + size_t{4} * x0);
+     } else {
+       if (out != in) {
+         memcpy(out, in, size_t{4} * (x1 - x0));
+       }
+       ForEachSet(gate(y), w, [&](int x) LDS_INLINE {
+         uint8_t* p = out + size_t{4} * (x - x0);
+-        const uint32_t o = Load(p);
+-        const uint32_t v = Apply(
+-            o, Hash(o, r, b, key_px, mid[x + 2] + mid[x] + down[x + 1] + up[x + 1]), select,
+-            lsb[x]);
++        const uint32_t o = Load(p), c = Load(canon_row + size_t{4} * x);
++        const uint32_t v =
++            Apply(o, c, Load(paired_row + size_t{4} * x),
++                  Hash(c, r, b, key_px, mid[x + 2] + mid[x] + down[x + 1] + up[x + 1]), select,
++                  lsb[x]);
+         Store(p, v);
+       });
+     }
+@@ -665,8 +971,8 @@
+ 
+ // The translucent rule with key K on rows [y0, y1) of an unpremultiplied w x h bitmap of 8-bit
+ // RGBA (BGRA when `bgra`) pixels, `stride` bytes apart, in place. It reads only the 4-neighbours'
+-// alpha and value >> 1 and changes only translucent pixels, so it runs after the pixel rule on
+-// the same rows, and rows may be done in any order.
++// alpha and canonical colours and changes only translucent pixels (to lo + the bit, within their
++// pair), so it runs after the pixel rule on the same rows, and rows may be done in any order.
+ inline void LdsNoiseTranslucentRows(uint64_t key,
+                                     base::span<uint8_t> px,
+                                     size_t stride,
+@@ -683,33 +989,39 @@
+   CHECK(LdsNoiseFits(px.size(), stride, w, h));
+   uint8_t* const base = px.data();
+   const uint64_t key_px = LdsNoisePixelKey(key);
++  const LdsNoisePairs pairs(key);
++  const uint8_t* const lo = pairs.lo.data();
+   const int r = bgra ? 2 : 0, b = 2 - r;
+   auto at = [&](int x, int y) -> uint32_t {
+-    return x < 0 || y < 0 || x >= w || y >= h ? 0 : Load(base + y * stride + size_t{4} * x);
++    return x < 0 || y < 0 || x >= w || y >= h
++               ? 0
++               : Canonical(Load(base + y * stride + size_t{4} * x), lo);
+   };
+   for (int y = y0; y < y1; ++y) {
+     uint8_t* row = base + y * stride;
+     for (int x = 0; x < w; ++x) {
+-      const uint32_t v = Load(row + size_t{4} * x), a = v >> 24;
++      const uint32_t k = at(x, y), a = k >> 24;
+       if (a == 0 || a == 255) {
+         continue;
+       }
+-      const uint32_t k = v & kSame, left = at(x - 1, y), right = at(x + 1, y),
+-                     up = at(x, y - 1), down = at(x, y + 1);
+-      if ((left & kSame) == k || (right & kSame) == k || (up & kSame) == k ||
+-          (down & kSame) == k) {
++      const uint32_t left = at(x - 1, y), right = at(x + 1, y), up = at(x, y - 1),
++                     down = at(x, y + 1);
++      if (left == k || right == k || up == k || down == k) {
+         continue;
+       }
+-      const uint64_t own = uint64_t{1} << 30 | uint64_t{a} << 21 | (v >> (8 * r + 1) & 0x7F) |
+-                           (v >> 9 & 0x7F) << 7 | uint64_t{v >> (8 * b + 1) & 0x7F} << 14;
++      const uint64_t own = uint64_t{1} << 33 | uint64_t{a} << 24 | (k >> (8 * r) & 0xFF) |
++                           (k >> 8 & 0xFF) << 8 | uint64_t{k >> (8 * b) & 0xFF} << 16;
+       const uint64_t hh =
+           LdsFarblingMix(key_px ^ LdsFarblingMix(own) ^
+                          (Term(left, r, b) + Term(right, r, b) + Term(up, r, b) + Term(down, r, b)));
+-      const uint32_t bit = hh >> 2 & 1;
++      const int bit = static_cast<int>(hh >> 2 & 1);
+       uint8_t* p = row + size_t{4} * x;
+       for (int c = 0; c < 3; ++c) {
+-        const int value = p[c], t = (value & 0xFE) | static_cast<int>(bit),
+-                  premul = (value * static_cast<int>(a) + 127) / 255;
++        const int value = p[c], premul = (value * static_cast<int>(a) + 127) / 255;
++        if (!pairs.up[value]) {
++          continue;
++        }
++        const int t = pairs.lo[value] + bit;
+         if (std::abs(t * static_cast<int>(a) - 255 * premul) <= 101) {
+           p[c] = static_cast<uint8_t>(t);
+         }
+@@ -720,8 +1032,8 @@
+ 
+ // The pixel rule with key K on rows [y0, y1) of a w x h bitmap of 16-bit RGBA samples
+ // (R16G16B16A16, what the PNG encoder writes for a float16 canvas), `stride` samples apart, in
+-// place: as LdsNoiseRect, with 65535 as the opaque alpha and 15-bit codes. Scalar: float16 canvases
+-// are rare.
++// place: as LdsNoiseRect, with 65535 as the opaque alpha, the pairs of the 65536 sample values
++// (LdsNoisePairs16) and 16-bit codes. Scalar: float16 canvases are rare.
+ inline void LdsNoiseRows16(LdsNoiseRule rule,
+                            uint64_t key,
+                            base::span<uint16_t> px,
+@@ -738,14 +1050,15 @@
+   uint16_t* const base = px.data();
+   const uint64_t key_px = LdsNoisePixelKey(key);
+   const uint64_t select = rule == LdsNoiseRule::k2D ? 31 : 7;
+-  constexpr uint64_t kNonOpaque = uint64_t{1} << 46;  // as 0x400000 for 8 bits: 1 << (3 * 15 + 1)
++  constexpr uint64_t kNonOpaque = uint64_t{1} << 48;  // as 0x1000000 for 8 bits: 1 << (3 * 16)
++  const LdsNoisePairs16 pairs(key);
+   auto at = [&](int x, int y) -> uint16_t* {
+     return x < 0 || y < 0 || x >= w || y >= h ? nullptr : base + y * stride + size_t{4} * x;
+   };
+   auto opaque = [](const uint16_t* q) { return q && q[3] == 0xFFFF; };
+-  auto m = [](const uint16_t* q, int c) { return q[c] >> 1; };
++  auto m = [&](const uint16_t* q, int c) { return pairs.lo[q[c]]; };
+   auto code = [&](const uint16_t* q) -> uint64_t {
+-    return opaque(q) ? uint64_t(m(q, 0)) | uint64_t(m(q, 1)) << 15 | uint64_t(m(q, 2)) << 30
++    return opaque(q) ? uint64_t(m(q, 0)) | uint64_t(m(q, 1)) << 16 | uint64_t(m(q, 2)) << 32
+                      : kNonOpaque;
+   };
+   auto same = [&](const uint16_t* p, const uint16_t* q) {
+@@ -811,10 +1124,10 @@
+       if (hh >> 8 & select) {
+         continue;
+       }
+-      const uint16_t bit = hh >> 2 & 1;
++      const int bit = static_cast<int>(hh >> 2 & 1);
+       for (int c = 0; c < 3; ++c) {
+-        if (mask >> c & 1) {
+-          p[c] = static_cast<uint16_t>((p[c] & ~1) | bit);
++        if (mask >> c & 1 && pairs.up[p[c]]) {
++          p[c] = static_cast<uint16_t>(pairs.lo[p[c]] + bit);
+         }
+       }
+     }
+@@ -952,9 +1265,10 @@
+ // whole canvas in place, any other from a read of the requested pixels inside the canvas with 1
+ // pixel more on every side (clipped to it), which `read` fills from the canvas at a position (false
+ // when it cannot). So a read of any part agrees with a read of the whole and with the export.
+-// Pixels outside the canvas stay as read (zero). The rules decide from alpha and value >> 1 only
+-// and applying them again changes nothing, so after putImageData() of what a read gave, a later
+-// read or export of the canvas gives the same values again: nothing is noised twice. false when
++// Pixels outside the canvas stay as read (zero). The rules decide from alpha and the canonical
++// colours only and applying them again changes nothing, so after putImageData() of what a read
++// gave, a later read or export of the canvas gives the same values again: nothing is noised
++// twice. false when
+ // the larger read cannot be allocated or read (counted by LdsNoiseExportFailed): the caller fails
+ // the read.
+ template <typename Read>
+@@ -984,28 +1298,29 @@
+   return true;
+ }
+ 
+-// Audio: replaces the low 8 mantissa bits of each finite, non-zero sample whose low 8 bits are
+-// not all 0 by the low byte of Mix(K_au ^ its other 15 mantissa bits), so f(f(x)) = f(x),
+-// f(-x) = -f(x) and f(2x) = 2f(x); the relative change is below 2^-15.
++// Audio: each finite sample whose low 7 mantissa bits are not all 0 takes the mantissa its run of
++// 128 mantissa values hashes to within its block (LdsNoiseAudioTargets), so f(f(x)) = f(x),
++// f(-x) = -f(x) and f(2x) = 2f(x); the relative change is below 2^-15. `targets` is
++// LdsNoiseAudioTargets(key)'s data; without it, made for this call (65536 hashes).
+ inline void LdsNoiseAudioWith(uint64_t key,
+                               base::span<float> data,
+-                              const lds_noise::RowLoops& loops = lds_noise::Loops()) {
+-  loops.audio(data.data(), data.size(), LdsNoiseAudioKey(key));
++                              const lds_noise::RowLoops& loops = lds_noise::Loops(),
++                              const int16_t* targets = nullptr) {
++  if (targets) {
++    loops.audio(data.data(), data.size(), targets);
++    return;
++  }
++  const std::vector<int16_t> made = LdsNoiseAudioTargets(key);
++  loops.audio(data.data(), data.size(), made.data());
+ }
+ 
+ // The audio rule with this profile's key, nothing without one. Offline render, AudioWorklet and
+-// analyser threads all call this.
++// analyser threads all call this: the key's targets are made once per process (65536 hashes,
++// read-only afterwards, so any thread may use them; patch 0078's table made the same way).
+ inline void LdsNoiseAudio(base::span<float> data) {
+   if (const std::optional<uint64_t> key = LdsFarblingKey(LdsNoiseSurface::kAudio)) {
+-#if defined(ARCH_CPU_ARM64)
+-    // Patch 0078: arm64 has no vector 64-bit multiply, so the scalar hash cost an offline render
+-    // 5 % (Apple M5: 0.65-1.17 ns a sample over a render of 15); the profile key's table, made once
+-    // per process (17-42 us), takes 0.46-0.65 ns a sample. The same bytes (lds/noise_unittest.cc).
+-    static const std::array<uint8_t, 1 << 15> table = lds_noise::AudioTable(LdsNoiseAudioKey(*key));
+-    lds_noise::AudioRowTable(data.data(), data.size(), table.data());
+-#else
+-    LdsNoiseAudioWith(*key, data);
+-#endif
++    static const base::NoDestructor<std::vector<int16_t>> targets(LdsNoiseAudioTargets(*key));
++    LdsNoiseAudioWith(*key, data, lds_noise::Loops(), targets->data());
+   }
+ }
+ 

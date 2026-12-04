@@ -1,0 +1,29 @@
+Windows: lds offscreen compositor
+diff --git a/Source/WebKit/GPUProcess/graphics/wc/WCSceneContext.cpp b/Source/WebKit/GPUProcess/graphics/wc/WCSceneContext.cpp
+index 15bed7206..217e48819 100644
+--- a/Source/WebKit/GPUProcess/graphics/wc/WCSceneContext.cpp
++++ b/Source/WebKit/GPUProcess/graphics/wc/WCSceneContext.cpp
+@@ -37,9 +37,22 @@ namespace WebKit {
+ 
+ WTF_MAKE_TZONE_ALLOCATED_IMPL(WCSceneContext);
+ 
++// Local Device Studio (native/webkit/win 0022): LDS_VIEW_OFFSCREEN=1 (runner_win: WebDriver's window is hidden, LDS's live
++// view is made of the page's snapshots), the compositor draws offscreen. A window surface needs a swap chain, which a
++// session without a desktop (a service, an SSH login) cannot have; ANGLE took that failure for a lost device, and every
++// WebGL context of the GPU process was lost at its first composite. Otherwise stock.
++static bool ldsViewOffscreen()
++{
++    static const bool offscreen = [] {
++        const char* value = getenv("LDS_VIEW_OFFSCREEN");
++        return value && !strcmp(value, "1");
++    }();
++    return offscreen;
++}
++
+ WCSceneContext::WCSceneContext(uint64_t nativeWindow)
+ {
+-    m_glContext = WebCore::GLContext::create(WebCore::PlatformDisplay::sharedDisplay(), reinterpret_cast<GLNativeWindowType>(nativeWindow));
++    m_glContext = WebCore::GLContext::create(WebCore::PlatformDisplay::sharedDisplay(), ldsViewOffscreen() ? GLNativeWindowType { } : reinterpret_cast<GLNativeWindowType>(nativeWindow));
+ }
+ 
+ WCSceneContext::~WCSceneContext() = default;

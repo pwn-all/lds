@@ -1,0 +1,84 @@
+LDS-Features: media_hw
+--- a/content/app/lds_switches_g.inc
++++ b/content/app/lds_switches_g.inc
+@@ -2,13 +2,30 @@
+ // switches in the startup check (SwitchRow in content/app/lds_switches.h, patch 0019). Only this
+ // chain's patches change this file; the headers its checks need go above the namespace.
+ 
++#include "base/strings/string_split.h"
++
+ namespace content::lds {
+ 
++// media::GetCodecName(VideoCodec) of Chromium 157 (media/base/video_codecs.cc).
++inline constexpr std::string_view kLdsMediaCodecs[] = {
++    "h264", "hevc", "vc1", "mpeg2video", "mpeg4", "theora", "vp8", "vp9", "av1", "dolbyvision"};
++
+ inline constexpr SwitchRow kSwitchesG[] = {
+     {},  // no switch (an array may not be empty); rows below
+     // patch 0021: active WebGL contexts of a page (Chrome: 16, on Android 8)
+     {.name = "lds-webgl-max-contexts",
+      .problem = [](std::string_view v) { return Int(v, 1, 64) ? nullptr : "not an integer 1..64"; }},
++    // patch 0022: the codecs the device decodes in hardware, media::GetCodecName names
++    {.name = "lds-media-hw",
++     .problem = [](std::string_view v) -> const char* {
++       for (std::string_view c : base::SplitStringPiece(v, ",", base::KEEP_WHITESPACE,
++                                                         base::SPLIT_WANT_NONEMPTY)) {
++         if (!std::ranges::contains(kLdsMediaCodecs, c)) {  // empty: no hardware decoder
++           return "not a comma-separated list of codec names (h264, vp8, vp9, av1, ...)";
++         }
++       }
++       return nullptr;
++     }},
+ };
+ 
+ }  // namespace content::lds
+--- a/lds/g_unittest.cc
++++ b/lds/g_unittest.cc
+@@ -54,5 +54,14 @@
+   }
+ }
+ 
++// Patch 0022: --lds-media-hw.
++TEST(LdsChainGTest, MediaHwRow) {
++  EXPECT_EQ(lds::LdsSwitchProblem("lds-media-hw", "h264,vp8,vp9,av1,hevc"), nullptr);
++  EXPECT_EQ(lds::LdsSwitchProblem("lds-media-hw", ""), nullptr);  // no hardware decoder
++  for (const char* bad : {"h265", "H264", "h264, vp9", "h264;vp9"}) {
++    EXPECT_NE(lds::LdsSwitchProblem("lds-media-hw", bad), nullptr) << bad;
++  }
++}
++
+ }  // namespace
+ }  // namespace content
+--- a/third_party/blink/renderer/modules/media_capabilities/media_capabilities.cc
++++ b/third_party/blink/renderer/modules/media_capabilities/media_capabilities.cc
+@@ -9,10 +9,12 @@
+ #include <sstream>
+ #include <utility>
+ 
++#include "base/command_line.h"
+ #include "base/feature_list.h"
+ #include "base/metrics/field_trial_params.h"
+ #include "base/metrics/histogram_functions.h"
+ #include "base/metrics/histogram_macros.h"
++#include "base/strings/string_split.h"
+ #include "base/numerics/safe_conversions.h"
+ #include "base/task/single_thread_task_runner.h"
+ #include "media/base/media_switches.h"
+@@ -1631,6 +1633,17 @@
+   PendingCallbackState* pending_cb = pending_cb_map_.at(callback_id);
+ 
+   pending_cb->is_gpu_factories_supported = is_supported;
++  // Local Device Studio (patch 0022): --lds-media-hw lists the codecs the device decodes in
++  // hardware (media::GetCodecName names, comma-separated; empty: none). powerEfficient follows
++  // it for the codecs this build decodes itself; any other codec keeps this host's answer, as
++  // the page cannot play it here either.
++  const base::CommandLine& cl = *base::CommandLine::ForCurrentProcess();
++  if (cl.HasSwitch("lds-media-hw") && media::IsDecoderBuiltInVideoCodec(video_codec)) {
++    pending_cb->is_gpu_factories_supported = std::ranges::contains(
++        base::SplitStringPiece(cl.GetSwitchValueASCII("lds-media-hw"), ",",
++                               base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY),
++        media::GetCodecName(video_codec));
++  }
+   ResolveCallbackIfReady(callback_id);
+ }
+ 

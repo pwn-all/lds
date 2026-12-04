@@ -1,0 +1,36 @@
+Windows: webgl swiftshader
+diff --git a/Source/WebCore/platform/graphics/win/PlatformDisplayWin.cpp b/Source/WebCore/platform/graphics/win/PlatformDisplayWin.cpp
+index a57bc15fd..c0f138d58 100644
+--- a/Source/WebCore/platform/graphics/win/PlatformDisplayWin.cpp
++++ b/Source/WebCore/platform/graphics/win/PlatformDisplayWin.cpp
+@@ -29,6 +29,8 @@
+ #include "GLContext.h"
+ #include <EGL/egl.h>
+ #include <EGL/eglext.h>
++#include <cstdlib>
++#include <cstring>
+ 
+ namespace WebCore {
+ 
+@@ -40,8 +42,20 @@ std::unique_ptr<PlatformDisplayWin> PlatformDisplayWin::create()
+         // kDebugColorInitClearValue in debug builds.
+         EGL_PLATFORM_ANGLE_DEBUG_LAYERS_ENABLED_ANGLE,
+         EGL_FALSE,
+-        EGL_NONE,
++        EGL_NONE, EGL_NONE, EGL_NONE, EGL_NONE, EGL_NONE,
+     };
++#if USE(ANGLE_VULKAN)
++    // Local Device Studio (native/webkit/win 0023, the series' 0071): with LDS_WEBGL_SWIFTSHADER=1 (the runner's, with
++    // VK_DRIVER_FILES naming the prefix's SwiftShader alone) the GPU process's ANGLE, WebGL's and the compositor's, is
++    // ANGLE's Vulkan backend on SwiftShader, the device type SwiftShader: the Linux prefix's WebGL, never this host's
++    // Direct3D or GPU
++    if (const char* value = getenv("LDS_WEBGL_SWIFTSHADER"); value && !strcmp(value, "1")) {
++        attributes[2] = EGL_PLATFORM_ANGLE_TYPE_ANGLE;
++        attributes[3] = EGL_PLATFORM_ANGLE_TYPE_VULKAN_ANGLE;
++        attributes[4] = EGL_PLATFORM_ANGLE_DEVICE_TYPE_ANGLE;
++        attributes[5] = EGL_PLATFORM_ANGLE_DEVICE_TYPE_SWIFTSHADER_ANGLE;
++    }
++#endif
+     auto glDisplay = GLDisplay::create(eglGetPlatformDisplayEXT(EGL_PLATFORM_ANGLE_ANGLE, EGL_DEFAULT_DISPLAY, attributes));
+     if (!glDisplay) {
+         WTFLogAlways("Could not create EGL display: %s. Aborting...", GLContext::lastErrorString());

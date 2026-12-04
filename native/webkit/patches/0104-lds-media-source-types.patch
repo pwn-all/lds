@@ -1,0 +1,80 @@
+Subject: [PATCH] LDS: media source types
+
+--- a/Source/WebCore/platform/graphics/gstreamer/GStreamerRegistryScanner.cpp
++++ b/Source/WebCore/platform/graphics/gstreamer/GStreamerRegistryScanner.cpp
+@@ -151,7 +151,9 @@
+     Vector<std::pair<String, String>> items; // (container, codec or empty)
+ };
+ 
+-static const LDSMediaTypes* ldsMediaTypes(GStreamerRegistryScanner::Configuration configuration)
++// Local Device Studio (0104): LDS_MEDIA_SOURCE_TYPES, the same list for MediaSource.isTypeSupported (the MSE scanner)
++// where the device's MediaSource answers differ from its canPlayType (a Mac's Safari: hev1 yes, audio/flac no).
++static const LDSMediaTypes* ldsMediaTypes(GStreamerRegistryScanner::Configuration configuration, bool mediaSource = false)
+ {
+     auto parse = [](const char* name) -> std::optional<LDSMediaTypes> {
+         const char* value = getenv(name);
+@@ -169,6 +171,9 @@
+     };
+     static NeverDestroyed<std::optional<LDSMediaTypes>> decoding = parse("LDS_MEDIA_TYPES");
+     static NeverDestroyed<std::optional<LDSMediaTypes>> encoding = parse("LDS_MEDIA_ENCODE_TYPES");
++    static NeverDestroyed<std::optional<LDSMediaTypes>> mediaSourceTypes = parse("LDS_MEDIA_SOURCE_TYPES");
++    if (mediaSource && configuration == GStreamerRegistryScanner::Configuration::Decoding && mediaSourceTypes.get())
++        return &*mediaSourceTypes.get();
+     auto& types = configuration == GStreamerRegistryScanner::Configuration::Decoding ? decoding.get() : encoding.get();
+     return types ? &*types : nullptr;
+ }
+@@ -529,6 +534,10 @@
+     if (auto result = factories.hasElementForMediaType(ElementFactories::Type::AudioDecoder, "audio/mpeg, mpegversion=(int)4"_s)) {
+         audioMpegSupported = true;
+         m_decoderMimeTypeSet.add("audio/aac"_s);
++        // Local Device Studio (0104): AAC+ (HE-AAC in ADTS, audio/aacp), which Safari answers "maybe" for; aacparse
++        // and the AAC decoder play it, MSE's byte stream parsers do not take it.
++        if (!m_isMediaSource)
++            m_decoderMimeTypeSet.add("audio/aacp"_s);
+         m_decoderMimeTypeSet.add("audio/mp4"_s);
+         m_decoderMimeTypeSet.add("audio/x-m4a"_s);
+         m_decoderCodecMap.add("mpeg"_s, result);
+@@ -724,6 +733,7 @@
+         { ElementFactories::Type::Demuxer, "audio/x-wav"_s, { "audio/x-wav"_s, "audio/wav"_s, "audio/vnd.wave"_s }, { "1"_s } },
+         { ElementFactories::Type::Demuxer, "video/quicktime"_s, { }, { } },
+         { ElementFactories::Type::Demuxer, "video/quicktime, variant=(string)3gpp"_s, { "video/3gpp"_s }, { } },
++        { ElementFactories::Type::Demuxer, "video/mpegts, systemstream=(boolean)true"_s, { "video/mp2t"_s }, { } }, // LDS 0104: tsdemux
+         { ElementFactories::Type::Demuxer, "video/x-ms-asf"_s, { }, { } },
+     };
+ 
+@@ -898,7 +908,7 @@
+ {
+     // LDS device-lab: a codec string (WebCodecs; not a caps name such as video/x-h264, which the media pipelines ask
+     // about) the device's browser does not answer is not supported.
+-    if (auto* lds = ldsMediaTypes(configuration); lds && codec.find('/') == notFound && !ldsAllows(*lds, { }, { codec }))
++    if (auto* lds = ldsMediaTypes(configuration, m_isMediaSource); lds && codec.find('/') == notFound && !ldsAllows(*lds, { }, { codec }))
+         return { false, nullptr };
+ 
+     // If the codec is named like a mimetype (eg: video/avc) remove the "video/" part.
+@@ -952,7 +962,7 @@
+ 
+     using SupportsType = MediaPlayerEnums::SupportsType;
+ 
+-    if (auto* lds = ldsMediaTypes(configuration); lds && !ldsAllows(*lds, contentType.containerType(), contentType.codecs()))
++    if (auto* lds = ldsMediaTypes(configuration, m_isMediaSource); lds && !ldsAllows(*lds, contentType.containerType(), contentType.codecs()))
+         return SupportsType::IsNotSupported;
+ 
+     const auto containerType = contentType.containerType().convertToASCIILowercase();
+@@ -1226,7 +1236,7 @@
+ #endif
+ 
+         auto contentType = ContentType(videoConfiguration.contentType);
+-        if (auto* lds = ldsMediaTypes(configuration); lds && !ldsAllows(*lds, contentType.containerType(), contentType.codecs()))
++        if (auto* lds = ldsMediaTypes(configuration, m_isMediaSource); lds && !ldsAllows(*lds, contentType.containerType(), contentType.codecs()))
+             return { false, false, nullptr };
+         if (!isContainerTypeSupported(configuration, contentType.containerType()))
+             return { false, false, nullptr };
+@@ -1244,7 +1254,7 @@
+             audioConfiguration.bitrate.value_or(0), audioConfiguration.samplerate.value_or(0));
+ #endif
+         auto contentType = ContentType(audioConfiguration.contentType);
+-        if (auto* lds = ldsMediaTypes(configuration); lds && !ldsAllows(*lds, contentType.containerType(), contentType.codecs()))
++        if (auto* lds = ldsMediaTypes(configuration, m_isMediaSource); lds && !ldsAllows(*lds, contentType.containerType(), contentType.codecs()))
+             return { false, false, nullptr };
+         if (!isContainerTypeSupported(configuration, contentType.containerType()))
+             return { false, false, nullptr };

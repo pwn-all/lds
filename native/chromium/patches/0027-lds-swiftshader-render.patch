@@ -1,0 +1,410 @@
+LDS-Features: swiftshader_render swiftshader_math_modes
+--- a/content/app/lds_switches_g.inc
++++ b/content/app/lds_switches_g.inc
+@@ -33,6 +33,13 @@
+      .problem = [](std::string_view v) {
+        return gpu::LdsSwiftShaderModes(v) ? nullptr : "not a comma-separated list of limits, fp16, ext";
+      }},
++    // patch 0027: SwiftShader's filtering weights and transcendental functions as a GPU's
++    {.name = "lds-swiftshader-render",
++     .problem = [](std::string_view v) {
++       return gpu::LdsSwiftShaderRenderValid(v)
++                  ? nullptr
++                  : "not a comma-separated list of math and one filter<1..16>[floor]";
++     }},
+     // patch 0026: getTranslatedShaderSource in the device class's language
+     {.name = "lds-angle-shader-output",
+      .problem = [](std::string_view v) {
+--- a/gpu/config/lds_swiftshader.h
++++ b/gpu/config/lds_swiftshader.h
+@@ -25,6 +25,21 @@
+ // adds on that vendor's GPUs (third_party/angle/src/libANGLE/Shader.cpp). Rendering keeps the real
+ // backend. Languages: hlsl (D3D11), msl (Metal), essl (OpenGL ES); vendors: those whose ANGLE
+ // workarounds change the translation, other for the rest.
++//
++// --lds-swiftshader-render=<comma-separated items> (patch 0027), exported the same way
++// as LDS_SWIFTSHADER_RENDER: SwiftShader draws as GPUs do (third_party/swiftshader/src/Pipeline):
++//   math            sin, cos and tan with a degree-13 polynomial after SwiftShader's own fp32 range
++//                   reduction, acos with an 8-term one (A&S 4.4.46): errors of a few ulp, as GPUs
++//                   have (the capture page's inputs: sin 2^-20.5, cos 2^-21.7, acos 2^-22.7; stock
++//                   2^-12.6, 2^-12.6, 2^-14.4). exp2, log2 and the rest are accurate already.
++//   math_precise    math, with sin, cos and tan to about 2^-24 by Cody-Waite range reduction, large
++//                   inputs too, as Apple's GPUs (sin 2^-23.7, sin of inputs up to 2000 2^-23.2 on an M4)
++//   tan_rcp12       tan as sin times a reciprocal of cos kept to 12 bits, a GPU's fast reciprocal (a
++//                   Mali's tan: 2^-11.9)
++//   filter<N>       linear filtering weights rounded to N bits (1..16), a GPU's sub-texel
++//                   precision (Vulkan's subTexelPrecisionBits; 8 on the GPUs LDS knows) instead of
++//                   SwiftShader's fp32 ones (Chromium builds it with high-precision filtering).
++//   filter<N>floor  the same, truncated.
+ 
+ #ifndef GPU_CONFIG_LDS_SWIFTSHADER_H_
+ #define GPU_CONFIG_LDS_SWIFTSHADER_H_
+@@ -48,6 +63,40 @@
+ inline constexpr std::string_view kLdsShaderVendors[] = {"nvidia", "amd",      "intel",   "apple",
+                                                          "arm",    "qualcomm", "powervr", "other"};
+ 
++// --lds-swiftshader-render: "math", "math_precise", "tan_rcp12", at most one "filter<N>" or
++// "filter<N>floor" (N 1..16, no leading zero); empty: none.
++inline bool LdsSwiftShaderRenderValid(std::string_view value) {
++  if (value.empty()) {
++    return true;
++  }
++  int filters = 0;
++  for (std::string_view item :
++       base::SplitStringPiece(value, ",", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL)) {
++    if (item == "math" || item == "math_precise" || item == "tan_rcp12") {
++      continue;
++    }
++    if (!item.starts_with("filter")) {
++      return false;
++    }
++    item.remove_prefix(6);
++    if (item.ends_with("floor")) {
++      item.remove_suffix(5);
++    }
++    int bits = 0;
++    for (char c : item) {
++      if (c < '0' || c > '9') {
++        return false;
++      }
++      bits = bits * 10 + (c - '0');
++    }
++    if (item.empty() || item.size() > 2 || item[0] == '0' || bits > 16) {
++      return false;
++    }
++    ++filters;
++  }
++  return filters <= 1;
++}
++
+ // --lds-angle-shader-output: "<language>:<vendor>", both from the lists above.
+ inline bool LdsShaderOutputValid(std::string_view value) {
+   const size_t colon = value.find(':');
+@@ -96,6 +145,13 @@
+   } else {
+     env->UnSetVar("LDS_ANGLE_SHADER_OUTPUT");
+   }
++  const std::string render =
++      base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII("lds-swiftshader-render");
++  if (!render.empty() && LdsSwiftShaderRenderValid(render)) {
++    env->SetVar("LDS_SWIFTSHADER_RENDER", render);
++  } else {
++    env->UnSetVar("LDS_SWIFTSHADER_RENDER");
++  }
+ }
+ 
+ }  // namespace gpu
+--- a/lds/g_unittest.cc
++++ b/lds/g_unittest.cc
+@@ -97,5 +97,22 @@
+   }
+ }
+ 
++// Patch 0027: --lds-swiftshader-render, checked at startup as the GPU process reads it.
++TEST(LdsChainGTest, SwiftShaderRenderRow) {
++  for (const char* good : {"", "math", "filter8", "filter8floor", "math,filter8", "filter16,math",
++                           "filter1", "math,math", "math_precise",
++                           "tan_rcp12,math,filter8"}) {
++    EXPECT_TRUE(gpu::LdsSwiftShaderRenderValid(good)) << good;
++    EXPECT_EQ(lds::LdsSwitchProblem("lds-swiftshader-render", good), nullptr) << good;
++  }
++  for (const char* bad : {"filter", "filter0", "filter08", "filter17", "filter8,filter6", "filter-1",
++                          "filter8round", "Math", "math,", " math", "filter8 floor", "dither"}) {
++    EXPECT_FALSE(gpu::LdsSwiftShaderRenderValid(bad)) << bad;
++    EXPECT_STREQ(lds::LdsSwitchProblem("lds-swiftshader-render", bad),
++                 "not a comma-separated list of math and one filter<1..16>[floor]")
++        << bad;
++  }
++}
++
+ }  // namespace
+ }  // namespace content
+--- a/third_party/swiftshader/src/Pipeline/SamplerCore.cpp
++++ b/third_party/swiftshader/src/Pipeline/SamplerCore.cpp
+@@ -2593,6 +2593,14 @@
+ 			Float4 floor = Floor(coord);
+ 			xyz0 = Int4(floor);
+ 			f = coord - floor;
++
++			// Local Device Studio (patch 0027): a GPU's weights have a few bits (Vulkan's
++			// subTexelPrecisionBits), LDS_SWIFTSHADER_RENDER's filter<N> rounds them so.
++			if(GetLdsRender().filterBits > 0)
++			{
++				const Float4 scale = Float4(float(1 << GetLdsRender().filterBits));
++				f = (GetLdsRender().filterFloor ? Floor(f * scale) : Round(f * scale)) / scale;
++			}
+ 		}
+ 
+ 		if(addressingMode == ADDRESSING_SEAMLESS)  // Adjust for border.
+--- a/third_party/swiftshader/src/Pipeline/ShaderCore.cpp
++++ b/third_party/swiftshader/src/Pipeline/ShaderCore.cpp
+@@ -19,6 +19,8 @@
+ #include "System/Debug.hpp"
+ 
+ #include <limits.h>
++#include <cstdlib>
++#include <string>
+ 
+ // TODO(chromium:1299047)
+ #ifndef SWIFTSHADER_LEGACY_PRECISION
+@@ -156,6 +158,63 @@
+ 	return x;
+ }
+ 
++const LdsRender &GetLdsRender()
++{
++	static const LdsRender render = [] {
++		LdsRender r;
++		const char *value = std::getenv("LDS_SWIFTSHADER_RENDER");
++		std::string v = value ? value : "";
++		for(size_t start = 0; !v.empty() && start <= v.size();)
++		{
++			size_t end = v.find(',', start);
++			std::string item = v.substr(start, end == std::string::npos ? std::string::npos : end - start);
++			start = end == std::string::npos ? v.size() + 1 : end + 1;
++			if(item == "math")
++			{
++				r.math = true;
++				continue;
++			}
++			if(item == "math_precise")
++			{
++				r.math = r.mathPrecise = true;
++				continue;
++			}
++			if(item == "tan_rcp12")
++			{
++				r.tanRcp12 = true;
++				continue;
++			}
++			if(item.rfind("filter", 0) != 0)
++			{
++				return LdsRender();
++			}
++			item = item.substr(6);
++			bool floor = item.size() > 5 && item.compare(item.size() - 5, 5, "floor") == 0;
++			if(floor)
++			{
++				item.resize(item.size() - 5);
++			}
++			int bits = 0;
++			for(char c : item)
++			{
++				if(c < '0' || c > '9')
++				{
++					return LdsRender();
++				}
++				bits = bits * 10 + (c - '0');
++			}
++			if(item.empty() || item.size() > 2 || item[0] == '0' || bits > 16 || r.filterBits != 0)
++			{
++				return LdsRender();
++			}
++			r.filterBits = bits;
++			r.filterFloor = floor;
++		}
++		return r;
++	}();
++	return render;
++}
++
+ // Approximation of atan in [0..1]
+ static RValue<SIMD::Float> Atan_01(SIMD::Float x)
+ {
+@@ -186,16 +245,104 @@
+ 	return MulAdd(MulAdd(A, x2, B), x2, C) * x;
+ }
+ 
++// Local Device Studio (patch 0027): sin(x * 2 * pi) in [-1/4, 1/4] by its Taylor polynomial of
++// degree 13 (truncation error below 7e-10, under fp32's rounding): with the same fp32 range
++// reduction, a few ulp of error, as GPUs' sin and cos have, instead of Sin5's 2^-12.6.
++static RValue<SIMD::Float> Sin13(SIMD::Float x)
++{
++	constexpr double t = 2 * 3.14159265358979323846;
++	const SIMD::Float c1 = float(t);
++	const SIMD::Float c3 = float(-t * t * t / 6);
++	const SIMD::Float c5 = float(t * t * t * t * t / 120);
++	const SIMD::Float c7 = float(-t * t * t * t * t * t * t / 5040);
++	const SIMD::Float c9 = float(t * t * t * t * t * t * t * t * t / 362880);
++	const SIMD::Float c11 = float(-t * t * t * t * t * t * t * t * t * t * t / 39916800);
++	const SIMD::Float c13 = float(t * t * t * t * t * t * t * t * t * t * t * t * t / 6227020800.0);
++
++	SIMD::Float x2 = x * x;
++
++	return MulAdd(MulAdd(MulAdd(MulAdd(MulAdd(MulAdd(c13, x2, c11), x2, c9), x2, c7), x2, c5), x2, c3), x2, c1) * x;
++}
++
++// Local Device Studio (patch 0027): "math_precise", sin, cos and tan to about 2^-24 as Apple's GPUs
++// compute them (the capture page: sin 2^-23.7, sin of inputs up to 2000 2^-23.2 on an M4): Cody-Waite
++// range reduction by pi/2 in three parts, the first two of 13 bits so that k * part is exact for
++// |k| < 2^11, and Taylor polynomials on [-pi/4, pi/4] (sin to x^11, cos to x^12).
++static void LdsReducePio2(RValue<SIMD::Float> x, SIMD::Float &r, SIMD::Int &q)
++{
++	SIMD::Float k = Round(x * SIMD::Float(0.636619772f));
++	r = x - k * SIMD::Float(1.570556640625f);
++	r = r - k * SIMD::Float(2.396702766418457e-4f);
++	r = r - k * SIMD::Float(1.5893254712295857e-8f);
++	q = SIMD::Int(k);
++}
++
++static RValue<SIMD::Float> LdsSinPoly(SIMD::Float r)
++{
++	SIMD::Float r2 = r * r;
++	SIMD::Float p = MulAdd(SIMD::Float(float(-1 / 39916800.0)), r2, SIMD::Float(float(1 / 362880.0)));
++	p = MulAdd(MulAdd(MulAdd(MulAdd(p, r2, SIMD::Float(float(-1 / 5040.0))), r2, SIMD::Float(float(1 / 120.0))), r2,
++	                  SIMD::Float(float(-1 / 6.0))),
++	           r2, SIMD::Float(1.0f));
++	return p * r;
++}
++
++static RValue<SIMD::Float> LdsCosPoly(SIMD::Float r)
++{
++	SIMD::Float r2 = r * r;
++	SIMD::Float p = MulAdd(SIMD::Float(float(1 / 479001600.0)), r2, SIMD::Float(float(-1 / 3628800.0)));
++	p = MulAdd(MulAdd(MulAdd(MulAdd(MulAdd(p, r2, SIMD::Float(float(1 / 40320.0))), r2, SIMD::Float(float(-1 / 720.0))),
++	                         r2, SIMD::Float(float(1 / 24.0))),
++	                  r2, SIMD::Float(-0.5f)),
++	           r2, SIMD::Float(1.0f));
++	return p;
++}
++
++// sin(x) for quadrant q of the reduced r (cos: q + 1): the polynomial the quadrant's parity picks, its sign
++// from bit 1 of q.
++static RValue<SIMD::Float> LdsQuadrant(SIMD::Float s, SIMD::Float c, SIMD::Int q)
++{
++	SIMD::Int odd = CmpNEQ(q & SIMD::Int(1), SIMD::Int(0));
++	SIMD::Int v = (As<SIMD::Int>(c) & odd) | (As<SIMD::Int>(s) & ~odd);
++	return As<SIMD::Float>(v ^ ((q & SIMD::Int(2)) << 30));
++}
++
++static RValue<SIMD::Float> LdsSinPrecise(RValue<SIMD::Float> x, int phase)
++{
++	SIMD::Float r;
++	SIMD::Int q;
++	LdsReducePio2(x, r, q);
++	return LdsQuadrant(LdsSinPoly(r), LdsCosPoly(r), q + SIMD::Int(phase));
++}
++
++static RValue<SIMD::Float> LdsTanPrecise(RValue<SIMD::Float> x)
++{
++	SIMD::Float r;
++	SIMD::Int q;
++	LdsReducePio2(x, r, q);
++	SIMD::Float s = LdsSinPoly(r);
++	SIMD::Float c = LdsCosPoly(r);
++	SIMD::Int odd = CmpNEQ(q & SIMD::Int(1), SIMD::Int(0));
++	SIMD::Float num = As<SIMD::Float>((As<SIMD::Int>(-c) & odd) | (As<SIMD::Int>(s) & ~odd));
++	SIMD::Float den = As<SIMD::Float>((As<SIMD::Int>(s) & odd) | (As<SIMD::Int>(c) & ~odd));
++	return num / den;
++}
++
+ RValue<SIMD::Float> Sin(RValue<SIMD::Float> x, bool relaxedPrecision)
+ {
+ 	const SIMD::Float q = 0.25f;
+ 	const SIMD::Float pi2 = 1 / (2 * 3.1415926535f);
+ 
+ 	// Range reduction and mirroring
++	if(GetLdsRender().mathPrecise)
++	{
++		return LdsSinPrecise(x, 0);
++	}
++
+ 	SIMD::Float x_2 = MulAdd(x, -pi2, q);
+ 	SIMD::Float z = q - Abs(x_2 - Round(x_2));
+ 
+-	return Sin5(z);
++	return GetLdsRender().math ? Sin13(z) : Sin5(z);
+ }
+ 
+ RValue<SIMD::Float> Cos(RValue<SIMD::Float> x, bool relaxedPrecision)
+@@ -204,14 +351,30 @@
+ 	const SIMD::Float pi2 = 1 / (2 * 3.1415926535f);
+ 
+ 	// Phase shift, range reduction, and mirroring
++	if(GetLdsRender().mathPrecise)
++	{
++		return LdsSinPrecise(x, 1);
++	}
++
+ 	SIMD::Float x_2 = x * pi2;
+ 	SIMD::Float z = q - Abs(x_2 - Round(x_2));
+ 
+-	return Sin5(z);
++	return GetLdsRender().math ? Sin13(z) : Sin5(z);
+ }
+ 
+ RValue<SIMD::Float> Tan(RValue<SIMD::Float> x, bool relaxedPrecision)
+ {
++	// Local Device Studio (patch 0027): "tan_rcp12", sin times a reciprocal of cos kept to 12 bits, as
++	// a GPU's fast reciprocal (a Mali's tan: 2^-11.9 at the capture page's inputs)
++	if(GetLdsRender().tanRcp12)
++	{
++		SIMD::Float rcp = SIMD::Float(1.0f) / Cos(x, relaxedPrecision);
++		return Sin(x, relaxedPrecision) * As<SIMD::Float>(As<SIMD::Int>(rcp) & SIMD::Int(int(0xFFFFF800)));
++	}
++	if(GetLdsRender().mathPrecise)
++	{
++		return LdsTanPrecise(x);
++	}
+ 	return Sin(x, relaxedPrecision) / Cos(x, relaxedPrecision);
+ }
+ 
+@@ -247,6 +410,24 @@
+ 	                       (As<SIMD::Int>(x) & SIMD::Int(0x80000000)));
+ }
+ 
++// Local Device Studio (patch 0027): Asin_8_terms with A&S 4.4.46's own a6, 0.0066700901
++// (Asin_8_terms has 0.006700901, an error of up to 3e-5 near |x| = 1).
++static RValue<SIMD::Float> LdsAsin8(RValue<SIMD::Float> x)
++{
++	const SIMD::Float half_pi(1.5707963268f);
++	const SIMD::Float a0(1.5707963050f);
++	const SIMD::Float a1(-0.2145988016f);
++	const SIMD::Float a2(0.0889789874f);
++	const SIMD::Float a3(-0.0501743046f);
++	const SIMD::Float a4(0.0308918810f);
++	const SIMD::Float a5(-0.0170881256f);
++	const SIMD::Float a6(0.0066700901f);
++	const SIMD::Float a7(-0.0012624911f);
++	SIMD::Float absx = Abs(x);
++	return As<SIMD::Float>(As<SIMD::Int>(half_pi - Sqrt<Highp>(1.0f - absx) * (a0 + absx * (a1 + absx * (a2 + absx * (a3 + absx * (a4 + absx * (a5 + absx * (a6 + absx * a7)))))))) ^
++	                       (As<SIMD::Int>(x) & SIMD::Int(0x80000000)));
++}
++
+ RValue<SIMD::Float> Asin(RValue<SIMD::Float> x, bool relaxedPrecision)
+ {
+ 	// TODO(b/169755566): Surprisingly, deqp-vk's precision.acos.highp/mediump tests pass when using the 4-term polynomial
+@@ -262,8 +443,9 @@
+ 
+ RValue<SIMD::Float> Acos(RValue<SIMD::Float> x, bool relaxedPrecision)
+ {
+-	// pi/2 - arcsin(x)
+-	return 1.57079632e+0f - Asin_4_terms(x);
++	// pi/2 - arcsin(x); Local Device Studio (patch 0027): with the 8-term polynomial for
++	// LDS_SWIFTSHADER_RENDER's math (2^-22.7 instead of 2^-14.4 at the capture page's inputs)
++	return 1.57079632e+0f - (GetLdsRender().math ? LdsAsin8(x) : Asin_4_terms(x));
+ }
+ 
+ RValue<SIMD::Float> Atan(RValue<SIMD::Float> x, bool relaxedPrecision)
+--- a/third_party/swiftshader/src/Pipeline/ShaderCore.hpp
++++ b/third_party/swiftshader/src/Pipeline/ShaderCore.hpp
+@@ -98,6 +98,19 @@
+ 
+ }  // namespace SIMD
+ 
++// Local Device Studio (patch 0027): LDS_SWIFTSHADER_RENDER, which the GPU process sets from
++// --lds-swiftshader-render while it is still single-threaded (Chromium's
++// gpu/config/lds_swiftshader.h); read once. A malformed value turns nothing on.
++struct LdsRender
++{
++	bool math = false;         // "math": transcendental functions with a GPU's few-ulp errors
++	bool mathPrecise = false;  // "math_precise": sin, cos and tan to about 2^-24, large inputs too
++	bool tanRcp12 = false;     // "tan_rcp12": tan with a 12-bit reciprocal of cos
++	int filterBits = 0;        // "filter<N>": linear filtering weights in N bits; 0: fp32 ones
++	bool filterFloor = false;  // "filter<N>floor": truncated instead of rounded to nearest
++};
++const LdsRender &GetLdsRender();
++
+ // Vulkan 'SPIR-V Extended Instructions for GLSL' (GLSL.std.450) compliant transcendental functions
+ RValue<SIMD::Float> Sin(RValue<SIMD::Float> x, bool relaxedPrecision);
+ RValue<SIMD::Float> Cos(RValue<SIMD::Float> x, bool relaxedPrecision);

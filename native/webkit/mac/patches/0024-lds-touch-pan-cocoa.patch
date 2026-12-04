@@ -1,0 +1,353 @@
+macOS: touch pan cocoa
+--- a/Source/WebCore/SourcesCocoa.txt
++++ b/Source/WebCore/SourcesCocoa.txt
+@@ -178,6 +178,7 @@
+ crypto/CommonCryptoUtilities.cpp
+ dom/DataTransferMac.mm @nonARC
+ dom/GestureEvent.cpp // Local Device Studio (mac layer of 0013)
++dom/glib/PointerEventGLib.cpp // Local Device Studio (mac 0024): a touch's pointer events, GTK's and WPE's (no GLib in it)
+ dom/Touch.cpp // Local Device Studio (mac 0022: Touch Events on macOS)
+ dom/TouchEvent.cpp // Local Device Studio (mac 0022: Touch Events on macOS)
+ dom/TouchList.cpp // Local Device Studio (mac 0022: Touch Events on macOS)
+--- a/Source/WebCore/dom/PointerEvent.h
++++ b/Source/WebCore/dom/PointerEvent.h
+@@ -41,7 +41,7 @@
+ #pragma clang diagnostic pop
+ #endif
+ 
+-#if ENABLE(TOUCH_EVENTS) && (PLATFORM(WPE) || PLATFORM(GTK))
++#if ENABLE(TOUCH_EVENTS) && (PLATFORM(WPE) || PLATFORM(GTK) || PLATFORM(MAC))
+ #include "PlatformTouchEvent.h"
+ #endif
+ 
+@@ -99,13 +99,13 @@
+     static Ref<PointerEvent> create(const AtomString& type, MouseButton, const MouseEvent&, PointerID, const String& pointerType, CanBubble, IsCancelable);
+     static Ref<PointerEvent> create(const AtomString& type, PointerID, const String& pointerType, IsPrimary = IsPrimary::No);
+ 
+-#if ENABLE(TOUCH_EVENTS) && (PLATFORM(IOS_FAMILY) || PLATFORM(WPE) || PLATFORM(GTK))
++#if ENABLE(TOUCH_EVENTS) && (PLATFORM(IOS_FAMILY) || PLATFORM(WPE) || PLATFORM(GTK) || PLATFORM(MAC))
+     static Ref<PointerEvent> create(const PlatformTouchEvent&, const Vector<Ref<PointerEvent>>& coalescedEvents, const Vector<Ref<PointerEvent>>& predictedEvents, unsigned touchIndex, bool isPrimary, Ref<WindowProxy>&&, const DoublePoint& touchDelta = { });
+     static Ref<PointerEvent> create(const PlatformTouchEvent&, const Vector<Ref<PointerEvent>>& coalescedEvents, const Vector<Ref<PointerEvent>>& predictedEvents, CanBubble, IsCancelable, unsigned touchIndex, bool isPrimary, Ref<WindowProxy>&& view, const DoublePoint& touchDelta = { });
+     static Ref<PointerEvent> create(const AtomString& type, const PlatformTouchEvent&, const Vector<Ref<PointerEvent>>& coalescedEvents, const Vector<Ref<PointerEvent>>& predictedEvents, unsigned touchIndex, bool isPrimary, Ref<WindowProxy>&&, const DoublePoint& touchDelta = { });
+ #endif
+ 
+-#if ENABLE(TOUCH_EVENTS) && (PLATFORM(WPE) || PLATFORM(GTK))
++#if ENABLE(TOUCH_EVENTS) && (PLATFORM(WPE) || PLATFORM(GTK) || PLATFORM(MAC))
+     static unsigned pointerIdForTouchPoint(const PlatformTouchPoint&);
+ #endif
+ 
+@@ -194,7 +194,7 @@
+     PointerEvent();
+     PointerEvent(const AtomString&, Init&&, IsTrusted);
+     PointerEvent(const AtomString& type, PointerID, const String& pointerType, IsPrimary);
+-#if ENABLE(TOUCH_EVENTS) && (PLATFORM(IOS_FAMILY) || PLATFORM(WPE) || PLATFORM(GTK))
++#if ENABLE(TOUCH_EVENTS) && (PLATFORM(IOS_FAMILY) || PLATFORM(WPE) || PLATFORM(GTK) || PLATFORM(MAC))
+     PointerEvent(const AtomString& type, const PlatformTouchEvent&, const Vector<Ref<PointerEvent>>& coalescedEvents, const Vector<Ref<PointerEvent>>& predictedEvents, CanBubble canBubble, IsCancelable isCancelable, unsigned touchIndex, bool isPrimary, Ref<WindowProxy>&&, const DoublePoint& touchDelta = { });
+ #endif
+ 
+--- a/Source/WebCore/page/EventHandler.cpp
++++ b/Source/WebCore/page/EventHandler.cpp
+@@ -5594,7 +5594,7 @@
+         if (!targetFrame)
+             continue;
+ 
+-#if PLATFORM(WPE) || PLATFORM(GTK)
++#if PLATFORM(WPE) || PLATFORM(GTK) || PLATFORM(MAC) // LDS (mac 0024): a touch's pointer events on macOS too
+         RefPtr<EventTarget> pointerTarget = touchTarget;
+ 
+         if (pointState != PlatformTouchPoint::TouchPressed) {
+@@ -5612,6 +5612,11 @@
+         // FIXME: Pass the touch delta for pointermove events by remembering the position per pointerID similar to
+         // Apple's m_touchLastGlobalPositionAndDeltaMap
+         Ref page = *document->page();
++#if PLATFORM(MAC)
++        // LDS (mac 0024): none after the pointercancel of a pan (the UI process's, as iOS's scroll view cancels the
++        // pointer it scrolls with); the UI process removes the touch's state when it ends
++        if (!page->pointerCaptureController().hasCancelledPointerEventForIdentifier(PointerEvent::pointerIdForTouchPoint(point)))
++#endif
+         page->pointerCaptureController().dispatchEventForTouchAtIndex(
+             *pointerTarget, event, index, !index, *document->windowProxy(), { 0, 0 });
+ 
+--- a/Source/WebCore/page/PointerCaptureController.h
++++ b/Source/WebCore/page/PointerCaptureController.h
+@@ -63,7 +63,7 @@
+ 
+     RefPtr<PointerEvent> pointerEventForMouseEvent(const MouseEvent&, PointerID, const String& pointerType);
+ 
+-#if ENABLE(TOUCH_EVENTS) && (PLATFORM(IOS_FAMILY) || PLATFORM(WPE) || PLATFORM(GTK))
++#if ENABLE(TOUCH_EVENTS) && (PLATFORM(IOS_FAMILY) || PLATFORM(WPE) || PLATFORM(GTK) || PLATFORM(MAC))
+     void dispatchEventForTouchAtIndex(EventTarget&, const PlatformTouchEvent&, unsigned, bool isPrimary, WindowProxy&, const DoublePoint&);
+ #endif
+ 
+@@ -88,12 +88,12 @@
+         WeakPtr<Document, WeakPtrImplWithEventTargetData> activeDocument;
+         RefPtr<Element> pendingTargetOverride;
+         RefPtr<Element> targetOverride;
+-#if ENABLE(TOUCH_EVENTS) && (PLATFORM(IOS_FAMILY) || PLATFORM(WPE) || PLATFORM(GTK))
++#if ENABLE(TOUCH_EVENTS) && (PLATFORM(IOS_FAMILY) || PLATFORM(WPE) || PLATFORM(GTK) || PLATFORM(MAC))
+         RefPtr<Element> previousTarget;
+ #endif
+         bool hasAnyElement() const {
+             return pendingTargetOverride || targetOverride
+-#if ENABLE(TOUCH_EVENTS) && (PLATFORM(IOS_FAMILY) || PLATFORM(WPE) || PLATFORM(GTK))
++#if ENABLE(TOUCH_EVENTS) && (PLATFORM(IOS_FAMILY) || PLATFORM(WPE) || PLATFORM(GTK) || PLATFORM(MAC))
+                 || previousTarget
+ #endif
+                 ;
+--- a/Source/WebCore/page/PointerCaptureController.cpp
++++ b/Source/WebCore/page/PointerCaptureController.cpp
+@@ -213,7 +213,7 @@
+     return capturingData && capturingData->preventsCompatibilityMouseEvents;
+ }
+ 
+-#if ENABLE(TOUCH_EVENTS) && (PLATFORM(IOS_FAMILY) || PLATFORM(WPE) || PLATFORM(GTK))
++#if ENABLE(TOUCH_EVENTS) && (PLATFORM(IOS_FAMILY) || PLATFORM(WPE) || PLATFORM(GTK) || PLATFORM(MAC))
+ static bool hierarchyHasCapturingEventListeners(Element* target, const AtomString& eventName)
+ {
+     for (RefPtr<ContainerNode> currentNode = target; currentNode; currentNode = currentNode->parentInComposedTree()) {
+@@ -383,7 +383,7 @@
+     capturingData->state = CapturingData::State::Finished;
+     capturingData->previousTarget = nullptr;
+ }
+-#endif // ENABLE(TOUCH_EVENTS) && (PLATFORM(IOS_FAMILY) || PLATFORM(WPE) || PLATFORM(GTK))
++#endif // ENABLE(TOUCH_EVENTS) && (PLATFORM(IOS_FAMILY) || PLATFORM(WPE) || PLATFORM(GTK) || PLATFORM(MAC))
+ 
+ void PointerCaptureController::clearUnmatchedMouseDown(PointerID pointerID)
+ {
+@@ -571,7 +571,7 @@
+     capturingData->pendingTargetOverride = nullptr;
+     capturingData->state = CapturingData::State::Cancelled;
+ 
+-#if ENABLE(TOUCH_EVENTS) && (PLATFORM(IOS_FAMILY) || PLATFORM(WPE) || PLATFORM(GTK))
++#if ENABLE(TOUCH_EVENTS) && (PLATFORM(IOS_FAMILY) || PLATFORM(WPE) || PLATFORM(GTK) || PLATFORM(MAC))
+     capturingData->previousTarget = nullptr;
+ #endif
+ 
+--- a/Source/WebKit/UIProcess/mac/PageClientImplMac.h
++++ b/Source/WebKit/UIProcess/mac/PageClientImplMac.h
+@@ -151,7 +151,10 @@
+     void doneWithKeyEvent(const NativeWebKeyboardEvent&, bool wasEventHandled) override;
+ #if ENABLE(TOUCH_EVENTS)
+     // LDS device-lab (mac 0022): the runner's touches; an unhandled tap's mouse events come from the web process
+-    void doneWithTouchEvent(const WebTouchEvent&, bool) final { }
++    // mac 0024: a touch the page did not take pans it, as iOS's scroll view (PageClientImplMac.mm)
++    void doneWithTouchEvent(const WebTouchEvent&, bool) final;
++    struct LdsTouchPan;
++    std::unique_ptr<LdsTouchPan> m_ldsTouchPan;
+ #endif
+ 
+ #if ENABLE(IMAGE_ANALYSIS)
+--- a/Source/WebKit/UIProcess/mac/PageClientImplMac.mm
++++ b/Source/WebKit/UIProcess/mac/PageClientImplMac.mm
+@@ -106,6 +106,14 @@
+ 
+ #import <pal/cocoa/WritingToolsUISoftLink.h>
+ 
++#if ENABLE(TOUCH_EVENTS)
++#import "WebTouchEvent.h"
++#import <WebCore/PointerID.h>
++#import <WebCore/Scrollbar.h>
++#import <wtf/Deque.h>
++#import <wtf/RunLoop.h>
++#endif
++
+ @interface NSApplication (WebNSApplicationDetails)
+ - (NSCursor *)_cursorRectCursor;
+ @end
+@@ -116,6 +124,74 @@
+ 
+ WTF_MAKE_TZONE_ALLOCATED_IMPL(PageClientImpl);
+ 
++#if ENABLE(TOUCH_EVENTS)
++// LDS device-lab (mac 0024): what iOS's scroll view does with the LDS runner's touches (-[WKWebView
++// _ldsTouchEvent:x:y:identifier:], mac 0022) that the page did not take. Past 10 points one finger pans: the Mac's own
++// scrolling moves the page with it (wheel events with phases, so latching, nested scrollers and rubber-banding are
++// WebKit's; series 0073 keeps them from listeners on a touch device) and its pointer gets pointercancel, as iOS cancels
++// the pointer its scroll view takes. On release the page keeps the finger's velocity over its last 100 ms, slowing at
++// UIScrollView's normal deceleration (0.998 of it left after each millisecond), stepped at the display's rate, until it
++// is below 10 points a second or a new touch stops it. A touch whose touchstart or first move the page prevented, or
++// whose touch-action allows no pan (WebPage::touchEvent), stays the page's.
++struct PageClientImpl::LdsTouchPan {
++    WTF_MAKE_TZONE_ALLOCATED_INLINE(LdsTouchPan);
++public:
++    enum class State : uint8_t { Idle, Possible, Panning, Denied };
++
++    explicit LdsTouchPan(PageClientImpl& client)
++        : client(client)
++        , timer(RunLoop::mainSingleton(), "LdsTouchPan"_s, [this] { step(); })
++    {
++    }
++
++    void wheel(FloatPoint at, FloatSize delta, WebWheelEvent::Phase phase, WebWheelEvent::Phase momentumPhase, WebWheelEvent::MomentumEndType end = WebWheelEvent::MomentumEndType::Unknown)
++    {
++        if (!client.m_impl)
++            return;
++        auto now = MonotonicTime::now();
++        auto position = roundedIntPoint(at);
++        WebWheelEvent event({ WebEventType::Wheel, { }, now }, position, position, delta, delta.scaled(1.0f / Scrollbar::pixelsPerLineStep()),
++            WebWheelEvent::Granularity::ScrollByPixelWheelEvent, false, phase, momentumPhase, true, 1, delta, now, std::nullopt, end);
++        client.m_impl->page().handleNativeWheelEvent(NativeWebWheelEvent(event));
++    }
++
++    void stopMomentum(WebWheelEvent::MomentumEndType end)
++    {
++        if (!timer.isActive())
++            return;
++        timer.stop();
++        if (momentumStarted)
++            wheel(last, { }, WebWheelEvent::Phase::None, WebWheelEvent::Phase::Ended, end);
++    }
++
++    void step()
++    {
++        constexpr double rate = 0.998; // UIScrollViewDecelerationRateNormal: the velocity left after a millisecond
++        auto now = MonotonicTime::now();
++        double decay = std::pow(rate, (now - lastStep).milliseconds());
++        lastStep = now;
++        // the distance a velocity decaying so covers in that time: v * (rate^ms - 1) / ln(rate)
++        auto delta = velocity.scaled((decay - 1) / std::log(rate));
++        velocity.scale(decay);
++        wheel(last, delta, WebWheelEvent::Phase::None, momentumStarted ? WebWheelEvent::Phase::Changed : WebWheelEvent::Phase::Began);
++        momentumStarted = true;
++        if (std::hypot(velocity.width(), velocity.height()) < 0.01)
++            stopMomentum(WebWheelEvent::MomentumEndType::Natural);
++    }
++
++    PageClientImpl& client;
++    State state { State::Idle };
++    PointerID pointerId { mousePointerID };
++    FloatPoint start;
++    FloatPoint last;
++    Deque<std::pair<MonotonicTime, FloatPoint>> samples;
++    FloatSize velocity; // points a millisecond
++    MonotonicTime lastStep;
++    bool momentumStarted { false };
++    RunLoop::Timer timer;
++};
++#endif
++
+ PageClientImpl::PageClientImpl(NSView *view, WKWebView *webView)
+     : PageClientImplCocoa(webView)
+     , m_view(view)
+@@ -551,6 +627,72 @@
+     protect(m_impl)->doneWithKeyEvent(RetainPtr { event.nativeEvent() }.get(), eventWasHandled);
+ }
+ 
++#if ENABLE(TOUCH_EVENTS)
++void PageClientImpl::doneWithTouchEvent(const WebTouchEvent& event, bool wasEventHandled)
++{
++    using State = LdsTouchPan::State;
++    if (!m_impl)
++        return;
++    if (!m_ldsTouchPan)
++        m_ldsTouchPan = makeUnique<LdsTouchPan>(*this);
++    auto& pan = *m_ldsTouchPan;
++    Ref page = m_impl->page();
++    auto now = event.timestamp(); // the touch's own time: the web process answers coalesced moves in bursts
++    // shortcut: one finger pans; a second one (a pinch) leaves the touch to the page, as no LDS input has two yet
++    if (event.touchPoints().size() != 1) {
++        if (pan.state == State::Panning)
++            pan.wheel(pan.last, { }, WebWheelEvent::Phase::Ended, WebWheelEvent::Phase::None);
++        pan.state = State::Denied;
++        return;
++    }
++    auto& point = event.touchPoints()[0];
++    FloatPoint at(point.position().x(), point.position().y());
++    switch (event.type()) {
++    case WebEventType::TouchStart:
++        pan.stopMomentum(WebWheelEvent::MomentumEndType::Interrupted); // a finger catches the page, as on iOS
++        pan.state = wasEventHandled ? State::Denied : State::Possible;
++        pan.pointerId = mousePointerID + 1 + point.id(); // PointerEventGLib.cpp's id of the touch
++        pan.start = pan.last = at;
++        pan.samples.clear();
++        pan.samples.append({ now, at });
++        return;
++    case WebEventType::TouchMove:
++        if (pan.state == State::Possible && wasEventHandled)
++            pan.state = State::Denied;
++        if (pan.state == State::Possible && std::hypot(at.x() - pan.start.x(), at.y() - pan.start.y()) > 10) {
++            pan.state = State::Panning;
++            page->cancelPointer(pan.pointerId, roundedIntPoint(at));
++            pan.wheel(at, at - pan.last, WebWheelEvent::Phase::Began, WebWheelEvent::Phase::None);
++        } else if (pan.state == State::Panning)
++            pan.wheel(at, at - pan.last, WebWheelEvent::Phase::Changed, WebWheelEvent::Phase::None);
++        pan.last = at;
++        pan.samples.append({ now, at });
++        return;
++    default: // TouchEnd, TouchCancel
++        if (pan.state == State::Panning) {
++            pan.wheel(at, at - pan.last, WebWheelEvent::Phase::Ended, WebWheelEvent::Phase::None);
++            page->touchWithIdentifierWasRemoved(pan.pointerId); // its pointer was cancelled: the next touch is a new one
++            while (pan.samples.size() > 1 && now - pan.samples.first().first > 100_ms)
++                pan.samples.removeFirst();
++            auto [time, from] = pan.samples.first();
++            if (event.type() == WebEventType::TouchEnd && now - time <= 100_ms && now > time) {
++                pan.velocity = (at - from).scaled(1 / (now - time).milliseconds());
++                pan.last = at;
++                pan.lastStep = now;
++                pan.momentumStarted = false;
++                static const double hz = [] {
++                    const char* value = getenv("LDS_DISPLAY_REFRESH_HZ"); // mac 0013's: the device's display
++                    double rate = value ? atof(value) : 0;
++                    return rate >= 24 && rate <= 240 ? rate : 60.;
++                }();
++                pan.timer.startRepeating(1_s / hz);
++            }
++        }
++        pan.state = State::Idle;
++    }
++}
++#endif
++
+ #if ENABLE(IMAGE_ANALYSIS)
+ 
+ void PageClientImpl::requestTextRecognition(const URL& imageURL, ShareableBitmap::Handle&& imageData, const String& sourceLanguageIdentifier, const String& targetLanguageIdentifier, CompletionHandler<void(TextRecognitionResult&&)>&& completion)
+--- a/Source/WebKit/WebProcess/WebPage/WebPage.cpp
++++ b/Source/WebKit/WebProcess/WebPage/WebPage.cpp
+@@ -341,6 +341,7 @@
+ #include <WebCore/ShareableBitmap.h>
+ #include <WebCore/SharedBuffer.h>
+ #include <WebCore/StaticRange.h>
++#include <WebCore/StyleComputedStyleBase+GettersInlines.h>
+ #include <WebCore/StyleProperties.h>
+ #include <WebCore/SubframeLoader.h>
+ #include <WebCore/SubresourceLoader.h>
+@@ -4503,6 +4504,29 @@
+ }
+ #endif
+ 
++#if PLATFORM(MAC)
++// LDS device-lab (mac 0024): a touch-action that allows no pan (none, or pinch-zoom alone) where a finger lands keeps its
++// touch the page's, as on iOS: the UI process does not pan it (PageClientImplMac's doneWithTouchEvent).
++// shortcut: pan-x or pan-y alone still lets the UI process pan both axes, until it is told the allowed axes.
++static bool ldsTouchActionForbidsPan(LocalFrame& frame, const WebTouchEvent& event)
++{
++    RefPtr view = frame.view();
++    if (!view || event.touchPoints().size() != 1)
++        return false;
++    constexpr OptionSet<HitTestRequest::Type> hitType { HitTestRequest::Type::ReadOnly, HitTestRequest::Type::Active, HitTestRequest::Type::DisallowUserAgentShadowContent };
++    auto point = view->windowToContents(roundedIntPoint(event.touchPoints()[0].position()));
++    RefPtr element = frame.eventHandler().hitTestResultAtPoint(point, hitType).targetElement();
++    CheckedPtr renderer = element ? element->renderer() : nullptr;
++    if (!renderer)
++        return false;
++    auto action = renderer->style().usedTouchAction();
++    if (action.isNone())
++        return true;
++    auto set = action.tryEnumSet();
++    return set && !set->contains(WebCore::Style::TouchActionValue::PanX) && !set->contains(WebCore::Style::TouchActionValue::PanY);
++}
++#endif
++
+ void WebPage::touchEvent(const WebTouchEvent& touchEvent, CompletionHandler<void(std::optional<WebEventType>, bool)>&& completionHandler)
+ {
+     RefPtr localMainFrame = this->localMainFrame();
+@@ -4514,6 +4538,8 @@
+     bool handled = handleTouchEvent(localMainFrame->frameID(), touchEvent, m_page.get()).value_or(false);
+ #if PLATFORM(MAC)
+     ldsSyntheticTap(*localMainFrame, touchEvent, handled);
++    if (touchEvent.type() == WebEventType::TouchStart && !handled)
++        handled = ldsTouchActionForbidsPan(*localMainFrame, touchEvent); // mac 0024: no pan, the tap is unchanged
+ #endif
+ 
+     completionHandler(touchEvent.type(), handled);

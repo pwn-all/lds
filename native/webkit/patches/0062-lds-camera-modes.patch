@@ -1,0 +1,172 @@
+Subject: [PATCH] LDS: camera modes
+
+--- a/Source/WebCore/platform/mock/MockRealtimeMediaSourceCenter.cpp
++++ b/Source/WebCore/platform/mock/MockRealtimeMediaSourceCenter.cpp
+@@ -159,6 +159,7 @@
+ struct LDSCaptureList {
+     Vector<MockMediaDevice> devices;
+     HashMap<String, String> files; // persistent ID -> MJPEG file
++    HashSet<String> rotated; // 0062: persistent IDs of cameras mounted as a phone's
+ };
+ 
+ static const std::optional<LDSCaptureList>& ldsCaptureList()
+@@ -191,6 +192,41 @@
+                 properties.facingMode = object->getString("facing"_s) == "environment"_s ? VideoFacingMode::Environment : VideoFacingMode::User;
+                 if (auto file = object->getString("file"_s); !file.isEmpty())
+                     result.files.add(persistentId, WTF::move(file));
++                // 0062: the device's camera modes [[width, height, fps], ...] (its sensor's, landscape for a phone),
++                // its zoom, white balance modes and torch; a "rotated" camera is mounted as a phone's
++                double zoom = std::clamp(object->getDouble("zoom"_s).value_or(1), 1.0, 100.0);
++                if (RefPtr formats = object->getArray("formats"_s)) {
++                    if (!formats->length() || formats->length() > 32)
++                        return std::nullopt;
++                    Vector<VideoPresetData> presets;
++                    for (auto& value : *formats) {
++                        RefPtr mode = value->asArray();
++                        auto width = mode && mode->length() == 3 ? mode->get(0)->asInteger() : std::nullopt;
++                        auto height = mode && mode->length() == 3 ? mode->get(1)->asInteger() : std::nullopt;
++                        auto fps = mode && mode->length() == 3 ? mode->get(2)->asDouble() : std::nullopt;
++                        if (!width || !height || !fps || *width < 2 || *height < 2 || *width > 8192 || *height > 8192 || !(*fps >= 1 && *fps <= 120))
++                            return std::nullopt;
++                        presets.append({ { *width, *height }, { { 1, *fps } }, 1, zoom, false });
++                    }
++                    properties.presets = WTF::move(presets);
++                }
++                if (RefPtr modes = object->getArray("white_balance"_s)) {
++                    properties.whiteBalanceMode = { };
++                    for (auto& value : *modes) {
++                        auto mode = value->asString();
++                        if (mode == "manual"_s)
++                            properties.whiteBalanceMode.append(MeteringMode::Manual);
++                        else if (mode == "single-shot"_s)
++                            properties.whiteBalanceMode.append(MeteringMode::SingleShot);
++                        else if (mode == "continuous"_s)
++                            properties.whiteBalanceMode.append(MeteringMode::Continuous);
++                        else
++                            return std::nullopt;
++                    }
++                }
++                properties.hasTorch = object->getBoolean("torch"_s).value_or(properties.hasTorch);
++                if (object->getBoolean("rotated"_s).value_or(false))
++                    result.rotated.add(persistentId);
+                 result.devices.append(MockMediaDevice { WTF::move(persistentId), WTF::move(label), { }, std::exchange(firstCamera, false), WTF::move(properties) });
+             } else if (kind == "microphone"_s) {
+                 if (auto file = object->getString("file"_s); !file.isEmpty())
+@@ -212,6 +248,12 @@
+     return list ? list->files.get(persistentID) : String();
+ }
+ 
++bool MockRealtimeMediaSourceCenter::ldsCaptureRotated(const String& persistentID)
++{
++    auto& list = ldsCaptureList();
++    return list && list->rotated.contains(persistentID);
++}
++
+ // LDS (0058): a WAV file's samples (RIFF: PCM 16-bit or IEEE float 32-bit, any channels and rate) as mono floats at
+ // `rate` (channels averaged, linear resampling), at most a minute; empty when the file is not such a WAV.
+ static Vector<float> ldsDecodeWAV(std::span<const uint8_t> data, double rate)
+--- a/Source/WebCore/platform/mock/MockRealtimeMediaSourceCenter.h
++++ b/Source/WebCore/platform/mock/MockRealtimeMediaSourceCenter.h
+@@ -64,6 +64,7 @@
+     static std::optional<MockMediaDevice> mockDeviceWithPersistentID(const String&);
+     // LDS (0056): the MJPEG file an LDS camera plays (LDS_CAPTURE_LIST), or a null string
+     static String ldsCaptureFile(const String& persistentID);
++    static bool ldsCaptureRotated(const String& persistentID); // 0062
+     // LDS (0058): an LDS microphone's mono samples at `sampleRate`, its WAV file's or a second of silence; nullopt
+     // for another device (the stock tone)
+     static std::optional<Vector<float>> ldsMicrophoneSamples(const String& persistentID, double sampleRate);
+--- a/Source/WebCore/platform/mock/MockRealtimeVideoSource.cpp
++++ b/Source/WebCore/platform/mock/MockRealtimeVideoSource.cpp
+@@ -36,6 +36,7 @@
+ #include "FillLightMode.h"
+ #include "FontSelector.h"
+ #include "GraphicsContext.h"
++#include "GraphicsContextStateSaver.h"
+ #include "ImageDecoder.h"
+ #include "ImageUtilities.h"
+ #include "IntRect.h"
+@@ -172,6 +173,26 @@
+     setFacingMode(properties.facingMode);
+     m_fillColor = properties.fillColor;
+     m_ldsFile = MockRealtimeMediaSourceCenter::ldsCaptureFile(persistentID());
++    m_ldsRotated = MockRealtimeMediaSourceCenter::ldsCaptureRotated(persistentID());
++}
++
++// LDS (0062): a camera mounted as a phone's turns the device's orientation a quarter clockwise more, as an iPhone held
++// upright gives its sensor's landscape modes as portrait frames (settings 720x1280 of a 1280x720 mode)
++static VideoFrameRotation ldsRotation(VideoFrameRotation orientation, bool rotated)
++{
++    if (!rotated)
++        return orientation;
++    switch (orientation) {
++    case VideoFrame::Rotation::None:
++        return VideoFrame::Rotation::Right;
++    case VideoFrame::Rotation::Right:
++        return VideoFrame::Rotation::UpsideDown;
++    case VideoFrame::Rotation::UpsideDown:
++        return VideoFrame::Rotation::Left;
++    case VideoFrame::Rotation::Left:
++        return VideoFrame::Rotation::None;
++    }
++    return orientation;
+ }
+ 
+ // LDS (0056): the next frame of the camera's MJPEG file (JPEG pictures one after another, as ffmpeg's mjpeg muxer and
+@@ -208,7 +229,27 @@
+     }
+     if (!m_ldsImage)
+         return false;
+-    context.drawNativeImage(*m_ldsImage, FloatRect { { }, captureSize() }, FloatRect { { }, m_ldsImage->size() });
++    // 0062: the picture's centre at the mode's aspect (not stretched), turned back a quarter for a rotated camera so
++    // the frame shows it upright once turned
++    FloatSize dest = captureSize();
++    FloatSize box = m_ldsRotated ? dest.transposedSize() : dest;
++    FloatSize source = m_ldsImage->size();
++    FloatRect sourceRect { { }, source };
++    if (source.width() * box.height() > box.width() * source.height()) {
++        float width = source.height() * box.width() / box.height();
++        sourceRect = FloatRect { (source.width() - width) / 2, 0, width, source.height() };
++    } else if (box.width() > 0) {
++        float height = source.width() * box.height() / box.width();
++        sourceRect = FloatRect { 0, (source.height() - height) / 2, source.width(), height };
++    }
++    if (!m_ldsRotated) {
++        context.drawNativeImage(*m_ldsImage, FloatRect { { }, dest }, sourceRect);
++        return true;
++    }
++    GraphicsContextStateSaver saver(context);
++    context.translate(dest.width() / 2, dest.height() / 2);
++    context.rotate(-std::numbers::pi_v<float> / 2);
++    context.drawNativeImage(*m_ldsImage, FloatRect { { -box.width() / 2, -box.height() / 2 }, box }, sourceRect);
+     return true;
+ }
+ 
+@@ -389,7 +430,8 @@
+     settings.setFrameRate(frameRate());
+     auto size = this->size();
+     if (mockCamera()) {
+-        if (m_deviceOrientation == VideoFrame::Rotation::Left || m_deviceOrientation == VideoFrame::Rotation::Right)
++        auto rotation = ldsRotation(m_deviceOrientation, m_ldsRotated); // 0062
++        if (rotation == VideoFrame::Rotation::Left || rotation == VideoFrame::Rotation::Right)
+             size = size.transposedSize();
+     }
+     settings.setWidth(size.width());
+@@ -456,7 +498,7 @@
+ 
+ VideoFrameRotation MockRealtimeVideoSource::videoFrameRotation() const
+ {
+-    return m_deviceOrientation;
++    return ldsRotation(m_deviceOrientation, m_ldsRotated); // 0062
+ }
+ 
+ void MockRealtimeVideoSource::invalidateDrawingState()
+--- a/Source/WebCore/platform/mock/MockRealtimeVideoSource.h
++++ b/Source/WebCore/platform/mock/MockRealtimeVideoSource.h
+@@ -174,6 +174,7 @@
+     MockMediaDevice m_device;
+     // LDS (0056): the MJPEG file the device's camera plays, its frames (offset, size) and the last decoded one
+     String m_ldsFile;
++    bool m_ldsRotated { false }; // 0062: mounted as a phone's camera, a quarter turn from the device
+     RefPtr<SharedBuffer> m_ldsData WTF_GUARDED_BY_LOCK(m_imageBufferLock);
+     Vector<std::pair<size_t, size_t>> m_ldsFrames WTF_GUARDED_BY_LOCK(m_imageBufferLock);
+     size_t m_ldsFrame WTF_GUARDED_BY_LOCK(m_imageBufferLock) { 0 };

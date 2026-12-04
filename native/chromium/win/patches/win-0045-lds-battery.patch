@@ -1,0 +1,107 @@
+LDS-Features:
+Windows: battery
+--- a/services/device/battery/battery_status_manager_win.cc
++++ b/services/device/battery/battery_status_manager_win.cc
+@@ -10,6 +10,7 @@
+ #include "base/callback_list.h"
+ #include "base/functional/bind.h"
+ #include "services/device/battery/battery_status_manager.h"
++#include "services/device/battery/lds_battery_status_manager.h"  // Local Device Studio
+ #include "ui/gfx/win/singleton_hwnd.h"
+ 
+ namespace device {
+@@ -143,6 +144,9 @@
+ // static
+ std::unique_ptr<BatteryStatusManager> BatteryStatusManager::Create(
+     const BatteryStatusService::BatteryUpdateCallback& callback) {
++  if (std::unique_ptr<BatteryStatusManager> lds = LdsCreateBatteryStatusManager(callback)) {
++    return lds;  // Local Device Studio (--lds-battery, win-0045)
++  }
+   return std::make_unique<BatteryStatusManagerWin>(callback);
+ }
+ 
+--- /dev/null
++++ b/services/device/battery/lds_battery_status_manager.h
+@@ -0,0 +1,82 @@
++// Copyright 2026 Local Device Studio. Use of this source code is governed by a BSD-style license.
++//
++// Local Device Studio (native/chromium/win, win-0045): 0045's battery manager for the OSes whose
++// manager file the series does not change (Windows); 0045 keeps its own copy in
++// battery_status_manager_linux.cc.
++// shortcut: two copies of one class until the series is rebased; then 0045 includes this header.
++
++#ifndef SERVICES_DEVICE_BATTERY_LDS_BATTERY_STATUS_MANAGER_H_
++#define SERVICES_DEVICE_BATTERY_LDS_BATTERY_STATUS_MANAGER_H_
++
++#include <memory>
++#include <optional>
++
++#include "base/command_line.h"
++#include "base/process/process.h"
++#include "base/time/time.h"
++#include "base/timer/timer.h"
++#include "services/device/battery/battery_status_manager.h"
++#include "services/device/battery/lds_battery.h"
++
++namespace device {
++
++// Local Device Studio (--lds-battery, patch 0045): the profile's device's battery
++// (services/device/battery/lds_battery.h), counted from the browser's start, with an update at
++// every percent the level moves, as the OS sends one.
++class LdsBatteryStatusManager : public BatteryStatusManager {
++ public:
++  LdsBatteryStatusManager(const BatteryStatusService::BatteryUpdateCallback& callback,
++                          const LdsBattery& battery)
++      : callback_(callback), battery_(battery) {}
++
++  bool StartListeningBatteryChange() override {
++    Update();
++    return true;
++  }
++  void StopListeningBatteryChange() override { timer_.Stop(); }
++
++ private:
++  static base::Time Start() {
++    static const base::Time start = [] {
++      const base::Time created = base::Process::Current().CreationTime();
++      return created.is_null() ? base::Time::Now() : created;
++    }();
++    return start;
++  }
++
++  void Update() {
++    const double hours = (base::Time::Now() - Start()).InSecondsF() / 3600;
++    const LdsBatteryState s = LdsBatteryAt(battery_, hours);
++    mojom::BatteryStatus status;
++    status.charging = s.charging;
++    status.charging_time = s.charging_time;
++    status.discharging_time = s.discharging_time;
++    status.level = s.level;
++    callback_.Run(status);
++    if (const std::optional<double> next = LdsBatteryNextChange(battery_, hours)) {
++      timer_.Start(FROM_HERE, base::Seconds(*next * 3600),
++                   base::BindOnce(&LdsBatteryStatusManager::Update, base::Unretained(this)));
++    }
++  }
++
++  const BatteryStatusService::BatteryUpdateCallback callback_;
++  const LdsBattery battery_;
++  base::OneShotTimer timer_;
++};
++
++// The manager --lds-battery asks for (checked at startup, lds_switches_c.inc), or null.
++inline std::unique_ptr<BatteryStatusManager> LdsCreateBatteryStatusManager(
++    const BatteryStatusService::BatteryUpdateCallback& callback) {
++  const base::CommandLine& command_line = *base::CommandLine::ForCurrentProcess();
++  if (command_line.HasSwitch("lds-battery")) {
++    if (const std::optional<LdsBattery> lds =
++            LdsParseBattery(command_line.GetSwitchValueASCII("lds-battery"))) {
++      return std::make_unique<LdsBatteryStatusManager>(callback, *lds);
++    }
++  }
++  return nullptr;
++}
++
++}  // namespace device
++
++#endif  // SERVICES_DEVICE_BATTERY_LDS_BATTERY_STATUS_MANAGER_H_

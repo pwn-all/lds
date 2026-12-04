@@ -1,0 +1,44 @@
+Windows: lds accept language
+diff --git a/Source/WebCore/platform/network/curl/CurlRequest.cpp b/Source/WebCore/platform/network/curl/CurlRequest.cpp
+index dba3460cf..871c5860e 100644
+--- a/Source/WebCore/platform/network/curl/CurlRequest.cpp
++++ b/Source/WebCore/platform/network/curl/CurlRequest.cpp
+@@ -39,6 +39,7 @@
+ #include <wtf/CrossThreadCopier.h>
+ #include <wtf/Language.h>
+ #include <wtf/MainThread.h>
++#include <wtf/NeverDestroyed.h>
+ #include <wtf/TZoneMallocInlines.h>
+ #include <wtf/text/MakeString.h>
+ 
+@@ -542,8 +543,30 @@ int CurlRequest::didReceiveDebugInfo(curl_infotype type, std::span<const char> d
+     return 0;
+ }
+ 
++// LDS device-lab (native/webkit/win 0010, 0035's on this port's curl network stack): the captured device's
++// Accept-Language header as its browser writes it, from LDS_ACCEPT_LANGUAGE (visible ASCII and spaces; otherwise stock),
++// unless the page set its own. navigator.language and Intl keep the preferred languages.
++static const String& ldsAcceptLanguage()
++{
++    static NeverDestroyed<String> header = [] {
++        const char* value = getenv("LDS_ACCEPT_LANGUAGE");
++        if (!value || !*value)
++            return String();
++        auto view = StringView::fromLatin1(value);
++        if (view.find([](char16_t c) { return c < 0x20 || c > 0x7e; }) != notFound)
++            return String();
++        return view.toString();
++    }();
++    return header.get();
++}
++
+ void CurlRequest::appendAcceptLanguageHeader(HTTPHeaderMap& header)
+ {
++    if (!ldsAcceptLanguage().isNull()) {
++        if (!header.contains(HTTPHeaderName::AcceptLanguage))
++            header.set(HTTPHeaderName::AcceptLanguage, ldsAcceptLanguage());
++        return;
++    }
+     for (const auto& language : userPreferredLanguages())
+         header.add(HTTPHeaderName::AcceptLanguage, language);
+ }

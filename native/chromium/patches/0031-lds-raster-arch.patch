@@ -1,0 +1,1183 @@
+LDS-Features: raster_arch
+--- a/content/app/lds_switches_p.inc
++++ b/content/app/lds_switches_p.inc
+@@ -2,12 +2,25 @@
+ // in the startup check (SwitchRow in content/app/lds_switches.h, patch 0019). Only this chain's
+ // patches change this file; the headers its checks need go above the namespace.
+ 
++#include "third_party/skia/src/opts/lds_a64/SkLdsRasterArch.h"
++
+ namespace content::lds {
+ 
++// patch 0031 (raster_arch): the CPU raster code paths of a device class, which this CPU must run
++inline const char* RasterArch(std::string_view v) {
++  if (v != "arm64" && v != "x64-ml3" && v != "x64-ml4") {
++    return "not arm64, x64-ml3 or x64-ml4";
++  }
++  return SkOpts::LdsRasterArchSupported(v) ? nullptr
++                                           : "this CPU lacks the instructions of these code paths";
++}
++
+ inline constexpr SwitchRow kSwitchesP[] = {
+     {},  // no switch (an array may not be empty); rows below
+     // patch 0030 (widevine_switch): Google's Widevine CDM, its component and its hint file
+     {.name = "lds-widevine", .problem = NoValue},
++    // patch 0031 (raster_arch): Skia's CPU raster as on an arm64 device, or a fixed x86-64 level
++    {.name = "lds-raster-arch", .problem = RasterArch},
+ };
+ 
+ }  // namespace content::lds
+--- a/content/common/skia_utils.cc
++++ b/content/common/skia_utils.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "content/common/skia_utils.h"
+ 
++#include "base/check.h"
+ #include "base/command_line.h"
+ #include "base/strings/string_number_conversions.h"
+ #include "base/system/sys_info.h"
+@@ -15,6 +16,7 @@
+ #include "skia/ext/font_utils.h"
+ #include "skia/ext/skia_memory_dump_provider.h"
+ #include "third_party/skia/include/core/SkGraphics.h"
++#include "third_party/skia/src/opts/lds_a64/SkLdsRasterArch.h"
+ 
+ namespace content {
+ namespace {
+@@ -27,10 +29,23 @@
+ 
+ bool g_skia_initialized = false;
+ 
++// Local Device Studio (native/chromium, patch 0031): --lds-raster-arch, a device class's CPU raster
++// code paths instead of this CPU's, in every process that draws (renderers, GPU, browser). It
++// supersedes --disable-skia-runtime-opts. The startup check (content/app/lds_switches_p.inc) has
++// refused a value this CPU cannot run.
++void ApplyLdsSkiaSwitches(const base::CommandLine& cmd) {
++  const std::string arch = cmd.GetSwitchValueASCII("lds-raster-arch");
++  if (!arch.empty()) {
++    SkGraphics::Init();
++    CHECK(SkOpts::LdsSetRasterArch(arch)) << "--lds-raster-arch";
++  }
++}
++
+ }  // namespace
+ 
+ void InitializeSkiaLite() {
+   g_skia_initialized = true;
++  ApplyLdsSkiaSwitches(*base::CommandLine::ForCurrentProcess());
+   InitSkiaEventTracer();
+   base::trace_event::MemoryDumpManager::GetInstance()->RegisterDumpProvider(
+       skia::SkiaMemoryDumpProvider::GetInstance(), "Skia", nullptr);
+@@ -45,6 +60,7 @@
+   if (!cmd.HasSwitch(switches::kDisableSkiaRuntimeOpts)) {
+     SkGraphics::Init();
+   }
++  ApplyLdsSkiaSwitches(cmd);
+ 
+   constexpr int kMB = 1024 * 1024;
+ 
+--- /dev/null
++++ b/lds/p_raster_arch_unittest.cc
+@@ -0,0 +1,141 @@
++// Local Device Studio (see native/chromium in LDS): --lds-raster-arch (patch 0031). The NEON model
++// (third_party/skia/src/opts/lds_a64/arm_neon.h) on known answers of the AArch64 instructions
++// (taken on qemu-aarch64, whose results the Arm ARM pseudocode defines), and Skia drawing with
++// each code path: lowp multiply rounds products to 8 bits with the exact NEON division by 255
++// on arm64 and with x86's (v + 255) >> 8 elsewhere. The selection is global to the process, so
++// each check runs in a child (EXPECT_EXIT).
++
++#ifdef UNSAFE_BUFFERS_BUILD
++#pragma allow_unsafe_buffers
++#endif
++
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++
++#include "testing/gtest/include/gtest/gtest.h"
++#include "third_party/skia/include/core/SkBitmap.h"
++#include "third_party/skia/include/core/SkBlendMode.h"
++#include "third_party/skia/include/core/SkCanvas.h"
++#include "third_party/skia/include/core/SkPaint.h"
++#include "third_party/skia/src/core/SkColorPriv.h"
++#include "third_party/skia/src/opts/lds_a64/SkLdsRasterArch.h"
++#include "third_party/skia/src/opts/lds_a64/arm_neon.h"
++
++namespace {
++
++uint32_t U(float f) {
++  uint32_t u;
++  std::memcpy(&u, &f, 4);
++  return u;
++}
++float F(uint32_t u) {
++  float f;
++  std::memcpy(&f, &u, 4);
++  return f;
++}
++
++TEST(LdsNeonModel, EstimatesAsAarch64) {
++  // input, FRECPE, FRSQRTE(|input|)
++  const uint32_t kAnswers[][3] = {
++      {0x40400000, 0x3eaa8000, 0x3f138000}, {0x3f800000, 0x3f7f8000, 0x3f7f8000},
++      {0x3f7fffff, 0x3f800000, 0x3f800000}, {0x00000001, 0x7f800000, 0x64b48000},
++      {0x00200001, 0x7f7f8000, 0x5f7f8000}, {0x007fffff, 0x7e800000, 0x5f000000},
++      {0x7f7fffff, 0x00200000, 0x1f800000}, {0x3eaaaaab, 0x40400000, 0x3fde0000},
++      {0x42f6e979, 0x3c050000, 0x3db88000}, {0x80800000, 0xfe7f8000, 0x5eff8000},
++  };
++  for (const auto& a : kAnswers) {
++    float32x4_t v = {F(a[0]), F(a[0]), F(a[0]), F(a[0])};
++    EXPECT_EQ(U(vrecpeq_f32(v)[0]), a[1]) << std::hex << a[0];
++    EXPECT_EQ(U(vrsqrteq_f32(vabsq_f32(v))[0]), a[2]) << std::hex << a[0];
++  }
++}
++
++TEST(LdsNeonModel, StepsMinMaxAndConversionsAsAarch64) {
++  float32x4_t a = {F(0x3f800001), F(0x7f800000), 0.0f, 1e30f};
++  float32x4_t b = {F(0x3f7ffffe), 0.0f, F(0xff800000), 1e30f};
++  const uint32_t recps[] = {0x3f800000, 0x40000000, 0x40000000, 0xff800000};
++  const uint32_t rsqrts[] = {0x3f800000, 0x3fc00000, 0x3fc00000, 0xff800000};
++  float32x4_t x = {0.0f, -0.0f, F(0x7fc00001), 1.0f}, y = {-0.0f, 0.0f, 1.0f, F(0x7f800001)};
++  const uint32_t mins[] = {0x80000000, 0x80000000, 0x7fc00001, 0x7fc00001};
++  const uint32_t maxs[] = {0x00000000, 0x00000000, 0x7fc00001, 0x7fc00001};
++  uint32x4_t cu = vcvtnq_u32_f32((float32x4_t){-1.5f, 2.5f, 5e9f, F(0x7fc00000)});
++  int32x4_t cs = vcvtq_s32_f32((float32x4_t){-3e9f, 3e9f, -2.75f, F(0xffc00000)});
++  const uint32_t cvtnu[] = {0, 2, 0xffffffff, 0};
++  const int32_t cvtzs[] = {INT32_MIN, INT32_MAX, -2, 0};
++  float16x4_t h = vcvt_f16_f32((float32x4_t){F(0x33000000), F(0x33000001), 65519.0f, F(0x387fe000)});
++  const uint16_t halfs[] = {0x0000, 0x0001, 0x7bff, 0x0400};
++  for (int i = 0; i < 4; i++) {
++    EXPECT_EQ(U(vrecpsq_f32(a, b)[i]), recps[i]) << i;
++    EXPECT_EQ(U(vrsqrtsq_f32(a, b)[i]), rsqrts[i]) << i;
++    EXPECT_EQ(U(vminq_f32(x, y)[i]), mins[i]) << i;
++    EXPECT_EQ(U(vmaxq_f32(x, y)[i]), maxs[i]) << i;
++    EXPECT_EQ(cu[i], cvtnu[i]) << i;
++    EXPECT_EQ(cs[i], cvtzs[i]) << i;
++    EXPECT_EQ(h[i], halfs[i]) << i;
++  }
++}
++
++// Every 8-bit destination value d under an opaque source s, blended with multiply on the CPU.
++SkBitmap Multiply(uint8_t s) {
++  SkBitmap bm;
++  bm.allocN32Pixels(256, 1);
++  for (int d = 0; d < 256; d++) {
++    *bm.getAddr32(d, 0) = SkPackARGB32(255, d, d, d);
++  }
++  SkCanvas canvas(bm);
++  SkPaint paint;
++  paint.setColor(SkColorSetARGB(255, s, s, s));
++  paint.setBlendMode(SkBlendMode::kMultiply);
++  canvas.drawRect(SkRect::MakeWH(256, 1), paint);
++  return bm;
++}
++int Neon(int v) { return (v + 128 + ((v + 128) >> 8)) >> 8; }  // vrshrq_n_u16(vrsraq_n_u16(v, v, 8), 8)
++int X86(int v) { return (v + 255) >> 8; }                        // SkRasterPipeline_opts.h div255 [3]
++
++// The number of destination values whose multiply result differs from div(s * d).
++int Misses(uint8_t s, int (*div)(int)) {
++  SkBitmap bm = Multiply(s);
++  int misses = 0;
++  for (int d = 0; d < 256; d++) {
++    misses += SkGetPackedG32(*bm.getAddr32(d, 0)) != div(s * d);
++  }
++  return misses;
++}
++
++TEST(LdsRasterArch, UnknownArchesAreRefused) {
++  EXPECT_FALSE(SkOpts::LdsRasterArchSupported("arm"));
++  EXPECT_FALSE(SkOpts::LdsRasterArchSupported("x64-ml5"));
++  EXPECT_TRUE(SkOpts::LdsRasterArchSupported("arm64"));
++}
++
++TEST(LdsRasterArch, Arm64DrawsWithNeonArithmetic) {
++  ASSERT_NE(Neon(100 * 200), X86(100 * 200));  // 78 and 79: the two code paths tell apart here
++  EXPECT_EQ(Misses(100, X86), 0);  // this CPU's own code paths
++  auto child = [] {
++    int bad = !SkOpts::LdsSetRasterArch("arm64");
++    for (uint8_t s : {100, 203, 17}) {
++      bad += Misses(s, Neon);
++    }
++    std::_Exit(bad ? 1 : 0);
++  };
++  EXPECT_EXIT(child(), ::testing::ExitedWithCode(0), "");
++}
++
++TEST(LdsRasterArch, FixedX86LevelsKeepX86Arithmetic) {
++  for (const char* arch : {"x64-ml3", "x64-ml4"}) {
++    if (!SkOpts::LdsRasterArchSupported(arch)) {
++      EXPECT_FALSE(SkOpts::LdsSetRasterArch(arch)) << arch;  // refused, nothing changed
++      EXPECT_EQ(Misses(100, X86), 0);
++      continue;
++    }
++    auto child = [arch] {
++      int bad = !SkOpts::LdsSetRasterArch(arch);
++      bad += Misses(100, X86) + Misses(203, X86);
++      std::_Exit(bad ? 1 : 0);
++    };
++    EXPECT_EXIT(child(), ::testing::ExitedWithCode(0), "") << arch;
++  }
++}
++
++}  // namespace
+--- a/lds/tests_p.gni
++++ b/lds/tests_p.gni
+@@ -1,4 +1,4 @@
+ # Local Device Studio, chain P (platform, patches 0030-0039): its sources and deps of
+ # lds_unittests (lds/BUILD.gn, patch 0019). Only this chain's patches change this file.
+-lds_tests_p_sources = []
++lds_tests_p_sources = [ "p_raster_arch_unittest.cc" ]
+ lds_tests_p_deps = []
+--- a/skia/BUILD.gn
++++ b/skia/BUILD.gn
+@@ -1076,6 +1076,30 @@
+   }
+ }
+ 
++# Local Device Studio (native/chromium, patch 0031): --lds-raster-arch. Skia's NEON code compiled
++# for x86-64 with a bit-exact model of the AArch64 intrinsics (src/opts/lds_a64/arm_neon.h, found
++# through include_dirs before the compiler's own), and the switch's selection of the x86 levels.
++if (current_cpu == "x64") {
++  skia_source_set("skia_opts_lds_a64") {
++    sources = [
++      "//third_party/skia/src/opts/lds_a64/SkBitmapProcState_lds_a64.cpp",
++      "//third_party/skia/src/opts/lds_a64/SkBlitMask_lds_a64.cpp",
++      "//third_party/skia/src/opts/lds_a64/SkBlitRow_lds_a64.cpp",
++      "//third_party/skia/src/opts/lds_a64/SkRasterPipeline_lds_a64.cpp",
++      "//third_party/skia/src/opts/lds_a64/SkSwizzler_lds_a64.cpp",
++    ]
++    include_dirs = [ "//third_party/skia/src/opts/lds_a64" ]
++    cflags = [
++      "-mavx2",  # skia_opts_ml3's: the model's fast paths (the arm64 code paths need x86-64-v3)
++      "-mbmi",
++      "-mbmi2",
++      "-mf16c",
++      "-mfma",
++    ]
++    visibility = [ ":skia_opts" ]
++  }
++}
++
+ if (current_cpu == "loong64") {
+   skia_source_set("skia_opts_lasx") {
+     sources = skia_opts.lasx_sources
+@@ -1098,6 +1122,9 @@
+     if (allow_avx512) {
+       deps += [ ":skia_opts_ml4" ]
+     }
++    if (current_cpu == "x64") {
++      deps += [ ":skia_opts_lds_a64" ]  # patch 0031
++    }
+   } else if (current_cpu == "arm") {
+     # The assembly uses the frame pointer register (r7 in Thumb/r11 in
+     # ARM), the compiler doesn't like that.
+--- /dev/null
++++ b/third_party/skia/src/opts/lds_a64/SkBitmapProcState_lds_a64.cpp
+@@ -0,0 +1,13 @@
++// Local Device Studio (native/chromium, patch 0031): SkBitmapProcState_opts.h as on arm64
++// (lds_a64/arm_neon.h), including the filter_DXDY sampler x86 builds do not have.
++
++#include "src/opts/lds_a64/SkOpts_lds_a64.h"
++
++#include "src/opts/SkBitmapProcState_opts.h"
++
++namespace SkOpts {
++void Init_BitmapProcState_lds_a64() {
++    S32_alpha_D32_filter_DX   = lds_a64::S32_alpha_D32_filter_DX;
++    S32_alpha_D32_filter_DXDY = lds_a64::S32_alpha_D32_filter_DXDY;
++}
++}  // namespace SkOpts
+--- /dev/null
++++ b/third_party/skia/src/opts/lds_a64/SkBlitMask_lds_a64.cpp
+@@ -0,0 +1,11 @@
++// Local Device Studio (native/chromium, patch 0031): SkBlitMask_opts.h as on arm64 (lds_a64/arm_neon.h).
++
++#include "src/opts/lds_a64/SkOpts_lds_a64.h"
++
++#include "src/opts/SkBlitMask_opts.h"
++
++namespace SkOpts {
++void Init_BlitMask_lds_a64() {
++    blit_mask_d32_a8 = lds_a64::blit_mask_d32_a8;
++}
++}  // namespace SkOpts
+--- /dev/null
++++ b/third_party/skia/src/opts/lds_a64/SkBlitRow_lds_a64.cpp
+@@ -0,0 +1,12 @@
++// Local Device Studio (native/chromium, patch 0031): SkBlitRow_opts.h as on arm64 (lds_a64/arm_neon.h).
++
++#include "src/opts/lds_a64/SkOpts_lds_a64.h"
++
++#include "src/opts/SkBlitRow_opts.h"
++
++namespace SkOpts {
++void Init_BlitRow_lds_a64() {
++    blit_row_color32     = lds_a64::blit_row_color32;
++    blit_row_s32a_opaque = lds_a64::blit_row_s32a_opaque;
++}
++}  // namespace SkOpts
+--- /dev/null
++++ b/third_party/skia/src/opts/lds_a64/SkLdsRasterArch.h
+@@ -0,0 +1,19 @@
++// Local Device Studio (native/chromium, patch 0031): --lds-raster-arch (SkRasterPipeline_lds_a64.cpp).
++
++#ifndef SkLdsRasterArch_DEFINED
++#define SkLdsRasterArch_DEFINED
++
++#include <string_view>
++
++namespace SkOpts {
++// Replaces the raster code paths SkGraphics::Init chose for this CPU by those of `arch` ("arm64",
++// "x64-ml3", "x64-ml4"). Call it after SkGraphics::Init, before anything is drawn. false (nothing
++// changed): `arch` is unknown, or this CPU cannot run it.
++bool LdsSetRasterArch(std::string_view arch);
++
++// Whether this CPU runs the code paths of `arch` (the browser's startup check, before Skia starts).
++bool LdsRasterArchSupported(std::string_view arch);
++
++}  // namespace SkOpts
++
++#endif  // SkLdsRasterArch_DEFINED
+--- /dev/null
++++ b/third_party/skia/src/opts/lds_a64/SkOpts_lds_a64.h
+@@ -0,0 +1,87 @@
++// Local Device Studio (native/chromium, patch 0031): compiles one of Skia's src/opts headers as
++// for an arm64 device, on x86-64. Include this, then the opts header; the opts header's
++// #include <arm_neon.h> finds the model next to this file (the source set's include_dirs).
++//
++// The headers Skia's opts code shares with the rest of Skia come first, compiled as everywhere
++// else in this x86-64 build; only then does this file switch the CPU macros to AArch64 NEON
++// (SK_ARM_HAS_NEON, SK_CPU_ARM64, SKRP_CPU_NEON, no x86 level), so the opts header's NEON branches
++// are the ones compiled, into namespace lds_a64. The source set compiles these files for
++// x86-64-v3 (-mavx2 -mfma ..., as skia_opts_ml3): the model's fast paths are one AVX2/FMA
++// operation for four finite lanes, so the arm64 code paths need such a CPU (LdsRasterArchSupported).
++
++#ifndef SkOpts_lds_a64_DEFINED
++#define SkOpts_lds_a64_DEFINED
++
++#include "include/core/SkSpan.h"
++#include "include/core/SkTypes.h"
++#include "include/private/SkFeatures.h"
++#include "include/private/SkMalloc.h"
++#include "include/private/SkTemplates.h"
++#include "modules/skcms/skcms.h"
++#include "src/core/Sk4px.h"
++#include "src/core/SkBitmapProcState.h"
++#include "src/core/SkBlitMask.h"
++#include "src/core/SkBlitRow.h"
++#include "src/core/SkColorData.h"
++#include "src/core/SkMSAN.h"
++#include "src/core/SkOpts.h"
++#include "src/core/SkRasterPipeline.h"
++#include "src/core/SkRasterPipelineContextUtils.h"
++#include "src/core/SkSwizzlePriv.h"
++#include "src/core/SkUtils.h"
++#include "src/core/SkVx.h"
++#include "src/shaders/SkPerlinNoiseShaderType.h"
++#include "src/sksl/tracing/SkSLTraceHook.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <math.h>
++#include <type_traits>
++#include <utility>
++
++#include <arm_neon.h>  // the model: lds_a64/arm_neon.h
++
++#if !defined(SK_CPU_X86)
++#error "the arm64 model is for x86-64 builds"
++#endif
++
++namespace lds_a64 {
++// __builtin_convertvector from float lanes to integer lanes, as clang compiles it for AArch64:
++// FCVTZS/FCVTZU to 32 bits (saturating, NaN -> 0), then truncated to a narrower lane. x86 gives
++// 0x80000000 for a float out of range, so the opts code below sees this instead (the macro after
++// this function); every other conversion is the builtin's.
++template <typename To, typename From>
++inline To ConvertVector(From v) {
++    using FromLane = std::remove_cvref_t<decltype(v[0])>;
++    using ToLane = std::remove_cvref_t<decltype(To{}[0])>;
++    if constexpr (std::is_floating_point_v<FromLane> && std::is_integral_v<ToLane>) {
++        constexpr int kLanes = static_cast<int>(sizeof(From) / sizeof(FromLane));
++        typedef int32_t I32s __attribute__((ext_vector_type(kLanes)));
++        typedef uint32_t U32s __attribute__((ext_vector_type(kLanes)));
++        const U32s bits = __builtin_bit_cast(U32s, v);
++        // every lane below 2^31 in magnitude (non-negative for an unsigned lane), none NaN: the builtin's own
++        const U32s magnitude = std::is_signed_v<ToLane> ? (bits & 0x7fffffffu) : bits;
++        if (!__builtin_reduce_or(magnitude >= 0x4f000000u)) {
++            return __builtin_convertvector(__builtin_convertvector(v, I32s), To);
++        }
++        To r;
++        for (int i = 0; i < kLanes; i++) {
++            r[i] = std::is_signed_v<ToLane> ? static_cast<ToLane>(ToS32(v[i], false))
++                                            : static_cast<ToLane>(ToU32(v[i], false));
++        }
++        return r;
++    } else {
++        return __builtin_convertvector(v, To);
++    }
++}
++}  // namespace lds_a64
++#define __builtin_convertvector(v, T) ::lds_a64::ConvertVector<T>(v)
++#undef SK_CPU_X64_LEVEL
++#define SK_CPU_X64_LEVEL 0
++#define SK_ARM_HAS_NEON 1
++#define SK_CPU_ARM64 1
++#define SKRP_CPU_NEON 1
++#define SK_OPTS_NS lds_a64
++
++#endif  // SkOpts_lds_a64_DEFINED
+--- /dev/null
++++ b/third_party/skia/src/opts/lds_a64/SkRasterPipeline_lds_a64.cpp
+@@ -0,0 +1,77 @@
++// Local Device Studio (native/chromium, patch 0031): --lds-raster-arch, the CPU raster code paths of
++// a device class instead of this host's (content/common/skia_utils.cc calls LdsSetRasterArch after
++// SkGraphics::Init):
++//   arm64    SkRasterPipeline (highp and lowp), SkBlitRow, SkBlitMask, SkBitmapProcState and
++//            SkSwizzler compiled from their NEON code with lds_a64/arm_neon.h: an arm64 device's
++//            arithmetic on any x86-64 CPU;
++//   x64-ml3  the x86-64-v3 (AVX2, FMA) raster pipeline, also on an AVX-512 CPU;
++//   x64-ml4  the x86-64-v4 (AVX-512) raster pipeline; the CPU must have it.
++
++#include "src/opts/lds_a64/SkLdsRasterArch.h"
++
++#include "src/core/SkCpu.h"
++#include "src/opts/lds_a64/SkOpts_lds_a64.h"
++
++#include "src/opts/SkRasterPipeline_opts.h"
++
++namespace SkOpts {
++void Init_ml3();
++void Init_ml4();
++void Init_BlitRow_lds_a64();
++void Init_BlitMask_lds_a64();
++void Init_BitmapProcState_lds_a64();
++void Init_Swizzler_lds_a64();
++
++static void Init_RasterPipeline_lds_a64() {
++    raster_pipeline_lowp_stride  = lds_a64::raster_pipeline_lowp_stride();
++    raster_pipeline_highp_stride = lds_a64::raster_pipeline_highp_stride();
++
++#define M(st) ops_highp[(int)SkRasterPipelineOp::st] = (StageFn)lds_a64::st;
++    SK_RASTER_PIPELINE_OPS_ALL(M)
++    just_return_highp = (StageFn)lds_a64::just_return;
++    start_pipeline_highp = lds_a64::start_pipeline;
++#undef M
++
++#define M(st) ops_lowp[(int)SkRasterPipelineOp::st] = (StageFn)lds_a64::lowp::st;
++    SK_RASTER_PIPELINE_OPS_LOWP(M)
++    just_return_lowp = (StageFn)lds_a64::lowp::just_return;
++    start_pipeline_lowp = lds_a64::lowp::start_pipeline;
++#undef M
++}
++
++bool LdsRasterArchSupported(std::string_view arch) {
++    SkCpu::CacheRuntimeFeatures();
++    if (arch == "arm64") {
++        return SkCpu::Supports(SkX64::ML3);  // the NEON model's code is x86-64-v3 (SkOpts_lds_a64.h)
++    }
++    if (arch == "x64-ml3") {
++        return SkCpu::Supports(SkX64::ML3);
++    }
++#if defined(SK_ENABLE_AVX512_OPTS) && !defined(SK_DISABLE_AVX512_OPTS)
++    if (arch == "x64-ml4") {
++        return SkCpu::Supports(SkX64::ML4);
++    }
++#endif
++    return false;
++}
++
++bool LdsSetRasterArch(std::string_view arch) {
++    if (!LdsRasterArchSupported(arch)) {
++        return false;
++    }
++    if (arch == "arm64") {
++        Init_RasterPipeline_lds_a64();
++        Init_BlitRow_lds_a64();
++        Init_BlitMask_lds_a64();
++        Init_BitmapProcState_lds_a64();
++        Init_Swizzler_lds_a64();
++    } else if (arch == "x64-ml3") {
++        Init_ml3();
++    } else {
++#if defined(SK_ENABLE_AVX512_OPTS) && !defined(SK_DISABLE_AVX512_OPTS)
++        Init_ml4();
++#endif
++    }
++    return true;
++}
++}  // namespace SkOpts
+--- /dev/null
++++ b/third_party/skia/src/opts/lds_a64/SkSwizzler_lds_a64.cpp
+@@ -0,0 +1,22 @@
++// Local Device Studio (native/chromium, patch 0031): SkSwizzler_opts.inc as on arm64 (lds_a64/arm_neon.h).
++
++#include "src/opts/lds_a64/SkOpts_lds_a64.h"
++
++#include "src/opts/SkSwizzler_opts.inc"
++
++namespace SkOpts {
++void Init_Swizzler_lds_a64() {
++    RGBA_to_BGRA          = lds_a64::RGBA_to_BGRA;
++    RGBA_to_rgbA          = lds_a64::RGBA_to_rgbA;
++    RGBA_to_bgrA          = lds_a64::RGBA_to_bgrA;
++    rgbA_to_RGBA          = lds_a64::rgbA_to_RGBA;
++    rgbA_to_BGRA          = lds_a64::rgbA_to_BGRA;
++    RGB_to_RGB1           = lds_a64::RGB_to_RGB1;
++    RGB_to_BGR1           = lds_a64::RGB_to_BGR1;
++    gray_to_RGB1          = lds_a64::gray_to_RGB1;
++    grayA_to_RGBA         = lds_a64::grayA_to_RGBA;
++    grayA_to_rgbA         = lds_a64::grayA_to_rgbA;
++    inverted_CMYK_to_RGB1 = lds_a64::inverted_CMYK_to_RGB1;
++    inverted_CMYK_to_BGR1 = lds_a64::inverted_CMYK_to_BGR1;
++}
++}  // namespace SkOpts
+--- /dev/null
++++ b/third_party/skia/src/opts/lds_a64/arm_neon.h
+@@ -0,0 +1,644 @@
++// Local Device Studio (native/chromium, patch 0031): the AArch64 <arm_neon.h> intrinsics Skia's
++// NEON code uses, for x86-64. Each one returns, bit for bit, what the AArch64 instruction returns
++// with Linux's and Android's default FPCR (round to nearest even, no flush to zero, no default-NaN
++// mode): FRECPE/FRSQRTE follow the Arm ARM pseudocode (RecipEstimate, RecipSqrtEstimate),
++// FRECPS/FRSQRTS/FMLA/FMLS are fused, FMIN/FMAX propagate NaNs and order zeros, and the conversions
++// saturate. --lds-raster-arch=arm64 compiles Skia's NEON code paths with this file in place of the
++// compiler's (SkOpts_lds_a64.cpp and the *_opts_lds_a64.cpp files), so a canvas rasterised on the
++// CPU computes as on an arm64 device.
++//
++// Only what Skia's src/opts headers use is here; a missing intrinsic is a compile error, never a
++// silent difference. native/chromium/tests/neon_model checks every intrinsic against the AArch64
++// instruction (qemu-aarch64) on edge and random inputs.
++
++#ifndef LDS_A64_ARM_NEON_H_
++#define LDS_A64_ARM_NEON_H_
++
++#include <cmath>
++#include <cstdint>
++#include <cstring>
++
++#if !defined(__x86_64__)
++#error "the LDS NEON model is for x86-64 builds; an arm64 build has the real <arm_neon.h>"
++#endif
++
++// The vector types are clang's ext_vector types, as Skia's own Vec<N, T>, so the two mix freely.
++typedef float float32x4_t __attribute__((ext_vector_type(4)));
++typedef uint16_t float16x4_t __attribute__((ext_vector_type(4)));  // the bits of four halfs
++typedef int32_t int32x4_t __attribute__((ext_vector_type(4)));
++typedef int16_t int16x8_t __attribute__((ext_vector_type(8)));
++typedef uint64_t uint64x2_t __attribute__((ext_vector_type(2)));
++typedef uint32_t uint32x2_t __attribute__((ext_vector_type(2)));
++typedef uint32_t uint32x4_t __attribute__((ext_vector_type(4)));
++typedef uint16_t uint16x4_t __attribute__((ext_vector_type(4)));
++typedef uint16_t uint16x8_t __attribute__((ext_vector_type(8)));
++typedef uint8_t uint8x8_t __attribute__((ext_vector_type(8)));
++typedef uint8_t uint8x16_t __attribute__((ext_vector_type(16)));
++
++struct float32x4x4_t { float32x4_t val[4]; };
++struct uint16x4x2_t { uint16x4_t val[2]; };
++struct uint16x4x4_t { uint16x4_t val[4]; };
++struct uint8x8x2_t { uint8x8_t val[2]; };
++struct uint8x8x3_t { uint8x8_t val[3]; };
++struct uint8x8x4_t { uint8x8_t val[4]; };
++struct uint8x16x2_t { uint8x16_t val[2]; };
++struct uint8x16x3_t { uint8x16_t val[3]; };
++struct uint8x16x4_t { uint8x16_t val[4]; };
++
++#define LDS_NEON static inline __attribute__((always_inline))
++
++namespace lds_a64 {
++
++static inline uint32_t Bits(float f) {
++  uint32_t u;
++  std::memcpy(&u, &f, 4);
++  return u;
++}
++static inline float Float(uint32_t u) {
++  float f;
++  std::memcpy(&f, &u, 4);
++  return f;
++}
++static inline bool IsNaN(uint32_t u) { return (u & 0x7fffffffu) > 0x7f800000u; }
++static inline bool IsSNaN(uint32_t u) { return IsNaN(u) && !(u & 0x00400000u); }
++static inline bool IsInf(uint32_t u) { return (u & 0x7fffffffu) == 0x7f800000u; }
++static inline bool IsZero(uint32_t u) { return (u & 0x7fffffffu) == 0; }
++static constexpr uint32_t kDefaultNaN = 0x7fc00000u;  // AArch64's: positive (x86's has the sign bit set)
++
++// FPProcessNaNs: a signaling NaN first (quietened), then a quiet one, in operand order.
++static inline bool NaNs2(uint32_t a, uint32_t b, uint32_t* out) {
++  if (IsSNaN(a)) { *out = a | 0x00400000u; return true; }
++  if (IsSNaN(b)) { *out = b | 0x00400000u; return true; }
++  if (IsNaN(a)) { *out = a; return true; }
++  if (IsNaN(b)) { *out = b; return true; }
++  return false;
++}
++static inline bool NaNs3(uint32_t a, uint32_t b, uint32_t c, uint32_t* out) {
++  if (IsSNaN(a)) { *out = a | 0x00400000u; return true; }
++  if (IsSNaN(b)) { *out = b | 0x00400000u; return true; }
++  if (IsSNaN(c)) { *out = c | 0x00400000u; return true; }
++  if (IsNaN(a)) { *out = a; return true; }
++  if (IsNaN(b)) { *out = b; return true; }
++  if (IsNaN(c)) { *out = c; return true; }
++  return false;
++}
++
++// FPMulAdd(addend, op1, op2): addend + op1*op2, rounded once.
++static inline float MulAdd(float addend, float op1, float op2) {
++  uint32_t a = Bits(addend), x = Bits(op1), y = Bits(op2), r;
++  const bool inf_times_zero = (IsInf(x) && IsZero(y)) || (IsZero(x) && IsInf(y));
++  if (NaNs3(a, x, y, &r)) {
++    if (IsNaN(a) && !IsSNaN(a) && inf_times_zero) {
++      r = kDefaultNaN;
++    }
++    return Float(r);
++  }
++  const bool product_inf = IsInf(x) || IsInf(y);
++  const bool product_sign = (x ^ y) >> 31;
++  if (inf_times_zero || (IsInf(a) && product_inf && (a >> 31) != product_sign)) {
++    return Float(kDefaultNaN);
++  }
++  return std::fma(op1, op2, addend);  // IEEE fusedMultiplyAdd: the same value, zeros and infinities
++}
++
++// FPRecipStepFused (FRECPS): 2 - op1*op2 and FPRSqrtStepFused (FRSQRTS): (3 - op1*op2) / 2, each
++// rounded once; an infinity times a zero gives 2 and 1.5.
++static inline float StepFused(float op1, float op2, bool rsqrt) {
++  uint32_t x = Bits(op1) ^ 0x80000000u, y = Bits(op2), r;  // FPNeg(op1) first, NaNs included
++  if (NaNs2(x, y, &r)) {
++    return Float(r);
++  }
++  if ((IsInf(x) && IsZero(y)) || (IsZero(x) && IsInf(y))) {
++    return rsqrt ? 1.5f : 2.0f;
++  }
++  if (IsInf(x) || IsInf(y)) {
++    return Float(((x ^ y) & 0x80000000u) | 0x7f800000u);
++  }
++  if (!rsqrt) {
++    return std::fma(Float(x), op2, 2.0f);
++  }
++  // (3 - op1*op2) / 2 rounded once: halve a factor that stays normal (exact), else the product is
++  // tiny, 3 - op1*op2 does not overflow and its half is exact.
++  if ((y & 0x7fffffffu) >= 0x01000000u) {
++    return std::fma(Float(x), op2 * 0.5f, 1.5f);
++  }
++  if ((x & 0x7fffffffu) >= 0x01000000u) {
++    return std::fma(Float(x) * 0.5f, op2, 1.5f);
++  }
++  return std::fma(Float(x), op2, 3.0f) * 0.5f;
++}
++
++// RecipEstimate and RecipSqrtEstimate (Arm ARM shared/functions/float), 8-bit estimates.
++static constexpr uint32_t RecipEstimate(uint32_t a) {  // 256 <= a < 512
++  a = a * 2 + 1;
++  uint32_t b = (1u << 19) / a;
++  return (b + 1) / 2;
++}
++static constexpr uint32_t RecipSqrtEstimate(uint32_t a) {  // 128 <= a < 512
++  if (a < 256) {
++    a = a * 2 + 1;
++  } else {
++    a = (a >> 1) << 1;
++    a = (a + 1) * 2;
++  }
++  // the pseudocode counts b up from 512 while a * (b + 1)^2 < 2^28: b is the largest b with a * b^2 < 2^28
++  uint64_t lo = 512, hi = 1u << 14;
++  while (lo < hi) {
++    const uint64_t mid = (lo + hi + 1) / 2;
++    if (a * mid * mid < (1ull << 28)) {
++      lo = mid;
++    } else {
++      hi = mid - 1;
++    }
++  }
++  const uint32_t b = static_cast<uint32_t>(lo);  // a * 512^2 < 2^28 for every a here
++  return (b + 1) / 2;
++}
++
++// FPRecipEstimate, single precision (FRECPE).
++static inline float RecipEstimateF32(float v) {
++  const uint32_t u = Bits(v), sign = u & 0x80000000u;
++  if (IsNaN(u)) {
++    return Float(u | 0x00400000u);
++  }
++  if (IsInf(u)) {
++    return Float(sign);
++  }
++  if (IsZero(u)) {
++    return Float(sign | 0x7f800000u);
++  }
++  if ((u & 0x7fffffffu) < 0x00200000u) {  // |v| < 2^-128: the estimate overflows (to infinity: RN)
++    return Float(sign | 0x7f800000u);
++  }
++  uint64_t fraction = static_cast<uint64_t>(u & 0x7fffffu) << 29;  // 52 bits
++  int exp = (u >> 23) & 0xff;
++  if (exp == 0) {
++    if (!((fraction >> 51) & 1)) {
++      exp = -1;
++      fraction = (fraction & ((1ull << 50) - 1)) << 2;
++    } else {
++      fraction = (fraction & ((1ull << 51) - 1)) << 1;
++    }
++  }
++  const uint32_t scaled = 256 + static_cast<uint32_t>((fraction >> 44) & 0xff);
++  int result_exp = 253 - exp;
++  const uint32_t estimate = RecipEstimate(scaled);
++  fraction = static_cast<uint64_t>(estimate & 0xff) << 44;
++  if (result_exp == 0) {
++    fraction = (1ull << 51) | (fraction >> 1);
++  } else if (result_exp == -1) {
++    fraction = (1ull << 50) | (fraction >> 2);
++    result_exp = 0;
++  }
++  return Float(sign | (static_cast<uint32_t>(result_exp) & 0xff) << 23 |
++               (static_cast<uint32_t>(fraction >> 29) & 0x7fffffu));
++}
++
++// FPRSqrtEstimate, single precision (FRSQRTE).
++static inline float RSqrtEstimateF32(float v) {
++  const uint32_t u = Bits(v), sign = u & 0x80000000u;
++  if (IsNaN(u)) {
++    return Float(u | 0x00400000u);
++  }
++  if (IsZero(u)) {
++    return Float(sign | 0x7f800000u);
++  }
++  if (sign) {
++    return Float(kDefaultNaN);
++  }
++  if (IsInf(u)) {
++    return 0.0f;
++  }
++  uint64_t fraction = static_cast<uint64_t>(u & 0x7fffffu) << 29;
++  int exp = (u >> 23) & 0xff;
++  if (exp == 0) {
++    while (!((fraction >> 51) & 1)) {
++      fraction = (fraction << 1) & ((1ull << 52) - 1);
++      exp--;
++    }
++    fraction = (fraction << 1) & ((1ull << 52) - 1);
++  }
++  const uint32_t scaled = (exp & 1) == 0 ? 256 + static_cast<uint32_t>((fraction >> 44) & 0xff)
++                                         : 128 + static_cast<uint32_t>((fraction >> 45) & 0x7f);
++  const int result_exp = (380 - exp) >> 1;  // DIV: floor
++  const uint32_t estimate = RecipSqrtEstimate(scaled);
++  return Float((static_cast<uint32_t>(result_exp) & 0xff) << 23 | (estimate & 0xff) << 15);
++}
++
++// FPMin/FPMax: NaNs propagate; min(+0, -0) is -0 and max(+0, -0) is +0 whichever comes first.
++static inline float Min(float a, float b) {
++  uint32_t x = Bits(a), y = Bits(b), r;
++  if (NaNs2(x, y, &r)) {
++    return Float(r);
++  }
++  if (IsZero(x) && IsZero(y)) {
++    return Float(x | y);
++  }
++  return a < b ? a : b;
++}
++static inline float Max(float a, float b) {
++  uint32_t x = Bits(a), y = Bits(b), r;
++  if (NaNs2(x, y, &r)) {
++    return Float(r);
++  }
++  if (IsZero(x) && IsZero(y)) {
++    return Float(x & y);
++  }
++  return a > b ? a : b;
++}
++
++static inline float QuietNaN(float v, float r) {  // FRINT*/FSQRT keep a NaN operand, quietened
++  return IsNaN(Bits(v)) ? Float(Bits(v) | 0x00400000u) : r;
++}
++static inline float Sqrt(float v) {
++  if (IsNaN(Bits(v))) {
++    return QuietNaN(v, v);
++  }
++  if (v < 0.0f) {
++    return Float(kDefaultNaN);
++  }
++  return std::sqrt(v);
++}
++
++// FCVT{N,Z}{S,U}: round (to nearest even or toward zero), saturate, NaN -> 0.
++static inline int32_t ToS32(float v, bool nearest) {
++  if (IsNaN(Bits(v))) {
++    return 0;
++  }
++  const float r = nearest ? __builtin_roundevenf(v) : std::trunc(v);
++  if (r >= 2147483648.0f) {
++    return INT32_MAX;
++  }
++  if (r < -2147483648.0f) {
++    return INT32_MIN;
++  }
++  return static_cast<int32_t>(r);
++}
++static inline uint32_t ToU32(float v, bool nearest) {
++  if (IsNaN(Bits(v))) {
++    return 0;
++  }
++  const float r = nearest ? __builtin_roundevenf(v) : std::trunc(v);
++  if (r >= 4294967296.0f) {
++    return UINT32_MAX;
++  }
++  if (r <= 0.0f) {
++    return 0;
++  }
++  return static_cast<uint32_t>(r);
++}
++
++// FCVT single -> half and half -> single (IEEE, round to nearest even; AHP and FZ16 off).
++static inline uint16_t ToHalf(float v) {
++  const uint32_t u = Bits(v);
++  const uint16_t sign = static_cast<uint16_t>((u >> 16) & 0x8000u);
++  const uint32_t a = u & 0x7fffffffu;
++  if (a > 0x7f800000u) {  // NaN: quiet, the top fraction bits kept
++    return sign | 0x7e00u | static_cast<uint16_t>((a >> 13) & 0x1ffu);
++  }
++  if (a >= 0x477ff000u) {  // rounds to at least 65520: infinity
++    return sign | 0x7c00u;
++  }
++  if (a < 0x38800000u) {  // below 2^-14: a half subnormal (or zero), rounded to nearest even
++    if (a < 0x33000000u) {  // below 2^-25: rounds to zero (2^-25 itself is the tie with zero)
++      return sign;
++    }
++    const uint32_t exp = a >> 23, mant = (a & 0x7fffffu) | 0x800000u;
++    const uint32_t shift = 126 - exp;  // 14..24: value = mant * 2^(exp-150), unit 2^-24
++    uint32_t h = mant >> shift;
++    const uint32_t rem = mant & ((1u << shift) - 1), half = 1u << (shift - 1);
++    if (rem > half || (rem == half && (h & 1))) {
++      h++;
++    }
++    return sign | static_cast<uint16_t>(h);
++  }
++  uint32_t h = ((a >> 13) - (112u << 10));  // rebias 127 -> 15
++  const uint32_t rem = a & 0x1fffu;
++  if (rem > 0x1000u || (rem == 0x1000u && (h & 1))) {
++    h++;
++  }
++  return sign | static_cast<uint16_t>(h);
++}
++static inline float FromHalf(uint16_t h) {
++  const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
++  const uint32_t e = (h >> 10) & 0x1f, m = h & 0x3ffu;
++  if (e == 0x1f) {
++    return Float(sign | 0x7f800000u | (m ? 0x00400000u | (m & 0x1ffu) << 13 : 0));
++  }
++  if (e == 0) {
++    return Float(sign | Bits(static_cast<float>(m) * 0x1p-24f));
++  }
++  return Float(sign | ((e + 112) << 23) | m << 13);
++}
++
++template <typename V, typename Fn>
++static inline V Map1(V v, Fn fn) {
++  V r;
++  for (int i = 0; i < static_cast<int>(sizeof(V) / sizeof(v[0])); i++) {
++    r[i] = fn(v[i]);
++  }
++  return r;
++}
++template <typename V, typename Fn>
++static inline V Map2(V a, V b, Fn fn) {
++  V r;
++  for (int i = 0; i < static_cast<int>(sizeof(V) / sizeof(a[0])); i++) {
++    r[i] = fn(a[i], b[i]);
++  }
++  return r;
++}
++
++
++// ---- vector fast paths: one vector operation when every lane is finite ------------------------
++typedef float lds_f4 __attribute__((ext_vector_type(4)));
++typedef uint32_t lds_u4 __attribute__((ext_vector_type(4)));
++typedef int32_t lds_i4 __attribute__((ext_vector_type(4)));
++static inline lds_u4 B(lds_f4 v) { return __builtin_bit_cast(lds_u4, v); }
++static inline bool AnyNonFinite(lds_f4 v) {  // a NaN or an infinity in a lane
++  return __builtin_reduce_or((B(v) & 0x7f800000u) == 0x7f800000u) != 0;
++}
++static inline bool AnyNaN(lds_f4 v) { return __builtin_reduce_or((B(v) & 0x7fffffffu) > 0x7f800000u) != 0; }
++static inline lds_f4 Select(lds_i4 m, lds_f4 a, lds_f4 b) {
++  const lds_u4 mu = __builtin_bit_cast(lds_u4, m);
++  return __builtin_bit_cast(lds_f4, (mu & B(a)) | (~mu & B(b)));
++}
++// FPMin/FPMax without NaNs: the smaller (larger) value, and of two zeros -0 (+0) whatever their order.
++static inline lds_f4 MinFinite(lds_f4 a, lds_f4 b) {
++  const lds_i4 zeros = ((B(a) | B(b)) & 0x7fffffffu) == 0;
++  return Select(zeros, __builtin_bit_cast(lds_f4, B(a) | B(b)), Select(a < b, a, b));
++}
++static inline lds_f4 MaxFinite(lds_f4 a, lds_f4 b) {
++  const lds_i4 zeros = ((B(a) | B(b)) & 0x7fffffffu) == 0;
++  return Select(zeros, __builtin_bit_cast(lds_f4, B(a) & B(b)), Select(a > b, a, b));
++}
++// RecipEstimate and RecipSqrtEstimate of every 9-bit scaled input, computed once.
++struct EstimateTables {
++  uint8_t recip[256] = {};  // RecipEstimate(256 + i) - 256
++  uint8_t rsqrt[384] = {};  // RecipSqrtEstimate(128 + i) - 256
++  constexpr EstimateTables() {
++    for (uint32_t i = 0; i < 256; i++) recip[i] = static_cast<uint8_t>(RecipEstimate(256 + i) - 256);
++    for (uint32_t i = 0; i < 384; i++) rsqrt[i] = static_cast<uint8_t>(RecipSqrtEstimate(128 + i) - 256);
++  }
++};
++static constexpr EstimateTables kTables;
++static inline const EstimateTables& Tables() { return kTables; }
++// FRECPE of a normal |v| in [2^-126, 2^126): its result is normal, so only the table and the exponent remain.
++static inline float RecipEstimateNormal(uint32_t u) {
++  const uint32_t exp = (u >> 23) & 0xff;
++  return Float((u & 0x80000000u) | (253 - exp) << 23 | uint32_t{Tables().recip[(u >> 15) & 0xff]} << 15);
++}
++// FRSQRTE of a positive normal v.
++static inline float RSqrtEstimateNormal(uint32_t u) {
++  const uint32_t exp = (u >> 23) & 0xff;
++  const uint32_t scaled = (exp & 1) == 0 ? 128 + ((u >> 15) & 0xff) : (u >> 16) & 0x7f;
++  return Float(((380 - exp) >> 1) << 23 | uint32_t{Tables().rsqrt[scaled]} << 15);
++}
++}  // namespace lds_a64
++
++// ---- floating point -------------------------------------------------------------------------
++LDS_NEON float32x4_t vminq_f32(float32x4_t a, float32x4_t b) {
++  if (lds_a64::AnyNaN(a) || lds_a64::AnyNaN(b)) return lds_a64::Map2(a, b, lds_a64::Min);
++  return lds_a64::MinFinite(a, b);
++}
++LDS_NEON float32x4_t vmaxq_f32(float32x4_t a, float32x4_t b) {
++  if (lds_a64::AnyNaN(a) || lds_a64::AnyNaN(b)) return lds_a64::Map2(a, b, lds_a64::Max);
++  return lds_a64::MaxFinite(a, b);
++}
++LDS_NEON float32x4_t vabsq_f32(float32x4_t a) {
++  return __builtin_bit_cast(float32x4_t, __builtin_bit_cast(uint32x4_t, a) & 0x7fffffffu);
++}
++LDS_NEON float32x4_t vrecpeq_f32(float32x4_t a) {
++  const uint32x4_t mag = lds_a64::B(a) & 0x7fffffffu;  // normal, with a normal result: [2^-126, 2^126)
++  if (__builtin_reduce_or(mag < 0x00800000u || mag >= 0x7e800000u)) return lds_a64::Map1(a, lds_a64::RecipEstimateF32);
++  float32x4_t r;
++  for (int i = 0; i < 4; i++) r[i] = lds_a64::RecipEstimateNormal(lds_a64::B(a)[i]);
++  return r;
++}
++LDS_NEON float32x4_t vrsqrteq_f32(float32x4_t a) {
++  const uint32x4_t u = lds_a64::B(a);  // positive and normal
++  if (__builtin_reduce_or(u < 0x00800000u || u >= 0x7f800000u)) return lds_a64::Map1(a, lds_a64::RSqrtEstimateF32);
++  float32x4_t r;
++  for (int i = 0; i < 4; i++) r[i] = lds_a64::RSqrtEstimateNormal(u[i]);
++  return r;
++}
++LDS_NEON float32x4_t vrecpsq_f32(float32x4_t a, float32x4_t b) {
++  if (lds_a64::AnyNonFinite(a) || lds_a64::AnyNonFinite(b))
++    return lds_a64::Map2(a, b, [](float x, float y) { return lds_a64::StepFused(x, y, false); });
++  return __builtin_elementwise_fma(-a, b, (float32x4_t)2.0f);
++}
++LDS_NEON float32x4_t vrsqrtsq_f32(float32x4_t a, float32x4_t b) {
++  const float32x4_t r = __builtin_elementwise_fma(-a, b, (float32x4_t)3.0f);
++  if (lds_a64::AnyNonFinite(a) || lds_a64::AnyNonFinite(b) || lds_a64::AnyNonFinite(r))  // overflow: halve first
++    return lds_a64::Map2(a, b, [](float x, float y) { return lds_a64::StepFused(x, y, true); });
++  return r * 0.5f;  // exact: a nonzero 3 - a*b of finite floats is at least 2^-45 in magnitude
++}
++// clang lowers vfmaq_f32(a, b, c) to FMLA Vd=a, Vn=c, Vm=b and vfmsq_f32 to FMLS, which negates Vn
++// (c): that order only decides which NaN comes out when both factors are NaN, and a NaN's sign.
++LDS_NEON float32x4_t vfmaq_f32(float32x4_t a, float32x4_t b, float32x4_t c) {
++  if (!lds_a64::AnyNonFinite(a) && !lds_a64::AnyNonFinite(b) && !lds_a64::AnyNonFinite(c))
++    return __builtin_elementwise_fma(c, b, a);  // IEEE fusedMultiplyAdd: FMLA's value, zeros and overflow
++  float32x4_t r;
++  for (int i = 0; i < 4; i++) r[i] = lds_a64::MulAdd(a[i], c[i], b[i]);
++  return r;
++}
++LDS_NEON float32x4_t vfmsq_f32(float32x4_t a, float32x4_t b, float32x4_t c) {
++  if (!lds_a64::AnyNonFinite(a) && !lds_a64::AnyNonFinite(b) && !lds_a64::AnyNonFinite(c))
++    return __builtin_elementwise_fma(-c, b, a);
++  float32x4_t r;
++  for (int i = 0; i < 4; i++) r[i] = lds_a64::MulAdd(a[i], lds_a64::Float(lds_a64::Bits(c[i]) ^ 0x80000000u), b[i]);
++  return r;
++}
++LDS_NEON float32x4_t vrndmq_f32(float32x4_t a) {
++  if (lds_a64::AnyNaN(a)) return lds_a64::Map1(a, [](float v) { return lds_a64::QuietNaN(v, std::floor(v)); });
++  return __builtin_elementwise_floor(a);
++}
++LDS_NEON float32x4_t vrndpq_f32(float32x4_t a) {
++  if (lds_a64::AnyNaN(a)) return lds_a64::Map1(a, [](float v) { return lds_a64::QuietNaN(v, std::ceil(v)); });
++  return __builtin_elementwise_ceil(a);
++}
++LDS_NEON float vrndns_f32(float a) { return lds_a64::QuietNaN(a, __builtin_roundevenf(a)); }
++LDS_NEON float32x4_t vsqrtq_f32(float32x4_t a) {
++  if (lds_a64::AnyNaN(a) || __builtin_reduce_or(a < 0.0f)) return lds_a64::Map1(a, lds_a64::Sqrt);
++  return __builtin_elementwise_sqrt(a);
++}
++LDS_NEON float32x4_t vbslq_f32(uint32x4_t m, float32x4_t a, float32x4_t b) {
++  return __builtin_bit_cast(float32x4_t, (m & __builtin_bit_cast(uint32x4_t, a)) |
++                                             (~m & __builtin_bit_cast(uint32x4_t, b)));
++}
++
++// ---- conversions ----------------------------------------------------------------------------
++LDS_NEON int32x4_t vcvtnq_s32_f32(float32x4_t a) {
++  if (!__builtin_reduce_or((lds_a64::B(a) & 0x7fffffffu) >= 0x4f000000u))  // |a| < 2^31, no NaN
++    return __builtin_convertvector(__builtin_elementwise_roundeven(a), int32x4_t);
++  int32x4_t r;
++  for (int i = 0; i < 4; i++) r[i] = lds_a64::ToS32(a[i], true);
++  return r;
++}
++LDS_NEON uint32x4_t vcvtnq_u32_f32(float32x4_t a) {
++  if (!__builtin_reduce_or(lds_a64::B(a) >= 0x4f000000u))  // +0 <= a < 2^31 (sign bit clear, no NaN)
++    return __builtin_convertvector(__builtin_convertvector(__builtin_elementwise_roundeven(a), int32x4_t), uint32x4_t);
++  uint32x4_t r;
++  for (int i = 0; i < 4; i++) r[i] = lds_a64::ToU32(a[i], true);
++  return r;
++}
++LDS_NEON int32x4_t vcvtq_s32_f32(float32x4_t a) {
++  if (!__builtin_reduce_or((lds_a64::B(a) & 0x7fffffffu) >= 0x4f000000u)) return __builtin_convertvector(a, int32x4_t);
++  int32x4_t r;
++  for (int i = 0; i < 4; i++) r[i] = lds_a64::ToS32(a[i], false);
++  return r;
++}
++LDS_NEON uint32x4_t vcvtq_u32_f32(float32x4_t a) {
++  if (!__builtin_reduce_or(lds_a64::B(a) >= 0x4f000000u))
++    return __builtin_convertvector(__builtin_convertvector(a, int32x4_t), uint32x4_t);
++  uint32x4_t r;
++  for (int i = 0; i < 4; i++) r[i] = lds_a64::ToU32(a[i], false);
++  return r;
++}
++LDS_NEON float32x4_t vcvtq_f32_s32(int32x4_t a) { return __builtin_convertvector(a, float32x4_t); }
++LDS_NEON float32x4_t vcvtq_f32_u32(uint32x4_t a) { return __builtin_convertvector(a, float32x4_t); }
++LDS_NEON float16x4_t vcvt_f16_f32(float32x4_t a) {
++  float16x4_t r;
++  for (int i = 0; i < 4; i++) r[i] = lds_a64::ToHalf(a[i]);
++  return r;
++}
++LDS_NEON float32x4_t vcvt_f32_f16(float16x4_t a) {
++  float32x4_t r;
++  for (int i = 0; i < 4; i++) r[i] = lds_a64::FromHalf(a[i]);
++  return r;
++}
++
++// ---- integer --------------------------------------------------------------------------------
++LDS_NEON int32x4_t vminq_s32(int32x4_t a, int32x4_t b) { return a < b ? a : b; }
++LDS_NEON int32x4_t vmaxq_s32(int32x4_t a, int32x4_t b) { return a > b ? a : b; }
++LDS_NEON uint32x4_t vminq_u32(uint32x4_t a, uint32x4_t b) { return a < b ? a : b; }
++LDS_NEON uint32x4_t vmaxq_u32(uint32x4_t a, uint32x4_t b) { return a > b ? a : b; }
++LDS_NEON uint16x8_t vminq_u16(uint16x8_t a, uint16x8_t b) { return a < b ? a : b; }
++LDS_NEON uint16x8_t vmaxq_u16(uint16x8_t a, uint16x8_t b) { return a > b ? a : b; }
++LDS_NEON int32x4_t vabsq_s32(int32x4_t a) {  // wraps: INT32_MIN stays
++  const uint32x4_t u = __builtin_bit_cast(uint32x4_t, a);
++  return __builtin_bit_cast(int32x4_t, a < 0 ? 0u - u : u);
++}
++LDS_NEON int32x4_t vbslq_s32(uint32x4_t m, int32x4_t a, int32x4_t b) {
++  return __builtin_bit_cast(int32x4_t, (m & __builtin_bit_cast(uint32x4_t, a)) |
++                                           (~m & __builtin_bit_cast(uint32x4_t, b)));
++}
++LDS_NEON uint32_t vminvq_u32(uint32x4_t a) {
++  uint32_t r = a[0];
++  for (int i = 1; i < 4; i++) r = a[i] < r ? a[i] : r;
++  return r;
++}
++LDS_NEON uint32_t vmaxvq_u32(uint32x4_t a) {
++  uint32_t r = a[0];
++  for (int i = 1; i < 4; i++) r = a[i] > r ? a[i] : r;
++  return r;
++}
++LDS_NEON int16x8_t vqrdmulhq_s16(int16x8_t a, int16x8_t b) {  // SQRDMULH
++  int16x8_t r;
++  for (int i = 0; i < 8; i++) {
++    const int64_t p = (2 * static_cast<int64_t>(a[i]) * b[i] + (1 << 15)) >> 16;
++    r[i] = static_cast<int16_t>(p > INT16_MAX ? INT16_MAX : p);
++  }
++  return r;
++}
++#define vrshrq_n_u16(a, n) \
++  (__builtin_convertvector((__builtin_convertvector((a), uint32x4_t_x8) + (1u << ((n) - 1))) >> (n), uint16x8_t))
++#define vrsraq_n_u16(acc, a, n) ((uint16x8_t)((acc) + vrshrq_n_u16((a), (n))))
++typedef uint32_t uint32x4_t_x8 __attribute__((ext_vector_type(8)));  // 8 lanes widened
++LDS_NEON uint8x8_t vraddhn_u16(uint16x8_t a, uint16x8_t b) {  // RADDHN: the 16-bit sum wraps
++  return __builtin_convertvector((uint16x8_t)(a + b + 128) >> 8, uint8x8_t);
++}
++LDS_NEON uint8x8_t vqadd_u8(uint8x8_t a, uint8x8_t b) {
++  const uint16x8_t s = __builtin_convertvector(a, uint16x8_t) + __builtin_convertvector(b, uint16x8_t);
++  return __builtin_convertvector(s > 255 ? (uint16x8_t)255 : s, uint8x8_t);
++}
++LDS_NEON uint16x8_t vmull_u8(uint8x8_t a, uint8x8_t b) {
++  return __builtin_convertvector(a, uint16x8_t) * __builtin_convertvector(b, uint16x8_t);
++}
++LDS_NEON uint8x8_t vmvn_u8(uint8x8_t a) { return ~a; }
++LDS_NEON uint8x8_t vtbl1_u8(uint8x8_t t, uint8x8_t idx) {
++  uint8x8_t r;
++  for (int i = 0; i < 8; i++) r[i] = idx[i] < 8 ? t[idx[i]] : 0;
++  return r;
++}
++LDS_NEON uint16x8_t vmovl_u8(uint8x8_t a) { return __builtin_convertvector(a, uint16x8_t); }
++LDS_NEON uint32x4_t vmovl_u16(uint16x4_t a) { return __builtin_convertvector(a, uint32x4_t); }
++LDS_NEON uint16x8_t vaddw_u8(uint16x8_t a, uint8x8_t b) { return a + __builtin_convertvector(b, uint16x8_t); }
++LDS_NEON uint16x8_t vsubw_u8(uint16x8_t a, uint8x8_t b) { return a - __builtin_convertvector(b, uint16x8_t); }
++#define vshrn_n_u16(a, n) (__builtin_convertvector((uint16x8_t)(a) >> (n), uint8x8_t))
++#define vshr_n_u16(a, n) ((uint16x4_t)(a) >> (n))
++LDS_NEON uint8x8_t vqmovn_u16(uint16x8_t a) { return __builtin_convertvector(a > 255 ? (uint16x8_t)255 : a, uint8x8_t); }
++LDS_NEON uint16x4_t vqmovn_u32(uint32x4_t a) {
++  return __builtin_convertvector(a > 65535u ? (uint32x4_t)65535u : a, uint16x4_t);
++}
++LDS_NEON uint16x4_t vmla_u16(uint16x4_t a, uint16x4_t b, uint16x4_t c) { return a + b * c; }
++LDS_NEON uint16x4_t vmul_u16(uint16x4_t a, uint16x4_t b) { return a * b; }
++LDS_NEON uint16x4_t vsub_u16(uint16x4_t a, uint16x4_t b) { return a - b; }
++LDS_NEON uint8x8_t vsub_u8(uint8x8_t a, uint8x8_t b) { return a - b; }
++
++// ---- lanes, splats, loads and stores --------------------------------------------------------
++LDS_NEON uint8x8_t vdup_n_u8(uint8_t v) { return (uint8x8_t)v; }
++LDS_NEON uint8x8_t vmov_n_u8(uint8_t v) { return (uint8x8_t)v; }
++LDS_NEON uint8x16_t vdupq_n_u8(uint8_t v) { return (uint8x16_t)v; }
++LDS_NEON uint16x4_t vdup_n_u16(uint16_t v) { return (uint16x4_t)v; }
++LDS_NEON uint16x4_t vmov_n_u16(uint16_t v) { return (uint16x4_t)v; }
++LDS_NEON uint16x8_t vdupq_n_u16(uint16_t v) { return (uint16x8_t)v; }
++LDS_NEON uint32x2_t vdup_n_u32(uint32_t v) { return (uint32x2_t)v; }
++LDS_NEON uint8x8_t vcreate_u8(uint64_t v) { return __builtin_bit_cast(uint8x8_t, v); }
++LDS_NEON uint16x4_t vcreate_u16(uint64_t v) { return __builtin_bit_cast(uint16x4_t, v); }
++LDS_NEON uint32x2_t vreinterpret_u32_u8(uint8x8_t v) { return __builtin_bit_cast(uint32x2_t, v); }
++LDS_NEON uint8x8_t vreinterpret_u8_u32(uint32x2_t v) { return __builtin_bit_cast(uint8x8_t, v); }
++LDS_NEON uint8x8_t vget_low_u8(uint8x16_t v) { return v.lo; }
++LDS_NEON uint8x8_t vget_high_u8(uint8x16_t v) { return v.hi; }
++LDS_NEON uint16x4_t vget_low_u16(uint16x8_t v) { return v.lo; }
++LDS_NEON uint16x4_t vget_high_u16(uint16x8_t v) { return v.hi; }
++LDS_NEON uint8x16_t vcombine_u8(uint8x8_t lo, uint8x8_t hi) {
++  return __builtin_shufflevector(lo, hi, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
++}
++LDS_NEON uint16x8_t vcombine_u16(uint16x4_t lo, uint16x4_t hi) {
++  return __builtin_shufflevector(lo, hi, 0, 1, 2, 3, 4, 5, 6, 7);
++}
++#define vset_lane_u32(v, vec, lane) \
++  ([](uint32_t x, uint32x2_t w) { w[(lane)] = x; return w; }((v), (vec)))
++#define vst1_lane_u32(ptr, vec, lane) \
++  do { const uint32_t lds_lane_ = (vec)[(lane)]; std::memcpy((ptr), &lds_lane_, 4); } while (0)
++
++template <typename V, int K, typename T>
++inline void LdsLoadInterleaved(const T* p, V* out) {
++  constexpr int n = sizeof(V) / sizeof(T);
++  for (int i = 0; i < n; i++) {
++    for (int k = 0; k < K; k++) out[k][i] = p[i * K + k];
++  }
++}
++template <typename V, int K, typename T>
++inline void LdsStoreInterleaved(T* p, const V* in) {
++  constexpr int n = sizeof(V) / sizeof(T);
++  for (int i = 0; i < n; i++) {
++    for (int k = 0; k < K; k++) p[i * K + k] = in[k][i];
++  }
++}
++LDS_NEON uint8x8_t vld1_u8(const uint8_t* p) { uint8x8_t v; std::memcpy(&v, p, 8); return v; }
++LDS_NEON uint8x16_t vld1q_u8(const uint8_t* p) { uint8x16_t v; std::memcpy(&v, p, 16); return v; }
++LDS_NEON void vst1_u8(uint8_t* p, uint8x8_t v) { std::memcpy(p, &v, 8); }
++#define LDS_LD(name, S, V, K, T) \
++  LDS_NEON S name(const T* p) { S s; LdsLoadInterleaved<V, K, T>(p, s.val); return s; }
++#define LDS_ST(name, S, V, K, T) \
++  LDS_NEON void name(T* p, S s) { LdsStoreInterleaved<V, K, T>(p, s.val); }
++LDS_LD(vld2_u8, uint8x8x2_t, uint8x8_t, 2, uint8_t)
++LDS_LD(vld3_u8, uint8x8x3_t, uint8x8_t, 3, uint8_t)
++LDS_LD(vld4_u8, uint8x8x4_t, uint8x8_t, 4, uint8_t)
++LDS_LD(vld2q_u8, uint8x16x2_t, uint8x16_t, 2, uint8_t)
++LDS_LD(vld3q_u8, uint8x16x3_t, uint8x16_t, 3, uint8_t)
++LDS_LD(vld4q_u8, uint8x16x4_t, uint8x16_t, 4, uint8_t)
++LDS_LD(vld2_u16, uint16x4x2_t, uint16x4_t, 2, uint16_t)
++LDS_LD(vld4_u16, uint16x4x4_t, uint16x4_t, 4, uint16_t)
++LDS_LD(vld4q_f32, float32x4x4_t, float32x4_t, 4, float)
++LDS_ST(vst2_u8, uint8x8x2_t, uint8x8_t, 2, uint8_t)
++LDS_ST(vst4_u8, uint8x8x4_t, uint8x8_t, 4, uint8_t)
++LDS_ST(vst4q_u8, uint8x16x4_t, uint8x16_t, 4, uint8_t)
++LDS_ST(vst2_u16, uint16x4x2_t, uint16x4_t, 2, uint16_t)
++LDS_ST(vst4_u16, uint16x4x4_t, uint16x4_t, 4, uint16_t)
++LDS_ST(vst4q_f32, float32x4x4_t, float32x4_t, 4, float)
++#undef LDS_LD
++#undef LDS_ST
++
++#endif  // LDS_A64_ARM_NEON_H_

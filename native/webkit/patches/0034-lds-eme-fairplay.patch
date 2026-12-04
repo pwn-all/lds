@@ -1,0 +1,257 @@
+Subject: [PATCH] LDS: eme fairplay
+
+--- a/Source/WebCore/platform/SourcesGStreamer.txt
++++ b/Source/WebCore/platform/SourcesGStreamer.txt
+@@ -86,6 +86,7 @@
+ platform/graphics/gstreamer/eme/CDMProxyThunder.cpp
+ platform/graphics/gstreamer/eme/CDMThunder.cpp
+ platform/graphics/gstreamer/eme/GStreamerEMEUtilities.cpp
++platform/graphics/gstreamer/eme/LDSCDMFairPlay.cpp @no-unify
+ platform/graphics/gstreamer/eme/WebKitCommonEncryptionDecryptorGStreamer.cpp
+ platform/graphics/gstreamer/eme/WebKitThunderDecryptorGStreamer.cpp
+ platform/graphics/gstreamer/eme/WebKitThunderParser.cpp
+--- a/Source/WebCore/platform/graphics/gstreamer/eme/CDMFactoryGStreamer.cpp
++++ b/Source/WebCore/platform/graphics/gstreamer/eme/CDMFactoryGStreamer.cpp
+@@ -32,6 +32,7 @@
+ #if ENABLE(ENCRYPTED_MEDIA)
+ 
+ #include "CDMProxy.h"
++#include "LDSCDMFairPlay.h"
+ 
+ #if ENABLE(THUNDER)
+ #include "CDMThunder.h"
+@@ -41,10 +42,11 @@
+ 
+ void CDMFactory::platformRegisterFactories(Vector<WeakRef<CDMFactory>>& factories)
+ {
++    // LDS device-lab: Safari's FairPlay Streaming key system, only with LDS_EME=fairplay (LDSCDMFairPlay.cpp).
++    if (auto* ldsFairPlay = ldsCDMFactoryFairPlay())
++        factories.append(*ldsFairPlay);
+ #if ENABLE(THUNDER)
+     factories.append(CDMFactoryThunder::singleton());
+-#else
+-    UNUSED_PARAM(factories);
+ #endif
+ }
+ 
+--- /dev/null
++++ b/Source/WebCore/platform/graphics/gstreamer/eme/LDSCDMFairPlay.cpp
+@@ -0,0 +1,195 @@
++/*
++ * LDS device-lab: Safari's FairPlay Streaming key system on WebKitGTK (see LDSCDMFairPlay.h).
++ *
++ * The access answers are WebKit's own CDMPrivateFairPlayStreaming (platform/graphics/avfoundation, the Cocoa ports):
++ * the key systems "com.apple.fps" and "com.apple.fps.*", the init data types sinf, skd and cenc, the empty robustness
++ * only, no distinctive identifier, optional persistent state, temporary and persistent-license sessions. A media
++ * capability is supported when this engine answers its content type (GStreamerRegistryScanner, which LDS_MEDIA_TYPES
++ * limits to the device's types), as AVFoundation's playability check does on the device. Sessions fail: generateRequest
++ * and update reject, there is no FairPlay decryption here.
++ */
++
++#include "config.h"
++#include "LDSCDMFairPlay.h"
++
++#if ENABLE(ENCRYPTED_MEDIA) && USE(GSTREAMER)
++
++#include "CDMFactory.h"
++#include "CDMKeySystemConfiguration.h"
++#include "CDMPrivate.h"
++#include "CDMProxy.h"
++#include "CDMRestrictions.h"
++#include "CDMSessionType.h"
++#include "ContentType.h"
++#include "GStreamerRegistryScanner.h"
++#include "SharedBuffer.h"
++#include <algorithm>
++#include <ranges>
++#include <wtf/NeverDestroyed.h>
++#include <wtf/TZoneMallocInlines.h>
++
++namespace WebCore {
++
++static bool ldsFairPlayEnabled()
++{
++    static const bool enabled = [] {
++        const char* value = getenv("LDS_EME");
++        return value && StringView::fromLatin1(value) == "fairplay"_s;
++    }();
++    return enabled;
++}
++
++static bool isFairPlayInitDataType(const String& initDataType)
++{
++    return initDataType == "sinf"_s || initDataType == "skd"_s || initDataType == "cenc"_s;
++}
++
++static bool supportsMediaCapability(const CDMMediaCapability& capability)
++{
++    auto& scanner = GStreamerRegistryScanner::singleton();
++    return scanner.isContentTypeSupported(GStreamerRegistryScanner::Configuration::Decoding, ContentType(capability.contentType), { }) != MediaPlayerEnums::SupportsType::IsNotSupported;
++}
++
++class LDSCDMInstanceFairPlay;
++
++class LDSCDMInstanceSessionFairPlay final : public CDMInstanceSessionProxy {
++public:
++    explicit LDSCDMInstanceSessionFairPlay(CDMInstanceProxy& parent)
++        : CDMInstanceSessionProxy(parent) { }
++
++    void requestLicense(LicenseType, KeyGroupingStrategy, const String&, Ref<SharedBuffer>&&, LicenseCallback&& callback) final
++    {
++        callback(SharedBuffer::create(), emptyString(), false, SuccessValue::Failed);
++    }
++    void updateLicense(const String&, LicenseType, Ref<SharedBuffer>&&, LicenseUpdateCallback&& callback) final
++    {
++        callback(false, std::nullopt, std::nullopt, std::nullopt, SuccessValue::Failed);
++    }
++    void loadSession(LicenseType, const String&, const String&, LoadSessionCallback&& callback) final
++    {
++        callback(std::nullopt, std::nullopt, std::nullopt, SuccessValue::Failed, SessionLoadFailure::Other);
++    }
++    void closeSession(const String&, CloseSessionCallback&& callback) final { callback(); }
++    void removeSessionData(const String&, LicenseType, RemoveSessionDataCallback&& callback) final
++    {
++        callback({ }, nullptr, SuccessValue::Failed);
++    }
++    void storeRecordOfKeyUsage(const String&) final { }
++};
++
++class LDSCDMInstanceFairPlay final : public CDMInstanceProxy {
++    WTF_MAKE_TZONE_ALLOCATED(LDSCDMInstanceFairPlay);
++    WTF_OVERRIDE_DELETE_FOR_CHECKED_PTR(LDSCDMInstanceFairPlay);
++public:
++    LDSCDMInstanceFairPlay()
++        : CDMInstanceProxy("com.apple.fps"_s) { }
++
++    ImplementationType implementationType() const final { return ImplementationType::FairPlayStreaming; }
++    void initializeWithConfiguration(const CDMKeySystemConfiguration&, AllowDistinctiveIdentifiers, AllowPersistentState, SuccessCallback&& callback) final
++    {
++        callback(SuccessValue::Succeeded);
++    }
++    void setServerCertificate(Ref<SharedBuffer>&&, SuccessCallback&& callback) final { callback(SuccessValue::Succeeded); }
++    void setStorageDirectory(const String&) final { }
++    const String& keySystem() const final
++    {
++        static NeverDestroyed<String> keySystem { "com.apple.fps"_s };
++        return keySystem;
++    }
++    RefPtr<CDMInstanceSession> createSession() final { return adoptRef(new LDSCDMInstanceSessionFairPlay(*this)); }
++};
++
++WTF_MAKE_TZONE_ALLOCATED_IMPL(LDSCDMInstanceFairPlay);
++
++class LDSCDMPrivateFairPlay final : public CDMPrivate {
++    WTF_MAKE_TZONE_ALLOCATED(LDSCDMPrivateFairPlay);
++    WTF_OVERRIDE_DELETE_FOR_CHECKED_PTR(LDSCDMPrivateFairPlay);
++public:
++    LDSCDMPrivateFairPlay() = default;
++
++    Vector<String> supportedInitDataTypes() const final { return { "sinf"_s, "skd"_s, "cenc"_s }; }
++
++    bool supportsConfiguration(const CDMKeySystemConfiguration& configuration) const final
++    {
++        if (std::ranges::none_of(configuration.initDataTypes, [](auto& type) { return isFairPlayInitDataType(type); }))
++            return false;
++        if (configuration.distinctiveIdentifier == CDMRequirement::Required)
++            return false;
++        if (!configuration.audioCapabilities.isEmpty() && std::ranges::none_of(configuration.audioCapabilities, supportsMediaCapability))
++            return false;
++        if (!configuration.videoCapabilities.isEmpty() && std::ranges::none_of(configuration.videoCapabilities, supportsMediaCapability))
++            return false;
++        return true;
++    }
++
++    bool supportsConfigurationWithRestrictions(const CDMKeySystemConfiguration& configuration, const CDMRestrictions& restrictions) const final
++    {
++        if (restrictions.persistentStateDenied && !configuration.sessionTypes.isEmpty() && !configuration.sessionTypes.contains(CDMSessionType::Temporary))
++            return false;
++        if (restrictions.persistentStateDenied && configuration.persistentState == CDMRequirement::Required)
++            return false;
++        if (std::ranges::all_of(configuration.sessionTypes, [&](auto& sessionType) { return restrictions.deniedSessionTypes.contains(sessionType); }))
++            return false;
++        return supportsConfiguration(configuration);
++    }
++
++    bool supportsSessionTypeWithConfiguration(const CDMSessionType& sessionType, const CDMKeySystemConfiguration& configuration) const final
++    {
++        if (sessionType == CDMSessionType::Temporary) {
++            if (configuration.persistentState == CDMRequirement::Required)
++                return false;
++        } else if (configuration.persistentState == CDMRequirement::NotAllowed)
++            return false;
++        return supportsConfiguration(configuration);
++    }
++
++    Vector<String> supportedRobustnesses() const final { return { emptyString() }; }
++    CDMRequirement distinctiveIdentifiersRequirement(const CDMKeySystemConfiguration&, const CDMRestrictions&) const final { return CDMRequirement::NotAllowed; }
++    CDMRequirement persistentStateRequirement(const CDMKeySystemConfiguration&, const CDMRestrictions&) const final { return CDMRequirement::Optional; }
++    bool distinctiveIdentifiersAreUniquePerOriginAndClearable(const CDMKeySystemConfiguration&) const final { return true; }
++    RefPtr<CDMInstance> createInstance() final { return adoptRef(new LDSCDMInstanceFairPlay); }
++    void loadAndInitialize() final { }
++    bool supportsServerCertificates() const final { return true; }
++    bool supportsSessions() const final { return true; }
++    bool supportsInitData(const String& initDataType, const SharedBuffer&) const final { return isFairPlayInitDataType(initDataType); }
++    RefPtr<SharedBuffer> sanitizeResponse(const SharedBuffer& response) const final { return response.makeContiguous(); }
++    std::optional<String> sanitizeSessionId(const String& sessionId) const final { return sessionId; }
++};
++
++WTF_MAKE_TZONE_ALLOCATED_IMPL(LDSCDMPrivateFairPlay);
++
++class LDSCDMFactoryFairPlay final : public CDMFactory {
++    WTF_MAKE_TZONE_ALLOCATED(LDSCDMFactoryFairPlay);
++public:
++    LDSCDMFactoryFairPlay() = default;
++
++    // Do nothing since this is a singleton object.
++    void ref() const final { }
++    void deref() const final { }
++
++    std::unique_ptr<CDMPrivate> createCDM(const String& keySystem, const String&, const CDMPrivateClient&) final
++    {
++        if (!supportsKeySystem(keySystem))
++            return nullptr;
++        return makeUnique<LDSCDMPrivateFairPlay>();
++    }
++
++    bool supportsKeySystem(const String& keySystem) final
++    {
++        return keySystem == "com.apple.fps"_s || keySystem.startsWith("com.apple.fps."_s);
++    }
++};
++
++WTF_MAKE_TZONE_ALLOCATED_IMPL(LDSCDMFactoryFairPlay);
++
++CDMFactory* ldsCDMFactoryFairPlay()
++{
++    if (!ldsFairPlayEnabled())
++        return nullptr;
++    static NeverDestroyed<LDSCDMFactoryFairPlay> factory;
++    return &factory.get();
++}
++
++} // namespace WebCore
++
++#endif // ENABLE(ENCRYPTED_MEDIA) && USE(GSTREAMER)
+--- /dev/null
++++ b/Source/WebCore/platform/graphics/gstreamer/eme/LDSCDMFairPlay.h
+@@ -0,0 +1,20 @@
++/*
++ * LDS device-lab: Safari's FairPlay Streaming key system ("com.apple.fps") on WebKitGTK, answered as Safari answers
++ * requestMediaKeySystemAccess (WebKit's CDMPrivateFairPlayStreaming), with sessions that fail: there is no FairPlay
++ * decryption off Apple hardware. Only with LDS_EME=fairplay; otherwise no factory is registered (stock).
++ */
++
++#pragma once
++
++#if ENABLE(ENCRYPTED_MEDIA)
++
++namespace WebCore {
++
++class CDMFactory;
++
++// The factory to register, or nullptr when LDS_EME is not "fairplay".
++CDMFactory* ldsCDMFactoryFairPlay();
++
++} // namespace WebCore
++
++#endif // ENABLE(ENCRYPTED_MEDIA)

@@ -1,0 +1,1561 @@
+Subject: [PATCH] LDS: coretext text
+
+LDS-Features: coretext_text
+--- a/Source/WebCore/platform/graphics/ComplexTextController.cpp
++++ b/Source/WebCore/platform/graphics/ComplexTextController.cpp
+@@ -41,6 +41,9 @@
+ #include <wtf/text/CharacterProperties.h>
+ #include <wtf/text/TextBreakIterator.h>
+ #include <wtf/unicode/CharacterNames.h>
++#if USE(SKIA)
++#include "LDSCoreText.h" // LDS (0084)
++#endif
+ 
+ #if PLATFORM(IOS_FAMILY)
+ #include <CoreText/CoreText.h>
+@@ -706,6 +709,13 @@
+     bool runForbidsRightExpansion = m_run->expansionBehavior().right == ExpansionBehavior::Behavior::Forbid;
+ 
+     TextSpacing::CharacterClass previousCharacterClass = m_textSpacingState.lastCharacterClassFromPreviousRun;
++#if USE(SKIA)
++    // LDS (0084): Safari measures simple text (Latin, CJK, emoji: FontCascade::codePath) with WidthIterator, which
++    // places the glyph boxes along the whole text; here each font run's started at 0, so an emoji's box past the end
++    // after other text was lost ('a' and U+1F603 at 5 px: Safari's actualBoundingBoxRight 9.109, here 8.781)
++    bool ldsAlongText = LDSCoreText::enabled() && m_fontCascade->codePath(m_run.get()) == FontCascade::CodePath::Simple;
++    FloatPoint ldsTextOrigin;
++#endif
+     // We are iterating in glyph order, not string order. Compare this to WidthIterator::advanceInternal()
+     for (size_t runIndex = 0; runIndex < runCount; ++runIndex) {
+         Ref complexTextRun = *m_complexTextRuns[runIndex];
+@@ -722,6 +732,10 @@
+         float spaceWidth = font->spaceWidth(Font::SyntheticBoldInclusion::Exclude);
+         auto charactersSpan = complexTextRun->characters();
+         FloatPoint glyphOrigin;
++#if USE(SKIA)
++        if (ldsAlongText)
++            glyphOrigin = ldsTextOrigin;
++#endif
+         unsigned previousCharacterIndex = m_run->ltr() ? std::numeric_limits<unsigned>::min() : std::numeric_limits<unsigned>::max();
+         bool isMonotonic = true;
+ 
+@@ -901,6 +915,9 @@
+         }
+         if (!isMonotonic)
+             complexTextRun->setIsNonMonotonic();
++#if USE(SKIA)
++        ldsTextOrigin = glyphOrigin;
++#endif
+     }
+ }
+ 
+--- a/Source/WebCore/platform/graphics/FontDescription.cpp
++++ b/Source/WebCore/platform/graphics/FontDescription.cpp
+@@ -33,6 +33,9 @@
+ 
+ #include "FontCascadeDescription.h"
+ #include "LocaleToScriptMapping.h"
++#if USE(SKIA)
++#include "LDSCoreText.h"
++#endif
+ #include <wtf/Language.h>
+ 
+ namespace WebCore {
+@@ -113,8 +116,25 @@
+ }
+ 
+ #if !PLATFORM(COCOA)
+-AtomString FontDescription::platformResolveGenericFamily(UScriptCode, const AtomString&, const AtomString&)
++AtomString FontDescription::platformResolveGenericFamily(UScriptCode script, const AtomString& locale, const AtomString& familyName)
+ {
++#if USE(SKIA)
++    // LDS (0084): with LDS_CORETEXT=mac a page's language picks Safari's generic family (CoreText's CSS family for the
++    // language, FontDescriptionCocoa.cpp): monospace is Menlo under lang="en" (Courier without a language)
++    if (script != USCRIPT_COMMON && LDSCoreText::enabled()) {
++        int index = familyName == serifFamily ? 0 : familyName == sansSerifFamily ? 1 : familyName == cursiveFamily ? 2
++            : familyName == fantasyFamily ? 3 : familyName == monospaceFamily ? 4 : -1;
++        if (index >= 0) {
++            auto name = LDSCoreText::cssFamily(StringView(locale).utf8().data(), index);
++            if (!name.empty())
++                return AtomString::fromUTF8(std::span<const char>(name.data(), name.size()));
++        }
++    }
++#else
++    UNUSED_PARAM(script);
++    UNUSED_PARAM(locale);
++    UNUSED_PARAM(familyName);
++#endif
+     return nullAtom();
+ }
+ #endif
+--- a/Source/WebCore/platform/graphics/skia/ComplexTextControllerSkia.cpp
++++ b/Source/WebCore/platform/graphics/skia/ComplexTextControllerSkia.cpp
+@@ -26,9 +26,11 @@
+ #include "ComplexTextController.h"
+ 
+ #include "FontCascadeInlines.h"
++#include "FontInlines.h"
+ #include "FontFeatureValues.h"
+ #include "FontTaggedSettings.h"
+ #include "HbUniquePtr.h"
++#include "LDSCoreText.h"
+ #include "SurrogatePairAwareTextIterator.h"
+ #include "TextFlags.h"
+ #include "TextRun.h"
+@@ -81,6 +83,12 @@
+         float offsetX = harfBuzzPositionToFloat(glyphPositions[i].x_offset);
+         float offsetY = harfBuzzPositionToFloat(glyphPositions[i].y_offset);
+         float advanceX = harfBuzzPositionToFloat(glyphPositions[i].x_advance);
++        if (LDSCoreText::enabled() && m_font->platformData().orientation() == FontOrientation::Horizontal) {
++            // LDS (0084): CoreText's advance in floating point, as the font gave it to HarfBuzz (in 16.16, which a
++            // 1000-unit font's 31.264 px is not), plus what shaping added (LDSCoreText::shapedAdvance)
++            float exact = m_font->widthForGlyph(glyph, Font::SyntheticBoldInclusion::Exclude);
++            advanceX = LDSCoreText::shapedAdvance(m_font->platformData().skFont(), glyph, exact, glyphPositions[i].x_advance);
++        }
+         float advanceY = harfBuzzPositionToFloat(glyphPositions[i].y_advance);
+ 
+         m_glyphs[i] = glyph;
+@@ -203,6 +211,12 @@
+     const hb_feature_t* featuresData = features.isEmpty() ? nullptr : features.span().data();
+     unsigned featuresSize = features.size();
+     Vector<hb_feature_t> featuresWithKerning;
++    // LDS (0084): an Apple Color Emoji face's advance is CoreText's, its tracking in it: HarfBuzz's own 'trak' off
++    if (LDSCoreText::enabled() && fontPlatformData.skFont().getTypeface()
++        && LDSCoreText::emojiFace(*fontPlatformData.skFont().getTypeface()) != LDSCoreText::Emoji::None) {
++        static hb_feature_t trakFeature { HB_TAG('t', 'r', 'a', 'k'), 0, 0, static_cast<unsigned>(-1) };
++        featuresWithKerning.append(trakFeature);
++    }
+     if (!m_fontCascade->enableKerning()) {
+         featuresWithKerning.reserveInitialCapacity(featuresSize + 1);
+         static hb_feature_t kernFeature { HB_TAG('k', 'e', 'r', 'n'), 0, 0, static_cast<unsigned>(-1) };
+@@ -210,6 +224,10 @@
+         featuresWithKerning.appendVector(features);
+         featuresData = featuresWithKerning.span().data();
+         featuresSize = featuresWithKerning.size();
++    } else if (!featuresWithKerning.isEmpty()) { // LDS (0084)
++        featuresWithKerning.appendVector(features);
++        featuresData = featuresWithKerning.span().data();
++        featuresSize = featuresWithKerning.size();
+     }
+ 
+     static thread_local HbUniquePtr<hb_buffer_t> buffer(hb_buffer_create());
+--- a/Source/WebCore/platform/graphics/skia/FontCacheSkia.cpp
++++ b/Source/WebCore/platform/graphics/skia/FontCacheSkia.cpp
+@@ -35,6 +35,9 @@
+ #include <wtf/text/CString.h>
+ #include <wtf/text/CharacterProperties.h>
+ #include <wtf/unicode/CharacterNames.h>
++#include "LDSCoreText.h" // LDS (0084)
++#include <unicode/uchar.h> // LDS (0084)
++#include <unicode/uscript.h> // LDS (0084)
+ 
+ #if PLATFORM(GTK) || (PLATFORM(WPE) && ENABLE(WPE_PLATFORM))
+ #include "SystemSettings.h"
+@@ -125,7 +128,152 @@
+     return { syntheticBold, syntheticOblique };
+ }
+ 
+-RefPtr<Font> FontCache::systemFallbackForCharacterCluster(const FontDescription& description, const Font&, IsForPlatformFont, PreferColoredFont preferColoredFont, StringView stringView)
++// Local Device Studio (0084, LDSCoreText.h): with LDS_CORETEXT=mac, the face CoreText's CTFontCreateForCharacters-
++// WithLanguage takes after the primary font, as Safari asks it (FontCacheCoreText.cpp): the first face of the primary's
++// cascade list for its class, its CJK faces led by the content language's (LDSCoreText::cjkFirst), the session's set
++// has under its own name with the character (an alias, as PingFang on a host that cannot draw it, is passed over:
++// CoreText's list goes on to Hiragino Sans), and an emoji after the system font in .AppleColorEmojiUI, Apple Color
++// Emoji's second face. The stock fallback below for the system font's other characters (its hidden .SF faces), for
++// emoji after any other font (the lists end in Apple Color Emoji) and where no listed face has the character.
++static RefPtr<Font> ldsCoreTextFallback(FontCache& cache, const FontDescription& description, const Font& primary, StringView cluster)
++{
++    if (!LDSCoreText::enabled())
++        return nullptr;
++    const SkTypeface* face = primary.platformData().skFont().getTypeface();
++    if (!face)
++        return nullptr;
++    auto codePoints = cluster.codePoints();
++    auto iterator = codePoints.begin();
++    char32_t character = *iterator;
++    ++iterator;
++    bool emoji = u_hasBinaryProperty(character, UCHAR_EMOJI_PRESENTATION)
++        || (iterator != codePoints.end() && *iterator == emojiVariationSelector);
++    if (LDSCoreText::isSystemFont(*face)) {
++        if (!emoji)
++            return nullptr;
++        RefPtr regular = cache.fontForFamily(description, "Apple Color Emoji"_s);
++        const SkTypeface* file = regular ? regular->platformData().skFont().getTypeface() : nullptr;
++        if (!file || LDSCoreText::emojiFace(*file) != LDSCoreText::Emoji::Regular)
++            return nullptr;
++        int index = 0;
++        auto stream = file->openStream(&index);
++        auto ui = stream ? cache.fontManager().makeFromStream(std::move(stream), 1) : nullptr;
++        if (!ui || LDSCoreText::emojiFace(*ui) != LDSCoreText::Emoji::UI)
++            return nullptr;
++        FontPlatformData data(WTF::move(ui), description.computedSize(), false, false, description.orientation(), description.widthVariant(), description.textRenderingMode(), FontCache::computeFeatures(description, { }));
++        Ref font = cache.fontForPlatformData(data);
++        return font->glyphForCharacter(character) ? RefPtr<Font> { WTF::move(font) } : nullptr;
++    }
++    if (emoji)
++        return nullptr;
++    UErrorCode status = U_ZERO_ERROR;
++    auto primaryFamily = LDSCoreText::familyName(*face);
++    bool han = uscript_getScript(character, &status) == USCRIPT_HAN;
++    // CoreText's fallback face has the primary face's weight (Futura's default face, Medium: Helvetica Bold and PingFang
++    // Medium after it), the family's face nearest by CoreText's weight trait (fontconfig's nearest is its Regular)
++    double primaryTrait = LDSCoreText::weightTrait(*face);
++    // and its slant (Snell Roundhand's Georgian in Helvetica-Oblique)
++    bool slanted = LDSCoreText::slanted(*face);
++    auto named = [&](std::string_view family) -> RefPtr<Font> {
++        FontDescription weighted(description);
++#if !OS(ANDROID) && (!PLATFORM(WIN) || USE(SKIA_FONTCONFIG))
++        std::optional<LDSCoreText::Face> chosen;
++        if (primaryTrait || slanted) {
++            if ((chosen = LDSCoreText::faceByTrait(family, primaryTrait, slanted))) {
++                weighted.setWeight(FontSelectionValue(chosen->weight));
++                if (chosen->italic)
++                    weighted.setIsItalic(true);
++            }
++        }
++#endif
++        RefPtr font = cache.fontForFamily(weighted, String::fromLatin1(std::string(family).c_str()));
++        const SkTypeface* candidate = font ? font->platformData().skFont().getTypeface() : nullptr;
++#if !OS(ANDROID) && (!PLATFORM(WIN) || USE(SKIA_FONTCONFIG))
++        // the chosen face itself where the family's weight classes do not tell its faces apart (Lao MN's Bold is 400:
++        // Bradley Hand's Lao drew Lao MN Regular)
++        if (chosen && candidate && LDSCoreText::postScriptName(*candidate) != chosen->postScriptName) {
++            if (auto face = cache.fontManager().makeFromFile(chosen->file.c_str(), chosen->index)) {
++                FontPlatformData data(WTF::move(face), description.computedSize(), false, false, description.orientation(), description.widthVariant(), description.textRenderingMode(), FontCache::computeFeatures(description, { }));
++                font = cache.fontForPlatformData(data);
++                candidate = font->platformData().skFont().getTypeface();
++            }
++        }
++#endif
++        if (candidate && LDSCoreText::familyName(*candidate) == family && font->glyphForCharacter(character))
++            return font;
++        return nullptr;
++    };
++    auto list = LDSCoreText::cascade(LDSCoreText::classOf(*face), description.computedLocale().string().utf8().data());
++    for (auto entry : list) {
++        auto visible = LDSCoreText::visibleFace(entry, character);
++        if (!visible || *visible == primaryFamily)
++            continue;
++        if (RefPtr font = named(*visible))
++            return font;
++        // PingFang an alias here (not drawn): Han in its stand-in, PingFang's line box; kana and symbols, which
++        // PingFang has not, go on down the list as CoreText's do (to Hiragino Sans)
++        if (auto standIn = han ? LDSCoreText::pingFangStandIn(*visible) : std::nullopt) {
++            if (RefPtr font = named(*standIn))
++                return font;
++        }
++    }
++    return nullptr;
++}
++
++// Local Device Studio (0084): Safari gives a local variable font found by its family the requested weight, width and
++// slope, a TrueType GX font's in its own scale, then the page's font-variation-settings (UnrealizedCoreTextFont.cpp,
++// FontMetricsNormalization.h); the Skia port drew the face fontconfig matched at its own position (Skia, GX, at 400:
++// wght 1, Safari's (400 + 109.3) / 523.7, 'Hamburgefonstiv' at 16 px 125.34 against 124.83). The system font keeps
++// its own traits' position (`traits` false), as in Safari, and gets the page's settings.
++static sk_sp<SkTypeface> ldsWithTraitVariations(sk_sp<SkTypeface>&& typeface, const FontDescription& description, bool traits)
++{
++    int count = typeface->getVariationDesignParameters({ });
++    if (count <= 0)
++        return WTF::move(typeface);
++    Vector<SkFontParameters::Variation::Axis> axes(count);
++    Vector<SkFontArguments::VariationPosition::Coordinate> position(count);
++    if (typeface->getVariationDesignParameters({ axes.mutableSpan().data(), axes.size() }) != count
++        || typeface->getVariationDesignPosition({ position.mutableSpan().data(), position.size() }) != count)
++        return WTF::move(typeface);
++    bool changed = false;
++    auto set = [&](SkFourByteTag tag, float value) {
++        for (auto& axis : axes) {
++            if (axis.tag != tag)
++                continue;
++            for (auto& coordinate : position) {
++                if (coordinate.axis == tag && coordinate.value != std::clamp(value, axis.min, axis.max)) {
++                    coordinate.value = std::clamp(value, axis.min, axis.max);
++                    changed = true;
++                }
++            }
++        }
++    };
++    bool gx = !typeface->getTableSize(SkSetFourByteTag('S', 'T', 'A', 'T'));
++    float weight = static_cast<float>(description.weight()), width = static_cast<float>(description.width());
++    float slope = static_cast<float>(description.fontStyleSlope().value_or(normalItalicValue()));
++    float gxWidth = width <= 125 ? width / 100 : width <= 150 ? (width + 125) / 200 : (width + 400) / 400;
++    if (traits) {
++        set(SkSetFourByteTag('w', 'g', 'h', 't'), gx ? (weight + 109.3f) / 523.7f : weight);
++        set(SkSetFourByteTag('w', 'd', 't', 'h'), gx ? gxWidth : width);
++        if (description.fontStyleAxis() == FontStyleAxis::ital)
++            set(SkSetFourByteTag('i', 't', 'a', 'l'), 1);
++        else
++            set(SkSetFourByteTag('s', 'l', 'n', 't'), gx ? -slope / 300 : -slope);
++    }
++    for (auto& setting : description.variationSettings()) {
++        auto tag = setting.tag();
++        set(SkSetFourByteTag(tag[0], tag[1], tag[2], tag[3]), setting.value());
++    }
++    if (!changed)
++        return WTF::move(typeface);
++    SkFontArguments arguments;
++    arguments.setVariationDesignPosition({ position.mutableSpan().data(), static_cast<int>(position.size()) });
++    if (auto varied = typeface->makeClone(arguments))
++        return varied;
++    return WTF::move(typeface);
++}
++
++RefPtr<Font> FontCache::systemFallbackForCharacterCluster(const FontDescription& description, const Font& originalFontData, IsForPlatformFont, PreferColoredFont preferColoredFont, StringView stringView)
+ {
+     auto codePoints = stringView.codePoints();
+     auto codePointsIterator = codePoints.begin();
+@@ -133,6 +281,8 @@
+     ++codePointsIterator;
+     if (isDefaultIgnorableCodePoint(baseCharacter) || isPrivateUseAreaCharacter(baseCharacter))
+         return nullptr;
++    if (RefPtr font = ldsCoreTextFallback(*this, description, originalFontData, stringView)) // LDS (0084)
++        return font;
+ 
+     bool isEmoji = (codePointsIterator != codePoints.end() && *codePointsIterator == emojiVariationSelector) || preferColoredFont == PreferColoredFont::Yes;
+ 
+@@ -485,7 +635,7 @@
+ 
+ std::unique_ptr<FontPlatformData> FontCache::createFontPlatformData(const FontDescription& fontDescription, const AtomString& family, const FontCreationContext& fontCreationContext, OptionSet<FontLookupOptions> options)
+ {
+-    if (isUnsupportedFamilyFont(family))
++    if (isUnsupportedFamilyFont(family) && ldsAppleCSS() == LDSApplePlatform::None) // LDS (0084): Safari's system font
+         return nullptr;
+     auto familyName = getFamilyNameStringFromFamily(family);
+     auto skFontStyle = skiaFontStyle(fontDescription);
+@@ -496,6 +646,25 @@
+ #endif
+     if (!typeface)
+         return nullptr;
++#if !OS(ANDROID) && (!PLATFORM(WIN) || USE(SKIA_FONTCONFIG))
++    // LDS (0084): Safari takes the family's face by CSS's weight rule over CoreText's CSS weights, ties by the weight
++    // trait (Chalkboard SE's Light and Regular are both 400: fontconfig matched the Light face, Safari draws Regular)
++    if (LDSCoreText::enabled() && LDSCoreText::familyName(*typeface) == familyName.utf8().data()) {
++        auto matched = LDSCoreText::postScriptName(*typeface);
++        bool italic = skFontStyle.slant() != SkFontStyle::kUpright_Slant;
++        auto chosen = LDSCoreText::faceByTrait(familyName.utf8().data(), LDSCoreText::weightTrait(skFontStyle.weight()), italic, matched,
++            skFontStyle.weight());
++        if (chosen && chosen->postScriptName != matched) {
++            if (auto face = fontManager().makeFromFile(chosen->file.c_str(), chosen->index))
++                typeface = WTF::move(face);
++        }
++    }
++#endif
++    if (LDSCoreText::enabled()) { // LDS (0084)
++        bool system = LDSCoreText::isSystemFont(*typeface);
++        if (system || LDSCoreText::familyName(*typeface) == familyName.utf8().data())
++            typeface = ldsWithTraitVariations(WTF::move(typeface), fontDescription, !system);
++    }
+ 
+     auto size = fontDescription.adjustedSizeForFontFace(fontCreationContext.sizeAdjust());
+     if (ldsAppleCSS() != LDSApplePlatform::None && fontDescription.opticalSizing() == FontOpticalSizing::Auto)
+--- a/Source/WebCore/platform/graphics/skia/FontCascadeSkia.cpp
++++ b/Source/WebCore/platform/graphics/skia/FontCascadeSkia.cpp
+@@ -29,6 +29,7 @@
+ #if USE(SKIA)
+ #include "FontCache.h"
+ #include "GraphicsContextSkia.h"
++#include "LDSCoreText.h"
+ #include "SurrogatePairAwareTextIterator.h"
+ #include <wtf/text/CharacterProperties.h>
+ 
+@@ -51,6 +52,16 @@
+ 
+ ResolvedEmojiPolicy FontCascade::resolveEmojiPolicy(FontVariantEmoji fontVariantEmoji, char32_t character)
+ {
++    // LDS (0084): Safari's rule (FontCascadeCoreText.cpp): only Emoji_Presentation asks for an emoji face; a modifier
++    // base (U+270C, U+261D, U+270D) falls back as text (Zapf Dingbats after Helvetica), so U+270C U+FE0F's line box
++    // keeps the primary's height
++    if (LDSCoreText::enabled()) {
++        if (fontVariantEmoji == FontVariantEmoji::Text)
++            return ResolvedEmojiPolicy::RequireText;
++        if (fontVariantEmoji == FontVariantEmoji::Emoji || isEmojiWithPresentationByDefault(character))
++            return ResolvedEmojiPolicy::RequireEmoji;
++        return ResolvedEmojiPolicy::NoPreference;
++    }
+     switch (fontVariantEmoji) {
+     case FontVariantEmoji::Normal:
+         if (isEmojiWithPresentationByDefault(character)
+--- a/Source/WebCore/platform/graphics/skia/FontSkia.cpp
++++ b/Source/WebCore/platform/graphics/skia/FontSkia.cpp
+@@ -27,6 +27,7 @@
+ #include "Font.h"
+ 
+ #include "GlyphBuffer.h"
++#include "LDSCoreText.h"
+ #include "NotImplemented.h"
+ #include "PathSkia.h"
+ #include "SkiaHarfBuzzFont.h"
+@@ -51,6 +52,8 @@
+         return { };
+ 
+     const auto& font = m_platformData.skFont();
++    if (auto coreText = LDSCoreText::bounds(font, glyph)) // LDS (0084): CoreText's exact box
++        return *coreText;
+     SkRect bounds = font.getBounds(glyph, nullptr);
+     if (!font.isSubpixel()) {
+         SkIRect rect;
+@@ -70,6 +73,13 @@
+     Vector<SkRect, inlineGlyphRunCapacity> bounds(glyphs.size());
+     const auto& font = m_platformData.skFont();
+     font.getBounds(glyphs.span(), bounds.mutableSpan(), nullptr);
++    if (LDSCoreText::enabled()) { // LDS (0084): CoreText's exact boxes
++        for (size_t i = 0; i < glyphs.size(); ++i) {
++            if (auto coreText = LDSCoreText::bounds(font, glyphs[i]))
++                bounds[i] = *coreText;
++        }
++        return bounds.map<Vector<FloatRect, inlineGlyphRunCapacity>>([](const auto& rect) -> FloatRect { return rect; });
++    }
+     return bounds.map<Vector<FloatRect, inlineGlyphRunCapacity>>([&](const auto& boundsRect) -> auto {
+         if (font.isSubpixel())
+             return boundsRect;
+@@ -93,7 +103,7 @@
+     if (!font.isSubpixel())
+         width = SkScalarRoundToInt(width);
+ 
+-    return SkScalarToFloat(width);
++    return LDSCoreText::advance(font, glyph, SkScalarToFloat(width)); // LDS (0084): CoreText's advance
+ }
+ 
+ void Font::platformInit()
+@@ -107,12 +117,19 @@
+ 
+     auto ascent = SkScalarRoundToScalar(-metrics.fAscent);
+     auto descent = SkScalarRoundToScalar(metrics.fDescent);
++    auto lineGap = SkScalarToFloat(metrics.fLeading);
++    float lineSpacing = lroundf(ascent) + lroundf(descent) + lroundf(lineGap);
++    if (auto coreText = LDSCoreText::verticalMetrics(font, origin() == Origin::Local)) { // LDS (0084): CoreText's
++        ascent = coreText->ascent;
++        descent = coreText->descent;
++        lineGap = coreText->lineGap;
++        lineSpacing = coreText->lineSpacing;
++    }
+     m_fontMetrics.setAscent(ascent);
+     m_fontMetrics.setDescent(descent);
+ 
+-    auto lineGap = SkScalarToFloat(metrics.fLeading);
+     m_fontMetrics.setLineGap(lineGap);
+-    m_fontMetrics.setLineSpacing(lroundf(ascent) + lroundf(descent) + lroundf(lineGap));
++    m_fontMetrics.setLineSpacing(lineSpacing);
+ 
+     m_fontMetrics.setCapHeight(metrics.fCapHeight);
+ 
+--- /dev/null
++++ b/Source/WebCore/platform/graphics/skia/LDSCoreText.h
+@@ -0,0 +1,1080 @@
++/*
++ * Local Device Studio (patch 0084, feature coretext_text): CoreText's text rules for a Safari identity of a Mac on
++ * WebKit's Skia port, from LDS_CORETEXT=mac in the web process's environment (unset or another value: stock). Safari
++ * measures text with CoreText (FontCoreText.cpp, FontCacheCoreText.cpp); here FreeType and fontconfig did, so a page
++ * saw other widths, boxes and fallback faces with the same font files (a MacBook Air M4,
++ * Safari 27.2, collector 1.13.3's per-script text runs):
++ * - advances: CoreText scales a glyph's advance in floating point (CTFontGetAdvancesForGlyphs), FreeType through its
++ *   16.16 scale, which rounds for a 1000-unit font (永 16.0000305 px at 16 px, not 16);
++ * - Apple Color Emoji: CoreText widens an emoji below 29 px and tracks it by the face's 'trak' table, in whole
++ *   pixels (16 px: 21 after a text font, 23 after the system font's .AppleColorEmojiUI), lowers its box by 1/8 em and
++ *   scales the box and the face's ascent and descent as the advance below 24 px;
++ * - vertical metrics: CoreText's hhea values unrounded (in 1/4096 px), Safari's 15% more ascent for Times, Helvetica
++ *   and Courier and its Hiragino line metrics (FontCoreText.cpp Font::platformInit), not Skia's rounded ones;
++ * - glyph boxes: the outline's exact box (CTFontGetBoundingRectsForGlyphs), not one rounded out to whole pixels;
++ * - fallback: the face CTFontCreateForCharactersWithLanguage takes after the primary font, the first of CoreText's
++ *   default cascade list for the primary's class that the session's set has under its own name with the character
++ *   (macOS 27.2's lists, as LDS Chromium's patch 0111 for a Chrome identity: Courier -> Menlo, Apple Chancery ->
++ *   Snell Roundhand, Papyrus -> Helvetica for Cyrillic), and an emoji after the system font in .AppleColorEmojiUI.
++ */
++
++#pragma once
++
++#include "LDSApple.h"
++#include <algorithm>
++#include <cctype>
++#include <map>
++#include <tuple>
++#include <cmath>
++#include <optional>
++#include <span>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
++#include <skia/core/SkData.h>
++#include <skia/core/SkFont.h>
++#include <skia/core/SkPath.h>
++#include <skia/core/SkRect.h>
++#include <skia/core/SkStream.h>
++#include <skia/core/SkString.h>
++#include <skia/core/SkTypeface.h>
++WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_END
++#if !OS(ANDROID) && (!PLATFORM(WIN) || USE(SKIA_FONTCONFIG))
++#include <fontconfig/fontconfig.h>
++#endif
++
++namespace WebCore::LDSCoreText {
++
++inline bool enabled()
++{
++    static const bool on = ldsApplePlatformFrom("LDS_CORETEXT") == LDSApplePlatform::Mac;
++    return on;
++}
++
++inline std::optional<uint16_t> tableU16(const SkTypeface& face, SkFontTableTag tag, size_t offset)
++{
++    uint8_t b[2];
++    if (face.getTableData(tag, offset, 2, b) != 2)
++        return std::nullopt;
++    return static_cast<uint16_t>((b[0] << 8) | b[1]);
++}
++
++inline std::optional<int16_t> tableS16(const SkTypeface& face, SkFontTableTag tag, size_t offset)
++{
++    auto v = tableU16(face, tag, offset);
++    return v ? std::optional<int16_t>(static_cast<int16_t>(*v)) : std::nullopt;
++}
++
++inline std::optional<int32_t> tableS32(const SkTypeface& face, SkFontTableTag tag, size_t offset)
++{
++    auto hi = tableU16(face, tag, offset);
++    auto lo = tableU16(face, tag, offset + 2);
++    if (!hi || !lo)
++        return std::nullopt;
++    return static_cast<int32_t>((static_cast<uint32_t>(*hi) << 16) | *lo);
++}
++
++constexpr SkFontTableTag tag(char a, char b, char c, char d) { return SkSetFourByteTag(a, b, c, d); }
++
++inline std::string postScriptName(const SkTypeface& face)
++{
++    SkString name;
++    return face.getPostScriptName(&name) ? std::string(name.c_str(), name.size()) : std::string();
++}
++
++inline std::string familyName(const SkTypeface& face)
++{
++    SkString name;
++    face.getFamilyName(&name);
++    return std::string(name.c_str(), name.size());
++}
++
++// The system font (SF: .SFNS*), whose cascade CoreText keeps to hidden faces
++inline bool isSystemFont(const SkTypeface& face)
++{
++    auto name = postScriptName(face);
++    return name.starts_with(".SF") || familyName(face) == "System Font";
++}
++
++enum class Emoji : uint8_t { None, Regular, UI };
++
++// Apple Color Emoji's faces (AppleColorEmoji, .AppleColorEmojiUI), by PostScript name, the last typeface's remembered
++inline Emoji emojiFace(const SkTypeface& face)
++{
++    thread_local SkTypefaceID lastID = 0;
++    thread_local Emoji last = Emoji::None;
++    thread_local bool known = false;
++    if (!known || face.uniqueID() != lastID) {
++        auto name = postScriptName(face);
++        last = name == "AppleColorEmoji" ? Emoji::Regular : name == ".AppleColorEmojiUI" ? Emoji::UI : Emoji::None;
++        lastID = face.uniqueID();
++        known = true;
++    }
++    return last;
++}
++
++// An emoji's widened size W (CoreText on macOS 27.2, 1 to 100 px): max(s, min(1.25 s, s / 2 + 12)), as LDS Chromium
++// patch 0033's
++inline double emojiWidth(double size)
++{
++    return std::max(size, std::min(1.25 * size, size / 2 + 12));
++}
++
++// The face's 'trak' value at `size` in font units: track 0, else the track nearest it (AppleColorEmoji has only -1),
++// interpolated linearly between the table's sizes and held beyond them, in whole units (`whole` false: as HarfBuzz
++// interpolates it)
++inline double trackingUnits(const SkTypeface& face, double size, bool whole = true)
++{
++    constexpr auto trak = tag('t', 'r', 'a', 'k');
++    auto horiz = tableU16(face, trak, 6);
++    if (!horiz || !*horiz)
++        return 0;
++    size_t data = *horiz;
++    auto nTracks = tableU16(face, trak, data);
++    auto nSizes = tableU16(face, trak, data + 2);
++    auto sizeTable = tableS32(face, trak, data + 4);
++    if (!nTracks || !nSizes || !sizeTable || !*nTracks || !*nSizes)
++        return 0;
++    std::optional<size_t> best;
++    double bestDistance = 0;
++    for (unsigned i = 0; i < *nTracks; ++i) {
++        auto value = tableS32(face, trak, data + 8 + i * 8);
++        if (!value)
++            return 0;
++        double distance = std::abs(*value / 65536.0);
++        if (!best || distance < bestDistance) {
++            best = data + 8 + i * 8;
++            bestDistance = distance;
++        }
++    }
++    auto valuesOffset = tableU16(face, trak, *best + 6);
++    if (!valuesOffset)
++        return 0;
++    auto sizeAt = [&](unsigned i) { return tableS32(face, trak, *sizeTable + i * 4).value_or(0) / 65536.0; };
++    auto valueAt = [&](unsigned i) { return static_cast<double>(tableS16(face, trak, *valuesOffset + i * 2).value_or(0)); };
++    unsigned n = *nSizes;
++    if (size <= sizeAt(0))
++        return valueAt(0);
++    for (unsigned i = 1; i < n; ++i) {
++        if (size <= sizeAt(i)) {
++            double a = sizeAt(i - 1), b = sizeAt(i);
++            // in whole units toward zero, as CoreText (SF at 14.25 px: -24, not -24.5; Apple Color Emoji's advance
++            // at 1 to 100 px 397 of 397 with it, 396 unrounded; .AppleColorEmojiUI's 397, 386 unrounded)
++            double value = b > a ? valueAt(i - 1) + (valueAt(i) - valueAt(i - 1)) * (size - a) / (b - a) : valueAt(i);
++            return whole ? std::trunc(value + std::copysign(1e-6, value)) : value;
++        }
++    }
++    return valueAt(n - 1);
++}
++
++inline std::optional<uint16_t> unitsPerEm(const SkTypeface& face)
++{
++    auto upem = tableU16(face, tag('h', 'e', 'a', 'd'), 18);
++    return upem && *upem ? upem : std::nullopt;
++}
++
++// The glyph's advance in font units (hmtx; past numberOfHMetrics the last one's)
++inline std::optional<uint16_t> advanceUnits(const SkTypeface& face, uint16_t glyph)
++{
++    auto count = tableU16(face, tag('h', 'h', 'e', 'a'), 34);
++    if (!count || !*count)
++        return std::nullopt;
++    return tableU16(face, tag('h', 'm', 't', 'x'), 4u * std::min<unsigned>(glyph, *count - 1u));
++}
++
++
++// Whether CoreText tracks the face by its 'trak' table in every glyph's advance: one with STAT too ("automatic"
++// tracking: the system font SF and its hidden cascade faces; HarfBuzz's condition as well), not an Apple Color Emoji
++// face (its own rule, advance())
++inline bool tracked(const SkTypeface& face)
++{
++    return face.getTableSize(tag('t', 'r', 'a', 'k')) && face.getTableSize(tag('S', 'T', 'A', 'T')) && emojiFace(face) == Emoji::None;
++}
++
++// `n` big-endian bytes of a table at `at` (0 past its end: a short or broken table reads as nothing)
++inline uint32_t bigEndian(std::span<const uint8_t> table, size_t at, unsigned n)
++{
++    if (at > table.size() || n > table.size() - at)
++        return 0;
++    uint32_t value = 0;
++    for (unsigned i = 0; i < n; ++i)
++        value = (value << 8) | table[at + i];
++    return value;
++}
++
++inline std::span<const uint8_t> bytesOf(const sk_sp<SkData>& data)
++{
++    return data ? std::span<const uint8_t>(data->bytes(), data->size()) : std::span<const uint8_t>();
++}
++
++// A variable font's normalized coordinates, one per fvar axis (OpenType's: the design value's place between the axis'
++// minimum, default and maximum, through avar's segment maps, in F2DOT14 as CoreText applies them), for the face's
++// design position; an axis it does not name at its default
++inline std::vector<double> normalizedCoordinates(std::span<const uint8_t> fvar, std::span<const uint8_t> avar,
++    std::span<const SkFontArguments::VariationPosition::Coordinate> design)
++{
++    unsigned axesOffset = bigEndian(fvar, 4, 2), axisCount = bigEndian(fvar, 8, 2), axisSize = bigEndian(fvar, 10, 2);
++    std::vector<double> coordinates(axisCount);
++    bool mapped = bigEndian(avar, 0, 2) == 1 && bigEndian(avar, 6, 2) == axisCount;
++    size_t segment = 8;
++    auto fixed = [&](size_t at) { return static_cast<int32_t>(bigEndian(fvar, at, 4)) / 65536.0; };
++    auto f2dot14 = [&](size_t at) { return static_cast<int64_t>(static_cast<int16_t>(bigEndian(avar, at, 2))); };
++    for (unsigned i = 0; i < axisCount; ++i) {
++        size_t at = axesOffset + static_cast<size_t>(i) * axisSize;
++        double minimum = fixed(at + 4), byDefault = fixed(at + 8), maximum = fixed(at + 12), value = byDefault;
++        for (auto& coordinate : design) {
++            if (coordinate.axis == bigEndian(fvar, at, 4))
++                value = std::clamp<double>(coordinate.value, minimum, maximum);
++        }
++        double n = value < byDefault && byDefault > minimum ? (value - byDefault) / (byDefault - minimum)
++            : value > byDefault && maximum > byDefault ? (value - byDefault) / (maximum - byDefault) : 0;
++        // in 16.16 toward zero, through avar in 16.16, then F2DOT14 rounded: CoreText's (SF's space at 18 to 27 px,
++        // opsz 18 to 27, 10 of 10; rounding the 16.16 value 8)
++        int64_t x = static_cast<int64_t>(std::trunc(n * 65536));
++        if (mapped) {
++            unsigned count = bigEndian(avar, segment, 2);
++            for (unsigned k = 1; k < count; ++k) {
++                int64_t from0 = 4 * f2dot14(segment + 4 * k - 2), to0 = 4 * f2dot14(segment + 4 * k);
++                int64_t from1 = 4 * f2dot14(segment + 4 * k + 2), to1 = 4 * f2dot14(segment + 4 * k + 4);
++                if (x <= from1) {
++                    x = from1 > from0 ? to0 + (x - from0) * (to1 - to0) / (from1 - from0) : to1;
++                    break;
++                }
++            }
++            segment += 2 + 4 * static_cast<size_t>(count);
++        }
++        coordinates[i] = std::floor(x / 4.0 + 0.5) / 16384;
++    }
++    return coordinates;
++}
++
++// HVAR's advance delta of `glyph` in font units at normalized `coordinates`, unrounded (its ItemVariationStore through
++// the advance width map); nullopt for a table this does not read
++inline std::optional<double> advanceDelta(std::span<const uint8_t> hvar, uint16_t glyph, std::span<const double> coordinates)
++{
++    if (bigEndian(hvar, 0, 2) != 1)
++        return std::nullopt;
++    size_t store = bigEndian(hvar, 4, 4), map = bigEndian(hvar, 8, 4);
++    uint32_t outer = 0, inner = glyph;
++    if (map) {
++        unsigned format = bigEndian(hvar, map, 1), entryFormat = bigEndian(hvar, map + 1, 1);
++        uint32_t count = format ? bigEndian(hvar, map + 2, 4) : bigEndian(hvar, map + 2, 2);
++        unsigned entrySize = ((entryFormat >> 4) & 3) + 1, innerBits = (entryFormat & 0xF) + 1;
++        if (!count)
++            return std::nullopt;
++        uint32_t entry = bigEndian(hvar, map + (format ? 6 : 4) + static_cast<size_t>(std::min<uint32_t>(glyph, count - 1)) * entrySize, entrySize);
++        outer = entry >> innerBits;
++        inner = entry & ((1u << innerBits) - 1);
++    }
++    if (!store || bigEndian(hvar, store, 2) != 1 || outer >= bigEndian(hvar, store + 6, 2))
++        return std::nullopt;
++    size_t regionList = store + bigEndian(hvar, store + 2, 4);
++    size_t data = store + bigEndian(hvar, store + 8 + 4 * static_cast<size_t>(outer), 4);
++    unsigned items = bigEndian(hvar, data, 2), words = bigEndian(hvar, data + 2, 2), regions = bigEndian(hvar, data + 4, 2);
++    if (inner >= items)
++        return std::nullopt;
++    bool longWords = words & 0x8000;
++    words &= 0x7FFF;
++    unsigned wide = longWords ? 4 : 2, narrow = longWords ? 2 : 1;
++    size_t row = data + 6 + 2 * static_cast<size_t>(regions) + static_cast<size_t>(inner) * (words * wide + (regions - words) * narrow);
++    unsigned axisCount = bigEndian(hvar, regionList, 2), regionCount = bigEndian(hvar, regionList + 2, 2);
++    auto f2dot14 = [&](size_t at) { return static_cast<int16_t>(bigEndian(hvar, at, 2)) / 16384.0; };
++    double delta = 0;
++    for (unsigned r = 0; r < regions; ++r) {
++        unsigned region = bigEndian(hvar, data + 6 + 2 * static_cast<size_t>(r), 2);
++        if (region >= regionCount)
++            continue;
++        double scalar = 1;
++        for (unsigned a = 0; a < axisCount && scalar; ++a) {
++            size_t at = regionList + 4 + (static_cast<size_t>(region) * axisCount + a) * 6;
++            double start = f2dot14(at), peak = f2dot14(at + 2), end = f2dot14(at + 4);
++            double v = a < coordinates.size() ? coordinates[a] : 0;
++            if (!peak || start > peak || peak > end || (start < 0 && end > 0) || v == peak)
++                continue;
++            scalar = v <= start || v >= end ? 0 : v < peak ? scalar * (v - start) / (peak - start) : scalar * (end - v) / (end - peak);
++        }
++        if (!scalar)
++            continue;
++        int32_t value = r < words
++            ? (longWords ? static_cast<int32_t>(bigEndian(hvar, row + 4 * r, 4)) : static_cast<int16_t>(bigEndian(hvar, row + 2 * r, 2)))
++            : (longWords ? static_cast<int16_t>(bigEndian(hvar, row + 4 * words + 2 * (r - words), 2))
++                : static_cast<int8_t>(bigEndian(hvar, row + 2 * words + (r - words), 1)));
++        delta += scalar * value;
++    }
++    return delta;
++}
++
++// A variable face's advance in font units as CoreText scales it: hmtx's plus HVAR's delta, unrounded (FreeType and
++// HarfBuzz round the delta to whole units: SF's 'a' at 20 px, opsz 20, 10.3516 px, Safari 10.3505); nullopt without
++// HVAR (a TrueType GX font's advances come from its gvar phantom points: Skia's)
++inline std::optional<double> variableAdvanceUnits(const SkTypeface& face, uint16_t glyph)
++{
++    struct Instance {
++        sk_sp<SkData> hvar;
++        std::vector<double> coordinates;
++    };
++    thread_local std::map<SkTypefaceID, Instance> known;
++    auto it = known.find(face.uniqueID());
++    if (it == known.end()) {
++        if (known.size() >= 64)
++            known.clear();
++        Instance instance { face.copyTableData(tag('H', 'V', 'A', 'R')), { } };
++        if (instance.hvar) {
++            std::vector<SkFontArguments::VariationPosition::Coordinate> design(std::max(face.getVariationDesignPosition({ }), 0));
++            if (face.getVariationDesignPosition({ design.data(), design.size() }) != static_cast<int>(design.size()))
++                design.clear();
++            instance.coordinates = normalizedCoordinates(bytesOf(face.copyTableData(tag('f', 'v', 'a', 'r'))),
++                bytesOf(face.copyTableData(tag('a', 'v', 'a', 'r'))), design);
++        }
++        it = known.emplace(face.uniqueID(), std::move(instance)).first;
++    }
++    auto units = advanceUnits(face, glyph);
++    auto delta = it->second.hvar && units ? advanceDelta(bytesOf(it->second.hvar), glyph, it->second.coordinates) : std::nullopt;
++    // the delta in 16.16 units, as CoreText keeps it (SF's space at 17 to 28 px, 12 of 12; in double 10)
++    return delta ? std::optional<double>(*units + std::round(*delta * 65536) / 65536) : std::nullopt;
++}
++
++// CoreText's advance of `glyph` at the font's size (exactAdvance in double, advance as WebKit stores it), or `skiaWidth`
++// where its rule is not modelled (an emboldened, skewed or scaled face: Skia's, as before). A tracked face's
++// (tracked()) has its 'trak' value in it in whole units, as CTFontGetAdvancesForGlyphs (SF's space 4.1875 at 16 px, its
++// hmtx 4.5: WebKit takes a space's width from Font::spaceWidth, so with HarfBuzz's tracking of shaped glyphs only
++// system-ui's text_metrics string, four spaces, was 1.25 px wider); `withTracking` false for HarfBuzz, which tracks
++// such a face itself
++inline std::optional<double> exactAdvance(const SkFont& font, uint16_t glyph, bool withTracking = true)
++{
++    const SkTypeface* face = font.getTypeface();
++    if (!enabled() || !face || font.isEmbolden() || font.getSkewX() || font.getScaleX() != 1)
++        return std::nullopt;
++    auto upem = unitsPerEm(*face);
++    double size = font.getSize();
++    double track = upem && withTracking && tracked(*face) ? trackingUnits(*face, size) : 0;
++    if (upem && face->getVariationDesignPosition({ }) > 0) {
++        if (auto units = variableAdvanceUnits(*face, glyph))
++            return (*units + track) * size / *upem;
++        // no HVAR (a TrueType GX font such as Skia: its gvar's phantom points): FreeType's unhinted advance, fractional
++        // as CoreText's whatever the session's hinting and subpixel settings
++        SkFont linear(font);
++        linear.setSubpixel(true);
++        linear.setHinting(SkFontHinting::kNone);
++        linear.setLinearMetrics(true);
++        return linear.getWidth(glyph) + track * size / *upem;
++    }
++    auto units = advanceUnits(*face, glyph);
++    if (!upem || !units)
++        return std::nullopt;
++    auto emoji = emojiFace(*face);
++    if (emoji != Emoji::None && *units == *upem) {
++        // an em-wide emoji image: W tracked by the face's trak at the size, in whole pixels (macOS 27.2, 1 to 100 px
++        // in quarter pixels: 397 of 397 for both faces)
++        double wide = emojiWidth(size);
++        return std::floor(wide + trackingUnits(*face, size) * wide / *upem + 0.5);
++    }
++    return (*units + track) * size / *upem;
++}
++
++inline float advance(const SkFont& font, uint16_t glyph, float skiaWidth, bool withTracking = true)
++{
++    auto exact = exactAdvance(font, glyph, withTracking);
++    return exact ? static_cast<float>(*exact) : skiaWidth;
++}
++
++// A shaped glyph's advance as CoreText gives it: `exact` (Font::widthForGlyph) plus what shaping added to the advance
++// HarfBuzz got (`xAdvance`, 16.16: the advance without tracking, HarfBuzz's own unrounded 'trak' of a tracked face,
++// which its STAT turns on whatever the features, kerning): kerning in whole font units added in double and rounded to
++// float once, as a CTRun's advance (16.16 kept Avenir's 'Hamburgefonstiv' 7.6e-6 px wider at 10 px, float addition
++// Didot's 'fo' 1 ulp off); a unit of 16.16 is rounding; anything else as HarfBuzz gave it
++inline float shapedAdvance(const SkFont& font, uint16_t glyph, float exact, int xAdvance)
++{
++    const SkTypeface* face = font.getTypeface();
++    auto upem = face ? unitsPerEm(*face) : std::nullopt;
++    double size = font.getSize();
++    if (!upem || size <= 0)
++        return exact + (xAdvance - static_cast<int>(exact * 65536)) / 65536.f;
++    auto base = exactAdvance(font, glyph, false);
++    int harfBuzz = base ? static_cast<int>(static_cast<float>(*base) * 65536) : static_cast<int>(exact * 65536);
++    if (base && tracked(*face))
++        harfBuzz += static_cast<int>(std::lround(static_cast<float>(trackingUnits(*face, size, false)) * static_cast<float>(size * 65536) / *upem));
++    int shaped = xAdvance - harfBuzz;
++    if (std::abs(shaped) <= 1)
++        return exact;
++    double units = shaped / 65536.0 * *upem / size;
++    if (std::abs(units - std::round(units)) >= 0.01)
++        return exact + shaped / 65536.f;
++    return static_cast<float>(exactAdvance(font, glyph).value_or(exact) + std::round(units) * size / *upem);
++}
++
++// CoreText's box of an Apple Color Emoji glyph (y up, CTFontGetBoundingRectsForGlyphs): its image's em square, or its
++// outline's box in em `unit`, lowered by 1/8 em and below 24 px scaled by W / s about its left edge and the lowered
++// em's middle; from 24 px on (s + 0.0001) / s as large (LDS Chromium 0033's rule); shifted right by W times the face's
++// 'trak' value / 2.5 em (`trackUnits`, trackingUnits(): macOS 27.2, 1 to 100 px in quarter pixels, AppleColorEmoji and
++// .AppleColorEmojiUI, 794 of 794 boxes; the regular face's trak is 0 from 29 px on).
++inline SkRect emojiBox(double size, const SkRect& unit, double trackUnits, double upem)
++{
++    double x0 = unit.left(), y0 = -unit.bottom(), w0 = unit.width(), h0 = unit.height();
++    double wide = emojiWidth(size), x, y, w, h;
++    if (wide > size) {
++        double k = wide / size;
++        x = k * x0 * size;
++        y = 3 * size / 8 + k * ((y0 - 0.125) * size - 3 * size / 8);
++        w = k * w0 * size;
++        h = k * h0 * size;
++    } else {
++        double t = size + 0.0001;
++        x = x0 * t;
++        y = y0 * t - size / 8;
++        w = w0 * t;
++        h = h0 * t;
++    }
++    x += (wide > size ? wide : size + 0.0001) * trackUnits / (2.5 * upem);
++    return SkRect::MakeXYWH(x, -(y + h), w, h); // y down
++}
++
++// CoreText's box of `glyph` (y down): an emoji's by emojiBox, an outline's exact box (its points in font units,
++// scaled), nullopt where Skia's stays
++inline std::optional<SkRect> bounds(const SkFont& font, uint16_t glyph)
++{
++    const SkTypeface* face = font.getTypeface();
++    if (!enabled() || !face || font.isEmbolden() || font.getSkewX() || font.getScaleX() != 1)
++        return std::nullopt;
++    auto upem = unitsPerEm(*face);
++    if (!upem)
++        return std::nullopt;
++    double size = font.getSize();
++    SkFont em(font);
++    em.setSize(*upem); // the outline's points in font units, which FreeType's 26.6 keeps exact
++    em.setSubpixel(true);
++    em.setHinting(SkFontHinting::kNone);
++    em.setLinearMetrics(true);
++    if (emojiFace(*face) != Emoji::None) {
++        SkRect e = em.getBounds(glyph, nullptr);
++        if (e.isEmpty())
++            return SkRect::MakeEmpty();
++        SkRect unit = SkRect::MakeLTRB(0, -1, 1, 0); // an image: the em square
++        if (auto path = em.getPath(glyph); path && !path->isEmpty())
++            unit = SkRect::MakeLTRB(path->computeTightBounds().left() / *upem, path->computeTightBounds().top() / *upem,
++                path->computeTightBounds().right() / *upem, path->computeTightBounds().bottom() / *upem);
++        return emojiBox(size, unit, trackingUnits(*face, size), *upem);
++    }
++    auto path = em.getPath(glyph); // a variable face's too: FreeType draws its instance
++    if (!path)
++        return std::nullopt;
++    SkRect b = path->computeTightBounds();
++    double k = size / *upem;
++    return SkRect::MakeLTRB(b.left() * k, b.top() * k, b.right() * k, b.bottom() * k);
++}
++
++struct VerticalMetrics {
++    float ascent;
++    float descent;
++    float lineGap;
++    float lineSpacing;
++};
++
++// CoreText's value of a metric in font units at `size`: in 1/4096 px, rounded (CTFontGetAscent of TrueType faces on
++// macOS 27.2: Songti SC's 1060 units at 16 px are 16.9599609, Snell Roundhand's ascent and descent 20.176025 together)
++inline double fixed4096(double units, double size, double upem)
++{
++    return std::round(units * size / upem * 4096) / 4096;
++}
++
++// Font::platformInit's metrics as FontCoreText.cpp computes them from CoreText's (macOS): hhea's ascent, descent and
++// line gap unrounded (a MATH font: OS/2's typo values), Times', Helvetica's and Courier's ascent 15% of their height
++// more (a local font only), the line spacing of the rounded values, Hiragino's descent at least 3 px out of its line
++// gap; Apple Color Emoji's scaled as its advance. nullopt: Skia's, as before.
++inline std::optional<VerticalMetrics> verticalMetrics(const SkFont& font, bool local)
++{
++    const SkTypeface* face = font.getTypeface();
++    if (!enabled() || !face)
++        return std::nullopt;
++    auto upem = unitsPerEm(*face);
++    constexpr auto hhea = tag('h', 'h', 'e', 'a');
++    auto a = tableS16(*face, hhea, 4), d = tableS16(*face, hhea, 6), g = tableS16(*face, hhea, 8);
++    if (!upem || !a || !d || !g || (!*a && !*d))
++        return std::nullopt;
++    double size = font.getSize();
++    double ascentUnits = *a, descentUnits = -*d, gapUnits = *g;
++    if (face->getTableSize(tag('M', 'A', 'T', 'H'))) {
++        constexpr auto os2 = tag('O', 'S', '/', '2');
++        auto ta = tableS16(*face, os2, 68), td = tableS16(*face, os2, 70), tg = tableS16(*face, os2, 72);
++        if (ta && td && tg) {
++            ascentUnits = *ta;
++            descentUnits = -*td;
++            gapUnits = *tg;
++        }
++    }
++    double scaled = emojiFace(*face) == Emoji::Regular ? (emojiWidth(size) > size ? emojiWidth(size) : size + 0.0001) : size;
++    bool truetype = face->getTableSize(tag('g', 'l', 'y', 'f')) > 0 || emojiFace(*face) != Emoji::None;
++    auto metric = [&](double units) { return truetype ? fixed4096(units, scaled, *upem) : units * scaled / *upem; };
++    float ascent = metric(ascentUnits), descent = metric(descentUnits), lineGap = metric(gapUnits);
++    auto family = familyName(*face);
++    if (local && (family == "Times" || family == "Helvetica" || family == "Courier"))
++        ascent += std::round((ascent + descent) * 0.15f);
++    float lineSpacing = std::lround(ascent) + std::lround(descent) + std::lround(lineGap);
++    if (descent < 3 && lineGap >= 3 && family.starts_with("Hiragino")) {
++        lineGap -= 3 - descent;
++        descent = 3;
++    }
++    return VerticalMetrics { ascent, descent, lineGap, lineSpacing };
++}
++
++enum class Class : uint8_t { Sans, Serif, Script, Ornamental, Mono };
++
++// CoreText's class of a primary font (LDS Chromium patch 0111's): Apple's families by name, any other font by its
++// OS/2 sFamilyClass and post's isFixedPitch, as CoreText classes a web font
++inline Class classOf(std::string_view family, bool fixedPitch, int os2FamilyClass)
++{
++    static constexpr std::string_view mono[] = { "Andale Mono", "Courier", "Courier New", "Menlo", "Monaco", "PT Mono" };
++    if (fixedPitch || std::ranges::find(mono, family) != std::end(mono))
++        return Class::Mono;
++    static constexpr std::string_view serif[] = { "Academy Engraved LET", "AppleMyungjo", "Big Caslon", "Bodoni 72",
++        "Bodoni 72 Oldstyle", "Bodoni 72 Smallcaps", "Cochin", "Copperplate", "Devanagari MT", "Didot", "Gujarati MT",
++        "Hoefler Text", "ITF Devanagari", "ITF Devanagari Marathi", "Kannada MN", "Khmer MN", "Lao MN", "Malayalam MN",
++        "Mshtakan", "Myanmar MN", "Oriya MN", "Palatino", "Party LET", "Plantagenet Cherokee", "Raanana",
++        "STIX Two Math", "STIX Two Text", "STSong", "Savoye LET", "Sinhala MN", "Songti SC", "Songti TC", "Tamil MN",
++        "Telugu MN", "Times" };
++    static constexpr std::string_view script[] = { "Apple Chancery", "Bradley Hand", "Chalkboard", "Chalkboard SE",
++        "Kokonor", "Luminari", "Marker Felt", "Noteworthy", "SignPainter", "Snell Roundhand" };
++    if (std::ranges::find(serif, family) != std::end(serif))
++        return Class::Serif;
++    if (std::ranges::find(script, family) != std::end(script))
++        return Class::Script;
++    if (family == "Herculanum")
++        return Class::Ornamental;
++    return os2FamilyClass >= 1 && os2FamilyClass <= 7 ? Class::Serif
++        : os2FamilyClass == 9 ? Class::Ornamental
++        : os2FamilyClass == 10 ? Class::Script
++        : Class::Sans;
++}
++
++// The face a list entry stands for with character `c`; nullopt for a hidden face no set has (CTFontCopyCharacterSet
++// on macOS 27.2): ".Times Fallback" is Times New Roman less its Arabic and the joiners; ".Apple Symbols Fallback" has
++// 170 of Zapf Dingbats' characters and 940 of Apple Symbols' (LDS Chromium 0111's and 0113's rules)
++inline std::optional<std::string_view> visibleFace(std::string_view entry, char32_t c)
++{
++    if (entry == ".Times Fallback") {
++        bool arabic = (c >= 0x600 && c <= 0x6FF) || (c >= 0x750 && c <= 0x77F) || (c >= 0xFB50 && c <= 0xFDFF)
++            || (c >= 0xFE70 && c <= 0xFEFF) || c == 0x200C || c == 0x200D;
++        return arabic ? std::nullopt : std::optional<std::string_view>("Times New Roman");
++    }
++    if (entry == ".Apple Symbols Fallback") {
++        static constexpr std::pair<char32_t, char32_t> dingbats[] = { { 0x2701, 0x2704 }, { 0x270C, 0x2727 },
++            { 0x2729, 0x274B }, { 0x274D, 0x274D }, { 0x274F, 0x2752 }, { 0x2756, 0x2756 }, { 0x2758, 0x275E },
++            { 0x2761, 0x2794 }, { 0x2798, 0x27AF }, { 0x27B1, 0x27BE } };
++        static constexpr std::pair<char32_t, char32_t> symbols[] = { { 0x2004, 0x200A }, { 0x2139, 0x2139 },
++            { 0x2200, 0x22EE }, { 0x22F0, 0x22FF }, { 0x2610, 0x2612 }, { 0x27C0, 0x27C4 }, { 0x27C7, 0x27CA },
++            { 0x27D0, 0x27EB }, { 0x2800, 0x28FF }, { 0x2980, 0x2A0F }, { 0x2A11, 0x2A11 }, { 0x2A16, 0x2AFF },
++            { 0x1F310, 0x1F310 }, { 0x1F3A4, 0x1F3A4 } };
++        auto in = [c](std::span<const std::pair<char32_t, char32_t>> ranges) {
++            return std::ranges::any_of(ranges, [c](auto r) { return c >= r.first && c <= r.second; });
++        };
++        return in(dingbats) ? std::optional<std::string_view>("Zapf Dingbats")
++            : in(symbols) ? std::optional<std::string_view>("Apple Symbols")
++            : std::nullopt;
++    }
++    return entry.starts_with('.') ? std::nullopt : std::optional<std::string_view>(entry);
++}
++
++// CoreText's default cascade list of a font of the class on macOS 27.2 (CTFontCopyDefaultCascadeListForLanguages
++// under an en-US or Russian system; a Japanese, Korean or Chinese one puts its own CJK faces first: shortcut, until a
++// device of such a system is captured), the font itself left out by the caller (LDS Chromium 0111's lists)
++inline std::span<const std::string_view> cascade(Class k)
++{
++    static constexpr std::string_view sans[] = { "Helvetica", "Lucida Grande", ".Apple Symbols Fallback", "PingFang SC",
++        "PingFang TC", "PingFang HK", "PingFang MO", "Hiragino Sans", "Hiragino Sans GB", "Apple SD Gothic Neo",
++        "Geeza Pro", "Noto Nastaliq Urdu", "Noto Sans Myanmar", "Noto Sans Zawgyi", "Thonburi", "Kohinoor Devanagari",
++        "Kailasa", "Kohinoor Bangla", "Kohinoor Gujarati", "Mukta Mahee", "Noto Sans Kannada", "Khmer Sangam MN",
++        "Lao Sangam MN", "Malayalam Sangam MN", "Noto Sans Oriya", "Sinhala Sangam MN", "Tamil Sangam MN",
++        "Kohinoor Telugu", "Noto Sans Armenian", "Euphemia UCAS", "Menlo", "Apple Symbols", "STIX Two Math", "Galvji",
++        "Kefa III", "Apple Color Emoji" };
++    static constexpr std::string_view serif[] = { ".Times Fallback", ".Apple Symbols Fallback", "Lucida Grande",
++        "Geeza Pro", "Noto Nastaliq Urdu", "Kokonor", "Songti SC", "Songti TC", "Hiragino Mincho ProN", "AppleMyungjo",
++        "Noto Serif Myanmar", "Noto Sans Zawgyi", "Thonburi", "ITF Devanagari", "Kohinoor Bangla", "Kohinoor Gujarati",
++        "Mukta Mahee", "Kannada MN", "Khmer MN", "Lao MN", "Malayalam MN", "Oriya MN", "Sinhala MN", "Tamil Sangam MN",
++        "Kohinoor Telugu", "Noto Sans Armenian", "Euphemia UCAS", "Helvetica", "Menlo", "Apple Symbols",
++        "STIX Two Math", "Galvji", "Kefa III", "Apple Color Emoji" };
++    static constexpr std::string_view scriptFonts[] = { "Apple Chancery", "Snell Roundhand", ".Apple Symbols Fallback",
++        "Geeza Pro", "Noto Nastaliq Urdu", "Kokonor", "Songti SC", "Songti TC", "Hiragino Mincho ProN", "AppleMyungjo",
++        "Noto Serif Myanmar", "Noto Sans Zawgyi", "Thonburi", "Kohinoor Devanagari", "Kohinoor Bangla",
++        "Kohinoor Gujarati", "Mukta Mahee", "Kannada MN", "Khmer MN", "Lao MN", "Malayalam MN", "Oriya MN",
++        "Sinhala MN", "Tamil Sangam MN", "Kohinoor Telugu", "Noto Sans Armenian", "Euphemia UCAS", "Helvetica", "Menlo",
++        "Apple Symbols", "STIX Two Math", "Galvji", "Kefa III", "Apple Color Emoji" };
++    static constexpr std::string_view ornamental[] = { "Zapfino", ".Apple Symbols Fallback", "Geeza Pro",
++        "Noto Nastaliq Urdu", "Kokonor", "Songti SC", "Songti TC", "Hiragino Mincho ProN", "AppleMyungjo",
++        "Noto Serif Myanmar", "Noto Sans Zawgyi", "Thonburi", "Kohinoor Devanagari", "Kohinoor Bangla",
++        "Kohinoor Gujarati", "Mukta Mahee", "Kannada MN", "Khmer MN", "Lao MN", "Malayalam MN", "Oriya MN",
++        "Sinhala MN", "Tamil Sangam MN", "Kohinoor Telugu", "Noto Sans Armenian", "Euphemia UCAS", "Helvetica", "Menlo",
++        "Apple Symbols", "STIX Two Math", "Galvji", "Kefa III", "Apple Color Emoji" };
++    static constexpr std::string_view mono[] = { "Menlo", "Monaco", ".Apple Symbols Fallback", "Courier New",
++        "Helvetica", "Lucida Grande", "PingFang SC", "PingFang TC", "PingFang HK", "PingFang MO", "Hiragino Sans",
++        "Hiragino Sans GB", "Apple SD Gothic Neo", "Geeza Pro", "Noto Nastaliq Urdu", "Noto Sans Myanmar",
++        "Noto Sans Zawgyi", "Ayuthaya", "Kohinoor Devanagari", "Kailasa", "Kohinoor Bangla", "Kohinoor Gujarati",
++        "Mukta Mahee", "Noto Sans Kannada", "Khmer Sangam MN", "Lao Sangam MN", "Malayalam Sangam MN",
++        "Noto Sans Oriya", "Sinhala Sangam MN", "Tamil Sangam MN", "Kohinoor Telugu", "Noto Sans Armenian",
++        "Euphemia UCAS", "Apple Symbols", "STIX Two Math", "Galvji", "Kefa III", "Apple Color Emoji" };
++    switch (k) {
++    case Class::Serif:
++        return serif;
++    case Class::Script:
++        return scriptFonts;
++    case Class::Ornamental:
++        return ornamental;
++    case Class::Mono:
++        return mono;
++    case Class::Sans:
++        break;
++    }
++    return sans;
++}
++
++// Safari's generic families for a page's language (FontDescriptionCocoa.cpp platformResolveGenericFamily: CoreText's
++// CTFontDescriptorCreateForCSSFamily on macOS 27.2, for every ISO 639-1 language): serif, sans-serif, cursive,
++// fantasy, monospace. A name starting with '.' Safari rejects (the settings' family draws, as with no language).
++struct CSSFamilies {
++    std::string_view languages; // space-separated primary subtags (zh by script and region below)
++    std::string_view families[5];
++};
++inline constexpr CSSFamilies cssFamilyTable[] = {
++    { "bg ro ru sr tr uk", { ".Times Fallback", "Helvetica", "Snell Roundhand", "Snell Roundhand", "Menlo" } },
++    { "he yi", { ".Times Fallback", "Lucida Grande", ".Arial Hebrew Desk Interface", ".Arial Hebrew Desk Interface", "Courier New" } },
++    { "ko", { "AppleMyungjo", "Apple SD Gothic Neo", "AppleMyungjo", "AppleMyungjo", "Menlo" } },
++    { "iu", { "Euphemia UCAS", "Euphemia UCAS", "Euphemia UCAS", "Euphemia UCAS", "Menlo" } },
++    { "ar fa ps sd ug", { "Geeza Pro", "Geeza Pro", "Geeza Pro", "Geeza Pro", "Menlo" } },
++    { "ka", { "Helvetica", "Helvetica", "Helvetica", "Helvetica", "Menlo" } },
++    { "ja", { "Hiragino Mincho ProN", "Hiragino Sans", "Hiragino Mincho ProN", "Hiragino Mincho ProN", "Menlo" } },
++    { "hi", { "ITF Devanagari", "Kohinoor Devanagari", "Kohinoor Devanagari", "Kohinoor Devanagari", "Menlo" } },
++    { "kn", { "Kannada MN", "Noto Sans Kannada", "Kannada MN", "Kannada MN", "Menlo" } },
++    { "am", { "Kefa III", "Kefa III", "Kefa III", "Kefa III", "Menlo" } },
++    { "km", { "Khmer MN", "Khmer Sangam MN", "Khmer MN", "Khmer MN", "Menlo" } },
++    { "bn", { "Kohinoor Bangla", "Kohinoor Bangla", "Kohinoor Bangla", "Kohinoor Bangla", "Menlo" } },
++    { "gu", { "Kohinoor Gujarati", "Kohinoor Gujarati", "Kohinoor Gujarati", "Kohinoor Gujarati", "Menlo" } },
++    { "te", { "Kohinoor Telugu", "Kohinoor Telugu", "Kohinoor Telugu", "Kohinoor Telugu", "Menlo" } },
++    { "bo", { "Kokonor", "Kailasa", "Kokonor", "Kokonor", "Menlo" } },
++    { "lo", { "Lao MN", "Lao Sangam MN", "Lao MN", "Lao MN", "Menlo" } },
++    { "ml", { "Malayalam MN", "Malayalam Sangam MN", "Malayalam MN", "Malayalam MN", "Menlo" } },
++    { "pa", { "Mukta Mahee", "Mukta Mahee", "Mukta Mahee", "Mukta Mahee", "Menlo" } },
++    { "ks ur", { "Noto Nastaliq Urdu", "Noto Nastaliq Urdu", "Noto Nastaliq Urdu", "Noto Nastaliq Urdu", "Menlo" } },
++    { "hy", { "Noto Sans Armenian", "Noto Sans Armenian", "Noto Sans Armenian", "Noto Sans Armenian", "Menlo" } },
++    { "fil tl", { "Noto Sans Tagalog", "Noto Sans Tagalog", "Noto Sans Tagalog", "Noto Sans Tagalog", "Menlo" } },
++    { "my", { "Noto Serif Myanmar", "Noto Sans Myanmar", "Noto Serif Myanmar", "Noto Serif Myanmar", "Menlo" } },
++    { "or", { "Oriya MN", "Noto Sans Oriya", "Oriya MN", "Oriya MN", "Menlo" } },
++    { "si", { "Sinhala MN", "Sinhala Sangam MN", "Sinhala MN", "Sinhala MN", "Menlo" } },
++    { "ta", { "Tamil Sangam MN", "Tamil Sangam MN", "Tamil Sangam MN", "Tamil Sangam MN", "Menlo" } },
++    { "th", { "Thonburi", "Thonburi", "Thonburi", "Thonburi", "Menlo" } },
++};
++inline constexpr CSSFamilies cssFamilyLatin = { "", { ".Times Fallback", "Helvetica", "Apple Chancery", "Zapfino", "Menlo" } };
++
++// A BCP 47 tag in lower case with '-'
++inline std::string lowerTag(std::string_view locale)
++{
++    std::string lower(locale);
++    for (auto& c : lower)
++        c = c == '_' ? '-' : static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
++    return lower;
++}
++
++// The PingFang face CoreText gives a Chinese tag (lower case): PingFang TC, HK or MO for a traditional one by script or
++// region, else PingFang SC; "" for another language
++inline std::string_view pingFangFor(std::string_view tag)
++{
++    auto language = tag.substr(0, tag.find('-'));
++    if (language != "zh" && language != "yue")
++        return { };
++    bool hant = tag.find("-hant") != std::string_view::npos;
++    bool hans = tag.find("-hans") != std::string_view::npos;
++    auto region = [&](std::string_view r) { return tag.ends_with(r) || tag.find(std::string(r) + "-") != std::string_view::npos; };
++    bool hk = region("-hk") || language == "yue", mo = region("-mo"), tw = region("-tw");
++    bool traditional = hant || (!hans && (hk || mo || tw));
++    return !traditional ? "PingFang SC" : hk && !tw ? "PingFang HK" : mo ? "PingFang MO" : "PingFang TC";
++}
++
++// The CJK faces CoreText's cascade list for a content language puts first among its CJK faces
++// (CTFontCopyDefaultCascadeListForLanguages, macOS 27.2: ja Hiragino Sans and Hiragino Sans GB, Hiragino Mincho ProN
++// in a serif list; ko Apple SD Gothic Neo, AppleMyungjo; traditional Chinese PingFang TC, HK or MO, Songti TC; other
++// languages keep the system's order, PingFang SC and Songti SC first)
++inline std::span<const std::string_view> cjkFirst(std::string_view locale)
++{
++    static constexpr std::string_view ja[] = { "Hiragino Sans", "Hiragino Sans GB", "Hiragino Mincho ProN" };
++    static constexpr std::string_view ko[] = { "Apple SD Gothic Neo", "AppleMyungjo" };
++    static constexpr std::string_view tc[] = { "PingFang TC", "Songti TC" };
++    static constexpr std::string_view hk[] = { "PingFang HK", "Songti TC" };
++    static constexpr std::string_view mo[] = { "PingFang MO", "Songti TC" };
++    auto tag = lowerTag(locale);
++    auto language = std::string_view(tag).substr(0, tag.find('-'));
++    auto pingFang = pingFangFor(tag);
++    return language == "ja" ? std::span<const std::string_view>(ja) : language == "ko" ? std::span<const std::string_view>(ko)
++        : pingFang == "PingFang TC" ? std::span<const std::string_view>(tc) : pingFang == "PingFang HK" ? std::span<const std::string_view>(hk)
++        : pingFang == "PingFang MO" ? std::span<const std::string_view>(mo) : std::span<const std::string_view>();
++}
++
++// The class's cascade list for a content language: its CJK faces led by the language's (cjkFirst)
++inline std::vector<std::string_view> cascade(Class k, std::string_view locale)
++{
++    auto list = cascade(k);
++    auto first = cjkFirst(locale);
++    std::vector<std::string_view> ordered;
++    bool placed = first.empty();
++    for (auto entry : list) {
++        bool cjk = entry.starts_with("PingFang") || entry.starts_with("Hiragino") || entry.starts_with("Songti")
++            || entry == "Apple SD Gothic Neo" || entry == "AppleMyungjo";
++        if (cjk && !placed) {
++            for (auto name : first) {
++                if (std::ranges::find(list, name) != list.end())
++                    ordered.push_back(name);
++            }
++            placed = true;
++        }
++        if (!cjk || std::ranges::find(first, entry) == first.end())
++            ordered.push_back(entry);
++    }
++    return ordered;
++}
++
++// The family of generic `index` (0 serif .. 4 monospace) for a BCP 47 `locale`, as Safari takes it ("" for a reserved
++// '.' name: the settings' family)
++inline std::string_view cssFamily(std::string_view locale, unsigned index)
++{
++    std::string lower = lowerTag(locale);
++    std::string_view tag(lower);
++    auto language = tag.substr(0, tag.find('-'));
++    std::string_view name = cssFamilyLatin.families[index];
++    if (auto sans = pingFangFor(tag); !sans.empty()) {
++        std::string_view serif = sans == "PingFang SC" ? "Songti SC" : "Songti TC";
++        name = index == 1 ? sans : index == 4 ? std::string_view("Menlo") : serif;
++    } else {
++        for (auto& row : cssFamilyTable) {
++            std::string_view list = row.languages;
++            for (size_t at = 0; at < list.size();) {
++                size_t end = std::min(list.find(' ', at), list.size());
++                if (list.substr(at, end - at) == language) {
++                    name = row.families[index];
++                    break;
++                }
++                at = end + 1;
++            }
++        }
++        if (language == "pa" && tag.find("-arab") != std::string_view::npos)
++            name = index == 4 ? std::string_view("Menlo") : std::string_view("Geeza Pro");
++    }
++    return name.starts_with('.') ? std::string_view() : name;
++}
++
++// PingFang's stand-in for Han where this host cannot draw PingFang (hvgl outlines: an alias in the set): Songti, whose
++// hhea (1060/-340/0) and em-wide Han are PingFang's, so a line keeps PingFang's box (LDS Chromium 0099's stand-in)
++inline std::optional<std::string_view> pingFangStandIn(std::string_view entry)
++{
++    if (entry == "PingFang SC")
++        return "Songti SC";
++    if (entry == "PingFang TC" || entry == "PingFang HK" || entry == "PingFang MO")
++        return "Songti TC";
++    return std::nullopt;
++}
++
++// CoreText's weight trait of an OS/2 weight class (kCTFontWeightTrait of a web font: Regular 0, Medium 0.23, Semibold
++// 0.3, Bold 0.4, Heavy 0.56, Black 0.62, Light -0.4, Thin -0.6, Ultralight -0.8), linear between them
++inline double weightTrait(int weight)
++{
++    static constexpr std::pair<int, double> traits[] = { { 100, -0.8 }, { 200, -0.6 }, { 300, -0.4 }, { 400, 0 },
++        { 500, 0.23 }, { 600, 0.3 }, { 700, 0.4 }, { 800, 0.56 }, { 900, 0.62 } };
++    if (weight <= traits[0].first)
++        return traits[0].second;
++    for (size_t i = 1; i < std::size(traits); ++i) {
++        if (weight <= traits[i].first) {
++            auto [a, ta] = traits[i - 1];
++            auto [b, tb] = traits[i];
++            return ta + (tb - ta) * (weight - a) / (b - a);
++        }
++    }
++    return traits[std::size(traits) - 1].second;
++}
++
++// CoreText's own weight trait of macOS 27.2's faces (CTFontCopyTraits of every face CTFontManager lists), which their
++// OS/2 weight class does not give (Lucida Grande 500 and Hiragino Sans W3 300 are regular, Impact 400 is 0.62); by
++// PostScript name, sorted
++inline constexpr std::pair<std::string_view, float> appleWeightTraits[] = {
++    { "AcademyEngravedLetPlain", 0.f }, { "AlBayan", 0.f }, { "AlBayan-Bold", 0.4f }, { "AlNile", 0.f },
++    { "AlNile-Bold", 0.4f }, { "AlTarikh", 0.f }, { "AmericanTypewriter", 0.f }, { "AmericanTypewriter-Bold", 0.4f },
++    { "AmericanTypewriter-Condensed", 0.f }, { "AmericanTypewriter-CondensedBold", 0.4f },
++    { "AmericanTypewriter-CondensedLight", -0.4f }, { "AmericanTypewriter-Light", -0.4f },
++    { "AmericanTypewriter-Semibold", 0.3f }, { "AndaleMono", 0.f }, { "Apple-Chancery", 0.f }, { "AppleBraille", 0.f },
++    { "AppleBraille-Outline6Dot", 0.f }, { "AppleBraille-Outline8Dot", 0.f }, { "AppleBraille-Pinpoint6Dot", 0.f },
++    { "AppleBraille-Pinpoint8Dot", 0.f }, { "AppleColorEmoji", 0.f }, { "AppleGothic", -0.4f }, { "AppleMyungjo", 0.f },
++    { "AppleSDGothicNeo-Bold", 0.4f }, { "AppleSDGothicNeo-ExtraBold", 0.56f }, { "AppleSDGothicNeo-Heavy", 0.56f },
++    { "AppleSDGothicNeo-Light", -0.4f }, { "AppleSDGothicNeo-Medium", 0.23f }, { "AppleSDGothicNeo-Regular", 0.f },
++    { "AppleSDGothicNeo-SemiBold", 0.3f }, { "AppleSDGothicNeo-Thin", -0.8f },
++    { "AppleSDGothicNeo-UltraLight", -0.6f }, { "AppleSymbols", 0.f }, { "Arial-Black", 0.62f },
++    { "Arial-BoldItalicMT", 0.4f }, { "Arial-BoldMT", 0.4f }, { "Arial-ItalicMT", 0.f }, { "ArialHebrew", 0.f },
++    { "ArialHebrew-Bold", 0.4f }, { "ArialHebrew-Light", -0.4f }, { "ArialHebrewScholar", 0.f },
++    { "ArialHebrewScholar-Bold", 0.4f }, { "ArialHebrewScholar-Light", -0.4f }, { "ArialMT", 0.f },
++    { "ArialNarrow", 0.f }, { "ArialNarrow-Bold", 0.4f }, { "ArialNarrow-BoldItalic", 0.4f },
++    { "ArialNarrow-Italic", 0.f }, { "ArialRoundedMTBold", 0.f }, { "ArialUnicodeMS", 0.f }, { "Avenir-Black", 0.62f },
++    { "Avenir-BlackOblique", 0.62f }, { "Avenir-Book", 0.f }, { "Avenir-BookOblique", 0.f }, { "Avenir-Heavy", 0.56f },
++    { "Avenir-HeavyOblique", 0.56f }, { "Avenir-Light", -0.4f }, { "Avenir-LightOblique", -0.4f },
++    { "Avenir-Medium", 0.23f }, { "Avenir-MediumOblique", 0.23f }, { "Avenir-Oblique", 0.f }, { "Avenir-Roman", 0.f },
++    { "AvenirNext-Bold", 0.4f }, { "AvenirNext-BoldItalic", 0.4f }, { "AvenirNext-DemiBold", 0.3f },
++    { "AvenirNext-DemiBoldItalic", 0.3f }, { "AvenirNext-Heavy", 0.56f }, { "AvenirNext-HeavyItalic", 0.56f },
++    { "AvenirNext-Italic", 0.f }, { "AvenirNext-Medium", 0.23f }, { "AvenirNext-MediumItalic", 0.23f },
++    { "AvenirNext-Regular", 0.f }, { "AvenirNext-UltraLight", -0.8f }, { "AvenirNext-UltraLightItalic", -0.8f },
++    { "AvenirNextCondensed-Bold", 0.4f }, { "AvenirNextCondensed-BoldItalic", 0.4f },
++    { "AvenirNextCondensed-DemiBold", 0.3f }, { "AvenirNextCondensed-DemiBoldItalic", 0.3f },
++    { "AvenirNextCondensed-Heavy", 0.56f }, { "AvenirNextCondensed-HeavyItalic", 0.56f },
++    { "AvenirNextCondensed-Italic", 0.f }, { "AvenirNextCondensed-Medium", 0.23f },
++    { "AvenirNextCondensed-MediumItalic", 0.23f }, { "AvenirNextCondensed-Regular", 0.f },
++    { "AvenirNextCondensed-UltraLight", -0.8f }, { "AvenirNextCondensed-UltraLightItalic", -0.8f },
++    { "Ayuthaya", 0.f }, { "Baghdad", 0.f }, { "BanglaMN", 0.f }, { "BanglaMN-Bold", 0.4f }, { "BanglaSangamMN", 0.f },
++    { "BanglaSangamMN-Bold", 0.4f }, { "Baskerville", 0.f }, { "Baskerville-Bold", 0.4f },
++    { "Baskerville-BoldItalic", 0.4f }, { "Baskerville-Italic", 0.f }, { "Baskerville-SemiBold", 0.3f },
++    { "Baskerville-SemiBoldItalic", 0.3f }, { "Beirut", 0.4f }, { "BigCaslon-Medium", 0.f },
++    { "BodoniOrnamentsITCTT", 0.f }, { "BodoniSvtyTwoITCTT-Bold", 0.4f }, { "BodoniSvtyTwoITCTT-Book", 0.f },
++    { "BodoniSvtyTwoITCTT-BookIta", 0.f }, { "BodoniSvtyTwoOSITCTT-Bold", 0.f }, { "BodoniSvtyTwoOSITCTT-Book", 0.f },
++    { "BodoniSvtyTwoOSITCTT-BookIt", 0.f }, { "BodoniSvtyTwoSCITCTT-Book", 0.f }, { "BradleyHandITCTT-Bold", 0.4f },
++    { "BrushScriptMT", 0.f }, { "Chalkboard", 0.f }, { "Chalkboard-Bold", 0.4f }, { "ChalkboardSE-Bold", 0.4f },
++    { "ChalkboardSE-Light", -0.4f }, { "ChalkboardSE-Regular", 0.f }, { "Chalkduster", 0.f },
++    { "Charter-Black", 0.62f }, { "Charter-BlackItalic", 0.62f }, { "Charter-Bold", 0.4f },
++    { "Charter-BoldItalic", 0.4f }, { "Charter-Italic", 0.f }, { "Charter-Roman", 0.f }, { "Cochin", 0.f },
++    { "Cochin-Bold", 0.4f }, { "Cochin-BoldItalic", 0.4f }, { "Cochin-Italic", 0.f }, { "ComicSansMS", 0.f },
++    { "ComicSansMS-Bold", 0.4f }, { "Copperplate", 0.f }, { "Copperplate-Bold", 0.4f }, { "Copperplate-Light", -0.4f },
++    { "CorsivaHebrew", 0.f }, { "CorsivaHebrew-Bold", 0.4f }, { "CourierNewPS-BoldItalicMT", 0.4f },
++    { "CourierNewPS-BoldMT", 0.4f }, { "CourierNewPS-ItalicMT", 0.f }, { "CourierNewPSMT", 0.f },
++    { "DINAlternate-Bold", 0.4f }, { "DINCondensed-Bold", 0.4f }, { "Damascus", 0.f }, { "DamascusBold", 0.4f },
++    { "DamascusLight", -0.4f }, { "DamascusMedium", 0.23f }, { "DamascusSemiBold", 0.3f }, { "DecoTypeNaskh", 0.f },
++    { "DevanagariMT", 0.f }, { "DevanagariMT-Bold", 0.4f }, { "DevanagariSangamMN", 0.f },
++    { "DevanagariSangamMN-Bold", 0.4f }, { "Didot", 0.f }, { "Didot-Bold", 0.4f }, { "Didot-Italic", 0.f },
++    { "DiwanKufi", 0.f }, { "DiwanMishafi", 0.f }, { "DiwanMishafiGold", 0.f }, { "DiwanThuluth", 0.f },
++    { "EuphemiaUCAS", 0.f }, { "EuphemiaUCAS-Bold", 0.4f }, { "EuphemiaUCAS-Italic", 0.f }, { "Farah", 0.f },
++    { "Farisi", 0.f }, { "Futura-Bold", 0.4f }, { "Futura-CondensedExtraBold", 0.62f },
++    { "Futura-CondensedMedium", 0.23f }, { "Futura-Medium", 0.23f }, { "Futura-MediumItalic", 0.23f },
++    { "GB18030Bitmap", 0.f }, { "Galvji", 0.f }, { "Galvji-Bold", 0.4f }, { "Galvji-BoldOblique", 0.4f },
++    { "Galvji-Oblique", 0.f }, { "GeezaPro", 0.f }, { "GeezaPro-Bold", 0.4f }, { "Geneva", 0.f }, { "Georgia", 0.f },
++    { "Georgia-Bold", 0.4f }, { "Georgia-BoldItalic", 0.4f }, { "Georgia-Italic", 0.f }, { "GillSans", 0.f },
++    { "GillSans-Bold", 0.4f }, { "GillSans-BoldItalic", 0.4f }, { "GillSans-Italic", 0.f },
++    { "GillSans-Light", -0.4f }, { "GillSans-LightItalic", -0.4f }, { "GillSans-SemiBold", 0.3f },
++    { "GillSans-SemiBoldItalic", 0.3f }, { "GillSans-UltraBold", 0.62f }, { "GranthaSangamMN-Bold", 0.4f },
++    { "GranthaSangamMN-Regular", 0.f }, { "GujaratiMT", 0.f }, { "GujaratiMT-Bold", 0.4f }, { "GujaratiSangamMN", 0.f },
++    { "GujaratiSangamMN-Bold", 0.4f }, { "GurmukhiMN", 0.f }, { "GurmukhiMN-Bold", 0.4f }, { "GurmukhiSangamMN", 0.f },
++    { "GurmukhiSangamMN-Bold", 0.4f }, { "Helvetica", 0.f }, { "Helvetica-Bold", 0.4f },
++    { "Helvetica-BoldOblique", 0.4f }, { "Helvetica-Light", -0.4f }, { "Helvetica-LightOblique", -0.4f },
++    { "Helvetica-Oblique", 0.f }, { "HelveticaNeue", 0.f }, { "HelveticaNeue-Bold", 0.4f },
++    { "HelveticaNeue-BoldItalic", 0.4f }, { "HelveticaNeue-CondensedBlack", 0.62f },
++    { "HelveticaNeue-CondensedBold", 0.4f }, { "HelveticaNeue-Italic", 0.f }, { "HelveticaNeue-Light", -0.4f },
++    { "HelveticaNeue-LightItalic", -0.4f }, { "HelveticaNeue-Medium", 0.23f },
++    { "HelveticaNeue-MediumItalic", 0.23f }, { "HelveticaNeue-Thin", -0.6f }, { "HelveticaNeue-ThinItalic", -0.6f },
++    { "HelveticaNeue-UltraLight", -0.8f }, { "HelveticaNeue-UltraLightItalic", -0.8f }, { "Herculanum", 0.f },
++    { "HiraMaruProN-W4", 0.f }, { "HiraMinProN-W3", 0.f }, { "HiraMinProN-W6", 0.4f }, { "HiraginoSans-W0", -0.8f },
++    { "HiraginoSans-W1", -0.6f }, { "HiraginoSans-W2", -0.4f }, { "HiraginoSans-W3", 0.f },
++    { "HiraginoSans-W4", 0.23f }, { "HiraginoSans-W5", 0.3f }, { "HiraginoSans-W6", 0.4f },
++    { "HiraginoSans-W7", 0.56f }, { "HiraginoSans-W8", 0.62f }, { "HiraginoSans-W9", 0.62f },
++    { "HiraginoSansGB-W3", 0.f }, { "HiraginoSansGB-W6", 0.4f }, { "HoeflerText-Black", 0.4f },
++    { "HoeflerText-BlackItalic", 0.4f }, { "HoeflerText-Italic", 0.f }, { "HoeflerText-Ornaments", 0.f },
++    { "HoeflerText-Regular", 0.f }, { "ITFDevanagari-Bold", 0.4f }, { "ITFDevanagari-Book", 0.f },
++    { "ITFDevanagari-Demi", 0.3f }, { "ITFDevanagari-Light", -0.4f }, { "ITFDevanagari-Medium", 0.23f },
++    { "ITFDevanagariMarathi-Bold", 0.4f }, { "ITFDevanagariMarathi-Book", 0.f }, { "ITFDevanagariMarathi-Demi", 0.3f },
++    { "ITFDevanagariMarathi-Light", -0.4f }, { "ITFDevanagariMarathi-Medium", 0.23f }, { "Impact", 0.62f },
++    { "InaiMathi", -0.4f }, { "InaiMathi-Bold", 0.4f }, { "Kailasa", 0.f }, { "Kailasa-Bold", 0.4f },
++    { "KannadaMN", 0.f }, { "KannadaMN-Bold", 0.4f }, { "KannadaSangamMN", 0.f }, { "KannadaSangamMN-Bold", 0.4f },
++    { "KefaIII-Bold", 0.4f }, { "KefaIII-ExtraBold", 0.56f }, { "KefaIII-Light", -0.4f }, { "KefaIII-Regular", 0.f },
++    { "KhmerMN", 0.f }, { "KhmerMN-Bold", 0.4f }, { "KhmerSangamMN", 0.f }, { "KohinoorBangla-Bold", 0.4f },
++    { "KohinoorBangla-Light", -0.4f }, { "KohinoorBangla-Medium", 0.23f }, { "KohinoorBangla-Regular", 0.f },
++    { "KohinoorBangla-Semibold", 0.3f }, { "KohinoorDevanagari-Bold", 0.4f }, { "KohinoorDevanagari-Light", -0.4f },
++    { "KohinoorDevanagari-Medium", 0.23f }, { "KohinoorDevanagari-Regular", 0.f },
++    { "KohinoorDevanagari-Semibold", 0.3f }, { "KohinoorGujarati-Bold", 0.4f }, { "KohinoorGujarati-Light", -0.4f },
++    { "KohinoorGujarati-Medium", 0.23f }, { "KohinoorGujarati-Regular", 0.f }, { "KohinoorGujarati-Semibold", 0.3f },
++    { "KohinoorTelugu-Bold", 0.4f }, { "KohinoorTelugu-Light", -0.4f }, { "KohinoorTelugu-Medium", 0.23f },
++    { "KohinoorTelugu-Regular", 0.f }, { "KohinoorTelugu-Semibold", 0.3f }, { "Kokonor", 0.f }, { "Krungthep", 0.4f },
++    { "KufiStandardGK", 0.f }, { "LaoMN", 0.f }, { "LaoMN-Bold", 0.4f }, { "LaoSangamMN", 0.f }, { "LucidaGrande", 0.f },
++    { "LucidaGrande-Bold", 0.4f }, { "Luminari-Regular", 0.f }, { "MalayalamMN", 0.f }, { "MalayalamMN-Bold", 0.4f },
++    { "MalayalamSangamMN", 0.f }, { "MalayalamSangamMN-Bold", 0.4f }, { "MarkerFelt-Thin", 0.f },
++    { "MarkerFelt-Wide", 0.4f }, { "Menlo-Bold", 0.4f }, { "Menlo-BoldItalic", 0.4f }, { "Menlo-Italic", 0.f },
++    { "Menlo-Regular", 0.f }, { "MicrosoftSansSerif", 0.f }, { "Monaco", 0.f }, { "MonotypeGurmukhi", -0.4f },
++    { "Mshtakan", 0.f }, { "MshtakanBold", 0.4f }, { "MshtakanBoldOblique", 0.4f }, { "MshtakanOblique", 0.f },
++    { "MuktaMahee-Bold", 0.4f }, { "MuktaMahee-ExtraBold", 0.56f }, { "MuktaMahee-ExtraLight", -0.8f },
++    { "MuktaMahee-Light", -0.4f }, { "MuktaMahee-Medium", 0.23f }, { "MuktaMahee-Regular", 0.f },
++    { "MuktaMahee-SemiBold", 0.3f }, { "Muna", 0.f }, { "MunaBlack", 0.62f }, { "MunaBold", 0.4f },
++    { "MyanmarMN", 0.f }, { "MyanmarMN-Bold", 0.4f }, { "MyanmarSangamMN", 0.f }, { "MyanmarSangamMN-Bold", 0.4f },
++    { "Nadeem", 0.f }, { "NewPeninimMT", 0.f }, { "NewPeninimMT-Bold", 0.4f }, { "NewPeninimMT-BoldInclined", 0.4f },
++    { "NewPeninimMT-Inclined", 0.f }, { "Noteworthy-Bold", 0.4f }, { "Noteworthy-Light", 0.f },
++    { "NotoNastaliqUrdu", 0.f }, { "NotoNastaliqUrdu-Bold", 0.4f }, { "NotoSansKannada-Black", 0.62f },
++    { "NotoSansKannada-Bold", 0.4f }, { "NotoSansKannada-ExtraBold", 0.56f }, { "NotoSansKannada-ExtraLight", -0.6f },
++    { "NotoSansKannada-Light", -0.4f }, { "NotoSansKannada-Medium", 0.23f }, { "NotoSansKannada-Regular", 0.f },
++    { "NotoSansKannada-SemiBold", 0.3f }, { "NotoSansKannada-Thin", -0.8f }, { "NotoSansOriya", 0.f },
++    { "NotoSansOriya-Bold", 0.4f }, { "NotoSansSunuwar-Regular", 0.f }, { "NotoSerifMyanmar-Black", 0.62f },
++    { "NotoSerifMyanmar-Bold", 0.4f }, { "NotoSerifMyanmar-ExtraBold", 0.56f },
++    { "NotoSerifMyanmar-ExtraLight", -0.6f }, { "NotoSerifMyanmar-Light", -0.4f },
++    { "NotoSerifMyanmar-Medium", 0.23f }, { "NotoSerifMyanmar-Regular", 0.f }, { "NotoSerifMyanmar-SemiBold", 0.3f },
++    { "NotoSerifMyanmar-Thin", -0.8f }, { "Optima-Bold", 0.4f }, { "Optima-BoldItalic", 0.4f },
++    { "Optima-ExtraBlack", 0.62f }, { "Optima-Italic", 0.f }, { "Optima-Regular", 0.f }, { "OriyaMN", 0.f },
++    { "OriyaMN-Bold", 0.4f }, { "OriyaSangamMN", 0.f }, { "OriyaSangamMN-Bold", 0.4f }, { "PTMono-Bold", 0.4f },
++    { "PTMono-Regular", 0.f }, { "PTSans-Bold", 0.4f }, { "PTSans-BoldItalic", 0.4f }, { "PTSans-Caption", 0.f },
++    { "PTSans-CaptionBold", 0.4f }, { "PTSans-Italic", 0.f }, { "PTSans-Narrow", 0.f }, { "PTSans-NarrowBold", 0.4f },
++    { "PTSans-Regular", 0.f }, { "PTSerif-Bold", 0.4f }, { "PTSerif-BoldItalic", 0.4f }, { "PTSerif-Caption", 0.f },
++    { "PTSerif-CaptionItalic", 0.f }, { "PTSerif-Italic", 0.f }, { "PTSerif-Regular", 0.f }, { "Palatino-Bold", 0.4f },
++    { "Palatino-BoldItalic", 0.4f }, { "Palatino-Italic", 0.f }, { "Palatino-Roman", 0.f }, { "Papyrus", 0.f },
++    { "Papyrus-Condensed", 0.f }, { "PartyLetPlain", 0.f }, { "Phosphate-Inline", 0.f }, { "Phosphate-Solid", 0.f },
++    { "PingFangHK-Light", -0.4f }, { "PingFangHK-Medium", 0.23f }, { "PingFangHK-Regular", 0.f },
++    { "PingFangHK-Semibold", 0.3f }, { "PingFangHK-Thin", -0.6f }, { "PingFangHK-Ultralight", -0.8f },
++    { "PingFangMO-Light", -0.4f }, { "PingFangMO-Medium", 0.23f }, { "PingFangMO-Regular", 0.f },
++    { "PingFangMO-Semibold", 0.3f }, { "PingFangMO-Thin", -0.6f }, { "PingFangMO-Ultralight", -0.8f },
++    { "PingFangSC-Light", -0.4f }, { "PingFangSC-Medium", 0.23f }, { "PingFangSC-Regular", 0.f },
++    { "PingFangSC-Semibold", 0.3f }, { "PingFangSC-Thin", -0.6f }, { "PingFangSC-Ultralight", -0.8f },
++    { "PingFangTC-Light", -0.4f }, { "PingFangTC-Medium", 0.23f }, { "PingFangTC-Regular", 0.f },
++    { "PingFangTC-Semibold", 0.3f }, { "PingFangTC-Thin", -0.6f }, { "PingFangTC-Ultralight", -0.8f },
++    { "PlantagenetCherokee", 0.f }, { "Raanana", 0.f }, { "RaananaBold", 0.4f }, { "STHeitiSC-Light", 0.f },
++    { "STHeitiSC-Medium", 0.4f }, { "STHeitiTC-Light", 0.f }, { "STHeitiTC-Medium", 0.4f },
++    { "STIXTwoMath-Regular", 0.f }, { "STIXTwoText", 0.f }, { "STIXTwoText-Italic", 0.f },
++    { "STIXTwoText-Italic_Bold-Italic", 0.4f }, { "STIXTwoText-Italic_Medium-Italic", 0.23f },
++    { "STIXTwoText-Italic_SemiBold-Italic", 0.3f }, { "STIXTwoText_Bold", 0.4f }, { "STIXTwoText_Medium", 0.23f },
++    { "STIXTwoText_SemiBold", 0.3f }, { "STSong", 0.f }, { "STSongti-SC-Black", 0.62f }, { "STSongti-SC-Bold", 0.4f },
++    { "STSongti-SC-Light", -0.4f }, { "STSongti-SC-Regular", 0.f }, { "STSongti-TC-Bold", 0.4f },
++    { "STSongti-TC-Light", -0.4f }, { "STSongti-TC-Regular", 0.f }, { "Sana", 0.f }, { "Sathu", 0.f },
++    { "SavoyeLetPlain", -0.4f }, { "ShreeDev0714", 0.f }, { "ShreeDev0714-Bold", 0.4f },
++    { "ShreeDev0714-BoldItalic", 0.4f }, { "ShreeDev0714-Italic", 0.f }, { "SignPainter-HouseScript", 0.f },
++    { "SignPainter-HouseScriptSemibold", 0.3f }, { "Silom", 0.4f }, { "SinhalaMN", 0.f }, { "SinhalaMN-Bold", 0.4f },
++    { "SinhalaSangamMN", 0.f }, { "SinhalaSangamMN-Bold", 0.4f }, { "Skia-Regular", 0.2f },
++    { "Skia-Regular_Black", 0.801f }, { "Skia-Regular_Black-Condensed", 0.728f },
++    { "Skia-Regular_Black-Extended", 0.801f }, { "Skia-Regular_Bold", 0.346f }, { "Skia-Regular_Condensed", 0.f },
++    { "Skia-Regular_Extended", 0.f }, { "Skia-Regular_Light", -0.189f }, { "Skia-Regular_Light-Condensed", -0.189f },
++    { "Skia-Regular_Light-Extended", -0.189f }, { "SnellRoundhand", 0.f }, { "SnellRoundhand-Black", 0.62f },
++    { "SnellRoundhand-Bold", 0.4f }, { "SukhumvitSet-Bold", 0.4f }, { "SukhumvitSet-Light", -0.4f },
++    { "SukhumvitSet-Medium", 0.23f }, { "SukhumvitSet-SemiBold", 0.3f }, { "SukhumvitSet-Text", 0.f },
++    { "SukhumvitSet-Thin", -0.6f }, { "Symbol", 0.f }, { "Tahoma", 0.f }, { "Tahoma-Bold", 0.4f }, { "TamilMN", 0.f },
++    { "TamilMN-Bold", 0.4f }, { "TamilSangamMN", 0.f }, { "TamilSangamMN-Bold", 0.4f }, { "TeluguMN", 0.f },
++    { "TeluguMN-Bold", 0.4f }, { "TeluguSangamMN", 0.f }, { "TeluguSangamMN-Bold", 0.4f }, { "Thonburi", 0.f },
++    { "Thonburi-Bold", 0.4f }, { "Thonburi-Light", -0.4f }, { "TimesNewRomanPS-BoldItalicMT", 0.4f },
++    { "TimesNewRomanPS-BoldMT", 0.4f }, { "TimesNewRomanPS-ItalicMT", 0.f }, { "TimesNewRomanPSMT", 0.f },
++    { "Trattatello", 0.f }, { "Trebuchet-BoldItalic", 0.4f }, { "TrebuchetMS", 0.f }, { "TrebuchetMS-Bold", 0.4f },
++    { "TrebuchetMS-Italic", 0.f }, { "Verdana", 0.f }, { "Verdana-Bold", 0.4f }, { "Verdana-BoldItalic", 0.4f },
++    { "Verdana-Italic", 0.f }, { "Waseem", 0.f }, { "WaseemLight", -0.4f }, { "Webdings", 0.f },
++    { "Wingdings-Regular", 0.f }, { "Wingdings2", 0.f }, { "Wingdings3", 0.f }, { "ZapfDingbatsITC", 0.f },
++    { "Zapfino", 0.f },
++};
++
++// A face's CoreText weight trait: macOS's own for its faces, else its OS/2 weight class's
++inline double weightTrait(std::string_view postScriptName, int weight)
++{
++    auto it = std::ranges::lower_bound(appleWeightTraits, postScriptName, { }, &std::pair<std::string_view, float>::first);
++    return it != std::end(appleWeightTraits) && it->first == postScriptName ? it->second : weightTrait(weight);
++}
++
++// A face's CoreText weight trait, as its fallback faces get it: a varied instance's from its wght (TrueType GX, no
++// STAT: 0.8 per the axis' span above its default, Skia on macOS 27.2: wght 0.9725 -0.0100, 1.95 0.3458, 3.2 0.8007;
++// OpenType: its CSS weight's), else macOS's own for its faces or its OS/2 weight class's (FreeType names a varied
++// instance "Skia_.97249wght", which the table has not)
++inline double weightTrait(const SkTypeface& face)
++{
++    int count = face.getVariationDesignParameters({ });
++    if (count > 0) {
++        std::vector<SkFontParameters::Variation::Axis> axes(count);
++        std::vector<SkFontArguments::VariationPosition::Coordinate> position(count);
++        if (face.getVariationDesignParameters({ axes.data(), axes.size() }) == count
++            && face.getVariationDesignPosition({ position.data(), position.size() }) == count) {
++            for (auto& axis : axes) {
++                if (axis.tag != tag('w', 'g', 'h', 't'))
++                    continue;
++                for (auto& coordinate : position) {
++                    if (coordinate.axis != axis.tag || coordinate.value == axis.def)
++                        continue;
++                    if (face.getTableSize(tag('S', 'T', 'A', 'T')))
++                        return weightTrait(static_cast<int>(std::lround(coordinate.value)));
++                    return axis.max > axis.def ? (coordinate.value - axis.def) * 0.8 / (axis.max - axis.def) : 0;
++                }
++            }
++        }
++    }
++    return weightTrait(postScriptName(face), face.fontStyle().weight());
++}
++
++#if !OS(ANDROID) && (!PLATFORM(WIN) || USE(SKIA_FONTCONFIG))
++struct Face {
++    std::string file;
++    int index;
++    int weight; // OpenType
++    std::string postScriptName;
++    bool italic;
++};
++
++// CSS's font matching distance of a face's weight from the desired one (CSS Fonts 4 §5.2: 400 looks up to 500 first,
++// then down, then above 500; below 400 down first; above 500 up first), as a sortable rank
++inline double cssWeightRank(int face, int desired)
++{
++    if (desired >= 400 && desired <= 500)
++        return face >= desired && face <= 500 ? face - desired : face < desired ? 1000 + desired - face : 2000 + face - 500;
++    if (desired < 400)
++        return face <= desired ? desired - face : 1000 + face - desired;
++    return face >= desired ? face - desired : 1000 + desired - face;
++}
++
++// The face of `family` (by its own name, in fontconfig's current configuration: the session's set) CoreText takes:
++// upright or italic as asked, of normal width where the family has one; with `cssWeight` (a family's face, as Safari's
++// font database matches CoreText's CSS weight attribute, the OS/2 weight class: Hiragino Sans W4 for 400) by CSS's
++// rule, ties by the nearest CoreText weight trait (Chalkboard SE's Regular, not its Light: both 400); without it (a
++// fallback face after a primary of that trait) by the nearest trait; then `prefer` (the face fontconfig matched).
++// nullopt for a family the set has not. Remembered.
++inline std::optional<Face> faceByTrait(std::string_view family, double trait, bool italic, std::string_view prefer = { },
++    std::optional<int> cssWeight = std::nullopt)
++{
++    thread_local std::map<std::tuple<std::string, int, bool, std::string, int>, std::optional<Face>> known;
++    auto key = std::make_tuple(std::string(family), static_cast<int>(std::lround(trait * 1000)), italic, std::string(prefer),
++        cssWeight.value_or(-1));
++    if (auto it = known.find(key); it != known.end())
++        return it->second;
++    FcPattern* pattern = FcPatternCreate();
++    FcPatternAddString(pattern, FC_FAMILY, reinterpret_cast<const FcChar8*>(std::get<0>(key).c_str()));
++    FcObjectSet* objects = FcObjectSetBuild(FC_FILE, FC_INDEX, FC_WEIGHT, FC_SLANT, FC_WIDTH, FC_POSTSCRIPT_NAME, nullptr);
++    FcFontSet* fonts = FcFontList(nullptr, pattern, objects);
++    std::optional<Face> best;
++    double bestScore = 0;
++    for (int i = 0; fonts && i < fonts->nfont; ++i) {
++        int slant = FC_SLANT_ROMAN, width = FC_WIDTH_NORMAL, index = 0;
++        double fcWeight = FC_WEIGHT_REGULAR;
++        FcChar8* name = nullptr;
++        FcChar8* file = nullptr;
++        if (FcPatternGetString(fonts->fonts[i], FC_FILE, 0, &file) != FcResultMatch || !file)
++            continue;
++        FcPatternGetInteger(fonts->fonts[i], FC_INDEX, 0, &index);
++        FcPatternGetDouble(fonts->fonts[i], FC_WEIGHT, 0, &fcWeight);
++        FcPatternGetInteger(fonts->fonts[i], FC_SLANT, 0, &slant);
++        FcPatternGetInteger(fonts->fonts[i], FC_WIDTH, 0, &width);
++        FcPatternGetString(fonts->fonts[i], FC_POSTSCRIPT_NAME, 0, &name);
++        std::string postScript = name ? reinterpret_cast<const char*>(name) : "";
++        int faceWeight = static_cast<int>(std::lround(FcWeightToOpenTypeDouble(fcWeight)));
++        double score = std::abs(weightTrait(postScript, faceWeight) - trait) + ((slant != FC_SLANT_ROMAN) != italic ? 1e7 : 0)
++            + (width != FC_WIDTH_NORMAL ? 1e6 : 0) + (!prefer.empty() && postScript == prefer ? -1e-6 : 0)
++            + (cssWeight ? cssWeightRank(faceWeight, *cssWeight) * 10 : 0);
++        if (!best || score < bestScore) {
++            best = Face { reinterpret_cast<const char*>(file), index, faceWeight, postScript, slant != FC_SLANT_ROMAN };
++            bestScore = score;
++        }
++    }
++    if (fonts)
++        FcFontSetDestroy(fonts);
++    FcObjectSetDestroy(objects);
++    FcPatternDestroy(pattern);
++    known.emplace(std::move(key), best);
++    return best;
++}
++#endif
++
++// Whether CoreText's fallback after the face is an italic face: its slant (post's italic angle) nearer an oblique
++// face's than an upright one's (macOS 27.2: Snell Roundhand, -40 degrees, and Zapfino, -29, fall back to Helvetica-
++// Oblique, Apple Chancery, -6, to Helvetica). shortcut: an italic face taken at Helvetica-Oblique's 12 degrees (Menlo-
++// Italic's are 11), measure the fallback family's own angle if a primary of 5.5 to 6 degrees shows
++inline bool slanted(const SkTypeface& face)
++{
++    auto angle = tableS32(face, tag('p', 'o', 's', 't'), 4);
++    return angle && std::abs(*angle / 65536.0) > 6;
++}
++
++// The primary font's class from its tables (OS/2 sFamilyClass's class byte, post isFixedPitch)
++inline Class classOf(const SkTypeface& face)
++{
++    uint8_t os2Class = 0;
++    if (face.getTableData(tag('O', 'S', '/', '2'), 30, 1, &os2Class) != 1)
++        os2Class = 0;
++    uint8_t post[4] = { };
++    bool fixedPitch = face.getTableData(tag('p', 'o', 's', 't'), 12, 4, post) == 4 && (post[0] | post[1] | post[2] | post[3]);
++    return classOf(familyName(face), fixedPitch, os2Class);
++}
++
++} // namespace WebCore::LDSCoreText
+--- a/Source/WebCore/platform/graphics/skia/SkiaHarfBuzzFont.cpp
++++ b/Source/WebCore/platform/graphics/skia/SkiaHarfBuzzFont.cpp
+@@ -30,6 +30,7 @@
+ #include "FontCache.h"
+ #include "FontCascadeInlines.h"
+ #include "FontPlatformData.h"
++#include "LDSCoreText.h"
+ #include "NotImplemented.h"
+ #include "SkiaHarfBuzzFontCache.h"
+ #include <wtf/unicode/CharacterNames.h>
+@@ -199,7 +200,7 @@
+     SkScalar width = m_scaledFont.getWidth(glyph);
+     if (!m_scaledFont.isSubpixel())
+         width = SkScalarRoundToInt(width);
+-    return skScalarToHarfBuzzPosition(width);
++    return skScalarToHarfBuzzPosition(LDSCoreText::advance(m_scaledFont, glyph, width, false)); // LDS (0084): HarfBuzz tracks itself
+ }
+ 
+ void SkiaHarfBuzzFont::glyphWidths(unsigned count, const hb_codepoint_t* glyphs, unsigned glyphStride, hb_position_t* advances, unsigned advanceStride)
+@@ -220,7 +221,7 @@
+     }
+ 
+     for (unsigned i = 0; i < count; ++i) {
+-        *advances = skScalarToHarfBuzzPosition(widths[i]);
++        *advances = skScalarToHarfBuzzPosition(LDSCoreText::advance(m_scaledFont, skGlyphs[i], widths[i], false)); // LDS (0084)
+         advances = reinterpret_cast<hb_position_t*>(reinterpret_cast<uint8_t*>(advances) + advanceStride);
+     }
+ 
+@@ -232,6 +233,8 @@
+     SkRect bounds = m_scaledFont.getBounds(glyph, nullptr);
+     if (!m_scaledFont.isSubpixel())
+         bounds.set(bounds.roundOut());
++    if (auto coreText = LDSCoreText::bounds(m_scaledFont, glyph)) // LDS (0084): CoreText's exact box
++        bounds = *coreText;
+ 
+     extents->x_bearing = skScalarToHarfBuzzPosition(bounds.fLeft);
+     extents->y_bearing = skScalarToHarfBuzzPosition(-bounds.fTop);

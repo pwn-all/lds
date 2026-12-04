@@ -1,0 +1,202 @@
+Subject: [PATCH] LDS: webrtc turn tls
+
+LDS-Features: webrtc_turn_tls
+--- a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerIceAgent.cpp
++++ b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerIceAgent.cpp
+@@ -115,6 +115,8 @@
+     GRefPtr<GSource> recvSource;
+     bool forceRelay { false };
+     String ldsMdnsName;
++    Lock ldsTlsLock;
++    HashMap<String, String> ldsTlsNames WTF_GUARDED_BY_LOCK(ldsTlsLock); // LDS (0083): a turns: server's address -> its URL host
+ } WebKitGstIceAgentPrivate;
+ 
+ typedef struct _WebKitGstIceAgent {
+@@ -283,7 +285,7 @@
+     return url;
+ }
+ 
+-static void webkitGstWebRTCIceAgentAddRiceTurnServer(WebKitGstIceAgent* agent, const String& address, bool isTurns, const String& user, const String& password, RiceTransportType relayTransport)
++static void webkitGstWebRTCIceAgentAddRiceTurnServer(WebKitGstIceAgent* agent, const String& address, bool isTurns, const String& user, const String& password, RiceTransportType relayTransport, const String& tlsName)
+ {
+     const auto& iceAgent = agent->priv->agent;
+     if (!iceAgent) [[unlikely]]
+@@ -293,13 +295,22 @@
+     GUniquePtr<RiceCredentials> credentials(rice_credentials_new(user.utf8().data(), password.utf8().data()));
+     GST_DEBUG_OBJECT(agent, "isTurns: %d address: %s riceAddress: %p", isTurns, address.ascii().data(), riceAddress.get());
+ 
++    // LDS (native/webkit 0083): behind the session's relay, TLS over TCP to a turns: server is the relay's, in the
++    // session's Safari model (Network.framework's ClientHello, SNI and the certificate checked for the URL's host);
++    // librice speaks plain TURN on the connection, which the network process asks the relay for with that host.
++    bool ldsRelayTls = isTurns && relayTransport == RICE_TRANSPORT_TYPE_TCP && ldsObfuscatesCandidates();
+     GRefPtr<RiceTlsConfig> tlsConfig;
+-    if (isTurns)
++    if (isTurns && !ldsRelayTls)
+         tlsConfig = adoptGRef(rice_tls_config_new_openssl(relayTransport));
+ 
+     if (!riceAddress) [[unlikely]]
+         return;
+ 
++    if (ldsRelayTls) {
++        Locker locker { agent->priv->ldsTlsLock };
++        agent->priv->ldsTlsNames.set(riceAddressToString(riceAddress.get()), tlsName);
++    }
++
+     GUniquePtr<RiceTurnConfig> config(rice_turn_config_new(relayTransport, riceAddress.get(), credentials.get()));
+     // LDS (patch 0066): the allocation Safari's libwebrtc asks for, one relay of the server's own address family and
+     // the plain USERNAME (RFC 5766); requiring RFC 8489's USERHASH made every server without it (coturn) refuse.
+@@ -335,6 +346,10 @@
+     // TLS, so a server Safari reaches gave no relay candidate.
+     if (!transport)
+         transport = isTurns ? "tcp"_s : "udp"_s;
++    // LDS (0083): Safari (Cocoa WebKit, stock) connects TLS over TCP for turns: with
++    // transport=udp too and sends no DTLS, where librice made a DTLS handshake over UDP
++    if (isTurns)
++        transport = "tcp"_s;
+ 
+     if (transport == "tcp"_s)
+         relayTransport = RICE_TRANSPORT_TYPE_TCP;
+@@ -346,7 +361,7 @@
+ 
+     const auto& host = url.host();
+     if (URL::hostIsIPAddress(host)) {
+-        webkitGstWebRTCIceAgentAddRiceTurnServer(agent, url.hostAndPort(), isTurns, url.user(), url.password(), relayTransport);
++        webkitGstWebRTCIceAgentAddRiceTurnServer(agent, url.hostAndPort(), isTurns, url.user(), url.password(), relayTransport, host.toString());
+         return;
+     }
+ 
+@@ -367,7 +382,7 @@
+     builder.append(':', port);
+     auto turnAddress = builder.toString();
+     GST_DEBUG_OBJECT(agent, "TURN address resolved to %s", turnAddress.ascii().data());
+-    webkitGstWebRTCIceAgentAddRiceTurnServer(agent, turnAddress, isTurns, url.user(), url.password(), relayTransport);
++    webkitGstWebRTCIceAgentAddRiceTurnServer(agent, turnAddress, isTurns, url.user(), url.password(), relayTransport, host.toString());
+ }
+ 
+ static gboolean webkitGstWebRTCIceAgentAddTurnServer(GstWebRTCICE* ice, const gchar* uri)
+@@ -986,7 +1001,12 @@
+ 
+     auto from = riceAddressToString(socket.from);
+     auto to = riceAddressToString(socket.to);
+-    backend->allocateSocket(socket.stream_id, socket.component_id, toRTCIceProtocol(socket.transport), WTF::move(from), WTF::move(to));
++    String tlsName; // LDS (0083): the host a turns: server's TLS names, for the relay
++    if (socket.transport == RICE_TRANSPORT_TYPE_TCP) {
++        Locker locker { agent->priv->ldsTlsLock };
++        tlsName = agent->priv->ldsTlsNames.get(to);
++    }
++    backend->allocateSocket(socket.stream_id, socket.component_id, toRTCIceProtocol(socket.transport), WTF::move(from), WTF::move(to), WTF::move(tlsName));
+ }
+ 
+ void webkitGstWebRTCIceAgentRemoveSocketForStream(WebKitGstIceAgent* agent, const RiceAgentSocket& socket)
+--- a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerIceAgent.h
++++ b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerIceAgent.h
+@@ -101,7 +101,7 @@
+     virtual void finalizeStream(unsigned) = 0;
+     virtual void setSocketTypeOfService(unsigned, unsigned) = 0;
+ 
+-    virtual void allocateSocket(unsigned, unsigned, RTCIceProtocol, String&&, String&&) = 0;
++    virtual void allocateSocket(unsigned, unsigned, RTCIceProtocol, String&&, String&&, String&& tlsServerName) = 0; // LDS (0083): the name a turns: server's TLS checks, or empty
+     virtual void removeSocket(unsigned, unsigned, RTCIceProtocol, String&&, String&&) = 0;
+ 
+ protected:
+--- a/Source/WebKit/NetworkProcess/webrtc/rice/RiceBackend.cpp
++++ b/Source/WebKit/NetworkProcess/webrtc/rice/RiceBackend.cpp
+@@ -213,12 +213,22 @@
+ }
+ 
+ // The relay's port for one connection to `to` (an address the agent resolved), or nullopt when it refuses.
+-static std::optional<uint16_t> ldsRelayTcpPort(uint16_t relay, const String& to)
++// LDS (0083): with `tlsName` (a turns: server's URL host) the request is \0\0\xfc, the address, the name's length and
++// the name: the relay makes the TLS connection (the session's Safari model, SNI and the certificate for the name) and
++// the port carries its plaintext; the answer starts \0\0\xfc.
++static std::optional<uint16_t> ldsRelayTcpPort(uint16_t relay, const String& to, const String& tlsName)
+ {
+     Vector<uint8_t> request;
+     if (!ldsFrame(to, { }, request))
+         return std::nullopt;
+-    request[2] = 0xfd;
++    request[2] = tlsName.isEmpty() ? 0xfd : 0xfc;
++    if (!tlsName.isEmpty()) {
++        auto name = tlsName.ascii(); // URL hosts are ASCII (punycode)
++        if (name.length() > 255)
++            return std::nullopt;
++        request.append(static_cast<uint8_t>(name.length()));
++        request.append(byteCast<uint8_t>(name.span()));
++    }
+     GUniqueOutPtr<GError> error;
+     auto socket = adoptGRef(g_socket_new(G_SOCKET_FAMILY_IPV4, G_SOCKET_TYPE_DATAGRAM, G_SOCKET_PROTOCOL_UDP, &error.outPtr()));
+     if (!socket)
+@@ -231,7 +241,7 @@
+         return std::nullopt;
+     std::array<uint8_t, 16> reply;
+     auto received = g_socket_receive(socket.get(), reinterpret_cast<char*>(reply.data()), reply.size(), nullptr, &error.outPtr());
+-    if (received != 6 || reply[0] || reply[1] || reply[2] != 0xfd || reply[3])
++    if (received != 6 || reply[0] || reply[1] || reply[2] != request[2] || reply[3])
+         return std::nullopt;
+     return static_cast<uint16_t>((reply[4] << 8) | reply[5]);
+ }
+@@ -750,7 +760,7 @@
+     rice_sockets_set_tos(sockets.get(), value);
+ }
+ 
+-void RiceBackend::allocateSocket(unsigned streamId, unsigned componentId, WebCore::RTCIceProtocol protocol, const String& from, const String& to)
++void RiceBackend::allocateSocket(unsigned streamId, unsigned componentId, WebCore::RTCIceProtocol protocol, const String& from, const String& to, const String& tlsServerName)
+ {
+     // Old rice-io versions lack socket close notifications support and socket timeout configuration support.
+ #if !RICE_CHECK_VERSION(0, 4, 3)
+@@ -762,7 +772,7 @@
+     auto relay = ldsRelayPort();
+     std::optional<uint16_t> relayTcpPort;
+     if (relay) { // LDS (0082): a connection from the relay, never from this host's interfaces
+-        relayTcpPort = *relay ? ldsRelayTcpPort(*relay, to) : std::nullopt;
++        relayTcpPort = *relay ? ldsRelayTcpPort(*relay, to, tlsServerName) : std::nullopt;
+         if (!relayTcpPort)
+             return;
+     }
+--- a/Source/WebKit/NetworkProcess/webrtc/rice/RiceBackend.h
++++ b/Source/WebKit/NetworkProcess/webrtc/rice/RiceBackend.h
+@@ -93,7 +93,7 @@
+ 
+     void notifyIncomingData(unsigned streamId, WebCore::RTCIceProtocol, String&&, String&&, WebCore::SharedMemory::Handle&&);
+ 
+-    void allocateSocket(unsigned, unsigned, WebCore::RTCIceProtocol, const String&, const String&);
++    void allocateSocket(unsigned, unsigned, WebCore::RTCIceProtocol, const String&, const String&, const String& tlsServerName);
+     void removeSocket(unsigned, unsigned, WebCore::RTCIceProtocol, const String&, const String&);
+ 
+ private:
+--- a/Source/WebKit/NetworkProcess/webrtc/rice/RiceBackend.messages.in
++++ b/Source/WebKit/NetworkProcess/webrtc/rice/RiceBackend.messages.in
+@@ -29,7 +29,7 @@
+     ResolveAddress(String address) -> (Expected<String, WebCore::ExceptionData> result)
+     ResolveAddressSync(String address) -> (Expected<String, WebCore::ExceptionData> result) Synchronous
+     SetSocketTypeOfService(unsigned streamId, unsigned value);
+-    AllocateSocket(unsigned streamId, unsigned componentId, enum:uint8_t WebCore::RTCIceProtocol protocol, String from, String to);
++    AllocateSocket(unsigned streamId, unsigned componentId, enum:uint8_t WebCore::RTCIceProtocol protocol, String from, String to, String tlsServerName);
+     RemoveSocket(unsigned streamId, unsigned componentId, enum:uint8_t WebCore::RTCIceProtocol protocol, String from, String to);
+ }
+ 
+--- a/Source/WebKit/WebProcess/Network/webrtc/rice/RiceBackendProxy.cpp
++++ b/Source/WebKit/WebProcess/Network/webrtc/rice/RiceBackendProxy.cpp
+@@ -138,9 +138,9 @@
+     MessageSender::send(Messages::RiceBackend::SetSocketTypeOfService { streamId, value });
+ }
+ 
+-void RiceBackendProxy::allocateSocket(unsigned streamId, unsigned componentId, WebCore::RTCIceProtocol protocol, String&& from, String&& to)
++void RiceBackendProxy::allocateSocket(unsigned streamId, unsigned componentId, WebCore::RTCIceProtocol protocol, String&& from, String&& to, String&& tlsServerName)
+ {
+-    MessageSender::send(Messages::RiceBackend::AllocateSocket { streamId, componentId, protocol, WTF::move(from), WTF::move(to) });
++    MessageSender::send(Messages::RiceBackend::AllocateSocket { streamId, componentId, protocol, WTF::move(from), WTF::move(to), WTF::move(tlsServerName) });
+ }
+ 
+ void RiceBackendProxy::allocatedSocket(unsigned streamId, unsigned componentId, WebCore::RTCIceProtocol protocol, String&& from, String&& to, String&& socket)
+--- a/Source/WebKit/WebProcess/Network/webrtc/rice/RiceBackendProxy.h
++++ b/Source/WebKit/WebProcess/Network/webrtc/rice/RiceBackendProxy.h
+@@ -67,7 +67,7 @@
+ 
+     void finalizeStream(unsigned) final;
+     void setSocketTypeOfService(unsigned, unsigned) final;
+-    void allocateSocket(unsigned, unsigned, WebCore::RTCIceProtocol, String&&, String&&) final;
++    void allocateSocket(unsigned, unsigned, WebCore::RTCIceProtocol, String&&, String&&, String&&) final;
+     void removeSocket(unsigned, unsigned, WebCore::RTCIceProtocol, String&&, String&&) final;
+ 
+     void refRiceBackend() final { ref(); }

@@ -1,0 +1,19 @@
+LDS-Features:
+macOS: key redispatch
+--- a/ui/base/cocoa/command_dispatcher.mm
++++ b/ui/base/cocoa/command_dispatcher.mm
+@@ -198,6 +198,14 @@
+   CHECK(eventType == NSEventTypeKeyDown || eventType == NSEventTypeKeyUp ||
+         eventType == NSEventTypeFlagsChanged);
+ 
++  // Local Device Studio (mac-0043): outside a window server session (SSH, a daemon) every window's
++  // number is 0, so [NSApp sendEvent:] and -isEventBeingRedispatched: found some window by the
++  // event's number, not _owner, and an unhandled key (DevTools' Input.dispatchKeyEvent) went back
++  // to the page as a new keydown "Unidentified", again and again. There is no menu bar to give it to.
++  if (!_owner.windowNumber) {
++    return NO;
++  }
++
+   // To avoid incorrectly routing events, only redispatch if the target window
+   // is still key (https://crbug.com/514063409, https://crbug.com/517173918).
+   NSWindow* target_window = event.window ? event.window : _owner;

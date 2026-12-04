@@ -1,0 +1,192 @@
+Windows: lds screen refresh
+diff --git a/Source/WebCore/platform/graphics/win/DisplayRefreshMonitorWin.cpp b/Source/WebCore/platform/graphics/win/DisplayRefreshMonitorWin.cpp
+index c85a6d966..375ba5c06 100644
+--- a/Source/WebCore/platform/graphics/win/DisplayRefreshMonitorWin.cpp
++++ b/Source/WebCore/platform/graphics/win/DisplayRefreshMonitorWin.cpp
+@@ -26,10 +26,25 @@
+ #include "config.h"
+ #include "DisplayRefreshMonitorWin.h"
+ 
++#include <wtf/text/StringToIntegerConversion.h>
++#include <wtf/text/StringView.h>
++
+ namespace WebCore {
+ 
+ constexpr FramesPerSecond DefaultFramesPerSecond = 60;
+ 
++// Local Device Studio (native/webkit/win 0007, 0016's rate on this port): the captured device's display rate from
++// LDS_DISPLAY_REFRESH_HZ (an integer 1-240; otherwise stock 60 Hz on a 16 ms timer), at a 1/rate s interval.
++static FramesPerSecond ldsRefreshRate()
++{
++    static const FramesPerSecond rate = [] {
++        const char* value = getenv("LDS_DISPLAY_REFRESH_HZ");
++        auto hz = value ? parseInteger<unsigned>(StringView::fromLatin1(value)) : std::nullopt;
++        return hz && *hz >= 1 && *hz <= 240 ? *hz : 0;
++    }();
++    return rate;
++}
++
+ RefPtr<DisplayRefreshMonitorWin> DisplayRefreshMonitorWin::create(PlatformDisplayID displayID)
+ {
+     return adoptRef(*new DisplayRefreshMonitorWin(displayID));
+@@ -38,7 +53,7 @@ RefPtr<DisplayRefreshMonitorWin> DisplayRefreshMonitorWin::create(PlatformDispla
+ DisplayRefreshMonitorWin::DisplayRefreshMonitorWin(PlatformDisplayID displayID)
+     : DisplayRefreshMonitor(displayID)
+     , m_timer(RunLoop::mainSingleton(), "DisplayRefreshMonitorWin::Timer"_s, this, &DisplayRefreshMonitorWin::displayLinkCallbackFired)
+-    , m_currentUpdate({ 0, DefaultFramesPerSecond })
++    , m_currentUpdate({ 0, ldsRefreshRate() ? ldsRefreshRate() : DefaultFramesPerSecond })
+ {
+ }
+ 
+@@ -51,7 +66,7 @@ void DisplayRefreshMonitorWin::displayLinkCallbackFired()
+ bool DisplayRefreshMonitorWin::startNotificationMechanism()
+ {
+     if (!m_timer.isActive())
+-        m_timer.startRepeating(16_ms);
++        m_timer.startRepeating(ldsRefreshRate() ? Seconds(1.0 / m_currentUpdate.updatesPerSecond) : 16_ms);
+ 
+     return true;
+ }
+@@ -61,4 +76,25 @@ void DisplayRefreshMonitorWin::stopNotificationMechanism()
+     m_timer.stop();
+ }
+ 
++// A device rate above what this display's pages ask for (Safari's preference: near 60) runs at their rate, as a display
++// link does: updates the pages skip would stall them (rAF stopped at 120 and 240 Hz).
++void DisplayRefreshMonitorWin::adjustPreferredFramesPerSecond(FramesPerSecond preferredFramesPerSecond)
++{
++    if (!ldsRefreshRate() || !preferredFramesPerSecond)
++        return;
++    auto rate = std::min(ldsRefreshRate(), preferredFramesPerSecond);
++    if (rate == m_currentUpdate.updatesPerSecond)
++        return;
++    m_currentUpdate = { 0, rate };
++    if (m_timer.isActive())
++        m_timer.startRepeating(Seconds(1.0 / rate));
++}
++
++std::optional<FramesPerSecond> DisplayRefreshMonitorWin::displayNominalFramesPerSecond()
++{
++    if (auto rate = ldsRefreshRate())
++        return rate;
++    return std::nullopt;
++}
++
+ } // namespace WebCore
+diff --git a/Source/WebCore/platform/graphics/win/DisplayRefreshMonitorWin.h b/Source/WebCore/platform/graphics/win/DisplayRefreshMonitorWin.h
+index 356c84d96..b504f7486 100644
+--- a/Source/WebCore/platform/graphics/win/DisplayRefreshMonitorWin.h
++++ b/Source/WebCore/platform/graphics/win/DisplayRefreshMonitorWin.h
+@@ -40,6 +40,8 @@ private:
+ 
+     bool startNotificationMechanism() final;
+     void stopNotificationMechanism() final;
++    void adjustPreferredFramesPerSecond(FramesPerSecond) final; // LDS (win 0007)
++    std::optional<FramesPerSecond> displayNominalFramesPerSecond() final;
+     
+     void displayLinkCallbackFired();
+ 
+diff --git a/Source/WebCore/platform/win/PlatformScreenWin.cpp b/Source/WebCore/platform/win/PlatformScreenWin.cpp
+index 742bb02ce..8d1aba775 100644
+--- a/Source/WebCore/platform/win/PlatformScreenWin.cpp
++++ b/Source/WebCore/platform/win/PlatformScreenWin.cpp
+@@ -35,9 +35,50 @@
+ #include "LocalFrameView.h"
+ #include "NotImplemented.h"
+ #include <windows.h>
++#include <wtf/text/StringToIntegerConversion.h>
++#include <wtf/text/StringView.h>
+ 
+ namespace WebCore {
+ 
++// Local Device Studio (native/webkit/win 0007, 0012's screen on this port): the captured device's screen. On GTK the
++// virtual display has the device's size; here the screen is the host's, so LDS_SCREEN_SIZE ("width,height") gives it,
++// LDS_SCREEN_AVAIL ("left,top,width,height") its available area and LDS_COLOR_GAMUT=p3 a wide-gamut display, as
++// 0012 reads them on GTK. Each an integer list, width and height above 0; otherwise the monitor's own (stock).
++static std::optional<Vector<int>> ldsIntegers(const char* name, size_t count)
++{
++    const char* value = getenv(name);
++    if (!value)
++        return std::nullopt;
++    Vector<int> numbers;
++    for (auto part : StringView::fromLatin1(value).split(',')) {
++        auto number = parseInteger<int>(part);
++        if (!number)
++            return std::nullopt;
++        numbers.append(*number);
++    }
++    if (numbers.size() != count || numbers[count - 2] <= 0 || numbers[count - 1] <= 0)
++        return std::nullopt;
++    return numbers;
++}
++
++static std::optional<FloatRect> ldsScreenRect()
++{
++    static const std::optional<FloatRect> rect = []() -> std::optional<FloatRect> {
++        auto size = ldsIntegers("LDS_SCREEN_SIZE", 2);
++        return size ? std::optional<FloatRect>(FloatRect(0, 0, (*size)[0], (*size)[1])) : std::nullopt;
++    }();
++    return rect;
++}
++
++static std::optional<FloatRect> ldsScreenAvailableRect()
++{
++    static const std::optional<FloatRect> rect = []() -> std::optional<FloatRect> {
++        auto area = ldsIntegers("LDS_SCREEN_AVAIL", 4);
++        return area ? std::optional<FloatRect>(FloatRect((*area)[0], (*area)[1], (*area)[2], (*area)[3])) : std::nullopt;
++    }();
++    return rect;
++}
++
+ // Returns info for the default monitor if widget is NULL
+ static MONITORINFOEX monitorInfoForWidget(Widget* widget)
+ {
+@@ -91,12 +132,18 @@ bool screenHasInvertedColors()
+ 
+ FloatRect screenRect(Widget* widget)
+ {
++    if (auto rect = ldsScreenRect())
++        return *rect;
+     MONITORINFOEX monitorInfo = monitorInfoForWidget(widget);
+     return monitorInfo.rcMonitor;
+ }
+ 
+ FloatRect screenAvailableRect(Widget* widget)
+ {
++    if (auto rect = ldsScreenAvailableRect())
++        return *rect;
++    if (auto rect = ldsScreenRect())
++        return *rect;
+     MONITORINFOEX monitorInfo = monitorInfoForWidget(widget);
+     return monitorInfo.rcWork;
+ }
+@@ -108,7 +155,28 @@ DestinationColorSpace screenColorSpace(Widget*)
+ 
+ bool screenSupportsExtendedColor(Widget*)
+ {
+-    return false;
++    static const bool p3 = [] {
++        const char* value = getenv("LDS_COLOR_GAMUT");
++        return value && !strcmp(value, "p3");
++    }();
++    return p3;
++}
++
++#if ENABLE(TOUCH_EVENTS)
++// LDS device-lab (native/webkit/win 0009, 0007's on this port): a touch screen exactly when LDS_MAX_TOUCH_POINTS
++// (0-10) is above 0, the default of TouchEventDOMAttributesEnabled (ontouch*); otherwise this host's own (stock GTK reads
++// its display's; the port's stock was always true).
++bool screenHasTouchDevice()
++{
++    static const bool touch = [] {
++        const char* value = getenv("LDS_MAX_TOUCH_POINTS");
++        auto points = value ? parseInteger<int>(StringView::fromLatin1(value)) : std::nullopt;
++        if (points && *points >= 0 && *points <= 10)
++            return *points > 0;
++        return GetSystemMetrics(SM_MAXIMUMTOUCHES) > 0;
++    }();
++    return touch;
+ }
++#endif
+ 
+ } // namespace WebCore

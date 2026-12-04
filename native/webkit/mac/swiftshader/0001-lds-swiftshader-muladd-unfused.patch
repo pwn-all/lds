@@ -1,0 +1,26 @@
+macOS: swiftshader muladd unfused
+--- a/src/Reactor/LLVMReactor.cpp
++++ b/src/Reactor/LLVMReactor.cpp
+@@ -3090,8 +3090,9 @@
+ 
+ RValue<Float4> MulAdd(RValue<Float4> x, RValue<Float4> y, RValue<Float4> z)
+ {
+-	auto func = GET_INTRINSIC_DECLARATION(jit->module.get(), llvm::Intrinsic::fmuladd, { T(Float4::type()) });
+-	return RValue<Float4>(V(jit->builder->CreateCall(func, { V(x.value()), V(y.value()), V(z.value()) })));
++	// Local Device Studio (native/webkit mac): x * y + z, rounded twice, as Subzero computes it on every other LDS host
++	// (llvm.fmuladd fuses where the CPU has FMA: AArch64 always), so shaders give the same bits on every host
++	return RValue<Float4>(Nucleus::createFAdd(Nucleus::createFMul(x.value(), y.value()), z.value()));
+ }
+ 
+ RValue<Float4> FMA(RValue<Float4> x, RValue<Float4> y, RValue<Float4> z)
+@@ -4433,8 +4434,8 @@
+ 
+ RValue<SIMD::Float> MulAdd(RValue<SIMD::Float> x, RValue<SIMD::Float> y, RValue<SIMD::Float> z)
+ {
+-	auto func = GET_INTRINSIC_DECLARATION(jit->module.get(), llvm::Intrinsic::fmuladd, { T(SIMD::Float::type()) });
+-	return RValue<SIMD::Float>(V(jit->builder->CreateCall(func, { V(x.value()), V(y.value()), V(z.value()) })));
++	// Local Device Studio (native/webkit mac): unfused, as the Float4 MulAdd above
++	return RValue<SIMD::Float>(Nucleus::createFAdd(Nucleus::createFMul(x.value(), y.value()), z.value()));
+ }
+ 
+ RValue<SIMD::Float> FMA(RValue<SIMD::Float> x, RValue<SIMD::Float> y, RValue<SIMD::Float> z)

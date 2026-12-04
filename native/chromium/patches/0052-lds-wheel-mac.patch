@@ -1,0 +1,167 @@
+LDS-Features: wheel_mac
+--- a/content/app/lds_switches_c.inc
++++ b/content/app/lds_switches_c.inc
+@@ -180,10 +180,11 @@
+                   ? nullptr
+                   : "not base64 JSON {light, dark: {keyword: RRGGBBAA}} of the documented shape";
+      }, .in_file = true},
+-    // patch 0049 (wheel): pixels a wheel notch scrolls (ui/events/blink/web_input_event.cc)
++    // patch 0049 (wheel): pixels a wheel notch scrolls (ui/events/blink/web_input_event.cc); patch
++    // 0052 (wheel_mac): mac, a notch as Chrome on macOS reports it (ui/events/blink/lds_mac_wheel.h)
+     {.name = "lds-wheel",
+      .problem = [](std::string_view v) -> const char* {
+-       return Int(v, 1, 1000) ? nullptr : "not an integer 1..1000";
++       return Int(v, 1, 1000) || v == "mac" ? nullptr : "not an integer 1..1000 or mac";
+      }},
+     // patch 0049 (barcode_formats): BarcodeDetector.getSupportedFormats(), FORMAT[,FORMAT]
+     // (services/shape_detection/lds_barcode_formats.h)
+--- /dev/null
++++ b/lds/mac_wheel_unittest.cc
+@@ -0,0 +1,45 @@
++// Local Device Studio (see native/chromium in LDS), chain C: patch 0052's model of a macOS wheel
++// notch (ui/events/blink/lds_mac_wheel.h) and --lds-wheel=mac in the startup check.
++
++#include "content/app/lds_switches.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "ui/events/blink/lds_mac_wheel.h"
++
++namespace ui::lds {
++namespace {
++
++TEST(LdsMacWheelTest, ATenthOfALinePerNotchAcceleratedWhenFast) {
++  MacWheel w;
++  base::TimeTicks t = base::TimeTicks() + base::Seconds(10);
++  EXPECT_EQ(w.Pixels(0, -1, t), std::make_pair(0.f, -4.000244140625f));  // a lone notch
++  t += base::Milliseconds(200);
++  EXPECT_EQ(w.Pixels(0, -1, t).second, -4.000244140625f);  // slow: no acceleration
++  std::pair<float, float> p;
++  for (int i = 0; i < 9; ++i) {
++    t += base::Milliseconds(i ? 50 : 500);  // a pause first: starts over
++    p = w.Pixels(0, -1, t);
++  }
++  EXPECT_EQ(p.second, -5 * 4.000244140625f);  // 20 notches a second: round(3^1.5) = 5
++  t += base::Milliseconds(50);
++  EXPECT_EQ(w.Pixels(0, 1, t).second, 4.000244140625f);  // a turn starts over
++  t += base::Milliseconds(50);
++  EXPECT_EQ(w.Pixels(1, 0, t), std::make_pair(4.000244140625f, 0.f));  // so does the other axis
++  for (int i = 0; i < 9; ++i) {
++    t += base::Milliseconds(1);
++    p = w.Pixels(1, 0, t);
++  }
++  EXPECT_EQ(p.first, 128 * 4.000244140625f);  // at most 128
++  t += base::Milliseconds(500);
++  EXPECT_EQ(w.Pixels(1, 0, t).first, 4.000244140625f);  // so does a pause
++  EXPECT_EQ(w.Pixels(0, 0, t), std::make_pair(0.f, 0.f));
++}
++
++TEST(LdsMacWheelTest, TheSwitchTakesMac) {
++  EXPECT_EQ(content::lds::LdsSwitchProblem("lds-wheel", "mac"), nullptr);
++  EXPECT_EQ(content::lds::LdsSwitchProblem("lds-wheel", "120"), nullptr);
++  EXPECT_NE(content::lds::LdsSwitchProblem("lds-wheel", "Mac"), nullptr);
++  EXPECT_NE(content::lds::LdsSwitchProblem("lds-wheel", "mac,1"), nullptr);
++}
++
++}  // namespace
++}  // namespace ui::lds
+--- a/lds/tests_c.gni
++++ b/lds/tests_c.gni
+@@ -12,5 +12,6 @@
+   "webauthn_unittest.cc",
+   "platform_media_unittest.cc",
+   "video_devices_unittest.cc",
++  "mac_wheel_unittest.cc",
+ ]
+ lds_tests_c_deps = []
+--- /dev/null
++++ b/ui/events/blink/lds_mac_wheel.h
+@@ -0,0 +1,61 @@
++// Local Device Studio (see native/chromium in LDS), patch 0052 (feature wheel_mac):
++// --lds-wheel=mac, a wheel notch as Chrome on macOS reports one from a notched mouse
++// (components/input/web_input_event_builders_mac.mm): the pixels are NSEvent.deltaY times 40
++// (kScrollbarPixelsPerCocoaTick), and macOS gives a notch 0.1 line in 16.16 fixed point (0x199a,
++// so 4.000244140625 px) times the whole number its scroll acceleration makes of it; deltaMode
++// stays pixels and wheelDelta 120 a notch (the raw ticks).
++//
++// The acceleration is a model, not macOS's curve (accuracy: plausible), after IOHIDFamily's scroll
++// constants: the mean gap between the notches in one direction, over the last 8 (a running mean; a
++// turn, another axis or a pause of 500 ms starts over); at 150 ms or more a notch counts 1, faster
++// round((150 / gap)^1.5), at most 128. So a lone notch is 4.000244140625 px, 10 notches a second
++// 8.00048828125 each, 20 a second 20.001220703125, 40 a second 60.003662109375.
++
++#ifndef UI_EVENTS_BLINK_LDS_MAC_WHEEL_H_
++#define UI_EVENTS_BLINK_LDS_MAC_WHEEL_H_
++
++#include <algorithm>
++#include <cmath>
++#include <utility>
++
++#include "base/time/time.h"
++
++namespace ui::lds {
++
++inline constexpr double kMacNotchPixels = 40.0 * 0x199a / 65536;  // 4.000244140625
++
++class MacWheel {
++ public:
++  // The pixels of one event of `x`, `y` notches at `now`, as Chrome on macOS reports them.
++  std::pair<float, float> Pixels(float x, float y, base::TimeTicks now) {
++    if (x == 0 && y == 0) {
++      return {0, 0};
++    }
++    const int direction = (y != 0 ? 2 : 0) + ((y != 0 ? y : x) > 0 ? 1 : 0);
++    const double gap = (now - last_).InMillisecondsF();
++    if (direction != direction_ || last_.is_null() || gap >= 500) {
++      gaps_ = 0;
++    } else {
++      gaps_ = std::min(gaps_ + 1, 8);
++      mean_ms_ += (gap - mean_ms_) / gaps_;
++    }
++    direction_ = direction;
++    last_ = now;
++    const double ms = std::max(1.0, mean_ms_);
++    const int count = !gaps_ || ms >= 150
++                          ? 1
++                          : std::min(128, static_cast<int>(std::lround(std::pow(150 / ms, 1.5))));
++    return {static_cast<float>(x * count * kMacNotchPixels),
++            static_cast<float>(y * count * kMacNotchPixels)};
++  }
++
++ private:
++  base::TimeTicks last_;
++  double mean_ms_ = 0;
++  int gaps_ = 0;
++  int direction_ = -1;
++};
++
++}  // namespace ui::lds
++
++#endif  // UI_EVENTS_BLINK_LDS_MAC_WHEEL_H_
+--- a/ui/events/blink/web_input_event.cc
++++ b/ui/events/blink/web_input_event.cc
+@@ -15,6 +15,7 @@
+ #include "ui/base/ui_base_features.h"
+ #include "ui/events/blink/blink_event_util.h"
+ #include "ui/events/blink/blink_features.h"
++#include "ui/events/blink/lds_mac_wheel.h"
+ #include "ui/events/event.h"
+ #include "ui/events/event_target.h"
+ #include "ui/events/event_utils.h"
+@@ -495,6 +496,18 @@
+     webkit_event.delta_x = webkit_event.delta_x * lds_notch / MouseWheelEvent::kWheelDelta;
+     webkit_event.delta_y = webkit_event.delta_y * lds_notch / MouseWheelEvent::kWheelDelta;
+   }
++  // Local Device Studio (--lds-wheel=mac, patch 0052, feature wheel_mac): a notch as Chrome on
++  // macOS reports it, accelerated (ui/events/blink/lds_mac_wheel.h); the ticks stay as above.
++  static const bool lds_mac =
++      base::CommandLine::InitializedForCurrentProcess() &&
++      base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII("lds-wheel") == "mac";
++  if (lds_mac && webkit_event.delta_units == ui::ScrollGranularity::kScrollByPixel) {
++    static lds::MacWheel mac_wheel;  // the browser's UI thread only
++    const auto [x, y] = mac_wheel.Pixels(webkit_event.wheel_ticks_x, webkit_event.wheel_ticks_y,
++                                          event.time_stamp());
++    webkit_event.delta_x = x;
++    webkit_event.delta_y = y;
++  }
+   webkit_event.tilt_x = event.pointer_details().tilt_x;
+   webkit_event.tilt_y = event.pointer_details().tilt_y;
+   webkit_event.force = event.pointer_details().force;

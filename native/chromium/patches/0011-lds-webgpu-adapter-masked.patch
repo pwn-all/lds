@@ -1,0 +1,32 @@
+LDS-Features: webgpu_adapter_masked
+--- a/third_party/blink/renderer/modules/webgpu/gpu_adapter.cc
++++ b/third_party/blink/renderer/modules/webgpu/gpu_adapter.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "third_party/blink/renderer/modules/webgpu/gpu_adapter.h"
+ 
++#include "base/command_line.h"  // Local Device Studio
+ #include "gpu/config/lds_webgl_identity.h"  // Local Device Studio
+ #include "services/metrics/public/cpp/ukm_builders.h"
+ #include "third_party/blink/renderer/bindings/core/v8/script_promise_resolver.h"
+@@ -109,12 +110,19 @@
+   // Masked: none at all, as WEBGL_debug_renderer_info is not offered (Firefox reports
+   // them empty too).
+   const gpu::LdsWebGLIdentity& lds = gpu::GetLdsWebGLIdentity();
++  // Masked empties them only with --lds-webgpu-masked (a per-profile setting); without
++  // it a masked profile keeps the host's GPUAdapterInfo.
++  static const bool lds_webgpu_masked =
++      base::CommandLine::InitializedForCurrentProcess() &&
++      base::CommandLine::ForCurrentProcess()->HasSwitch("lds-webgpu-masked");
+   for (auto [value, field] : {std::pair(&lds.webgpu_vendor, &vendor_),
+                               std::pair(&lds.webgpu_architecture, &architecture_),
+                               std::pair(&lds.webgpu_device, &device_),
+                               std::pair(&lds.webgpu_description, &description_)}) {
+     if (lds.masked) {
+-      *field = g_empty_string;
++      if (lds_webgpu_masked) {
++        *field = g_empty_string;
++      }
+     } else if (*value) {
+       *field = String::FromUtf8(**value);
+     }

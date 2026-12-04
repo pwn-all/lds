@@ -1,0 +1,99 @@
+LDS-Features: font_optical_size
+--- a/third_party/blink/renderer/platform/fonts/skia/font_cache_skia.cc
++++ b/third_party/blink/renderer/platform/fonts/skia/font_cache_skia.cc
+@@ -51,6 +51,7 @@
+ #include "third_party/blink/renderer/platform/fonts/font_face_creation_params.h"
+ #include "third_party/blink/renderer/platform/fonts/font_fallback_priority.h"
+ #include "third_party/blink/renderer/platform/fonts/font_global_context.h"
++#include "third_party/blink/renderer/platform/fonts/lds_font_platform.h"
+ #include "third_party/blink/renderer/platform/fonts/simple_font_data.h"
+ #include "third_party/blink/renderer/platform/fonts/skia/sktypeface_factory.h"
+ #include "third_party/blink/renderer/platform/language.h"
+@@ -310,6 +311,59 @@
+ }
+ 
+ #if !BUILDFLAG(IS_WIN)
++namespace {
++
++// LDS patch 0064 (--lds-font-platform=mac, patch 0033's): CoreText sets a local variable font's optical size to its
++// size (font-optical-sizing: auto), as FontCustomPlatformData does here for web fonts; macOS's SF (SFNS.ttf, opsz
++// 17-96) draws its Text design at 16 px on a Mac and its default Display design (28) here otherwise. The other axes
++// keep the matched face's position (its weight); an explicit opsz in font-variation-settings wins.
++sk_sp<SkTypeface> LdsWithOpticalSize(sk_sp<SkTypeface> typeface,
++                                     const FontDescription& description,
++                                     float font_size) {
++  constexpr SkFourByteTag kOpszTag = SkSetFourByteTag('o', 'p', 's', 'z');
++  if (const FontVariationSettings* settings = description.VariationSettings()) {
++    for (const auto& setting : *settings) {
++      if (setting.Tag() == kOpszTag) {
++        return typeface;
++      }
++    }
++  }
++  const int count = typeface->getVariationDesignParameters({});
++  if (count <= 0) {
++    return typeface;
++  }
++  Vector<SkFontParameters::Variation::Axis> axes(count);
++  Vector<SkFontArguments::VariationPosition::Coordinate> position(count);
++  if (typeface->getVariationDesignParameters(axes) != count ||
++      typeface->getVariationDesignPosition(position) != count) {
++    return typeface;
++  }
++  for (const auto& axis : axes) {
++    if (axis.tag != kOpszTag) {
++      continue;
++    }
++    const float opsz = std::clamp(font_size, axis.min, axis.max);
++    for (auto& coordinate : position) {
++      if (coordinate.axis == kOpszTag) {
++        if (coordinate.value == opsz) {
++          return typeface;
++        }
++        coordinate.value = opsz;
++      }
++    }
++    SkFontArguments args;
++    args.setVariationDesignPosition(
++        {position.data(), static_cast<int>(position.size())});
++    if (sk_sp<SkTypeface> sized = typeface->makeClone(args)) {
++      return sized;
++    }
++    return typeface;
++  }
++  return typeface;
++}
++
++}  // namespace
++
+ const FontPlatformData* FontCache::CreateFontPlatformData(
+     const FontDescription& font_description,
+     const FontFaceCreationParams& creation_params,
+@@ -344,10 +398,24 @@
+   if (!typeface)
+     return nullptr;
+ 
++  if (GetLdsFontPlatform() == LdsFontPlatform::kMac &&
++      font_description.FontOpticalSizing() == kAutoOpticalSizing) {
++    typeface = LdsWithOpticalSize(std::move(typeface), font_description,
++                                  font_size);
++  }
++
++  // Local Device Studio (--lds-font-platform=mac): Chrome on macOS emboldens a face without
++  // CoreText's bold trait for a weight above 500 (mac/font_cache_mac.mm); Linux's rule, 200 above the
++  // face's weight, emboldened Apple Chancery (OS/2 weight 0) at 400, a quarter pixel on each side
++  const bool lds_mac_bold = GetLdsFontPlatform() == LdsFontPlatform::kMac &&
++                            font_description.Weight() > FontSelectionValue(500) &&
++                            !typeface->isBold();
+   bool synthetic_bold =
+-      (font_description.Weight() >
+-           FontSelectionValue(200) +
+-               FontSelectionValue(typeface->fontStyle().weight()) ||
++      ((GetLdsFontPlatform() == LdsFontPlatform::kMac
++            ? lds_mac_bold
++            : font_description.Weight() >
++                  FontSelectionValue(200) +
++                      FontSelectionValue(typeface->fontStyle().weight())) ||
+        font_description.IsSyntheticBold()) &&
+       font_description.GetFontSynthesisWeight() ==
+           FontDescription::kAutoFontSynthesisWeight;

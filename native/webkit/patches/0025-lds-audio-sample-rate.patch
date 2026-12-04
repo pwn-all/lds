@@ -1,0 +1,32 @@
+Subject: [PATCH] LDS: audio sample rate
+
+LDS-Features: audio_sample_rate
+--- a/Source/WebCore/platform/audio/gstreamer/AudioDestinationGStreamer.cpp
++++ b/Source/WebCore/platform/audio/gstreamer/AudioDestinationGStreamer.cpp
+@@ -120,7 +120,14 @@
+ 
+ float AudioDestination::hardwareSampleRate()
+ {
+-    return 44100;
++    // LDS device-lab: the device's output rate (LDS_AUDIO_SAMPLE_RATE, a rate AudioContext supports), so sampleRate and
++    // baseLatency (128 frames per buffer / rate) are the device's; the pipeline resamples to the audio sink. Unset,
++    // empty or out of range: WebKitGTK's fixed 44100.
++    static const float rate = [] {
++        auto value = WTF::parseInteger<int>(StringView::fromLatin1(g_getenv("LDS_AUDIO_SAMPLE_RATE")));
++        return value && *value >= 3000 && *value <= 384000 ? static_cast<float>(*value) : 44100.f;
++    }();
++    return rate;
+ }
+ 
+ unsigned long AudioDestination::maxChannelCount()
+@@ -214,7 +221,9 @@
+ 
+ unsigned AudioDestinationGStreamer::framesPerBuffer() const
+ {
+-    return webkitWebAudioSourceFramesPerBuffer();
++    // Local Device Studio (0025): AudioContext.baseLatency is one render quantum over the rate, as
++    // Safari's and WebKitGTK 2.52's; 2.54's GstBuffers still carry four quanta each.
++    return AudioUtilities::renderQuantumSize;
+ }
+ 
+ MediaTime AudioDestinationGStreamer::outputLatency() const

@@ -1,0 +1,58 @@
+Subject: [PATCH] LDS: font full name
+
+--- a/Source/WebCore/platform/graphics/skia/FontCacheSkia.cpp
++++ b/Source/WebCore/platform/graphics/skia/FontCacheSkia.cpp
+@@ -49,6 +49,7 @@
+ #include <dwrite.h>
+ #include <skia/ports/SkTypeface_win.h>
+ #else
++#include <fontconfig/fontconfig.h>
+ #include <skia/ports/SkFontMgr_fontconfig.h>
+ #endif
+ WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_END
+@@ -454,6 +455,34 @@
+     return WTF::move(typeface);
+ }
+ 
++#if !OS(ANDROID) && !PLATFORM(WIN)
++// Local Device Studio (0055): CoreText also finds a face by its full name ("Al Bayan Bold", "Al Bayan Plain"), so
++// Safari draws font-family: "Al Bayan Bold" where a fontconfig family match finds nothing (a Mac's Safari lists 337
++// fonts on a font-listing page, an LDS Safari session 201). With LDS_APPLE_CSS (patch 0036: a Safari profile) the face whose
++// full name it is, among the session's own fonts (fontconfig's current configuration), when no family has the name.
++static sk_sp<SkTypeface> ldsFaceByFullName(SkFontMgr& manager, const CString& name)
++{
++    FcPattern* pattern = FcPatternCreate();
++    FcPatternAddString(pattern, FC_FULLNAME, reinterpret_cast<const FcChar8*>(name.data()));
++    FcObjectSet* objects = FcObjectSetBuild(FC_FILE, FC_INDEX, nullptr);
++    FcFontSet* fonts = FcFontList(nullptr, pattern, objects);
++    sk_sp<SkTypeface> typeface;
++    if (fonts && fonts->nfont > 0) {
++        FcChar8* file = nullptr;
++        int index = 0;
++        if (FcPatternGetString(fonts->fonts[0], FC_FILE, 0, &file) == FcResultMatch && file) {
++            FcPatternGetInteger(fonts->fonts[0], FC_INDEX, 0, &index);
++            typeface = manager.makeFromFile(reinterpret_cast<const char*>(file), index);
++        }
++    }
++    if (fonts)
++        FcFontSetDestroy(fonts);
++    FcObjectSetDestroy(objects);
++    FcPatternDestroy(pattern);
++    return typeface;
++}
++#endif
++
+ std::unique_ptr<FontPlatformData> FontCache::createFontPlatformData(const FontDescription& fontDescription, const AtomString& family, const FontCreationContext& fontCreationContext, OptionSet<FontLookupOptions> options)
+ {
+     if (isUnsupportedFamilyFont(family))
+@@ -461,6 +490,10 @@
+     auto familyName = getFamilyNameStringFromFamily(family);
+     auto skFontStyle = skiaFontStyle(fontDescription);
+     auto typeface = fontManager().matchFamilyStyle(familyName.utf8().data(), skFontStyle);
++#if !OS(ANDROID) && !PLATFORM(WIN)
++    if (!typeface && ldsAppleCSS() != LDSApplePlatform::None)
++        typeface = ldsFaceByFullName(fontManager(), familyName.utf8());
++#endif
+     if (!typeface)
+         return nullptr;
+ 

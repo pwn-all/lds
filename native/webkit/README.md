@@ -1,0 +1,67 @@
+# Building LDS WebKit
+
+Safari and iPhone identities (Safari, Chrome on iOS) run on LDS's own WebKit build, made from the WebKit release in
+`VERSION` (**2.54.4**) with the changes in this directory. The system's WebKit is never used. LDS finds the build by
+itself and checks it against its manifest before every session.
+
+## Linux
+
+Ubuntu 26.04 (Fedora and Silverblue: inside a `toolbox` or `distrobox` with Ubuntu 26.04). About 10 CPU hours and
+30 GB of disk. Enable the `deb-src` entries of your APT sources first.
+
+```sh
+sudo apt build-dep webkit2gtk
+sudo apt install cargo python3-jinja2 python3-cairo python3-gi-cairo ninja-build
+cargo install cargo-c
+sudo native/webkit/build.sh
+```
+
+Without arguments the recipe downloads Debian's source package of the release into `~/webkit-build`, checks it against
+the pinned checksums, builds it and installs it into `/opt/lds-webkitgtk-<version>`. `native/webkit/build.sh SRC DEST`
+takes an unpacked source tree and another destination; the destination is fixed at build time, so build it where it
+will run.
+
+## Windows 11+
+
+Visual Studio 2026 (Community or Build Tools) with "Desktop development with C++", LLVM (clang-cl), CMake, Ninja,
+Python 3, Perl, Ruby, gperf, Rust with `cargo-c`, and the GStreamer MSVC SDK (runtime and development, installed to
+`C:\gstreamer\1.0\msvc_x86_64`). About 2.5 GB of memory per job. From a "x64 Native Tools" prompt:
+
+```bat
+powershell -ExecutionPolicy Bypass -File native\webkit\win\setup.ps1 -Src C:\wk\WebKit
+powershell -ExecutionPolicy Bypass -File native\webkit\win\build-flite.ps1
+powershell -ExecutionPolicy Bypass -File native\webkit\win\build-rice.ps1
+powershell -ExecutionPolicy Bypass -File native\webkit\win\build-core-math.ps1
+py native\webkit\win\build-webgpu.py C:\wk\deps 16
+native\webkit\win\build.cmd C:\wk\WebKit 16
+py native\webkit\win\manifest.py C:\wk\WebKit
+```
+
+The helper builds go to `C:\wk\deps` once per version; the result stays in `C:\wk\WebKit\WebKitBuild\Release`, where
+the last step adds what it needs at run time and its manifest. Point LDS at it before `lds serve`:
+`set LDS_WEBKIT_PREFIX=C:\wk\WebKit\WebKitBuild\Release` (or copy that directory to
+`%ProgramData%\LDS\lds-webkit-2.54.4`, where LDS looks by itself).
+
+## macOS (Apple Silicon)
+
+Xcode (not only the Command Line Tools), Git and Python 3.
+
+```sh
+git clone --depth 1 --branch webkitgtk-2.54.4 https://github.com/WebKit/WebKit.git ~/wk
+LDS="$PWD"   # this repository
+(cd ~/wk && for p in "$LDS"/native/webkit/patches/*.patch "$LDS"/native/webkit/mac/patches/*.patch; do git apply "$p"; done)
+python3 native/webkit/mac/build-webgpu.py ~/wk ~/wk-deps 6
+(cd ~/wk && Tools/Scripts/build-webkit --release --architecture=arm64 --only="Everything up to MiniBrowser" -jobs 6 \
+  GCC_TREAT_WARNINGS_AS_ERRORS=NO LDS_DEPS="$HOME/wk-deps" LDS_ANGLE_VULKAN=YES LDS_DAWN=YES)
+python3 native/webkit/mac/manifest.py ~/wk
+```
+
+## Where LDS looks for builds
+
+| OS | Location |
+|---|---|
+| Linux | `/opt/lds-webkitgtk-<version>` (or `LDS_WEBKIT_PREFIX`) |
+| Windows | `%ProgramData%\LDS\lds-webkit-<version>` (or `LDS_WEBKIT_PREFIX`) |
+| macOS | `~/Library/Application Support/LDS/lds-webkit-<version>` |
+
+`lds doctor` shows the WebKit build LDS will use.

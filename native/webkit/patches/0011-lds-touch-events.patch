@@ -1,0 +1,107 @@
+Subject: [PATCH] LDS: touch events
+
+--- a/Source/WebCore/bindings/js/WebCoreBuiltinNames.h
++++ b/Source/WebCore/bindings/js/WebCoreBuiltinNames.h
+@@ -469,6 +469,9 @@
+     macro(TextTrackCue) \
+     macro(TextTrackCueGeneric) \
+     macro(ToggleEvent) \
++    macro(Touch) \
++    macro(TouchEvent) \
++    macro(TouchList) \
+     macro(TransformStream) \
+     macro(TransformStreamDefaultController) \
+     macro(TrustedHTML) \
+--- a/Source/WebCore/dom/Document+Touch.idl
++++ b/Source/WebCore/dom/Document+Touch.idl
+@@ -18,8 +18,10 @@
+  * Boston, MA 02110-1301, USA.
+  */
+ 
++// LDS device-lab: absent with LDS_TOUCH_EVENTS=none (Safari on macOS has no Touch Events API).
+ [
+     Conditional=TOUCH_EVENTS,
++    EnabledByDeprecatedGlobalSetting=LdsTouchEventsEnabled,
+     ImplementedBy=DocumentTouch
+ ] partial interface Document {
+     // FIXME: This has been dropped from the standard now that Touch has a constructor.
+--- a/Source/WebCore/dom/Document.cpp
++++ b/Source/WebCore/dom/Document.cpp
+@@ -7239,7 +7239,8 @@
+ #endif
+ 
+ #if ENABLE(TOUCH_EVENTS)
+-    if (equalLettersIgnoringASCIICase(type, "touchevent"_s))
++    // LDS device-lab: NotSupportedError with LDS_TOUCH_EVENTS=none, as in Safari on macOS.
++    if (equalLettersIgnoringASCIICase(type, "touchevent"_s) && DeprecatedGlobalSettings::ldsTouchEventsEnabled())
+         return Ref<Event> { TouchEvent::createForBindings() };
+ #endif
+ 
+--- a/Source/WebCore/dom/Touch.idl
++++ b/Source/WebCore/dom/Touch.idl
+@@ -25,8 +25,10 @@
+ 
+ // https://w3c.github.io/touch-events/#touch-interface
+ 
++// LDS device-lab: absent with LDS_TOUCH_EVENTS=none (Safari on macOS has no Touch Events API).
+ [
+     Conditional=TOUCH_EVENTS,
++    EnabledByDeprecatedGlobalSetting=LdsTouchEventsEnabled,
+     Exposed=Window
+ ] interface Touch {
+     readonly attribute double              clientX;
+--- a/Source/WebCore/dom/TouchEvent.idl
++++ b/Source/WebCore/dom/TouchEvent.idl
+@@ -25,8 +25,10 @@
+ 
+ // https://w3c.github.io/touch-events/#touchevent-interface
+ 
++// LDS device-lab: absent with LDS_TOUCH_EVENTS=none (Safari on macOS has no Touch Events API).
+ [
+     Conditional=TOUCH_EVENTS,
++    EnabledByDeprecatedGlobalSetting=LdsTouchEventsEnabled,
+     Exposed=Window
+ ] interface TouchEvent : UIEvent {
+     constructor([AtomString] DOMString type, optional TouchEventInit eventInitDict = {});
+--- a/Source/WebCore/dom/TouchList.idl
++++ b/Source/WebCore/dom/TouchList.idl
+@@ -25,8 +25,10 @@
+ 
+ // https://w3c.github.io/touch-events/#touchlist-interface
+ 
++// LDS device-lab: absent with LDS_TOUCH_EVENTS=none (Safari on macOS has no Touch Events API).
+ [
+     Conditional=TOUCH_EVENTS,
++    EnabledByDeprecatedGlobalSetting=LdsTouchEventsEnabled,
+     Exposed=Window
+ ] interface TouchList {
+     readonly attribute unsigned long length;
+--- a/Source/WebCore/page/DeprecatedGlobalSettings.cpp
++++ b/Source/WebCore/page/DeprecatedGlobalSettings.cpp
+@@ -152,6 +152,15 @@
+     return ldsEnvironment("LDS_NAVIGATOR_AUDIO_SESSION");
+ }
+ 
++bool DeprecatedGlobalSettings::ldsTouchEventsEnabled()
++{
++    static const bool enabled = [] {
++        const char* value = ldsEnvironment("LDS_TOUCH_EVENTS");
++        return !value || strcmp(value, "none");
++    }();
++    return enabled;
++}
++
+ #if ENABLE(WEB_PUSH_NOTIFICATIONS)
+ 
+ bool DeprecatedGlobalSettings::builtInNotificationsEnabled()
+--- a/Source/WebCore/page/DeprecatedGlobalSettings.h
++++ b/Source/WebCore/page/DeprecatedGlobalSettings.h
+@@ -121,6 +121,8 @@
+     static bool ldsNavigatorStandaloneEnabled(); // LDS_NAVIGATOR_STANDALONE is set
+     static bool ldsNavigatorStandalone(); // its value: "true" or "1"
+     static bool ldsAudioSessionEnabled(); // LDS_NAVIGATOR_AUDIO_SESSION is set: navigator.audioSession and AudioSession exist
++    // LDS device-lab: false only for LDS_TOUCH_EVENTS=none (a device without touch: Safari on macOS has no Touch Events API).
++    static bool ldsTouchEventsEnabled();
+ 
+ #if ENABLE(MODEL_ELEMENT)
+     static void setModelDocumentEnabled(bool isEnabled) { singleton().m_modelDocumentEnabled = isEnabled; }

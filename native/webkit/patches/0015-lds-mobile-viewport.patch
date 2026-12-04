@@ -1,0 +1,123 @@
+Subject: [PATCH] LDS: mobile viewport
+
+--- a/Source/WebKit/Shared/WebEventConversion.cpp
++++ b/Source/WebKit/Shared/WebEventConversion.cpp
+@@ -38,6 +38,20 @@
+ 
+ namespace WebKit {
+ 
++#if PLATFORM(GTK)
++// LDS device-lab: on a phone (LDS_MOBILE_VIEWPORT=1) the mouse events WebKitGTK synthesizes from touches are a tap's
++// compatibility events (SyntheticClickType::OneFingerTap, as iOS's synthetic click): WebCore dispatches no mouse-type
++// pointer events for them. Otherwise stock (GTK leaves every mouse event NoTap).
++static bool ldsMobileViewport()
++{
++    static const bool mobile = [] {
++        const char* value = getenv("LDS_MOBILE_VIEWPORT");
++        return value && !strcmp(value, "1");
++    }();
++    return mobile;
++}
++#endif
++
+ WebCore::MouseButton platform(WebMouseEventButton button)
+ {
+     switch (button) {
+@@ -308,6 +322,8 @@
+         m_menuTypeForEvent = webEvent.menuTypeForEvent();
+ #elif PLATFORM(GTK)
+         m_isTouchEvent = webEvent.isTouchEvent();
++        if (ldsMobileViewport() && m_isTouchEvent == WebCore::PlatformMouseEvent::IsTouch::Yes)
++            m_syntheticClickType = WebCore::SyntheticClickType::OneFingerTap;
+ #endif
+ 
+         m_pointerId = webEvent.pointerId();
+--- a/Source/WebKit/WebProcess/WebPage/WebPage.cpp
++++ b/Source/WebKit/WebProcess/WebPage/WebPage.cpp
+@@ -374,6 +374,7 @@
+ #include <wtf/SetForScope.h>
+ #include <wtf/SystemTracing.h>
+ #include <wtf/text/MakeString.h>
++#include <wtf/text/StringToIntegerConversion.h>
+ #include <wtf/text/TextStream.h>
+ 
+ #if ENABLE(APP_HIGHLIGHTS)
+@@ -525,6 +526,57 @@
+ namespace WebKit {
+ using namespace WebCore;
+ 
++// LDS device-lab: a phone's viewport (LDS_MOBILE_VIEWPORT=1; otherwise stock): the page lays out at the width its
++// viewport meta asks for, 980 CSS pixels without one (Settings::layoutFallbackWidth), and the view is scaled to fit,
++// as Safari on iOS; WebKitGTK's own fixed-layout mode (viewportPropertiesDidChange).
++static bool ldsMobileViewport()
++{
++    static const bool mobile = [] {
++        const char* value = getenv("LDS_MOBILE_VIEWPORT");
++        return value && !strcmp(value, "1");
++    }();
++    return mobile;
++}
++
++// LDS device-lab: the captured device's safe-area insets for env(safe-area-inset-*), from LDS_SAFE_AREA_INSETS
++// ("auto:T,R,B,L;cover:T,R,B,L" in CSS pixels, non-negative integers: the insets a page with viewport-fit auto and
++// with viewport-fit=cover gets; otherwise stock, none).
++static std::optional<std::pair<FloatBoxExtent, FloatBoxExtent>> ldsSafeAreaInsets()
++{
++    static const std::optional<std::pair<FloatBoxExtent, FloatBoxExtent>> insets = []() -> std::optional<std::pair<FloatBoxExtent, FloatBoxExtent>> {
++        const char* value = getenv("LDS_SAFE_AREA_INSETS");
++        if (!value)
++            return std::nullopt;
++        std::optional<FloatBoxExtent> automatic, cover;
++        for (auto group : StringView::fromLatin1(value).split(';')) {
++            auto colon = group.find(':');
++            if (colon == notFound)
++                return std::nullopt;
++            Vector<float> sides;
++            for (auto side : group.substring(colon + 1).split(',')) {
++                auto number = parseInteger<int>(side);
++                if (!number || *number < 0)
++                    return std::nullopt;
++                sides.append(*number);
++            }
++            if (sides.size() != 4)
++                return std::nullopt;
++            FloatBoxExtent extent(sides[0], sides[1], sides[2], sides[3]);
++            auto name = group.left(colon);
++            if (name == "auto"_s && !automatic)
++                automatic = extent;
++            else if (name == "cover"_s && !cover)
++                cover = extent;
++            else
++                return std::nullopt;
++        }
++        if (!automatic || !cover)
++            return std::nullopt;
++        return std::pair { *automatic, *cover };
++    }();
++    return insets;
++}
++
+ static const Seconds pageScrollHysteresisDuration { 300_ms };
+ static const Seconds initialLayerVolatilityTimerInterval { 20_ms };
+ static const Seconds maximumLayerVolatilityTimerInterval { 2_s };
+@@ -1104,7 +1156,9 @@
+ 
+     platformInitialize(parameters);
+ 
+-    setUseFixedLayout(parameters.useFixedLayout);
++    setUseFixedLayout(parameters.useFixedLayout || ldsMobileViewport());
++    if (auto insets = ldsSafeAreaInsets())
++        m_page->setUnobscuredSafeAreaInsets(insets->first);
+ 
+     setDefaultUnobscuredSize(parameters.defaultUnobscuredSize);
+     setMinimumUnobscuredSize(parameters.minimumUnobscuredSize);
+@@ -3239,6 +3293,9 @@
+     if (m_viewportConfiguration.setViewportArguments(viewportArguments))
+         viewportConfigurationChanged();
+ #elif PLATFORM(GTK) || PLATFORM(WPE)
++    if (auto insets = ldsSafeAreaInsets())
++        m_page->setUnobscuredSafeAreaInsets(viewportArguments.viewportFit == ViewportFit::Cover ? insets->second : insets->first);
++
+     // Adjust view dimensions when using fixed layout.
+     RefPtr localMainFrame = this->localMainFrame();
+     RefPtr view = localMainFrame ? localMainFrame->view() : nullptr;

@@ -1,0 +1,44 @@
+Subject: [PATCH] LDS: display refresh
+
+--- a/Source/WebKit/UIProcess/glib/DisplayVBlankMonitorTimer.cpp
++++ b/Source/WebKit/UIProcess/glib/DisplayVBlankMonitorTimer.cpp
+@@ -29,21 +29,38 @@
+ #include <WebCore/AnimationFrameRate.h>
+ #include <chrono>
+ #include <thread>
++#include <wtf/text/StringToIntegerConversion.h>
+ 
+ namespace WebKit {
+ 
++// LDS device-lab: the captured device's display rate, from LDS_DISPLAY_REFRESH_HZ (an integer 1-240; otherwise stock),
++// with a frame interval of 1/rate s in microseconds: the stock 1000 / rate ms makes a 60 Hz timer 62.5 Hz (16 ms).
++static unsigned ldsRefreshRate()
++{
++    static const unsigned rate = [] {
++        const char* value = getenv("LDS_DISPLAY_REFRESH_HZ");
++        auto hz = value ? parseInteger<unsigned>(StringView::fromLatin1(value)) : std::nullopt;
++        return hz && *hz >= 1 && *hz <= 240 ? *hz : 0;
++    }();
++    return rate;
++}
++
+ std::unique_ptr<DisplayVBlankMonitor> DisplayVBlankMonitorTimer::create()
+ {
+     return makeUnique<DisplayVBlankMonitorTimer>();
+ }
+ 
+ DisplayVBlankMonitorTimer::DisplayVBlankMonitorTimer()
+-    : DisplayVBlankMonitorThreaded(WebCore::FullSpeedFramesPerSecond)
++    : DisplayVBlankMonitorThreaded(ldsRefreshRate() ? ldsRefreshRate() : WebCore::FullSpeedFramesPerSecond)
+ {
+ }
+ 
+ bool DisplayVBlankMonitorTimer::waitForVBlank() const
+ {
++    if (ldsRefreshRate()) {
++        std::this_thread::sleep_for(std::chrono::microseconds(1000000 / m_refreshRate));
++        return true;
++    }
+     std::this_thread::sleep_for(std::chrono::milliseconds(1000 / m_refreshRate));
+     return true;
+ }

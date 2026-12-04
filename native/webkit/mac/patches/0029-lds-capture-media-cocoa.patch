@@ -1,0 +1,92 @@
+macOS: capture media cocoa
+--- a/Source/WebCore/platform/mediastream/cocoa/MockAudioCaptureUnit.mm
++++ b/Source/WebCore/platform/mediastream/cocoa/MockAudioCaptureUnit.mm
+@@ -33,6 +33,7 @@
+ #import "BaseAudioCaptureUnit.h"
+ #import "CAAudioStreamDescription.h"
+ #import "CoreAudioCaptureSource.h"
++#import "CoreAudioCaptureUnit.h"
+ #import "MediaConstraints.h"
+ #import "MediaSampleAVFObjC.h"
+ #import "MockRealtimeMediaSourceCenter.h"
+@@ -147,6 +148,8 @@
+     AudioStreamBasicDescription m_streamFormat;
+ 
+     Vector<float> m_bipBopBuffer;
++    bool m_ldsMicrophone { false }; // LDS (mac 0029): the device's sound (its file, or silence) in m_bipBopBuffer
++    String m_ldsPersistentID;
+     bool m_hasAudioUnit { false };
+     const Ref<MockAudioCaptureInternalUnitState> m_internalState;
+     bool m_enableEchoCancellation { true };
+@@ -228,6 +231,12 @@
+     , m_workQueue(WorkQueue::create("MockAudioCaptureInternalUnit Capture Queue"_s, WorkQueue::QOS::UserInteractive))
+ {
+     m_streamFormat = m_outputStreamFormat = createAudioFormat(44100, 2);
++    // LDS device-lab (mac 0029): 0058's microphone on Cocoa: with LDS_CAPTURE_LIST the device's microphone gives its WAV
++    // file or silence, never the mock's tone and hum
++    const char* list = getenv("LDS_CAPTURE_LIST");
++    m_ldsMicrophone = list && *list;
++    if (m_ldsMicrophone)
++        m_ldsPersistentID = CoreAudioCaptureUnit::defaultSingleton().persistentIDForTesting().isolatedCopy();
+ }
+ 
+ MockAudioCaptureInternalUnit::~MockAudioCaptureInternalUnit()
+@@ -314,6 +323,11 @@
+     PAL::CMAudioFormatDescriptionCreate(NULL, &m_streamFormat, 0, NULL, 0, NULL, NULL, &formatDescription);
+     m_formatDescription = adoptCF(formatDescription);
+ 
++    if (m_ldsMicrophone) { // mac 0029: one channel's samples, looped and copied to every channel
++        m_bipBopBuffer = MockRealtimeMediaSourceCenter::ldsMicrophoneSamples(m_ldsPersistentID, rate).value_or(Vector<float>(FillWith { }, static_cast<size_t>(rate), 0.f));
++        return;
++    }
++
+     size_t sampleCount = 2 * rate;
+     m_bipBopBuffer.fill(0, sampleCount);
+ 
+@@ -383,7 +397,8 @@
+             audioBuffer.mDataByteSize = frameCount * m_streamFormat.mBytesPerFrame;
+             auto audioBufferSpan = mutableSpan<float>(audioBuffer);
+             memcpySpan(audioBufferSpan, m_bipBopBuffer.subspan(bipBopStart, bipBopCount));
+-            addHum(HumVolume, HumFrequency, sampleRate(), m_samplesRendered, mutableSpan<float>(audioBuffer).first(bipBopCount));
++            if (!m_ldsMicrophone)
++                addHum(HumVolume, HumFrequency, sampleRate(), m_samplesRendered, mutableSpan<float>(audioBuffer).first(bipBopCount));
+         }
+         emitSampleBuffers(bipBopCount);
+         m_samplesRendered += bipBopCount;
+--- a/Source/WebKit/GPUProcess/mac/com.apple.WebKit.GPUProcess.sb.in
++++ b/Source/WebKit/GPUProcess/mac/com.apple.WebKit.GPUProcess.sb.in
+@@ -772,6 +772,9 @@
+ ;; and to allow issuing extensions.
+ (allow-read-directory-and-issue-read-extensions (param "WEBKIT2_FRAMEWORK_DIR"))
+ 
++;; LDS device-lab (mac 0029): the session's capture media (LDS_MEDIA_DIR, AuxiliaryProcessMac.mm)
++(allow file-read* (subpath (param "LDS_MEDIA_DIR")))
++
+ (read-only-and-issue-extensions (extension "com.apple.app-sandbox.read"))
+ (read-write-and-issue-extensions (extension "com.apple.app-sandbox.read-write"))
+ 
+--- a/Source/WebKit/Shared/mac/AuxiliaryProcessMac.mm
++++ b/Source/WebKit/Shared/mac/AuxiliaryProcessMac.mm
+@@ -680,6 +680,10 @@
+         bundlePath = webKit2BundleSingleton().bundlePath.stringByDeletingLastPathComponent;
+ 
+     sandboxParameters.addPathParameter("WEBKIT2_FRAMEWORK_DIR"_s, bundlePath.utf8().data());
++    // LDS device-lab (mac 0029): the session's capture media (LDS_MEDIA_DIR, an absolute directory: its cameras' files and
++    // rings, its microphones' WAV files), which the web and GPU processes read; unset: the framework directory again
++    const char* ldsMedia = getenv("LDS_MEDIA_DIR");
++    sandboxParameters.addPathParameter("LDS_MEDIA_DIR"_s, ldsMedia && *ldsMedia == '/' ? ldsMedia : bundlePath.utf8().data());
+     sandboxParameters.addConfDirectoryParameter("DARWIN_USER_TEMP_DIR"_s, _CS_DARWIN_USER_TEMP_DIR);
+     sandboxParameters.addConfDirectoryParameter("DARWIN_USER_CACHE_DIR"_s, _CS_DARWIN_USER_CACHE_DIR);
+ 
+--- a/Source/WebKit/WebProcess/com.apple.WebProcess.sb.in
++++ b/Source/WebKit/WebProcess/com.apple.WebProcess.sb.in
+@@ -739,6 +739,9 @@
+ ;; and to allow issuing extensions.
+ (allow-read-directory-and-issue-read-extensions (param "WEBKIT2_FRAMEWORK_DIR"))
+ 
++;; LDS device-lab (mac 0029): the session's capture media (LDS_MEDIA_DIR, AuxiliaryProcessMac.mm)
++(allow file-read* (subpath (param "LDS_MEDIA_DIR")))
++
+ ;; Allow issuing extensions to system libraries that the Network process can already read.
+ ;; This is to avoid warnings attempting to create extensions for these resources.
+ (allow-read-directory-and-issue-read-extensions "/System/Library/PrivateFrameworks/WebInspectorUI.framework")

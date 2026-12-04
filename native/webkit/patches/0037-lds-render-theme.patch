@@ -1,0 +1,85 @@
+Subject: [PATCH] LDS: render theme
+
+--- a/Source/WebCore/CMakeLists.txt
++++ b/Source/WebCore/CMakeLists.txt
+@@ -2965,6 +2965,28 @@
+     VERBATIM)
+ list(APPEND WebCore_SOURCES ${WebCore_DERIVED_SOURCES_DIR}/UserAgentStyleSheetsData.cpp)
+ 
++# LDS device-lab: html.css as Safari on iOS and on macOS has it (its WTF_PLATFORM_IOS_FAMILY and WTF_PLATFORM_MAC
++# branches: the form controls' fonts, borders and padding), as ldsHtmlIOSUserAgentStyleSheet and
++# ldsHtmlMacUserAgentStyleSheet; UserAgentStyle.cpp uses one of them instead of the port's html.css with
++# LDS_RENDER_THEME (ios, mac). Unset: the port's own style sheet.
++if (PORT STREQUAL "GTK" OR PORT STREQUAL "Win")
++    foreach (_lds_platform IOS Mac)
++        if (_lds_platform STREQUAL "IOS")
++            set(_lds_defines "WTF_PLATFORM_COCOA WTF_PLATFORM_IOS_FAMILY WTF_PLATFORM_IOS")
++        else ()
++            set(_lds_defines "WTF_PLATFORM_COCOA WTF_PLATFORM_MAC")
++        endif ()
++        add_custom_command(
++            OUTPUT ${WebCore_DERIVED_SOURCES_DIR}/LDSUserAgentStyleSheets${_lds_platform}.h ${WebCore_DERIVED_SOURCES_DIR}/LDSUserAgentStyleSheets${_lds_platform}Data.cpp
++            MAIN_DEPENDENCY ${WEBCORE_DIR}/css/make-css-file-arrays.pl
++            DEPENDS ${WEBCORE_DIR}/css/html.css ${WEBCORE_DIR}/bindings/scripts/preprocessor.pm
++            COMMAND ${CMAKE_COMMAND} -E copy ${WEBCORE_DIR}/css/html.css ${WebCore_DERIVED_SOURCES_DIR}/ldsHtml${_lds_platform}.css
++            COMMAND ${PERL_EXECUTABLE} ${WEBCORE_DIR}/css/make-css-file-arrays.pl --defines "${FEATURE_DEFINES_WITH_SPACE_SEPARATOR} ${_lds_defines}" ${WebCore_DERIVED_SOURCES_DIR}/LDSUserAgentStyleSheets${_lds_platform}.h ${WebCore_DERIVED_SOURCES_DIR}/LDSUserAgentStyleSheets${_lds_platform}Data.cpp ${WebCore_DERIVED_SOURCES_DIR}/ldsHtml${_lds_platform}.css
++            VERBATIM)
++        list(APPEND WebCore_SOURCES ${WebCore_DERIVED_SOURCES_DIR}/LDSUserAgentStyleSheets${_lds_platform}Data.cpp)
++    endforeach ()
++endif ()
++
+ if (WebCore_USER_AGENT_SCRIPTS)
+     # Necessary variables:
+     # WebCore_USER_AGENT_SCRIPTS containing the JavaScript sources list
+--- a/Source/WebCore/rendering/adwaita/RenderThemeAdwaita.cpp
++++ b/Source/WebCore/rendering/adwaita/RenderThemeAdwaita.cpp
+@@ -422,10 +422,12 @@
+     case StyleAppearance::Radio: {
+         auto buttonSizeWidth = zoomedSize.width();
+         auto buttonSizeHeight = zoomedSize.height();
++        // LDS device-lab: LDS_RENDER_THEME (ios, mac): Safari's 16 px checkbox and radio (RenderThemeCocoa).
++        auto buttonSize = ldsRenderTheme() != LDSApplePlatform::None ? 16_css_px : 12_css_px;
+         if (buttonSizeWidth.isSizingKeywordOrAuto())
+-            buttonSizeWidth = 12_css_px * zoomFactor;
++            buttonSizeWidth = buttonSize * zoomFactor;
+         if (buttonSizeHeight.isSizingKeywordOrAuto())
+-            buttonSizeHeight = 12_css_px * zoomFactor;
++            buttonSizeHeight = buttonSize * zoomFactor;
+         return { WTF::move(buttonSizeWidth), WTF::move(buttonSizeHeight) };
+     }
+     case StyleAppearance::InnerSpinButton: {
+--- a/Source/WebCore/style/UserAgentStyle.cpp
++++ b/Source/WebCore/style/UserAgentStyle.cpp
+@@ -58,6 +58,11 @@
+ #include "PlatformRenderTheme.h"
+ #include "Quirks.h"
+ #include "RenderTheme.h"
++#if PLATFORM(GTK) || PLATFORM(WIN)
++#include "LDSApple.h"
++#include "LDSUserAgentStyleSheetsIOS.h"
++#include "LDSUserAgentStyleSheetsMac.h"
++#endif
+ #include "RuleSetBuilder.h"
+ #include "SVGElement.h"
+ #include "Settings.h"
+@@ -175,10 +180,18 @@
+ 
+     WTF::String defaultRules;
+     auto extraDefaultStyleSheet = RenderTheme::singleton().extraDefaultStyleSheet();
++    std::span<const char> htmlStyleSheet { htmlUserAgentStyleSheet };
++#if PLATFORM(GTK) || PLATFORM(WIN)
++    // LDS device-lab: LDS_RENDER_THEME (ios, mac) takes Safari's html.css of that platform, without Adwaita's sheet.
++    if (auto platform = ldsRenderTheme(); platform != LDSApplePlatform::None) {
++        htmlStyleSheet = platform == LDSApplePlatform::IOS ? std::span<const char> { ldsHtmlIOSUserAgentStyleSheet } : std::span<const char> { ldsHtmlMacUserAgentStyleSheet };
++        extraDefaultStyleSheet = { };
++    }
++#endif
+     if (extraDefaultStyleSheet.isEmpty())
+-        defaultRules = StringImpl::createWithoutCopying(htmlUserAgentStyleSheet);
++        defaultRules = StringImpl::createWithoutCopying(htmlStyleSheet);
+     else
+-        defaultRules = makeString(std::span { htmlUserAgentStyleSheet }, extraDefaultStyleSheet);
++        defaultRules = makeString(htmlStyleSheet, extraDefaultStyleSheet);
+     defaultStyleSheet = parseUASheet(defaultRules);
+     addToDefaultStyle(protect(*defaultStyleSheet));
+ 

@@ -1,0 +1,315 @@
+LDS-Features: webgl_identity webgpu_masked webgl_identity_debug_shaders webgl_identity_caveat
+--- a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
++++ b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
+@@ -127,6 +127,7 @@
+ #include "third_party/blink/renderer/modules/webgl/webgl_context_attribute_helpers.h"
+ #include "third_party/blink/renderer/modules/webgl/webgl_context_event.h"
+ #include "third_party/blink/renderer/modules/webgl/webgl_debug_renderer_info.h"
++#include "gpu/config/lds_webgl_identity.h"  // Local Device Studio
+ #include "third_party/blink/renderer/modules/webgl/webgl_debug_shaders.h"
+ #include "third_party/blink/renderer/modules/webgl/webgl_depth_texture.h"
+ #include "third_party/blink/renderer/modules/webgl/webgl_draw_buffers.h"
+@@ -704,7 +705,25 @@
+ }
+ 
+ static String ExtractWebGLContextCreationError(
+-    const Platform::WebGLContextInfo& info) {
++    const Platform::WebGLContextInfo& host_info) {
++  // Local Device Studio: with --lds-webgl-identity, or when it is "masked" or the
++  // --lds-webgl-caps allow-lists leave out WEBGL_debug_renderer_info, this message must not name
++  // the host GPU either.
++  Platform::WebGLContextInfo info = host_info;
++  const gpu::LdsWebGLIdentity& lds = gpu::GetLdsWebGLIdentity();
++  const std::optional<base::DictValue> caps = gpu::LdsWebGLCapsSwitch();
++  bool masked = lds.masked;
++  for (const char* key : {"ext1", "ext2"}) {
++    const base::ListValue* list = caps ? caps->FindList(key) : nullptr;
++    masked |= list && !std::ranges::contains(*list, base::Value("WEBGL_debug_renderer_info"));
++  }
++  if (lds.active || masked) {
++    info.vendor_id = info.device_id = 0;
++    info.optimus = info.amd_switchable = false;
++    info.vendor_info = WebString::FromUtf8(masked ? "" : lds.unmasked_vendor.value_or(""));
++    info.renderer_info = WebString::FromUtf8(masked ? "" : lds.unmasked_renderer.value_or(""));
++    info.driver_version = WebString();
++  }
+   StringBuilder builder;
+   builder.Append("Could not create a WebGL context");
+   FormatWebGLStatusString(
+@@ -4257,7 +4276,10 @@
+     case GL_RENDERBUFFER_BINDING:
+       return WebGLAny(script_state, renderbuffer_binding_.Get());
+     case GL_RENDERER:
+-      return WebGLAny(script_state, String("WebKit WebGL"));
++      // Local Device Studio: the reported strings (gpu/config/lds_webgl_identity.h).
++      return WebGLAny(script_state,
++                      String::FromUtf8(gpu::GetLdsWebGLIdentity().renderer.value_or(
++                          "WebKit WebGL")));
+     case GL_SAMPLE_ALPHA_TO_COVERAGE:
+       return GetBooleanParameter(script_state, pname);
+     case GL_SAMPLE_BUFFERS:
+@@ -4335,7 +4357,8 @@
+     case GC3D_UNPACK_COLORSPACE_CONVERSION_WEBGL:
+       return WebGLAny(script_state, unpack_colorspace_conversion_);
+     case GL_VENDOR:
+-      return WebGLAny(script_state, String("WebKit"));
++      return WebGLAny(script_state, String::FromUtf8(
++                                        gpu::GetLdsWebGLIdentity().vendor.value_or("WebKit")));
+     case GL_VERSION:
+       return WebGLAny(
+           script_state,
+@@ -4353,8 +4376,11 @@
+       return ScriptValue::CreateNull(script_state->GetIsolate());
+     case WebGLDebugRendererInfo::kUnmaskedRendererWebgl:
+       if (ExtensionEnabled(kWebGLDebugRendererInfoName)) {
+-        return WebGLAny(script_state,
+-                        String(ContextGL()->GetString(GL_RENDERER)));
++        // Local Device Studio: the GPU process is asked even for a reported string, so the call
++        // takes as long as Chrome's own (a page can count these calls per millisecond).
++        String gpu_renderer(ContextGL()->GetString(GL_RENDERER));
++        const auto& lds = gpu::GetLdsWebGLIdentity().unmasked_renderer;
++        return WebGLAny(script_state, lds ? String::FromUtf8(*lds) : gpu_renderer);
+       }
+       SynthesizeGLError(
+           GL_INVALID_ENUM, "getParameter",
+@@ -4362,8 +4388,11 @@
+       return ScriptValue::CreateNull(script_state->GetIsolate());
+     case WebGLDebugRendererInfo::kUnmaskedVendorWebgl:
+       if (ExtensionEnabled(kWebGLDebugRendererInfoName)) {
+-        return WebGLAny(script_state,
+-                        String(ContextGL()->GetString(GL_VENDOR)));
++        // Local Device Studio: the GPU process is asked even for a reported string, so the call
++        // takes as long as Chrome's own (a page can count these calls per millisecond).
++        String gpu_vendor(ContextGL()->GetString(GL_VENDOR));
++        const auto& lds = gpu::GetLdsWebGLIdentity().unmasked_vendor;
++        return WebGLAny(script_state, lds ? String::FromUtf8(*lds) : gpu_vendor);
+       }
+       SynthesizeGLError(
+           GL_INVALID_ENUM, "getParameter",
+--- a/third_party/blink/renderer/modules/webgpu/gpu_adapter.cc
++++ b/third_party/blink/renderer/modules/webgpu/gpu_adapter.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "third_party/blink/renderer/modules/webgpu/gpu_adapter.h"
+ 
++#include "gpu/config/lds_webgl_identity.h"  // Local Device Studio
+ #include "services/metrics/public/cpp/ukm_builders.h"
+ #include "third_party/blink/renderer/bindings/core/v8/script_promise_resolver.h"
+ #include "third_party/blink/renderer/bindings/core/v8/v8_object_builder.h"
+@@ -104,6 +105,20 @@
+   }
+   description_ = String::FromUtf8(info.device);
+   driver_ = String::FromUtf8(info.description);
++  // Local Device Studio: the reported adapter strings (gpu/config/lds_webgl_identity.h).
++  // Masked: none at all, as WEBGL_debug_renderer_info is not offered (Firefox reports
++  // them empty too).
++  const gpu::LdsWebGLIdentity& lds = gpu::GetLdsWebGLIdentity();
++  for (auto [value, field] : {std::pair(&lds.webgpu_vendor, &vendor_),
++                              std::pair(&lds.webgpu_architecture, &architecture_),
++                              std::pair(&lds.webgpu_device, &device_),
++                              std::pair(&lds.webgpu_description, &description_)}) {
++    if (lds.masked) {
++      *field = g_empty_string;
++    } else if (*value) {
++      *field = String::FromUtf8(**value);
++    }
++  }
+   if (supportsPropertiesD3D) {
+     d3d_shader_model_ = d3dProperties.shaderModel;
+   }
+--- /dev/null
++++ b/gpu/config/lds_webgl_identity.h
+@@ -0,0 +1,126 @@
++// Local Device Studio (see native/chromium in LDS): the GPU identity strings a profile reports,
++// e.g. the ones captured from the user's own device. Reported values only: rendering stays on
++// the host GPU.
++// --lds-webgl-identity=<base64 JSON>, all keys optional (null = absent):
++//   {"vendor": "...", "renderer": "...",                 WebGL getParameter(VENDOR / RENDERER)
++//    "unmasked_vendor": "...", "unmasked_renderer": "...",  WEBGL_debug_renderer_info
++//    "webgpu": {"vendor", "architecture", "device", "description"},  GPUAdapterInfo
++//    "masked": true,  no WEBGL_debug_renderer_info in any context, so no unmasked value at all,
++//                     and empty GPUAdapterInfo strings (the "webgpu" ones are ignored then)
++//    "debug_shaders": true,  WEBGL_debug_shaders stays offered with an "unmasked_renderer" (for
++//                     strings of the host's own GPU class, whose translated shaders name the
++//                     host's backend as the renderer string does)
++//    "performance_caveat": false}  the reported GPU is hardware: a context asked with
++//                     failIfMajorPerformanceCaveat is created on a software renderer too
++//                     (gles2_command_buffer_stub.cc); true or absent: stock
++// Each string is 1..256 printable characters and "masked"/"debug_shaders"/"performance_caveat"
++// booleans; anything else ignores the whole switch.
++
++#ifndef GPU_CONFIG_LDS_WEBGL_IDENTITY_H_
++#define GPU_CONFIG_LDS_WEBGL_IDENTITY_H_
++
++#include <optional>
++#include <string>
++#include <string_view>
++
++#include "base/base64.h"
++#include "base/command_line.h"
++#include "base/json/json_reader.h"
++#include "base/logging.h"
++#include "base/no_destructor.h"
++#include "base/strings/utf_string_conversion_utils.h"
++#include "base/values.h"
++
++namespace gpu {
++
++struct LdsWebGLIdentity {
++  bool active = false;  // the switch is present and valid
++  bool masked = false;
++  bool debug_shaders = false;
++  bool performance_caveat = true;
++  std::optional<std::string> vendor, renderer, unmasked_vendor, unmasked_renderer;
++  std::optional<std::string> webgpu_vendor, webgpu_architecture, webgpu_device,
++      webgpu_description;
++};
++
++// A value of the switch; `active` is false when it is malformed. The renderer, the GPU process
++// and the browser's check at startup (content/app/lds_switches.h) all use this one parser.
++inline LdsWebGLIdentity LdsParseWebGLIdentity(std::string_view value) {
++  LdsWebGLIdentity id;
++  std::string json;
++  std::optional<base::DictValue> dict;
++  if (base::Base64Decode(value, &json)) {
++    dict = base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC);
++  }
++  // Copies dict[key] to *out; false unless it is absent, null or 1..256 printable characters.
++  auto take = [](const base::DictValue& d, const char* key, std::optional<std::string>* out) {
++    const base::Value* v = d.Find(key);
++    if (!v || v->is_none()) {
++      return true;
++    }
++    if (!v->is_string()) {
++      return false;
++    }
++    const std::string& s = v->GetString();
++    size_t count = 0;
++    for (size_t i = 0; i < s.size(); ++i, ++count) {
++      base_icu::UChar32 c;
++      if (!base::ReadUnicodeCharacter(s, &i, &c) || c < 0x20 ||
++          (c >= 0x7f && c <= 0x9f)) {
++        return false;
++      }
++    }
++    if (count < 1 || count > 256) {
++      return false;
++    }
++    *out = s;
++    return true;
++  };
++  const base::Value* webgpu = dict ? dict->Find("webgpu") : nullptr;
++  const base::Value* masked = dict ? dict->Find("masked") : nullptr;
++  const base::Value* debug_shaders = dict ? dict->Find("debug_shaders") : nullptr;
++  const base::Value* caveat = dict ? dict->Find("performance_caveat") : nullptr;
++  bool ok = dict && (!masked || masked->is_none() || masked->is_bool()) &&
++            (!debug_shaders || debug_shaders->is_none() || debug_shaders->is_bool()) &&
++            (!caveat || caveat->is_none() || caveat->is_bool()) &&
++            take(*dict, "vendor", &id.vendor) &&
++            take(*dict, "renderer", &id.renderer) &&
++            take(*dict, "unmasked_vendor", &id.unmasked_vendor) &&
++            take(*dict, "unmasked_renderer", &id.unmasked_renderer) &&
++            (!webgpu || webgpu->is_none() || webgpu->is_dict());
++  if (ok && webgpu && webgpu->is_dict()) {
++    const base::DictValue& w = webgpu->GetDict();
++    ok = take(w, "vendor", &id.webgpu_vendor) &&
++         take(w, "architecture", &id.webgpu_architecture) &&
++         take(w, "device", &id.webgpu_device) &&
++         take(w, "description", &id.webgpu_description);
++  }
++  if (!ok) {
++    return LdsWebGLIdentity();
++  }
++  id.masked = masked && masked->is_bool() && masked->GetBool();
++  id.debug_shaders = debug_shaders && debug_shaders->is_bool() && debug_shaders->GetBool();
++  id.performance_caveat = !caveat || !caveat->is_bool() || caveat->GetBool();
++  id.active = true;
++  return id;
++}
++
++// The switch, parsed once per process; read-only afterwards, so worker threads may share it.
++inline const LdsWebGLIdentity& GetLdsWebGLIdentity() {
++  static const base::NoDestructor<LdsWebGLIdentity> identity([] {
++    if (!base::CommandLine::InitializedForCurrentProcess() ||
++        !base::CommandLine::ForCurrentProcess()->HasSwitch("lds-webgl-identity")) {
++      return LdsWebGLIdentity();
++    }
++    LdsWebGLIdentity id = LdsParseWebGLIdentity(
++        base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII("lds-webgl-identity"));
++    LOG_IF(ERROR, !id.active)
++        << "--lds-webgl-identity ignored: not base64 JSON of the expected shape";
++    return id;
++  }());
++  return *identity;
++}
++
++}  // namespace gpu
++
++#endif  // GPU_CONFIG_LDS_WEBGL_IDENTITY_H_
+--- a/third_party/blink/renderer/modules/webgl/webgl_debug_shaders.cc
++++ b/third_party/blink/renderer/modules/webgl/webgl_debug_shaders.cc
+@@ -25,6 +25,8 @@
+ 
+ #include "third_party/blink/renderer/modules/webgl/webgl_debug_shaders.h"
+ 
++#include "gpu/config/lds_webgl_identity.h"  // Local Device Studio
++
+ #include "third_party/blink/renderer/modules/webgl/gl_string_query.h"
+ #include "third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.h"
+ #include "third_party/blink/renderer/modules/webgl/webgl_shader.h"
+@@ -56,6 +58,13 @@
+ }
+ 
+ bool WebGLDebugShaders::Supported(WebGLRenderingContextBase* context) {
++  // Local Device Studio: with a reported unmasked renderer (gpu/config/lds_webgl_identity.h), the
++  // translated shader source would name the host's backend instead, unless "debug_shaders" says
++  // the renderer is of the host's own class.
++  if (gpu::GetLdsWebGLIdentity().unmasked_renderer &&
++      !gpu::GetLdsWebGLIdentity().debug_shaders) {
++    return false;
++  }
+   return context->ExtensionsUtil()->SupportsExtension(
+       "GL_ANGLE_translated_shader_source");
+ }
+--- a/third_party/blink/renderer/modules/webgl/webgl_debug_renderer_info.cc
++++ b/third_party/blink/renderer/modules/webgl/webgl_debug_renderer_info.cc
+@@ -25,6 +25,8 @@
+ 
+ #include "third_party/blink/renderer/modules/webgl/webgl_debug_renderer_info.h"
+ 
++#include "gpu/config/lds_webgl_identity.h"  // Local Device Studio
++
+ namespace blink {
+ 
+ WebGLDebugRendererInfo::WebGLDebugRendererInfo(
+@@ -37,7 +39,8 @@
+ }
+ 
+ bool WebGLDebugRendererInfo::Supported(WebGLRenderingContextBase*) {
+-  return true;
++  // Local Device Studio: "masked" (gpu/config/lds_webgl_identity.h) offers it nowhere.
++  return !gpu::GetLdsWebGLIdentity().masked;
+ }
+ 
+ const char* WebGLDebugRendererInfo::ExtensionName() {
+--- a/gpu/ipc/service/gles2_command_buffer_stub.cc
++++ b/gpu/ipc/service/gles2_command_buffer_stub.cc
+@@ -31,6 +31,7 @@
+ #include "gpu/command_buffer/service/service_utils.h"
+ #include "gpu/command_buffer/service/transfer_buffer_manager.h"
+ #include "gpu/config/gpu_crash_keys.h"
++#include "gpu/config/lds_webgl_identity.h"  // Local Device Studio
+ #include "gpu/ipc/service/gpu_channel.h"
+ #include "gpu/ipc/service/gpu_channel_manager.h"
+ #include "gpu/ipc/service/gpu_channel_manager_delegate.h"
+@@ -122,7 +123,9 @@
+         (useANGLE == gl::kANGLEImplementationSwiftShaderForWebGLName ||
+          useANGLE == gl::kANGLEImplementationD3D11WarpForWebGLName);
+ 
+-    if (is_software_webgl) {
++    // Local Device Studio: unless the reported GPU is hardware ("performance_caveat": false in
++    // --lds-webgl-identity, gpu/config/lds_webgl_identity.h).
++    if (is_software_webgl && GetLdsWebGLIdentity().performance_caveat) {
+       LOG(ERROR) << "ContextResult::kFatalFailure: "
+                     "fail_if_major_perf_caveat + software gl";
+       return gpu::ContextResult::kFatalFailure;

@@ -1,0 +1,432 @@
+macOS: apple css ios cocoa
+--- a/Source/WebCore/DerivedSources.make
++++ b/Source/WebCore/DerivedSources.make
+@@ -2233,9 +2233,16 @@
+     $(WebCore)/html/shadow/meterElementShadow.css \
+     $(WebCore)/html/shadow/spatialImageControls.css \
+     ModernMediaControls.css \
++    ldsHtmlIOS.css \
+     $(POSSIBLE_ADDITIONAL_USER_AGENT_STYLE_SHEETS) \
+ #
+ 
++# Local Device Studio (mac layer of 0037): html.css as Safari on iOS has it (its WTF_PLATFORM_IOS_FAMILY branches),
++# ldsHtmlIOSUserAgentStyleSheet, which UserAgentStyle.cpp takes with LDS_RENDER_THEME=ios at run time
++all : ldsHtmlIOS.css
++ldsHtmlIOS.css : $(WebCore)/css/html.css $(WebCore)/bindings/scripts/preprocessor.pm $(FEATURE_AND_PLATFORM_FLAGS_RESPONSE_FILE)
++	$(PERL) -I$(WebCore)/bindings/scripts -Mpreprocessor -e 'print applyPreprocessor($$ARGV[0], $$ARGV[1])' $< "$(FEATURE_AND_PLATFORM_DEFINES) WTF_PLATFORM_IOS_FAMILY WTF_PLATFORM_IOS" > $@
++
+ USER_AGENT_STYLE_SHEETS_FILES = UserAgentStyleSheets.h UserAgentStyleSheetsData.cpp
+ USER_AGENT_STYLE_SHEETS_FILES_PATTERNS = $(call to-pattern, $(USER_AGENT_STYLE_SHEETS_FILES))
+ 
+--- a/Source/WebCore/css/parser/CSSPropertyParserConsumer+Color.cpp
++++ b/Source/WebCore/css/parser/CSSPropertyParserConsumer+Color.cpp
+@@ -838,8 +838,27 @@
+     case CSSValueAppleSystemQuaternaryFill:
+ #endif
+ #if PLATFORM(MAC)
++    // LDS device-lab (native/webkit/mac 0018): LDS_APPLE_CSS=ios keeps Safari on iOS's rules: its quaternary fill
++    // (mac 0003 generates it) is the user agent's, the opaque fills are the page's, macOS's own keywords do not parse
++    // in a page (the user agent's macOS style sheets keep them).
++    case CSSValueAppleSystemQuaternaryFill:
++        return context.mode == UASheetMode;
++    case CSSValueAppleSystemQuinaryLabel:
++    case CSSValueAppleSystemAlternateSelectedText:
++    case CSSValueAppleSystemControlAccent:
++    case CSSValueAppleSystemEvenAlternatingContentBackground:
++    case CSSValueAppleSystemOddAlternatingContentBackground:
++    case CSSValueAppleSystemSelectedText:
++    case CSSValueAppleSystemUnemphasizedSelectedText:
++    case CSSValueAppleSystemSelectedTextBackground:
++    case CSSValueAppleSystemUnemphasizedSelectedTextBackground:
++    case CSSValueAppleSystemFindHighlightBackground:
++        return ldsAppleCSS() != LDSApplePlatform::IOS || context.mode == UASheetMode;
+     case CSSValueAppleSystemOpaqueFill:
+     case CSSValueAppleSystemOpaqueSecondaryFill:
++        if (ldsAppleCSS() == LDSApplePlatform::IOS)
++            return true;
++        return context.mode == UASheetMode;
+ #endif
+ #if PLATFORM(GTK) || PLATFORM(WIN)
+     // LDS device-lab: the same keywords are user-agent-only as in Safari on the device's platform (LDS_APPLE_CSS).
+--- a/Source/WebCore/platform/graphics/cocoa/SystemFontDatabaseCoreText.cpp
++++ b/Source/WebCore/platform/graphics/cocoa/SystemFontDatabaseCoreText.cpp
+@@ -30,6 +30,7 @@
+ #include "FontCacheCoreText.h"
+ #include "FontCascadeDescription.h"
+ #include "FontMetricsNormalization.h"
++#include "platform/LDSApple.h"
+ 
+ #include <pal/system/ios/UserInterfaceIdiom.h>
+ #include <ranges>
+@@ -405,6 +406,70 @@
+         return SystemFontShorthandInfo { textStyle, size, FontSelectionValue(cssWeight) };
+     };
+ 
++    // LDS device-lab (native/webkit/mac 0018, 0036's counterpart): with LDS_APPLE_CSS=ios the system font keywords are
++    // Safari on iOS's, not this Mac's: the same families (CoreText draws the text styles) at Apple's default sizes and
++    // weights, the iOS text styles at the default content size category (Large), 0036's table.
++    if (ldsAppleCSS() == LDSApplePlatform::IOS) {
++        auto ui = [](ASCIILiteral family, float size) {
++            return SystemFontShorthandInfo { AtomString { family }, size, FontSelectionValue(400) };
++        };
++        auto style = [](CFStringRef textStyle, float size, float weight = 400) {
++            return SystemFontShorthandInfo { textStyle, size, FontSelectionValue(weight) };
++        };
++        switch (fontShorthand) {
++        case FontShorthand::Caption:
++        case FontShorthand::Icon:
++        case FontShorthand::MessageBox:
++            return ui("system-ui"_s, 14);
++        case FontShorthand::Menu:
++            return ui("-apple-menu"_s, 14);
++        case FontShorthand::SmallCaption:
++            return ui("system-ui"_s, 12);
++        case FontShorthand::WebkitMiniControl:
++            return ui("system-ui"_s, 9);
++        case FontShorthand::WebkitSmallControl:
++            return ui("system-ui"_s, 11);
++        case FontShorthand::WebkitControl:
++            return ui("system-ui"_s, 13);
++        case FontShorthand::AppleSystemHeadline:
++            return style(kCTUIFontTextStyleHeadline, 17, 600);
++        case FontShorthand::AppleSystemBody:
++            return style(kCTUIFontTextStyleBody, 17);
++        case FontShorthand::AppleSystemSubheadline:
++            return style(kCTUIFontTextStyleSubhead, 15);
++        case FontShorthand::AppleSystemFootnote:
++            return style(kCTUIFontTextStyleFootnote, 13);
++        case FontShorthand::AppleSystemCaption1:
++            return style(kCTUIFontTextStyleCaption1, 12);
++        case FontShorthand::AppleSystemCaption2:
++            return style(kCTUIFontTextStyleCaption2, 11);
++        case FontShorthand::AppleSystemShortHeadline:
++            return style(kCTUIFontTextStyleShortHeadline, 17, 600);
++        case FontShorthand::AppleSystemShortBody:
++            return style(kCTUIFontTextStyleShortBody, 17);
++        case FontShorthand::AppleSystemShortSubheadline:
++            return style(kCTUIFontTextStyleShortSubhead, 15);
++        case FontShorthand::AppleSystemShortFootnote:
++            return style(kCTUIFontTextStyleShortFootnote, 13);
++        case FontShorthand::AppleSystemShortCaption1:
++            return style(kCTUIFontTextStyleShortCaption1, 12);
++        case FontShorthand::AppleSystemTallBody:
++            return style(kCTUIFontTextStyleTallBody, 17);
++        case FontShorthand::AppleSystemTitle0:
++            return style(kCTUIFontTextStyleTitle0, 34);
++        case FontShorthand::AppleSystemTitle1:
++            return style(kCTUIFontTextStyleTitle1, 28);
++        case FontShorthand::AppleSystemTitle2:
++            return style(kCTUIFontTextStyleTitle2, 22);
++        case FontShorthand::AppleSystemTitle3:
++            return style(kCTUIFontTextStyleTitle3, 20);
++        case FontShorthand::AppleSystemTitle4:
++            return style(kCTUIFontTextStyleTitle4, 17);
++        case FontShorthand::StatusBar:
++            return ui("-apple-status-bar"_s, 12);
++        }
++    }
++
+     switch (fontShorthand) {
+     case FontShorthand::Caption:
+     case FontShorthand::Icon:
+--- a/Source/WebCore/rendering/RenderTheme.cpp
++++ b/Source/WebCore/rendering/RenderTheme.cpp
+@@ -65,6 +65,9 @@
+ #include "PaintInfo.h"
+ #include "PlatformRenderTheme.h"
+ #include "ProgressBarPart.h"
++#if PLATFORM(MAC)
++#include "platform/LDSApple.h"
++#endif
+ #include "RenderMeter.h"
+ #include "RenderElementInlines.h"
+ #include "RenderObjectInlines.h"
+@@ -421,6 +424,10 @@
+ #if PLATFORM(IOS_FAMILY)
+             return StyleAppearance::MenulistButton;
+ #else
++#if PLATFORM(MAC)
++            if (ldsRenderTheme() == LDSApplePlatform::IOS) // LDS device-lab (mac 0018): Safari on iOS's date and time fields
++                return StyleAppearance::MenulistButton;
++#endif
+             return StyleAppearance::TextField;
+ #endif
+         }
+@@ -451,6 +458,10 @@
+ #if PLATFORM(IOS_FAMILY)
+         return StyleAppearance::MenulistButton;
+ #else
++#if PLATFORM(MAC)
++        if (ldsRenderTheme() == LDSApplePlatform::IOS) // LDS device-lab (mac 0018): Safari on iOS's select, a menulist-button
++            return StyleAppearance::MenulistButton;
++#endif
+         return select->usesMenuList() ? StyleAppearance::Menulist : StyleAppearance::Listbox;
+ #endif
+     }
+--- a/Source/WebCore/rendering/cocoa/RenderThemeCocoa.mm
++++ b/Source/WebCore/rendering/cocoa/RenderThemeCocoa.mm
+@@ -48,6 +48,7 @@
+ #import "ImageBuffer.h"
+ #import "LocalizedDateCache.h"
+ #import "NodeRenderStyle.h"
++#import "platform/LDSApple.h"
+ #import "Page.h"
+ #import "PlatformRenderTheme.h"
+ #import "RenderBoxInlines.h"
+@@ -110,6 +111,17 @@
+ 
+ #if ENABLE(FORM_CONTROL_REFRESH)
+ 
++// LDS device-lab (native/webkit/mac 0018, 0045's counterpart): with LDS_RENDER_THEME=ios the macOS build lays the form
++// controls out with this file's iOS metrics (its PLATFORM(IOS_FAMILY) branches), as Safari on iOS; an iOS build always.
++static bool ldsIOSFormControls()
++{
++#if PLATFORM(MAC)
++    return ldsRenderTheme() == LDSApplePlatform::IOS;
++#else
++    return true;
++#endif
++}
++
+ static bool NODELETE formControlRefreshEnabled(const RenderObject& renderer)
+ {
+     return renderer.settings().formControlRefreshEnabled();
+@@ -2847,12 +2859,14 @@
+     if (!formControlRefreshEnabled(element))
+         return false;
+ 
+-#if PLATFORM(IOS_FAMILY)
+-    if (RefPtr input = dynamicDowncast<HTMLInputElement>(*element); input && input->hasDataList())
+-        applyPaddingIfNotExplicitlySet(style, { 1_css_px / style.usedZoomForLength().value });
+-    else
+-        applyEmPadding(style, standardTextControlInlinePaddingEm, standardTextControlBlockPaddingEm);
+-#else
++    if (ldsIOSFormControls()) {
++        if (RefPtr input = dynamicDowncast<HTMLInputElement>(*element); input && input->hasDataList())
++            applyPaddingIfNotExplicitlySet(style, { 1_css_px / style.usedZoomForLength().value });
++        else
++            applyEmPadding(style, standardTextControlInlinePaddingEm, standardTextControlBlockPaddingEm);
++        return true;
++    }
++#if !PLATFORM(IOS_FAMILY)
+     // If the input has a datalist, we'll apply padding directly to the inner container and
+     // inner text elements so that the list button is not subjected to increased padding.
+     // This is done to ensure a correct default height and to ensure concentricity by default.
+@@ -3145,8 +3159,7 @@
+     return false;
+ }
+ 
+-#if !PLATFORM(MAC)
+-
++// LDS device-lab (mac 0018): built on macOS too, for LDS_RENDER_THEME=ios (ldsIOSFormControls).
+ static void applyCommonButtonPaddingToStyleForVectorBasedControls(Style::ComputedStyle& style)
+ {
+     const auto usedZoom = style.usedZoomForLength().value;
+@@ -3212,14 +3225,11 @@
+     }
+ }
+ 
+-#endif
+-
+ static void adjustSelectListButtonStyleForVectorBasedControls(Style::ComputedStyle& style)
+ {
+     // FIXME: This is a copy of adjustSelectListButtonStyle(...) from RenderThemeIOS. Refactor to remove duplicate code.
+-#if PLATFORM(IOS_FAMILY)
+-    applyCommonButtonPaddingToStyleForVectorBasedControls(style);
+-#endif
++    if (ldsIOSFormControls())
++        applyCommonButtonPaddingToStyleForVectorBasedControls(style);
+     style.setLineHeight(CSS::Keyword::Normal { });
+ }
+ 
+@@ -3306,8 +3316,10 @@
+     if (!formControlRefreshEnabled(element))
+         return false;
+ 
++    const bool ios = ldsIOSFormControls();
+ #if PLATFORM(MAC)
+-    RenderTheme::adjustButtonStyle(style, element);
++    if (!ios)
++        RenderTheme::adjustButtonStyle(style, element);
+ #endif
+ 
+     auto isEnabled = true;
+@@ -3319,7 +3331,8 @@
+     auto adjustStyleForSubmitButton = [&] {
+         style.setInsideSubmitButton(true);
+ #if PLATFORM(MAC)
+-        style.setColor(buttonTextColor(styleColorOptions, isEnabled));
++        if (!ios)
++            style.setColor(buttonTextColor(styleColorOptions, isEnabled));
+ #endif
+     };
+ 
+@@ -3330,31 +3343,29 @@
+             style.setColor(buttonTextColor(styleColorOptions, isEnabled));
+     }
+ 
+-#if PLATFORM(IOS_FAMILY)
+-    constexpr auto controlBaseHeight = 20.0f;
+-    constexpr auto controlBaseFontSize = 11.0f;
+-
+-    if (!style.logicalWidth().isSpecified() || style.logicalHeight().isAuto()) {
+-        auto minimumHeight = controlBaseHeight / controlBaseFontSize * style.fontDescription().computedSizeForRangeZoomOption(CSS::RangeZoomOptions::Unzoomed);
+-        if (auto fixedValue = style.logicalMinHeight().tryFixed())
+-            minimumHeight = std::max(minimumHeight, fixedValue->resolveZoom(Style::ZoomFactor { 1.0f }));
+-        // FIXME: This may need to be a layout time adjustment to support various
+-        // values like fit-content etc.
+-        style.setLogicalMinHeight(Style::MinimumSize::Fixed { minimumHeight });
+-    }
+-
+-    if (style.usedAppearance() == StyleAppearance::ColorWell)
+-        return true;
+-
+     const auto usedZoom = style.usedZoomForLength().value;
+-    const auto pixels = Style::PaddingEdge::Fixed {
+-        static_cast<float>(Style::emToPx<int>(1, style)) / usedZoom
+-    };
+-    auto paddingBox = Style::PaddingBox { 0_css_px, pixels, 0_css_px, pixels };
+-#else
+-    auto usedZoom = style.usedZoomForLength().value;
+     auto paddingBox = Style::PaddingBox { 0_css_px, 6_css_px / usedZoom, 1_css_px / usedZoom, 6_css_px / usedZoom };
+-#endif
++    if (ios) {
++        constexpr auto controlBaseHeight = 20.0f;
++        constexpr auto controlBaseFontSize = 11.0f;
++
++        if (!style.logicalWidth().isSpecified() || style.logicalHeight().isAuto()) {
++            auto minimumHeight = controlBaseHeight / controlBaseFontSize * style.fontDescription().computedSizeForRangeZoomOption(CSS::RangeZoomOptions::Unzoomed);
++            if (auto fixedValue = style.logicalMinHeight().tryFixed())
++                minimumHeight = std::max(minimumHeight, fixedValue->resolveZoom(Style::ZoomFactor { 1.0f }));
++            // FIXME: This may need to be a layout time adjustment to support various
++            // values like fit-content etc.
++            style.setLogicalMinHeight(Style::MinimumSize::Fixed { minimumHeight });
++        }
++
++        if (style.usedAppearance() == StyleAppearance::ColorWell)
++            return true;
++
++        const auto pixels = Style::PaddingEdge::Fixed {
++            static_cast<float>(Style::emToPx<int>(1, style)) / usedZoom
++        };
++        paddingBox = Style::PaddingBox { 0_css_px, pixels, 0_css_px, pixels };
++    }
+     if (!style.writingMode().isHorizontal())
+         paddingBox = { paddingBox.left(), paddingBox.top(), paddingBox.right(), paddingBox.bottom() };
+ 
+@@ -3377,7 +3388,9 @@
+     if (isNonMultipleSelectElement)
+         adjustSelectListButtonStyleForVectorBasedControls(style);
+ 
+-#if PLATFORM(IOS_FAMILY)
++    if (!ldsIOSFormControls())
++        return true;
++
+     const int menuListMinHeight = 15;
+     const float menuListBaseHeight = 20;
+     const float menuListBaseFontSize = 11;
+@@ -3392,7 +3405,6 @@
+ 
+     if (RefPtr input = dynamicDowncast<HTMLInputElement>(*element))
+         adjustInputElementButtonStyleForVectorBasedControls(style, *input);
+-#endif
+ 
+     return true;
+ }
+--- a/Source/WebCore/rendering/mac/RenderThemeMac.mm
++++ b/Source/WebCore/rendering/mac/RenderThemeMac.mm
+@@ -55,6 +55,8 @@
+ #import "LocalFrameView.h"
+ #import "LocalizedStrings.h"
+ #import "Logging.h"
++#import "platform/LDSApple.h"
++#import "platform/LDSAppleColors.h"
+ #import "PaintInfo.h"
+ #import "PathOperation.h"
+ #import "PathUtilities.h"
+@@ -70,7 +72,9 @@
+ #import "SliderThumbElement.h"
+ #import "StringTruncator.h"
+ #import "StyleComputedStyle+InitialInlines.h"
++#import "StyleLengthResolution.h"
+ #import "StylePadding.h"
++#import "StylePrimitiveNumericTypes+Evaluation.h"
+ #import "UTIUtilities.h"
+ #import "UserAgentParts.h"
+ #import <Carbon/Carbon.h>
+@@ -470,6 +474,15 @@
+ 
+ Color RenderThemeMac::systemColor(CSSValueID cssValueID, OptionSet<StyleColorOptions> options) const
+ {
++    // LDS device-lab (native/webkit/mac 0018, 0036's counterpart): with LDS_APPLE_CSS (ios, mac) the system colors are
++    // 0036's table of that platform (LDSAppleColors.h, the GTK port's too), the rest WebCore's own RenderTheme's: never
++    // this Mac's AppKit colors, which follow its macOS release and its user's settings.
++    if (auto platform = ldsAppleCSS(); platform != LDSApplePlatform::None) {
++        if (auto color = ldsAppleSystemColor(platform == LDSApplePlatform::IOS, cssValueID, options))
++            return *color;
++        return RenderTheme::systemColor(cssValueID, options);
++    }
++
+     const bool useSystemAppearance = options.contains(StyleColorOptions::UseSystemAppearance);
+     const bool useDarkAppearance = options.contains(StyleColorOptions::UseDarkAppearance);
+     const bool forVisitedLink = options.contains(StyleColorOptions::ForVisitedLink);
+@@ -1374,6 +1387,12 @@
+         };
+     }
+ 
++    if (style.usedAppearance() == StyleAppearance::MenulistButton && ldsRenderTheme() == LDSApplePlatform::IOS) {
++        // LDS device-lab (mac 0018): RenderThemeIOS's, 1em plus the top border at the end (horizontal-tb LTR).
++        auto end = std::trunc(Style::emToPx<float>(1, style) + Style::evaluate<float>(style.usedBorderTopWidth(), style.usedZoomForLength(), style.deviceScaleFactor())) / style.usedZoom();
++        return { 0_css_px, Style::PaddingEdge::Fixed { end }, 0_css_px, 0_css_px };
++    }
++
+     if (style.usedAppearance() == StyleAppearance::MenulistButton) {
+         float arrowWidth = baseArrowWidth * (style.computedFontSize() / baseFontSize);
+         float rightPadding = ceilf(arrowWidth + (arrowPaddingBefore + arrowPaddingAfter + paddingBeforeSeparator) * style.usedZoom());
+@@ -1410,8 +1429,13 @@
+ void RenderThemeMac::adjustMenuListButtonStyle(Style::ComputedStyle& style, const Element* element) const
+ {
+ #if ENABLE(FORM_CONTROL_REFRESH)
+-    if (element && element->document().settings().formControlRefreshEnabled())
++    if (element && element->document().settings().formControlRefreshEnabled()) {
+         RenderThemeCocoa::adjustMenuListButtonStyle(style, element);
++        // LDS device-lab (native/webkit/mac 0018, 0045's counterpart): LDS_RENDER_THEME=ios, Safari on iOS's select
++        // (a menulist-button there) as RenderThemeIOS lays it out: RenderThemeCocoa's, nothing of macOS's on top.
++        if (ldsRenderTheme() == LDSApplePlatform::IOS)
++            return;
++    }
+ #else
+     UNUSED_PARAM(element);
+ #endif
+@@ -1437,6 +1461,8 @@
+ 
+ int RenderThemeMac::minimumMenuListSize(const Style::ComputedStyle& style) const
+ {
++    if (ldsRenderTheme() == LDSApplePlatform::IOS) // LDS (mac 0018): RenderTheme's own, as RenderThemeIOS
++        return 0;
+     return sizeForSystemFont(style, menuListSizes()).width();
+ }
+ 
+--- a/Source/WebCore/style/UserAgentStyle.cpp
++++ b/Source/WebCore/style/UserAgentStyle.cpp
+@@ -62,6 +62,8 @@
+ #include "platform/LDSApple.h"
+ #include "LDSUserAgentStyleSheetsIOS.h"
+ #include "LDSUserAgentStyleSheetsMac.h"
++#elif PLATFORM(MAC)
++#include "platform/LDSApple.h"
+ #endif
+ #include "RuleSetBuilder.h"
+ #include "SVGElement.h"
+@@ -187,6 +189,11 @@
+         htmlStyleSheet = platform == LDSApplePlatform::IOS ? std::span<const char> { ldsHtmlIOSUserAgentStyleSheet } : std::span<const char> { ldsHtmlMacUserAgentStyleSheet };
+         extraDefaultStyleSheet = { };
+     }
++#elif PLATFORM(MAC)
++    // LDS device-lab (native/webkit/mac 0018, 0037's counterpart): LDS_RENDER_THEME=ios takes Safari on iOS's html.css
++    // (its WTF_PLATFORM_IOS_FAMILY branches, ldsHtmlIOS.css of DerivedSources.make) instead of macOS's.
++    if (ldsRenderTheme() == LDSApplePlatform::IOS)
++        htmlStyleSheet = std::span<const char> { ldsHtmlIOSUserAgentStyleSheet };
+ #endif
+     if (extraDefaultStyleSheet.isEmpty())
+         defaultRules = StringImpl::createWithoutCopying(htmlStyleSheet);

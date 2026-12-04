@@ -1,0 +1,3406 @@
+LDS-Features: font_render_system
+Windows: font stack
+--- a/components/services/font/font_service_app.cc
++++ b/components/services/font/font_service_app.cc
+@@ -135,7 +135,8 @@
+   if (r) {
+     // Stash away the returned path, so we can give it an ID (index)
+     // which will later be given to us in a request to open the file.
+-    base::FilePath path(result_identity.fString.c_str());
++    // UTF-8 from fontconfig: also on Windows (Local Device Studio, win-0033)
++    base::FilePath path = base::FilePath::FromUTF8Unsafe(result_identity.fString.c_str());
+     size_t index = FindOrAddPath(path);
+ 
+     identity = mojom::FontIdentity::New();
+@@ -262,11 +263,13 @@
+   TRACE_EVENT0("fonts", "FontServiceApp::MatchFontWithFallback");
+ 
+   base::File matched_font_file;
++#if !BUILDFLAG(IS_WIN)  // Local Device Studio (win-0033): PDFium matches its own fonts on Windows
+   int font_file_descriptor = MatchFontFaceWithFallback(
+       family, is_bold, is_italic, charset, fallbackFamilyType);
+   matched_font_file = base::File(font_file_descriptor);
+   if (!matched_font_file.IsValid())
+     matched_font_file = base::File();
++#endif
+   std::move(callback).Run(std::move(matched_font_file));
+ }
+ #endif  // BUILDFLAG(ENABLE_PDF)
+--- a/components/services/font/fontconfig_matching.cc
++++ b/components/services/font/fontconfig_matching.cc
+@@ -152,7 +152,7 @@
+   if (!is_sfnt)
+     return std::nullopt;
+ 
+-  base::FilePath font_file_path(filename);
++  base::FilePath font_file_path = base::FilePath::FromUTF8Unsafe(filename);  // LDS: win-0033
+   base::File verify_file_exists(font_file_path,
+                                 base::File::FLAG_OPEN | base::File::FLAG_READ);
+   if (!verify_file_exists.IsValid())
+--- a/components/services/font/public/cpp/font_service_thread.cc
++++ b/components/services/font/public/cpp/font_service_thread.cc
+@@ -219,7 +219,8 @@
+   if (font_identity) {
+     out_font_identity->fID = font_identity->id;
+     out_font_identity->fTTCIndex = font_identity->ttc_index;
+-    out_font_identity->fString = font_identity->filepath.value().data();
++    // UTF-8 for Skia: also on Windows (Local Device Studio, win-0033)
++    out_font_identity->fString = font_identity->filepath.AsUTF8Unsafe().c_str();
+     // TODO(erg): fStyle isn't set. This is rather odd, however it matches the
+     // behaviour of the current Linux IPC version.
+ 
+--- a/components/services/font_data/BUILD.gn
++++ b/components/services/font_data/BUILD.gn
+@@ -29,6 +29,9 @@
+   ]
+ 
+   public_deps = [ "//skia" ]
++  if (is_win) {
++    deps += [ "//third_party/fontconfig" ]  # Local Device Studio (win-0033): the page font manager
++  }
+ }
+ 
+ source_set("unit_tests") {
+--- a/components/services/font_data/font_data_service_impl.cc
++++ b/components/services/font_data/font_data_service_impl.cc
+@@ -6,6 +6,13 @@
+ 
+ #if BUILDFLAG(IS_WIN)
+ #include <windows.h>
++
++#include "third_party/skia/include/ports/SkFontConfigInterface.h"
++#include "third_party/skia/include/ports/SkFontMgr_FontConfigInterface.h"
++#include "third_party/skia/include/ports/SkFontScanner_Fontations.h"
++#include "third_party/skia/include/ports/SkTypeface_win.h"
++#include "ui/gfx/lds_font_render.h"
++#include "ui/gfx/win/direct_write.h"
+ #endif  // BUILDFLAG(IS_WIN)
+ 
+ #include <algorithm>
+@@ -101,8 +108,27 @@
+ 
+ FontDataServiceImpl::MappedAsset::~MappedAsset() = default;
+ 
++// Local Device Studio (win-0033): on Windows a page's fonts are matched as on Linux, by fontconfig
++// (the profile's set), never in DirectWrite's system collection; the browser's UI keeps DirectWrite.
++// With --lds-font-render=system DirectWrite's, as Chrome here: in the profile's closed set, its
++// fallback within the set too (gfx::win::GetLdsPageFonts), else this host's fonts.
++static sk_sp<SkFontMgr> LdsPageFontMgr() {
++#if BUILDFLAG(IS_WIN)
++  if (gfx::LdsSystemFontRender()) {
++    if (const gfx::win::LdsPageFonts* set = gfx::win::GetLdsPageFonts()) {
++      return SkFontMgr_New_DirectWrite(gfx::win::GetDirectWriteFactory(), set->collection.Get(),
++                                       set->fallback.Get());
++    }
++    return skia::DefaultFontMgr();
++  }
++  return SkFontMgr_New_FCI(SkFontConfigInterface::RefGlobal(), SkFontScanner_Make_Fontations());
++#else
++  return skia::DefaultFontMgr();
++#endif
++}
++
+ FontDataServiceImpl::FontDataServiceImpl()
+-    : font_manager_(skia::DefaultFontMgr()),
++    : font_manager_(LdsPageFontMgr()),
+       unmatched_families_(kUnmatchedFamilyCacheSize),
+       local_font_matcher_(LocalFontMatcher::Create()) {
+   CHECK(font_manager_);
+@@ -191,6 +217,10 @@
+     const std::string& requested_family_name,
+     const SkFontStyle& requested_style) {
+ #if BUILDFLAG(IS_WIN)
++  // Local Device Studio (win-0033): DirectWrite's workaround (--lds-font-render=system), not Linux's
++  if (!gfx::LdsSystemFontRender()) {
++    return true;
++  }
+   static const std::string kFamiliesWithRequiredStyles[] = {
+       // The regular version of Gill Sans is actually in the Gill Sans MT
+       // family,
+--- a/components/services/font_data/local_font_matcher.cc
++++ b/components/services/font_data/local_font_matcher.cc
+@@ -10,6 +10,7 @@
+ 
+ #if BUILDFLAG(IS_WIN)
+ #include "components/services/font_data/dwrite_local_font_matcher.h"
++#include "ui/gfx/lds_font_render.h"  // Local Device Studio (win-0033)
+ #endif  // BUILDFLAG(IS_WIN)
+ 
+ namespace font_data_service {
+@@ -17,6 +18,11 @@
+ // static
+ std::unique_ptr<LocalFontMatcher> LocalFontMatcher::Create() {
+ #if BUILDFLAG(IS_WIN)
++  // Local Device Studio (win-0033): DirectWrite's with --lds-font-render=system (the profile's
++  // closed set), else Linux's (none)
++  if (!gfx::LdsSystemFontRender()) {
++    return nullptr;
++  }
+   return std::make_unique<DWriteLocalFontMatcher>();
+ #else
+   return nullptr;
+--- a/content/browser/BUILD.gn
++++ b/content/browser/BUILD.gn
+@@ -2523,6 +2523,20 @@
+ 
+   if (is_win) {
+     deps += [ "//components/stylus_handwriting/win" ]
++
++    # Local Device Studio (win-0033): Linux's font service (fontconfig) for pages, and their local
++    # fonts (queryLocalFonts) from it; DirectWrite's with --lds-font-render=system
++    sources += [
++      "font_access/font_enumeration_data_source_linux.cc",
++      "font_access/font_enumeration_data_source_linux.h",
++      "font_service.cc",
++      "font_service.h",
++    ]
++    public_deps += [ "//components/services/font/public/mojom" ]
++    deps += [
++      "//components/services/font:lib",
++      "//third_party/fontconfig",
++    ]
+   }
+ 
+   if (is_win || is_linux || is_chromeos) {
+--- a/content/browser/font_access/font_enumeration_data_source.cc
++++ b/content/browser/font_access/font_enumeration_data_source.cc
+@@ -12,13 +12,18 @@
+ #include "build/build_config.h"
+ #include "third_party/blink/public/common/font_access/font_enumeration_table.pb.h"
+ 
++// Local Device Studio (win-0033): a page's local fonts (queryLocalFonts) are fontconfig's on Windows
++// too, the profile's set, as Linux's (patch 0037's rules), never DirectWrite's system collection;
++// with --lds-font-render=system DirectWrite's, in the profile's closed set (gfx::win::GetLdsPageFonts)
+ #if BUILDFLAG(IS_WIN)
+ #include "content/browser/font_access/font_enumeration_data_source_win.h"
+-#elif BUILDFLAG(IS_APPLE)
++#include "ui/gfx/lds_font_render.h"
++#endif
++#if BUILDFLAG(IS_APPLE)
+ #include "content/browser/font_access/font_enumeration_data_source_mac.h"
+-#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_WIN)
+ #include "content/browser/font_access/font_enumeration_data_source_linux.h"
+-#endif  // BUILDFLAG(IS_WIN)
++#endif
+ 
+ namespace content {
+ 
+@@ -58,10 +63,13 @@
+ // static
+ std::unique_ptr<FontEnumerationDataSource> FontEnumerationDataSource::Create() {
+ #if BUILDFLAG(IS_WIN)
+-  return std::make_unique<FontEnumerationDataSourceWin>();
+-#elif BUILDFLAG(IS_APPLE)
++  if (gfx::LdsSystemFontRender()) {
++    return std::make_unique<FontEnumerationDataSourceWin>();
++  }
++#endif
++#if BUILDFLAG(IS_APPLE)
+   return std::make_unique<FontEnumerationDataSourceMac>();
+-#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_WIN)
+   return std::make_unique<FontEnumerationDataSourceLinux>();
+ #else
+   return std::make_unique<FontEnumerationDataSourceNull>();
+--- a/content/browser/renderer_host/render_process_host_impl_receiver_bindings.cc
++++ b/content/browser/renderer_host/render_process_host_impl_receiver_bindings.cc
+@@ -59,7 +59,7 @@
+ #include "content/browser/renderer_host/p2p/socket_dispatcher_host.h"
+ #endif  // BUILDFLAG(IS_P2P_ENABLED)
+ 
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_WIN)  // LDS: win-0033
+ #include "components/services/font/public/mojom/font_service.mojom.h"  // nogncheck
+ #include "content/browser/font_service.h"  // nogncheck
+ #endif
+@@ -367,7 +367,7 @@
+   }
+ #endif
+ 
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_WIN)  // LDS: win-0033
+   if (auto font_receiver = receiver.As<font_service::mojom::FontService>()) {
+     ConnectToFontService(std::move(font_receiver));
+     return;
+--- a/content/child/BUILD.gn
++++ b/content/child/BUILD.gn
+@@ -153,8 +153,15 @@
+       "dwrite_font_proxy/font_fallback_win.h",
+       "font_warmup_win.cc",
+       "font_warmup_win.h",
++      "lds_font_sandbox_support.h",
+     ]
+     libs = [ "dwrite.lib" ]
++
++    # Local Device Studio (win-0033): Linux's font methods through the browser's font service
++    deps += [
++      "//components/services/font/public/cpp",
++      "//components/services/font/public/mojom",
++    ]
+   }
+ 
+   if (is_win || is_linux || is_chromeos) {
+--- a/content/child/child_process_sandbox_support_impl_win.cc
++++ b/content/child/child_process_sandbox_support_impl_win.cc
+@@ -15,7 +15,8 @@
+ 
+ namespace content {
+ 
+-WebSandboxSupportWin::WebSandboxSupportWin() {
++WebSandboxSupportWin::WebSandboxSupportWin(sk_sp<font_service::FontLoader> font_loader)
++    : fonts_(std::move(font_loader)) {
+   // Not available in some browser tests.
+   auto* child_thread = ChildThread::Get();
+   if (child_thread) {
+--- a/content/child/child_process_sandbox_support_impl_win.h
++++ b/content/child/child_process_sandbox_support_impl_win.h
+@@ -5,6 +5,9 @@
+ #ifndef CONTENT_CHILD_CHILD_PROCESS_SANDBOX_SUPPORT_IMPL_WIN_H_
+ #define CONTENT_CHILD_CHILD_PROCESS_SANDBOX_SUPPORT_IMPL_WIN_H_
+ 
++#include <memory>
++
++#include "content/child/lds_font_sandbox_support.h"  // Local Device Studio
+ #include "content/common/sandbox_support.mojom.h"
+ #include "mojo/public/cpp/bindings/remote.h"
+ #include "third_party/blink/public/platform/web_string.h"
+@@ -17,7 +20,9 @@
+ // the sandbox.
+ class WebSandboxSupportWin : public blink::WebSandboxSupport {
+  public:
+-  WebSandboxSupportWin();
++  // Local Device Studio (win-0033): `font_loader`, the browser's font service, answers Linux's
++  // font methods
++  explicit WebSandboxSupportWin(sk_sp<font_service::FontLoader> font_loader);
+ 
+   WebSandboxSupportWin(const WebSandboxSupportWin&) = delete;
+   WebSandboxSupportWin& operator=(const WebSandboxSupportWin&) = delete;
+@@ -47,12 +52,32 @@
+                                 LCTYPE type,
+                                 bool force_defaults) override;
+ 
++  bool GetFallbackFontForCharacter(blink::WebUChar32 character,
++                                   const char* preferred_locale,
++                                   gfx::FallbackFontData* fallback_font) override {
++    return fonts_.GetFallbackFontForCharacter(character, preferred_locale, fallback_font);
++  }
++  bool MatchFontByPostscriptNameOrFullFontName(const char* font_unique_name,
++                                               gfx::FallbackFontData* fallback_font) override {
++    return fonts_.MatchFontByPostscriptNameOrFullFontName(font_unique_name, fallback_font);
++  }
++  void GetWebFontRenderStyleForStrike(const char* family,
++                                      int size,
++                                      bool is_bold,
++                                      bool is_italic,
++                                      float device_scale_factor,
++                                      blink::WebFontRenderStyle* out) override {
++    fonts_.GetWebFontRenderStyleForStrike(family, size, is_bold, is_italic, device_scale_factor,
++                                          out);
++  }
++
+  private:
+   std::vector<blink::WebString> LocaleStrings(
+       LCID lcid,
+       bool force_defaults,
+       mojom::SandboxSupport::LcTypeStrings collection);
+   mojo::Remote<mojom::SandboxSupport> sandbox_support_;
++  LdsFontSandboxSupport fonts_;
+ };
+ 
+ }  // namespace content
+--- a/content/child/font_data/font_data_manager.cc
++++ b/content/child/font_data/font_data_manager.cc
+@@ -28,8 +28,11 @@
+ #if BUILDFLAG(IS_WIN)
+ #include "third_party/blink/public/web/win/web_font_rendering.h"
+ #include "third_party/skia/src/ports/SkTypeface_win_dw.h"  // nogncheck
++#include "ui/gfx/lds_font_render.h"  // Local Device Studio (win-0033)
+ #endif
+-#if !BUILDFLAG(IS_WIN)
++// Local Device Studio (win-0033): Windows renderers make a page's typefaces as Linux's do
++// (Fontations), DirectWrite's with --lds-font-render=system
++#if 1
+ #if BUILDFLAG(ENABLE_FREETYPE)
+ #include "third_party/skia/include/ports/SkFontMgr_empty.h"
+ #endif
+@@ -282,14 +285,18 @@
+   TRACE_EVENT1("fonts", "FontDataManager::onMakeFromStreamArgs", "size",
+                stream->getLength());
+ #if BUILDFLAG(IS_WIN)
+-  return DWriteFontTypeface::MakeFromStream(std::move(stream), args);
+-#else
++  // Local Device Studio (win-0033): DirectWrite's typefaces with --lds-font-render=system, as
++  // Chrome on Windows; else Fontations', as Linux's (below)
++  if (gfx::LdsSystemFontRender()) {
++    return DWriteFontTypeface::MakeFromStream(std::move(stream), args);
++  }
++#endif
+   // Experiment will test the performance of different SkTypefaces.
+   // 'custom_fnt_mgr_' is a wrapper to create an SkFreeType typeface.
+   // Chromium currently always sets ENABLE_FREETYPE, but nonetheless allow
+   // falling back to fontations if the param is set to freetype but freetype
+   // isn't enabled.
+-#if BUILDFLAG(ENABLE_FREETYPE)
++#if BUILDFLAG(ENABLE_FREETYPE) && !BUILDFLAG(IS_WIN)  // Windows: Fontations, Linux's default
+   if (features::kFontDataServiceTypefaceType.Get() ==
+       features::FontDataServiceTypefaceType::kFreetype) {
+     return custom_fnt_mgr_->makeFromStream(std::move(stream), args);
+@@ -297,7 +304,6 @@
+ #endif
+ 
+   return SkTypeface_Make_Fontations(std::move(stream), args);
+-#endif
+ }
+ 
+ sk_sp<SkTypeface> FontDataManager::onMakeFromFile(const char path[],
+--- /dev/null
++++ b/content/child/lds_font_sandbox_support.h
+@@ -0,0 +1,189 @@
++// Copyright 2026 Local Device Studio. Use of this source code is governed by a BSD-style license.
++//
++// Local Device Studio (native/chromium/win, win-0033): the font part of WebSandboxSupportLinux for
++// Windows' WebSandboxSupportWin: a page's fallback fonts, local() fonts and per-strike render
++// styles from the browser's font service (fontconfig), as on Linux.
++// shortcut: a copy of child_process_sandbox_support_impl_linux.cc's methods until the series is
++// rebased; then WebSandboxSupportLinux uses this class too.
++
++#ifndef CONTENT_CHILD_LDS_FONT_SANDBOX_SUPPORT_H_
++#define CONTENT_CHILD_LDS_FONT_SANDBOX_SUPPORT_H_
++
++#include <stdint.h>
++
++#include <limits>
++#include <map>
++#include <set>
++#include <string>
++#include <utility>
++
++#include "base/logging.h"
++#include "base/metrics/histogram_functions.h"
++#include "base/metrics/histogram_macros.h"
++#include "base/synchronization/lock.h"
++#include "base/thread_annotations.h"
++#include "base/trace_event/trace_event.h"
++#include "components/services/font/public/cpp/font_loader.h"
++#include "components/services/font/public/mojom/font_service.mojom.h"
++#include "third_party/blink/public/platform/web_common.h"
++#include "third_party/blink/public/platform/web_font_render_style.h"
++#include "third_party/skia/include/core/SkRefCnt.h"
++#include "ui/gfx/font_fallback_linux.h"
++
++namespace content {
++
++class LdsFontSandboxSupport {
++ public:
++  explicit LdsFontSandboxSupport(sk_sp<font_service::FontLoader> font_loader)
++      : font_loader_(std::move(font_loader)) {}
++
++  bool GetFallbackFontForCharacter(blink::WebUChar32 character,
++                                   const char* preferred_locale,
++                                   gfx::FallbackFontData* fallback_font);
++  bool MatchFontByPostscriptNameOrFullFontName(const char* font_unique_name,
++                                               gfx::FallbackFontData* fallback_font);
++  void GetWebFontRenderStyleForStrike(const char* family,
++                                      int size,
++                                      bool is_bold,
++                                      bool is_italic,
++                                      float device_scale_factor,
++                                      blink::WebFontRenderStyle* out);
++
++ private:
++  const sk_sp<font_service::FontLoader> font_loader_;
++  base::Lock lock_;
++  // Maps unicode chars to their fallback fonts.
++  std::map<int32_t, gfx::FallbackFontData> unicode_font_families_ GUARDED_BY(lock_);
++  // Characters (with their locale) known to have no fallback font.
++  std::set<std::pair<int32_t, std::string>> no_fallback_font_ GUARDED_BY(lock_);
++};
++
++inline bool LdsFontSandboxSupport::GetFallbackFontForCharacter(
++    blink::WebUChar32 character,
++    const char* preferred_locale,
++    gfx::FallbackFontData* fallback_font) {
++  TRACE_EVENT0("fonts", "LdsFontSandboxSupport::GetFallbackFontForCharacter");
++
++  bool success = false;
++  bool known_to_have_no_fallback = false;
++  std::pair<int32_t, std::string> no_fallback_key(
++      character, preferred_locale ? preferred_locale : "");
++
++  {
++    base::AutoLock lock(lock_);
++    const auto iter = unicode_font_families_.find(character);
++    if (iter != unicode_font_families_.end()) {
++      *fallback_font = iter->second;
++      success = true;
++    } else {
++      known_to_have_no_fallback = no_fallback_font_.contains(no_fallback_key);
++    }
++  }
++
++  if (!success && !known_to_have_no_fallback) {
++    font_service::mojom::FontIdentityPtr font_identity;
++    bool is_bold = false;
++    bool is_italic = false;
++    std::string family_name;
++
++    if (font_loader_->FallbackFontForCharacter(character, preferred_locale,
++                                               &font_identity, &family_name,
++                                               &is_bold, &is_italic)) {
++      fallback_font->name = family_name;
++      fallback_font->fontconfig_interface_id = font_identity->id;
++      fallback_font->filepath = font_identity->filepath;
++      fallback_font->ttc_index = font_identity->ttc_index;
++      fallback_font->is_bold = is_bold;
++      fallback_font->is_italic = is_italic;
++
++      success = true;
++
++      base::AutoLock lock(lock_);
++      unicode_font_families_.emplace(character, *fallback_font);
++    } else {
++      base::AutoLock lock(lock_);
++      no_fallback_font_.insert(std::move(no_fallback_key));
++    }
++  }
++
++  UMA_HISTOGRAM_BOOLEAN(
++      "Renderer.WebSandboxSupportLinux.GetFallbackFontForCharacter", success);
++
++  return success;
++}
++
++inline bool LdsFontSandboxSupport::MatchFontByPostscriptNameOrFullFontName(
++    const char* font_unique_name,
++    gfx::FallbackFontData* fallback_font) {
++  TRACE_EVENT0(
++      "fonts",
++      "LdsFontSandboxSupport::MatchFontByPostscriptNameOrFullFontName");
++
++  font_service::mojom::FontIdentityPtr font_identity;
++  if (!font_loader_->MatchFontByPostscriptNameOrFullFontName(font_unique_name,
++                                                             &font_identity)) {
++    base::UmaHistogramBoolean(
++        "Renderer.WebSandboxSupportLinux."
++        "MatchFontByPostscriptNameOrFullFontName",
++        false);
++    return false;
++  }
++
++  fallback_font->fontconfig_interface_id = font_identity->id;
++  fallback_font->filepath = font_identity->filepath;
++  fallback_font->ttc_index = font_identity->ttc_index;
++  base::UmaHistogramBoolean(
++      "Renderer.WebSandboxSupportLinux.MatchFontByPostscriptNameOrFullFontName",
++      true);
++  return true;
++}
++
++inline void LdsFontSandboxSupport::GetWebFontRenderStyleForStrike(
++    const char* family,
++    int size,
++    bool is_bold,
++    bool is_italic,
++    float device_scale_factor,
++    blink::WebFontRenderStyle* out) {
++  TRACE_EVENT0("fonts",
++               "LdsFontSandboxSupport::GetWebFontRenderStyleForStrike");
++
++  *out = blink::WebFontRenderStyle();
++
++  if (size < 0 || size > std::numeric_limits<uint16_t>::max()) {
++    base::UmaHistogramBoolean(
++        "Renderer.WebSandboxSupportLinux.GetWebFontRenderStyleForStrike",
++        false);
++    return;
++  }
++
++  font_service::mojom::FontRenderStylePtr font_render_style;
++  if (!font_loader_->FontRenderStyleForStrike(family, size, is_bold, is_italic,
++                                              device_scale_factor,
++                                              &font_render_style) ||
++      !font_render_style) {
++    LOG(ERROR) << "GetRenderStyleForStrike did not receive a response for "
++                  "family and size: "
++               << (family ? family : "<empty>") << ", " << size;
++    base::UmaHistogramBoolean(
++        "Renderer.WebSandboxSupportLinux.GetWebFontRenderStyleForStrike",
++        false);
++    return;
++  }
++
++  out->use_bitmaps = static_cast<char>(font_render_style->use_bitmaps);
++  out->use_auto_hint = static_cast<char>(font_render_style->use_autohint);
++  out->use_hinting = static_cast<char>(font_render_style->use_hinting);
++  out->hint_style = font_render_style->hint_style;
++  out->use_anti_alias = static_cast<char>(font_render_style->use_antialias);
++  out->use_subpixel_rendering =
++      static_cast<char>(font_render_style->use_subpixel_rendering);
++  out->use_subpixel_positioning =
++      static_cast<char>(font_render_style->use_subpixel_positioning);
++  base::UmaHistogramBoolean(
++      "Renderer.WebSandboxSupportLinux.GetWebFontRenderStyleForStrike", true);
++}
++
++}  // namespace content
++
++#endif  // CONTENT_CHILD_LDS_FONT_SANDBOX_SUPPORT_H_
+--- a/content/renderer/BUILD.gn
++++ b/content/renderer/BUILD.gn
+@@ -349,7 +349,7 @@
+     deps += [ "//services/screen_ai/public/mojom" ]
+   }
+ 
+-  if (is_linux || is_chromeos) {
++  if (is_linux || is_chromeos || is_win) {  # Local Device Studio: win-0033 on Windows
+     deps += [ "//components/services/font/public/cpp" ]
+   }
+ 
+--- a/content/renderer/renderer_blink_platform_impl.cc
++++ b/content/renderer/renderer_blink_platform_impl.cc
+@@ -120,8 +120,11 @@
+ #include "url/origin.h"
+ 
+ #if BUILDFLAG(IS_WIN)
++#include "components/services/font/public/cpp/font_loader.h"  // Local Device Studio (win-0033)
++#include "components/services/font/public/mojom/font_service.mojom.h"
+ #include "content/child/child_process_sandbox_support_impl_win.h"
+ #include "third_party/blink/public/web/win/web_font_rendering.h"
++#include "third_party/skia/include/ports/SkFontConfigInterface.h"
+ #endif
+ 
+ #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+@@ -204,13 +207,13 @@
+       is_locked_to_site_(false),
+       main_thread_scheduler_(main_thread_scheduler),
+       next_frame_sink_id_(uint32_t{std::numeric_limits<int32_t>::max()} + 1) {
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_WIN)  // LDS: win-0033
+   sk_sp<font_service::FontLoader> font_loader;
+ #endif
+ 
+   // RenderThread may not exist in some tests.
+   if (RenderThreadImpl::current()) {
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_WIN)  // LDS: win-0033
+     mojo::PendingRemote<font_service::mojom::FontService> font_service;
+     RenderThreadImpl::current()->BindHostReceiver(
+         font_service.InitWithNewPipeAndPassReceiver());
+@@ -234,7 +237,7 @@
+ #if BUILDFLAG(IS_MAC)
+     sandbox_support_ = std::make_unique<WebSandboxSupportMac>();
+ #elif BUILDFLAG(IS_WIN)
+-    sandbox_support_ = std::make_unique<WebSandboxSupportWin>();
++    sandbox_support_ = std::make_unique<WebSandboxSupportWin>(font_loader);  // LDS: win-0033
+ #else
+     sandbox_support_ = std::make_unique<WebSandboxSupportLinux>(font_loader);
+ #endif
+--- a/third_party/blink/public/platform/linux/web_sandbox_support.h
++++ b/third_party/blink/public/platform/linux/web_sandbox_support.h
+@@ -31,6 +31,13 @@
+ #ifndef THIRD_PARTY_BLINK_PUBLIC_PLATFORM_LINUX_WEB_SANDBOX_SUPPORT_H_
+ #define THIRD_PARTY_BLINK_PUBLIC_PLATFORM_LINUX_WEB_SANDBOX_SUPPORT_H_
+ 
++#include "build/build_config.h"
++
++#if BUILDFLAG(IS_WIN)
++// Local Device Studio (win-0033): one WebSandboxSupport on Windows, the Windows one, which has
++// these font methods too (the font code includes this header on every OS)
++#include "third_party/blink/public/platform/win/web_sandbox_support.h"
++#else
+ #include "third_party/blink/public/platform/web_common.h"
+ #include "third_party/blink/public/platform/web_string.h"
+ 
+@@ -88,4 +95,6 @@
+ 
+ }  // namespace blink
+ 
++#endif  // BUILDFLAG(IS_WIN)
++
+ #endif  // THIRD_PARTY_BLINK_PUBLIC_PLATFORM_LINUX_WEB_SANDBOX_SUPPORT_H_
+--- a/third_party/blink/public/platform/win/web_sandbox_support.h
++++ b/third_party/blink/public/platform/win/web_sandbox_support.h
+@@ -10,6 +10,7 @@
+ #include <vector>
+ 
+ #include "base/win/windows_types.h"
++#include "third_party/blink/public/platform/web_common.h"
+ #include "third_party/blink/public/platform/web_string.h"
+ 
+ // Repeat some Windows typedefs used by the locale functions that
+@@ -17,8 +18,14 @@
+ using LCID = DWORD;
+ using LCTYPE = DWORD;
+ 
++namespace gfx {
++struct FallbackFontData;
++}
++
+ namespace blink {
+ 
++struct WebFontRenderStyle;
++
+ // Put methods here that are required due to sandbox restrictions.
+ class WebSandboxSupport {
+  public:
+@@ -67,6 +74,20 @@
+   virtual WebString LocaleString(LCID lcid,
+                                  LCTYPE type,
+                                  bool force_defaults) = 0;
++
++  // Local Device Studio (win-0033): Linux's font methods (linux/web_sandbox_support.h), which a
++  // page's text takes on Windows too: the browser's font service (fontconfig) answers them.
++  virtual bool GetFallbackFontForCharacter(WebUChar32 character,
++                                           const char* preferred_locale,
++                                           gfx::FallbackFontData* fallback_font) = 0;
++  virtual bool MatchFontByPostscriptNameOrFullFontName(const char* font_unique_name,
++                                                       gfx::FallbackFontData*) = 0;
++  virtual void GetWebFontRenderStyleForStrike(const char* family,
++                                              int size,
++                                              bool is_bold,
++                                              bool is_italic,
++                                              float device_scale_factor,
++                                              WebFontRenderStyle*) = 0;
+ };
+ 
+ }  // namespace blink
+--- a/third_party/blink/renderer/core/exported/web_view_impl.cc
++++ b/third_party/blink/renderer/core/exported/web_view_impl.cc
+@@ -211,6 +211,7 @@
+ 
+ #if BUILDFLAG(IS_WIN)
+ #include "third_party/blink/public/web/win/web_font_rendering.h"
++#include "ui/gfx/lds_font_render.h"  // Local Device Studio (win-0033)
+ #endif
+ 
+ // Get rid of WTF's pow define so we can use std::pow.
+@@ -402,7 +403,7 @@
+       queueing_time);
+ }
+ 
+-#if !BUILDFLAG(IS_MAC) && !BUILDFLAG(IS_WIN)
++#if !BUILDFLAG(IS_MAC)  // Local Device Studio (win-0033): Windows' text takes it too
+ SkFontHinting RendererPreferencesToSkiaHinting(
+     const blink::RendererPreferences& prefs) {
+ #if BUILDFLAG(IS_LINUX)
+@@ -3776,7 +3777,12 @@
+   WebFontRendering::SetLCDTextEnabled(
+       renderer_preferences_.subpixel_rendering !=
+       gfx::FontRenderParams::SUBPIXEL_RENDERING_NONE);
+-#else
++#endif  // BUILDFLAG(IS_WIN)
++  // Local Device Studio (win-0033): a page's text takes Linux's render style on Windows too, but
++  // with --lds-font-render=system (Windows' own, above)
++#if BUILDFLAG(IS_WIN)
++  if (!gfx::LdsSystemFontRender()) {
++#endif
+   WebFontRenderStyle::SetHinting(
+       RendererPreferencesToSkiaHinting(renderer_preferences_));
+   WebFontRenderStyle::SetAutoHint(renderer_preferences_.use_autohinter);
+@@ -3787,13 +3793,23 @@
+       gfx::FontRenderParams::SUBPIXEL_RENDERING_NONE);
+   WebFontRenderStyle::SetSubpixelPositioning(
+       renderer_preferences_.use_subpixel_positioning);
++#if BUILDFLAG(IS_WIN)
++  }
++#endif
+ #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+   if (!renderer_preferences_.system_font_family_name.empty()) {
+     WebFontRenderStyle::SetSystemFontFamily(blink::WebString::FromUtf8(
+         renderer_preferences_.system_font_family_name));
+   }
+-#endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+-#endif  // BUILDFLAG(IS_WIN)
++#elif BUILDFLAG(IS_WIN)
++  // Local Device Studio (win-0033): system-ui is the --system-font-family LDS passes (a family of
++  // the profile's set, which the browser hands renderers), never this machine's UI font
++  if (const base::CommandLine& cl = *base::CommandLine::ForCurrentProcess();
++      cl.HasSwitch("system-font-family")) {
++    WebFontRenderStyle::SetSystemFontFamily(
++        blink::WebString::FromUtf8(cl.GetSwitchValueASCII("system-font-family")));
++  }
++#endif
+ #endif  // !BUILDFLAG(IS_MAC)
+ }
+ 
+--- a/third_party/blink/renderer/platform/BUILD.gn
++++ b/third_party/blink/renderer/platform/BUILD.gn
+@@ -1791,11 +1791,15 @@
+   if (is_ios) {
+     sources += [ "fonts/ios/font_cache_ios.mm" ]
+   }
+-  if (is_linux || is_chromeos) {
++  # Local Device Studio (win-0033): Windows builds lay out and draw a page's text as Linux's do
++  # (fonts/lds_font_stack.h): Linux's font cache and unique-name lookup; DirectWrite's (below) with
++  # --lds-font-render=system
++  if (is_linux || is_chromeos || is_win) {
+     sources += [
+       "fonts/linux/font_cache_linux.cc",
+       "fonts/linux/font_unique_name_lookup_linux.cc",
+       "fonts/linux/font_unique_name_lookup_linux.h",
++      "fonts/lds_font_stack.h",
+     ]
+   }
+ 
+--- a/third_party/blink/renderer/platform/fonts/alternate_font_family.h
++++ b/third_party/blink/renderer/platform/fonts/alternate_font_family.h
+@@ -32,6 +32,7 @@
+ #define THIRD_PARTY_BLINK_RENDERER_PLATFORM_FONTS_ALTERNATE_FONT_FAMILY_H_
+ 
+ #include "build/build_config.h"
++#include "third_party/blink/renderer/platform/fonts/lds_font_stack.h"  // Local Device Studio
+ #include "third_party/blink/renderer/platform/font_family_names.h"
+ #include "third_party/blink/renderer/platform/fonts/font_description.h"
+ #include "third_party/blink/renderer/platform/wtf/text/atomic_string.h"
+@@ -43,7 +44,10 @@
+ // path map certain common bitmap fonts to their truetype equivalent up front.
+ inline const AtomicString& AdjustFamilyNameToAvoidUnsupportedFonts(
+     const AtomicString& family_name) {
+-#if BUILDFLAG(IS_WIN)
++#if LDS_DWRITE_FONTS()
++  if (!LdsDWriteFonts()) {  // Local Device Studio (win-0033): LDS's text, Linux's (none)
++    return family_name;
++  }
+   // On Windows, 'Courier New' (truetype font) is always present and
+   // 'Courier' is a bitmap font. On Mac on the other hand 'Courier' is
+   // a truetype font. Thus pages asking for Courier are better of
+@@ -76,11 +80,12 @@
+   if (EqualIgnoringAsciiCase(family_name, font_family_names::kCourier)) {
+     return font_family_names::kCourierNew;
+   }
+-#if !BUILDFLAG(IS_WIN)
++#if LDS_FONTCONFIG_FONTS() || !LDS_DWRITE_FONTS()
+   // On Windows, Courier New (truetype font) is always present and
+   // Courier is a bitmap font. So, we don't want to map Courier New to
+   // Courier.
+-  if (EqualIgnoringAsciiCase(family_name, font_family_names::kCourierNew)) {
++  if (!LdsDWriteFonts() &&
++      EqualIgnoringAsciiCase(family_name, font_family_names::kCourierNew)) {
+     return font_family_names::kCourier;
+   }
+ #endif
+--- a/third_party/blink/renderer/platform/fonts/font_cache.cc
++++ b/third_party/blink/renderer/platform/fonts/font_cache.cc
+@@ -28,6 +28,7 @@
+  */
+ 
+ #include "third_party/blink/renderer/platform/fonts/font_cache.h"
++#include "third_party/blink/renderer/platform/fonts/lds_font_stack.h"  // Local Device Studio
+ 
+ #include <unicode/uscript.h>
+ 
+@@ -87,7 +88,7 @@
+ extern const char kNotoColorEmojiCompat[] = "Noto Color Emoji Compat";
+ #endif
+ 
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#if LDS_FONTCONFIG_FONTS()
+ float FontCache::device_scale_factor_ = 1.0;
+ #endif
+ 
+@@ -141,8 +142,7 @@
+ const FontPlatformData* FontCache::SystemFontPlatformData(
+     const FontDescription& font_description) {
+   const AtomicString& family = FontCache::SystemFontFamily();
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_FUCHSIA) || \
+-    BUILDFLAG(IS_IOS)
++#if LDS_FONTCONFIG_FONTS() || BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_IOS)
+   if (family.empty() || family == font_family_names::kSystemUi)
+     return nullptr;
+ #else
+--- a/third_party/blink/renderer/platform/fonts/font_cache.h
++++ b/third_party/blink/renderer/platform/fonts/font_cache.h
+@@ -31,6 +31,7 @@
+ #define THIRD_PARTY_BLINK_RENDERER_PLATFORM_FONTS_FONT_CACHE_H_
+ 
+ #include <limits.h>
++#include "third_party/blink/renderer/platform/fonts/lds_font_stack.h"  // Local Device Studio
+ 
+ #include <memory>
+ #include <string>
+@@ -56,7 +57,7 @@
+ #include "third_party/skia/include/core/SkRefCnt.h"
+ #include "third_party/skia/include/core/SkTypeface.h"
+ 
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#if LDS_FONTCONFIG_FONTS()
+ #include "ui/gfx/font_fallback_linux.h"
+ #endif
+ 
+@@ -150,7 +151,7 @@
+ 
+   static void MaybePreloadSystemFonts();
+ 
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#if LDS_FONTCONFIG_FONTS()
+   // These are needed for calling QueryRenderStyleForStrike, since
+   // gfx::GetFontRenderParams makes distinctions based on DSF.
+   static float DeviceScaleFactor() { return device_scale_factor_; }
+@@ -210,6 +211,18 @@
+       const FontDescription&,
+       UChar32 codepoint,
+       FontFallbackPriority fallback_priority);
++
++  // Local Device Studio (win-0033): Windows' (win/font_cache_skia_win.cc), which the Linux and
++  // shared definitions call with --lds-font-render=system (lds_font_stack.h)
++  const SimpleFontData* PlatformFallbackFontForCharacterWin(
++      const FontDescription&,
++      UChar32,
++      const SimpleFontData* font_data_to_substitute,
++      FontFallbackPriority);
++  const FontPlatformData* CreateFontPlatformDataWin(const FontDescription&,
++                                                    const FontFaceCreationParams&,
++                                                    float font_size,
++                                                    AlternateFontName);
+ #endif  // BUILDFLAG(IS_WIN)
+ 
+   static void AcceptLanguagesChanged(const String&);
+@@ -228,11 +241,11 @@
+       const char* locale_family_name);
+ #endif  // BUILDFLAG(IS_ANDROID)
+ 
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#if LDS_FONTCONFIG_FONTS()
+   static bool GetFontForCharacter(UChar32,
+                                   const char* preferred_locale,
+                                   gfx::FallbackFontData*);
+-#endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#endif  // LDS_FONTCONFIG_FONTS()
+ 
+   const SimpleFontData* FontDataFromFontPlatformData(
+       const FontPlatformData*,
+@@ -290,7 +303,7 @@
+                                    const FontFaceCreationParams&,
+                                    std::string& name);
+ 
+-#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_WIN)
++#if BUILDFLAG(IS_ANDROID) || LDS_DWRITE_FONTS()
+   // SkFontMgr_FCI::onMatchFamilyStyleCharacter always crashes.
+   static const FontPlatformData* CreateFontPlatformDataForCharacter(
+       SkFontMgr*,
+@@ -328,7 +341,7 @@
+   static int32_t status_font_height_;
+ #endif  // BUILDFLAG(IS_WIN)
+ 
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#if LDS_FONTCONFIG_FONTS()
+   static float device_scale_factor_;
+ #endif
+ 
+--- a/third_party/blink/renderer/platform/fonts/font_description.cc
++++ b/third_party/blink/renderer/platform/fonts/font_description.cc
+@@ -28,6 +28,7 @@
+  */
+ 
+ #include "third_party/blink/renderer/platform/fonts/font_description.h"
++#include "third_party/blink/renderer/platform/fonts/lds_font_stack.h"  // Local Device Studio
+ 
+ #include <set>
+ 
+@@ -45,7 +46,7 @@
+ #include "third_party/blink/renderer/platform/wtf/text/string_hash.h"
+ #include "third_party/blink/renderer/platform/wtf/text/string_hasher.h"
+ 
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID)
++#if LDS_FONTCONFIG_FONTS() || BUILDFLAG(IS_ANDROID)
+ #include "third_party/blink/renderer/platform/fonts/font_cache.h"
+ #endif
+ 
+@@ -311,7 +312,7 @@
+       static_cast<uint32_t>(fields_.orientation_) << 1 |            // bit 2-3
+       static_cast<uint32_t>(fields_.subpixel_text_position_);       // bit 1
+ 
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#if LDS_FONTCONFIG_FONTS()
+   float device_scale_factor_for_key = FontCache::DeviceScaleFactor();
+ #else
+   float device_scale_factor_for_key = 1.0f;
+--- a/third_party/blink/renderer/platform/fonts/font_face_creation_params.h
++++ b/third_party/blink/renderer/platform/fonts/font_face_creation_params.h
+@@ -32,6 +32,7 @@
+ #define THIRD_PARTY_BLINK_RENDERER_PLATFORM_FONTS_FONT_FACE_CREATION_PARAMS_H_
+ 
+ #include "base/check_op.h"
++#include "third_party/blink/renderer/platform/fonts/lds_font_stack.h"  // Local Device Studio
+ #include "build/build_config.h"
+ #include "third_party/blink/renderer/platform/wtf/allocator/allocator.h"
+ #include "third_party/blink/renderer/platform/wtf/hash_functions_memory.h"
+@@ -52,12 +53,12 @@
+   FontFaceCreationParams() = default;
+ 
+   explicit FontFaceCreationParams(AtomicString family) : family_(family) {
+-#if BUILDFLAG(IS_WIN)
++#if LDS_DWRITE_FONTS()  // Local Device Studio (win-0033): with --lds-font-render=system
+     // Leading "@" in the font name enables Windows vertical flow flag for the
+     // font.  Because we do vertical flow by ourselves, we don't want to use the
+     // Windows feature.  IE disregards "@" regardless of the orientation, so we
+     // follow the behavior and normalize the family name.
+-    family_ = (family_.empty() || family_[0] != '@')
++    family_ = (!LdsDWriteFonts() || family_.empty() || family_[0] != '@')
+                   ? family_
+                   : AtomicString(family_.Impl()->Substring(1));
+ #endif
+--- a/third_party/blink/renderer/platform/fonts/font_metrics.cc
++++ b/third_party/blink/renderer/platform/fonts/font_metrics.cc
+@@ -28,6 +28,7 @@
+  */
+ 
+ #include "third_party/blink/renderer/platform/fonts/font_metrics.h"
++#include "third_party/blink/renderer/platform/fonts/lds_font_stack.h"  // Local Device Studio
+ 
+ #include "base/compiler_specific.h"
+ #include "base/containers/span.h"
+@@ -43,8 +44,7 @@
+ 
+ namespace blink {
+ 
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID) || \
+-    BUILDFLAG(IS_FUCHSIA)
++#if LDS_FONTCONFIG_FONTS() || BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_FUCHSIA)
+ // This is the largest VDMX table which we'll try to load and parse.
+ static const size_t kMaxVDMXTableSize = 1024 * 1024;  // 1 MB
+ #endif
+@@ -71,15 +71,15 @@
+   int vdmx_ascent = 0, vdmx_descent = 0;
+   bool is_vdmx_valid = false;
+ 
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID) || \
+-    BUILDFLAG(IS_FUCHSIA)
++#if LDS_FONTCONFIG_FONTS() || BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_FUCHSIA)
+   // Manually digging up VDMX metrics is only applicable when bytecode hinting
+   // using FreeType.  With DirectWrite or CoreText, no bytecode hinting is ever
+   // done.  This code should be pushed into FreeType (hinted font metrics).
+   static const uint32_t kVdmxTag = SkSetFourByteTag('V', 'D', 'M', 'X');
+   int pixel_size = ClampTo<int>(platform_data.size() + 0.5);
+   // TODO(xiaochengh): How do we support ascent/descent override with VDMX?
+-  if (!ascent_override && !descent_override && !font.isForceAutoHinting() &&
++  if (!LdsDWriteFonts() &&  // Local Device Studio (win-0033): not DirectWrite's
++      !ascent_override && !descent_override && !font.isForceAutoHinting() &&
+       (font.getHinting() == SkFontHinting::kFull ||
+        font.getHinting() == SkFontHinting::kNormal)) {
+     size_t vdmx_size = face->getTableSize(kVdmxTag);
+@@ -122,15 +122,14 @@
+     ascent = SkScalarRoundToScalar(-metrics.fAscent);
+     descent = SkScalarRoundToScalar(metrics.fDescent);
+ 
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID) || \
+-    BUILDFLAG(IS_FUCHSIA)
++#if LDS_FONTCONFIG_FONTS() || BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_FUCHSIA)
+     // When subpixel positioning is enabled, if the descent is rounded down,
+     // the descent part of the glyph may be truncated when displayed in a
+     // 'overflow: hidden' container.  To avoid that, borrow 1 unit from the
+     // ascent when possible.
+     // Not under LDS patch 0033's macOS or Windows rules, which do not borrow.
+     const LdsFontPlatform lds = GetLdsFontPlatform();
+-    if (descent < metrics.fDescent &&
++    if (!LdsDWriteFonts() && descent < metrics.fDescent &&
+         platform_data.GetFontRenderStyle().use_subpixel_positioning &&
+         ascent >= 1 && lds != LdsFontPlatform::kMac &&
+         lds != LdsFontPlatform::kWin) {
+--- a/third_party/blink/renderer/platform/fonts/font_platform_data.cc
++++ b/third_party/blink/renderer/platform/fonts/font_platform_data.cc
+@@ -19,6 +19,7 @@
+  */
+ 
+ #include "third_party/blink/renderer/platform/fonts/font_platform_data.h"
++#include "third_party/blink/renderer/platform/fonts/lds_font_stack.h"  // Local Device Studio
+ 
+ #include "base/bit_cast.h"
+ #include "base/compiler_specific.h"
+@@ -56,7 +57,7 @@
+ 
+ FontPlatformData::FontPlatformData(const FontPlatformData& source)
+     : typeface_(source.typeface_),
+-#if !BUILDFLAG(IS_WIN) && !BUILDFLAG(IS_MAC)
++#if !BUILDFLAG(IS_MAC)
+       family_(source.family_),
+ #endif
+       text_size_(source.text_size_),
+@@ -75,7 +76,7 @@
+ 
+ FontPlatformData::FontPlatformData(const FontPlatformData& src, float text_size)
+     : FontPlatformData(src.typeface_,
+-#if !BUILDFLAG(IS_WIN) && !BUILDFLAG(IS_MAC)
++#if !BUILDFLAG(IS_MAC)
+                        src.family_.data(),
+ #else
+                        std::string(),
+@@ -97,9 +98,9 @@
+                                    ResolvedFontFeatures resolved_font_features,
+                                    FontOrientation orientation)
+     : typeface_(typeface),
+-#if !BUILDFLAG(IS_WIN) && !BUILDFLAG(IS_MAC)
++#if !BUILDFLAG(IS_MAC)
+       family_(family),
+-#endif  // !BUILDFLAG(IS_WIN) && !BUILDFLAG(IS_MAC)
++#endif  // !BUILDFLAG(IS_MAC)
+       text_size_(text_size),
+       synthetic_bold_(synthetic_bold),
+       synthetic_italic_(synthetic_italic),
+@@ -108,7 +109,13 @@
+       resolved_font_features_(std::move(resolved_font_features)) {
+ #if !BUILDFLAG(IS_MAC)
+   style_ = WebFontRenderStyle::GetDefault();
+-#if !BUILDFLAG(IS_WIN)
++#if LDS_DWRITE_FONTS()
++  // Local Device Studio (win-0033): Windows' with --lds-font-render=system, else Linux's (below)
++  if (LdsDWriteFonts()) {
++    style_.OverrideWith(QuerySystemForRenderStyle());
++    return;
++  }
++#endif
+   WebFontRenderStyle system_style;
+   system_style = QuerySystemRenderStyle(family, text_size,
+                                         typeface_->fontStyle(), text_rendering);
+@@ -121,9 +128,6 @@
+             ? WebFontRenderStyle::kNoPreference
+             : 0;
+   }
+-#else
+-  auto system_style = QuerySystemForRenderStyle();
+-#endif  // !BUILDFLAG(IS_WIN)
+   style_.OverrideWith(system_style);
+ #endif  // !BUILDFLAG(IS_MAC)
+ }
+@@ -217,7 +221,7 @@
+ }
+ #endif
+ 
+-#if !BUILDFLAG(IS_MAC) && !BUILDFLAG(IS_WIN)
++#if !BUILDFLAG(IS_MAC)
+ // static
+ WebFontRenderStyle FontPlatformData::QuerySystemRenderStyle(
+     const std::string& family,
+@@ -255,10 +259,15 @@
+ 
+   return result;
+ }
+-#endif  // !BUILDFLAG(IS_MAC) && !BUILDFLAG(IS_WIN)
++#endif  // !BUILDFLAG(IS_MAC)
+ 
+-#if !BUILDFLAG(IS_MAC) && !BUILDFLAG(IS_WIN) && !BUILDFLAG(IS_IOS)
+-SkFont FontPlatformData::CreateSkFont(const FontDescription*) const {
++#if !BUILDFLAG(IS_MAC) && !BUILDFLAG(IS_IOS)
++SkFont FontPlatformData::CreateSkFont(const FontDescription* description) const {
++#if LDS_DWRITE_FONTS()
++  if (LdsDWriteFonts()) {  // Local Device Studio (win-0033): --lds-font-render=system
++    return CreateSkFontWin(description);
++  }
++#endif
+   SkFont font(typeface_);
+   style_.ApplyToSkFont(&font);
+ 
+@@ -276,7 +285,7 @@
+ 
+   return font;
+ }
+-#endif  // !BUILDFLAG(IS_MAC) && !BUILDFLAG(IS_WIN) && !BUILDFLAG(IS_IOS)
++#endif  // !BUILDFLAG(IS_MAC) && !BUILDFLAG(IS_IOS)
+ 
+ String FontPlatformData::GetPostScriptName() const {
+   if (!typeface_)
+--- a/third_party/blink/renderer/platform/fonts/font_platform_data.h
++++ b/third_party/blink/renderer/platform/fonts/font_platform_data.h
+@@ -32,6 +32,7 @@
+ #define THIRD_PARTY_BLINK_RENDERER_PLATFORM_FONTS_FONT_PLATFORM_DATA_H_
+ 
+ #include "build/build_config.h"
++#include "third_party/blink/renderer/platform/fonts/lds_font_stack.h"  // Local Device Studio
+ #include "third_party/blink/public/platform/web_font_render_style.h"
+ #include "third_party/blink/renderer/platform/fonts/font_description.h"
+ #include "third_party/blink/renderer/platform/fonts/font_orientation.h"
+@@ -132,7 +133,7 @@
+   bool FontContainsCharacter(UChar32 character) const;
+ #endif
+ 
+-#if !BUILDFLAG(IS_WIN) && !BUILDFLAG(IS_MAC)
++#if !BUILDFLAG(IS_MAC)  // Local Device Studio (win-0033): Windows too (LDS's text)
+   const WebFontRenderStyle& GetFontRenderStyle() const { return style_; }
+ #endif
+ 
+@@ -142,20 +143,22 @@
+   String GetPostScriptName() const;
+ 
+  private:
+-#if !BUILDFLAG(IS_WIN) && !BUILDFLAG(IS_MAC)
++#if !BUILDFLAG(IS_MAC)
+   WebFontRenderStyle QuerySystemRenderStyle(const std::string& family,
+                                             float text_size,
+                                             SkFontStyle,
+                                             TextRenderingMode text_rendering);
+ #endif
+-#if BUILDFLAG(IS_WIN)
++#if LDS_DWRITE_FONTS()
+   // TODO(https://crbug.com/808221): Remove and use QuerySystemRenderStyle()
+   // instead.
+   WebFontRenderStyle QuerySystemForRenderStyle();
++  // Local Device Studio (win-0033): Windows' CreateSkFont (--lds-font-render=system)
++  SkFont CreateSkFontWin(const FontDescription*) const;
+ #endif
+ 
+   const sk_sp<SkTypeface> typeface_;
+-#if !BUILDFLAG(IS_WIN) && !BUILDFLAG(IS_MAC)
++#if !BUILDFLAG(IS_MAC)
+   std::string family_;
+ #endif
+ 
+--- a/third_party/blink/renderer/platform/fonts/font_unique_name_lookup.cc
++++ b/third_party/blink/renderer/platform/fonts/font_unique_name_lookup.cc
+@@ -3,15 +3,17 @@
+ // found in the LICENSE file.
+ 
+ #include "third_party/blink/renderer/platform/fonts/font_unique_name_lookup.h"
++#include "third_party/blink/renderer/platform/fonts/lds_font_stack.h"  // Local Device Studio
+ 
+ #include "build/build_config.h"
+ 
+ #if BUILDFLAG(IS_ANDROID)
+ #include "third_party/blink/public/mojom/font_unique_name_lookup/font_unique_name_lookup.mojom-blink.h"
+ #include "third_party/blink/renderer/platform/fonts/android/font_unique_name_lookup_android.h"
+-#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#elif LDS_FONTCONFIG_FONTS()
+ #include "third_party/blink/renderer/platform/fonts/linux/font_unique_name_lookup_linux.h"
+-#elif BUILDFLAG(IS_WIN)
++#endif
++#if LDS_DWRITE_FONTS()
+ #include "third_party/blink/renderer/platform/fonts/win/font_unique_name_lookup_win.h"
+ #endif
+ 
+@@ -26,10 +28,13 @@
+ FontUniqueNameLookup::GetPlatformUniqueNameLookup() {
+ #if BUILDFLAG(IS_ANDROID)
+   return std::make_unique<FontUniqueNameLookupAndroid>();
+-#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#elif LDS_FONTCONFIG_FONTS()
++#if LDS_DWRITE_FONTS()
++  if (LdsDWriteFonts()) {  // Local Device Studio (win-0033): --lds-font-render=system
++    return std::make_unique<FontUniqueNameLookupWin>();
++  }
++#endif
+   return std::make_unique<FontUniqueNameLookupLinux>();
+-#elif BUILDFLAG(IS_WIN)
+-  return std::make_unique<FontUniqueNameLookupWin>();
+ #else
+   return nullptr;
+ #endif
+--- a/third_party/blink/renderer/platform/fonts/font_unique_name_lookup.h
++++ b/third_party/blink/renderer/platform/fonts/font_unique_name_lookup.h
+@@ -6,6 +6,7 @@
+ #define THIRD_PARTY_BLINK_RENDERER_PLATFORM_FONTS_FONT_UNIQUE_NAME_LOOKUP_H_
+ 
+ #include "base/functional/callback.h"
++#include "third_party/blink/renderer/platform/fonts/lds_font_stack.h"  // Local Device Studio
+ #include "base/notreached.h"
+ #include "build/build_config.h"
+ #include "third_party/blink/renderer/platform/platform_export.h"
+@@ -14,7 +15,7 @@
+ #include "third_party/skia/include/core/SkRefCnt.h"
+ #include "third_party/skia/include/core/SkTypeface.h"
+ 
+-#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_WIN)
++#if BUILDFLAG(IS_ANDROID) || LDS_DWRITE_FONTS()
+ #include "third_party/blink/public/common/font_unique_name_lookup/font_table_matcher.h"
+ #endif
+ 
+@@ -85,7 +86,7 @@
+ 
+   // Windows and Android share the concept of connecting to a Mojo service for
+   // retrieving a ReadOnlySharedMemoryRegion with the lookup table in it.
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_ANDROID)
++#if LDS_DWRITE_FONTS() || BUILDFLAG(IS_ANDROID)
+   std::unique_ptr<FontTableMatcher> font_table_matcher_;
+ #endif
+ };
+--- /dev/null
++++ b/third_party/blink/renderer/platform/fonts/lds_font_stack.h
+@@ -0,0 +1,38 @@
++// Copyright 2026 Local Device Studio. Use of this source code is governed by a BSD-style license.
++//
++// Local Device Studio (native/chromium/win, win-0033): a page's text is the Linux build's on every
++// OS this build runs on, LDS's text: fontconfig finds and matches the fonts (the profile's set,
++// through the browser's font services), Fontations draws them, and Linux's metric, fallback and
++// render-style rules apply, with the series' patches to them (0033, 0037, 0053, 0064). With
++// --lds-font-render=system (feature font_render_system) a page's text is Chrome's on Windows
++// instead: DirectWrite's font manager, fallback, metrics and render style, within the profile's
++// closed set (ui/gfx/win/direct_write.h). Both are built on Windows: LDS_DWRITE_FONTS() marks
++// Windows' DirectWrite paths, LDS_FONTCONFIG_FONTS() Linux's, and LdsDWriteFonts() says at run time
++// which one this process takes.
++
++#ifndef THIRD_PARTY_BLINK_RENDERER_PLATFORM_FONTS_LDS_FONT_STACK_H_
++#define THIRD_PARTY_BLINK_RENDERER_PLATFORM_FONTS_LDS_FONT_STACK_H_
++
++#include "build/build_config.h"
++
++#if BUILDFLAG(IS_WIN)
++#include "ui/gfx/lds_font_render.h"
++#endif
++
++#define LDS_DWRITE_FONTS() BUILDFLAG(IS_WIN)
++#define LDS_FONTCONFIG_FONTS() (BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_WIN))
++
++namespace blink {
++
++// Windows' DirectWrite paths (--lds-font-render=system), else Linux's
++inline bool LdsDWriteFonts() {
++#if BUILDFLAG(IS_WIN)
++  return gfx::LdsSystemFontRender();
++#else
++  return false;
++#endif
++}
++
++}  // namespace blink
++
++#endif  // THIRD_PARTY_BLINK_RENDERER_PLATFORM_FONTS_LDS_FONT_STACK_H_
+--- a/third_party/blink/renderer/platform/fonts/linux/font_cache_linux.cc
++++ b/third_party/blink/renderer/platform/fonts/linux/font_cache_linux.cc
+@@ -342,6 +342,13 @@
+ 
+ // static
+ const AtomicString& FontCache::SystemFontFamily() {
++#if BUILDFLAG(IS_WIN)
++  // Local Device Studio (win-0033, --lds-font-render=system): Windows' system-ui, the menu font,
++  // unless LDS names one (--system-font-family, a family of the profile's set)
++  if (LdsDWriteFonts() && MutableSystemFontFamily().empty()) {
++    return MenuFontFamily();
++  }
++#endif
+   return MutableSystemFontFamily();
+ }
+ 
+@@ -369,6 +376,12 @@
+     UChar32 c,
+     const SimpleFontData* font_data_to_substitute,
+     FontFallbackPriority fallback_priority) {
++#if BUILDFLAG(IS_WIN)
++  if (LdsDWriteFonts()) {  // Local Device Studio (win-0033): Windows' (--lds-font-render=system)
++    return PlatformFallbackFontForCharacterWin(font_description, c, font_data_to_substitute,
++                                               fallback_priority);
++  }
++#endif
+   // Local Device Studio (--lds-font-fallback, patch 0053): an Android profile's
+   // fallback as android/font_cache_android.cc picks it through Skia's SkFontMgr_Android: the
+   // profile's fonts.xml families in Skia's order for the text's locales (CJK by language, the color
+@@ -678,7 +691,7 @@
+ 
+   FontFaceCreationParams creation_params;
+   creation_params = FontFaceCreationParams(
+-      fallback_font.filepath.value(), fallback_font.fontconfig_interface_id,
++      fallback_font.filepath.AsUTF8Unsafe(), fallback_font.fontconfig_interface_id,
+       fallback_font.ttc_index);
+ 
+   // Changes weight and/or italic of given FontDescription depends on
+--- a/third_party/blink/renderer/platform/fonts/shaping/han_kerning.cc
++++ b/third_party/blink/renderer/platform/fonts/shaping/han_kerning.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "third_party/blink/renderer/platform/fonts/shaping/han_kerning.h"
++#include "third_party/blink/renderer/platform/fonts/lds_font_stack.h"  // Local Device Studio
+ 
+ #include <unicode/uchar.h>
+ 
+@@ -409,14 +410,14 @@
+     return;
+   }
+ 
+-#if BUILDFLAG(IS_WIN)
++#if LDS_DWRITE_FONTS()
+   // Exclude "Yu Gothic UI" until the fonts are fixed. crbug.com/331123676
+   const String postscript_name = font.PlatformData().GetPostScriptName();
+-  if (postscript_name.starts_with("YuGothicUI")) [[unlikely]] {
++  if (LdsDWriteFonts() && postscript_name.starts_with("YuGothicUI")) [[unlikely]] {
+     has_alternate_spacing = false;
+     return;
+   }
+-#endif  // BUILDFLAG(IS_WIN)
++#endif  // LDS_DWRITE_FONTS()
+ 
+   // Check if the font has `chws` (or `vchw` in vertical.)
+   const hb_tag_t chws_tag =
+--- a/third_party/blink/renderer/platform/fonts/simple_font_data.cc
++++ b/third_party/blink/renderer/platform/fonts/simple_font_data.cc
+@@ -28,6 +28,7 @@
+  */
+ 
+ #include "third_party/blink/renderer/platform/fonts/simple_font_data.h"
++#include "third_party/blink/renderer/platform/fonts/lds_font_stack.h"  // Local Device Studio
+ 
+ #include <unicode/utf16.h>
+ 
+@@ -192,15 +193,7 @@
+ // In WebKit/WebCore/platform/graphics/SimpleFontData.cpp, m_spaceWidth is
+ // calculated for us, but we need to calculate m_maxCharWidth and
+ // m_avgCharWidth in order for text entry widgets to be sized correctly.
+-#if BUILDFLAG(IS_WIN)
+-  max_char_width_ = SkScalarRoundToInt(metrics.fMaxCharWidth);
+-
+-  // Older version of the DirectWrite API doesn't implement support for max
+-  // char width. Fall back on a multiple of the ascent. This is entirely
+-  // arbitrary but comes pretty close to the expected value in most cases.
+-  if (max_char_width_ < 1)
+-    max_char_width_ = ascent * 2;
+-#elif BUILDFLAG(IS_APPLE)
++#if BUILDFLAG(IS_APPLE)
+   // FIXME: The current avg/max character width calculation is not ideal,
+   // it should check either the OS2 table or, better yet, query FontMetrics.
+   // Sadly FontMetrics provides incorrect data on Mac at the moment.
+@@ -210,8 +203,9 @@
+   // Better would be to rely on either fMaxCharWidth or fAveCharWidth.
+   // skbug.com/3087
+   max_char_width_ = SkScalarRoundToInt(metrics.fXMax - metrics.fXMin);
+-  // LDS patch 0033 (--lds-font-platform): the rules of Chrome on Windows and macOS, above
+-  if (lds == LdsFontPlatform::kWin) {
++  // LDS patch 0033 (--lds-font-platform): the rules of Chrome on Windows and macOS, above; Windows'
++  // (DirectWrite's, which stock Windows builds take above) with --lds-font-render=system (win-0033)
++  if (lds == LdsFontPlatform::kWin || LdsDWriteFonts()) {
+     max_char_width_ = SkScalarRoundToInt(metrics.fMaxCharWidth);
+     if (max_char_width_ < 1) {
+       max_char_width_ = ascent * 2;
+--- a/third_party/blink/renderer/platform/fonts/skia/font_cache_skia.cc
++++ b/third_party/blink/renderer/platform/fonts/skia/font_cache_skia.cc
+@@ -29,6 +29,7 @@
+  */
+ 
+ #include <unicode/locid.h>
++#include "third_party/blink/renderer/platform/fonts/lds_font_stack.h"  // Local Device Studio
+ 
+ #include <memory>
+ #include <utility>
+@@ -99,7 +100,7 @@
+ }
+ }  // namespace
+ 
+-#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_WIN)
++#if BUILDFLAG(IS_ANDROID) || LDS_DWRITE_FONTS()
+ // static
+ const FontPlatformData* FontCache::CreateFontPlatformDataForCharacter(
+     SkFontMgr* fm,
+@@ -174,8 +175,10 @@
+                                              AlternateFontName::kLastResort);
+     ++last_resort_fallback_attempt;
+   }
+-#if BUILDFLAG(IS_WIN)
++#if LDS_DWRITE_FONTS()
+   // Try some more Windows-specific fallbacks.
++  // Local Device Studio (win-0033): with --lds-font-render=system (Linux's has none)
++  if (LdsDWriteFonts()) {
+   if (!font_platform_data) {
+     DEFINE_THREAD_SAFE_STATIC_LOCAL(const FontFaceCreationParams,
+                                     msuigothic_creation_params,
+@@ -228,10 +231,12 @@
+                             AlternateFontName::kLastResort);
+     ++last_resort_fallback_attempt;
+   }
++  }
+ #endif
+ 
+-#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_WIN)
+-  if (!font_platform_data) {
++#if BUILDFLAG(IS_ANDROID) || LDS_DWRITE_FONTS()
++  // Local Device Studio (win-0033): not with Linux's font manager (SkFontMgr_FCI's crashes)
++  if (!font_platform_data && (BUILDFLAG(IS_ANDROID) || LdsDWriteFonts())) {
+     // At least try to match locale.
+     font_platform_data = FontCache::CreateFontPlatformDataForCharacter(
+         skia::DefaultFontMgr().get(), ' ', description, nullptr,
+@@ -249,8 +254,9 @@
+     ++last_resort_fallback_attempt;
+   }
+ 
+-#if BUILDFLAG(IS_WIN)
+-  if (RuntimeEnabledFeatures::FontPrewarmerShutdownFallbackEnabled() &&
++#if LDS_DWRITE_FONTS()
++  if (LdsDWriteFonts() &&  // Local Device Studio (win-0033)
++      RuntimeEnabledFeatures::FontPrewarmerShutdownFallbackEnabled() &&
+       !font_platform_data &&
+       (!prewarmer_ || !prewarmer_->IsFontServiceConnected())) {
+     // If font lookup failed completely because the browser process has shut
+@@ -279,7 +285,7 @@
+     const FontDescription& font_description,
+     const FontFaceCreationParams& creation_params,
+     std::string& name) {
+-#if !BUILDFLAG(IS_WIN) && !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_FUCHSIA)
++#if LDS_FONTCONFIG_FONTS() && !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_FUCHSIA)
+   // TODO(fuchsia): Revisit this and other font code for Fuchsia.
+ 
+   if (creation_params.CreationType() == kCreateFontByFciIdAndTtcIndex) {
+@@ -311,7 +317,9 @@
+   return typeface;
+ }
+ 
+-#if !BUILDFLAG(IS_WIN)
++// Local Device Studio (win-0033): Windows too, Linux's (LDS's text); Windows' with
++// --lds-font-render=system (win/font_cache_skia_win.cc)
++#if !LDS_DWRITE_FONTS() || LDS_FONTCONFIG_FONTS()
+ namespace {
+ 
+ // LDS patch 0064 (--lds-font-platform=mac, patch 0033's): CoreText sets a local variable font's optical size to its
+@@ -471,10 +479,16 @@
+     const FontFaceCreationParams& creation_params,
+     float font_size,
+     AlternateFontName alternate_name) {
++#if LDS_DWRITE_FONTS()
++  if (LdsDWriteFonts()) {
++    return CreateFontPlatformDataWin(font_description, creation_params,
++                                     font_size, alternate_name);
++  }
++#endif
+   std::string name;
+ 
+   sk_sp<SkTypeface> typeface;
+-#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(IS_ANDROID) || LDS_FONTCONFIG_FONTS()
+   bool noto_color_emoji_from_gmscore = false;
+ #if BUILDFLAG(IS_ANDROID)
+   // Use the unique local matching pathway for fetching Noto Color Emoji Compat
+@@ -586,7 +600,7 @@
+ 
+   return font_platform_data;
+ }
+-#endif  // !BUILDFLAG(IS_WIN)
++#endif  // !LDS_DWRITE_FONTS() || LDS_FONTCONFIG_FONTS()
+ 
+ sk_sp<SkTypeface> FontCache::MatchFamilyStyle(const char* family_name,
+                                               const SkFontStyle& style) {
+--- a/third_party/blink/renderer/platform/fonts/skia/sktypeface_factory.cc
++++ b/third_party/blink/renderer/platform/fonts/skia/sktypeface_factory.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "third_party/blink/renderer/platform/fonts/skia/sktypeface_factory.h"
++#include "third_party/blink/renderer/platform/fonts/lds_font_stack.h"  // Local Device Studio
+ 
+ #include "base/notreached.h"
+ #include "build/build_config.h"
+@@ -10,7 +11,7 @@
+ #include "third_party/skia/include/core/SkFontMgr.h"
+ #include "third_party/skia/include/ports/SkFontConfigInterface.h"
+ 
+-#if !BUILDFLAG(IS_APPLE) && !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_WIN) && \
++#if !BUILDFLAG(IS_APPLE) && !BUILDFLAG(IS_ANDROID) && LDS_FONTCONFIG_FONTS() && \
+     !BUILDFLAG(IS_FUCHSIA)
+ #include "third_party/skia/include/ports/SkFontMgr_Fontations.h"
+ #endif
+@@ -20,7 +21,7 @@
+ sk_sp<SkTypeface> CreateSkTypefaceFromFontConfigInterfaceIdAndTtcIndex(
+     int config_id,
+     int ttc_index) {
+-#if !BUILDFLAG(IS_APPLE) && !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_WIN) && \
++#if !BUILDFLAG(IS_APPLE) && !BUILDFLAG(IS_ANDROID) && LDS_FONTCONFIG_FONTS() && \
+     !BUILDFLAG(IS_FUCHSIA)
+   sk_sp<SkFontConfigInterface> fci(SkFontConfigInterface::RefGlobal());
+   SkFontConfigInterface::FontIdentity font_identity;
+@@ -35,7 +36,7 @@
+ sk_sp<SkTypeface> CreateSkTypefaceFromFilenameAndTtcIndex(
+     const std::string& filename,
+     int ttc_index) {
+-#if !BUILDFLAG(IS_WIN) && !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_FUCHSIA) && \
++#if LDS_FONTCONFIG_FONTS() && !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_FUCHSIA) && \
+     !BUILDFLAG(IS_APPLE)
+   return SkFontMgr_New_Fontations_Empty()->makeFromFile(filename.c_str(),
+                                                         ttc_index);
+--- a/third_party/blink/renderer/platform/fonts/web_font_typeface_factory.cc
++++ b/third_party/blink/renderer/platform/fonts/web_font_typeface_factory.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "third_party/blink/renderer/platform/fonts/web_font_typeface_factory.h"
++#include "third_party/blink/renderer/platform/fonts/lds_font_stack.h"  // Local Device Studio
+ 
+ #include "base/logging.h"
+ #include "base/metrics/histogram_macros.h"
+@@ -13,11 +14,11 @@
+ #include "third_party/skia/include/core/SkTypeface.h"
+ #include "third_party/skia/include/ports/SkTypeface_fontations.h"
+ 
+-#if BUILDFLAG(IS_WIN)
++#if LDS_DWRITE_FONTS()
+ #include "third_party/blink/renderer/platform/fonts/win/dwrite_font_format_support.h"
+ #endif
+ 
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_APPLE)
++#if LDS_DWRITE_FONTS() || BUILDFLAG(IS_APPLE)
+ #include "third_party/skia/include/ports/SkFontMgr_empty.h"
+ #endif
+ 
+@@ -29,15 +30,17 @@
+ namespace {
+ 
+ bool IsWin() {
+-#if BUILDFLAG(IS_WIN)
+-  return true;
++#if LDS_DWRITE_FONTS()
++  return LdsDWriteFonts();  // Local Device Studio (win-0033): --lds-font-render=system
+ #else
+   return false;
+ #endif
+ }
+ 
+ bool IsFreeTypeSystemRasterizer() {
+-#if !BUILDFLAG(IS_WIN) && !BUILDFLAG(IS_APPLE)
++#if LDS_DWRITE_FONTS()
++  return !LdsDWriteFonts();  // Local Device Studio (win-0033): LDS's text is Linux's
++#elif !BUILDFLAG(IS_APPLE)
+   return true;
+ #else
+   return false;
+@@ -45,20 +48,22 @@
+ }
+ 
+ sk_sp<SkTypeface> MakeTypefaceDefaultFontMgr(sk_sp<SkData> data) {
+-#if BUILDFLAG(IS_WIN)
+-  return skia::DefaultFontMgr()->makeFromData(data, 0);
++#if LDS_DWRITE_FONTS()
++  if (IsWin()) {
++    return skia::DefaultFontMgr()->makeFromData(data, 0);
++  }
+ #endif
+ 
+ #if BUILDFLAG(IS_APPLE)
+   return skia::DefaultFontMgr()->makeFromData(data, 0);
+ #endif
+ 
+-#if !(BUILDFLAG(IS_WIN) || BUILDFLAG(IS_APPLE))
++#if !BUILDFLAG(IS_APPLE)
+   return SkTypeface_Make_Fontations(data, SkFontArguments());
+ #endif
+ }
+ 
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_APPLE)
++#if LDS_DWRITE_FONTS() || BUILDFLAG(IS_APPLE)
+ sk_sp<SkTypeface> MakeTypefaceFallback(sk_sp<SkData> data) {
+   return SkTypeface_Make_Fontations(data, SkFontArguments());
+ }
+@@ -71,7 +76,10 @@
+ sk_sp<SkTypeface> MakeVariationsTypeface(
+     sk_sp<SkData> data,
+     const WebFontTypefaceFactory::FontInstantiator& instantiator) {
+-#if BUILDFLAG(IS_WIN)
++#if LDS_DWRITE_FONTS()
++  if (!IsWin()) {  // Local Device Studio (win-0033): LDS's text, Linux's
++    return instantiator.make_system(data);
++  }
+   if (DWriteVersionSupportsVariations()) {
+     return instantiator.make_system(data);
+   } else {
+@@ -109,8 +117,8 @@
+ sk_sp<SkTypeface> MakeColrV0VariationsTypeface(
+     sk_sp<SkData> data,
+     const WebFontTypefaceFactory::FontInstantiator& instantiator) {
+-#if BUILDFLAG(IS_WIN)
+-  if (DWriteVersionSupportsVariations()) {
++#if LDS_DWRITE_FONTS()
++  if (IsWin() && DWriteVersionSupportsVariations()) {
+     return instantiator.make_system(data);
+   }
+ #endif
+@@ -131,7 +139,7 @@
+   const FontInstantiator instantiator = {
+       MakeTypefaceDefaultFontMgr,
+       MakeTypefaceFontations,
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_APPLE)
++#if LDS_DWRITE_FONTS() || BUILDFLAG(IS_APPLE)
+       MakeTypefaceFallback,
+ #endif
+   };
+--- a/third_party/blink/renderer/platform/fonts/web_font_typeface_factory.h
++++ b/third_party/blink/renderer/platform/fonts/web_font_typeface_factory.h
+@@ -6,6 +6,7 @@
+ #define THIRD_PARTY_BLINK_RENDERER_PLATFORM_FONTS_WEB_FONT_TYPEFACE_FACTORY_H_
+ 
+ #include "third_party/blink/renderer/platform/platform_export.h"
++#include "third_party/blink/renderer/platform/fonts/lds_font_stack.h"  // Local Device Studio
+ #include "third_party/skia/include/core/SkFontMgr.h"
+ 
+ #include "build/build_config.h"
+@@ -28,7 +29,7 @@
+   using FontInstantiator = struct {
+     InstantiationFunction make_system;
+     InstantiationFunction make_fontations;
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_APPLE)
++#if LDS_DWRITE_FONTS() || BUILDFLAG(IS_APPLE)
+     InstantiationFunction make_fallback;
+ #endif
+   };
+--- a/third_party/fontconfig/BUILD.gn
++++ b/third_party/fontconfig/BUILD.gn
+@@ -6,7 +6,7 @@
+ import("//build/rust/rust_bindgen.gni")
+ import("//third_party/fontconfig/fontconfig.gni")
+ 
+-assert(is_linux || is_chromeos)
++assert(is_linux || is_chromeos || is_win)  # Local Device Studio: win-0033
+ 
+ if (use_bundled_fontconfig) {
+   rust_bindgen("fontconfig_h_bindgen") {
+@@ -145,11 +145,17 @@
+ 
+     # Fontconfig symbols should not be exported from chrome, nacl_helper, or
+     # anything else.
+-    if (!is_component_build) {
++    if (!is_component_build && !is_win) {
+       defines += [
+         "FC_ATTRIBUTE_VISIBILITY_HIDDEN=__attribute((visibility(\"hidden\")))",
+         "FC_ATTRIBUTE_VISIBILITY_EXPORT=__attribute((visibility(\"hidden\")))",
+       ]
++    } else if (is_win) {
++      # Local Device Studio (win-0033): COFF has no visibility; nothing is exported from chrome.dll
++      defines += [
++        "FC_ATTRIBUTE_VISIBILITY_HIDDEN=",
++        "FC_ATTRIBUTE_VISIBILITY_EXPORT=",
++      ]
+     }
+ 
+     deps = [
+@@ -160,6 +166,10 @@
+ 
+     configs -= [ "//build/config/compiler:chromium_code" ]
+     configs += [ "//build/config/compiler:no_chromium_code" ]
++    if (is_win) {
++      # Local Device Studio (win-0033): fontconfig calls the ANSI Win32 functions (char paths)
++      configs -= [ "//build/config/win:unicode" ]
++    }
+ 
+     public_configs = [ ":fontconfig_config" ]
+ 
+@@ -178,6 +188,16 @@
+     }
+   }
+ 
++  if (is_win) {
++    # Local Device Studio (win-0033): this fontconfig as a DLL beside chrome.exe for LDS's fc-list,
++    # fc-match and fc-query (lds.platform.fontconfig): the same library, rules and font scanner
++    shared_library("lds_fontconfig") {
++      deps = [ ":fontconfig" ]
++      inputs = [ "lds_fontconfig.def" ]
++      ldflags = [ "/DEF:" + rebase_path("lds_fontconfig.def", root_build_dir) ]
++    }
++  }
++
+   component("fontconfig") {
+     # Prevent private deps (such as :fontconfig_fontations_ffi and its
+     # rust_bindgen generator actions) from propagating order-only .harddeps to
+--- a/third_party/fontconfig/fontconfig.gni
++++ b/third_party/fontconfig/fontconfig.gni
+@@ -4,8 +4,9 @@
+ 
+ import("//build/config/chromeos/args.gni")
+ 
+-assert(is_linux || is_chromeos)
++# Local Device Studio (win-0033): Windows builds take Linux's font stack for pages
++assert(is_linux || is_chromeos || is_win)
+ 
+ declare_args() {
+-  use_bundled_fontconfig = (is_linux || is_chromeos) && !is_chromeos_device
++  use_bundled_fontconfig = ((is_linux || is_chromeos) && !is_chromeos_device) || is_win
+ }
+--- a/third_party/fontconfig/include/config.h
++++ b/third_party/fontconfig/include/config.h
+@@ -1,5 +1,9 @@
+ /* Copyright (C) 2025 fontconfig Authors */
+ /* SPDX-License-Identifier: HPND */
++#if defined(_WIN32)
++#include "win/meson-config.h"  // Local Device Studio (win-0033)
++#else
+ #include "meson-config.h"
++#endif
+ #include "config-fixups.h"
+ #define ENABLE_LIBXML2 1
+--- /dev/null
++++ b/third_party/fontconfig/include/win/meson-config.h
+@@ -0,0 +1,145 @@
++/* Local Device Studio (native/chromium/win, win-0033): meson-config.h for Windows (clang-cl, the UCRT):
++ * the Linux one without what the UCRT lacks (POSIX headers, mmap, pthread, gettext, statfs, ...), the
++ * paths fontconfig computes on Windows itself (LDS names a FONTCONFIG_FILE). fcatomic.h takes the
++ * Windows interlocked functions when no atomic primitives are named. */
++/*
++ * Autogenerated by the Meson build system.
++ * Do not edit, your changes will be lost.
++ */
++
++#pragma once
++
++#define ALIGNOF_DOUBLE 8
++
++#define ALIGNOF_VOID_P 8
++
++#define CONFIGDIR "conf.d"
++
++
++#define EXEEXT 
++
++#define FC_CACHEDIR "LOCAL_APPDATA_FONTCONFIG_CACHE"
++
++#define FC_DEFAULT_FONTS "\t<dir>WINDOWSFONTDIR</dir>\n"
++
++#define FC_FONTPATH ""
++
++/* The type of gperf "len" parameter */
++#define FC_GPERF_SIZE_T size_t
++
++#define FC_TEMPLATEDIR "conf.avail"
++
++#define FC_VERSION_MAJOR 2
++
++#define FC_VERSION_MICRO 3
++
++#define FC_VERSION_MINOR 18
++
++#define FLEXIBLE_ARRAY_MEMBER /**/
++
++#define FONTCONFIG_PATH "WINDOWSFONTDIR"
++
++#define GETTEXT_PACKAGE "fontconfig"
++
++#define HAVE_C99_VSNPRINTF 1
++
++
++
++
++#define HAVE_FCNTL_H 1
++
++
++
++#define HAVE_FT_DONE_MM_VAR 1
++
++#define HAVE_FT_GET_BDF_PROPERTY 1
++
++#define HAVE_FT_GET_PS_FONT_INFO 1
++
++#define HAVE_FT_GET_X11_FONT_FORMAT 1
++
++#define HAVE_FT_HAS_PS_GLYPH_NAMES 1
++
++
++
++
++#define HAVE_GETPID 1
++
++
++
++
++#define HAVE_INTTYPES_H 1
++
++
++
++
++
++
++
++
++
++#define HAVE_RAND 1
++
++
++
++
++
++
++#define HAVE_STDINT_H 1
++
++#define HAVE_STDIO_H 1
++
++#define HAVE_STDLIB_H 1
++
++#define HAVE_STRDUP 1
++
++#define HAVE_STRERROR 1
++
++
++
++#define HAVE_STRING_H 1
++
++
++
++
++
++
++
++#define HAVE_SYS_STAT_H 1
++
++#define HAVE_SYS_TYPES_H 1
++
++
++#define HAVE_TIME_H 1
++
++
++
++
++#define HAVE_VPRINTF 1
++
++#define HAVE_VSNPRINTF 1
++
++#define HAVE_VSPRINTF 1
++
++#define HAVE_WCHAR_H 1
++
++#define PACKAGE_BUGREPORT "https://gitlab.freedesktop.org/fontconfig/fontconfig/issues/new"
++
++#define PACKAGE_NAME "fontconfig"
++
++#define PACKAGE_STRING "fontconfig 2.18.3"
++
++#define PACKAGE_TARNAME "fontconfig"
++
++#define PACKAGE_URL ""
++
++#define PACKAGE_VERSION "2.18.3"
++
++#define SIZEOF_VOID_P 8
++
++#define USE_ICONV 0
++
++#define WORDS_BIGENDIAN 0
++/* the UCRT's locale-taking printf and its temporary names (fcint.h, fccompat.c) */
++#define HAVE__VSNPRINTF_L 1
++#define HAVE__MKTEMP_S 1
+--- /dev/null
++++ b/third_party/fontconfig/lds_fontconfig.def
+@@ -0,0 +1,21 @@
++; Local Device Studio (native/chromium/win, win-0033): what LDS's fc-list, fc-match and fc-query take from the
++; fontconfig the pages' fonts are matched with (lds.platform.fontconfig), as a DLL beside chrome.exe
++LIBRARY lds_fontconfig
++EXPORTS
++  FcConfigBuildFonts
++  FcConfigCreate
++  FcConfigDestroy
++  FcConfigParseAndLoad
++  FcConfigSubstitute
++  FcDefaultSubstitute
++  FcFontList
++  FcFontMatch
++  FcFontSetCreate
++  FcFontSetDestroy
++  FcFontationsQueryAll
++  FcInitLoadConfigAndFonts
++  FcNameParse
++  FcPatternCreate
++  FcPatternDestroy
++  FcPatternFormat
++  FcStrFree
+--- a/ui/gfx/BUILD.gn
++++ b/ui/gfx/BUILD.gn
+@@ -232,11 +232,15 @@
+     deps += [ "//ui/linux:linux_ui" ]
+   }
+ 
+-  if (is_linux || is_chromeos) {
++  # Local Device Studio (win-0033): Windows builds take Linux's font stack (fontconfig, FreeType) for
++  # pages: the fallback by character and the per-strike render parameters (patch 0033's rules);
++  # with --lds-font-render=system (lds_font_render.h) Windows' own (font_render_params_win.cc)
++  if (is_linux || is_chromeos || is_win) {
+     sources += [
+       "font_fallback_linux.cc",
+       "font_fallback_linux.h",
+       "font_render_params_linux.cc",
++      "lds_font_render.h",
+       "font_render_params_linux.h",
+       "linux/fontconfig_util.cc",
+       "linux/fontconfig_util.h",
+--- a/ui/gfx/font_fallback_linux.cc
++++ b/ui/gfx/font_fallback_linux.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "ui/gfx/font_fallback_linux.h"
+ 
++#include "build/build_config.h"
++
+ #include <fontconfig/fontconfig.h>
+ 
+ #include <map>
+@@ -14,6 +16,7 @@
+ #include "base/compiler_specific.h"
+ #include "base/containers/lru_cache.h"
+ #include "base/files/file_path.h"
++#include "base/files/file_util.h"  // Local Device Studio (win-0033)
+ #include "base/memory/ptr_util.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/no_destructor.h"
+@@ -49,8 +52,13 @@
+   // Ignore any fonts FontConfig knows about, but that we don't have
+   // permission to read.
+   base::FilePath font_path = GetFontPath(pattern);
++#if BUILDFLAG(IS_WIN)  // Local Device Studio (win-0033): no access() with UTF-8 names there
++  if (font_path.empty() || !base::PathIsReadable(font_path))
++    return false;
++#else
+   if (font_path.empty() || access(font_path.AsUTF8Unsafe().c_str(), R_OK))
+     return false;
++#endif
+ 
+   return true;
+ }
+@@ -222,6 +230,9 @@
+   GetFallbackFontListCacheInstance()->Clear();
+ }
+ 
++// Local Device Studio (win-0033): Windows' UI keeps its own GetFallbackFont and GetFallbackFonts
++// (font_fallback_win.cc); a page's fallback is GetFallbackFontForChar's, as on Linux.
++#if !BUILDFLAG(IS_WIN)
+ bool GetFallbackFont(const Font& font,
+                      const std::string& locale,
+                      std::u16string_view text,
+@@ -389,6 +400,7 @@
+ 
+   return fallback_fonts;
+ }
++#endif  // !BUILDFLAG(IS_WIN)
+ 
+ namespace {
+ 
+--- a/ui/gfx/linux/fontconfig_util.cc
++++ b/ui/gfx/linux/fontconfig_util.cc
+@@ -210,7 +210,9 @@
+ }  // namespace
+ 
+ void InitializeGlobalFontConfigAsync() {
++#if !BUILDFLAG(IS_WIN)  // Local Device Studio (win-0033): the feature is Linux's; Windows never asks
+   CHECK(base::FeatureList::IsEnabled(features::kAsyncFontconfigInitialization));
++#endif
+   if (base::ThreadPoolInstance::Get()) {
+     base::ThreadPool::PostTask(
+         FROM_HERE,
+@@ -247,7 +249,7 @@
+   const char* sysroot =
+       reinterpret_cast<const char*>(FcConfigGetSysRoot(nullptr));
+   if (!sysroot) {
+-    return base::FilePath(filename);
++    return base::FilePath::FromUTF8Unsafe(filename);  // fontconfig's UTF-8 (Windows too: win-0033)
+   }
+ 
+   // Paths may be specified with a heading slash (e.g.
+@@ -260,7 +262,7 @@
+     return base::FilePath();
+   }
+ 
+-  return base::FilePath(sysroot).Append(filename);
++  return base::FilePath::FromUTF8Unsafe(sysroot).Append(base::FilePath::FromUTF8Unsafe(filename));
+ }
+ 
+ int GetFontTtcIndex(FcPattern* pattern) {
+--- a/skia/BUILD.gn
++++ b/skia/BUILD.gn
+@@ -139,10 +139,13 @@
+       defines += [ "SK_BUILD_FOR_IOS_APP_EXTENSION" ]
+     }
+   } else if (is_win) {
++    # Local Device Studio (win-0033): a page's text as the Linux build draws it (Linux's gamma and
++    # contrast; patch 0033 sets another OS's at run time, --lds-font-render=system Windows' in
++    # Skia too: src/core/SkLdsTextGamma.h)
+     defines += [
+       "GR_GL_FUNCTION_TYPE=__stdcall",
+-      "SK_GAMMA_SRGB",
+-      "SK_GAMMA_CONTRAST=1.0",
++      "SK_GAMMA_EXPONENT=1.2",
++      "SK_GAMMA_CONTRAST=0.2",
+     ]
+   }
+ 
+@@ -459,7 +462,7 @@
+     sources += skia_ports_fontmgr_coretext_sources
+   }
+ 
+-  if (is_linux || is_chromeos) {
++  if (is_linux || is_chromeos || is_win) {  # Local Device Studio: win-0033 on Windows
+     public += skia_ports_fci_public
+     sources += skia_ports_fci_sources
+   }
+@@ -534,7 +537,7 @@
+     }
+   }
+ 
+-  if (is_linux || is_chromeos) {
++  if (is_linux || is_chromeos || is_win) {  # Local Device Studio: win-0033 on Windows
+     deps += [
+       "//third_party/expat",
+       "//third_party/fontconfig",
+--- /dev/null
++++ b/third_party/skia/src/core/SkLdsTextGamma.h
+@@ -0,0 +1,22 @@
++// Copyright 2026 Local Device Studio. Use of this source code is governed by a BSD-style license.
++//
++// Local Device Studio (native/chromium/win, win-0033): Skia's own SK_GAMMA_EXPONENT and
++// SK_GAMMA_CONTRAST (surface defaults, SDF adjust tables, the mask gamma cache) chosen at run time
++// on Windows: skia/BUILD.gn's are Linux's (LDS's text), --lds-font-render=system gives Windows'
++// (skia/ext/legacy_display_globals.cc, ui/gfx/lds_font_render.h).
++
++#ifndef SkLdsTextGamma_DEFINED
++#define SkLdsTextGamma_DEFINED
++
++#include "include/core/SkTypes.h"
++
++#if defined(SK_BUILD_FOR_WIN)
++float SkLdsTextGamma();
++float SkLdsTextContrast();
++#undef SK_GAMMA_EXPONENT
++#undef SK_GAMMA_CONTRAST
++#define SK_GAMMA_EXPONENT SkLdsTextGamma()
++#define SK_GAMMA_CONTRAST SkLdsTextContrast()
++#endif
++
++#endif  // SkLdsTextGamma_DEFINED
+--- a/third_party/skia/src/image/SkSurface.cpp
++++ b/third_party/skia/src/image/SkSurface.cpp
+@@ -22,6 +22,7 @@
+ #include "include/private/SkTemplates.h"
+ #include "src/core/SkImageInfoPriv.h"
+ #include "src/core/SkSurfacePriv.h"
++#include "src/core/SkLdsTextGamma.h"  // Local Device Studio (win-0033)
+ #include "src/image/SkSurface_Base.h"
+ 
+ #include <cstddef>
+--- a/third_party/skia/src/text/gpu/DistanceFieldAdjustTable.cpp
++++ b/third_party/skia/src/text/gpu/DistanceFieldAdjustTable.cpp
+@@ -11,6 +11,7 @@
+ #include "include/private/SkDebug.h"
+ #include "include/private/SkTemplates.h"
+ #include "src/core/SkNoDestructor.h"
++#include "src/core/SkLdsTextGamma.h"  // Local Device Studio (win-0033)
+ #include "src/core/SkScalerContext.h"
+ 
+ #include <cstddef>
+--- a/third_party/skia/src/core/SkScalerContext.cpp
++++ b/third_party/skia/src/core/SkScalerContext.cpp
+@@ -5,6 +5,7 @@
+  * found in the LICENSE file.
+  */
+ 
++#include "src/core/SkLdsTextGamma.h"  // Local Device Studio (win-0033)
+ #include "src/core/SkScalerContext.h"
+ 
+ #include "include/core/SkColorType.h"
+@@ -142,8 +143,9 @@
+     if (contrast0 == contrast && gamma1 == gamma) {
+         return linear_gamma();
+     }
+-    constexpr uint8_t defaultContrast = InternalContrastFromExternal(SK_GAMMA_CONTRAST);
+-    constexpr uint8_t defaultGamma = InternalGammaFromExternal(SK_GAMMA_EXPONENT);
++    // Local Device Studio (win-0033): not constexpr, Windows' SK_GAMMA_* are chosen at run time
++    const uint8_t defaultContrast = InternalContrastFromExternal(SK_GAMMA_CONTRAST);
++    const uint8_t defaultGamma = InternalGammaFromExternal(SK_GAMMA_EXPONENT);
+     if (defaultContrast == contrast && defaultGamma == gamma) {
+         if (!gDefaultMaskGamma) {
+             gDefaultMaskGamma = new SkMaskGamma(ExternalContrastFromInternal(contrast),
+--- a/third_party/skia/src/ports/SkFontConfigInterface_direct.cpp
++++ b/third_party/skia/src/ports/SkFontConfigInterface_direct.cpp
+@@ -22,7 +22,29 @@
+ #include "src/ports/SkLdsFontMatching.h"
+ 
+ #include <fontconfig/fontconfig.h>
++#if defined(_WIN32)
++// Local Device Studio (win-0033): fontconfig's file names are UTF-8; the UCRT's access() takes the
++// ANSI code page, so the check goes through UTF-16
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#include <windows.h>
++#include <io.h>
++#include <string.h>
++#define strcasecmp _stricmp
++static int lds_readable(const char* utf8) {
++    wchar_t wide[4 * MAX_PATH];
++    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, -1, wide, 4 * MAX_PATH)) {
++        return -1;
++    }
++    return _waccess(wide, 4);  // R_OK
++}
++#else
+ #include <unistd.h>
++#endif
+ 
+ #include <atomic>
+ 
+@@ -538,7 +560,11 @@
+ }
+ 
+ bool SkFontConfigInterfaceDirect::isAccessible(const char* filename) {
++#if defined(_WIN32)
++    if (lds_readable(filename) != 0) {
++#else
+     if (access(filename, R_OK) != 0) {
++#endif
+         return false;
+     }
+     return true;
+--- a/third_party/fontconfig/src/fc-fontations/mod.rs
++++ b/third_party/fontconfig/src/fc-fontations/mod.rs
+@@ -64,8 +64,10 @@
+ use std::{
+     ffi::{CStr, CString, OsStr},
+     iter::IntoIterator,
+-    os::unix::ffi::OsStrExt,
+ };
++// Local Device Studio (win-0033): the path's bytes as an OsStr on Unix; on Windows fontconfig's UTF-8
++#[cfg(unix)]
++use std::os::unix::ffi::OsStrExt;
+ 
+ use instance_enumerate::{all_instances, fonts_and_indices};
+ 
+@@ -74,7 +76,10 @@
+ /// The `font_file` pointer must be a valid, null-terminated C string.
+ unsafe fn font_path_from_c_str(font_file: *const libc::c_char) -> Option<std::path::PathBuf> {
+     unsafe {
++        #[cfg(unix)]
+         let font_path_os_str = OsStr::from_bytes(CStr::from_ptr(font_file).to_bytes());
++        #[cfg(not(unix))]
++        let font_path_os_str = OsStr::new(CStr::from_ptr(font_file).to_str().ok()?);
+         path::absolute(Path::new(font_path_os_str)).ok()
+     }
+ }
+--- a/third_party/fontconfig/src/src/fcwindows.h
++++ b/third_party/fontconfig/src/src/fcwindows.h
+@@ -107,6 +107,54 @@
+ 
+ #  endif /* HAVE_DIRENT_H */
+ 
++/* Local Device Studio (win-0033): fontconfig's file names are UTF-8 (its fonts.conf, <dir>s, caches and the names a
++ * scan reads), as on Linux and macOS; the CRT's and Win32's char functions take the ANSI code page, which cannot
++ * spell most of them (a font library's Japanese file names were never scanned), and the paths Windows gives in it
++ * (a Cyrillic user's profile) are no UTF-8. Every file call and those paths go through UTF-16 here (fccompat.c);
++ * the headers declaring the CRT's functions come first. */
++#  include <direct.h>
++#  include <mbstring.h>
++#  include <stdio.h>
++#  include <stdlib.h>
++#  include <sys/stat.h>
++
++wchar_t *FcWinWide (const char *path);
++int      FcWinOpen (const char *path, int flags, ...);
++int      FcWinAccess (const char *path, int mode);
++int      FcWinUnlink (const char *path);
++int      FcWinRename (const char *from, const char *to);
++int      FcWinMkdir (const char *path);
++int      FcWinRmdir (const char *path);
++int      FcWinChmod (const char *path, int mode);
++char    *FcWinGetenv (const char *name);
++BOOL     FcWinFileAttributesEx (const char *path, GET_FILEEX_INFO_LEVELS level, void *info);
++DWORD    FcWinFullPathName (const char *path, DWORD size, char *buf, char **file_part);
++DWORD    FcWinLongPathName (const char *path, char *buf, DWORD size);
++DWORD    FcWinModuleFileName (HMODULE module, char *buf, DWORD size);
++UINT WINAPI    FcWinSystemWindowsDirectory (LPSTR buf, UINT size);
++HRESULT WINAPI FcWinFolderPath (HWND window, int folder, HANDLE token, DWORD flags, LPSTR buf);
++
++#  define open(...)         FcWinOpen (__VA_ARGS__)
++#  define access(p, m)      FcWinAccess (p, m)
++#  define unlink(p)         FcWinUnlink (p)
++#  define rename(a, b)      FcWinRename (a, b)
++#  define _mkdir(p)         FcWinMkdir (p)
++#  define rmdir(p)          FcWinRmdir (p)
++#  define chmod(p, m)       FcWinChmod (p, m)
++#  define stat(p, b)        FcStat ((const FcChar8 *)(p), b)
++#  define getenv(n)         FcWinGetenv (n)
++#  define _mbsrchr(s, c)    ((unsigned char *)strrchr ((const char *)(s), c)) /* UTF-8: no '\\' inside a character */
++#  undef GetFileAttributesEx
++#  define GetFileAttributesEx(p, l, i) FcWinFileAttributesEx (p, l, i)
++#  undef GetFullPathName
++#  define GetFullPathName(p, n, b, f)  FcWinFullPathName (p, n, b, f)
++#  define GetFullPathNameA(p, n, b, f) FcWinFullPathName (p, n, b, f)
++#  undef GetLongPathName
++#  define GetLongPathName(p, b, n)     FcWinLongPathName (p, b, n)
++#  undef GetModuleFileName
++#  define GetModuleFileName(m, b, n)   FcWinModuleFileName (m, b, n)
++#  define GetModuleFileNameA(m, b, n)  FcWinModuleFileName (m, b, n)
++
+ #endif /* _WIN32 */
+ 
+ #endif /* _FCWINDOWS_H_ */
+--- a/third_party/fontconfig/src/src/fccompat.c
++++ b/third_party/fontconfig/src/src/fccompat.c
+@@ -283,18 +283,20 @@
+ #ifndef HAVE_DIRENT_H
+ 
+ struct DIR {
+-    struct dirent   d_ent;
+-    HANDLE          handle;
+-    WIN32_FIND_DATA fdata;
+-    FcBool          valid;
++    struct dirent    d_ent;
++    HANDLE           handle;
++    WIN32_FIND_DATAW fdata;
++    char             name[MAX_PATH * 3 + 1]; /* the entry's name in UTF-8 (win-0033) */
++    FcBool           valid;
+ };
+ 
+ FcPrivate DIR *
+ FcCompatOpendirWin32 (const char *dirname)
+ {
+-    size_t len;
+-    char  *name;
+-    DIR   *dir;
++    size_t   len;
++    char    *name;
++    wchar_t *wname;
++    DIR     *dir;
+ 
+     dir = calloc (1, sizeof (struct DIR));
+     if (dir == NULL)
+@@ -311,18 +313,19 @@
+     name[len++] = '*';
+     name[len] = '\0';
+ 
+-    dir->handle = FindFirstFileEx (name, FindExInfoBasic, &dir->fdata, FindExSearchNameMatch, NULL, 0);
+-
++    wname = FcWinWide (name);
+     free (name);
++    dir->handle = wname ? FindFirstFileExW (wname, FindExInfoBasic, &dir->fdata, FindExSearchNameMatch, NULL, 0)
++                        : INVALID_HANDLE_VALUE;
++    free (wname);
++
++    /* Local Device Studio (win-0033): FindFirstFileEx fails with INVALID_HANDLE_VALUE, never NULL */
++    if (dir->handle == INVALID_HANDLE_VALUE) {
++	DWORD error = GetLastError();
+ 
+-    if (!dir->handle) {
+ 	free (dir);
+-	dir = NULL;
+-
+-	if (GetLastError() == ERROR_FILE_NOT_FOUND)
+-	    errno = ENOENT;
+-	else
+-	    errno = EACCES;
++	errno = error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? ENOENT : EACCES;
++	return NULL;
+     }
+ 
+     dir->valid = FcTrue;
+@@ -335,7 +338,9 @@
+     if (dir->valid != FcTrue)
+ 	return NULL;
+ 
+-    dir->d_ent.d_name = dir->fdata.cFileName;
++    if (!WideCharToMultiByte (CP_UTF8, 0, dir->fdata.cFileName, -1, dir->name, sizeof (dir->name), NULL, NULL))
++	dir->name[0] = '\0';
++    dir->d_ent.d_name = dir->name;
+ 
+     if ((dir->fdata.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+ 	dir->d_ent.d_type = DT_DIR;
+@@ -344,7 +349,7 @@
+     else
+ 	dir->d_ent.d_type = DT_UNKNOWN;
+ 
+-    if (!FindNextFile (dir->handle, &dir->fdata))
++    if (!FindNextFileW (dir->handle, &dir->fdata))
+ 	dir->valid = FcFalse;
+ 
+     return &dir->d_ent;
+@@ -396,6 +401,245 @@
+ #endif
+ }
+ 
++#ifdef _WIN32
++/* Local Device Studio (win-0033): fontconfig's UTF-8 names through Windows' UTF-16 functions (fcwindows.h) */
++
++/* A malloc'ed UTF-16 copy of a UTF-8 path (a name that is no UTF-8 is read in the ANSI code page); NULL with errno */
++wchar_t *
++FcWinWide (const char *path)
++{
++    UINT     cp = CP_UTF8;
++    int      n;
++    wchar_t *w;
++
++    if (!path) {
++	errno = EINVAL;
++	return NULL;
++    }
++    n = MultiByteToWideChar (cp, MB_ERR_INVALID_CHARS, path, -1, NULL, 0);
++    if (n == 0) {
++	cp = CP_ACP;
++	n = MultiByteToWideChar (cp, 0, path, -1, NULL, 0);
++    }
++    w = n > 0 ? malloc (n * sizeof (wchar_t)) : NULL;
++    if (!w || !MultiByteToWideChar (cp, 0, path, -1, w, n)) {
++	free (w);
++	errno = n > 0 ? ENOMEM : EINVAL;
++	return NULL;
++    }
++    return w;
++}
++
++/* `wide` in UTF-8 into buf[size]: its length; the size it needs (with the NUL) when larger; 0 on an error */
++static DWORD
++FcWinUtf8 (const wchar_t *wide, char *buf, DWORD size)
++{
++    int n = WideCharToMultiByte (CP_UTF8, 0, wide, -1, NULL, 0, NULL, NULL);
++
++    if (n <= 0)
++	return 0;
++    if ((DWORD)n > size) {
++	if (size)
++	    buf[0] = '\0';
++	return n;
++    }
++    WideCharToMultiByte (CP_UTF8, 0, wide, -1, buf, size, NULL, NULL);
++    return n - 1;
++}
++
++int
++FcWinOpen (const char *path, int flags, ...)
++{
++    int      mode = 0, fd;
++    wchar_t *w;
++
++    if (flags & O_CREAT) {
++	va_list ap;
++
++	va_start (ap, flags);
++	mode = va_arg (ap, int);
++	va_end (ap);
++    }
++    if (!(w = FcWinWide (path)))
++	return -1;
++    fd = _wopen (w, flags, mode);
++    free (w);
++    return fd;
++}
++
++#  define FC_WIN_CALL(call)              \
++      wchar_t *w = FcWinWide (path);     \
++      int      r;                        \
++      if (!w)                            \
++	  return -1;                     \
++      r = call;                          \
++      free (w);                          \
++      return r
++
++int
++FcWinAccess (const char *path, int mode)
++{
++    FC_WIN_CALL (_waccess (w, mode));
++}
++
++int
++FcWinUnlink (const char *path)
++{
++    FC_WIN_CALL (_wunlink (w));
++}
++
++int
++FcWinMkdir (const char *path)
++{
++    FC_WIN_CALL (_wmkdir (w));
++}
++
++int
++FcWinRmdir (const char *path)
++{
++    FC_WIN_CALL (_wrmdir (w));
++}
++
++int
++FcWinChmod (const char *path, int mode)
++{
++    FC_WIN_CALL (_wchmod (w, mode));
++}
++
++int
++FcWinRename (const char *from, const char *to)
++{
++    wchar_t *wfrom = FcWinWide (from), *wto = FcWinWide (to);
++    int      r = wfrom && wto ? _wrename (wfrom, wto) : -1;
++
++    free (wfrom);
++    free (wto);
++    return r;
++}
++
++BOOL
++FcWinFileAttributesEx (const char *path, GET_FILEEX_INFO_LEVELS level, void *info)
++{
++    wchar_t *w = FcWinWide (path);
++    BOOL     r = w && GetFileAttributesExW (w, level, info);
++
++    free (w);
++    return r;
++}
++
++DWORD
++FcWinFullPathName (const char *path, DWORD size, char *buf, char **file_part)
++{
++    wchar_t *w = FcWinWide (path), *full;
++    DWORD    n = w ? GetFullPathNameW (w, 0, NULL, NULL) : 0;
++
++    if (file_part)
++	*file_part = NULL;
++    full = n ? malloc (n * sizeof (wchar_t)) : NULL;
++    n = full && GetFullPathNameW (w, n, full, NULL) ? FcWinUtf8 (full, buf, size) : 0;
++    free (full);
++    free (w);
++    return n;
++}
++
++DWORD
++FcWinLongPathName (const char *path, char *buf, DWORD size)
++{
++    wchar_t *w = FcWinWide (path), *full;
++    DWORD    n = w ? GetLongPathNameW (w, NULL, 0) : 0;
++
++    full = n ? malloc (n * sizeof (wchar_t)) : NULL;
++    n = full && GetLongPathNameW (w, full, n) ? FcWinUtf8 (full, buf, size) : 0;
++    free (full);
++    free (w);
++    return n;
++}
++
++DWORD
++FcWinModuleFileName (HMODULE module, char *buf, DWORD size)
++{
++    wchar_t w[4096];
++    DWORD   n = GetModuleFileNameW (module, w, 4096);
++
++    return n && n < 4096 ? FcWinUtf8 (w, buf, size) : 0;
++}
++
++UINT WINAPI
++FcWinSystemWindowsDirectory (LPSTR buf, UINT size)
++{
++    wchar_t w[MAX_PATH + 1];
++    UINT    n = GetSystemWindowsDirectoryW (w, MAX_PATH + 1);
++
++    return n && n <= MAX_PATH ? FcWinUtf8 (w, buf, size) : 0;
++}
++
++/* SHGetFolderPathA's: buf holds MAX_PATH bytes */
++HRESULT WINAPI
++FcWinFolderPath (HWND window, int folder, HANDLE token, DWORD flags, LPSTR buf)
++{
++    typedef HRESULT (WINAPI * Get) (HWND, int, HANDLE, DWORD, LPWSTR);
++    static Get get;
++    wchar_t    w[MAX_PATH];
++    HRESULT    hr;
++    DWORD      n;
++
++    if (!get) {
++	HMODULE shell = LoadLibraryA ("shell32.dll");
++	if (!shell || !(get = (Get)GetProcAddress (shell, "SHGetFolderPathW")))
++	    return E_FAIL;
++    }
++    hr = get (window, folder, token, flags, w);
++    if (FAILED (hr))
++	return hr;
++    n = FcWinUtf8 (w, buf, MAX_PATH);
++    return n && n < MAX_PATH ? S_OK : E_FAIL;
++}
++
++/* The environment in UTF-8 (the CRT's narrow one is in the ANSI code page): each name's value once per value read,
++ * kept for the process, as getenv's own strings stay valid */
++struct FcWinEnv {
++    struct FcWinEnv *next;
++    char            *name, *value;
++};
++
++char *
++FcWinGetenv (const char *name)
++{
++    static struct FcWinEnv *volatile list;
++    struct FcWinEnv                 *e, *head;
++    wchar_t                         *wname = FcWinWide (name), *wvalue;
++    char                            *value;
++    DWORD                            n;
++
++    wvalue = wname ? _wgetenv (wname) : NULL;
++    free (wname);
++    if (!wvalue)
++	return NULL;
++    n = FcWinUtf8 (wvalue, NULL, 0);
++    if (!n || !(value = malloc (n)))
++	return NULL;
++    FcWinUtf8 (wvalue, value, n);
++    for (e = list; e; e = e->next) {
++	if (!strcmp (e->name, name) && !strcmp (e->value, value)) {
++	    free (value);
++	    return e->value;
++	}
++    }
++    e = malloc (sizeof (*e));
++    if (!e || !(e->name = _strdup (name))) {
++	free (e);
++	free (value);
++	return NULL;
++    }
++    e->value = value;
++    do {
++	head = list;
++	e->next = head;
++    } while (InterlockedCompareExchangePointer ((PVOID volatile *)&list, e, head) != head);
++    return value;
++}
++#endif /* _WIN32 */
++
+ #define __fccompat__
+ #include "fcaliastail.h"
+ #undef __fccompat__
+--- a/third_party/fontconfig/src/src/fcxml.c
++++ b/third_party/fontconfig/src/src/fcxml.c
+@@ -3766,17 +3766,9 @@
+ static void
+ _ensureWin32GettersReady ()
+ {
+-    if (!pGetSystemWindowsDirectory) {
+-	HMODULE hk32 = GetModuleHandleA ("kernel32.dll");
+-	if (!(pGetSystemWindowsDirectory = (pfnGetSystemWindowsDirectory)GetProcAddress (hk32, "GetSystemWindowsDirectoryA")))
+-	    pGetSystemWindowsDirectory = (pfnGetSystemWindowsDirectory)GetWindowsDirectory;
+-    }
+-    if (!pSHGetFolderPathA) {
+-	HMODULE hSh = LoadLibraryA ("shfolder.dll");
+-	/* the check is done later, because there is no provided fallback */
+-	if (hSh)
+-	    pSHGetFolderPathA = (pfnSHGetFolderPathA)GetProcAddress (hSh, "SHGetFolderPathA");
+-    }
++    /* Local Device Studio (win-0033): both in UTF-8, as fontconfig's other paths (fcwindows.h) */
++    pGetSystemWindowsDirectory = FcWinSystemWindowsDirectory;
++    pSHGetFolderPathA = FcWinFolderPath;
+ }
+ #endif  // _WIN32
+ 
+--- a/third_party/fontconfig/src/src/fcstat.c
++++ b/third_party/fontconfig/src/src/fcstat.c
+@@ -79,7 +79,7 @@
+ FcStat (const FcChar8 *file, struct stat *statb)
+ {
+     WIN32_FILE_ATTRIBUTE_DATA wfad;
+-    char                      full_path_name[MAX_PATH];
++    char                      full_path_name[MAX_PATH * 3 + 1]; /* UTF-8 (win-0033): three bytes a character */
+     char                     *basename;
+     DWORD                     rc;
+ 
+--- a/content/browser/renderer_host/render_process_host_impl.cc
++++ b/content/browser/renderer_host/render_process_host_impl.cc
+@@ -3929,6 +3929,9 @@
+       switches::kDisableGpuMemoryBufferVideoFrames,
+       switches::kDisableHistogramCustomizer,
+       switches::kDisableLCDText,
++#if BUILDFLAG(IS_WIN)
++    "system-font-family",  // Local Device Studio (win-0033): system-ui as on Linux (a Linux switch)
++#endif
+       switches::kDisableBackgroundMediaSuspend,
+       switches::kDisableNotifications,
+       switches::kDisableOriginTrialControlledBlinkFeatures,
+--- a/content/utility/utility_blink_platform_with_sandbox_support_impl.cc
++++ b/content/utility/utility_blink_platform_with_sandbox_support_impl.cc
+@@ -12,25 +12,30 @@
+ #elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+ #include "content/child/child_process_sandbox_support_impl_linux.h"
+ #elif BUILDFLAG(IS_WIN)
++#include "components/services/font/public/cpp/font_loader.h"  // Local Device Studio (win-0033)
++#include "components/services/font/public/mojom/font_service.mojom.h"
+ #include "content/child/child_process_sandbox_support_impl_win.h"
++#include "third_party/skia/include/ports/SkFontConfigInterface.h"
+ #endif
+ 
+ namespace content {
+ 
+ UtilityBlinkPlatformWithSandboxSupportImpl::
+     UtilityBlinkPlatformWithSandboxSupportImpl() {
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_WIN)  // LDS: win-0033
+   mojo::PendingRemote<font_service::mojom::FontService> font_service;
+   UtilityThread::Get()->BindHostReceiver(
+       font_service.InitWithNewPipeAndPassReceiver());
+   sk_sp<font_service::FontLoader> font_loader =
+       sk_make_sp<font_service::FontLoader>(std::move(font_service));
+   SkFontConfigInterface::SetGlobal(font_loader);
++#endif
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+   sandbox_support_ = std::make_unique<WebSandboxSupportLinux>(font_loader);
+ #elif BUILDFLAG(IS_MAC)
+   sandbox_support_ = std::make_unique<WebSandboxSupportMac>();
+ #elif BUILDFLAG(IS_WIN)
+-  sandbox_support_ = std::make_unique<WebSandboxSupportWin>();
++  sandbox_support_ = std::make_unique<WebSandboxSupportWin>(font_loader);
+ #endif
+ }
+ 
+--- a/content/browser/service_host/utility_process_host_receiver_bindings.cc
++++ b/content/browser/service_host/utility_process_host_receiver_bindings.cc
+@@ -10,7 +10,7 @@
+ #include "content/public/common/content_client.h"
+ #include "media/media_buildflags.h"
+ 
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_WIN)  // LDS: win-0033
+ #include "components/services/font/public/mojom/font_service.mojom.h"  // nogncheck
+ #include "content/browser/font_service.h"  // nogncheck
+ #endif
+@@ -24,7 +24,7 @@
+ 
+ void UtilityProcessHost::BindHostReceiver(
+     mojo::GenericPendingReceiver receiver) {
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_WIN)  // LDS: win-0033
+   if (auto font_receiver = receiver.As<font_service::mojom::FontService>()) {
+     ConnectToFontService(std::move(font_receiver));
+     return;
+--- a/content/utility/BUILD.gn
++++ b/content/utility/BUILD.gn
+@@ -157,7 +157,13 @@
+   }
+ 
+   if (is_win) {
+-    deps += [ ":delegate_data" ]
++    deps += [
++      ":delegate_data",
++
++      # Local Device Studio (win-0033): the font service's loader, as Linux's utility processes have
++      "//components/services/font/public/cpp",
++      "//components/services/font/public/mojom",
++    ]
+   }
+ }
+ 
+--- a/chrome/app/chrome_main_delegate.cc
++++ b/chrome/app/chrome_main_delegate.cc
+@@ -41,7 +41,7 @@
+ #include "base/timer/timer.h"
+ #include "build/build_config.h"
+ 
+-#if BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_WIN)  // LDS: 0037, and win-0033's fontconfig on Windows
+ #include "third_party/skia/src/ports/SkLdsFontMatching.h"
+ #endif
+ #include "chrome/common/buildflags.h"
+@@ -1573,7 +1573,7 @@
+   std::string process_type =
+       command_line.GetSwitchValueASCII(switches::kProcessType);
+ 
+-#if BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_WIN)  // LDS: 0037, and win-0033's fontconfig on Windows
+   if (process_type.empty()) {
+     // Configure both browser-side font services before they receive requests.
+     const std::string platform =
+--- a/third_party/blink/renderer/core/layout/layout_view.cc
++++ b/third_party/blink/renderer/core/layout/layout_view.cc
+@@ -78,7 +78,9 @@
+ #include "ui/display/screen_info.h"
+ #include "ui/gfx/geometry/quad_f.h"
+ 
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#include "third_party/blink/renderer/platform/fonts/lds_font_stack.h"  // Local Device Studio
++
++#if LDS_FONTCONFIG_FONTS()  // Local Device Studio (win-0033): Linux's and Windows' text
+ #include "third_party/blink/renderer/platform/fonts/font_cache.h"
+ #endif
+ 
+@@ -841,7 +843,7 @@
+     intrinsic_logical_widths_ = LogicalWidth();
+   }
+ 
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#if LDS_FONTCONFIG_FONTS()  // Local Device Studio (win-0033): Linux's and Windows' text
+   // The font code in FontPlatformData does not have a direct connection to the
+   // document, the frame or anything from which we could retrieve the device
+   // scale factor. After using zoom for DSF, the GraphicsContext does only ever
+--- /dev/null
++++ b/ui/gfx/lds_font_render.h
+@@ -0,0 +1,25 @@
++// Copyright 2026 Local Device Studio. Use of this source code is governed by a BSD-style license.
++//
++// Local Device Studio (native/chromium/win, win-0033, feature font_render_system): the text stack a
++// page's text takes in this process. Without --lds-font-render, or with =portable, LDS's (the Linux
++// build's: fontconfig matches the profile's set, Fontations draws, Linux's rules: the same text on
++// every host); with =system this host's own, as Chrome here draws it (DirectWrite, its fallback,
++// metrics and render parameters), within the profile's closed set when it has one
++// (win/direct_write.h: GetLdsPageFonts). The browser hands the switch to every child process.
++
++#ifndef UI_GFX_LDS_FONT_RENDER_H_
++#define UI_GFX_LDS_FONT_RENDER_H_
++
++#include "base/command_line.h"
++
++namespace gfx {
++
++inline bool LdsSystemFontRender() {
++  static const bool system =
++      base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII("lds-font-render") == "system";
++  return system;
++}
++
++}  // namespace gfx
++
++#endif  // UI_GFX_LDS_FONT_RENDER_H_
+--- a/ui/gfx/font_render_params_win.cc
++++ b/ui/gfx/font_render_params_win.cc
+@@ -99,8 +99,10 @@
+       params_->text_contrast = FontUtilWin::GetContrastFromRegistry();
+       params_->text_gamma = FontUtilWin::GetGammaFromRegistry();
+     } else {
+-      params_->text_contrast = SK_GAMMA_CONTRAST;
+-      params_->text_gamma = SK_GAMMA_EXPONENT;
++      // Local Device Studio (win-0033): the values skia/BUILD.gn builds Chrome for Windows with;
++      // this build's SK_GAMMA_* are Linux's (LDS's text)
++      params_->text_contrast = 1.0f;
++      params_->text_gamma = 0.0f;  // sRGB
+     }
+ 
+     skia::LegacyDisplayGlobals::SetCachedParams(
+@@ -143,20 +145,18 @@
+ 
+ }  // namespace
+ 
+-FontRenderParams GetFontRenderParams(const FontRenderParamsQuery& query,
+-                                     std::string* family_out) {
++// Local Device Studio (win-0033): Windows' parameters with --lds-font-render=system
++// (font_render_params_linux.cc's functions call these), else Linux's (LDS's text)
++FontRenderParams GetFontRenderParamsWin(const FontRenderParamsQuery& query,
++                                        std::string* family_out) {
+   if (family_out)
+     NOTIMPLEMENTED();
+   // Customized font rendering settings are not supported, only defaults.
+   return CachedFontRenderParams::GetInstance()->GetParams();
+ }
+ 
+-void ClearFontRenderParamsCache() {
++void ClearFontRenderParamsCacheWin() {
+   CachedFontRenderParams::GetInstance()->Reset();
+ }
+ 
+-float GetFontRenderParamsDeviceScaleFactor() {
+-  return 1.;
+-}
+-
+ }  // namespace gfx
+--- a/ui/gfx/font_util_win.cc
++++ b/ui/gfx/font_util_win.cc
+@@ -26,8 +26,9 @@
+   static TextParameters text_parameters;
+   static std::once_flag flag;
+   std::call_once(flag, [&] {
+-    text_parameters.contrast = SK_GAMMA_CONTRAST;
+-    text_parameters.gamma = SK_GAMMA_EXPONENT;
++    // Local Device Studio (win-0033): Windows' build values (this build's SK_GAMMA_* are Linux's)
++    text_parameters.contrast = 1.0f;
++    text_parameters.gamma = 0.0f;  // sRGB
+     // Only apply values from `IDWriteRenderingParams` if the user has
+     // the appropriate registry keys set. Otherwise, `IDWriteRenderingParams`
+     // values will use DirectWrite's default values, which do no match Skia's
+--- a/ui/gfx/font_render_params_linux.cc
++++ b/ui/gfx/font_render_params_linux.cc
+@@ -29,6 +29,10 @@
+ #include "ui/linux/linux_ui.h"
+ #endif
+ 
++#if BUILDFLAG(IS_WIN)
++#include "ui/gfx/lds_font_render.h"  // Local Device Studio (win-0033)
++#endif
++
+ // Define this for builds in which older FontConfig headers are included.
+ // Available since FontConfig 2.15.
+ #ifndef FC_FONT_WRAPPER
+@@ -37,6 +41,13 @@
+ 
+ namespace gfx {
+ 
++#if BUILDFLAG(IS_WIN)
++// Local Device Studio (win-0033): Windows' (font_render_params_win.cc), with --lds-font-render=system
++FontRenderParams GetFontRenderParamsWin(const FontRenderParamsQuery& query,
++                                        std::string* family_out);
++void ClearFontRenderParamsCacheWin();
++#endif
++
+ namespace {
+ 
+ int FontWeightToFCWeight(Font::Weight weight) {
+@@ -241,6 +252,11 @@
+ FontRenderParams GetFontRenderParams(const FontRenderParamsQuery& query,
+                                      std::string* family_out) {
+   TRACE_EVENT0("fonts", "gfx::GetFontRenderParams");
++#if BUILDFLAG(IS_WIN)
++  if (LdsSystemFontRender()) {
++    return GetFontRenderParamsWin(query, family_out);
++  }
++#endif
+ 
+   FontRenderParamsQuery actual_query(query);
+   if (actual_query.device_scale_factor == 0)
+@@ -331,12 +347,22 @@
+ }
+ 
+ void ClearFontRenderParamsCache() {
++#if BUILDFLAG(IS_WIN)
++  if (LdsSystemFontRender()) {
++    ClearFontRenderParamsCacheWin();
++  }
++#endif
+   SynchronizedCache& synchronized_cache = GetSynchronizedCache();
+   base::AutoLock lock(synchronized_cache.lock);
+   synchronized_cache.cache.Clear();
+ }
+ 
+ float GetFontRenderParamsDeviceScaleFactor() {
++#if BUILDFLAG(IS_WIN)
++  if (LdsSystemFontRender()) {
++    return 1.;  // font_render_params_win.cc's
++  }
++#endif
+   return device_scale_factor_;
+ }
+ 
+--- a/ui/gfx/win/direct_write.h
++++ b/ui/gfx/win/direct_write.h
+@@ -6,6 +6,9 @@
+ #define UI_GFX_WIN_DIRECT_WRITE_H_
+ 
+ #include <dwrite.h>
++#include <dwrite_2.h>
++#include <dwrite_3.h>
++#include <wrl/client.h>
+ 
+ #include <optional>
+ #include <string_view>
+@@ -43,6 +46,18 @@
+ std::optional<std::string> RetrieveLocalizedFontName(std::string_view font_name,
+                                                      const std::string& locale);
+ 
++// Local Device Studio (win-0033, feature font_render_system): with --lds-font-render=system the
++// profile's closed font set, the fonts its FONTCONFIG_FILE accepts, for DirectWrite: `collection`
++// holds the families a page may name (not those the profile's rules hide or rename), `fallback`
++// maps every character to the set's families in fontconfig's order. nullptr without the switch
++// (LDS's text) and without FONTCONFIG_FILE (this host's fonts: DirectWrite's system collection). A
++// set that does not load is empty, never this host's fonts.
++struct LdsPageFonts {
++  Microsoft::WRL::ComPtr<IDWriteFontCollection1> collection;
++  Microsoft::WRL::ComPtr<IDWriteFontFallback> fallback;
++};
++COMPONENT_EXPORT(GFX) const LdsPageFonts* GetLdsPageFonts();
++
+ }  // namespace win
+ }  // namespace gfx
+ 
+--- a/ui/gfx/win/direct_write.cc
++++ b/ui/gfx/win/direct_write.cc
+@@ -10,22 +10,274 @@
+ #include <wrl.h>
+ #include <wrl/client.h>
+ 
++#include <set>
+ #include <string>
+ #include <string_view>
++#include <utility>
++#include <vector>
+ 
+ #include "base/debug/alias.h"
++#include "base/environment.h"
++#include "base/logging.h"
+ #include "base/notreached.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/trace_event/trace_event.h"
+ #include "skia/ext/font_utils.h"
+ #include "third_party/skia/include/core/SkFontMgr.h"
+ #include "third_party/skia/include/ports/SkTypeface_win.h"
++#include "ui/gfx/lds_font_render.h"
++#include "ui/gfx/linux/fontconfig_util.h"
+ 
+ namespace gfx {
+ namespace win {
+ 
+ namespace {
+ 
++// Local Device Studio (win-0033): whether a page that names `family` gets it: the profile's rules
++// leave a request's first family as it is (they rename one the set hides, or one that an alias of
++// the set's resolves to, which DirectWrite cannot draw under the alias' name)
++bool LdsFamilyVisible(FcConfig* config, const FcChar8* family) {
++  ScopedFcPattern request(FcPatternCreate());
++  FcPatternAddString(request.get(), FC_FAMILY, family);
++  FcConfigSubstitute(config, request.get(), FcMatchPattern);
++  FcChar8* first = nullptr;
++  return FcPatternGetString(request.get(), FC_FAMILY, 0, &first) == FcResultMatch &&
++         FcStrCmpIgnoreCase(first, family) == 0;
++}
++
++// Local Device Studio (win-0033): the closed set's fallback as Chrome's here: DirectWrite's system
++// fallback (by script and the text's locale) with its candidate families looked up in the set, the
++// first the set has; when it has none of them, the set's order (`order`, fontconfig's)
++class LdsSetFallback
++    : public Microsoft::WRL::RuntimeClass<
++          Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>,
++          Microsoft::WRL::ChainInterfaces<IDWriteFontFallback1, IDWriteFontFallback>> {
++ public:
++  LdsSetFallback(Microsoft::WRL::ComPtr<IDWriteFontFallback1> system,
++                 Microsoft::WRL::ComPtr<IDWriteFontFallback1> order,
++                 Microsoft::WRL::ComPtr<IDWriteFontCollection> set)
++      : system_(std::move(system)), order_(std::move(order)), set_(std::move(set)) {}
++
++  IFACEMETHODIMP MapCharacters(IDWriteTextAnalysisSource* source,
++                               UINT32 position,
++                               UINT32 length,
++                               IDWriteFontCollection* base,
++                               const WCHAR* family,
++                               DWRITE_FONT_WEIGHT weight,
++                               DWRITE_FONT_STYLE style,
++                               DWRITE_FONT_STRETCH stretch,
++                               UINT32* mapped_length,
++                               IDWriteFont** mapped_font,
++                               FLOAT* scale) override {
++    Microsoft::WRL::ComPtr<IDWriteFont> font;
++    Microsoft::WRL::ComPtr<IDWriteFontFamily> font_family;
++    Microsoft::WRL::ComPtr<IDWriteLocalizedStrings> names;
++    if (SUCCEEDED(system_->MapCharacters(source, position, length, set_.Get(), family, weight,
++                                         style, stretch, mapped_length, &font, scale)) &&
++        font && SUCCEEDED(font->GetFontFamily(&font_family)) &&
++        SUCCEEDED(font_family->GetFamilyNames(&names)) && InSet(names.Get())) {
++      *mapped_font = font.Detach();
++      return S_OK;
++    }
++    return order_->MapCharacters(source, position, length, base, family, weight, style, stretch,
++                                 mapped_length, mapped_font, scale);
++  }
++
++  IFACEMETHODIMP MapCharacters(IDWriteTextAnalysisSource* source,
++                               UINT32 position,
++                               UINT32 length,
++                               IDWriteFontCollection* base,
++                               const WCHAR* family,
++                               const DWRITE_FONT_AXIS_VALUE* axes,
++                               UINT32 axis_count,
++                               UINT32* mapped_length,
++                               FLOAT* scale,
++                               IDWriteFontFace5** mapped_face) override {
++    Microsoft::WRL::ComPtr<IDWriteFontFace5> face;
++    Microsoft::WRL::ComPtr<IDWriteLocalizedStrings> names;
++    if (SUCCEEDED(system_->MapCharacters(source, position, length, set_.Get(), family, axes,
++                                         axis_count, mapped_length, scale, &face)) &&
++        face && SUCCEEDED(face->GetFamilyNames(&names)) && InSet(names.Get())) {
++      *mapped_face = face.Detach();
++      return S_OK;
++    }
++    return order_->MapCharacters(source, position, length, base, family, axes, axis_count,
++                                 mapped_length, scale, mapped_face);
++  }
++
++ private:
++  // the system fallback may answer with this host's collection: a family the set does not have is
++  // not taken
++  bool InSet(IDWriteLocalizedStrings* names) const {
++    const std::optional<std::string> name = RetrieveLocalizedString(names, std::string());
++    UINT32 index = 0;
++    BOOL exists = FALSE;
++    return name &&
++           SUCCEEDED(set_->FindFamilyName(base::UTF8ToWide(*name).c_str(), &index, &exists)) &&
++           exists;
++  }
++
++  const Microsoft::WRL::ComPtr<IDWriteFontFallback1> system_, order_;
++  const Microsoft::WRL::ComPtr<IDWriteFontCollection> set_;
++};
++
++// Local Device Studio (win-0033): GetLdsPageFonts' set, from the profile's fontconfig (the font
++// service's, ui/gfx/linux/fontconfig_util.h) in its order for text without a family of its own.
++const LdsPageFonts* LoadLdsPageFonts() {
++  TRACE_EVENT0("fonts", "gfx::win::LoadLdsPageFonts");
++  auto* fonts = new LdsPageFonts();  // leaked, as the factory
++  Microsoft::WRL::ComPtr<IDWriteFactory> factory;
++  CreateDWriteFactory(&factory);
++  Microsoft::WRL::ComPtr<IDWriteFactory3> factory3;
++  Microsoft::WRL::ComPtr<IDWriteFactory5> factory5;
++  Microsoft::WRL::ComPtr<IDWriteFontSetBuilder1> visible;
++  Microsoft::WRL::ComPtr<IDWriteFontSetBuilder> all;
++  CHECK(SUCCEEDED(factory.As(&factory3)));
++  CHECK(SUCCEEDED(factory.As(&factory5)));
++  CHECK(SUCCEEDED(factory5->CreateFontSetBuilder(&visible)));
++  CHECK(SUCCEEDED(factory3->CreateFontSetBuilder(&all)));
++
++  FcConfig* config = GetGlobalFontConfig();
++  FcFontSet* sorted = nullptr;
++  if (config) {
++    ScopedFcPattern pattern(FcPatternCreate());
++    FcPatternAddString(pattern.get(), FC_FAMILY, reinterpret_cast<const FcChar8*>("sans-serif"));
++    FcConfigSubstitute(config, pattern.get(), FcMatchPattern);
++    FcDefaultSubstitute(pattern.get());
++    FcResult result;
++    sorted = FcFontSort(config, pattern.get(), FcFalse, nullptr, &result);
++  }
++  if (!sorted) {
++    LOG(ERROR) << "the profile's fonts (FONTCONFIG_FILE) did not load: pages get none";
++  }
++  std::set<std::pair<std::wstring, int>> added;
++  std::set<std::string> seen, listed, shown_names;  // listed: the set's fontconfig families
++  std::set<std::wstring> variable;  // the files of the set's named instances
++  std::vector<std::wstring> order;  // the set's families, each once
++  for (int i = 0; sorted && i < sorted->nfont; ++i) {
++    FcPattern* font = sorted->fonts[i];
++    const std::wstring path = GetFontPath(font).value();
++    const int index = GetFontTtcIndex(font) & 0xffff;  // the face, not its named instance
++    FcChar8* listed_name = nullptr;
++    for (int k = 0; FcPatternGetString(font, FC_FAMILY, k, &listed_name) == FcResultMatch; ++k) {
++      listed.insert(reinterpret_cast<const char*>(listed_name));
++    }
++    if ((GetFontTtcIndex(font) >> 16) && !path.empty()) {
++      variable.insert(path);
++    }
++    if (path.empty() || !added.emplace(path, index).second) {
++      continue;
++    }
++    Microsoft::WRL::ComPtr<IDWriteFontFile> file;
++    Microsoft::WRL::ComPtr<IDWriteFontFaceReference> face;
++    BOOL supported = FALSE;
++    DWRITE_FONT_FILE_TYPE file_type;
++    UINT32 faces = 0;
++    if (FAILED(factory3->CreateFontFileReference(path.c_str(), nullptr, &file)) ||
++        FAILED(file->Analyze(&supported, &file_type, nullptr, &faces)) || !supported ||
++        static_cast<UINT32>(index) >= faces ||
++        FAILED(factory3->CreateFontFaceReference(file.Get(), index, DWRITE_FONT_SIMULATIONS_NONE,
++                                                 &face))) {
++      continue;
++    }
++    all->AddFontFaceReference(face.Get());
++    FcChar8* family = nullptr;
++    const bool shown = FcPatternGetString(font, FC_FAMILY, 0, &family) == FcResultMatch &&
++                       LdsFamilyVisible(config, family);
++    if (shown) {
++      visible->AddFontFaceReference(face.Get());
++    }
++    Microsoft::WRL::ComPtr<IDWriteFontFace3> face3;
++    Microsoft::WRL::ComPtr<IDWriteLocalizedStrings> names;
++    if (SUCCEEDED(face->CreateFontFace(&face3)) && SUCCEEDED(face3->GetFamilyNames(&names))) {
++      std::optional<std::string> name = RetrieveLocalizedString(names.Get(), std::string());
++      if (name && seen.insert(*name).second) {
++        order.push_back(base::UTF8ToWide(*name));
++      }
++      if (name && shown) {
++        shown_names.insert(*name);
++      }
++    }
++  }
++  if (sorted) {
++    FcFontSetDestroy(sorted);
++  }
++  // a variable font's named instances are DirectWrite families of their own ("Sitka Small"): a page
++  // finds those the set lists (its fontconfig names them so: LDS's scan rules), as with this host's
++  for (const std::wstring& path : variable) {
++    Microsoft::WRL::ComPtr<IDWriteFontFile> file;
++    Microsoft::WRL::ComPtr<IDWriteFontSetBuilder1> builder;
++    Microsoft::WRL::ComPtr<IDWriteFontSet> instances;
++    Microsoft::WRL::ComPtr<IDWriteStringList> names;
++    if (FAILED(factory3->CreateFontFileReference(path.c_str(), nullptr, &file)) ||
++        FAILED(factory5->CreateFontSetBuilder(&builder)) || FAILED(builder->AddFontFile(file.Get())) ||
++        FAILED(builder->CreateFontSet(&instances)) ||
++        FAILED(instances->GetPropertyValues(
++            DWRITE_FONT_PROPERTY_ID_WEIGHT_STRETCH_STYLE_FAMILY_NAME, &names))) {
++      continue;
++    }
++    for (UINT32 j = 0; j < names->GetCount(); ++j) {
++      UINT32 length = 0;
++      if (FAILED(names->GetStringLength(j, &length))) {
++        continue;
++      }
++      std::wstring wide(length + 1, L'\0');
++      if (FAILED(names->GetString(j, wide.data(), length + 1))) {
++        continue;
++      }
++      wide.resize(length);
++      const std::string name = base::WideToUTF8(wide);
++      if (!listed.contains(name) || !shown_names.insert(name).second ||
++          !LdsFamilyVisible(config, reinterpret_cast<const FcChar8*>(name.c_str()))) {
++        continue;
++      }
++      const DWRITE_FONT_PROPERTY property = {
++          DWRITE_FONT_PROPERTY_ID_WEIGHT_STRETCH_STYLE_FAMILY_NAME, wide.c_str(), nullptr};
++      Microsoft::WRL::ComPtr<IDWriteFontSet> faces;
++      if (SUCCEEDED(instances->GetMatchingFonts(&property, 1, &faces))) {
++        visible->AddFontSet(faces.Get());
++      }
++    }
++  }
++
++  Microsoft::WRL::ComPtr<IDWriteFontSet> visible_set, all_set;
++  Microsoft::WRL::ComPtr<IDWriteFontCollection1> all_collection;
++  CHECK(SUCCEEDED(visible->CreateFontSet(&visible_set)));
++  CHECK(SUCCEEDED(all->CreateFontSet(&all_set)));
++  CHECK(SUCCEEDED(factory3->CreateFontCollectionFromFontSet(visible_set.Get(), &fonts->collection)));
++  CHECK(SUCCEEDED(factory3->CreateFontCollectionFromFontSet(all_set.Get(), &all_collection)));
++
++  // the set's order, when the system fallback's families are not in it: every character goes to the
++  // first of the set's families that has it, hidden ones included (fontconfig's fallback has them)
++  Microsoft::WRL::ComPtr<IDWriteFactory2> factory2;
++  Microsoft::WRL::ComPtr<IDWriteFontFallbackBuilder> fallback;
++  CHECK(SUCCEEDED(factory.As(&factory2)));
++  CHECK(SUCCEEDED(factory2->CreateFontFallbackBuilder(&fallback)));
++  if (!order.empty()) {
++    std::vector<const WCHAR*> targets;
++    for (const std::wstring& name : order) {
++      targets.push_back(name.c_str());
++    }
++    const DWRITE_UNICODE_RANGE every_character = {0, 0x10FFFF};
++    CHECK(SUCCEEDED(fallback->AddMapping(&every_character, 1, targets.data(),
++                                         static_cast<UINT32>(targets.size()),
++                                         all_collection.Get(), nullptr, nullptr, 1.0f)));
++  }
++  Microsoft::WRL::ComPtr<IDWriteFontFallback> in_order, system;
++  Microsoft::WRL::ComPtr<IDWriteFontFallback1> in_order1, system1;
++  CHECK(SUCCEEDED(fallback->CreateFontFallback(&in_order)));
++  if (SUCCEEDED(factory2->GetSystemFontFallback(&system)) && SUCCEEDED(system.As(&system1)) &&
++      SUCCEEDED(in_order.As(&in_order1))) {
++    fonts->fallback = Microsoft::WRL::Make<LdsSetFallback>(system1, in_order1, all_collection);
++  } else {
++    LOG(ERROR) << "no IDWriteFontFallback1: the profile's fonts fall back in the set's order only";
++    fonts->fallback = in_order;
++  }
++  VLOG(1) << "the profile's fonts for DirectWrite: " << fonts->collection->GetFontFamilyCount()
++          << " families pages may name, " << order.size() << " for fallback";
++  return fonts;
++}
++
+ // Pointer to the global IDWriteFactory interface.
+ IDWriteFactory* g_direct_write_factory = nullptr;
+ 
+@@ -173,6 +425,14 @@
+   skia::OverrideDefaultSkFontMgr(std::move(direct_write_font_mgr));
+ }
+ 
++const LdsPageFonts* GetLdsPageFonts() {
++  static const LdsPageFonts* const fonts =
++      LdsSystemFontRender() && base::Environment::Create()->HasVar("FONTCONFIG_FILE")
++          ? LoadLdsPageFonts()
++          : nullptr;
++  return fonts;
++}
++
+ IDWriteFactory* GetDirectWriteFactory() {
+   // Some unittests may access this accessor without any previous call to
+   // |InitializeDirectWrite|. A call to |InitializeDirectWrite| after this
+--- a/skia/ext/legacy_display_globals.cc
++++ b/skia/ext/legacy_display_globals.cc
+@@ -11,6 +11,23 @@
+ #include "base/synchronization/lock.h"
+ #include "skia/ext/switches.h"
+ #include "ui/base/ui_base_features.h"
++#include "ui/gfx/lds_font_render.h"
++
++#if BUILDFLAG(IS_WIN)
++// Local Device Studio (win-0033): Skia's own SK_GAMMA_EXPONENT and SK_GAMMA_CONTRAST on Windows
++// (third_party/skia/src/core/SkLdsTextGamma.h: surface defaults, SDF tables, mask gamma cache):
++// with --lds-font-render=system the values Chrome for Windows is built with (sRGB, 1.0), else
++// Linux's (1.2, 0.2: LDS's text); Linux's for a static initializer that runs before the command line
++static bool LdsSystemText() {
++  return base::CommandLine::InitializedForCurrentProcess() && gfx::LdsSystemFontRender();
++}
++float SkLdsTextGamma() {
++  return LdsSystemText() ? 0.0f : SK_GAMMA_EXPONENT;
++}
++float SkLdsTextContrast() {
++  return LdsSystemText() ? 1.0f : SK_GAMMA_CONTRAST;
++}
++#endif  // BUILDFLAG(IS_WIN)
+ 
+ namespace skia {
+ 
+@@ -18,6 +35,7 @@
+ SkPixelGeometry g_pixel_geometry = kRGB_H_SkPixelGeometry;
+ float g_text_contrast = SK_GAMMA_CONTRAST;
+ float g_text_gamma = SK_GAMMA_EXPONENT;
++bool g_params_set = false;  // Local Device Studio (win-0033): SetCachedParams has run
+ 
+ // Lock to prevent data races between setting and getting values. It is
+ // not ideal to have mismatched `SkSurfaceProps` between threads, but it
+@@ -35,7 +53,15 @@
+   // sRGB), in every process that draws text; --text-contrast and --text-gamma still win.
+   const std::string lds_platform =
+       command_line->GetSwitchValueASCII("lds-font-platform");
+-  if (lds_platform == "android") {
++  // Local Device Studio (win-0033, --lds-font-render=system): Windows' own text, as Chrome here:
++  // the values SetCachedParams has (gfx::GetFontRenderParams'), else those skia/BUILD.gn builds
++  // Chrome for Windows with (this build's SK_GAMMA_* are Linux's)
++  if (gfx::LdsSystemFontRender()) {
++    if (!g_params_set) {
++      out_contrast = 1.0f;
++      out_gamma = 0.0f;
++    }
++  } else if (lds_platform == "android") {
+     out_contrast = 0.0f;
+     out_gamma = 1.4f;
+   } else if (lds_platform == "mac") {
+@@ -69,6 +95,7 @@
+ #if BUILDFLAG(IS_WIN)
+   g_text_contrast = text_contrast;
+   g_text_gamma = text_gamma;
++  g_params_set = true;
+ #endif  // BUILDFLAG(IS_WIN)
+ }
+ 
+--- a/content/app/lds_switches_p.inc
++++ b/content/app/lds_switches_p.inc
+@@ -31,6 +31,12 @@
+   return v == "android" || v == "mac" || v == "win" ? nullptr : "not android, mac or win";
+ }
+ 
++// win-0033 (font_render_system, Windows): a page's text in this host's own stack (DirectWrite) or
++// in LDS's (the Linux build's), ui/gfx/lds_font_render.h
++inline const char* FontRender(std::string_view v) {
++  return v == "system" || v == "portable" ? nullptr : "not system or portable";
++}
++
+ // patch 0034 (audio_arch): WebAudio's code paths of a device class; arm64's run on any x86-64 CPU
+ // (the AArch64 model), x64-avx and x64-sse41 need their instructions (vector_math, RustFFT);
+ // patch 0056 (audio_arch_apple): arm64-apple, arm64's with the Mac's Biquad
+@@ -82,6 +88,8 @@
+     {.name = "lds-libm", .problem = Libm},
+     // patch 0033 (font_platform): text as Chrome on Android, macOS or Windows renders and measures it
+     {.name = "lds-font-platform", .problem = FontPlatform},
++    // win-0033 (font_render_system): text as Chrome on this host draws it, or as LDS draws it everywhere
++    {.name = "lds-font-render", .problem = FontRender},
+     // patch 0034 (audio_arch): WebAudio as Chrome on an arm64 device or a fixed x86-64 level computes it
+     {.name = "lds-audio-arch", .problem = AudioArch},
+     // patch 0036 (default_nan): float typed arrays and DataViews store ARM's default NaN
+--- a/third_party/blink/renderer/platform/fonts/lds_font_platform.h
++++ b/third_party/blink/renderer/platform/fonts/lds_font_platform.h
+@@ -23,6 +23,12 @@
+ 
+ inline LdsFontPlatform GetLdsFontPlatform() {
+   static const LdsFontPlatform platform = [] {
++    // Local Device Studio (win-0033): with --lds-font-render=system Windows' own rules (DirectWrite's
++    // paths), never another OS's
++    if (base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII("lds-font-render") ==
++        "system") {
++      return LdsFontPlatform::kOwn;
++    }
+     const std::string v =
+         base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
+             "lds-font-platform");
+--- a/third_party/blink/renderer/platform/fonts/win/font_cache_skia_win.cc
++++ b/third_party/blink/renderer/platform/fonts/win/font_cache_skia_win.cc
+@@ -119,17 +119,8 @@
+ 
+ }  // namespace
+ 
+-//static
+-void FontCache::SetSystemFontFamily(const AtomicString&) {
+-  // TODO(https://crbug.com/808221) Use this instead of
+-  // SetMenuFontMetrics for the system font family.
+-  NOTREACHED();
+-}
+-
+-// static
+-const AtomicString& FontCache::SystemFontFamily() {
+-  return MenuFontFamily();
+-}
++// Local Device Studio (win-0033): FontCache::SystemFontFamily and SetSystemFontFamily are
++// linux/font_cache_linux.cc's (Windows' system-ui, the menu font, without --system-font-family)
+ 
+ // static
+ void FontCache::SetMenuFontMetrics(const AtomicString& family_name,
+@@ -258,7 +249,9 @@
+ 
+ // Given the desired base font, this will create a SimpleFontData for a specific
+ // font that can be used to render the given range of characters.
+-const SimpleFontData* FontCache::PlatformFallbackFontForCharacter(
++// Local Device Studio (win-0033): FontCache::PlatformFallbackFontForCharacter with
++// --lds-font-render=system (linux/font_cache_linux.cc calls it)
++const SimpleFontData* FontCache::PlatformFallbackFontForCharacterWin(
+     const FontDescription& font_description,
+     UChar32 character,
+     const SimpleFontData* original_font_data,
+@@ -403,7 +396,9 @@
+   return false;
+ }
+ 
+-const FontPlatformData* FontCache::CreateFontPlatformData(
++// Local Device Studio (win-0033): FontCache::CreateFontPlatformData with --lds-font-render=system
++// (skia/font_cache_skia.cc calls it)
++const FontPlatformData* FontCache::CreateFontPlatformDataWin(
+     const FontDescription& font_description,
+     const FontFaceCreationParams& creation_params,
+     float font_size,
+--- a/third_party/blink/renderer/platform/fonts/win/font_platform_data_win.cc
++++ b/third_party/blink/renderer/platform/fonts/win/font_platform_data_win.cc
+@@ -41,7 +41,8 @@
+ 
+ namespace blink {
+ 
+-SkFont FontPlatformData::CreateSkFont(const FontDescription*) const {
++// Local Device Studio (win-0033): FontPlatformData::CreateSkFont with --lds-font-render=system
++SkFont FontPlatformData::CreateSkFontWin(const FontDescription*) const {
+   SkFont font(typeface_);
+   font.setSize(SkFloatToScalar(text_size_));
+   font.setEmbolden(synthetic_bold_);
+--- a/third_party/blink/renderer/core/layout/layout_theme_font_provider_win.cc
++++ b/third_party/blink/renderer/core/layout/layout_theme_font_provider_win.cc
+@@ -28,6 +28,7 @@
+ #include "third_party/blink/renderer/core/css_value_keywords.h"
+ #include "third_party/blink/renderer/platform/fonts/font_cache.h"
+ #include "third_party/blink/renderer/platform/fonts/font_description.h"
++#include "third_party/blink/renderer/platform/fonts/lds_font_stack.h"  // Local Device Studio
+ #include "third_party/blink/renderer/platform/wtf/text/wtf_string.h"
+ 
+ namespace blink {
+@@ -42,6 +43,13 @@
+ // static
+ const AtomicString& LayoutThemeFontProvider::SystemFontFamily(
+     CSSValueID system_font_id) {
++  // Local Device Studio (win-0033): this machine's caption, menu and status bar fonts only with
++  // --lds-font-render=system; LDS's text has the device's (--lds-system-fonts, patch 0033), else
++  // layout_theme_font_provider_default.cc's
++  if (!LdsDWriteFonts()) {
++    const AtomicString* lds = LdsSystemFontFamily(system_font_id);
++    return lds ? *lds : DefaultGUIFont();
++  }
+   switch (system_font_id) {
+     case CSSValueID::kSmallCaption:
+       return FontCache::SmallCaptionFontFamily();
+@@ -57,13 +65,17 @@
+ // static
+ float LayoutThemeFontProvider::SystemFontSize(CSSValueID system_font_id,
+                                               const Document* document) {
++  const bool system = LdsDWriteFonts();  // Local Device Studio (win-0033), above
++  if (const std::optional<float> lds = LdsSystemFontSize(system_font_id); lds && !system) {
++    return *lds;  // the device's (--lds-system-fonts, patch 0033)
++  }
+   switch (system_font_id) {
+     case CSSValueID::kSmallCaption:
+-      return FontCache::SmallCaptionFontHeight();
++      return system ? FontCache::SmallCaptionFontHeight() : DefaultFontSize(document);
+     case CSSValueID::kMenu:
+-      return FontCache::MenuFontHeight();
++      return system ? FontCache::MenuFontHeight() : DefaultFontSize(document);
+     case CSSValueID::kStatusBar:
+-      return FontCache::StatusFontHeight();
++      return system ? FontCache::StatusFontHeight() : DefaultFontSize(document);
+     case CSSValueID::kWebkitMiniControl:
+     case CSSValueID::kWebkitSmallControl:
+     case CSSValueID::kWebkitControl:
+--- a/components/services/font_data/dwrite_local_font_matcher.cc
++++ b/components/services/font_data/dwrite_local_font_matcher.cc
+@@ -141,6 +141,13 @@
+ 
+ void DWriteLocalFontMatcher::GetLocalFontSet(
+     const Microsoft::WRL::ComPtr<IDWriteFactory3>& factory3) {
++  // Local Device Studio (win-0033): the profile's closed set (--lds-font-render=system)
++  if (const gfx::win::LdsPageFonts* lds = gfx::win::GetLdsPageFonts()) {
++    if (FAILED(lds->collection->GetFontSet(&system_font_set_))) {
++      system_font_set_ = nullptr;
++    }
++    return;
++  }
+   const std::vector<base::FilePath>* sideloaded_fonts =
+       gfx::win::GetSideloadedFontsForTesting();  // IN-TEST
+   if (!sideloaded_fonts) {
+--- a/content/browser/renderer_host/dwrite_font_proxy_impl_win.cc
++++ b/content/browser/renderer_host/dwrite_font_proxy_impl_win.cc
+@@ -125,6 +125,10 @@
+ 
+ HRESULT GetLocalFontCollection(mswr::ComPtr<IDWriteFactory3>& factory,
+                                IDWriteFontCollection** collection) {
++  // Local Device Studio (win-0033): the profile's closed set (--lds-font-render=system)
++  if (const gfx::win::LdsPageFonts* lds = gfx::win::GetLdsPageFonts()) {
++    return lds->collection.CopyTo(collection);
++  }
+   if (!g_sideloaded_fonts) {
+     // Normal path - use the system's font collection with no sideloading.
+     return factory->GetSystemFontCollection(collection);
+--- a/content/browser/font_access/font_enumeration_data_source_win.cc
++++ b/content/browser/font_access/font_enumeration_data_source_win.cc
+@@ -35,6 +35,12 @@
+   // Returned from all code paths, to enable return value optimization.
+   Microsoft::WRL::ComPtr<IDWriteFontCollection> collection = nullptr;
+ 
++  // Local Device Studio (win-0033): the profile's closed set (--lds-font-render=system)
++  if (const gfx::win::LdsPageFonts* lds = gfx::win::GetLdsPageFonts()) {
++    lds->collection.As(&collection);
++    return collection;
++  }
++
+   Microsoft::WRL::ComPtr<IDWriteFactory> factory;
+   gfx::win::CreateDWriteFactory(&factory);
+   if (!factory)

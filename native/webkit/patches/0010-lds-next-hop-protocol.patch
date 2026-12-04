@@ -1,0 +1,26 @@
+Subject: [PATCH] LDS: next hop protocol
+
+--- a/Source/WebKit/NetworkProcess/soup/NetworkDataTaskSoup.cpp
++++ b/Source/WebKit/NetworkProcess/soup/NetworkDataTaskSoup.cpp
+@@ -1132,6 +1132,21 @@
+     }
+ 
+     m_networkLoadMetrics.protocol = soupHTTPVersionToString(soup_message_get_http_version(m_soupMessage.get()));
++
++    // LDS (native/webkit 0010): behind the LDS TLS proxy (LDS_NEXT_HOP_HEADER set) the hop that counts is the proxy's to
++    // the origin (h3, h2 or http/1.1), which it names in X-LDS-Next-Hop; that header never reaches the page.
++    static bool ldsNextHop = [] {
++        const char* value = g_getenv("LDS_NEXT_HOP_HEADER");
++        return value && *value;
++    }();
++    if (ldsNextHop) {
++        auto* headers = soup_message_get_response_headers(m_soupMessage.get());
++        const char* value = soup_message_headers_get_one(headers, "X-LDS-Next-Hop");
++        auto hop = value ? StringView::fromLatin1(value) : StringView();
++        if (hop == "h3"_s || hop == "h2"_s || hop == "http/1.1"_s || hop == "http/1.0"_s)
++            m_networkLoadMetrics.protocol = hop.toString();
++        soup_message_headers_remove(headers, "X-LDS-Next-Hop");
++    }
+ }
+ 
+ void NetworkDataTaskSoup::wroteHeadersCallback(SoupMessage* soupMessage, NetworkDataTaskSoup* task)

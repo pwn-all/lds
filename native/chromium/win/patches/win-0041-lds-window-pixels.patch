@@ -1,0 +1,37 @@
+LDS-Features:
+Windows: window pixels
+--- a/ui/display/win/screen_win.cc
++++ b/ui/display/win/screen_win.cc
+@@ -35,6 +35,7 @@
+ #include "ui/display/display_features.h"
+ #include "ui/display/display_layout.h"
+ #include "ui/display/display_layout_builder.h"
++#include "ui/display/lds_screen.h"  // Local Device Studio, win-0041
+ #include "ui/display/util/display_util.h"
+ #include "ui/display/win/display_config_helper.h"
+ #include "ui/display/win/display_info.h"
+@@ -771,6 +772,24 @@
+   const gfx::Point origin =
+       display::win::DIPToScreenPoint(dip_bounds.origin(), screen_win_display);
+   const float scale_factor = screen_win_display.display().device_scale_factor();
++  // Local Device Studio (win-0041, patch 0041's window_pixels on Windows): with the profile's screen
++  // (--lds-screen), the widest pixels from this origin that ScreenToDIPRect (ScaleToEnclosingRect)
++  // turns back into the DIP size, so outerWidth/outerHeight are the device's at a fractional scale:
++  // the enclosing pixels gave --window-size=866,1386 at 2.125 867x1387 (DIPs ceiled twice), and a
++  // window at 10,7 one DIP more, as its pixel origin is not a whole DIP.
++  if (!LdsScreenDips().IsEmpty()) {
++    const float inverse = 1.0f / scale_factor;
++    auto pixels = [&](int from, int dips) {
++      int px = base::ClampCeil(dips * scale_factor);
++      while (px > 1 &&
++             gfx::ScaleToEnclosingRect(gfx::Rect(from, 0, px, 1), inverse).width() > dips) {
++        --px;  // each pixel less is at most one DIP less at a scale of 1 or more
++      }
++      return px;
++    };
++    return {origin, gfx::Size(pixels(origin.x(), dip_bounds.width()),
++                              pixels(origin.y(), dip_bounds.height()))};
++  }
+   return {origin, ScaleToEnclosingRect(dip_bounds, scale_factor).size()};
+ }
+ 

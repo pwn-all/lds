@@ -1,0 +1,244 @@
+Windows: lds curl roots http3
+diff --git a/Source/WebCore/platform/network/curl/CurlContext.cpp b/Source/WebCore/platform/network/curl/CurlContext.cpp
+index b9c680d99..91879b878 100644
+--- a/Source/WebCore/platform/network/curl/CurlContext.cpp
++++ b/Source/WebCore/platform/network/curl/CurlContext.cpp
+@@ -42,6 +42,8 @@
+ #include <wtf/TZoneMallocInlines.h>
+ #include <wtf/text/CString.h>
+ #include <wtf/text/MakeString.h>
++#include <wtf/text/StringBuilder.h>
++#include <wtf/text/StringToIntegerConversion.h>
+ 
+ #if OS(WINDOWS)
+ #include "WebCoreBundleWin.h"
+@@ -133,6 +135,10 @@ CurlContext::CurlContext()
+ #if LIBCURL_VERSION_NUM >= 0x080500
+     m_isHttp3Enabled = (info->features & CURL_VERSION_HTTP3) && m_isAltSvcEnabled;
+ #endif
++    // LDS (native/webkit/win 0018): no HTTP/3 of the engine's own, as GTK's libsoup has none: ngtcp2's QUIC is no
++    // Safari's, and behind a proxy curl takes an origin's Alt-Svc h3 and fails the next request (HTTP/3 passes no SOCKS
++    // or HTTP proxy). A session's HTTP/3 is the LDS TLS proxy's hop to the origin (0011's nextHopProtocol).
++    m_isHttp3Enabled = false;
+ 
+ #ifndef NDEBUG
+     m_verbose = envVar.defined("DEBUG_CURL");
+@@ -289,6 +295,55 @@ CURLMsg* CurlMultiHandle::readInfo(int& messagesInQueue)
+     return curl_multi_info_read(m_multiHandle, &messagesInQueue);
+ }
+ 
++// LDS (native/webkit/win 0018): proxy ignore entries as libsoup takes them: "host:port" ("127.0.0.1:8790", "[::1]:8790")
++// for that host and port only, any other entry for the host (curl's NOPROXY, which has no ports)
++static std::optional<std::pair<String, uint16_t>> ldsIgnoreEntryWithPort(const String& entry)
++{
++    size_t colon = entry.startsWith('[') ? entry.find("]:"_s) : entry.find(':');
++    if (colon == notFound || (!entry.startsWith('[') && entry.find(':', colon + 1) != notFound))
++        return std::nullopt; // no port, or a bare IPv6 address
++    size_t portStart = colon + (entry.startsWith('[') ? 2 : 1);
++    auto port = parseInteger<uint16_t>(StringView(entry).substring(portStart));
++    if (!port)
++        return std::nullopt;
++    return std::pair { entry.left(colon + (entry.startsWith('[') ? 1 : 0)), *port };
++}
++
++static Vector<String> ldsIgnoreEntries(const String& ignoreHosts)
++{
++    auto entries = ignoreHosts.split(',');
++    for (auto& entry : entries)
++        entry = entry.trim(deprecatedIsSpaceOrNewline);
++    return entries;
++}
++
++static String ldsIgnoreHostsWithoutPorts(const String& ignoreHosts)
++{
++    StringBuilder hosts;
++    for (auto& entry : ldsIgnoreEntries(ignoreHosts)) {
++        if (entry.isEmpty() || ldsIgnoreEntryWithPort(entry))
++            continue;
++        if (!hosts.isEmpty())
++            hosts.append(',');
++        hosts.append(entry);
++    }
++    return hosts.toString();
++}
++
++static bool ldsBypassesProxy(const URL& url)
++{
++    auto& proxy = CurlContext::singleton().proxySettings();
++    if (proxy.mode() != CurlProxySettings::Mode::Custom || proxy.ignoreHosts().isEmpty())
++        return false;
++    auto port = url.port() ? *url.port() : defaultPortForProtocol(url.protocol()).value_or(0);
++    for (auto& entry : ldsIgnoreEntries(proxy.ignoreHosts())) {
++        if (auto hostAndPort = ldsIgnoreEntryWithPort(entry); hostAndPort && hostAndPort->second == port
++            && equalIgnoringASCIICase(hostAndPort->first, url.host()))
++            return true;
++    }
++    return false;
++}
++
+ // CurlHandle -------------------------------------------------
+ 
+ CurlHandle::CurlHandle()
+@@ -345,6 +400,9 @@ void CurlHandle::enableSSL()
+ 
+ #if OS(WINDOWS)
+     curl_easy_setopt(m_handle, CURLOPT_SSL_OPTIONS, CURLSSLOPT_NATIVE_CA);
++    // LDS (native/webkit/win 0018): CurlSSLHandleWin's LDS_CA_BUNDLE too; curl's OpenSSL takes both
++    if (auto* path = std::get_if<String>(&sslHandle.getCACertInfo()))
++        setCACertPath(path->utf8().data());
+ #else
+     if (auto* path = std::get_if<String>(&sslHandle.getCACertInfo()))
+         setCACertPath(path->utf8().data());
+@@ -365,7 +423,7 @@ CURLcode CurlHandle::willSetupSslCtx(void* sslCtx)
+         return CURLE_ABORTED_BY_CALLBACK;
+ 
+     if (!m_sslVerifier)
+-        m_sslVerifier = makeUnique<CurlSSLVerifier>(sslCtx);
++        m_sslVerifier = makeUnique<CurlSSLVerifier>(sslCtx, m_url.host().toString()); // LDS (win 0018): LDS_TLS_ALLOW's
+ 
+     return CURLE_OK;
+ }
+@@ -412,6 +470,9 @@ void CurlHandle::setURL(const URL& url, LocalhostAlias localhostAlias)
+     if (url.protocolIs("https"_s))
+         enableSSL();
+ 
++    if (ldsBypassesProxy(m_url)) // LDS (win 0018): its "host:port" ignore entry
++        curl_easy_setopt(m_handle, CURLOPT_PROXY, "");
++
+     if (localhostAlias == LocalhostAlias::Enable) {
+         auto host = url.host();
+         auto port = url.port();
+@@ -637,7 +698,7 @@ void CurlHandle::enableProxyIfExists()
+         break;
+     case CurlProxySettings::Mode::Custom :
+         curl_easy_setopt(m_handle, CURLOPT_PROXY, proxy.url().utf8().data());
+-        curl_easy_setopt(m_handle, CURLOPT_NOPROXY, proxy.ignoreHosts().utf8().data());
++        curl_easy_setopt(m_handle, CURLOPT_NOPROXY, ldsIgnoreHostsWithoutPorts(proxy.ignoreHosts()).utf8().data()); // LDS (win 0018)
+         curl_easy_setopt(m_handle, CURLOPT_PROXYAUTH, proxy.authMethod());
+         break;
+     }
+diff --git a/Source/WebCore/platform/network/curl/CurlSSLVerifier.cpp b/Source/WebCore/platform/network/curl/CurlSSLVerifier.cpp
+index d6d5147a8..b4902bd29 100644
+--- a/Source/WebCore/platform/network/curl/CurlSSLVerifier.cpp
++++ b/Source/WebCore/platform/network/curl/CurlSSLVerifier.cpp
+@@ -31,12 +31,50 @@
+ #if USE(CURL)
+ #include "CurlContext.h"
+ #include "CurlSSLHandle.h"
++#include <wtf/FileSystem.h>
++#include <wtf/HashMap.h>
++#include <wtf/NeverDestroyed.h>
++#include <wtf/text/StringHash.h>
+ 
+ namespace WebCore {
+ 
+ WTF_MAKE_TZONE_ALLOCATED_IMPL(x);
+ 
+-CurlSSLVerifier::CurlSSLVerifier(void* sslCtx)
++// LDS (native/webkit/win 0018): LDS_TLS_ALLOW names a file of host lines, each followed by the PEM of the one certificate
++// a server of that host may present without a chain to a trusted root (the LDS TLS proxy's leaf), as GTK's
++// webkit_web_context_allow_tls_certificate_for_host: no challenge, and no request restarted without verification
++static const HashMap<String, Vector<uint8_t>>& ldsAllowedCertificates()
++{
++    static NeverDestroyed<HashMap<String, Vector<uint8_t>>> allowed = [] {
++        HashMap<String, Vector<uint8_t>> hosts;
++        auto* path = getenv("LDS_TLS_ALLOW");
++        auto data = path && *path ? FileSystem::readEntireFile(String::fromUTF8(path)) : std::nullopt;
++        if (!data || data->isEmpty())
++            return hosts;
++        auto* bio = BIO_new_mem_buf(data->span().data(), static_cast<int>(data->size()));
++        char line[1024];
++        while (bio && BIO_gets(bio, line, sizeof(line)) > 0) {
++            auto host = String::fromLatin1(line).trim(deprecatedIsSpaceOrNewline).convertToASCIILowercase();
++            if (host.isEmpty())
++                continue;
++            auto* certificate = PEM_read_bio_X509(bio, nullptr, nullptr, nullptr);
++            if (!certificate)
++                break;
++            unsigned char* der = nullptr;
++            if (int length = i2d_X509(certificate, &der); length > 0)
++                hosts.set(host, Vector<uint8_t>(std::span<const uint8_t> { der, static_cast<size_t>(length) }));
++            OPENSSL_free(der);
++            X509_free(certificate);
++        }
++        if (bio)
++            BIO_free(bio);
++        return hosts;
++    }();
++    return allowed;
++}
++
++CurlSSLVerifier::CurlSSLVerifier(void* sslCtx, const String& host)
++    : m_host(host.startsWith('[') && host.endsWith(']') ? host.substring(1, host.length() - 2) : host)
+ {
+     auto* ctx = static_cast<SSL_CTX*>(sslCtx);
+ 
+@@ -76,9 +114,28 @@ int CurlSSLVerifier::verifyCallback(int preverified, X509_STORE_CTX* ctx)
+     auto verifier = static_cast<CurlSSLVerifier*>(SSL_CTX_get_app_data(sslCtx));
+ 
+     verifier->collectInfo(ctx);
++    // LDS (win 0018): the one certificate LDS_TLS_ALLOW allows this host passes, whatever its chain
++    if (!preverified && verifier->isAllowedByLDS(ctx)) {
++        X509_STORE_CTX_set_error(ctx, X509_V_OK);
++        return 1;
++    }
+     // whether the verification of the certificate in question was passed (preverified=1) or not (preverified=0)
+     return preverified;
+ }
+ 
++bool CurlSSLVerifier::isAllowedByLDS(X509_STORE_CTX* ctx) const
++{
++    auto& allowed = ldsAllowedCertificates();
++    auto it = m_host.isEmpty() ? allowed.end() : allowed.find(m_host.convertToASCIILowercase());
++    auto* leaf = X509_STORE_CTX_get0_cert(ctx);
++    if (it == allowed.end() || !leaf)
++        return false;
++    unsigned char* der = nullptr;
++    int length = i2d_X509(leaf, &der);
++    bool same = length > 0 && equalSpans(std::span<const uint8_t> { der, static_cast<size_t>(length) }, it->value.span());
++    OPENSSL_free(der);
++    return same;
++}
++
+ }
+ #endif
+diff --git a/Source/WebCore/platform/network/curl/CurlSSLVerifier.h b/Source/WebCore/platform/network/curl/CurlSSLVerifier.h
+index 0dc0ea7f5..9247d104a 100644
+--- a/Source/WebCore/platform/network/curl/CurlSSLVerifier.h
++++ b/Source/WebCore/platform/network/curl/CurlSSLVerifier.h
+@@ -38,15 +38,17 @@ class CurlSSLVerifier {
+     WTF_MAKE_TZONE_ALLOCATED(CurlSSLVerifier);
+     WTF_MAKE_NONCOPYABLE(CurlSSLVerifier);
+ public:
+-    CurlSSLVerifier(void* sslCtx);
++    CurlSSLVerifier(void* sslCtx, const String& host = { });
+ 
+     std::unique_ptr<WebCore::CertificateInfo> createCertificateInfo(std::optional<long>&&);
+ 
+ private:
+     static int verifyCallback(int, X509_STORE_CTX*);
+     void collectInfo(X509_STORE_CTX*);
++    bool isAllowedByLDS(X509_STORE_CTX*) const;
+ 
+     CertificateInfo::CertificateChain m_certificateChain;
++    String m_host; // LDS (native/webkit/win 0018): the request's host, for LDS_TLS_ALLOW
+ };
+ 
+ } // namespace WebCore
+diff --git a/Source/WebCore/platform/network/win/CurlSSLHandleWin.cpp b/Source/WebCore/platform/network/win/CurlSSLHandleWin.cpp
+index 05b89f89e..a1355121d 100644
+--- a/Source/WebCore/platform/network/win/CurlSSLHandleWin.cpp
++++ b/Source/WebCore/platform/network/win/CurlSSLHandleWin.cpp
+@@ -57,6 +57,12 @@ void CurlSSLHandle::platformInitialize()
+ 
+     setCipherList(cipherList);
+     setECCurves(ecCurves);
++
++    // LDS (native/webkit/win 0018): the CA bundle LDS_CA_BUNDLE names, beside the Windows store curl imports
++    // (CURLSSLOPT_NATIVE_CA). Windows fills its root store lazily: CryptoAPI fetches a root the first time a chain needs
++    // it, which OpenSSL's import of the store never does, so a fresh system has a couple of dozen roots only.
++    if (auto* bundle = getenv("LDS_CA_BUNDLE"); bundle && *bundle)
++        setCACertPath(String::fromUTF8(bundle));
+ }
+ 
+ }

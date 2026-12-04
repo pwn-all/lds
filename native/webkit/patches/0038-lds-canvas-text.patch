@@ -1,0 +1,94 @@
+Subject: [PATCH] LDS: canvas text
+
+--- a/Source/ThirdParty/skia/src/core/SkCpu.cpp
++++ b/Source/ThirdParty/skia/src/core/SkCpu.cpp
+@@ -24,6 +24,8 @@
+ #include "include/private/SkFeatures.h"
+ #include "include/private/SkOnce.h"
+ 
++#include <stdlib.h>
++
+ #if defined(SK_CPU_X86)
+     #if defined(_MSC_VER)
+         #include <intrin.h>
+@@ -232,5 +234,11 @@
+ 
+ void SkCpu::CacheRuntimeFeatures() {
+     static SkOnce once;
+-    once([] { gCachedFeatures = read_cpu_features(); });
++    // LDS device-lab: LDS_SKIA_PORTABLE (any non-empty value) keeps Skia on the code paths it was compiled for (x86-64:
++    // SSE2) instead of the ones this host's CPU offers at run time (SSSE3, AVX2/HSW, AVX-512/SKX), so canvas pixels
++    // and the raster pipeline's rounding do not tell this host's CPU; every LDS host renders alike.
++    once([] {
++        const char* portable = getenv("LDS_SKIA_PORTABLE");
++        gCachedFeatures = portable && *portable ? 0 : read_cpu_features();
++    });
+ }
+--- a/Source/WebCore/platform/graphics/skia/FontRenderOptionsSkia.cpp
++++ b/Source/WebCore/platform/graphics/skia/FontRenderOptionsSkia.cpp
+@@ -26,10 +26,25 @@
+ #include "config.h"
+ #include "FontRenderOptions.h"
+ 
++#include <wtf/text/StringView.h>
++
+ #if USE(SKIA)
+ 
+ namespace WebCore {
+ 
++// LDS device-lab: LDS_TEXT_RENDERING=apple renders text with Apple's parameters (CoreText on iOS and macOS): no
++// hinting, grayscale antialiasing, no subpixel (LCD) order and subpixel glyph positioning, whatever this host's
++// font settings say. The glyph rasteriser stays FreeType's: CoreText's own pixels cannot be reproduced off Apple's
++// systems.
++static bool ldsAppleTextRendering()
++{
++    static const bool apple = [] {
++        const char* value = getenv("LDS_TEXT_RENDERING");
++        return value && StringView::fromLatin1(value) == "apple"_s;
++    }();
++    return apple;
++}
++
+ FontRenderOptions::FontRenderOptions() = default;
+ 
+ void FontRenderOptions::setHinting(std::optional<Hinting> hinting)
+@@ -52,6 +67,9 @@
+ 
+ SkFontHinting FontRenderOptions::hinting() const
+ {
++    if (ldsAppleTextRendering())
++        return SkFontHinting::kNone;
++
+     if (m_isHintingDisabledForTesting)
+         return SkFontHinting::kNone;
+ 
+@@ -78,6 +96,9 @@
+ 
+ SkFont::Edging FontRenderOptions::antialias() const
+ {
++    if (ldsAppleTextRendering())
++        return SkFont::Edging::kAntiAlias;
++
+     if (m_followSystemSettings)
+         return m_antialias;
+ 
+@@ -107,6 +128,9 @@
+ 
+ SkPixelGeometry FontRenderOptions::subpixelOrder() const
+ {
++    if (ldsAppleTextRendering())
++        return kUnknown_SkPixelGeometry;
++
+     if (m_followSystemSettings)
+         return m_subpixelOrder;
+ 
+@@ -118,6 +142,9 @@
+     // Subpixel positioning is not a system setting, it's set when device scale factor is >= 2.
+     // So, we only apply it when not following system settings to force subpixel position with
+     // linear metrics and no hinting.
++    if (ldsAppleTextRendering())
++        return true;
++
+     if (!m_followSystemSettings)
+         return m_useSubpixelPositioning;
+ 

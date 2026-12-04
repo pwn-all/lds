@@ -1,0 +1,36 @@
+LDS-Features:
+macOS: angle shader output
+--- a/third_party/angle/BUILD.gn
++++ b/third_party/angle/BUILD.gn
+@@ -797,6 +797,15 @@
+ angle_source_set("angle_translator_headers") {
+   sources = angle_translator_exported_headers
+   public_deps = [ ":includes" ]
++}
++
++# Local Device Studio (macOS layer): ANGLE_ENABLE_HLSL for every target that includes the translator's
++# Compiler.h, not only the translator: the define adds TShHandleBase::getAsTranslatorHLSL to the class's
++# vtable before getAsTranslatorMSL, and the Metal backend (ShaderMtl.mm), built without it, called the
++# HLSL slot instead: no TranslatorMSL, no reflection, so no WebGL texture or sampler was ever bound
++# (every texture sampled 0,0,0,0 on this Mac's GPU).
++config("lds_translator_hlsl_config") {
++  defines = [ "ANGLE_ENABLE_HLSL" ]
+ }
+ 
+ angle_static_library("translator") {
+@@ -835,9 +844,14 @@
+   # Local Device Studio (patch 0026): the HLSL and MSL translators on Linux too, for
+   # getTranslatedShaderSource in the device class's language (src/libANGLE/Shader.cpp). Only the
+   # translator: no D3D or Metal backend.
+-  if (angle_enable_hlsl || use_fuzzing_engine || is_linux) {
++  # Local Device Studio (macOS layer): the HLSL translator on macOS too, for a Windows device's
++  # translated shaders (MSL is the Mac's own).
++  if (angle_enable_hlsl || use_fuzzing_engine || is_linux || is_mac) {
+     sources += angle_translator_hlsl_sources
+     defines += [ "ANGLE_ENABLE_HLSL" ]
++    if (is_mac) {
++      public_configs += [ ":lds_translator_hlsl_config" ]
++    }
+   }
+ 
+   if (angle_enable_vulkan || use_fuzzing_engine) {

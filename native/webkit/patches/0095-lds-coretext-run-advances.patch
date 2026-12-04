@@ -1,0 +1,44 @@
+Subject: [PATCH] LDS: coretext run advances
+
+LDS-Features: coretext_run_advances
+--- a/Source/WebCore/platform/graphics/skia/LDSCoreText.h
++++ b/Source/WebCore/platform/graphics/skia/LDSCoreText.h
+@@ -553,7 +553,10 @@
+ // hmtx 4.5: WebKit takes a space's width from Font::spaceWidth, so with HarfBuzz's tracking of shaped glyphs only
+ // system-ui's text_metrics string, four spaces, was 1.25 px wider); `withTracking` false for HarfBuzz, which tracks
+ // such a face itself
+-inline std::optional<double> exactAdvance(const SkFont& font, uint16_t glyph, bool withTracking = true)
++// LDS (0095): `run` the advance a CTRun gives (Safari's complex text): a variable face's units (hmtx, HVAR's delta,
++// tracking) as a float, but the system font's (.SF Arabic's U+0620 at CSS 700 and 20 px: 1422.4995727539062 units,
++// a run's 1422.49951171875, 13.891596794128418 px; 8162 of 8162 .SF Arabic runs on macOS 27.2; SFNS's keep them)
++inline std::optional<double> exactAdvance(const SkFont& font, uint16_t glyph, bool withTracking = true, bool run = false)
+ {
+     const SkTypeface* face = font.getTypeface();
+     // LDS (0093): a synthetic oblique is measured upright; Safari skews only its drawing (FontCascadeCoreText.cpp's
+@@ -564,8 +567,10 @@
+     double size = font.getSize();
+     double track = upem && withTracking && tracked(*face) ? trackingUnits(*face, size) : 0;
+     if (upem && face->getVariationDesignPosition({ }) > 0) {
+-        if (auto units = variableAdvanceUnits(*face, glyph))
+-            return (*units + track) * (size / *upem);
++        if (auto units = variableAdvanceUnits(*face, glyph)) {
++            bool sfns = familyName(*face) == "System Font" || postScriptName(*face).starts_with(".SFNS");
++            return (run && !sfns ? static_cast<float>(*units + track) : *units + track) * (size / *upem);
++        }
+         // no HVAR (a TrueType GX font such as Skia, the system font's .ThonburiUI: its gvar's phantom points): the
+         // advance in whole units (FreeType's unhinted one whatever the session's hinting and subpixel settings), which
+         // CoreText keeps as a 16.16 fraction of the em, truncated (LDS 0092: .ThonburiUI's 1648 of 2560 units are
+@@ -624,8 +629,12 @@
+         if (!units)
+             return exact;
+         double kerning = units * (size / *upem);
+-        return static_cast<float>((widthIterator ? static_cast<double>(exact) : exactAdvance(font, glyph).value_or(exact)) + kerning);
++        return static_cast<float>((widthIterator ? static_cast<double>(exact) : exactAdvance(font, glyph, true, true).value_or(exact)) + kerning);
+     };
++    if (!widthIterator) { // LDS (0095): a CTRun's advance
++        if (auto run = exactAdvance(font, glyph, true, true))
++            exact = static_cast<float>(*run);
++    }
+     auto base = exactAdvance(font, glyph, false);
+     int harfBuzz = base ? static_cast<int>(static_cast<float>(*base) * 65536) : static_cast<int>(exact * 65536);
+     if (base && tracked(*face))

@@ -1,0 +1,101 @@
+Subject: [PATCH] LDS: noise readback
+
+--- a/Source/WebCore/platform/graphics/LDSNoise.h
++++ b/Source/WebCore/platform/graphics/LDSNoise.h
+@@ -12,6 +12,8 @@
+ //    read area, applying it again changes nothing, and it can run in place, row by row.
+ //  - Audio (OfflineAudioContext data): the low 8 mantissa bits of a sample are replaced by a
+ //    hash of its other mantissa bits; sign and exponent are kept.
++//  - With LDS_NOISE_READBACK=1 (patch 0048) getImageData() gets a 2D canvas's export rule too
++//    (ldsNoiseReadbackPixels); without it getImageData() stays exact.
+ // The reference model is tests/support/lds_noise_model.py in LDS.
+ 
+ #pragma once
+@@ -444,6 +446,55 @@
+     return copy;
+ }
+ 
++// LDS_NOISE_READBACK=1 (patch 0048, as Chromium patch 0059's --lds-farbling-readback):
++// getImageData() gets the export rule too, with a key. Unset or any other value: by
++// default getImageData() stays exact.
++inline bool ldsNoiseReadback()
++{
++    static const bool readback = [] {
++        const char* value = getenv("LDS_NOISE_READBACK");
++        return value && !strcmp(value, "1");
++    }();
++    return readback && ldsNoiseKey();
++}
++
++// getImageData() with LDS_NOISE_READBACK: the rule a 2D canvas's export gets (the 2D pixel rule;
++// these exports have no translucent rule) on `pixels`, the unpremultiplied 8-bit RGBA the page reads
++// from `source` at `rect`, decided over the whole canvas as the export decides: a read of the whole
++// buffer in place, any other from a read of the requested pixels inside the buffer with 1 pixel more
++// on every side (clipped to it). So a read of any part agrees with a read of the whole and, on the
++// opaque pixels the rule reads and changes, with the export. Pixels outside the buffer stay as read
++// (zero); buffers the exports leave (not 8-bit, not at scale 1) stay exact. The rule decides from
++// alpha and value >> 1 only and applying it again changes nothing, so after putImageData() of what a
++// read gave, a later read or export gives the same values again: nothing is noised twice. false
++// when the larger read fails: the caller fails getImageData().
++inline bool ldsNoiseReadbackPixels(ImageBuffer& source, PixelBuffer& pixels, const IntRect& rect)
++{
++    const PixelFormat pixelFormat = source.pixelFormat();
++    if (!ldsNoiseReadback() || source.resolutionScale() != 1 || (pixelFormat != PixelFormat::BGRA8 && pixelFormat != PixelFormat::BGRX8) || pixels.format().pixelFormat != PixelFormat::RGBA8)
++        return true;
++    const IntRect canvas { { }, source.truncatedLogicalSize() };
++    const IntRect inside = intersection(rect, canvas);
++    if (inside.isEmpty())
++        return true;
++    const size_t stride = size_t { 4 } * rect.width();
++    uint8_t* data = pixels.bytes().data();
++    if (rect == canvas) {
++        ldsNoiseRows(LDSNoiseRule::Canvas2D, data, data, stride, rect.width(), rect.height(), /* bgra */ false, 0, rect.height());
++        return true;
++    }
++    IntRect area = inside;
++    area.inflate(1);
++    area.intersect(canvas);
++    RefPtr around = source.getPixelBuffer(pixels.format(), area);
++    if (!around)
++        return false;
++    const int x0 = inside.x() - area.x(), y0 = inside.y() - area.y();
++    uint8_t* out = data + static_cast<size_t>(inside.y() - rect.y()) * stride + size_t { 4 } * (inside.x() - rect.x());
++    ldsNoiseRect(LDSNoiseRule::Canvas2D, around->bytes().data(), size_t { 4 } * area.width(), area.width(), area.height(), /* bgra */ false, x0, x0 + inside.width(), y0, y0 + inside.height(), out, stride);
++    return true;
++}
++
+ // Audio: replaces the low 8 mantissa bits of each finite, non-zero sample whose low 8 bits are
+ // not all 0 by the low byte of Mix(K_au ^ its other 15 mantissa bits), so f(f(x)) = f(x),
+ // f(-x) = -f(x) and f(2x) = 2f(x); the relative change is below 2^-15. Offline render, AudioWorklet
+--- a/Source/WebCore/html/canvas/CanvasRenderingContext2DBase.cpp
++++ b/Source/WebCore/html/canvas/CanvasRenderingContext2DBase.cpp
+@@ -68,6 +68,7 @@
+ #include "ImageBuffer.h"
+ #include "ImageData.h"
+ #include "InspectorInstrumentation.h"
++#include "LDSNoise.h"
+ #include "OffscreenCanvas.h"
+ #include "PaintRenderingContext2D.h"
+ #include "Path2D.h"
+@@ -2680,7 +2681,9 @@
+ 
+     auto computedColorSpace = ImageData::computeColorSpace(settings, m_settings.colorSpace);
+ 
+-    if (outputImageDataPixelFormat == ImageDataPixelFormat::RgbaUnorm8) {
++    // Local Device Studio: with LDS_NOISE_READBACK (LDSNoise.h) the cache, which holds what the page
++    // put, is not what the canvas reads.
++    if (outputImageDataPixelFormat == ImageDataPixelFormat::RgbaUnorm8 && !ldsNoiseReadback()) {
+         if (auto imageData = makeImageDataIfContentsCached(imageDataRect, computedColorSpace))
+             return imageData.releaseNonNull();
+     }
+@@ -2696,6 +2699,10 @@
+             makeString("Unable to get image data from canvas. Requested size was "_s, imageDataRect.width(), " x "_s, imageDataRect.height()));
+         return Exception { ExceptionCode::InvalidStateError };
+     }
++    // Local Device Studio: with LDS_NOISE_READBACK, the export's pixel rule (LDSNoise.h); when it cannot
++    // be applied, the read fails instead of going out exact.
++    if (!ldsNoiseReadbackPixels(*buffer, *pixelBuffer, imageDataRect))
++        return Exception { ExceptionCode::InvalidStateError };
+ 
+     ASSERT(pixelBuffer->format().colorSpace == toDestinationColorSpace(computedColorSpace));
+ 

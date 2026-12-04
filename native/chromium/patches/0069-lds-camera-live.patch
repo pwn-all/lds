@@ -1,0 +1,277 @@
+LDS-Features: camera_live
+--- a/content/app/lds_switches_c.inc
++++ b/content/app/lds_switches_c.inc
+@@ -258,7 +258,8 @@
+      .problem = [](std::string_view v) -> const char* {
+        return media::LdsParseFileCameras(v)
+                   ? nullptr
+-                  : "not empty or base64 JSON [{file, name, model?, facing?}, ...] of 0..16 cameras";
++                  : "not empty or base64 JSON [{file (.mjpeg, .y4m, .ring), name, model?, facing?}, ...] "
++                    "of 0..16 cameras";
+      }, .in_file = true},
+     // patch 0066 (audio_devices): the profile's microphones as WAV files and its speakers, by the
+     // device's labels, base64 JSON (media/audio/lds_audio_devices.h)
+--- a/lds/file_cameras_unittest.cc
++++ b/lds/file_cameras_unittest.cc
+@@ -2,6 +2,9 @@
+ // --lds-file-cameras (media/capture/video/lds_file_cameras.h) and its row in the startup check.
+ 
+ #include "base/base64.h"
++#include "base/files/file_util.h"
++#include "base/files/scoped_temp_dir.h"
++#include "base/numerics/byte_conversions.h"
+ #include "content/app/lds_switches.h"
+ #include "media/capture/video/lds_file_cameras.h"
+ #include "testing/gtest/include/gtest/gtest.h"
+@@ -75,5 +78,58 @@
+   EXPECT_FALSE(LdsParseFileCameras("not base64!"));
+ }
+ 
++// A ring as LDS writes it (lds/media/cameras/ring.py): 64x48 at 25 fps, 3 slots of 64 bytes, frames
++// 1..`published` with frame n's "JPEG" `n` repeated (size 4 + n % 3).
++std::string VideoRing(uint64_t published, uint32_t width = 64) {
++  std::string b = "LDSV";
++  for (uint32_t v : {1u, width, 48u, 25u, 3u, 64u, 0u}) {
++    b += std::string(reinterpret_cast<const char*>(base::U32ToLittleEndian(v).data()), 4);
++  }
++  b += std::string(reinterpret_cast<const char*>(base::U64ToLittleEndian(published).data()), 8);
++  std::string table, data(3 * 64, '\0');
++  for (uint64_t slot = 0; slot < 3; ++slot) {
++    uint64_t n = 0;  // the newest frame in this slot
++    for (uint64_t f = 1; f <= published; ++f) {
++      n = (f - 1) % 3 == slot ? f : n;
++    }
++    const uint32_t size = n ? 4 + n % 3 : 0;
++    table += std::string(reinterpret_cast<const char*>(base::U64ToLittleEndian(n).data()), 8);
++    table += std::string(reinterpret_cast<const char*>(base::U32ToLittleEndian(size).data()), 4);
++    table += std::string(4, '\0');
++    data.replace(slot * 64, size, size, static_cast<char>(n));
++  }
++  return b + table + data;
++}
++
++TEST(LdsFileCamerasTest, ALiveCameraIsARing) {  // patch 0069
++  const std::optional<std::vector<LdsFileCamera>> cams =
++      LdsParseFileCameras(B64(R"([{"file": "/run/lds/cam.ring", "name": "FaceTime HD Camera"}])"));
++  ASSERT_TRUE(cams);
++  EXPECT_EQ(cams->at(0).file, "/run/lds/cam.ring");
++}
++
++TEST(LdsFileCamerasTest, TheRingGivesItsNewestFrame) {  // patch 0069
++  base::ScopedTempDir dir;
++  ASSERT_TRUE(dir.CreateUniqueTempDir());
++  const base::FilePath path = dir.GetPath().AppendASCII("cam.ring");
++  ASSERT_TRUE(base::WriteFile(path, VideoRing(5)));
++  LdsVideoRing ring;
++  ASSERT_TRUE(ring.Open(path));
++  EXPECT_EQ((std::tuple{ring.width(), ring.height(), ring.fps()}), (std::tuple{64, 48, 25}));
++  std::vector<uint8_t> frame;
++  ASSERT_TRUE(ring.Latest(&frame));
++  EXPECT_EQ(frame, std::vector<uint8_t>(4 + 5 % 3, 5));  // frame 5, in slot 1
++
++  ASSERT_TRUE(base::WriteFile(path, VideoRing(0)));  // nothing published yet
++  LdsVideoRing empty;
++  ASSERT_TRUE(empty.Open(path));
++  EXPECT_FALSE(empty.Latest(&frame));
++
++  ASSERT_TRUE(base::WriteFile(path, VideoRing(5, 63)));  // an odd width: not a camera's
++  EXPECT_FALSE(LdsVideoRing().Open(path));
++  ASSERT_TRUE(base::WriteFile(path, VideoRing(5).substr(0, 100)));  // shorter than its slots
++  EXPECT_FALSE(LdsVideoRing().Open(path));
++}
++
+ }  // namespace
+ }  // namespace media
+--- a/media/capture/video/file_video_capture_device.cc
++++ b/media/capture/video/file_video_capture_device.cc
+@@ -28,6 +28,7 @@
+ #include "media/base/video_frame.h"
+ #include "media/capture/mojom/image_capture_types.h"
+ #include "media/capture/video/blob_utils.h"
++#include "media/capture/video/lds_file_cameras.h"  // patch 0069
+ #include "media/capture/video/mappable_shared_image_utils.h"
+ #include "media/capture/video/video_capture_gpu_channel_host.h"
+ #include "media/capture/video_capture_types.h"
+@@ -196,6 +197,43 @@
+   std::unique_ptr<base::MemoryMappedFile> mapped_file_;
+ };
+ 
++// Patch 0069 (camera_live): a live camera, the newest JPEG of LDS's ring (media/capture/video/
++// lds_file_cameras.h LdsVideoRing) at each tick: what the stream shows now, its last picture while
++// nothing arrives (never empty: LDS publishes a black frame at once).
++class LdsRingFileParser final : public VideoFileParser {
++ public:
++  explicit LdsRingFileParser(const base::FilePath& file_path)
++      : VideoFileParser(file_path) {}
++  LdsRingFileParser(const LdsRingFileParser&) = delete;
++  LdsRingFileParser& operator=(const LdsRingFileParser&) = delete;
++  ~LdsRingFileParser() override = default;
++
++  bool Initialize(VideoCaptureFormat* capture_format) override {
++    if (!ring_.Open(file_path_) || !ring_.Latest(&frame_)) {
++      LOG(ERROR) << "LDS: camera ring " << file_path_.value() << " is not ready";
++      return false;
++    }
++    VideoCaptureFormat format;
++    format.pixel_format = PIXEL_FORMAT_MJPEG;
++    format.frame_size.SetSize(ring_.width(), ring_.height());
++    format.frame_rate = ring_.fps();
++    if (!format.IsValid()) {
++      return false;
++    }
++    *capture_format = format;
++    return true;
++  }
++
++  base::span<const uint8_t> GetNextFrame() override {
++    ring_.Latest(&frame_);  // else the last frame again
++    return frame_;
++  }
++
++ private:
++  LdsVideoRing ring_;
++  std::vector<uint8_t> frame_;
++};
++
+ VideoFileParser::VideoFileParser(const base::FilePath& file_path)
+     : file_path_(file_path),
+       frame_size_(0),
+@@ -328,6 +366,9 @@
+   } else if (base::EndsWith(file_name, "mjpeg",
+                             base::CompareCase::INSENSITIVE_ASCII)) {
+     file_parser = std::make_unique<MjpegFileParser>(file_path);
++  } else if (base::EndsWith(file_name, ".ring",
++                            base::CompareCase::INSENSITIVE_ASCII)) {  // patch 0069
++    file_parser = std::make_unique<LdsRingFileParser>(file_path);
+   } else {
+     LOG(ERROR) << "Unsupported file format.";
+     return file_parser;
+--- a/media/capture/video/lds_file_cameras.h
++++ b/media/capture/video/lds_file_cameras.h
+@@ -12,17 +12,26 @@
+ // replaces the machine's cameras, so a profile never sees this machine's webcam; [] or an empty
+ // value: a profile without a camera. Cross-platform (Linux, Windows, macOS): no V4L2, no root, and
+ // the microphones stay the platform's (unlike --use-fake-device-for-media-stream).
++// Patch 0069 (feature camera_live): a "file" ending in .ring is a live camera, the ring of JPEG
++// frames LDS writes as a stream (OBS, a phone, an IP camera) arrives (LdsVideoRing below).
+ 
+ #ifndef MEDIA_CAPTURE_VIDEO_LDS_FILE_CAMERAS_H_
+ #define MEDIA_CAPTURE_VIDEO_LDS_FILE_CAMERAS_H_
+ 
++#include <atomic>
++#include <cstdint>
++#include <memory>
+ #include <optional>
+ #include <string>
+ #include <string_view>
+ #include <vector>
+ 
+ #include "base/base64.h"
++#include "base/containers/span.h"
++#include "base/files/file_path.h"
++#include "base/files/memory_mapped_file.h"
+ #include "base/json/json_reader.h"
++#include "base/numerics/byte_conversions.h"
+ #include "base/strings/string_util.h"
+ #include "base/values.h"
+ 
+@@ -68,7 +77,8 @@
+     }
+     const std::string lower = base::ToLowerASCII(*file);
+     const bool absolute = file->starts_with('/') || (file->size() > 2 && (*file)[1] == ':');
+-    if (!absolute || !(lower.ends_with(".mjpeg") || lower.ends_with(".y4m")) ||
++    if (!absolute ||
++        !(lower.ends_with(".mjpeg") || lower.ends_with(".y4m") || lower.ends_with(".ring")) ||
+         file->size() > 4096 || name->empty() || name->size() > 127 ||
+         !base::IsStringUTF8(*name) || (model && (model->size() > 63 || !base::IsStringUTF8(*model)))) {
+       return std::nullopt;
+@@ -103,6 +113,89 @@
+   return out;
+ }
+ 
++// Patch 0069: a live camera's ring file, which LDS writes (lds/media/cameras/ring.py VideoRing) and
++// the capture maps read-only. Little-endian: 0 "LDSV", 4 u32 version 1, 8 u32 width, 12 u32 height,
++// 16 u32 fps, 20 u32 slots (2..8), 24 u32 slot bytes, 28 u32 0, 32 u64 frames published (stored
++// after the frame), 40 a table of slots x {u64 frame number, u32 JPEG size, u32 0}, then the slots'
++// JPEGs. Frame n (from 1) is in slot (n - 1) % slots; LDS publishes a black frame at once, so a
++// camera always has a picture. A reader copies the newest frame out and keeps it only if the
++// writer did not come back to its slot meanwhile. Platform-neutral: base::MemoryMappedFile.
++class LdsVideoRing {
++ public:
++  static constexpr size_t kHeader = 40;
++
++  LdsVideoRing();
++  ~LdsVideoRing();
++
++  // False: no such ring or a malformed one.
++  bool Open(const base::FilePath& path) {
++    auto file = std::make_unique<base::MemoryMappedFile>();
++    if (!file->Initialize(path) || file->length() < kHeader) {
++      return false;
++    }
++    const base::span<const uint8_t> b = file->bytes();
++    width_ = base::U32FromLittleEndian(b.subspan<8, 4>());
++    height_ = base::U32FromLittleEndian(b.subspan<12, 4>());
++    fps_ = base::U32FromLittleEndian(b.subspan<16, 4>());
++    slots_ = base::U32FromLittleEndian(b.subspan<20, 4>());
++    slot_bytes_ = base::U32FromLittleEndian(b.subspan<24, 4>());
++    if (b.first<4>() != base::byte_span_from_cstring("LDSV") ||
++        base::U32FromLittleEndian(b.subspan<4, 4>()) != 1u || width_ < 2 || height_ < 2 ||
++        width_ > 8192 || height_ > 8192 || width_ % 2 || height_ % 2 || fps_ < 1 || fps_ > 120 ||
++        slots_ < 2 || slots_ > 8 || slot_bytes_ < 64 || slot_bytes_ > (64u << 20) ||
++        file->length() < kHeader + size_t{slots_} * (16 + size_t{slot_bytes_})) {
++      return false;
++    }
++    file_ = std::move(file);
++    return true;
++  }
++
++  int width() const { return static_cast<int>(width_); }
++  int height() const { return static_cast<int>(height_); }
++  int fps() const { return static_cast<int>(fps_); }
++
++  // The newest JPEG into `out` (true), or false: none yet, or the writer overtook every try.
++  bool Latest(std::vector<uint8_t>* out) {
++    for (int attempt = 0; attempt < 3; ++attempt) {
++      const uint64_t n = Published();
++      if (n == 0) {
++        return false;
++      }
++      const size_t slot = static_cast<size_t>((n - 1) % slots_);
++      const base::span<const uint8_t> b = file_->bytes();
++      const base::span<const uint8_t> entry = b.subspan(kHeader + 16 * slot, 16u);
++      const uint32_t size = base::U32FromLittleEndian(entry.subspan<8, 4>());
++      if (base::U64FromLittleEndian(entry.first<8>()) != n || size < 4 || size > slot_bytes_) {
++        continue;
++      }
++      const size_t at = kHeader + 16 * size_t{slots_} + slot * size_t{slot_bytes_};
++      const base::span<const uint8_t> jpeg = b.subspan(at, size_t{size});
++      out->assign(jpeg.begin(), jpeg.end());
++      if (Published() <= n + slots_ - 2) {  // frame n + slots, which reuses the slot, not begun
++        return true;
++      }
++    }
++    return false;
++  }
++
++ private:
++  uint64_t Published() const {
++    const uint64_t n = base::U64FromLittleEndian(file_->bytes().subspan<32, 8>());
++    std::atomic_thread_fence(std::memory_order_acquire);  // the frame before it is LDS's
++    return n;
++  }
++
++  std::unique_ptr<base::MemoryMappedFile> file_;
++  uint32_t width_ = 0;
++  uint32_t height_ = 0;
++  uint32_t fps_ = 0;
++  uint32_t slots_ = 0;
++  uint32_t slot_bytes_ = 0;
++};
++
++inline LdsVideoRing::LdsVideoRing() = default;
++inline LdsVideoRing::~LdsVideoRing() = default;
++
+ }  // namespace media
+ 
+ #endif  // MEDIA_CAPTURE_VIDEO_LDS_FILE_CAMERAS_H_

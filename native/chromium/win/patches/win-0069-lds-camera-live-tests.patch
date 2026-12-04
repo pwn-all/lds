@@ -1,0 +1,34 @@
+LDS-Features:
+Windows: camera live tests
+--- a/lds/file_cameras_unittest.cc
++++ b/lds/file_cameras_unittest.cc
+@@ -113,17 +113,21 @@
+   ASSERT_TRUE(dir.CreateUniqueTempDir());
+   const base::FilePath path = dir.GetPath().AppendASCII("cam.ring");
+   ASSERT_TRUE(base::WriteFile(path, VideoRing(5)));
+-  LdsVideoRing ring;
+-  ASSERT_TRUE(ring.Open(path));
+-  EXPECT_EQ((std::tuple{ring.width(), ring.height(), ring.fps()}), (std::tuple{64, 48, 25}));
+   std::vector<uint8_t> frame;
+-  ASSERT_TRUE(ring.Latest(&frame));
+-  EXPECT_EQ(frame, std::vector<uint8_t>(4 + 5 % 3, 5));  // frame 5, in slot 1
++  {  // each ring unmapped before the file is written again (Windows writes no mapped file)
++    LdsVideoRing ring;
++    ASSERT_TRUE(ring.Open(path));
++    EXPECT_EQ((std::tuple{ring.width(), ring.height(), ring.fps()}), (std::tuple{64, 48, 25}));
++    ASSERT_TRUE(ring.Latest(&frame));
++    EXPECT_EQ(frame, std::vector<uint8_t>(4 + 5 % 3, 5));  // frame 5, in slot 1
++  }
+ 
+   ASSERT_TRUE(base::WriteFile(path, VideoRing(0)));  // nothing published yet
+-  LdsVideoRing empty;
+-  ASSERT_TRUE(empty.Open(path));
+-  EXPECT_FALSE(empty.Latest(&frame));
++  {
++    LdsVideoRing empty;
++    ASSERT_TRUE(empty.Open(path));
++    EXPECT_FALSE(empty.Latest(&frame));
++  }
+ 
+   ASSERT_TRUE(base::WriteFile(path, VideoRing(5, 63)));  // an odd width: not a camera's
+   EXPECT_FALSE(LdsVideoRing().Open(path));

@@ -1,0 +1,478 @@
+LDS-Features: libm_apple
+--- /dev/null
++++ b/lds/apple_libm_unittest.cc
+@@ -0,0 +1,61 @@
++// Local Device Studio (see native/chromium in LDS): patch 0118's Apple exp10f, log10f, exp2f and log2f (as on
++// macOS 27.2) for --lds-libm=cr. The expected bits are macOS 27.2's on Apple Silicon: inputs where
++// Apple's value is not the correctly rounded one (CORE-MATH's, patch 0056), and digests of Apple's values over every
++// 65537th float bit pattern (NaNs, infinities and denormals included).
++
++#include "third_party/skia/src/opts/lds_a64/libm/lds_apple_libm.h"
++
++#include <bit>
++#include <cmath>
++#include <cstdint>
++
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace lds_apple {
++namespace {
++
++uint32_t U(float f) {
++  return std::bit_cast<uint32_t>(f);
++}
++float F(uint32_t u) {
++  return std::bit_cast<float>(u);
++}
++
++// FNV-1a over fn's result bits for every 65537th bit pattern
++template <typename Fn>
++uint64_t Sweep(Fn fn) {
++  uint64_t h = 0xcbf29ce484222325ull;
++  for (uint64_t i = 0; i < (uint64_t{1} << 32); i += 65537) {
++    h = (h ^ U(fn(F(static_cast<uint32_t>(i))))) * 0x100000001b3ull;
++  }
++  return h;
++}
++
++TEST(LdsAppleLibm, NotCorrectlyRounded) {
++  EXPECT_EQ(U(Exp10f(F(0x3c07daafu))), 0x3f8277a5u);  // correctly rounded: 0x3f8277a4
++  EXPECT_EQ(U(Exp10f(F(0xbbcfd36fu))), 0x3f7c49e2u);  // DecibelsToLinear(-0.12672): ...e1
++  EXPECT_EQ(U(Exp10f(F(0x3b2e9febu))), 0x3f80c9aau);  // the compressor's 0x1.5d3fd6p-9: ...a9
++  EXPECT_EQ(U(Log10f(F(0x3f7fd361u))), 0xb99b1515u);  // the compressor's 0x1.ffa6c2p-1: ...16
++  EXPECT_EQ(U(Exp2f(F(0x3c1a19a8u))), 0x3f80d654u);   // ...53
++  EXPECT_EQ(U(Exp2f(F(0xbcde4e88u))), 0x3f7b3acbu);   // ...ca
++}
++
++TEST(LdsAppleLibm, Specials) {
++  EXPECT_EQ(U(Exp10f(64.0f)), 0x7f800000u);
++  EXPECT_EQ(U(Exp10f(-64.0f)), 0u);
++  EXPECT_EQ(U(Exp10f(-INFINITY)), 0u);
++  EXPECT_EQ(U(Log10f(0.0f)), 0xff800000u);
++  EXPECT_EQ(U(Log10f(-1.0f)), 0x7fc00000u);  // AArch64's default NaN
++  EXPECT_EQ(U(Log2f(INFINITY)), 0x7f800000u);
++  EXPECT_EQ(U(Log2f(F(1))), 0xc3150000u);  // the smallest denormal: -149
++}
++
++TEST(LdsAppleLibm, AsApple) {
++  EXPECT_EQ(Sweep(Exp10f), 0xc8dcacb6170d57cbull);
++  EXPECT_EQ(Sweep(Log10f), 0x39aac2327fa115feull);
++  EXPECT_EQ(Sweep(Exp2f), 0xccb7f7095d9645c5ull);
++  EXPECT_EQ(Sweep(Log2f), 0x8b99cb5e45d18e33ull);
++}
++
++}  // namespace
++}  // namespace lds_apple
+--- a/lds/p_libm_unittest.cc
++++ b/lds/p_libm_unittest.cc
+@@ -38,9 +38,9 @@
+   EXPECT_TRUE(SkOpts::LdsLibmSupported("cr"));  // patch 0056: any x86-64 CPU
+ }
+ 
+-// Patch 0056: --lds-libm=cr, CORE-MATH's log2f, powf, exp2f and log10f: x, y (powf) and the
+-// correctly rounded result (exact arithmetic), for inputs where this host's glibc 2.43 is 1 ulp off
+-// (log10f: where bionic is; glibc 2.43's log10f is correctly rounded).
++// Patch 0056: --lds-libm=cr, log2f, powf, exp2f and log10f: x, y (powf) and, since patch 0118, Apple's
++// value (macOS 27.2; powf(10, y) is the Mac's __exp10f), for inputs where this host's glibc 2.43 is
++// 1 ulp off; Apple's is not correctly rounded either for 10^y and the first exp2f (CORE-MATH's +1 ulp).
+ struct CrAnswer {
+   const char* fn;
+   uint32_t x, y, cr;
+@@ -48,9 +48,9 @@
+ constexpr CrAnswer kCrAnswers[] = {
+     {"log2f", 0x3f8b0494, 0, 0x3df3f8af},
+     {"log2f", 0x40302b1b, 0, 0x3fbafbdd},
+-    {"powf", 0x41200000, 0xbbcfd36f, 0x3f7c49e1},  // 10^y: DecibelsToLinear
+-    {"powf", 0x41200000, 0xbec3e419, 0x3ed429d0},
+-    {"exp2f", 0xbcde4e88, 0, 0x3f7b3aca},
++    {"powf", 0x41200000, 0xbbcfd36f, 0x3f7c49e2},  // 10^y: DecibelsToLinear
++    {"powf", 0x41200000, 0xbec3e419, 0x3ed429d1},
++    {"exp2f", 0xbcde4e88, 0, 0x3f7b3acb},
+     {"exp2f", 0xbdb0e47c, 0, 0x3f711f8a},
+     {"log10f", 0x42498437, 0, 0x3fd9e359},
+ };
+--- a/lds/tests_c.gni
++++ b/lds/tests_c.gni
+@@ -35,3 +35,6 @@
+ 
+ # patch 0116: the model of Accelerate's vDSP sums for --lds-audio-arch=arm64-apple
+ lds_tests_c_sources += [ "audio_vdsp_unittest.cc" ]
++
++# patch 0118: Apple's exp10f, log10f, exp2f and log2f for --lds-libm=cr
++lds_tests_c_sources += [ "apple_libm_unittest.cc" ]
+--- a/third_party/skia/src/opts/lds_a64/SkLdsLibm.cpp
++++ b/third_party/skia/src/opts/lds_a64/SkLdsLibm.cpp
+@@ -18,6 +18,7 @@
+ #include <atomic>
+ 
+ #include "src/core/SkCpu.h"
++#include "src/opts/lds_a64/libm/lds_apple_libm.h"  // patch 0118
+ 
+ extern "C" {
+ double lds_bsd_sin(double);
+@@ -136,6 +137,13 @@
+ float cr_log2f(float);
+ float cr_powf(float, float);
+ }
++// Patch 0118: Apple's exp10f, log10f, exp2f and log2f (libm/lds_apple_libm.h, equal to macOS
++// 27.2's for all 2^32 floats), which are not correctly rounded; powf with the base 10 is the Mac's
++// __exp10f (clang's rewrite of powf(10, x) on Darwin), any other base CORE-MATH's powf.
++// shortcut: a base 10 known only at run time is Apple's powf on a Mac, not __exp10f; none in WebAudio.
++static float LdsApplePowf(float x, float y) {
++    return x == 10.0f ? lds_apple::Exp10f(y) : cr_powf(x, y);
++}
+ #define LDS_LIBM1_CR(T, name, bionic, cr)                                                     \
+     static std::atomic<void*> gLds_##name;                                                   \
+     extern "C" __attribute__((visibility("hidden"))) T name(T x) noexcept {                  \
+@@ -154,14 +162,14 @@
+ LDS_LIBM1(double, log2, lds_aor_log2)
+ LDS_LIBM2(double, pow, lds_aor_pow)
+ LDS_LIBM1(float, expf, lds_aor_expf)
+-LDS_LIBM1_CR(float, exp2f, lds_aor_exp2f, cr_exp2f)
++LDS_LIBM1_CR(float, exp2f, lds_aor_exp2f, lds_apple::Exp2f)
+ LDS_LIBM1(float, logf, lds_aor_logf)
+-LDS_LIBM1_CR(float, log2f, lds_aor_log2f, cr_log2f)
+-LDS_LIBM2_CR(float, powf, lds_aor_powf, cr_powf)
++LDS_LIBM1_CR(float, log2f, lds_aor_log2f, lds_apple::Log2f)
++LDS_LIBM2_CR(float, powf, lds_aor_powf, LdsApplePowf)
+ LDS_LIBM1(double, atan, lds_bsd_atan)
+ LDS_LIBM2(double, atan2, lds_bsd_atan2)
+ LDS_LIBM2(double, hypot, lds_bsd_hypot)
+-LDS_LIBM1_CR(float, log10f, lds_bsd_log10f, cr_log10f)
++LDS_LIBM1_CR(float, log10f, lds_bsd_log10f, lds_apple::Log10f)
+ LDS_LIBM1(float, acosf, lds_bsd_acosf)
+ #undef LDS_LIBM1
+ #undef LDS_LIBM2
+--- /dev/null
++++ b/third_party/skia/src/opts/lds_a64/libm/lds_apple_libm.h
+@@ -0,0 +1,127 @@
++// Local Device Studio (see native/chromium in LDS), patch 0118: Apple's float exp10, exp2, log10 and log2
++// (as macOS 27.2 on Apple Silicon computes them), for a Mac identity's --lds-libm=cr on x86-64 (SkLdsLibm.cpp). Chrome on
++// a Mac calls them for WebAudio: DecibelsToLinear's powf(10, x), which clang turns into __exp10f on Darwin,
++// LinearToDecibels' log10f, PeriodicWave's and detune's exp2f and log2f. Each is a double-precision kernel with
++// a table and a polynomial, every operation in one fixed order with its FMAs fused (std::fma), and returns
++// Apple's value for all 2^32 floats, with denormals flushed (Blink's audio thread) or not. None of the four is correctly
++// rounded: exp10f differs from it for 2043672 floats, log10f for 511 (CORE-MATH's, patch 0056, is).
++
++#ifndef THIRD_PARTY_SKIA_SRC_OPTS_LDS_A64_LIBM_LDS_APPLE_LIBM_H_
++#define THIRD_PARTY_SKIA_SRC_OPTS_LDS_A64_LIBM_LDS_APPLE_LIBM_H_
++
++#include <array>
++#include <cfloat>
++#include <cmath>
++#include <cstdint>
++#include <cstring>
++
++#include "lds_apple_libm_tables.h"  // kExpTable, kExp10Scale, kLog10Of2, kLog10Table, kLog2Table
++
++namespace lds_apple {
++
++// The values below are the polynomial coefficients.
++// The tables and the other constants follow from first principles
++// (native/chromium/tools/apple_libm_tables.py writes lds_apple_libm_tables.h).
++// exp10f: 2^(r/128) - 1 = r (p1 + p0 r), r = 128 log2(10) x - k in [-1/2, 1/2]
++inline constexpr double kExp10P0 = 0x1.ebfbdff30d656p-17;
++inline constexpr double kExp10P1 = 0x1.62e4453e10daep-8;
++// exp2f: the same polynomial in r = x - k/128 (p0 * 128^2, p1 * 128: exact)
++inline constexpr double kExp2P0 = kExp10P0 * 128 * 128;
++inline constexpr double kExp2P1 = kExp10P1 * 128;
++inline constexpr double kExp2Shift = 0x1.8p+52 / 128;  // x + this: round(128 x) to even in the low bits
++// log10(1 + r) and log2(1 + r) = r (p3 + r (p2 + r (p1 + r p0))), |r| <= 1/128
++inline constexpr std::array<double, 4> kLog10Poly = {-0x1.bcbea4c258daap-4, 0x1.287d3dcaf476dp-3, -0x1.bcb7b14dcbd85p-3, 0x1.bcb7b151bc6b3p-2};
++inline constexpr std::array<double, 4> kLog2Poly = {-0x1.715a3c1d1bbddp-2, 0x1.ec753bab7b7cep-2, -0x1.7154764eded82p-1, 0x1.7154765224725p+0};
++
++inline uint32_t Bits(float f) {
++  uint32_t u;
++  std::memcpy(&u, &f, sizeof u);
++  return u;
++}
++inline float Float(uint32_t u) {
++  float f;
++  std::memcpy(&f, &u, sizeof f);
++  return f;
++}
++
++// 2^(k/128) * (1 + p(r)): the scale from kExpTable, p's two coefficients, the result rounded once to float
++inline float ExpTail(int64_t k, double r, double p0, double p1) {
++  const uint64_t sb = kExpTable[k & 0x7f] + (static_cast<uint64_t>(k) << 45);
++  double s;
++  std::memcpy(&s, &sb, sizeof s);
++  const double p = std::fma(p0, r, p1) * r;
++  return static_cast<float>(std::fma(p, s, s));
++}
++
++// |x| >= `limit`, an infinity or a NaN: x * FLT_MAX (+inf, or the NaN quieted), +0 for a negative x
++inline float ExpLarge(float x) {
++  return x < 0 ? 0.0f : x * FLT_MAX;
++}
++
++// __exp10f: k the nearest integer (ties away) to 128 log2(10) x
++inline float Exp10f(float x) {
++  if (((Bits(x) >> 23) & 0xff) >= 0x85) {  // |x| >= 64
++    return ExpLarge(x);
++  }
++  const double z = kExp10Scale * static_cast<double>(x);
++  const double k = std::round(z);
++  return ExpTail(static_cast<int64_t>(k), z - k, kExp10P0, kExp10P1);
++}
++
++// exp2f: k = 128 x rounded to even through the shift
++inline float Exp2f(float x) {
++  if (((Bits(x) >> 23) & 0xff) >= 0x87) {  // |x| >= 256
++    return ExpLarge(x);
++  }
++  const double d = static_cast<double>(x);
++  const double shifted = d + kExp2Shift;
++  uint64_t kb;
++  std::memcpy(&kb, &shifted, sizeof kb);
++  return ExpTail(static_cast<int64_t>(kb), d - (shifted - kExp2Shift), kExp2P0, kExp2P1);
++}
++
++// log10f and log2f: k log(2) + log(c) + log(1 + r), r = m/c - 1 by the table's c for the mantissa m; `base2` adds k
++// last, unfused, as log2f does. Not a positive normal float: a NaN as it is, a zero (or, flushed, a denormal) -inf, a
++// negative x AArch64's default NaN, +inf itself, a denormal normalized first.
++template <bool base2>
++inline float Log(float x, const std::array<std::array<double, 2>, 65>& table, const std::array<double, 4>& poly) {
++  uint32_t u = Bits(x);
++  if (u - 0x800000u >= 0x7f000000u) {
++    if (std::isnan(x)) {
++      return x;
++    }
++    if (x == 0) {
++      return -INFINITY;
++    }
++    if (x < 0) {
++      return Float(0x7fc00000u);
++    }
++    if (static_cast<int32_t>(u - 0x800000u) >= 0) {
++      return x;
++    }
++    u = Bits(Float(u | 0x3f800000u) - 1.0f) - 0x3f000000u;
++  }
++  const int32_t k = static_cast<int32_t>(u + 0xc0c10000u) >> 23;
++  const uint32_t mant = u & 0x7fffffu;
++  const std::array<double, 2>& c = table[(mant + 0x10000u) >> 17];
++  const double r = std::fma(static_cast<double>(Float(mant | 0x3f800000u)), c[0], -1.0);
++  double p = std::fma(r, poly[0], poly[1]);
++  p = std::fma(r, p, poly[2]);
++  p = std::fma(r, p, poly[3]);
++  if (base2) {
++    return static_cast<float>(static_cast<double>(k) + std::fma(r, p, c[1]));
++  }
++  return static_cast<float>(std::fma(r, p, std::fma(static_cast<double>(k), kLog10Of2, c[1])));
++}
++
++inline float Log10f(float x) {
++  return Log<false>(x, kLog10Table, kLog10Poly);
++}
++
++inline float Log2f(float x) {
++  return Log<true>(x, kLog2Table, kLog2Poly);
++}
++
++}  // namespace lds_apple
++
++#endif  // THIRD_PARTY_SKIA_SRC_OPTS_LDS_A64_LIBM_LDS_APPLE_LIBM_H_
+--- /dev/null
++++ b/third_party/skia/src/opts/lds_a64/libm/lds_apple_libm_tables.h
+@@ -0,0 +1,200 @@
++// Generated by native/chromium/tools/apple_libm_tables.py: the tables and constants of patch 0118's Apple float
++// exp10, exp2, log10 and log2 (lds_apple_libm.h), which follow from first principles. Do not edit: run the
++// script.
++
++#ifndef THIRD_PARTY_SKIA_SRC_OPTS_LDS_A64_LIBM_LDS_APPLE_LIBM_TABLES_H_
++#define THIRD_PARTY_SKIA_SRC_OPTS_LDS_A64_LIBM_LDS_APPLE_LIBM_TABLES_H_
++
++#include <array>
++#include <cstdint>
++
++namespace lds_apple {
++
++// 2^(i/128) rounded to the nearest double, less i << 45 in its bits, i = 0..127 (exp10f's and exp2f's)
++inline constexpr std::array<uint64_t, 128> kExpTable = {
++    0x3ff0000000000000ull, 0x3feff63da9fb3335ull, 0x3fefec9a3e778061ull,
++    0x3fefe315e86e7f85ull, 0x3fefd9b0d3158574ull, 0x3fefd06b29ddf6deull,
++    0x3fefc74518759bc8ull, 0x3fefbe3ecac6f383ull, 0x3fefb5586cf9890full,
++    0x3fefac922b7247f7ull, 0x3fefa3ec32d3d1a2ull, 0x3fef9b66affed31bull,
++    0x3fef9301d0125b51ull, 0x3fef8abdc06c31ccull, 0x3fef829aaea92de0ull,
++    0x3fef7a98c8a58e51ull, 0x3fef72b83c7d517bull, 0x3fef6af9388c8deaull,
++    0x3fef635beb6fcb75ull, 0x3fef5be084045cd4ull, 0x3fef54873168b9aaull,
++    0x3fef4d5022fcd91dull, 0x3fef463b88628cd6ull, 0x3fef3f49917ddc96ull,
++    0x3fef387a6e756238ull, 0x3fef31ce4fb2a63full, 0x3fef2b4565e27cddull,
++    0x3fef24dfe1f56381ull, 0x3fef1e9df51fdee1ull, 0x3fef187fd0dad990ull,
++    0x3fef1285a6e4030bull, 0x3fef0cafa93e2f56ull, 0x3fef06fe0a31b715ull,
++    0x3fef0170fc4cd831ull, 0x3feefc08b26416ffull, 0x3feef6c55f929ff1ull,
++    0x3feef1a7373aa9cbull, 0x3feeecae6d05d866ull, 0x3feee7db34e59ff7ull,
++    0x3feee32dc313a8e5ull, 0x3feedea64c123422ull, 0x3feeda4504ac801cull,
++    0x3feed60a21f72e2aull, 0x3feed1f5d950a897ull, 0x3feece086061892dull,
++    0x3feeca41ed1d0057ull, 0x3feec6a2b5c13cd0ull, 0x3feec32af0d7d3deull,
++    0x3feebfdad5362a27ull, 0x3feebcb299fddd0dull, 0x3feeb9b2769d2ca7ull,
++    0x3feeb6daa2cf6642ull, 0x3feeb42b569d4f82ull, 0x3feeb1a4ca5d920full,
++    0x3feeaf4736b527daull, 0x3feead12d497c7fdull, 0x3feeab07dd485429ull,
++    0x3feea9268a5946b7ull, 0x3feea76f15ad2148ull, 0x3feea5e1b976dc09ull,
++    0x3feea47eb03a5585ull, 0x3feea34634ccc320ull, 0x3feea23882552225ull,
++    0x3feea155d44ca973ull, 0x3feea09e667f3bcdull, 0x3feea012750bdabfull,
++    0x3fee9fb23c651a2full, 0x3fee9f7df9519484ull, 0x3fee9f75e8ec5f74ull,
++    0x3fee9f9a48a58174ull, 0x3fee9feb564267c9ull, 0x3feea0694fde5d3full,
++    0x3feea11473eb0187ull, 0x3feea1ed0130c132ull, 0x3feea2f336cf4e62ull,
++    0x3feea427543e1a12ull, 0x3feea589994cce13ull, 0x3feea71a4623c7adull,
++    0x3feea8d99b4492edull, 0x3feeaac7d98a6699ull, 0x3feeace5422aa0dbull,
++    0x3feeaf3216b5448cull, 0x3feeb1ae99157736ull, 0x3feeb45b0b91ffc6ull,
++    0x3feeb737b0cdc5e5ull, 0x3feeba44cbc8520full, 0x3feebd829fde4e50ull,
++    0x3feec0f170ca07baull, 0x3feec49182a3f090ull, 0x3feec86319e32323ull,
++    0x3feecc667b5de565ull, 0x3feed09bec4a2d33ull, 0x3feed503b23e255dull,
++    0x3feed99e1330b358ull, 0x3feede6b5579fdbfull, 0x3feee36bbfd3f37aull,
++    0x3feee89f995ad3adull, 0x3feeee07298db666ull, 0x3feef3a2b84f15fbull,
++    0x3feef9728de5593aull, 0x3feeff76f2fb5e47ull, 0x3fef05b030a1064aull,
++    0x3fef0c1e904bc1d2ull, 0x3fef12c25bd71e09ull, 0x3fef199bdd85529cull,
++    0x3fef20ab5fffd07aull, 0x3fef27f12e57d14bull, 0x3fef2f6d9406e7b5ull,
++    0x3fef3720dcef9069ull, 0x3fef3f0b555dc3faull, 0x3fef472d4a07897cull,
++    0x3fef4f87080d89f2ull, 0x3fef5818dcfba487ull, 0x3fef60e316c98398ull,
++    0x3fef69e603db3285ull, 0x3fef7321f301b460ull, 0x3fef7c97337b9b5full,
++    0x3fef864614f5a129ull, 0x3fef902ee78b3ff6ull, 0x3fef9a51fbc74c83ull,
++    0x3fefa4afa2a490daull, 0x3fefaf482d8e67f1ull, 0x3fefba1bee615a27ull,
++    0x3fefc52b376bba97ull, 0x3fefd0765b6e4540ull, 0x3fefdbfdad9cbe14ull,
++    0x3fefe7c1819e90d8ull, 0x3feff3c22b8f71f1ull,
++};
++inline constexpr double kExp10Scale = 0x1.a934f0979a371p+8;  // 128 log2(10)
++inline constexpr double kLog10Of2 = 0x1.34413509f79ffp-2;  // log10(2)
++// {1/c, log10(c)} and {1/c, log2(c)}: the mantissa's 65 subintervals; 1/c the double within 2^16 ulps of
++// 1/(1 + i/64) whose logarithm (less log(2) from i = 32 on) lies nearest a double, that logarithm rounded
++inline constexpr std::array<std::array<double, 2>, 65> kLog10Table = {{
++    {0x1p+0, 0x0p+0},
++    {0x1.f81f81f81a3e5p-1, 0x1.b9476a50f6475p-8},
++    {0x1.f07c1f07c3108p-1, 0x1.b5e908eaf3398p-7},
++    {0x1.e9131abf09b55p-1, 0x1.45f4f5acd2447p-6},
++    {0x1.e1e1e1e1e0ae1p-1, 0x1.af5f92b020224p-6},
++    {0x1.dae6076b8f76bp-1, 0x1.0ba01a81b0d1dp-5},
++    {0x1.d41d41d410288p-1, 0x1.3ed1199ac1d02p-5},
++    {0x1.cd8568902fb3fp-1, 0x1.714834281fa6cp-5},
++    {0x1.c71c71c70f481p-1, 0x1.a30a9d6105e4bp-5},
++    {0x1.c0e0703826caap-1, 0x1.d41d5164a5b23p-5},
++    {0x1.bacf914c177b9p-1, 0x1.02428c1f18d98p-4},
++    {0x1.b4e81b4e7b01fp-1, 0x1.1a2344551cc7ep-4},
++    {0x1.af286bca2397cp-1, 0x1.31b3055c23663p-4},
++    {0x1.a98ef60696bd7p-1, 0x1.48f3ed1e3553ap-4},
++    {0x1.a41a41a40b6e9p-1, 0x1.5fe80488ee159p-4},
++    {0x1.9ec8e95113011p-1, 0x1.769140a20ed4fp-4},
++    {0x1.9999999992278p-1, 0x1.8cf1838884d6ep-4},
++    {0x1.948b0fcd69907p-1, 0x1.a30a9d60b536dp-4},
++    {0x1.8f9c18f9b4e11p-1, 0x1.b8de4d3aec4d9p-4},
++    {0x1.8acb90f6c68a1p-1, 0x1.ce6e41e442e9ep-4},
++    {0x1.861861862484bp-1, 0x1.e3bc1ab0aa46fp-4},
++    {0x1.8181818173ae4p-1, 0x1.f8c96834a7e48p-4},
++    {0x1.7d05f417c0774p-1, 0x1.06cbd67a915cdp-3},
++    {0x1.78a4c81784397p-1, 0x1.11142f081f8dbp-3},
++    {0x1.745d1745de7bap-1, 0x1.1b3e71ec75d9p-3},
++    {0x1.702e05c0c18e3p-1, 0x1.254b4d35d0f5fp-3},
++    {0x1.6c16c16c06c9bp-1, 0x1.2f3b691c8102p-3},
++    {0x1.681681681a1f6p-1, 0x1.390f684497c9p-3},
++    {0x1.642c8590aa5efp-1, 0x1.42c7e7fe5304ep-3},
++    {0x1.605816057fe92p-1, 0x1.4c65807e96e6bp-3},
++    {0x1.5c9882b922e81p-1, 0x1.55e8c518d513p-3},
++    {0x1.58ed230825723p-1, 0x1.5f5244722cd0fp-3},
++    {0x1.555555555be48p-1, -0x1.ffbfc2bbe9af4p-4},
++    {0x1.51d07eae25fe5p-1, -0x1.ed50a4a23c997p-4},
++    {0x1.4e5e0a72ea8cap-1, -0x1.db11ed764c03p-4},
++    {0x1.4afd6a051e80fp-1, -0x1.c902a19e1cbfdp-4},
++    {0x1.47ae147ad26e5p-1, -0x1.b721cd16c4e1cp-4},
++    {0x1.446f8656250cap-1, -0x1.a56e8325c6c5p-4},
++    {0x1.4141414137fcep-1, -0x1.93e7de0f90978p-4},
++    {0x1.3e22cbce5a6b7p-1, -0x1.828cfed2f2cafp-4},
++    {0x1.3b13b13b04947p-1, -0x1.715d0ce3125d3p-4},
++    {0x1.3813813803a55p-1, -0x1.605735ee3df92p-4},
++    {0x1.3521cfb2b1096p-1, -0x1.4f7aad9b97441p-4},
++    {0x1.323e34a2baef3p-1, -0x1.3ec6ad5440f5ap-4},
++    {0x1.2f684bda0a126p-1, -0x1.2e3a740b43dffp-4},
++    {0x1.2c9fb4d8060d5p-1, -0x1.1dd5460c3fb8bp-4},
++    {0x1.29e4129e3187dp-1, -0x1.0d966cc5f2b5p-4},
++    {0x1.27350b881d871p-1, -0x1.fafa6d3a047d3p-5},
++    {0x1.249249249e9cfp-1, -0x1.db11ed7700a68p-5},
++    {0x1.21fb781227951p-1, -0x1.bb7209d242ce5p-5},
++    {0x1.1f7047dc1c36bp-1, -0x1.9c197abf7fb7ap-5},
++    {0x1.1cf06ada1ee29p-1, -0x1.7d070145824fep-5},
++    {0x1.1a7b96119974p-1, -0x1.5e3966b7356cbp-5},
++    {0x1.181181181a457p-1, -0x1.3faf7c669fbfp-5},
++    {0x1.15b1e5f74ca8fp-1, -0x1.21681b5c42118p-5},
++    {0x1.135c81135efedp-1, -0x1.0362241e83be8p-5},
++    {0x1.1111111104099p-1, -0x1.cb38fccc387a4p-6},
++    {0x1.0ecf56be75b6ep-1, -0x1.902c31d763f47p-6},
++    {0x1.0c9714fbdd2a2p-1, -0x1.559bd2420786bp-6},
++    {0x1.0a6810a68f2a2p-1, -0x1.1b85d605c7d78p-6},
++    {0x1.084210841501dp-1, -0x1.c3d08374fd2ep-7},
++    {0x1.0624dd2f253ep-1, -0x1.51824c77c8587p-7},
++    {0x1.04104104183eep-1, -0x1.c03a80b1c8a49p-8},
++    {0x1.0204081017ac2p-1, -0x1.be76bd7050239p-9},
++    {0x1p-1, 0x0p+0},
++}};
++inline constexpr std::array<std::array<double, 2>, 65> kLog2Table = {{
++    {0x1p+0, 0x0p+0},
++    {0x1.f81f81f8271f1p-1, 0x1.6e79685ac8265p-6},
++    {0x1.f07c1f07d1862p-1, 0x1.6bad37577cdd3p-5},
++    {0x1.e9131abf02f18p-1, 0x1.0eb389fa90e92p-4},
++    {0x1.e1e1e1e1ea60dp-1, 0x1.663f6fac29027p-4},
++    {0x1.dae6076b9258dp-1, 0x1.bc84240b2284bp-4},
++    {0x1.d41d41d412575p-1, 0x1.08c588cdec84ap-3},
++    {0x1.cd8568902a484p-1, 0x1.32ae9e27ed85bp-3},
++    {0x1.c71c71c70f96ep-1, 0x1.5c01a3a010dd7p-3},
++    {0x1.c0e070382101dp-1, 0x1.84c2bd02cfa24p-3},
++    {0x1.bacf914c254afp-1, 0x1.acf5e2db0e9dep-3},
++    {0x1.b4e81b4e7482ep-1, 0x1.d49ee4c37ed36p-3},
++    {0x1.af286bca1e09fp-1, 0x1.fbc16b9011514p-3},
++    {0x1.a98ef606a9dbfp-1, 0x1.11307dad24218p-2},
++    {0x1.a41a41a41297dp-1, 0x1.24407ab0fb668p-2},
++    {0x1.9ec8e95105ecap-1, 0x1.37124cea434fcp-2},
++    {0x1.999999998b16fp-1, 0x1.49a784bd060e8p-2},
++    {0x1.948b0fcd65c4ap-1, 0x1.5c01a39fddb95p-2},
++    {0x1.8f9c18f9c4c0fp-1, 0x1.6e221cd9c5005p-2},
++    {0x1.8acb90f6c0b26p-1, 0x1.800a56315c472p-2},
++    {0x1.861861860d371p-1, 0x1.91bba8921bb9cp-2},
++    {0x1.81818181771e6p-1, 0x1.a33760a81dd34p-2},
++    {0x1.7d05f417dd809p-1, 0x1.b47ebf7355417p-2},
++    {0x1.78a4c81793167p-1, 0x1.c592fad2733c7p-2},
++    {0x1.745d1745df36fp-1, 0x1.d6753e02f8097p-2},
++    {0x1.702e05c0a9328p-1, 0x1.e726aa1eb10edp-2},
++    {0x1.6c16c16c19bf9p-1, 0x1.f7a8568ca4484p-2},
++    {0x1.68168168170b4p-1, 0x1.03fda8b9787d3p-1},
++    {0x1.642c8590c06b4p-1, 0x1.0c10500d45f16p-1},
++    {0x1.6058160586486p-1, 0x1.140c9faa140b1p-1},
++    {0x1.5c9882b93331fp-1, 0x1.1bf311e95865bp-1},
++    {0x1.58ed23081846ap-1, 0x1.23c41d426caa7p-1},
++    {0x1.55555555565b2p-1, -0x1.a8ff97181512fp-2},
++    {0x1.51d07eae25f1ep-1, -0x1.99b072a9429c1p-2},
++    {0x1.4e5e0a72eb123p-1, -0x1.8a8980abe49adp-2},
++    {0x1.4afd6a052aff3p-1, -0x1.7b89f02cee5ecp-2},
++    {0x1.47ae147ae2fd2p-1, -0x1.6cb0f6866442dp-2},
++    {0x1.446f865628c84p-1, -0x1.5dfdcf1ed4d52p-2},
++    {0x1.414141413acbep-1, -0x1.4f6fbb2ccea65p-2},
++    {0x1.3e22cbce4861ep-1, -0x1.4106017c34a9bp-2},
++    {0x1.3b13b13b1ac72p-1, -0x1.32bfee37301f7p-2},
++    {0x1.381381380a51ep-1, -0x1.249cd2b1115bep-2},
++    {0x1.3521cfb2c1f3ap-1, -0x1.169c053670ce7p-2},
++    {0x1.323e34a2bfc5p-1, -0x1.08bce0d9a6a96p-2},
++    {0x1.2f684bda0ad76p-1, -0x1.f5fd8a9014cc3p-3},
++    {0x1.2c9fb4d803821p-1, -0x1.dac22d3daded7p-3},
++    {0x1.29e4129e3a3efp-1, -0x1.bfc67a7fbaaf8p-3},
++    {0x1.27350b88209acp-1, -0x1.a5094b55602c6p-3},
++    {0x1.249249249dbc3p-1, -0x1.8a8980ac6f736p-3},
++    {0x1.21fb781227c5ap-1, -0x1.7046031ccc0b5p-3},
++    {0x1.1f7047dc01f7dp-1, -0x1.563dc29f565bbp-3},
++    {0x1.1cf06ada36398p-1, -0x1.3c6fb65160ac7p-3},
++    {0x1.1a7b9611b19bcp-1, -0x1.22dadc2b1aabfp-3},
++    {0x1.181181180a9e7p-1, -0x1.097e38ce17c11p-3},
++    {0x1.15b1e5f74bdc8p-1, -0x1.e0b1ae8ea3d3ap-4},
++    {0x1.135c811359e8p-1, -0x1.aed391ab2eb45p-4},
++    {0x1.111111110e212p-1, -0x1.7d60496cbc247p-4},
++    {0x1.0ecf56be648dap-1, -0x1.4c560fe618ce8p-4},
++    {0x1.0c9714fbbf1a4p-1, -0x1.1bb32a5ec5767p-4},
++    {0x1.0a6810a681e3ap-1, -0x1.d6ebd1f224645p-5},
++    {0x1.0842108426a0dp-1, -0x1.77394c9e8fd24p-5},
++    {0x1.0624dd2f26f2dp-1, -0x1.184b8e4e82535p-5},
++    {0x1.0410410417bc2p-1, -0x1.743ee8649b454p-6},
++    {0x1.020408102648p-1, -0x1.72c7ba2547e55p-7},
++    {0x1p-1, 0x0p+0},
++}};
++
++}  // namespace lds_apple
++
++#endif  // THIRD_PARTY_SKIA_SRC_OPTS_LDS_A64_LIBM_LDS_APPLE_LIBM_TABLES_H_

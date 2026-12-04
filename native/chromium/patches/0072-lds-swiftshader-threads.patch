@@ -1,0 +1,122 @@
+LDS-Features: swiftshader_threads
+--- a/gpu/config/lds_swiftshader.h
++++ b/gpu/config/lds_swiftshader.h
+@@ -24,6 +24,11 @@
+ // The GPU process sets the variables while still single-threaded and unsets those the switch
+ // does not name, so no value from the browser's own environment reaches SwiftShader.
+ //
++// --lds-swiftshader-threads=<1..16> (patch 0072), exported as LDS_SWIFTSHADER_THREADS: the worker
++// threads SwiftShader renders and computes on (its stock count is this host's logical CPUs, at most
++// 16), the device's own count, so how WebGL and WebGPU work spreads across workgroups does not show
++// this host's cores beside the device's navigator.hardwareConcurrency.
++//
+ // --lds-angle-shader-output=<language>:<vendor> (patch 0026), exported the same way as
+ // LDS_ANGLE_SHADER_OUTPUT: a WebGL shader's getTranslatedShaderSource (WEBGL_debug_shaders) is
+ // what Chrome's ANGLE backend of the device class returns, translated once more from the shader's
+@@ -103,6 +108,21 @@
+   return filters <= 1;
+ }
+ 
++// --lds-swiftshader-threads: a whole number 1..16 without a leading zero; nullopt otherwise.
++inline std::optional<int> LdsSwiftShaderThreads(std::string_view value) {
++  if (value.empty() || value.size() > 2 || value[0] == '0') {
++    return std::nullopt;
++  }
++  int n = 0;
++  for (char c : value) {
++    if (c < '0' || c > '9') {
++      return std::nullopt;
++    }
++    n = n * 10 + (c - '0');
++  }
++  return n <= 16 ? std::optional<int>(n) : std::nullopt;
++}
++
+ // --lds-angle-shader-output: "<language>:<vendor>", both from the lists above.
+ inline bool LdsShaderOutputValid(std::string_view value) {
+   const size_t colon = value.find(':');
+@@ -158,6 +178,13 @@
+   } else {
+     env->UnSetVar("LDS_SWIFTSHADER_RENDER");
+   }
++  const std::string threads =
++      base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII("lds-swiftshader-threads");
++  if (LdsSwiftShaderThreads(threads)) {
++    env->SetVar("LDS_SWIFTSHADER_THREADS", threads);
++  } else {
++    env->UnSetVar("LDS_SWIFTSHADER_THREADS");
++  }
+ }
+ 
+ }  // namespace gpu
+--- a/content/app/lds_switches_c.inc
++++ b/content/app/lds_switches_c.inc
+@@ -11,6 +11,7 @@
+ #include "media/capture/video/lds_file_cameras.h"  // patch 0065
+ #include "media/audio/lds_audio_devices.h"  // patch 0066
+ #include "content/common/lds_cpu_throttling.h"  // patch 0070
++#include "gpu/config/lds_swiftshader.h"  // patch 0072
+ #include "content/browser/speech/lds_speech.h"  // patch 0047
+ #include "content/browser/webauth/lds_webauthn.h"  // patch 0048
+ #include "media/base/lds_media.h"  // patch 0049
+@@ -282,6 +283,11 @@
+      .problem = [](std::string_view v) -> const char* {
+        return v.empty() ? "empty" : nullptr;
+      }},
++    // patch 0072 (swiftshader_threads): SwiftShader's worker threads, the device's count
++    {.name = "lds-swiftshader-threads",
++     .problem = [](std::string_view v) -> const char* {
++       return gpu::LdsSwiftShaderThreads(v) ? nullptr : "not a whole number 1..16";
++     }},
+     // patch 0071 (raster_vendor): a CPU vendor's x86 reciprocal estimates in Skia's raster pipeline
+     // and Opus's encoder (third_party/lds_x86_estimates)
+     {.name = "lds-raster-vendor",
+--- a/third_party/swiftshader/src/System/SwiftConfig.cpp
++++ b/third_party/swiftshader/src/System/SwiftConfig.cpp
+@@ -20,6 +20,7 @@
+ #include "marl/scheduler.h"
+ 
+ #include <algorithm>
++#include <cstdlib>
+ 
+ namespace {
+ 
+@@ -92,6 +93,16 @@
+ 
+ 	// Processor flags.
+ 	config.threadCount = ini.getInteger<uint32_t>("Processor", "ThreadCount", 0);
++	// Local Device Studio (patch 0072): LDS_SWIFTSHADER_THREADS, which the GPU process sets from
++	// --lds-swiftshader-threads (gpu/config/lds_swiftshader.h): the device's count of worker threads.
++	if(const char *lds = std::getenv("LDS_SWIFTSHADER_THREADS"))
++	{
++		const unsigned long n = std::strtoul(lds, nullptr, 10);
++		if(n >= 1 && n <= 16)
++		{
++			config.threadCount = static_cast<uint32_t>(n);
++		}
++	}
+ 	config.affinityMask = ini.getInteger<uint64_t>("Processor", "AffinityMask", 0xFFFFFFFFFFFFFFFFu);
+ 	if(config.affinityMask == 0)
+ 	{
+--- a/lds/g_unittest.cc
++++ b/lds/g_unittest.cc
+@@ -115,6 +115,19 @@
+   }
+ }
+ 
++// Patch 0072: --lds-swiftshader-threads, checked at startup as the GPU process reads it.
++TEST(LdsChainGTest, SwiftShaderThreadsRow) {
++  for (const char* good : {"1", "4", "8", "16"}) {
++    EXPECT_TRUE(gpu::LdsSwiftShaderThreads(good)) << good;
++    EXPECT_EQ(lds::LdsSwitchProblem("lds-swiftshader-threads", good), nullptr) << good;
++  }
++  EXPECT_EQ(gpu::LdsSwiftShaderThreads("12"), 12);
++  for (const char* bad : {"", "0", "17", "08", "-1", "4 ", "x", "100"}) {
++    EXPECT_FALSE(gpu::LdsSwiftShaderThreads(bad)) << bad;
++    EXPECT_STREQ(lds::LdsSwitchProblem("lds-swiftshader-threads", bad), "not a whole number 1..16") << bad;
++  }
++}
++
+ // Patch 0028: --lds-webgpu-software and --lds-webgpu-caps, checked at startup as the renderer and
+ // the GPU process read them; LDS_DAWN_LIMITS as Dawn gets the limits (gpu/config/lds_webgpu.h).
+ TEST(LdsChainGTest, WebGPUCaps) {

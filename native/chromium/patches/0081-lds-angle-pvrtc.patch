@@ -1,0 +1,703 @@
+LDS-Features: angle_pvrtc
+--- /dev/null
++++ b/third_party/angle/src/image_util/LoadPVRTC_unittest.cpp
+@@ -0,0 +1,219 @@
++//
++// Copyright 2026 Local Device Studio.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++//
++// LoadPVRTC_unittest.cpp: Local Device Studio (patch 0081). The PVRTC1 decoder against values
++// worked out by hand from the Khronos Data Format Specification's PVRTC section.
++
++#include <gtest/gtest.h>
++#include <array>
++#include <vector>
++#include "image_util/loadimage.h"
++
++namespace
++{
++using Rgba = std::array<int, 4>;
++
++// One 64-bit word, little-endian: modulation data, then colour data (B in 31..16, A, M in bit 0).
++void PutWord(std::vector<uint8_t> &data, size_t index, uint32_t modulation, uint32_t color)
++{
++    for (int i = 0; i < 4; ++i)
++    {
++        data[index * 8 + i]     = static_cast<uint8_t>(modulation >> (8 * i));
++        data[index * 8 + 4 + i] = static_cast<uint8_t>(color >> (8 * i));
++    }
++}
++
++std::vector<uint8_t> Decode(const std::vector<uint8_t> &data,
++                            size_t width,
++                            size_t height,
++                            bool twoBpp,
++                            bool alpha)
++{
++    std::vector<uint8_t> out(width * height * 4, 0xAB);
++    angle::LoadPVRTC1ToRGBA8Impl(width, height, 1, twoBpp, alpha, data.data(), data.size(),
++                                 out.data(), width * 4, width * height * 4);
++    return out;
++}
++
++Rgba At(const std::vector<uint8_t> &out, size_t width, size_t x, size_t y)
++{
++    const uint8_t *p = &out[(y * width + x) * 4];
++    return {p[0], p[1], p[2], p[3]};
++}
++
++// A: opaque RGB 554 red 31 -> (255, 0, 0, 255); B: opaque RGB 555 green 31, blue 16 ->
++// (0, 255, 132, 255) (5 to 8 bits: c << 3 | c >> 2).
++constexpr uint32_t kRedGreen = 0x83F0FC00;
++// Blends (A * (8 - w) + B * w) / 8 of those two colours for weights 0..8.
++constexpr Rgba kBlend[9] = {{255, 0, 0, 255},    {223, 31, 16, 255},  {191, 63, 33, 255},
++                            {159, 95, 49, 255},  {127, 127, 66, 255}, {95, 159, 82, 255},
++                            {63, 191, 99, 255},  {31, 223, 115, 255}, {0, 255, 132, 255}};
++
++// 4bpp, standard modulation: 2 bits a texel in raster order give weights 0, 3, 5, 8.
++TEST(LoadPVRTC, StandardModulation4bpp)
++{
++    std::vector<uint8_t> data(4 * 8);
++    for (size_t i = 0; i < 4; ++i)
++    {
++        PutWord(data, i, 0xE4E4E4E4, kRedGreen);  // each row of a word: bits 0, 1, 2, 3
++    }
++    const std::vector<uint8_t> out = Decode(data, 8, 8, false, true);
++    for (size_t y = 0; y < 8; ++y)
++    {
++        EXPECT_EQ(At(out, 8, 0, y), kBlend[0]);
++        EXPECT_EQ(At(out, 8, 1, y), kBlend[3]);
++        EXPECT_EQ(At(out, 8, 6, y), kBlend[5]);
++        EXPECT_EQ(At(out, 8, 7, y), kBlend[8]);
++    }
++}
++
++// 4bpp, punch-through (M = 1) with translucent colours. A: ARGB 3443 alpha 4, red 15, green 8,
++// blue 5 -> (255, 140, 181, 136); B: ARGB 3444 alpha 2, red 0, green 15, blue 1 -> (0, 255, 16,
++// 68). Bits 01 and 10 both weigh 4: (127, 197, 98, 102), 10 with alpha 0. The RGB format is
++// opaque.
++TEST(LoadPVRTC, PunchThrough4bpp)
++{
++    std::vector<uint8_t> data(4 * 8);
++    for (size_t i = 0; i < 4; ++i)
++    {
++        PutWord(data, i, 0xE4E4E4E4, 0x20F14F8B);
++    }
++    const std::vector<uint8_t> rgba = Decode(data, 8, 8, false, true);
++    EXPECT_EQ(At(rgba, 8, 0, 3), (Rgba{255, 140, 181, 136}));
++    EXPECT_EQ(At(rgba, 8, 1, 3), (Rgba{127, 197, 98, 102}));
++    EXPECT_EQ(At(rgba, 8, 2, 3), (Rgba{127, 197, 98, 0}));
++    EXPECT_EQ(At(rgba, 8, 3, 3), (Rgba{0, 255, 16, 68}));
++    const std::vector<uint8_t> rgb = Decode(data, 8, 8, false, false);
++    EXPECT_EQ(At(rgb, 8, 2, 3), (Rgba{127, 197, 98, 255}));
++    EXPECT_EQ(At(rgb, 8, 3, 3), (Rgba{0, 255, 16, 255}));
++}
++
++// Reflected Morton order and the bilinear upscale: a 16x16 4bpp image whose word (X, Y) has
++// colour A red 8X, green 8Y (5 bits) and modulation 0. Its centre texel (4X + 2, 4Y + 2) is that
++// colour (8 bits: 66X, 66Y); halfway to the next word the mean (5.4 fixed point C = 64 -> 64 / 2 +
++// 64 / 64 = 33); at the edge the samples wrap to the image's other side (C = 192 -> 99).
++TEST(LoadPVRTC, MortonOrderAndUpscale4bpp)
++{
++    std::vector<uint8_t> data(16 * 8);
++    for (uint32_t y = 0; y < 4; ++y)
++    {
++        for (uint32_t x = 0; x < 4; ++x)
++        {
++            // y's bits in the even positions of the index, x's in the odd ones
++            const size_t index = (y & 1) | (x & 1) << 1 | (y & 2) << 1 | (x & 2) << 2;
++            PutWord(data, index, 0, 0x8000 | (8 * x) << 10 | (8 * y) << 5);
++        }
++    }
++    const std::vector<uint8_t> out = Decode(data, 16, 16, false, true);
++    for (int y = 0; y < 4; ++y)
++    {
++        for (int x = 0; x < 4; ++x)
++        {
++            EXPECT_EQ(At(out, 16, 4 * x + 2, 4 * y + 2), (Rgba{66 * x, 66 * y, 0, 255}));
++        }
++    }
++    EXPECT_EQ(At(out, 16, 4, 2), (Rgba{33, 0, 0, 255}));
++    EXPECT_EQ(At(out, 16, 0, 2), (Rgba{99, 0, 0, 255}));
++    EXPECT_EQ(At(out, 16, 0, 0), (Rgba{99, 99, 0, 255}));
++}
++
++// 2bpp words cover 8x4 texels, so a square image has twice as many rows of words as columns:
++// a 32x32 image is 4x8 words, y's third bit on top of the interleaved pairs.
++TEST(LoadPVRTC, MortonOrderNonSquareGrid2bpp)
++{
++    std::vector<uint8_t> data(32 * 8);
++    for (uint32_t y = 0; y < 8; ++y)
++    {
++        for (uint32_t x = 0; x < 4; ++x)
++        {
++            const size_t index = (y & 1) | (x & 1) << 1 | (y & 2) << 1 | (x & 2) << 2 | (y & 4) << 2;
++            PutWord(data, index, 0, 0x8000 | (8 * x) << 10 | (4 * y) << 5);
++        }
++    }
++    const std::vector<uint8_t> out = Decode(data, 32, 32, true, true);
++    for (int y = 0; y < 8; ++y)
++    {
++        for (int x = 0; x < 4; ++x)
++        {
++            const int g = 4 * y << 3 | 4 * y >> 2;
++            EXPECT_EQ(At(out, 32, 8 * x + 4, 4 * y + 2), (Rgba{66 * x, g, 0, 255}));
++        }
++    }
++}
++
++// 2bpp with M = 0: 1 bit a texel, image A or B.
++TEST(LoadPVRTC, DirectModulation2bpp)
++{
++    std::vector<uint8_t> data(8 * 8);
++    for (size_t i = 0; i < 8; ++i)
++    {
++        PutWord(data, i, 0xAAAAAAAA, kRedGreen);
++    }
++    const std::vector<uint8_t> out = Decode(data, 16, 16, true, true);
++    EXPECT_EQ(At(out, 16, 4, 5), kBlend[0]);
++    EXPECT_EQ(At(out, 16, 5, 5), kBlend[8]);
++}
++
++// 2bpp with M = 1, bit 0 clear: the checkerboard's stored texels, the others the rounded mean of
++// their four neighbours, across words. (0, 0) has one bit (bit 1): 1 -> weight 8; (2, 0) = 1 -> 3;
++// (1, 1) = 2 -> 5; all others 0. (1, 0): (8 + 3 + 5 + 0 + 2) / 4 = 4; (3, 0): 5 / 4 = 1; (7, 0)
++// with the next word's (0, 0): 10 / 4 = 2; (0, 1) with the previous word's (7, 1): 15 / 4 = 3.
++TEST(LoadPVRTC, InterpolatedModulation2bpp)
++{
++    std::vector<uint8_t> data(8 * 8);
++    for (size_t i = 0; i < 8; ++i)
++    {
++        PutWord(data, i, 0x206, kRedGreen | 1);
++    }
++    const std::vector<uint8_t> out = Decode(data, 16, 16, true, true);
++    EXPECT_EQ(At(out, 16, 0, 0), kBlend[8]);
++    EXPECT_EQ(At(out, 16, 2, 0), kBlend[3]);
++    EXPECT_EQ(At(out, 16, 1, 1), kBlend[5]);
++    EXPECT_EQ(At(out, 16, 1, 0), kBlend[4]);
++    EXPECT_EQ(At(out, 16, 3, 0), kBlend[1]);
++    EXPECT_EQ(At(out, 16, 7, 0), kBlend[2]);
++    EXPECT_EQ(At(out, 16, 0, 1), kBlend[3]);
++}
++
++// 2bpp with M = 1, bit 0 set: bit 20 (F) picks vertical (1) or horizontal (0) neighbours, and
++// (4, 2) has one bit (bit 21). (0, 0) = 1 -> 8, (0, 2) = 1 -> 3, (1, 1) = 3 -> 8, others 0.
++// Vertical: (0, 1) = (8 + 3 + 1) / 2 = 6, (1, 0) with (1, 3) = 9 / 2 = 4, (4, 2) = 0.
++// Horizontal, bit 21 set: (0, 1) with the previous word's (7, 1) = 9 / 2 = 4, (4, 2) = 8.
++TEST(LoadPVRTC, DirectionalModulation2bpp)
++{
++    const uint32_t common = 0x1 | 0x2 | 0x1 << 16 | 0x3 << 8;
++    std::vector<uint8_t> data(8 * 8);
++    for (size_t i = 0; i < 8; ++i)
++    {
++        PutWord(data, i, common | 1u << 20, kRedGreen | 1);
++    }
++    std::vector<uint8_t> out = Decode(data, 16, 16, true, true);
++    EXPECT_EQ(At(out, 16, 0, 1), kBlend[6]);
++    EXPECT_EQ(At(out, 16, 1, 0), kBlend[4]);
++    EXPECT_EQ(At(out, 16, 4, 2), kBlend[0]);
++    for (size_t i = 0; i < 8; ++i)
++    {
++        PutWord(data, i, common | 1u << 21, kRedGreen | 1);
++    }
++    out = Decode(data, 16, 16, true, true);
++    EXPECT_EQ(At(out, 16, 0, 1), kBlend[4]);
++    EXPECT_EQ(At(out, 16, 4, 2), kBlend[8]);
++}
++
++// A mip level of one word takes all its colour samples from it; the padding words are not read.
++TEST(LoadPVRTC, SingleWordLevel)
++{
++    std::vector<uint8_t> data(4 * 8);
++    PutWord(data, 0, 0, kRedGreen);
++    for (size_t i = 1; i < 4; ++i)
++    {
++        PutWord(data, i, 0, 0x801F801F);  // blue
++    }
++    const std::vector<uint8_t> out = Decode(data, 4, 4, false, true);
++    EXPECT_EQ(At(out, 4, 0, 0), kBlend[0]);
++    EXPECT_EQ(At(out, 4, 3, 3), kBlend[0]);
++}
++
++}  // namespace
+--- a/third_party/angle/src/image_util/loadimage.h
++++ b/third_party/angle/src/image_util/loadimage.h
+@@ -1208,6 +1208,35 @@
+                                 size_t outputRowPitch,
+                                 size_t outputDepthPitch);
+ 
++// Local Device Studio (patch 0081): PVRTC1, whole images (no partial updates), decoded to RGBA8
++// (loadimage_pvrtc.cpp); the RGB formats' alpha is 255.
++void LoadPVRTC1ToRGBA8Impl(size_t width,
++                           size_t height,
++                           size_t depth,
++                           bool twoBpp,
++                           bool alpha,
++                           const uint8_t *input,
++                           size_t inputDepthPitch,
++                           uint8_t *output,
++                           size_t outputRowPitch,
++                           size_t outputDepthPitch);
++
++template <uint32_t bpp, bool alpha>
++inline void LoadPVRTC1ToRGBA8(const ImageLoadContext &context,
++                              size_t width,
++                              size_t height,
++                              size_t depth,
++                              const uint8_t *input,
++                              size_t inputRowPitch,
++                              size_t inputDepthPitch,
++                              uint8_t *output,
++                              size_t outputRowPitch,
++                              size_t outputDepthPitch)
++{
++    LoadPVRTC1ToRGBA8Impl(width, height, depth, bpp == 2, alpha, input, inputDepthPitch, output,
++                          outputRowPitch, outputDepthPitch);
++}
++
+ }  // namespace angle
+ 
+ #include "loadimage.inc"
+--- /dev/null
++++ b/third_party/angle/src/image_util/loadimage_pvrtc.cpp
+@@ -0,0 +1,233 @@
++//
++// Copyright 2026 Local Device Studio.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++//
++
++// loadimage_pvrtc.cpp: Local Device Studio (patch 0081). Decodes PVRTC1
++// (GL_IMG_texture_compression_pvrtc) to RGBA8, for a Vulkan device without the format, as the
++// Khronos Data Format Specification's "PVRTC Compressed Texture Image Formats" describes it
++// (derived from Imagination's PVRTC Texture Compression User Guide).
++
++#ifdef UNSAFE_BUFFERS_BUILD
++#    pragma allow_unsafe_buffers
++#endif
++
++#include "image_util/loadimage.h"
++
++#include <algorithm>
++#include <array>
++#include <vector>
++
++namespace angle
++{
++namespace
++{
++
++// A low-resolution image's colour: 5-bit red, green and blue, 4-bit alpha.
++using Color = std::array<int, 4>;
++
++int Expand3(uint32_t v)  // C2C1C0 -> C2C1C0C2C1
++{
++    return static_cast<int>((v << 2) | (v >> 1));
++}
++
++int Expand4(uint32_t v)  // C3C2C1C0 -> C3C2C1C0C3
++{
++    return static_cast<int>((v << 1) | (v >> 3));
++}
++
++// Colour B is bits 31..16 of a word's colour data, colour A bits 15..1 (bit 0 is the modulation
++// flag M); bit 15 of each half is its opacity flag.
++Color UnpackColor(uint32_t half, bool colorB)
++{
++    if (half & 0x8000)  // opaque: RGB 555 (B) or 554 (A)
++    {
++        return {static_cast<int>((half >> 10) & 0x1F), static_cast<int>((half >> 5) & 0x1F),
++                colorB ? static_cast<int>(half & 0x1F) : Expand4((half >> 1) & 0xF), 0xF};
++    }
++    // translucent: ARGB 3444 (B) or 3443 (A); the 3-bit alpha is padded with a zero
++    return {Expand4((half >> 8) & 0xF), Expand4((half >> 4) & 0xF),
++            colorB ? Expand4(half & 0xF) : Expand3((half >> 1) & 0x7),
++            static_cast<int>(((half >> 12) & 0x7) << 1)};
++}
++
++uint32_t ReadLE32(const uint8_t *p)
++{
++    return p[0] | (p[1] << 8) | (p[2] << 16) | (static_cast<uint32_t>(p[3]) << 24);
++}
++
++// The word (x, y) of a grid of width x height words is at this index: reflected Morton order,
++// the bits of x and y interleaved with y's lower, the larger dimension's remaining bits on top.
++size_t ReflectedMortonOffset(uint32_t x, uint32_t y, uint32_t width, uint32_t height)
++{
++    const uint32_t minDim = std::min(width, height);
++    size_t offset         = 0;
++    uint32_t shift        = 0;
++    for (uint32_t mask = 1; mask < minDim; mask <<= 1, ++shift)
++    {
++        offset |= static_cast<size_t>((y & mask) | ((x & mask) << 1)) << shift;
++    }
++    return offset | (static_cast<size_t>((x | y) >> shift) << (2 * shift));
++}
++
++struct Word
++{
++    Color a, b;
++    uint32_t modulation;
++    bool modulationFlag;  // M: punch-through (4bpp), interpolated modulation (2bpp)
++};
++
++constexpr uint8_t kPunchThrough   = 0x80;  // a weight's flag: alpha 0
++constexpr uint8_t kInterpolated   = 0xFF;  // a 2bpp texel without stored modulation
++constexpr uint8_t kWeights[4]     = {0, 3, 5, 8};
++constexpr uint8_t kPunchWeights[4] = {0, 4, 4 | kPunchThrough, 8};
++}  // anonymous namespace
++
++void LoadPVRTC1ToRGBA8Impl(size_t width,
++                           size_t height,
++                           size_t depth,
++                           bool twoBpp,
++                           bool alpha,
++                           const uint8_t *input,
++                           size_t inputDepthPitch,
++                           uint8_t *output,
++                           size_t outputRowPitch,
++                           size_t outputDepthPitch)
++{
++    if (width == 0 || height == 0)
++    {
++        return;
++    }
++    const uint32_t bw = twoBpp ? 8 : 4;
++    const uint32_t bh = 4;
++    // The image's own words: colour samples and modulation wrap at them (a mip level of one word
++    // takes all its samples from it, as modern decoders do); the data holds at least 2x2 words.
++    const uint32_t lw   = static_cast<uint32_t>((width + bw - 1) / bw);
++    const uint32_t lh   = static_cast<uint32_t>((height + bh - 1) / bh);
++    const uint32_t sw   = std::max(lw, 2u);
++    const uint32_t sh   = std::max(lh, 2u);
++    const uint32_t pw   = lw * bw;
++    const uint32_t ph   = lh * bh;
++    const int fraction  = twoBpp ? 5 : 4;  // log2(bw * bh): the interpolation's fraction bits
++    std::vector<Word> words(static_cast<size_t>(lw) * lh);
++    std::vector<uint8_t> weights(static_cast<size_t>(pw) * ph);
++
++    for (size_t z = 0; z < depth; ++z)
++    {
++        const uint8_t *src = input + z * inputDepthPitch;
++        for (uint32_t wy = 0; wy < lh; ++wy)
++        {
++            for (uint32_t wx = 0; wx < lw; ++wx)
++            {
++                // inside the sw x sh words for power-of-two dimensions, which validation requires
++                const size_t offset = ReflectedMortonOffset(wx, wy, sw, sh);
++                const bool inside   = offset < static_cast<size_t>(sw) * sh;
++                const uint32_t modulation = inside ? ReadLE32(src + offset * 8) : 0;
++                const uint32_t color      = inside ? ReadLE32(src + offset * 8 + 4) : 0;
++                Word &w                   = words[wy * lw + wx];
++                w = {UnpackColor(color & 0xFFFF, false), UnpackColor(color >> 16, true), modulation,
++                     (color & 1) != 0};
++                for (uint32_t py = 0; py < bh; ++py)
++                {
++                    for (uint32_t px = 0; px < bw; ++px)
++                    {
++                        uint8_t &weight = weights[(wy * bh + py) * pw + wx * bw + px];
++                        if (!twoBpp)  // 2 bits a texel in raster order
++                        {
++                            const uint32_t bits = (modulation >> (2 * (py * 4 + px))) & 3;
++                            weight = w.modulationFlag ? kPunchWeights[bits] : kWeights[bits];
++                        }
++                        else if (!w.modulationFlag)  // 1 bit a texel: image A or B
++                        {
++                            weight = ((modulation >> (py * 8 + px)) & 1) ? 8 : 0;
++                        }
++                        else if (((px + py) & 1) != 0)
++                        {
++                            weight = kInterpolated;
++                        }
++                        else  // the checkerboard's stored texels, 2 bits each in raster order
++                        {
++                            const uint32_t i = (py * 8 + px) / 2;
++                            uint32_t bits    = (modulation >> (2 * i)) & 3;
++                            // (0, 0) has 1 bit (bit 0 selects HV or H/V), and so has (4, 2) when
++                            // bit 0 is set (bit 20 is F): the bit counts twice
++                            if (i == 0 || (i == 10 && (modulation & 1)))
++                            {
++                                bits = (bits & 2) ? 3 : 0;
++                            }
++                            weight = kWeights[bits];
++                        }
++                    }
++                }
++            }
++        }
++
++        if (twoBpp)  // texels without stored modulation: the rounded mean of neighbours' weights
++        {
++            auto at = [&](uint32_t x, uint32_t y) {
++                return static_cast<int>(weights[(y % ph) * pw + x % pw]);
++            };
++            for (uint32_t y = 0; y < ph; ++y)
++            {
++                for (uint32_t x = 0; x < pw; ++x)
++                {
++                    uint8_t &weight = weights[y * pw + x];
++                    if (weight != kInterpolated)
++                    {
++                        continue;
++                    }
++                    const uint32_t modulation = words[(y / bh) * lw + x / bw].modulation;
++                    const int h = at(x + pw - 1, y) + at(x + 1, y);
++                    const int v = at(x, y + ph - 1) + at(x, y + 1);
++                    weight      = static_cast<uint8_t>(!(modulation & 1)         ? (h + v + 2) / 4
++                                                       : (modulation >> 20) & 1 ? (v + 1) / 2
++                                                                                 : (h + 1) / 2);
++                }
++            }
++        }
++
++        // Images A and B: each word's colours sit on texel (bw / 2, bh / 2) of its area and are
++        // interpolated bilinearly between the four nearest words, wrapping at the edges.
++        for (uint32_t y = 0; y < height; ++y)
++        {
++            const uint32_t fy = y + ph - bh / 2;  // y - bh / 2, kept positive
++            const uint32_t yr = fy % bh;
++            const uint32_t y0 = (fy / bh) % lh, y1 = (y0 + 1) % lh;
++            uint8_t *row      = output + z * outputDepthPitch + y * outputRowPitch;
++            for (uint32_t x = 0; x < width; ++x)
++            {
++                const uint32_t fx = x + pw - bw / 2;
++                const uint32_t xr = fx % bw;
++                const uint32_t x0 = (fx / bw) % lw, x1 = (x0 + 1) % lw;
++                const Word &p = words[y0 * lw + x0], &q = words[y0 * lw + x1];
++                const Word &r = words[y1 * lw + x0], &s = words[y1 * lw + x1];
++                const int wp = (bw - xr) * (bh - yr), wq = xr * (bh - yr);
++                const int wr = (bw - xr) * yr, ws = xr * yr;
++                const uint8_t weight = weights[y * pw + x];
++                const int m          = weight & ~kPunchThrough;
++                for (int c = 0; c < 4; ++c)
++                {
++                    const int va = p.a[c] * wp + q.a[c] * wq + r.a[c] * wr + s.a[c] * ws;
++                    const int vb = p.b[c] * wp + q.b[c] * wq + r.b[c] * wr + s.b[c] * ws;
++                    // 5.4 (2bpp: 5.5) fixed point to 8 bits, alpha 4.4 (4.5)
++                    auto to8 = [&](int v) {
++                        return c == 3 ? (v >> (fraction - 4)) + (v >> fraction)
++                                      : (v >> (fraction - 3)) + (v >> (fraction + 2));
++                    };
++                    row[x * 4 + c] = static_cast<uint8_t>((to8(va) * (8 - m) + to8(vb) * m) / 8);
++                }
++                if (!alpha)
++                {
++                    row[x * 4 + 3] = 255;
++                }
++                else if (weight & kPunchThrough)
++                {
++                    row[x * 4 + 3] = 0;
++                }
++            }
++        }
++    }
++}
++
++}  // namespace angle
+--- a/third_party/angle/src/libANGLE/renderer/load_functions_data.json
++++ b/third_party/angle/src/libANGLE/renderer/load_functions_data.json
+@@ -859,6 +859,26 @@
+       "GL_UNSIGNED_INT_2_10_10_10_REV": "LoadToNative<GLuint, 1>"
+     }
+   },
++  "GL_COMPRESSED_RGB_PVRTC_4BPPV1_IMG": {
++    "R8G8B8A8_UNORM": {
++      "GL_UNSIGNED_BYTE": "LoadPVRTC1ToRGBA8<4, false>"
++    }
++  },
++  "GL_COMPRESSED_RGB_PVRTC_2BPPV1_IMG": {
++    "R8G8B8A8_UNORM": {
++      "GL_UNSIGNED_BYTE": "LoadPVRTC1ToRGBA8<2, false>"
++    }
++  },
++  "GL_COMPRESSED_RGBA_PVRTC_4BPPV1_IMG": {
++    "R8G8B8A8_UNORM": {
++      "GL_UNSIGNED_BYTE": "LoadPVRTC1ToRGBA8<4, true>"
++    }
++  },
++  "GL_COMPRESSED_RGBA_PVRTC_2BPPV1_IMG": {
++    "R8G8B8A8_UNORM": {
++      "GL_UNSIGNED_BYTE": "LoadPVRTC1ToRGBA8<2, true>"
++    }
++  },
+   "GL_ETC1_RGB8_OES": {
+     "R8G8B8A8_UNORM": {
+       "GL_UNSIGNED_BYTE": "LoadETC1RGB8ToRGBA8"
+--- a/third_party/angle/src/libANGLE/renderer/load_functions_table_autogen.cpp
++++ b/third_party/angle/src/libANGLE/renderer/load_functions_table_autogen.cpp
+@@ -1923,6 +1923,54 @@
+     }
+ }
+ 
++LoadImageFunctionInfo COMPRESSED_RGB_PVRTC_4BPPV1_IMG_to_R8G8B8A8_UNORM(GLenum type)
++{
++    switch (type)
++    {
++        case GL_UNSIGNED_BYTE:
++            return LoadImageFunctionInfo(LoadPVRTC1ToRGBA8<4, false>, true);
++        default:
++            UNREACHABLE();
++            return LoadImageFunctionInfo(UnreachableLoadFunction, true);
++    }
++}
++
++LoadImageFunctionInfo COMPRESSED_RGB_PVRTC_2BPPV1_IMG_to_R8G8B8A8_UNORM(GLenum type)
++{
++    switch (type)
++    {
++        case GL_UNSIGNED_BYTE:
++            return LoadImageFunctionInfo(LoadPVRTC1ToRGBA8<2, false>, true);
++        default:
++            UNREACHABLE();
++            return LoadImageFunctionInfo(UnreachableLoadFunction, true);
++    }
++}
++
++LoadImageFunctionInfo COMPRESSED_RGBA_PVRTC_4BPPV1_IMG_to_R8G8B8A8_UNORM(GLenum type)
++{
++    switch (type)
++    {
++        case GL_UNSIGNED_BYTE:
++            return LoadImageFunctionInfo(LoadPVRTC1ToRGBA8<4, true>, true);
++        default:
++            UNREACHABLE();
++            return LoadImageFunctionInfo(UnreachableLoadFunction, true);
++    }
++}
++
++LoadImageFunctionInfo COMPRESSED_RGBA_PVRTC_2BPPV1_IMG_to_R8G8B8A8_UNORM(GLenum type)
++{
++    switch (type)
++    {
++        case GL_UNSIGNED_BYTE:
++            return LoadImageFunctionInfo(LoadPVRTC1ToRGBA8<2, true>, true);
++        default:
++            UNREACHABLE();
++            return LoadImageFunctionInfo(UnreachableLoadFunction, true);
++    }
++}
++
+ LoadImageFunctionInfo ETC1_RGB8_OES_to_ETC1_R8G8B8_UNORM_BLOCK(GLenum type)
+ {
+     switch (type)
+@@ -4550,6 +4598,50 @@
+                     return DEPTH_COMPONENT32_OES_to_default;
+             }
+         }
++        case GL_COMPRESSED_RGB_PVRTC_4BPPV1_IMG:
++        {
++            switch (angleFormat)
++            {
++                case FormatID::R8G8B8A8_UNORM:
++                    return COMPRESSED_RGB_PVRTC_4BPPV1_IMG_to_R8G8B8A8_UNORM;
++                default:
++                    break;
++            }
++            break;
++        }
++        case GL_COMPRESSED_RGB_PVRTC_2BPPV1_IMG:
++        {
++            switch (angleFormat)
++            {
++                case FormatID::R8G8B8A8_UNORM:
++                    return COMPRESSED_RGB_PVRTC_2BPPV1_IMG_to_R8G8B8A8_UNORM;
++                default:
++                    break;
++            }
++            break;
++        }
++        case GL_COMPRESSED_RGBA_PVRTC_4BPPV1_IMG:
++        {
++            switch (angleFormat)
++            {
++                case FormatID::R8G8B8A8_UNORM:
++                    return COMPRESSED_RGBA_PVRTC_4BPPV1_IMG_to_R8G8B8A8_UNORM;
++                default:
++                    break;
++            }
++            break;
++        }
++        case GL_COMPRESSED_RGBA_PVRTC_2BPPV1_IMG:
++        {
++            switch (angleFormat)
++            {
++                case FormatID::R8G8B8A8_UNORM:
++                    return COMPRESSED_RGBA_PVRTC_2BPPV1_IMG_to_R8G8B8A8_UNORM;
++                default:
++                    break;
++            }
++            break;
++        }
+         case GL_ETC1_RGB8_OES:
+         {
+             switch (angleFormat)
+--- a/third_party/angle/src/libANGLE/renderer/vulkan/vk_format_utils.cpp
++++ b/third_party/angle/src/libANGLE/renderer/vulkan/vk_format_utils.cpp
+@@ -10,6 +10,7 @@
+ 
+ #include <array>
+ 
++#include "common/system_utils.h"
+ #include "common/unsafe_buffers.h"
+ #include "image_util/loadimage.h"
+ #include "libANGLE/Texture.h"
+@@ -23,6 +24,20 @@
+ {
+ namespace
+ {
++// Local Device Studio (patch 0081): with an Apple GPU identity
++// (LDS_ANGLE_SHADER_OUTPUT "<language>:apple", which the GPU process sets from
++// --lds-angle-shader-output, patch 0026) the four PVRTC1 formats of
++// GL_IMG_texture_compression_pvrtc, which ANGLE's Vulkan backend has no format for, are decoded
++// to RGBA8 on upload (image_util/loadimage_pvrtc.cpp), as ETC is on devices without it.
++bool LdsPvrtcEmulated(const angle::Format &format)
++{
++    static const bool apple = [] {
++        const std::string v = angle::GetEnvironmentVar("LDS_ANGLE_SHADER_OUTPUT");
++        return v.size() > 6 && v.compare(v.size() - 6, 6, ":apple") == 0;
++    }();
++    return apple && gl::IsPVRTC1Format(format.glInternalFormat) && !format.isSRGB;
++}
++
+ void FillTextureFormatCaps(vk::Renderer *renderer,
+                            angle::FormatID formatID,
+                            gl::TextureCaps *outTextureCaps)
+@@ -271,6 +286,17 @@
+ 
+         format.initialize(renderer, intendedAngleFormat);
+         format.mIntendedFormatID = intendedFormatID;
++        if (!format.valid() && LdsPvrtcEmulated(intendedAngleFormat))
++        {
++            format.mIntendedGLFormat              = intendedAngleFormat.glInternalFormat;
++            format.mActualSampleOnlyImageFormatID = angle::FormatID::R8G8B8A8_UNORM;
++            format.mImageInitializerFunction = nullptr;
++            if (intendedAngleFormat.alphaBits == 0)  // the RGB formats: alpha 1, as ETC1's
++            {
++                format.mImageInitializerFunction =
++                    angle::Initialize4ComponentData<GLubyte, 0x00, 0x00, 0x00, 0xFF>;
++            }
++        }
+ 
+         if (!format.valid())
+         {
+--- a/third_party/angle/src/libGLESv2.gni
++++ b/third_party/angle/src/libGLESv2.gni
+@@ -189,6 +189,7 @@
+   "src/image_util/loadimage_astc.cpp",
+   "src/image_util/loadimage_etc.cpp",
+   "src/image_util/loadimage_paletted.cpp",
++  "src/image_util/loadimage_pvrtc.cpp",
+   "src/image_util/storeimage_paletted.cpp",
+ ]
+ if (angle_has_astc_encoder) {
+--- a/third_party/angle/src/tests/angle_unittests.gni
++++ b/third_party/angle/src/tests/angle_unittests.gni
+@@ -36,6 +36,7 @@
+   "../image_util/AstcDecompressorTestUtils.h",
+   "../image_util/AstcDecompressor_unittest.cpp",
+   "../image_util/LoadToNative_unittest.cpp",
++  "../image_util/LoadPVRTC_unittest.cpp",
+   "../libANGLE/BlendStateExt_unittest.cpp",
+   "../libANGLE/BlobCache_unittest.cpp",
+   "../libANGLE/Config_unittest.cpp",

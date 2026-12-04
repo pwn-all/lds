@@ -1,0 +1,75 @@
+LDS-Features: noise_audio_table
+--- a/third_party/blink/renderer/core/canvas_interventions/lds_noise.h
++++ b/third_party/blink/renderer/core/canvas_interventions/lds_noise.h
+@@ -366,6 +366,27 @@
+     for (size_t i = 0; i < n; ++i) {
+       one(i);
+     }
++  }
++}
++
++// Patch 0078: the audio rule's byte for each of the 2^15 values of a sample's other mantissa bits
++// (all the rule reads of a sample), for K_au.
++inline std::array<uint8_t, 1 << 15> AudioTable(uint64_t key_au) {
++  std::array<uint8_t, 1 << 15> table;
++  for (uint32_t m = 0; m < table.size(); ++m) {
++    table[m] = static_cast<uint8_t>(LdsFarblingMix(key_au ^ m));
++  }
++  return table;
++}
++
++// AudioRow by AudioTable's bytes: a lookup per sample instead of the 64-bit hash, the same output.
++inline void AudioRowTable(float* __restrict data, size_t n, const uint8_t* __restrict table) {
++  for (size_t i = 0; i < n; ++i) {
++    uint32_t bits;
++    __builtin_memcpy(&bits, data + i, 4);
++    const bool change = (bits & 0xFFu) && (bits & 0x7F800000u) != 0x7F800000u;
++    bits = change ? (bits & ~0xFFu) | table[(bits & 0x7FFFFFu) >> 8] : bits;
++    __builtin_memcpy(data + i, &bits, 4);
+   }
+ }
+ 
+@@ -934,7 +955,15 @@
+ // analyser threads all call this.
+ inline void LdsNoiseAudio(base::span<float> data) {
+   if (const std::optional<uint64_t> key = LdsFarblingKey()) {
++#if defined(ARCH_CPU_ARM64)
++    // Patch 0078: arm64 has no vector 64-bit multiply, so the scalar hash cost an offline render
++    // 5 % (Apple M5: 0.65-1.17 ns a sample over a render of 15); the profile key's table, made once
++    // per process (17-42 us), takes 0.46-0.65 ns a sample. The same bytes (lds/noise_unittest.cc).
++    static const std::array<uint8_t, 1 << 15> table = lds_noise::AudioTable(LdsNoiseAudioKey(*key));
++    lds_noise::AudioRowTable(data.data(), data.size(), table.data());
++#else
+     LdsNoiseAudioWith(*key, data);
++#endif
+   }
+ }
+ 
+--- a/lds/noise_unittest.cc
++++ b/lds/noise_unittest.cc
+@@ -213,6 +213,25 @@
+   }
+ }
+ 
++// Patch 0078: the table arm64's profile path takes gives the hash's bytes, for every sample class.
++TEST(LdsNoiseTest, AudioTableGivesTheHashsBytes) {
++  Lcg g{12};
++  std::vector<float> hashed;
++  for (int i = 0; i < 20000; ++i) {
++    uint32_t bits = static_cast<uint32_t>(g.Next());
++    float f;
++    memcpy(&f, &bits, 4);
++    hashed.push_back(f);
++  }
++  hashed.insert(hashed.end(), {0.0f, -0.0f, 0.5f, std::numeric_limits<float>::infinity(),
++                               std::numeric_limits<float>::quiet_NaN(), 1e-40f, 0.1f, -0.1f});
++  std::vector<float> looked_up = hashed;
++  LdsNoiseAudioWith(Key(), hashed);
++  const std::array<uint8_t, 1 << 15> table = lds_noise::AudioTable(LdsNoiseAudioKey(Key()));
++  lds_noise::AudioRowTable(looked_up.data(), looked_up.size(), table.data());
++  EXPECT_EQ(memcmp(hashed.data(), looked_up.data(), hashed.size() * 4), 0);
++}
++
+ // What the noise spec requires of the rules: idempotent, bit 0 only, alpha never, a translucent
+ // pixel's premultiplied value kept, and translucent changes only at pixels the gate passes.
+ TEST(LdsNoiseTest, ChangesAreBoundedIdempotentAndKeepPremultipliedValues) {

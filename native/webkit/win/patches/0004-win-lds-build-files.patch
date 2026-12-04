@@ -1,0 +1,343 @@
+Windows: lds build files
+diff --git a/Source/ThirdParty/ANGLE/PlatformWin.cmake b/Source/ThirdParty/ANGLE/PlatformWin.cmake
+index 9b84a9205..4252f799f 100644
+--- a/Source/ThirdParty/ANGLE/PlatformWin.cmake
++++ b/Source/ThirdParty/ANGLE/PlatformWin.cmake
+@@ -30,6 +30,43 @@ list(APPEND ANGLE_SOURCES ${d3d9_backend_sources})
+ list(APPEND ANGLE_DEFINITIONS ANGLE_ENABLE_D3D9)
+ list(APPEND ANGLEGLESv2_LIBRARIES d3d9 synchronization)
+ 
++# Local Device Studio (native/webkit/win 0004, as 0019 in PlatformGTK.cmake): ANGLE's Metal (MSL) translator, as a
++# translator only: no Metal renderer. WEBGL_debug_shaders gives its output, as Safari's ANGLE Metal backend does.
++list(APPEND ANGLE_SOURCES ${angle_translator_lib_msl_sources})
++list(APPEND ANGLE_DEFINITIONS ANGLE_LDS_MSL_TRANSLATOR)
++
++# Local Device Studio (native/webkit/win 0004, the series' 0071): ANGLE's Vulkan backend beside Direct3D's, for WebGL
++# and the compositor on the prefix's SwiftShader (the Linux prefix's: one WebGL on every host); Vulkan through volk
++# (the prefix's bin\vulkan-1.dll at run time), the headers at ANGLE's DEPS commits (build-webgpu.py's angle-vulkan)
++if (USE_ANGLE_VULKAN)
++    list(APPEND ANGLE_SOURCES
++        ${vulkan_backend_sources}
++        ${vulkan_backend_win_sources}
++        ${angle_vulkan_common_sources}
++        ${angle_translator_lib_spirv_sources}
++    )
++    list(APPEND ANGLE_DEFINITIONS
++        ANGLE_ENABLE_VULKAN
++        ANGLE_ENABLE_SWIFTSHADER # EGL_PLATFORM_ANGLE_DEVICE_TYPE_SWIFTSHADER_ANGLE (Display.cpp offers it only with this)
++        ANGLE_SHARED_LIBVULKAN=1
++        ANGLE_USE_CUSTOM_VULKAN_OUTSIDE_RENDER_PASS_CMD_BUFFERS=1
++        ANGLE_USE_CUSTOM_VULKAN_RENDER_PASS_CMD_BUFFERS=1
++        ANGLE_VULKAN_API_PERF_COUNTERS_MODE=0
++        VK_USE_PLATFORM_WIN32_KHR
++        "ANGLE_VK_MOCK_ICD_JSON=\"angledata/VkICD_mock_icd.json\"" # named by vulkan_icd.cpp, never loaded
++        VMA_DYNAMIC_VULKAN_FUNCTIONS=0 # VulkanMemoryAllocator's, as its BUILD.gn
++        VMA_STATIC_VULKAN_FUNCTIONS=0
++        VMA_USE_STL_CONTAINERS=1
++        ANGLE_USE_CUSTOM_LIBVULKAN # the prefix's vulkan-1.dll beside libGLESv2.dll: System32's ignores VK_DRIVER_FILES elevated
++    )
++    list(APPEND ANGLE_PRIVATE_INCLUDE_DIRECTORIES
++        "${LDS_ANGLE_VULKAN_DIR}/vulkan-headers/include"
++        "${LDS_ANGLE_VULKAN_DIR}/vma/include"
++        "${LDS_ANGLE_VULKAN_DIR}/spirv-headers/include"
++        "${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/volk"
++    )
++endif ()
++
+ # Use shared libraries
+ set(GLESv2_LIBRARY_TYPE SHARED)
+ set(EGL_LIBRARY_TYPE SHARED)
+diff --git a/Source/WebCore/PlatformWin.cmake b/Source/WebCore/PlatformWin.cmake
+index f86ea769e..283231504 100644
+--- a/Source/WebCore/PlatformWin.cmake
++++ b/Source/WebCore/PlatformWin.cmake
+@@ -6,14 +6,48 @@ include(platform/ImageDecoders.cmake)
+ include(platform/OpenSSL.cmake)
+ include(platform/TextureMapper.cmake)
+ 
++# win/0015: the GTK port's media stack
++if (USE_GSTREAMER)
++    include(platform/GStreamer.cmake)
++    list(APPEND WebCore_PRIVATE_INCLUDE_DIRECTORIES
++        "${WEBCORE_DIR}/platform/audio/glib"
++        "${WEBCORE_DIR}/platform/glib"
++        "${WEBCORE_DIR}/platform/mediastream/gstreamer"
++        "${WEBCORE_DIR}/crypto/openssl" # win/0017: GStreamerWebRTCUtils.cpp's OpenSSLCryptoUniquePtr.h
++    )
++    list(APPEND WebCore_SOURCES
++        platform/audio/win/AudioBusWin.cpp
++        platform/glib/SharedBufferGlib.cpp
++    )
++    # Web Audio's HRTF database beside the DLLs (AudioBusWin.cpp)
++    add_custom_target(WebCoreAudioResources ALL
++        COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/audio-resources
++        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${WEBCORE_DIR}/platform/audio/resources/Composite.wav ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/audio-resources/Composite.wav
++    )
++    list(APPEND WebCore_LIBRARIES GLib::GLib dwrite) # dwrite: Skia's font manager, no longer pulled in otherwise
++endif ()
++
++# Local Device Studio (native/webkit/win 0004): what the LDS series sets in the GTK port's files, for this port.
++# 0036: Safari's -apple-* keywords compiled in; pages get them only with LDS_APPLE_CSS (process-css-values.py).
++set(CSS_VALUE_PLATFORM_DEFINES "LDS_APPLE_CSS LDS_APPLE_CSS_IOS LDS_APPLE_CSS_MAC")
++# 0008 and 0013 (SourcesGTK.txt there): text autosizing and Safari's GestureEvent
++list(APPEND WebCore_SOURCES
++    dom/GestureEvent.cpp
++    platform/graphics/opentype/OpenTypeVerticalData.cpp # win/0016: GTK's vertical text (ENABLE_OPENTYPE_VERTICAL)
++    dom/glib/PointerEventGLib.cpp
++    rendering/TextAutoSizing.cpp
++)
++
+ if (USE_CAIRO)
+     include(platform/Cairo.cmake)
+ elseif (USE_SKIA)
+     include(platform/Skia.cmake)
+ endif ()
+ 
++# 0067: WebGPU's implementation on Dawn's webgpu.h (0068), linked in (a static library: inside WebKit2.dll) as
++# PlatformGTK.cmake has it; not the old Dawn port's sources of platform/Dawn.cmake, which are gone
+ if (USE_DAWN)
+-    include(platform/Dawn.cmake)
++    list(APPEND WebCore_LIBRARIES dawn::webgpu_dawn)
+ endif ()
+ 
+ list(APPEND WebCore_PRIVATE_INCLUDE_DIRECTORIES
+@@ -80,7 +114,8 @@ list(APPEND WebCore_SOURCES
+     platform/graphics/win/IntSizeWin.cpp
+     platform/graphics/win/MediaPlayerPrivateMediaFoundation.cpp
+     platform/graphics/win/PlatformDisplayWin.cpp
+-    platform/graphics/win/SystemFontDatabaseWin.cpp
++    # LDS (win 0021): GTK's system fonts (the series' 0036: Safari's keywords and sizes), never this host's
++    platform/graphics/glib/SystemFontDatabaseGLib.cpp
+     platform/graphics/win/TransformationMatrixWin.cpp
+ 
+     platform/network/win/CurlSSLHandleWin.cpp
+@@ -220,6 +255,9 @@ if (USE_CAIRO)
+         platform/win/cairo/DragImageWinCairo.cpp
+     )
+ elseif (USE_SKIA)
++    if (USE_SKIA_FONTCONFIG) # LDS (win 0021): FontCacheSkia's fontconfig path, as GTK's
++        list(APPEND WebCore_LIBRARIES Fontconfig::Fontconfig Freetype::Freetype)
++    endif ()
+     list(APPEND WebCore_SOURCES
+         platform/graphics/win/FontCacheSkiaWin.cpp
+ 
+diff --git a/Source/WebKit/win/WebKit.manifest b/Source/WebKit/win/WebKit.manifest
+index 32d88fc02..48c13084c 100644
+--- a/Source/WebKit/win/WebKit.manifest
++++ b/Source/WebKit/win/WebKit.manifest
+@@ -5,6 +5,9 @@
+             <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true</dpiAware>
+             <dpiAwareness>PerMonitorV2</dpiAwareness>
+             <longPathAware>true</longPathAware>
++            <!-- LDS (native/webkit/win 0004): UTF-8 as the processes' ANSI code page, so getenv() gives the LDS parameters'
++                 UTF-8 (a device's labels: "Výchozí"), as on Linux; the system code page lost every character outside it -->
++            <activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage>
+         </asmv3:windowsSettings>
+     </asmv3:application>
+     <dependency>
+diff --git a/Source/cmake/OptionsWin.cmake b/Source/cmake/OptionsWin.cmake
+index 24ee1217f..0b42c3609 100644
+--- a/Source/cmake/OptionsWin.cmake
++++ b/Source/cmake/OptionsWin.cmake
+@@ -59,21 +59,26 @@ endif ()
+ 
+ WEBKIT_OPTION_BEGIN()
+ 
++# Local Device Studio (native/webkit/win 0015): the GTK port's media stack, GStreamer (its MSVC SDK)
++include(GStreamerDefinitions)
++
+ # FIXME: Most of these options should not be public.
+ # TODO: Audit the features list
+ WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_API_TESTS PUBLIC ON)
+ WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_ATTACHMENT_ELEMENT PUBLIC ON)
+ WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_CURSOR_VISIBILITY PUBLIC ON)
+-WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_DEVICE_ORIENTATION PUBLIC OFF)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_DEVICE_ORIENTATION PUBLIC ON) # Local Device Studio (native/webkit/win 0004)
+ WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_DRAG_SUPPORT PUBLIC ON)
+ WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_FTL_JIT PUBLIC ON)
+ WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_FULLSCREEN_API PUBLIC ON)
+-WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_GAMEPAD PUBLIC OFF)
++# win/0020: the Gamepad API as the GTK build has it (Safari does), with WebKit's empty provider: no gamepad of this
++# host ever reaches a page (GTK reads them with libmanette)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_GAMEPAD PUBLIC ON)
+ WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_GEOLOCATION PUBLIC ON)
+-WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_LAYOUT_TESTS PUBLIC ON)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_LAYOUT_TESTS PUBLIC OFF) # LDS (win 0015): as the GTK build; no WebKitTestRunner
+ WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_MATHML PUBLIC ON)
+-WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_MEDIA_SOURCE PUBLIC OFF)
+-WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_MEDIA_STATISTICS PUBLIC ON)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_MEDIA_SOURCE PUBLIC ON)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_MEDIA_STATISTICS PUBLIC OFF) # Local Device Studio (native/webkit/win 0004): as the GTK build
+ WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_MINIBROWSER PUBLIC ON)
+ WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_MOUSE_CURSOR_SCALE PUBLIC ON)
+ WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_PERIODIC_MEMORY_MONITOR PRIVATE ON)
+@@ -81,8 +86,8 @@ WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_VIDEO PUBLIC ON)
+ WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_WEBASSEMBLY PRIVATE ON)
+ WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_WEBASSEMBLY_BBQJIT PRIVATE ON)
+ WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_WEBASSEMBLY_OMGJIT PRIVATE ON)
+-WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_WEBKIT_OVERFLOW_SCROLLING_CSS_PROPERTY PUBLIC OFF)
+-WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_WEB_AUDIO PUBLIC OFF)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_WEBKIT_OVERFLOW_SCROLLING_CSS_PROPERTY PUBLIC ON) # Local Device Studio (native/webkit/win 0004)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_WEB_AUDIO PUBLIC ON)
+ WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_XSLT PUBLIC ON)
+ 
+ WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_SMOOTH_SCROLLING PRIVATE OFF)
+@@ -108,6 +113,48 @@ WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_RESOURCE_USAGE PRIVATE ON)
+ WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_VARIATION_FONTS PRIVATE ON)
+ WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_WEBDRIVER PRIVATE ON)
+ 
++# Local Device Studio (native/webkit/win 0004): OffscreenCanvas and its use in workers, as Safari has them and the
++# GTK port builds them (OptionsGTK.cmake); the LDS series' noise and WebGL-in-workers patches (0006, 0017) use them.
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_OFFSCREEN_CANVAS PRIVATE ON)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_OFFSCREEN_CANVAS_IN_WORKERS PRIVATE ON)
++# and the features build.sh turns on for the GTK prefix (LDS_OPTIONS), each behind a preference the runner sets:
++# touch events, device orientation and Safari's window.orientation, text autosizing, -webkit-touch-callout and
++# PaymentRequest (Apple Pay's answers, 0043)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_TOUCH_EVENTS PRIVATE ON)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_ORIENTATION_EVENTS PRIVATE ON)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_TEXT_AUTOSIZING PRIVATE ON)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_WEBKIT_TOUCH_CALLOUT_CSS_PROPERTY PRIVATE ON)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_PAYMENT_REQUEST PRIVATE ON)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_AUTOCAPITALIZE PRIVATE ON)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_CSS_TAP_HIGHLIGHT_COLOR PRIVATE ON)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_POINTER_LOCK PRIVATE ON)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_PDFJS PRIVATE ON) # win/0014: PDF.js's files beside the DLLs
++# the live view's wheel and touch input (win/0013)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_WEBDRIVER_TOUCH_INTERACTIONS PRIVATE ON)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_WEBDRIVER_WHEEL_INTERACTIONS PRIVATE ON)
++
++# win/0015: GStreamer's media, as the GTK build (WebRTC, speech and gamepads need more than GStreamer: later)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_ENCRYPTED_MEDIA PRIVATE ON)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_MEDIA_RECORDER PRIVATE ON)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_MEDIA_SESSION PRIVATE ON)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_MEDIA_STREAM PRIVATE ON)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_PICTURE_IN_PICTURE_API PRIVATE ON)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_WEB_CODECS PRIVATE ON)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(USE_GSTREAMER_GL PRIVATE OFF)
++# win/0017: GTK's WebRTC, GStreamer's webrtcbin with WebKit's ICE agent on librice (build-rice.ps1)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_WEB_RTC PRIVATE ON)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(USE_GSTREAMER_WEBRTC PUBLIC ON)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(USE_LIBRICE PRIVATE ON)
++# win/0020: GTK's speech synthesis, GStreamer's with WebKit's Flite source (build-flite.ps1's flite.dll)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_SPEECH_SYNTHESIS PUBLIC ON)
++WEBKIT_OPTION_DEFINE(USE_FLITE "Whether to enable usage of Flite for speech synthesis." PRIVATE ON)
++WEBKIT_OPTION_DEFINE(USE_SPIEL "Whether to enable usage of LibSpiel for speech synthesis." PRIVATE OFF)
++# 0067-0069: WebGPU on Dawn and the prefix's SwiftShader, as build.sh builds the GTK prefix (build-webgpu.py)
++WEBKIT_OPTION_DEFINE(USE_DAWN "Whether to implement WebGPU with Dawn." PRIVATE ON)
++# 0071: WebGL and the compositor's GL on ANGLE's Vulkan backend and the prefix's SwiftShader (build-webgpu.py)
++WEBKIT_OPTION_DEFINE(USE_ANGLE_VULKAN "Whether ANGLE also builds its Vulkan backend." PRIVATE ON)
++include(GStreamerDependencies)
++
+ # No support planned
+ 
+ # WebDriver options
+@@ -126,7 +173,77 @@ SET_AND_EXPOSE_TO_BUILD(USE_HARFBUZZ ON)
+ SET_AND_EXPOSE_TO_BUILD(USE_OPENSSL ON)
+ SET_AND_EXPOSE_TO_BUILD(USE_TEXTURE_MAPPER ON)
+ SET_AND_EXPOSE_TO_BUILD(USE_THEME_ADWAITA ON)
+-SET_AND_EXPOSE_TO_BUILD(USE_MEDIA_FOUNDATION ${ENABLE_VIDEO})
++if (USE_GSTREAMER)
++    # win/0015: GStreamer and its GLib (the MSVC SDK: pkg-config from LDS_GSTREAMER_ROOT, else C:\gstreamer\1.0\msvc_x86_64).
++    # Not USE_GLIB: that would make WTF, IPC and the network cache GLib's; WTF's GLib helpers are built for GStreamer
++    if (DEFINED ENV{LDS_GSTREAMER_ROOT})
++        file(TO_CMAKE_PATH "$ENV{LDS_GSTREAMER_ROOT}" LDS_GSTREAMER_ROOT)
++    else ()
++        set(LDS_GSTREAMER_ROOT "C:/gstreamer/1.0/msvc_x86_64")
++    endif ()
++    set(PKG_CONFIG_EXECUTABLE "${LDS_GSTREAMER_ROOT}/bin/pkg-config.exe")
++    # librice (win/0017): LDS_RICE_ROOT, else build-rice.ps1's C:\wk\deps\rice\root
++    if (DEFINED ENV{LDS_RICE_ROOT})
++        file(TO_CMAKE_PATH "$ENV{LDS_RICE_ROOT}" LDS_RICE_ROOT)
++    else ()
++        set(LDS_RICE_ROOT "C:/wk/deps/rice/root")
++    endif ()
++    set(ENV{PKG_CONFIG_PATH} "${LDS_GSTREAMER_ROOT}/lib/pkgconfig;${LDS_RICE_ROOT}/lib/pkgconfig")
++    # Flite's headers (win/0020): LDS_FLITE_ROOT, else build-flite.ps1's C:\wk\deps\flite\root; WebKit loads flite.dll
++    # at first use
++    if (DEFINED ENV{LDS_FLITE_ROOT})
++        file(TO_CMAKE_PATH "$ENV{LDS_FLITE_ROOT}" LDS_FLITE_ROOT)
++    else ()
++        set(LDS_FLITE_ROOT "C:/wk/deps/flite/root")
++    endif ()
++    set(Flite_INCLUDE_DIRS "${LDS_FLITE_ROOT}/include")  # <flite/flite.h>
++    # win/0021: Skia's fontconfig font manager and FreeType, as GTK's (the SDK's fontconfig and FreeType): the session's
++    # closed font set (FONTCONFIG_FILE) and GTK's text rasterizer, instead of DirectWrite and this host's fonts
++    find_package(Fontconfig 2.13.0 REQUIRED)
++    # fontconfig's own headers only, as GStreamer's above: the SDK's include root (Fontconfig's include directory) also
++    # has its libjpeg, libpng and zlib headers, and Skia built against the SDK's jpeglib.h aborted in libjpeg's version
++    # check (vcpkg's library) at a page's first JPEG export
++    file(COPY "${LDS_GSTREAMER_ROOT}/include/fontconfig" DESTINATION "${CMAKE_BINARY_DIR}/LDSFontconfig/include")
++    set_target_properties(Fontconfig::Fontconfig PROPERTIES INTERFACE_INCLUDE_DIRECTORIES "${CMAKE_BINARY_DIR}/LDSFontconfig/include")
++    # the SDK's FreeType, the one its fontconfig links (FindFreetype looks in the standard places, not in pkg-config)
++    set(FREETYPE_INCLUDE_DIR_ft2build "${LDS_GSTREAMER_ROOT}/include/freetype2" CACHE PATH "FreeType's ft2build.h")
++    set(FREETYPE_INCLUDE_DIR_freetype2 "${LDS_GSTREAMER_ROOT}/include/freetype2" CACHE PATH "FreeType's headers")
++    set(FREETYPE_LIBRARY_RELEASE "${LDS_GSTREAMER_ROOT}/lib/freetype.lib" CACHE FILEPATH "FreeType's import library")
++    find_package(Freetype 2.9.0 REQUIRED)
++    SET_AND_EXPOSE_TO_BUILD(USE_SKIA_FONTCONFIG ON)
++    find_package(PkgConfig REQUIRED)
++    find_package(GLib 2.70.0 REQUIRED COMPONENTS Object Gio Thread Module)
++    SET_AND_EXPOSE_TO_BUILD(USE_MEDIA_FOUNDATION OFF)
++else ()
++    SET_AND_EXPOSE_TO_BUILD(USE_MEDIA_FOUNDATION ${ENABLE_VIDEO})
++endif ()
++if (USE_ANGLE_VULKAN)
++    # 0071: build-webgpu.py's Vulkan and SPIR-V headers and VulkanMemoryAllocator (LDS_ANGLE_VULKAN_DIR, else its
++    # C:\wk\deps\angle-vulkan)
++    if (NOT LDS_ANGLE_VULKAN_DIR)
++        if (DEFINED ENV{LDS_ANGLE_VULKAN_DIR})
++            file(TO_CMAKE_PATH "$ENV{LDS_ANGLE_VULKAN_DIR}" LDS_ANGLE_VULKAN_DIR)
++        else ()
++            set(LDS_ANGLE_VULKAN_DIR "C:/wk/deps/angle-vulkan")
++        endif ()
++    endif ()
++    if (NOT EXISTS "${LDS_ANGLE_VULKAN_DIR}/vma/include/vk_mem_alloc.h")
++        message(FATAL_ERROR "USE_ANGLE_VULKAN needs build-webgpu.py's ${LDS_ANGLE_VULKAN_DIR}")
++    endif ()
++endif ()
++if (USE_DAWN)
++    # 0067: build-webgpu.py's static Dawn (LDS_DAWN_ROOT, else its C:\wk\deps\dawn\sdk), linked into WebCore
++    if (DEFINED ENV{LDS_DAWN_ROOT})
++        file(TO_CMAKE_PATH "$ENV{LDS_DAWN_ROOT}" LDS_DAWN_ROOT)
++    else ()
++        set(LDS_DAWN_ROOT "C:/wk/deps/dawn/sdk")
++    endif ()
++    find_package(Threads REQUIRED)  # in the link interface of Dawn's targets
++    find_package(Dawn CONFIG PATHS "${LDS_DAWN_ROOT}" NO_DEFAULT_PATH)
++    if (NOT TARGET dawn::webgpu_dawn)
++        message(FATAL_ERROR "Dawn (build-webgpu.py: ${LDS_DAWN_ROOT}) is required for USE_DAWN")
++    endif ()
++endif ()
+ SET_AND_EXPOSE_TO_BUILD(USE_INSPECTOR_SOCKET_SERVER ${ENABLE_REMOTE_INSPECTOR})
+ SET_AND_EXPOSE_TO_BUILD(HAVE_GL_FENCE ON)
+ SET_AND_EXPOSE_TO_BUILD(ENABLE_DEVELOPER_MODE ${DEVELOPER_MODE})
+@@ -187,3 +304,30 @@ set(JavaScriptCore_LIBRARY_TYPE SHARED)
+ set(PAL_LIBRARY_TYPE OBJECT)
+ set(WebCore_LIBRARY_TYPE SHARED)
+ set(WebCoreTestSupport_LIBRARY_TYPE OBJECT)
++
++# win/0015
++include(GStreamerChecks)
++if (USE_GSTREAMER)
++    # The SDK's include root also holds its own OpenSSL, zlib, libpng, HarfBuzz... headers: only GStreamer's and GLib's
++    # own directories go on the include path, so WebKit keeps compiling against vcpkg's libraries it links.
++    get_cmake_property(_lds_variables VARIABLES)
++    foreach (_lds_variable IN LISTS _lds_variables)
++        if (_lds_variable MATCHES "^(GSTREAMER|GLib|PC_GLib|PC_GSTREAMER).*INCLUDE_DIRS$")
++            list(REMOVE_ITEM ${_lds_variable} "${LDS_GSTREAMER_ROOT}/include" "${LDS_GSTREAMER_ROOT}/lib/pkgconfig/../../include")
++        endif ()
++    endforeach ()
++    foreach (_lds_target GLib::GLib GLib::Object GLib::Gio GLib::Thread GLib::Module)
++        if (TARGET ${_lds_target})
++            get_target_property(_lds_dirs ${_lds_target} INTERFACE_INCLUDE_DIRECTORIES)
++            if (_lds_dirs)
++                list(REMOVE_ITEM _lds_dirs "${LDS_GSTREAMER_ROOT}/include" "${LDS_GSTREAMER_ROOT}/lib/pkgconfig/../../include")
++                set_target_properties(${_lds_target} PROPERTIES INTERFACE_INCLUDE_DIRECTORIES "${_lds_dirs}")
++            endif ()
++            get_target_property(_lds_options ${_lds_target} INTERFACE_COMPILE_OPTIONS) # FindGLib adds the whole CFLAGS
++            if (_lds_options)
++                list(REMOVE_ITEM _lds_options "-I${LDS_GSTREAMER_ROOT}/include" "-I${LDS_GSTREAMER_ROOT}/lib/pkgconfig/../../include")
++                set_target_properties(${_lds_target} PROPERTIES INTERFACE_COMPILE_OPTIONS "${_lds_options}")
++            endif ()
++        endif ()
++    endforeach ()
++endif ()

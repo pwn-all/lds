@@ -1,0 +1,103 @@
+Subject: [PATCH] LDS: noise parallel rows
+
+LDS-Features: noise_parallel_rows
+--- a/Source/WebCore/platform/graphics/LDSNoise.h
++++ b/Source/WebCore/platform/graphics/LDSNoise.h
+@@ -36,6 +36,7 @@
+ #include "PixelBuffer.h"
+ #include <algorithm>
+ #include <array>
++#include <atomic>
+ #include <bit>
+ #include <cstdint>
+ #include <cstdlib>
+@@ -45,6 +46,8 @@
+ #include <string_view>
+ #include <vector>
+ #include <wtf/DataLog.h>
++#include <wtf/NumberOfCores.h>
++#include <wtf/ParallelHelperPool.h>
+ #if CPU(X86_64)
+ #include <immintrin.h>
+ #elif CPU(ARM64)
+@@ -637,11 +640,9 @@
+ 
+ } // namespace lds_noise
+ 
+-// Applies the pixel rule to rows [y0, y1) of a w x h bitmap of 8-bit RGBA (BGRA when `bgra`)
+-// pixels, `stride` bytes apart, deciding from `src` (the whole bitmap). Columns [x0, x1) of row y
+-// are written to `dst` + (y - y0) * `dstStride`, which may be those pixels of `src` itself.
+-// Positions outside the bitmap count as non-opaque.
+-inline void ldsNoiseRect(LDSNoiseRule rule, const uint8_t* src, size_t stride, int w, int h, bool bgra, int x0, int x1, int y0, int y1, uint8_t* dst, size_t dstStride)
++// ldsNoiseRect on one thread (below). Patch 0081: rows y0 - 1 and y1 are read from `above` and
++// `below` where those are given (copies of them: the rows another thread may be writing).
++inline void ldsNoiseRectRows(LDSNoiseRule rule, const uint8_t* src, size_t stride, int w, int h, bool bgra, int x0, int x1, int y0, int y1, uint8_t* dst, size_t dstStride, const uint8_t* above, const uint8_t* below)
+ {
+     const std::optional<uint64_t> key = ldsNoiseKey();
+     if (!key || y0 >= y1 || x0 >= x1)
+@@ -682,7 +683,7 @@
+             return zeros.data();
+         uint8_t* c = canon.data() + size_t(y & 7) * 4 * w;
+         if (canonOf[y & 7] != y) {
+-            rowLoops.canonical(src + y * stride, w, pairs, c, paired.data() + size_t(y & 7) * 4 * w);
++            rowLoops.canonical(y == y0 - 1 && above ? above : y == y1 && below ? below : src + y * stride, w, pairs, c, paired.data() + size_t(y & 7) * 4 * w);
+             canonOf[y & 7] = y;
+             // The next row's bytes on their way while the rows above are worked on: this pass alone
+             // touches new memory and has little work to hide it behind (4096² in place: 1.3 to 1.15 ns).
+@@ -742,6 +743,56 @@
+     }
+ }
+ 
++// Patch 0081: runs `task` on this thread and on those of up to 3 helper threads (a WTF
++// ParallelHelperPool, as JSC's GC markers) that are free; it returns when every run has returned.
++// A helper that has not started yet never makes the caller wait: on a busy host the caller does the
++// work alone, about as fast as before.
++template<typename Task>
++inline void ldsNoiseInParallel(const Task& task)
++{
++    static ParallelHelperPool& helpers = []() -> ParallelHelperPool& {
++        Ref pool = ParallelHelperPool::create("LDSNoise"_s);
++        pool->ensureThreads(std::clamp(WTF::numberOfProcessorCores() - 1, 0, 3));
++        return pool.leakRef();
++    }();
++    ParallelHelperClient(&helpers).runFunctionInParallel(task);
++}
++
++// Applies the pixel rule to rows [y0, y1) of a w x h bitmap of 8-bit RGBA (BGRA when `bgra`)
++// pixels, `stride` bytes apart, deciding from `src` (the whole bitmap). Columns [x0, x1) of row y
++// are written to `dst` + (y - y0) * `dstStride`, which may be those pixels of `src` itself.
++// Positions outside the bitmap count as non-opaque.
++// Patch 0081 (noise_parallel_rows): a rect of at least 2 x 2^17 pixels goes in up to
++// 16 chunks of rows that this thread and free helpers take in turn (ldsNoiseInParallel), each by
++// ldsNoiseRectRows over its rows: the same bytes as one pass (every value is a function of the
++// pixels, and each chunk keeps its own rolling buffers), about 3x faster on 4 threads (1 ns a pixel
++// read, 0.3-0.45 with AVX-512 on 4). A chunk also reads the row above and below it, which the
++// neighbouring chunk may be writing in place: those rows are copied before any chunk starts, so no
++// thread reads bytes another writes (a change keeps the canonical form the rules read anyway).
++inline void ldsNoiseRect(LDSNoiseRule rule, const uint8_t* src, size_t stride, int w, int h, bool bgra, int x0, int x1, int y0, int y1, uint8_t* dst, size_t dstStride)
++{
++    const int rows = y1 - y0, step = std::max((rows + 15) / 16, ((1 << 17) + x1 - x0 - 1) / std::max(x1 - x0, 1));
++    if (!ldsNoiseKey() || x0 >= x1 || rows <= step)
++        return ldsNoiseRectRows(rule, src, stride, w, h, bgra, x0, x1, y0, y1, dst, dstStride, nullptr, nullptr);
++    const int chunks = (rows + step - 1) / step;
++    const size_t rowBytes = size_t { 4 } * w;
++    std::vector<uint8_t> edges(2 * rowBytes * (chunks - 1)); // rows b - 1 and b of each boundary b
++    for (int c = 1; c < chunks; ++c) {
++        const int b = y0 + c * step;
++        memcpy(edges.data() + 2 * rowBytes * (c - 1), src + (b - 1) * stride, rowBytes);
++        memcpy(edges.data() + 2 * rowBytes * (c - 1) + rowBytes, src + b * stride, rowBytes);
++    }
++    std::atomic<int> next { 0 };
++    ldsNoiseInParallel([&] {
++        for (int c; (c = next.fetch_add(1, std::memory_order_relaxed)) < chunks;) {
++            const int ya = y0 + c * step, yb = std::min(ya + step, y1);
++            const uint8_t* above = c ? edges.data() + 2 * rowBytes * (c - 1) : nullptr;
++            const uint8_t* below = c + 1 < chunks ? edges.data() + 2 * rowBytes * c + rowBytes : nullptr;
++            ldsNoiseRectRows(rule, src, stride, w, h, bgra, x0, x1, ya, yb, dst + size_t(ya - y0) * dstStride, dstStride, above, below);
++        }
++    });
++}
++
+ // ldsNoiseRect over whole rows, written to the same rows of `dst` (same layout; may be `src`).
+ inline void ldsNoiseRows(LDSNoiseRule rule, const uint8_t* src, uint8_t* dst, size_t stride, int w, int h, bool bgra, int y0, int y1)
+ {

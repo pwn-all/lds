@@ -1,0 +1,280 @@
+LDS-Features: hevc_software
+--- a/content/app/lds_switches_c.inc
++++ b/content/app/lds_switches_c.inc
+@@ -154,6 +154,11 @@
+      .problem = [](std::string_view v) -> const char* {
+        return media::lds::ParseCodecsDeny(v) ? nullptr : "not 1..32 codec names";
+      }},
++    // patch 0058 (hevc_software): HEVC decoded by this build's FFmpeg (media/base/lds_media.h)
++    {.name = "lds-hevc-decoder",
++     .problem = [](std::string_view v) -> const char* {
++       return v == "software" ? nullptr : "not software";
++     }},
+     // patch 0049 (media_caps): MediaCapabilities and WebCodecs hardware answers, base64 JSON
+     // {codec: [smooth, powerEfficient, hardware]}
+     {.name = "lds-media-caps",
+--- a/media/base/lds_media.h
++++ b/media/base/lds_media.h
+@@ -13,6 +13,14 @@
+ // accepts hardwareAcceleration "prefer-hardware" for that codec (decoded by this build's own
+ // decoder, as Chrome falls back when its hardware decoder fails). 1..16 codecs.
+ //
++// --lds-hevc-decoder=software (patch 0058, feature hevc_software): HEVC Main, Main 10
++// and Main Still Picture are decoded by this build's FFmpeg HEVC decoder (third_party/ffmpeg's
++// Chrome linux x64 configuration, patch 0058), so <video>, MediaSource, canPlayType,
++// MediaCapabilities and WebCodecs answer as a device with an HEVC decoder does (a Mac, an Android
++// phone, a Windows PC: Chrome decodes HEVC there with the platform's decoder). As on those devices
++// HEVC is not one of Chrome's own software codecs: WebCodecs "prefer-software" still refuses it.
++// Without the switch HEVC is this Linux build's own (a hardware decoder, or none).
++//
+ // Header-only: the startup check (content/app/lds_switches_c.inc) refuses what these parsers do
+ // not accept.
+ 
+@@ -58,6 +66,13 @@
+   return names;
+ }
+ 
++inline bool HevcSoftware() {
++  static const bool on = base::CommandLine::InitializedForCurrentProcess() &&
++                         base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
++                             "lds-hevc-decoder") == "software";
++  return on;
++}
++
+ inline bool CodecDenied(const std::string& name) {
+   static const base::NoDestructor<base::flat_set<std::string>> denied([] {
+     if (!base::CommandLine::InitializedForCurrentProcess() ||
+--- a/media/base/supported_types.cc
++++ b/media/base/supported_types.cc
+@@ -233,6 +233,12 @@
+   if (!IsColorSpaceSupported(type.color_space)) {
+     return false;
+   }
++  // Local Device Studio (--lds-hevc-decoder=software, patch 0058): the profiles FFmpeg decodes.
++  if (lds::HevcSoftware() && (type.profile == HEVCPROFILE_MAIN ||
++                              type.profile == HEVCPROFILE_MAIN10 ||
++                              type.profile == HEVCPROFILE_MAIN_STILL_PICTURE)) {
++    return true;
++  }
+ 
+ #if BUILDFLAG(ENABLE_PLATFORM_HEVC)
+ #if BUILDFLAG(PLATFORM_HAS_OPTIONAL_HEVC_DECODE_SUPPORT)
+--- a/media/ffmpeg/ffmpeg_common.cc
++++ b/media/ffmpeg/ffmpeg_common.cc
+@@ -17,6 +17,7 @@
+ #include "media/base/audio_timestamp_helper.h"
+ #include "media/base/decoder_buffer.h"
+ #include "media/base/encryption_scheme.h"
++#include "media/base/lds_media.h"
+ #include "media/base/limits.h"
+ #include "media/base/media_util.h"
+ #include "media/base/supported_types.h"
+@@ -65,7 +66,10 @@
+ const char* GetAllowedVideoDecoders() {
+   // This should match the configured lists in //third_party/ffmpeg.
+ #if BUILDFLAG(USE_PROPRIETARY_CODECS) && BUILDFLAG(ENABLE_FFMPEG_VIDEO_DECODERS)
+-  return "h264";
++  // Local Device Studio (--lds-hevc-decoder=software, patch 0058): and FFmpeg's hevc decoder,
++  // which FFmpegVideoDecoder::IsCodecSupported() then lets through; avcodec_open2() refuses a
++  // codec missing here ("not on whitelist").
++  return lds::HevcSoftware() ? "h264,hevc" : "h264";
+ #else
+   return "";
+ #endif
+--- a/media/filters/ffmpeg_video_decoder.cc
++++ b/media/filters/ffmpeg_video_decoder.cc
+@@ -19,6 +19,7 @@
+ #include "base/task/bind_post_task.h"
+ #include "base/task/sequenced_task_runner.h"
+ #include "media/base/decoder_buffer.h"
++#include "media/base/lds_media.h"
+ #include "media/base/limits.h"
+ #include "media/base/media_log.h"
+ #include "media/base/media_switches.h"
+@@ -73,7 +74,6 @@
+     case VideoCodec::kUnknown:
+     case VideoCodec::kVC1:
+     case VideoCodec::kMPEG2:
+-    case VideoCodec::kHEVC:
+     case VideoCodec::kVP9:
+     case VideoCodec::kAV1:
+     case VideoCodec::kDolbyVision:
+@@ -84,6 +84,7 @@
+       NOTREACHED();
+ 
+     case VideoCodec::kH264:
++    case VideoCodec::kHEVC:  // Local Device Studio (patch 0058): as H.264
+       // Normalize to three threads for 1080p content, then scale linearly
+       // with number of pixels.
+       // Examples:
+@@ -118,7 +119,10 @@
+ // static
+ bool FFmpegVideoDecoder::IsCodecSupported(VideoCodec codec) {
+   // We only build support for H.264.
+-  return codec == VideoCodec::kH264 && IsDecoderBuiltInVideoCodec(codec);
++  // Local Device Studio (--lds-hevc-decoder=software, patch 0058): and HEVC, which LDS's FFmpeg
++  // decodes; not a built-in codec (IsDecoderBuiltInVideoCodec), as on Chrome's platforms with HEVC.
++  return (codec == VideoCodec::kH264 && IsDecoderBuiltInVideoCodec(codec)) ||
++         (codec == VideoCodec::kHEVC && lds::HevcSoftware());
+ }
+ 
+ FFmpegVideoDecoder::FFmpegVideoDecoder(std::unique_ptr<MediaLog> media_log)
+--- a/third_party/ffmpeg/chromium/config/Chrome/linux/x64/config.asm
++++ b/third_party/ffmpeg/chromium/config/Chrome/linux/x64/config.asm
+@@ -737,8 +737,8 @@
+ %define CONFIG_H264PRED 1
+ %define CONFIG_H264QPEL 1
+ %define CONFIG_H264_SEI 1
+-%define CONFIG_HEVCPARSE 0
+-%define CONFIG_HEVC_SEI 0
++%define CONFIG_HEVCPARSE 1
++%define CONFIG_HEVC_SEI 1
+ %define CONFIG_HPELDSP 0
+ %define CONFIG_HUFFMAN 0
+ %define CONFIG_HUFFYUVDSP 0
+--- a/third_party/ffmpeg/chromium/config/Chrome/linux/x64/config.h
++++ b/third_party/ffmpeg/chromium/config/Chrome/linux/x64/config.h
+@@ -751,8 +751,8 @@
+ #define CONFIG_H264PRED 1
+ #define CONFIG_H264QPEL 1
+ #define CONFIG_H264_SEI 1
+-#define CONFIG_HEVCPARSE 0
+-#define CONFIG_HEVC_SEI 0
++#define CONFIG_HEVCPARSE 1
++#define CONFIG_HEVC_SEI 1
+ #define CONFIG_HPELDSP 0
+ #define CONFIG_HUFFMAN 0
+ #define CONFIG_HUFFYUVDSP 0
+--- a/third_party/ffmpeg/chromium/config/Chrome/linux/x64/config_components.asm
++++ b/third_party/ffmpeg/chromium/config/Chrome/linux/x64/config_components.asm
+@@ -143,7 +143,7 @@
+ %define CONFIG_H264_QSV_DECODER 0
+ %define CONFIG_H264_RKMPP_DECODER 0
+ %define CONFIG_HAP_DECODER 0
+-%define CONFIG_HEVC_DECODER 0
++%define CONFIG_HEVC_DECODER 1
+ %define CONFIG_HEVC_QSV_DECODER 0
+ %define CONFIG_HEVC_RKMPP_DECODER 0
+ %define CONFIG_HEVC_V4L2M2M_DECODER 0
+@@ -1054,7 +1054,7 @@
+ %define CONFIG_H261_PARSER 0
+ %define CONFIG_H263_PARSER 0
+ %define CONFIG_H264_PARSER 1
+-%define CONFIG_HEVC_PARSER 0
++%define CONFIG_HEVC_PARSER 1
+ %define CONFIG_HDR_PARSER 0
+ %define CONFIG_IPU_PARSER 0
+ %define CONFIG_JPEG2000_PARSER 0
+--- a/third_party/ffmpeg/chromium/config/Chrome/linux/x64/config_components.h
++++ b/third_party/ffmpeg/chromium/config/Chrome/linux/x64/config_components.h
+@@ -145,7 +145,7 @@
+ #define CONFIG_H264_QSV_DECODER 0
+ #define CONFIG_H264_RKMPP_DECODER 0
+ #define CONFIG_HAP_DECODER 0
+-#define CONFIG_HEVC_DECODER 0
++#define CONFIG_HEVC_DECODER 1
+ #define CONFIG_HEVC_QSV_DECODER 0
+ #define CONFIG_HEVC_RKMPP_DECODER 0
+ #define CONFIG_HEVC_V4L2M2M_DECODER 0
+@@ -1056,7 +1056,7 @@
+ #define CONFIG_H261_PARSER 0
+ #define CONFIG_H263_PARSER 0
+ #define CONFIG_H264_PARSER 1
+-#define CONFIG_HEVC_PARSER 0
++#define CONFIG_HEVC_PARSER 1
+ #define CONFIG_HDR_PARSER 0
+ #define CONFIG_IPU_PARSER 0
+ #define CONFIG_JPEG2000_PARSER 0
+--- a/third_party/ffmpeg/chromium/config/Chrome/linux/x64/libavcodec/codec_list.c
++++ b/third_party/ffmpeg/chromium/config/Chrome/linux/x64/libavcodec/codec_list.c
+@@ -1,5 +1,6 @@
+ static const FFCodec * const codec_list[] = {
+     &ff_h264_decoder,
++    &ff_hevc_decoder,
+     &ff_aac_decoder,
+     &ff_flac_decoder,
+     &ff_mp3_decoder,
+--- a/third_party/ffmpeg/chromium/config/Chrome/linux/x64/libavcodec/parser_list.c
++++ b/third_party/ffmpeg/chromium/config/Chrome/linux/x64/libavcodec/parser_list.c
+@@ -2,6 +2,7 @@
+     &ff_aac_parser,
+     &ff_flac_parser,
+     &ff_h264_parser,
++    &ff_hevc_parser,
+     &ff_mpegaudio_parser,
+     &ff_opus_parser,
+     &ff_vorbis_parser,
+--- a/third_party/ffmpeg/ffmpeg_generated.gni
++++ b/third_party/ffmpeg/ffmpeg_generated.gni
+@@ -613,3 +613,37 @@
+     (is_android && current_cpu == "x86")) {
+   ffmpeg_c_sources += [ "compat/strtod.c" ]
+ }
++
++# Local Device Studio (patch 0058, feature hevc_software): FFmpeg's HEVC decoder and
++# parser for the Chrome-branded linux x64 build, the objects FFmpeg's configure adds for
++# --enable-decoder=hevc --enable-parser=hevc over this configuration (chromium/config/Chrome/linux/x64).
++if (is_linux && current_cpu == "x64" && ffmpeg_branding == "Chrome") {
++  ffmpeg_c_sources += [
++    "libavcodec/hevc/autorename_libavcodec_hevc_cabac.c",
++    "libavcodec/hevc/data.c",
++    "libavcodec/hevc/dsp.c",
++    "libavcodec/hevc/filter.c",
++    "libavcodec/hevc/hevcdec.c",
++    "libavcodec/hevc/mvs.c",
++    "libavcodec/hevc/autorename_libavcodec_hevc_parse.c",
++    "libavcodec/hevc/autorename_libavcodec_hevc_parser.c",
++    "libavcodec/hevc/pred.c",
++    "libavcodec/hevc/ps.c",
++    "libavcodec/hevc/refs.c",
++    "libavcodec/hevc/sei.c",
++    "libavcodec/x86/h26x/h2656dsp.c",
++    "libavcodec/x86/hevc/dsp_init.c",
++    "libavcodec/x86/hevc/pred_init.c",
++  ]
++  ffmpeg_asm_sources += [
++    "libavcodec/x86/h26x/h2656_inter.asm",
++    "libavcodec/x86/hevc/add_res.asm",
++    "libavcodec/x86/hevc/deblock.asm",
++    "libavcodec/x86/hevc/dequant.asm",
++    "libavcodec/x86/hevc/idct.asm",
++    "libavcodec/x86/hevc/mc.asm",
++    "libavcodec/x86/hevc/pred.asm",
++    "libavcodec/x86/hevc/sao.asm",
++    "libavcodec/x86/hevc/sao_10bit.asm",
++  ]
++}
+--- /dev/null
++++ b/third_party/ffmpeg/libavcodec/hevc/autorename_libavcodec_hevc_cabac.c
+@@ -0,0 +1,3 @@
++// Local Device Studio (patch 0058): GN names a target's objects by basename; libavcodec/hevc/cabac.c
++// would collide with another cabac.o of ffmpeg_internal (see crbug.com/495833).
++#include "../../third_party/ffmpeg/libavcodec/hevc/cabac.c"
+--- /dev/null
++++ b/third_party/ffmpeg/libavcodec/hevc/autorename_libavcodec_hevc_parse.c
+@@ -0,0 +1,3 @@
++// Local Device Studio (patch 0058): GN names a target's objects by basename; libavcodec/hevc/parse.c
++// would collide with another parse.o of ffmpeg_internal (see crbug.com/495833).
++#include "../../third_party/ffmpeg/libavcodec/hevc/parse.c"
+--- /dev/null
++++ b/third_party/ffmpeg/libavcodec/hevc/autorename_libavcodec_hevc_parser.c
+@@ -0,0 +1,3 @@
++// Local Device Studio (patch 0058): GN names a target's objects by basename; libavcodec/hevc/parser.c
++// would collide with another parser.o of ffmpeg_internal (see crbug.com/495833).
++#include "../../third_party/ffmpeg/libavcodec/hevc/parser.c"
+--- a/third_party/blink/renderer/modules/media_capabilities/media_capabilities.cc
++++ b/third_party/blink/renderer/modules/media_capabilities/media_capabilities.cc
+@@ -1491,8 +1491,12 @@
+   }
+   PendingCallbackState* pending_cb = pending_cb_map_.at(callback_id);
+   if (!pending_cb->is_builtin_video_codec.has_value()) {
++    // Local Device Studio (--lds-hevc-decoder=software, patch 0058): this build decodes HEVC itself,
++    // so without a hardware decoder decodingInfo says supported (not power efficient), as
++    // canPlayType and MediaSource do, not unsupported.
+     pending_cb->is_builtin_video_codec =
+-        media::IsDecoderBuiltInVideoCodec(video_codec);
++        media::IsDecoderBuiltInVideoCodec(video_codec) ||
++        (video_codec == media::VideoCodec::kHEVC && media::lds::HevcSoftware());
+   }
+ 
+   ExecutionContext* execution_context =

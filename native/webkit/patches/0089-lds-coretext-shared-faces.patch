@@ -1,0 +1,78 @@
+Subject: [PATCH] LDS: coretext shared faces
+
+LDS-Features: coretext_shared_faces
+--- a/Source/WebCore/platform/graphics/skia/FontCacheSkia.cpp
++++ b/Source/WebCore/platform/graphics/skia/FontCacheSkia.cpp
+@@ -38,6 +38,7 @@
+ #include "LDSCoreText.h" // LDS (0084)
+ #include <unicode/uchar.h> // LDS (0084)
+ #include <unicode/uscript.h> // LDS (0084)
++#include <bit> // LDS (0089)
+ 
+ #if PLATFORM(GTK) || (PLATFORM(WPE) && ENABLE(WPE_PLATFORM))
+ #include "SystemSettings.h"
+@@ -141,6 +142,24 @@
+ static sk_sp<SkTypeface> ldsWithTraitVariations(sk_sp<SkTypeface>&&, const FontDescription&, bool traits);
+ static sk_sp<SkTypeface> ldsWithOpticalSize(sk_sp<SkTypeface>&&, float size, const FontDescription&);
+ 
++// LDS (0089): one typeface per face and variation position (`face`: its file and index). A face the fallback made
++// anew for each character was a Font of its own for each (FontPlatformData compares typefaces by identity), so the
++// text became a run per character, each shaped alone: سلام after system-ui in isolated forms, 39.34 px at 16 px where
++// Safari joins it in 29.12, Armenian and Georgian without their kerning. Per thread, as FontCache.
++static sk_sp<SkTypeface> ldsSharedFace(sk_sp<SkTypeface>&& typeface, std::string face)
++{
++    if (!typeface)
++        return nullptr;
++    int count = std::max(typeface->getVariationDesignPosition({ }), 0);
++    Vector<SkFontArguments::VariationPosition::Coordinate> position(count);
++    if (count && typeface->getVariationDesignPosition({ position.mutableSpan().data(), position.size() }) != count)
++        return WTF::move(typeface);
++    for (auto& coordinate : position)
++        face += ' ' + std::to_string(coordinate.axis) + '=' + std::to_string(std::bit_cast<uint32_t>(coordinate.value));
++    thread_local std::map<std::string, sk_sp<SkTypeface>> faces;
++    return faces.try_emplace(WTF::move(face), WTF::move(typeface)).first->second;
++}
++
+ static RefPtr<Font> ldsCoreTextFallback(FontCache& cache, const FontDescription& description, const Font& primary, StringView cluster)
+ {
+     if (!LDSCoreText::enabled())
+@@ -162,7 +181,7 @@
+             return nullptr;
+         int index = 0;
+         auto stream = file->openStream(&index);
+-        auto ui = stream ? cache.fontManager().makeFromStream(std::move(stream), 1) : nullptr;
++        auto ui = stream ? ldsSharedFace(cache.fontManager().makeFromStream(std::move(stream), 1), "emoji-ui " + std::to_string(file->uniqueID())) : nullptr;
+         if (!ui || LDSCoreText::emojiFace(*ui) != LDSCoreText::Emoji::UI)
+             return nullptr;
+         FontPlatformData data(WTF::move(ui), description.computedSize(), false, false, description.orientation(), description.widthVariant(), description.textRenderingMode(), FontCache::computeFeatures(description, { }));
+@@ -200,7 +219,7 @@
+         // the chosen face itself where the family's weight classes do not tell its faces apart (Lao MN's Bold is 400:
+         // Bradley Hand's Lao drew Lao MN Regular)
+         if (chosen && candidate && LDSCoreText::postScriptName(*candidate) != chosen->postScriptName) {
+-            if (auto face = cache.fontManager().makeFromFile(chosen->file.c_str(), chosen->index)) {
++            if (auto face = ldsSharedFace(cache.fontManager().makeFromFile(chosen->file.c_str(), chosen->index), chosen->file + ' ' + std::to_string(chosen->index))) {
+                 FontPlatformData data(WTF::move(face), description.computedSize(), false, false, description.orientation(), description.widthVariant(), description.textRenderingMode(), FontCache::computeFeatures(description, { }));
+                 font = cache.fontForPlatformData(data);
+                 candidate = font->platformData().skFont().getTypeface();
+@@ -230,6 +249,7 @@
+         hidden = ldsWithTraitVariations(WTF::move(hidden), description, true);
+         if (description.opticalSizing() == FontOpticalSizing::Auto)
+             hidden = ldsWithOpticalSize(WTF::move(hidden), size, description);
++        hidden = ldsSharedFace(WTF::move(hidden), chosen->file + ' ' + std::to_string(chosen->index & 0xFFFF));
+         FontPlatformData data(WTF::move(hidden), size, false, false, description.orientation(), description.widthVariant(), description.textRenderingMode(), FontCache::computeFeatures(description, { }));
+         Ref font = cache.fontForPlatformData(data);
+         return font->glyphForCharacter(character) ? RefPtr<Font> { WTF::move(font) } : nullptr;
+--- a/Source/WebCore/platform/graphics/skia/LDSCoreText.h
++++ b/Source/WebCore/platform/graphics/skia/LDSCoreText.h
+@@ -521,6 +521,11 @@
+     }
+     if (local && (family == "Times" || family == "Helvetica" || family == "Courier"))
+         ascent += std::round((ascent + descent) * 0.15f);
++    // LDS (0089): .SF Arabic, which only CoreText's fallback after the system font reaches, has no line gap there
++    // (macOS 27.2, its cascade list entry and CTFontCreateForString alike; from its file hhea's 140 of 2048, 1.09 px at
++    // 16 px): Arabic after system-ui on a line of 20 at 16 px, not 21
++    if (family == ".SF Arabic")
++        lineGap = 0;
+     float lineSpacing = std::lround(ascent) + std::lround(descent) + std::lround(lineGap);
+     if (descent < 3 && lineGap >= 3 && family.starts_with("Hiragino")) {
+         lineGap -= 3 - descent;

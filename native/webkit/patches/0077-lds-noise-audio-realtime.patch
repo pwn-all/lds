@@ -1,0 +1,87 @@
+Subject: [PATCH] LDS: noise audio realtime
+
+LDS-Features: noise_audio_realtime
+--- a/Source/WebCore/Modules/webaudio/AnalyserNode.cpp
++++ b/Source/WebCore/Modules/webaudio/AnalyserNode.cpp
+@@ -26,6 +26,7 @@
+ 
+ #if ENABLE(WEB_AUDIO)
+ 
++#include "platform/graphics/LDSNoise.h"  // LDS 0077
+ #include "AnalyserNode.h"
+ 
+ #include "AudioNodeInput.h"
+@@ -87,7 +88,7 @@
+ 
+     // Give the analyser the audio which is passing through this AudioNode. This must always
+     // be done so that the state of the Analyser reflects the current input.
+-    m_analyser.writeInput(inputBus.get(), framesToProcess, /* ldsNoise */ context().isOfflineContext());
++    m_analyser.writeInput(inputBus.get(), framesToProcess, /* ldsNoise */ context().isOfflineContext() || ldsNoiseRealtimeInputs());
+ 
+     if (!input(0)->isConnected()) {
+         outputBus->zero();
+--- a/Source/WebCore/Modules/webaudio/AudioWorkletNode.cpp
++++ b/Source/WebCore/Modules/webaudio/AudioWorkletNode.cpp
+@@ -29,6 +29,7 @@
+ #include "config.h"
+ 
+ #if ENABLE(WEB_AUDIO)
++#include "platform/graphics/LDSNoise.h"  // LDS 0077
+ #include "AudioWorkletNode.h"
+ 
+ #include "AudioArray.h"
+@@ -249,7 +250,7 @@
+     }
+ 
+     bool threwException = false;
+-    m_processor->setLDSNoise(context().isOfflineContext()); // Local Device Studio: LDSNoise.h
++    m_processor->setLDSNoise(context().isOfflineContext() || ldsNoiseRealtimeInputs()); // Local Device Studio: LDSNoise.h
+     if (!m_processor->process(m_inputs, m_outputs, m_paramValuesMap, threwException))
+         didFinishProcessingOnRenderingThread(threwException);
+ }
+--- a/Source/WebCore/Modules/webaudio/ScriptProcessorNode.cpp
++++ b/Source/WebCore/Modules/webaudio/ScriptProcessorNode.cpp
+@@ -249,7 +249,7 @@
+ 
+     auto inputBufferForJS = createInputBufferForJS(inputBuffer);
+     // Local Device Studio: the "profile" noise mode's audio rule (LDSNoise.h) on an offline context's input.
+-    if (inputBufferForJS && context().isOfflineContext()) {
++    if (inputBufferForJS && (context().isOfflineContext() || ldsNoiseRealtimeInputs())) { // 0077: realtime too
+         for (unsigned channel = 0; channel < inputBufferForJS->numberOfChannels(); ++channel) {
+             if (RefPtr data = inputBufferForJS->channelData(channel))
+                 ldsNoiseAudio(data->typedMutableSpan());
+--- a/Source/WebCore/platform/graphics/LDSNoise.h
++++ b/Source/WebCore/platform/graphics/LDSNoise.h
+@@ -92,6 +92,7 @@
+     Canvas = 1,
+     WebGL = 2,
+     Audio = 4,
++    AudioRealtime = 8, // 0077: also a realtime context's inputs the page reads
+ };
+ 
+ // K on `surface`: nullopt in "device" mode and on a surface LDS_NOISE_SURFACES leaves out.
+@@ -107,7 +108,8 @@
+         for (std::string_view rest { list };;) {
+             const size_t comma = rest.find(',');
+             const std::string_view name = rest.substr(0, comma);
+-            const unsigned bit = name == "canvas" ? 1 : name == "webgl" ? 2 : name == "audio" ? 4 : 0;
++            // 0077: audio_realtime is the audio rule on a realtime context's inputs too (so with audio)
++            const unsigned bit = name == "canvas" ? 1 : name == "webgl" ? 2 : name == "audio" ? 4 : name == "audio_realtime" ? 12 : 0;
+             if (!bit) {
+                 dataLogLn("LDS_NOISE_SURFACES ignored: not canvas, webgl and audio, comma-separated, or none");
+                 return 7;
+@@ -121,6 +123,14 @@
+     return on & static_cast<unsigned>(surface) ? ldsNoiseKey() : std::nullopt;
+ }
+ 
++// 0077 (noise_audio_realtime): LDS_NOISE_SURFACES lists audio_realtime: the audio rule also on the inputs a page
++// reads in a realtime AudioContext (AnalyserNode, ScriptProcessorNode, AudioWorklet), never on what plays, records
++// or goes to WebRTC; without it a realtime context's inputs stay exact (0006).
++inline bool ldsNoiseRealtimeInputs()
++{
++    return ldsNoiseKey(LDSNoiseSurface::AudioRealtime).has_value();
++}
++
+ // The instruction set the pixel loops use: 2 with AVX-512 (F, BW, DQ, VL), 1 with AVX2, else 0.
+ inline int ldsNoiseIsa()
+ {

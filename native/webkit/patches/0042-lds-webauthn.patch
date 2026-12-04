@@ -1,0 +1,752 @@
+Subject: [PATCH] LDS: webauthn
+
+--- a/Source/WebCore/CMakeLists.txt
++++ b/Source/WebCore/CMakeLists.txt
+@@ -394,6 +394,9 @@
+     Modules/credentialmanagement/FederatedCredentialRequestOptions.idl
+     Modules/credentialmanagement/IdentityCredentialRequestOptions.idl
+     Modules/credentialmanagement/OTPCredentialRequestOptions.idl
++    Modules/credentialmanagement/LdsCredential.idl
++    Modules/credentialmanagement/LdsCredentialsContainer.idl
++    Modules/credentialmanagement/LdsPublicKeyCredential.idl
+ 
+     Modules/encryptedmedia/MediaKeyEncryptionScheme.idl
+     Modules/encryptedmedia/MediaKeyMessageEvent.idl
+@@ -1951,7 +1954,9 @@
+ 
+     Modules/cookie-store/DOMWindow+CookieStore.idl
+ 
+-    Modules/credentialmanagement/Navigator+Credentials.idl
++    # LDS device-lab (native/webkit 0042): LDS's navigator.credentials instead of the ENABLE_WEB_AUTHN one, which
++    # GTK never builds (two partials naming credentials would share its condition).
++    Modules/credentialmanagement/Navigator+LdsCredentials.idl
+ 
+     Modules/encryptedmedia/Navigator+EME.idl
+ 
+--- /dev/null
++++ b/Source/WebCore/Modules/credentialmanagement/LdsCredential.h
+@@ -0,0 +1,52 @@
++/*
++ * Copyright (C) 2026 LDS contributors
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS ``AS IS'' AND ANY
++ * EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR
++ * CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
++ * EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
++ * PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
++ * PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
++ * OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#pragma once
++
++#include "IDLTypes.h"
++#include "JSDOMPromiseDeferredForward.h"
++#include <wtf/RefCounted.h>
++#include <wtf/text/WTFString.h>
++
++namespace WebCore {
++
++class Document;
++
++// LDS device-lab (LDS_WEBAUTHN, native/webkit 0042): Safari's Credential (LdsCredential.idl). Never created, so id and
++// type are not reached.
++class LdsCredential : public RefCounted<LdsCredential> {
++public:
++    virtual ~LdsCredential() = default;
++
++    String id() const { return emptyString(); }
++    String type() const { return "public-key"_s; }
++
++    static void isConditionalMediationAvailable(Document&, DOMPromiseDeferred<IDLBoolean>&&);
++
++protected:
++    LdsCredential() = default;
++};
++
++} // namespace WebCore
+--- /dev/null
++++ b/Source/WebCore/Modules/credentialmanagement/LdsCredential.idl
+@@ -0,0 +1,42 @@
++/*
++ * Copyright (C) 2026 LDS contributors
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS ``AS IS'' AND ANY
++ * EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR
++ * CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
++ * EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
++ * PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
++ * PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
++ * OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++// LDS device-lab (native/webkit 0042): Safari's Credential with LDS_WEBAUTHN. WebKit 626 compiles
++// its own (BasicCredential.idl) only with ENABLE_WEB_AUTHN, which does not build on GTK. No credential is ever
++// created (CredentialsContainer rejects or resolves null), so the instance members are never reached. Absent without
++// the parameter.
++[
++    InterfaceName=Credential,
++    EnabledByDeprecatedGlobalSetting=LdsWebAuthnEnabled,
++    Exposed=Window,
++    IgnoreSubclassesWhenGeneratingToJSObject,
++    SecureContext,
++    SkipVTableValidation,
++] interface LdsCredential {
++    readonly attribute USVString id;
++    readonly attribute DOMString type;
++
++    [CallWith=CurrentDocument] static Promise<boolean> isConditionalMediationAvailable();
++};
+--- /dev/null
++++ b/Source/WebCore/Modules/credentialmanagement/LdsCredentialsContainer.cpp
+@@ -0,0 +1,143 @@
++/*
++ * Copyright (C) 2026 LDS contributors
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS ``AS IS'' AND ANY
++ * EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR
++ * CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
++ * EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
++ * PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
++ * PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
++ * OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#include "config.h"
++#include "LdsCredentialsContainer.h"
++
++#include "DocumentPage.h"
++#include "JSDOMConvertAny.h"
++#include "JSDOMConvertInterface.h"
++#include "JSDOMConvertNullable.h"
++#include "JSDOMPromiseDeferred.h"
++#include "JSLdsCredential.h"
++#include "JSValueInWrappedObjectInlines.h"
++#include "LocalFrameInlines.h"
++#include "Navigator.h"
++
++namespace WebCore {
++
++RefPtr<LdsCredentialsContainer> LdsCredentialsContainer::credentials(Navigator& navigator)
++{
++    if (!navigator.frame() || !navigator.frame()->document())
++        return nullptr;
++    return adoptRef(*new LdsCredentialsContainer(*navigator.frame()->document()));
++}
++
++// CredentialsContainer.cpp's performCommonChecks, with its messages.
++template<typename Options>
++static bool ldsCommonChecks(const Document* document, const Options& options, LdsCredentialsContainer::CredentialPromise& promise)
++{
++    if (!document) {
++        promise.reject(Exception { ExceptionCode::NotSupportedError });
++        return false;
++    }
++    if (!document->isFullyActive()) {
++        promise.reject(Exception { ExceptionCode::InvalidStateError, "The document is not fully active."_s });
++        return false;
++    }
++    if (!document->page()) {
++        promise.reject(Exception { ExceptionCode::InvalidStateError, "No browsing context"_s });
++        return false;
++    }
++    if (options.signal && options.signal->aborted()) {
++        promise.rejectType<IDLAny>(options.signal->reason().getValue());
++        return false;
++    }
++    return true;
++}
++
++// Safari's answer when nobody picks a passkey: the person cancels its sheet (native/webkit 0042).
++static constexpr auto ldsCancelled = "This request has been cancelled by the user."_s;
++
++void LdsCredentialsContainer::get(CredentialRequestOptions&& options, CredentialPromise&& promise)
++{
++    RefPtr document = m_document.get();
++    if (!ldsCommonChecks(document.get(), options, promise))
++        return;
++
++    // checkCredentialTypeCombinations: password with federated, any other type alone.
++    unsigned types = options.password + !!options.federated + !!options.identity + !!options.otp + !!options.publicKey;
++    if (!types) {
++        promise.reject(Exception { ExceptionCode::NotSupportedError, "No credential type was specified."_s });
++        return;
++    }
++    if (types > 1 && !(types == 2 && options.password && options.federated)) {
++        promise.reject(Exception { ExceptionCode::NotSupportedError, "The credential type combination is not supported."_s });
++        return;
++    }
++    if (!options.publicKey) {
++        promise.resolve(nullptr);
++        return;
++    }
++
++    // AuthenticatorCoordinator::discoverFromExternalSource: conditional mediation (autofill) waits for a choice that
++    // never comes, until the signal aborts it; otherwise the focused document's person cancels the sheet.
++    if (options.mediation == CredentialMediationRequirement::Conditional) {
++        if (RefPtr signal = options.signal) {
++            signal->addAlgorithm([promise = WTF::move(promise)](JSC::JSValue reason) mutable {
++                promise.rejectType<IDLAny>(reason);
++            });
++        }
++        return;
++    }
++    if (!document->hasFocus()) {
++        promise.reject(Exception { ExceptionCode::NotAllowedError, "The document is not focused."_s });
++        return;
++    }
++    promise.reject(Exception { ExceptionCode::NotAllowedError, ldsCancelled });
++}
++
++void LdsCredentialsContainer::store(JSC::JSValue, CredentialPromise&& promise)
++{
++    promise.reject(Exception { ExceptionCode::TypeError, "Argument 1 ('credential') to CredentialsContainer.store must be an instance of BasicCredential"_s });
++}
++
++void LdsCredentialsContainer::isCreate(CredentialCreationOptions&& options, CredentialPromise&& promise)
++{
++    RefPtr document = m_document.get();
++    if (!ldsCommonChecks(document.get(), options, promise))
++        return;
++
++    if (!document->hasFocus()) {
++        promise.reject(Exception { ExceptionCode::NotAllowedError, "The document is not focused."_s });
++        return;
++    }
++    if (!options.publicKey) {
++        promise.reject(Exception { ExceptionCode::NotSupportedError, "No credential type was specified."_s });
++        return;
++    }
++    promise.reject(Exception { ExceptionCode::NotAllowedError, ldsCancelled });
++}
++
++void LdsCredentialsContainer::preventSilentAccess(DOMPromiseDeferred<void>&& promise) const
++{
++    if (RefPtr document = m_document.get(); !document || !document->isFullyActive()) {
++        promise.reject(Exception { ExceptionCode::InvalidStateError, "The document is not fully active."_s });
++        return;
++    }
++    promise.resolve();
++}
++
++} // namespace WebCore
+--- /dev/null
++++ b/Source/WebCore/Modules/credentialmanagement/LdsCredentialsContainer.h
+@@ -0,0 +1,81 @@
++/*
++ * Copyright (C) 2026 LDS contributors
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS ``AS IS'' AND ANY
++ * EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR
++ * CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
++ * EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
++ * PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
++ * PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
++ * OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#pragma once
++
++#include "AbortSignal.h"
++#include "Document.h"
++#include "FederatedCredentialRequestOptions.h"
++#include "IdentityCredentialRequestOptions.h"
++#include "LdsCredential.h"
++#include "OTPCredentialRequestOptions.h"
++#include <JavaScriptCore/JSCJSValue.h>
++#include <optional>
++#include <wtf/WeakPtr.h>
++
++namespace WebCore {
++
++class Navigator;
++class WeakPtrImplWithEventTargetData;
++
++// LDS device-lab (LDS_WEBAUTHN, native/webkit 0042): Safari's navigator.credentials (LdsCredentialsContainer.idl,
++// Navigator+LdsCredentials.idl), CredentialsContainer.cpp's answers when no credential is picked.
++class LdsCredentialsContainer : public RefCounted<LdsCredentialsContainer> {
++public:
++    enum class CredentialMediationRequirement : uint8_t { Silent, Optional, Required, Conditional };
++    struct PublicKeyCredentialOptions { };
++    struct CredentialRequestOptions {
++        CredentialMediationRequirement mediation;
++        RefPtr<AbortSignal> signal;
++        bool password { false };
++        std::optional<FederatedCredentialRequestOptions> federated;
++        std::optional<IdentityCredentialRequestOptions> identity;
++        std::optional<OTPCredentialRequestOptions> otp;
++        std::optional<PublicKeyCredentialOptions> publicKey;
++    };
++    struct CredentialCreationOptions {
++        CredentialMediationRequirement mediation;
++        RefPtr<AbortSignal> signal;
++        std::optional<PublicKeyCredentialOptions> publicKey;
++    };
++    using CredentialPromise = DOMPromiseDeferred<IDLNullable<IDLInterface<LdsCredential>>>;
++
++    static RefPtr<LdsCredentialsContainer> credentials(Navigator&);
++
++    void get(CredentialRequestOptions&&, CredentialPromise&&);
++    void store(JSC::JSValue, CredentialPromise&&);
++    void isCreate(CredentialCreationOptions&&, CredentialPromise&&);
++    void preventSilentAccess(DOMPromiseDeferred<void>&&) const;
++
++private:
++    explicit LdsCredentialsContainer(Document& document)
++        : m_document(document)
++    {
++    }
++
++    WeakPtr<Document, WeakPtrImplWithEventTargetData> m_document;
++};
++
++} // namespace WebCore
+--- /dev/null
++++ b/Source/WebCore/Modules/credentialmanagement/LdsCredentialsContainer.idl
+@@ -0,0 +1,72 @@
++/*
++ * Copyright (C) 2026 LDS contributors
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS ``AS IS'' AND ANY
++ * EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR
++ * CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
++ * EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
++ * PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
++ * PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
++ * OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++// LDS device-lab (native/webkit 0042): Safari's CredentialsContainer with LDS_WEBAUTHN, answering as
++// Safari 27 does when nobody picks a credential (CredentialsContainer.idl needs ENABLE_WEB_AUTHN). Absent without the
++// parameter.
++[
++    InterfaceName=CredentialsContainer,
++    EnabledByDeprecatedGlobalSetting=LdsWebAuthnEnabled,
++    Exposed=Window,
++    SecureContext,
++] interface LdsCredentialsContainer {
++    Promise<LdsCredential?> get(optional LdsCredentialRequestOptions options = {});
++    // No credential exists here, so store()'s argument is never one: LdsCredentialsContainer::store rejects it with
++    // Safari's binding error (which names BasicCredential).
++    Promise<LdsCredential> store(any credential);
++    Promise<LdsCredential?> create(optional LdsCredentialCreationOptions options = {});
++    Promise<undefined> preventSilentAccess();
++};
++
++// CredentialMediationRequirement.idl's values.
++enum LdsCredentialMediationRequirement {
++    "silent",
++    "optional",
++    "required",
++    "conditional"
++};
++
++// shortcut: publicKey's members are not read (their dictionaries need ENABLE_WEB_AUTHN; 2.52.6's are empty without it),
++// so a malformed publicKey is cancelled where Safari throws a TypeError; port them here if a page tells the two apart.
++dictionary LdsPublicKeyCredentialOptions {
++};
++
++// CredentialRequestOptions.idl without digital (Digital Credentials are not offered).
++dictionary LdsCredentialRequestOptions {
++    LdsCredentialMediationRequirement mediation = "optional";
++    AbortSignal signal;
++    boolean password = false;
++    FederatedCredentialRequestOptions federated;
++    IdentityCredentialRequestOptions identity;
++    OTPCredentialRequestOptions otp;
++    LdsPublicKeyCredentialOptions publicKey;
++};
++
++// CredentialCreationOptions.idl.
++dictionary LdsCredentialCreationOptions {
++    LdsCredentialMediationRequirement mediation = "optional";
++    AbortSignal signal;
++    LdsPublicKeyCredentialOptions publicKey;
++};
+--- /dev/null
++++ b/Source/WebCore/Modules/credentialmanagement/LdsPublicKeyCredential.cpp
+@@ -0,0 +1,131 @@
++/*
++ * Copyright (C) 2026 LDS contributors
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS ``AS IS'' AND ANY
++ * EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR
++ * CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
++ * EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
++ * PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
++ * PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
++ * OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#include "config.h"
++#include "LdsPublicKeyCredential.h"
++
++#include "DeprecatedGlobalSettings.h"
++#include "DocumentPage.h"
++#include "JSDOMConvertBoolean.h"
++#include "JSDOMConvertRecord.h"
++#include "JSDOMConvertStrings.h"
++#include "JSDOMPromiseDeferred.h"
++#include <wtf/ASCIICType.h>
++#include <wtf/JSONValues.h>
++#include <wtf/NeverDestroyed.h>
++#include <wtf/text/Base64.h>
++
++namespace WebCore {
++
++static std::optional<LdsWebAuthnAnswers> ldsParseWebAuthn(const char* value)
++{
++    auto json = base64Decode(StringView::fromLatin1(value));
++    RefPtr parsed = json ? JSON::Value::parseJSON(String::fromUTF8(json->span())) : nullptr;
++    RefPtr answers = parsed ? parsed->asObject() : nullptr;
++    if (!answers)
++        return std::nullopt;
++    auto uvpaa = answers->getBoolean("uvpaa"_s);
++    auto conditional = answers->getBoolean("conditional"_s);
++    auto hybrid = answers->getBoolean("hybrid"_s);
++    RefPtr capabilities = answers->getValue("capabilities"_s);
++    RefPtr capabilityObject = capabilities ? capabilities->asObject() : nullptr;
++    if (!uvpaa || !conditional || !hybrid || answers->size() != (capabilities ? 4u : 3u)
++        || (capabilities && (!capabilityObject || capabilityObject->size() > 32)))
++        return std::nullopt;
++    LdsWebAuthnAnswers result { *uvpaa, *conditional, std::nullopt };
++    if (capabilityObject) {
++        result.capabilities.emplace();
++        for (auto& name : capabilityObject->keys()) { // in the device's order
++            auto supported = capabilityObject->getBoolean(name);
++            if (!supported || name.isEmpty() || name.length() > 64 || !name.containsOnlyASCII()
++                || name.find([](char16_t c) { return c <= 0x20 || c >= 0x7f; }) != notFound)
++                return std::nullopt;
++            result.capabilities->append({ name, *supported });
++        }
++    }
++    return result;
++}
++
++const std::optional<LdsWebAuthnAnswers>& ldsWebAuthn()
++{
++    static NeverDestroyed<std::optional<LdsWebAuthnAnswers>> answers = []() -> std::optional<LdsWebAuthnAnswers> {
++        const char* value = getenv("LDS_WEBAUTHN");
++        if (!value || !*value)
++            return std::nullopt;
++        auto parsed = ldsParseWebAuthn(value);
++        if (!parsed)
++            WTFLogAlways("LDS_WEBAUTHN is not base64 JSON {uvpaa, conditional, hybrid[, capabilities]} of the documented shape: ignored");
++        return parsed;
++    }();
++    return answers.get();
++}
++
++bool DeprecatedGlobalSettings::ldsWebAuthnEnabled()
++{
++    return !!ldsWebAuthn();
++}
++
++// BasicCredential::isConditionalMediationAvailable: the device's answer; InvalidStateError without a page.
++void LdsCredential::isConditionalMediationAvailable(Document& document, DOMPromiseDeferred<IDLBoolean>&& promise)
++{
++    if (!document.page()) {
++        promise.reject(Exception { ExceptionCode::InvalidStateError });
++        return;
++    }
++    promise.resolve(ldsWebAuthn() && ldsWebAuthn()->conditional);
++}
++
++void LdsPublicKeyCredential::isUserVerifyingPlatformAuthenticatorAvailable(Document&, DOMPromiseDeferred<IDLBoolean>&& promise)
++{
++    promise.resolve(ldsWebAuthn() && ldsWebAuthn()->uvpaa);
++}
++
++// Without captured capabilities, WebKit's own answer when AuthenticationServices gives none (relatedOrigins).
++void LdsPublicKeyCredential::getClientCapabilities(Document&, DOMPromiseDeferred<IDLRecord<IDLDOMString, IDLBoolean>>&& promise)
++{
++    if (ldsWebAuthn() && ldsWebAuthn()->capabilities) {
++        promise.resolve(*ldsWebAuthn()->capabilities);
++        return;
++    }
++    promise.resolve(Vector<KeyValuePair<String, bool>> { { "relatedOrigins"_s, true } });
++}
++
++// Safari keeps no state to signal to here: resolved, as Safari does for the page's own relying party.
++void LdsPublicKeyCredential::signalUnknownCredential(JSC::JSValue, DOMPromiseDeferred<void>&& promise)
++{
++    promise.resolve();
++}
++
++void LdsPublicKeyCredential::signalAllAcceptedCredentials(JSC::JSValue, DOMPromiseDeferred<void>&& promise)
++{
++    promise.resolve();
++}
++
++void LdsPublicKeyCredential::signalCurrentUserDetails(JSC::JSValue, DOMPromiseDeferred<void>&& promise)
++{
++    promise.resolve();
++}
++
++} // namespace WebCore
+--- /dev/null
++++ b/Source/WebCore/Modules/credentialmanagement/LdsPublicKeyCredential.h
+@@ -0,0 +1,71 @@
++/*
++ * Copyright (C) 2026 LDS contributors
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS ``AS IS'' AND ANY
++ * EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR
++ * CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
++ * EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
++ * PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
++ * PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
++ * OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#pragma once
++
++#include "LdsCredential.h"
++#include <JavaScriptCore/JSCJSValue.h>
++#include <optional>
++#include <wtf/KeyValuePair.h>
++#include <wtf/Vector.h>
++#include <wtf/text/WTFString.h>
++
++namespace WebCore {
++
++// LDS device-lab: what WebAuthn answers about the device without a person, from LDS_WEBAUTHN (native/webkit 0042):
++// the base64 of JSON {"uvpaa": bool, "conditional": bool, "hybrid": bool[, "capabilities": {"<name>": bool, ...}]},
++// the document LDS Chromium patch 0048 reads (hybrid has no answer of its own in Safari; it shows in the
++// capabilities). At most 32 capabilities, names of 1..64 printable ASCII characters. Unset, or a value it does not
++// accept: none (the stock surface).
++struct LdsWebAuthnAnswers {
++    bool uvpaa { false };
++    bool conditional { false };
++    std::optional<Vector<KeyValuePair<String, bool>>> capabilities;
++};
++const std::optional<LdsWebAuthnAnswers>& ldsWebAuthn();
++
++// LdsPublicKeyCredential.idl: never created, so its instance members are not reached.
++class LdsPublicKeyCredential final : public LdsCredential {
++public:
++    JSC::JSValue rawId() const { return JSC::jsNull(); }
++    JSC::JSValue response() const { return JSC::jsNull(); }
++    JSC::JSValue authenticatorAttachment() const { return JSC::jsNull(); }
++    JSC::JSValue getClientExtensionResults() const { return JSC::jsNull(); }
++    JSC::JSValue toJSON() const { return JSC::jsNull(); }
++
++    static void isUserVerifyingPlatformAuthenticatorAvailable(Document&, DOMPromiseDeferred<IDLBoolean>&&);
++    static void getClientCapabilities(Document&, DOMPromiseDeferred<IDLRecord<IDLDOMString, IDLBoolean>>&&);
++    // shortcut: the options come back as given (no WebAuthn dictionaries are compiled in); create() and get() reject them
++    static JSC::JSValue parseCreationOptionsFromJSON(JSC::JSValue options) { return options; }
++    static JSC::JSValue parseRequestOptionsFromJSON(JSC::JSValue options) { return options; }
++    static void signalUnknownCredential(JSC::JSValue, DOMPromiseDeferred<void>&&);
++    static void signalAllAcceptedCredentials(JSC::JSValue, DOMPromiseDeferred<void>&&);
++    static void signalCurrentUserDetails(JSC::JSValue, DOMPromiseDeferred<void>&&);
++
++private:
++    LdsPublicKeyCredential() = default;
++};
++
++} // namespace WebCore
+--- /dev/null
++++ b/Source/WebCore/Modules/credentialmanagement/LdsPublicKeyCredential.idl
+@@ -0,0 +1,54 @@
++/*
++ * Copyright (C) 2026 LDS contributors
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS ``AS IS'' AND ANY
++ * EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR
++ * CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
++ * EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
++ * PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
++ * PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
++ * OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++// LDS device-lab (native/webkit 0042): Safari's PublicKeyCredential with LDS_WEBAUTHN. WebKit's own
++// (Modules/webauthn) needs ENABLE_WEB_AUTHN, whose authenticators and their WebCore types are Cocoa-only; this one
++// has Safari's members and answers what the device's Safari answers without a person: whether it has a platform
++// authenticator, its client capabilities, conditional mediation (LdsCredential's). No credential is ever created:
++// navigator.credentials.create() and get() reject as when the person cancels Safari's sheet (LdsCredentialsContainer), so
++// the instance members are never reached. Absent without the parameter.
++[
++    InterfaceName=PublicKeyCredential,
++    EnabledByDeprecatedGlobalSetting=LdsWebAuthnEnabled,
++    Exposed=Window,
++    SecureContext,
++    SkipVTableValidation,
++] interface LdsPublicKeyCredential : LdsCredential {
++    readonly attribute any rawId;
++    readonly attribute any response;
++    readonly attribute any authenticatorAttachment;
++    any getClientExtensionResults();
++    any toJSON();
++
++    [CallWith=CurrentDocument] static Promise<boolean> isUserVerifyingPlatformAuthenticatorAvailable();
++    [CallWith=CurrentDocument] static Promise<record<DOMString, boolean>> getClientCapabilities();
++
++    static any parseCreationOptionsFromJSON(any options);
++    static any parseRequestOptionsFromJSON(any options);
++
++    static Promise<undefined> signalUnknownCredential(any options);
++    static Promise<undefined> signalAllAcceptedCredentials(any options);
++    static Promise<undefined> signalCurrentUserDetails(any options);
++};
+--- /dev/null
++++ b/Source/WebCore/Modules/credentialmanagement/Navigator+LdsCredentials.idl
+@@ -0,0 +1,33 @@
++/*
++ * Copyright (C) 2026 LDS contributors
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS ``AS IS'' AND ANY
++ * EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR
++ * CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
++ * EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
++ * PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
++ * PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
++ * OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++// LDS device-lab (native/webkit 0042): Safari's navigator.credentials with LDS_WEBAUTHN
++// (Navigator+Credentials.idl needs ENABLE_WEB_AUTHN). The cached wrapper keeps it the same object.
++[
++    EnabledByDeprecatedGlobalSetting=LdsWebAuthnEnabled,
++    ImplementedBy=LdsCredentialsContainer
++] partial interface Navigator {
++    [SecureContext, SameObject, CachedAttribute] readonly attribute LdsCredentialsContainer? credentials;
++};
+--- a/Source/WebCore/Sources.txt
++++ b/Source/WebCore/Sources.txt
+@@ -117,6 +117,8 @@
+ Modules/cookie-store/ExtendableCookieChangeEvent.cpp
+ Modules/credentialmanagement/BasicCredential.cpp
+ Modules/credentialmanagement/CredentialsContainer.cpp @cost:3
++Modules/credentialmanagement/LdsCredentialsContainer.cpp
++Modules/credentialmanagement/LdsPublicKeyCredential.cpp
+ Modules/credentialmanagement/NavigatorCredentials.cpp @cost:3
+ Modules/entriesapi/DOMFileSystem.cpp
+ Modules/entriesapi/ErrorCallback.cpp
+--- a/Source/WebCore/page/DeprecatedGlobalSettings.h
++++ b/Source/WebCore/page/DeprecatedGlobalSettings.h
+@@ -114,6 +114,7 @@
+ 
+     // LDS device-lab: Safari's API set (native/webkit 0030-0032), from the web process environment; unset: absent.
+     static bool ldsWebPageNamespaceEnabled(); // LDS_WEB_PAGE_NAMESPACE: window.browser
++    static bool ldsWebAuthnEnabled(); // LDS_WEBAUTHN: Credential, CredentialsContainer, PublicKeyCredential, navigator.credentials (0042)
+     static bool ldsAirPlayEnabled(); // LDS_AIRPLAY: AirPlay's media element surface, no receiver
+     static bool ldsVideoPresentationModeEnabled(); // LDS_VIDEO_PRESENTATION_MODE: webkitSetPresentationMode and the rest
+ 

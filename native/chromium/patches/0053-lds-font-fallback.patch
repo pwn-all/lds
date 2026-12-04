@@ -1,0 +1,327 @@
+LDS-Features: font_fallback switches_file_long
+--- a/content/app/lds_switches_c.inc
++++ b/content/app/lds_switches_c.inc
+@@ -13,6 +13,7 @@
+ #include "media/base/lds_media.h"  // patch 0049
+ #include "services/shape_detection/lds_barcode_formats.h"  // patch 0049
+ #include "third_party/blink/public/common/lds_system_colors.h"  // patch 0049
++#include "third_party/blink/public/common/lds_font_fallback.h"  // patch 0053
+ 
+ namespace content::lds {
+ 
+@@ -228,6 +229,15 @@
+      .problem = [](std::string_view v) -> const char* {
+        return media::LdsParseVideoDevices(v) ? nullptr : "not empty or 1..16 paths /dev/videoN";
+      }},
++    // patch 0053 (font_fallback): an Android profile's fonts.xml families for the character
++    // fallback, base64 JSON (third_party/blink/public/common/lds_font_fallback.h)
++    {.name = "lds-font-fallback",
++     .problem = [](std::string_view v) -> const char* {
++       return blink::lds::LdsParseFontFallback(v)
++                  ? nullptr
++                  : "not base64 JSON [[family, fallbackFor, langs, elegant], ...] of the documented "
++                    "shape";
++     }, .in_file = true},
+ };
+ 
+ }  // namespace content::lds
+--- /dev/null
++++ b/lds/font_fallback_unittest.cc
+@@ -0,0 +1,81 @@
++// Local Device Studio (see native/chromium in LDS), chain C: patch 0053's parser of
++// --lds-font-fallback and its port of Skia's Android fallback order
++// (third_party/blink/public/common/lds_font_fallback.h), and its row in the startup check.
++
++#include <set>
++#include <string>
++#include <vector>
++
++#include "base/base64.h"
++#include "content/app/lds_switches.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "third_party/blink/public/common/lds_font_fallback.h"
++
++namespace blink::lds {
++namespace {
++
++// fonts.xml in miniature: two named families, then fallback families in file order.
++constexpr char kChain[] = R"([
++  ["sans-serif", null, [], true], ["serif", null, [], true],
++  ["02##fallback", "", ["und-Arab"], true], ["03##fallback", "", ["und-Arab"], false],
++  ["04##fallback", "", ["und-Ethi"], true], ["05##fallback", "serif", ["und-Ethi"], true],
++  ["06##fallback", "", ["zh-Hans"], true], ["07##fallback", "", ["zh-Hant", "zh-Bopo"], true],
++  ["08##fallback", "", ["ja"], true], ["09##fallback", "", ["und-Zsye"], true]])";
++
++int Pick(const FontFallback& chain,
++         const std::set<size_t>& glyphs,
++         std::vector<const char*> bcp47,
++         std::string_view family = "") {
++  return LdsAndroidFallback(chain, family, bcp47, [&](size_t i) { return glyphs.contains(i); });
++}
++
++TEST(LdsFontFallbackTest, SkiasAndroidOrder) {
++  const auto parsed = LdsParseFontFallback(base::Base64Encode(kChain));
++  ASSERT_TRUE(parsed);
++  const FontFallback& c = *parsed;
++  // which entries have a glyph for each test character
++  const std::set<size_t> kLatin = {0, 1}, kArabic = {2, 3}, kEthiopic = {4, 5}, kHan = {6, 7, 8},
++                         kEmoji = {9};
++  ASSERT_EQ(c.size(), 10u);
++  EXPECT_FALSE(c[0].fallback_for);
++  EXPECT_EQ(*c[5].fallback_for, "serif");
++  EXPECT_FALSE(c[3].elegant);
++  EXPECT_EQ(c[7].langs, (std::vector<std::string>{"zh-Hant", "zh-Bopo"}));
++  // Han by the text's language: the last locale first, then its parents, then none
++  EXPECT_EQ(Pick(c, kHan, {"en", "ja"}), 8);
++  EXPECT_EQ(Pick(c, kHan, {"ja", "en"}), 8);  // every locale before none
++  EXPECT_EQ(Pick(c, kHan, {"en"}), 6);  // no tag starts with en: the first in file order
++  EXPECT_EQ(Pick(c, kHan, {"zh-Hant-TW"}), 7);
++  EXPECT_EQ(Pick(c, kHan, {"zh"}), 6);  // a tag starting with the locale
++  // the color emoji font by its locale, before any family without the tag
++  EXPECT_EQ(Pick(c, kEmoji, {"en", "und-Zsye"}), 9);
++  // elegant before compact, even with a matching tag
++  EXPECT_EQ(Pick(c, kArabic, {"ar"}), 2);
++  EXPECT_EQ(Pick(c, {3}, {"ar"}), 3);
++  // serif text: the fonts for serif first, then the fallback families
++  EXPECT_EQ(Pick(c, kEthiopic, {"am"}, "serif"), 5);
++  EXPECT_EQ(Pick(c, kEthiopic, {"am"}), 4);
++  EXPECT_EQ(Pick(c, {5}, {"am"}), 5);  // the fonts for another family come last
++  // named families after the fallback families, except the requested one
++  EXPECT_EQ(Pick(c, kLatin, {"en"}), 0);
++  EXPECT_EQ(Pick(c, kLatin, {"en"}, "serif"), 1);
++  EXPECT_EQ(Pick(c, {}, {"en"}), -1);
++}
++
++TEST(LdsFontFallbackTest, TheSwitchIsChecked) {
++  EXPECT_EQ(content::lds::LdsSwitchProblem("lds-font-fallback", base::Base64Encode(kChain)),
++            nullptr);
++  for (const std::string& v :
++       {std::string(), std::string("[]"), base::Base64Encode("[]"), base::Base64Encode("{}"),
++        base::Base64Encode(R"([["a", "", []]])"), base::Base64Encode(R"([["", "", [], true]])"),
++        base::Base64Encode(R"([["a", 1, [], true]])"),
++        base::Base64Encode(R"([["a", "", [""], true]])"),
++        base::Base64Encode(R"([["a", "", "ja", true]])"),
++        base::Base64Encode(R"([["a", "", [], "true"]])")}) {
++    EXPECT_FALSE(LdsParseFontFallback(v)) << v;
++    EXPECT_NE(content::lds::LdsSwitchProblem("lds-font-fallback", v), nullptr) << v;
++  }
++}
++
++}  // namespace
++}  // namespace blink::lds
+--- a/lds/tests_c.gni
++++ b/lds/tests_c.gni
+@@ -13,5 +13,6 @@
+   "platform_media_unittest.cc",
+   "video_devices_unittest.cc",
+   "mac_wheel_unittest.cc",
++  "font_fallback_unittest.cc",
+ ]
+ lds_tests_c_deps = []
+--- /dev/null
++++ b/third_party/blink/public/common/lds_font_fallback.h
+@@ -0,0 +1,147 @@
++// Local Device Studio (see native/chromium in LDS), patch 0053 (feature font_fallback):
++// --lds-font-fallback=<base64 of JSON [[family, fallbackFor, langs, elegant], ...]>, an
++// Android profile's fonts.xml as Skia's SkFontMgr_Android holds it, for the character fallback of
++// Chrome on Android (android/font_cache_android.cc: matchFamilyStyleCharacter), which a Linux
++// build does not have (fontconfig picks there). One entry per family in Skia's order (fonts.xml's,
++// the fonts with a fallbackFor split off right after their family): `family` the name the
++// profile's fontconfig gives it (fonts.xml's name, or "NN##fallback" for a fallback family),
++// `fallbackFor` null for a named family, "" for a fallback family, else the family the split-off
++// fonts are for ("serif"), `langs` its lang tags (at most 8), `elegant` false for
++// variant="compact" only. 1..512 entries, names of 1..127 bytes, tags of 1..35. Header-only: the
++// startup check (content/app/lds_switches_c.inc) refuses what LdsParseFontFallback does not
++// accept.
++
++#ifndef THIRD_PARTY_BLINK_PUBLIC_COMMON_LDS_FONT_FALLBACK_H_
++#define THIRD_PARTY_BLINK_PUBLIC_COMMON_LDS_FONT_FALLBACK_H_
++
++#include <algorithm>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "base/base64.h"
++#include "base/command_line.h"
++#include "base/containers/span.h"
++#include "base/functional/function_ref.h"
++#include "base/json/json_reader.h"
++#include "base/no_destructor.h"
++#include "base/values.h"
++
++namespace blink::lds {
++
++struct FallbackFamily {
++  std::string family;
++  std::optional<std::string> fallback_for;  // nullopt: a named family
++  std::vector<std::string> langs;
++  bool elegant = true;
++};
++using FontFallback = std::vector<FallbackFamily>;
++
++inline std::optional<FontFallback> LdsParseFontFallback(std::string_view v) {
++  std::string json;
++  std::optional<base::Value> doc;
++  if (base::Base64Decode(v, &json)) {
++    doc = base::JSONReader::Read(json, base::JSON_PARSE_RFC);
++  }
++  const base::ListValue* list = doc ? doc->GetIfList() : nullptr;
++  if (!list || list->empty() || list->size() > 512) {
++    return std::nullopt;
++  }
++  FontFallback out;
++  for (const base::Value& entry : *list) {
++    const base::ListValue* e = entry.GetIfList();
++    if (!e || e->size() != 4) {
++      return std::nullopt;
++    }
++    const std::string* name = (*e)[0].GetIfString();
++    const std::string* fallback_for = (*e)[1].GetIfString();
++    const base::ListValue* langs = (*e)[2].GetIfList();
++    if (!name || name->empty() || name->size() > 127 ||
++        !((*e)[1].is_none() || (fallback_for && fallback_for->size() <= 31)) || !langs ||
++        langs->size() > 8 || !(*e)[3].is_bool()) {
++      return std::nullopt;
++    }
++    FallbackFamily& f = out.emplace_back();
++    f.family = *name;
++    f.fallback_for = fallback_for ? std::optional(*fallback_for) : std::nullopt;
++    f.elegant = (*e)[3].GetBool();
++    for (const base::Value& lang : *langs) {
++      const std::string* tag = lang.GetIfString();
++      if (!tag || tag->empty() || tag->size() > 35) {
++        return std::nullopt;
++      }
++      f.langs.push_back(*tag);
++    }
++  }
++  return out;
++}
++
++// The entry Chrome on Android falls back to for a character, or -1: SkFontMgr_Android::
++// onMatchFamilyStyleCharacter's order (third_party/skia/src/ports/SkFontMgr_android.cpp) over
++// `chain` for a request of `family` ("" or "serif") and the locales `bcp47`, the last first, each
++// then its parents ("zh-Hant-TW", "zh-Hant", "zh"), then none; a family's tag must start with the
++// locale. The elegant families are tried before the compact ones, `family` before "". `has_glyph(i)`
++// tells whether entry i's face for the request's style has the character.
++inline int LdsAndroidFallback(const FontFallback& chain,
++                              std::string_view family,
++                              base::span<const char* const> bcp47,
++                              base::FunctionRef<bool(size_t)> has_glyph) {
++  // Skia's five groups: the named family `family`, the fonts for it, the fallback families, the
++  // other named families, the fonts for another family (the first two for a named request only).
++  auto find = [&](std::string_view name, std::string_view lang, bool elegant) -> int {
++    for (int group = name.empty() ? 2 : 0; group < 5; ++group) {
++      for (size_t i = 0; i < chain.size(); ++i) {
++        const FallbackFamily& f = chain[i];
++        const bool in_group =
++            !f.fallback_for ? (group == 0 && f.family == name) || (group == 3 && f.family != name)
++                            : (group == 1 && *f.fallback_for == name) ||
++                                  (group == 2 && f.fallback_for->empty()) ||
++                                  (group == 4 && !f.fallback_for->empty() && *f.fallback_for != name);
++        if (in_group && f.elegant == elegant &&
++            (lang.empty() || std::ranges::any_of(f.langs, [&](const std::string& tag) {
++               return tag.starts_with(lang);
++             })) &&
++            has_glyph(i)) {
++          return static_cast<int>(i);
++        }
++      }
++    }
++    return -1;
++  };
++  const std::string_view names[] = {family, ""};
++  for (size_t n = 0; n < (family.empty() ? 1u : 2u); ++n) {
++    for (bool elegant : {true, false}) {
++      for (size_t k = bcp47.size(); k-- > 0;) {
++        for (std::string_view lang = bcp47[k]; !lang.empty();) {
++          if (const int i = find(names[n], lang, elegant); i >= 0) {
++            return i;
++          }
++          const size_t dash = lang.rfind('-');
++          lang = dash == std::string_view::npos ? std::string_view() : lang.substr(0, dash);
++        }
++      }
++      if (const int i = find(names[n], "", elegant); i >= 0) {
++        return i;
++      }
++    }
++  }
++  return -1;
++}
++
++// The profile's fonts.xml families, or nullptr: this build's own (fontconfig) fallback.
++inline const FontFallback* LdsAndroidFontFallback() {
++  static const base::NoDestructor<std::optional<FontFallback>> chain([] {
++    const base::CommandLine* cl = base::CommandLine::InitializedForCurrentProcess()
++                                      ? base::CommandLine::ForCurrentProcess()
++                                      : nullptr;
++    return cl && cl->HasSwitch("lds-font-fallback")  // checked at startup (lds_switches_c.inc)
++               ? LdsParseFontFallback(cl->GetSwitchValueASCII("lds-font-fallback"))
++               : std::nullopt;
++  }());
++  return chain->has_value() ? &**chain : nullptr;
++}
++
++}  // namespace blink::lds
++
++#endif  // THIRD_PARTY_BLINK_PUBLIC_COMMON_LDS_FONT_FALLBACK_H_
+--- a/third_party/blink/renderer/platform/fonts/linux/font_cache_linux.cc
++++ b/third_party/blink/renderer/platform/fonts/linux/font_cache_linux.cc
+@@ -25,10 +25,13 @@
+ #include "third_party/blink/renderer/platform/fonts/font_cache.h"
+ 
+ #include "build/build_config.h"
++#include "third_party/blink/public/common/lds_font_fallback.h"
+ #include "third_party/blink/public/platform/linux/web_sandbox_support.h"
+ #include "third_party/blink/public/platform/platform.h"
++#include "third_party/blink/renderer/platform/fonts/font_face_creation_params.h"
+ #include "third_party/blink/renderer/platform/fonts/font_fallback_priority.h"
+ #include "third_party/blink/renderer/platform/fonts/font_platform_data.h"
++#include "third_party/blink/renderer/platform/fonts/opentype/color_table_lookup.h"
+ #include "third_party/blink/renderer/platform/fonts/simple_font_data.h"
+ #include "third_party/blink/renderer/platform/runtime_enabled_features.h"
+ #include "third_party/blink/renderer/platform/text/character.h"
+@@ -70,6 +73,40 @@
+     UChar32 c,
+     const SimpleFontData*,
+     FontFallbackPriority fallback_priority) {
++  // Local Device Studio (--lds-font-fallback, patch 0053): an Android profile's
++  // fallback as android/font_cache_android.cc picks it through Skia's SkFontMgr_Android: the
++  // profile's fonts.xml families in Skia's order for the text's locales (CJK by language, the color
++  // emoji font by und-Zsye), the first whose face for this style has the character.
++  if (const lds::FontFallback* android = lds::LdsAndroidFontFallback()) {
++    auto face = [&](size_t i) {
++      return GetFontPlatformData(
++          font_description,
++          FontFaceCreationParams(AtomicString::FromUtf8((*android)[i].family)),
++          AlternateFontName::kNoAlternate);
++    };
++    auto pick = [&](FontFallbackPriority priority) -> const FontPlatformData* {
++      const Bcp47Vector locales = GetBcp47LocaleForRequest(font_description, priority);
++      const int i = lds::LdsAndroidFallback(
++          *android,
++          font_description.GenericFamily() == FontDescription::kSerifFamily ? "serif" : "",
++          base::span(locales), [&](size_t i) {
++            const FontPlatformData* data = face(i);
++            return data && data->FontContainsCharacter(c);
++          });
++      return i < 0 ? nullptr : face(i);
++    };
++    if (fallback_priority == FontFallbackPriority::kText && unicode::IsEmoji(c)) {
++      fallback_priority = FontFallbackPriority::kEmojiText;
++    }
++    const FontPlatformData* data = pick(fallback_priority);
++    // Text presentation of an emoji found a color font: a monochrome one, as Android does.
++    if (IsTextPresentationEmoji(fallback_priority) && data && data->Typeface() &&
++        ColorTableLookup::TypefaceHasAnySupportedColorTable(data->Typeface())) {
++      data = pick(FontFallbackPriority::kText);
++    }
++    return data ? FontDataFromFontPlatformData(data) : GetLastResortFallbackFont(font_description);
++  }
++
+   if (IsEmojiPresentationEmoji(fallback_priority)) {
+     // FIXME crbug.com/591346: We're overriding the fallback character here
+     // with the FAMILY emoji in the hope to find a suitable emoji font.

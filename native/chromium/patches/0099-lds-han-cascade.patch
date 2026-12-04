@@ -1,0 +1,120 @@
+LDS-Features: han_cascade
+--- a/third_party/blink/renderer/platform/fonts/linux/font_cache_linux.cc
++++ b/third_party/blink/renderer/platform/fonts/linux/font_cache_linux.cc
+@@ -31,14 +31,46 @@
+ #include "third_party/blink/renderer/platform/fonts/font_face_creation_params.h"
+ #include "third_party/blink/renderer/platform/fonts/font_fallback_priority.h"
+ #include "third_party/blink/renderer/platform/fonts/font_platform_data.h"
++#include "third_party/blink/renderer/platform/fonts/lds_font_platform.h"
+ #include "third_party/blink/renderer/platform/fonts/opentype/color_table_lookup.h"
+ #include "third_party/blink/renderer/platform/fonts/simple_font_data.h"
+ #include "third_party/blink/renderer/platform/runtime_enabled_features.h"
+ #include "third_party/blink/renderer/platform/text/character.h"
+ #include "ui/gfx/font_fallback_linux.h"
+ 
++#include <unicode/uscript.h>
++
+ namespace blink {
+ 
++namespace {
++
++// Local Device Studio (patch 0099, --lds-font-platform=mac): the families after which CoreText's
++// default cascade draws Han in Songti SC (serif, script and handwriting faces); after every other
++// font it takes PingFang SC, after the system font .PingFang UI Text SC. Measured with Chrome on
++// macOS 27.2 (CSS.getPlatformFontsForNode of a Han character after each of a MacBook Air M4's 161
++// families and the generic ones): Chrome on a Mac falls back with the primary font's
++// cascade, LDS's fontconfig fallback had no primary font and took Hiragino Sans GB (a 24 px line at
++// 16 px where the device's is 22.5).
++bool LdsSongtiCascade(const String& family) {
++  static constexpr const char* kFamilies[] = {
++      "Academy Engraved LET", "American Typewriter", "Apple Chancery", "Baskerville",
++      "Big Caslon", "Bodoni 72", "Bodoni 72 Oldstyle", "Bodoni 72 Smallcaps", "Bradley Hand",
++      "Brush Script MT", "Chalkboard", "Chalkboard SE", "Charter", "Cochin", "Comic Sans MS",
++      "Copperplate", "Didot", "Georgia", "Gurmukhi MN", "Herculanum", "Hoefler Text",
++      "ITF Devanagari", "Kokonor", "Luminari", "Marker Felt", "Mshtakan", "Noteworthy",
++      "PT Serif", "PT Serif Caption", "Palatino", "Party LET", "Plantagenet Cherokee",
++      "Raanana", "Rockwell", "STIX Two Math", "STIX Two Text", "Savoye LET", "SignPainter",
++      "Snell Roundhand", "Times", "Times New Roman", "Trattatello", "Zapfino"};
++  for (const char* f : kFamilies) {
++    if (family == f) {
++      return true;
++    }
++  }
++  return false;
++}
++
++}  // namespace
++
+ static AtomicString& MutableSystemFontFamily() {
+   DEFINE_THREAD_SAFE_STATIC_LOCAL(AtomicString, system_font_family, ());
+   return system_font_family;
+@@ -71,7 +103,7 @@
+ const SimpleFontData* FontCache::PlatformFallbackFontForCharacter(
+     const FontDescription& font_description,
+     UChar32 c,
+-    const SimpleFontData*,
++    const SimpleFontData* font_data_to_substitute,
+     FontFallbackPriority fallback_priority) {
+   // Local Device Studio (--lds-font-fallback, patch 0053): an Android profile's
+   // fallback as android/font_cache_android.cc picks it through Skia's SkFontMgr_Android: the
+@@ -125,6 +157,60 @@
+       return font_data;
+   }
+ 
++  // Local Device Studio (patch 0099, --lds-font-platform=mac): Han in the face CoreText takes. With
++  // a Han locale (LayoutLocale::LocaleForHan: the content's, else the first of the languages that
++  // names one, else the UI locale's), which Chrome on macOS hands CoreText, that language's face
++  // whatever the primary font: Simplified Chinese PingFang SC, Traditional PingFang TC, Japanese
++  // Hiragino Kaku Gothic ProN, Korean Apple SD Gothic Neo (Chrome 158 on macOS 27.2 in
++  // zh-Hans, zh-Hant, ja and ko, CSS.getPlatformFontsForNode of 永 after each of a MacBook Air M4's
++  // 161 families and the generic ones). Without one (ru, en, ...), the face CoreText's cascade
++  // takes after the primary font: Songti SC after a serif, script or handwriting face
++  // (LdsSongtiCascade), .PingFang UI Text SC after the system font, PingFang SC after any other.
++  // PingFang (hvgl outlines since macOS 26) is drawn only through CoreText (mac-0100): where the
++  // set's family of that name is an alias, the face with its line box stands in: Songti SC for
++  // PingFang SC (hhea 1060/-340/0, as PingFang SC), Songti TC for PingFang TC, Heiti SC for
++  // .PingFang UI Text SC (16 px at 16 px). Their advances lack PingFang's 'trak' (at 16 px
++  // PingFang SC's 16.33, .PingFang UI Text SC's 15.875, the stand-ins' 16).
++  if (GetLdsFontPlatform() == LdsFontPlatform::kMac &&
++      fallback_priority == FontFallbackPriority::kText) {
++    UErrorCode status = U_ZERO_ERROR;
++    if (uscript_getScript(c, &status) == USCRIPT_HAN && U_SUCCESS(status)) {
++      // a face's own family name, English where it has one; not FontFamilyName(), the name table's
++      // first (localized for SF and for CoreText's PingFang SC, mac-0100)
++      auto own_family = [](const SimpleFontData* data) {
++        SkString name;
++        if (data) {
++          data->PlatformData().Typeface()->getFamilyName(&name);
++        }
++        return String::FromUtf8(std::string_view(name.c_str(), name.size()));
++      };
++      const LayoutLocale* han = LayoutLocale::LocaleForHan(font_description.Locale());
++      const UScriptCode han_script = han ? han->GetScriptForHan() : USCRIPT_COMMON;
++      const String primary = own_family(font_data_to_substitute);
++      const char* const songti[] = {"Songti SC"};
++      const char* const system[] = {".PingFang UI Text SC", "Heiti SC"};
++      const char* const pingfang[] = {"PingFang SC", "Songti SC"};
++      const char* const pingfang_tc[] = {"PingFang TC", "Songti TC"};
++      const char* const japanese[] = {"Hiragino Kaku Gothic ProN"};
++      const char* const korean[] = {"Apple SD Gothic Neo"};
++      base::span<const char* const> families =
++          han_script == USCRIPT_SIMPLIFIED_HAN        ? base::span<const char* const>(pingfang)
++          : han_script == USCRIPT_TRADITIONAL_HAN     ? base::span<const char* const>(pingfang_tc)
++          : han_script == USCRIPT_KATAKANA_OR_HIRAGANA ? base::span<const char* const>(japanese)
++          : han_script == USCRIPT_HANGUL              ? base::span<const char* const>(korean)
++          : LdsSongtiCascade(primary)                 ? base::span<const char* const>(songti)
++          : primary == "System Font"                  ? base::span<const char* const>(system)
++                                                      : base::span<const char* const>(pingfang);
++      for (const char* family : families) {
++        const SimpleFontData* data =
++            GetFontData(font_description, AtomicString::FromUtf8(family));
++        if (data && own_family(data) == family && data->GlyphForCharacter(c)) {
++          return data;
++        }
++      }
++    }
++  }
++
+   // Many Linux distributions' fontconfig rules (e.g., 65-nonlatin.conf) only
+   // list legacy fonts for Urdu ("ur") and do not yet include "Noto Nastaliq
+   // Urdu". Prefer "Noto Nastaliq Urdu" when the locale script is

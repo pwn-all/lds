@@ -1,0 +1,615 @@
+LDS-Features: barcode_decoder
+--- /dev/null
++++ b/lds/barcode_decoder_unittest.cc
+@@ -0,0 +1,128 @@
++// Local Device Studio (see native/chromium in LDS), chain C: patch 0061's decoder
++// (third_party/lds_zxing/lds_zxing.h) on symbols drawn here: what BarcodeDetector.detect() gets
++// for the device's formats.
++
++#include <stdint.h>
++
++#include <array>
++#include <initializer_list>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "services/shape_detection/lds_barcode_formats.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "third_party/lds_zxing/lds_zxing.h"
++
++namespace lds_zxing {
++namespace {
++
++constexpr int kScale = 4;  // pixels per module
++constexpr int kQuiet = 10;  // modules of white around the symbol
++
++// A QR Code (version 1, "LDS 0061"), and the top rows of linear symbols ('#': a dark module).
++constexpr std::array<const char*, 21> kQr = {
++    "#######...###.#######", "#.....#.#.#.#.#.....#", "#.###.#.#..#..#.###.#",
++    "#.###.#.##....#.###.#", "#.###.#.#####.#.###.#", "#.....#.###...#.....#",
++    "#######.#.#.#.#######", "..........#.#........", "..#..####..#.#.#####.",
++    "##..#....#####....#.#", "#.###.###..#.##..#...", "#..#...#...#.#..#..##",
++    "####.####.###....#.#.", "........#.#........##", "#######.###.#########",
++    "#.....#.#...#.#......", "#.###.#..##....#.##.#", "#.###.#..#.#..###....",
++    "#.###.#.##..#...#####", "#.....#..#..###.....#", "#######..#...#.#.####",
++};
++// UPC-A 123456789012, drawn as the EAN-13 0123456789012 it is
++constexpr const char* kUpcA =
++    "#.#..##..#..#..##.####.#.#...##.##...#.#.####.#.#.#...#..#..#...###.#..###..#.##..##.##.##..#.#";
++constexpr const char* kUpcE = "#.#.##..##..#..##.####.#..###.#.###..#.#.####.#.#.#";  // 01234565
++
++struct Image {
++  std::vector<uint8_t> luminances;
++  int width = 0;
++  int height = 0;
++};
++
++Image Draw(const std::vector<std::string>& rows) {
++  Image image;
++  image.width = (static_cast<int>(rows[0].size()) + 2 * kQuiet) * kScale;
++  image.height = (static_cast<int>(rows.size()) + 2 * kQuiet) * kScale;
++  image.luminances.assign(static_cast<size_t>(image.width) * image.height, 255);
++  for (int y = 0; y < image.height; ++y) {
++    for (int x = 0; x < image.width; ++x) {
++      const int r = y / kScale - kQuiet;
++      const int c = x / kScale - kQuiet;
++      if (r >= 0 && r < static_cast<int>(rows.size()) && c >= 0 &&
++          c < static_cast<int>(rows[r].size()) && rows[r][c] == '#') {
++        image.luminances[static_cast<size_t>(y) * image.width + x] = 0;
++      }
++    }
++  }
++  return image;
++}
++
++Image DrawLinear(const char* bars) {
++  return Draw(std::vector<std::string>(20, bars));  // 20 modules tall
++}
++
++uint32_t Formats(std::initializer_list<const char*> names) {
++  uint32_t formats = 0;
++  for (const char* name : names) {
++    const auto indexes = shape_detection::lds::LdsParseBarcodeFormats(name);
++    formats |= 1u << indexes->front();
++  }
++  return formats;
++}
++
++std::vector<std::pair<int, std::string>> Read(const Image& image, uint32_t formats) {
++  std::vector<std::pair<int, std::string>> out;
++  for (const Barcode& b : Detect(image.luminances, image.width, image.height, formats)) {
++    out.emplace_back(b.format, b.raw_value);
++  }
++  return out;
++}
++
++constexpr int kEan13 = 6, kQrCode = 10, kUpcAFormat = 12, kUpcEFormat = 13;
++
++TEST(LdsBarcodeDecoderTest, AQrCodeWithItsCornersClockwiseFromTopLeft) {
++  const Image qr = Draw({kQr.begin(), kQr.end()});
++  const std::vector<Barcode> found =
++      Detect(qr.luminances, qr.width, qr.height, Formats({"qr_code", "ean_13"}));
++  ASSERT_EQ(found.size(), 1u);
++  EXPECT_EQ(found[0].format, kQrCode);
++  EXPECT_EQ(found[0].raw_value, "LDS 0061");
++  const float a = kQuiet * kScale;
++  const float b = a + 21 * kScale;
++  const std::array<std::pair<float, float>, 4> want = {{{a, a}, {b, a}, {b, b}, {a, b}}};
++  for (size_t i = 0; i < want.size(); ++i) {  // the fourth corner is estimated, not found
++    EXPECT_NEAR(found[0].corners[i].first, want[i].first, 1.5) << i;
++    EXPECT_NEAR(found[0].corners[i].second, want[i].second, 1.5) << i;
++  }
++}
++
++TEST(LdsBarcodeDecoderTest, OnlyTheFormatsAskedFor) {
++  const Image qr = Draw({kQr.begin(), kQr.end()});
++  EXPECT_TRUE(Read(qr, Formats({"ean_13", "upc_a", "data_matrix"})).empty());
++  EXPECT_TRUE(Read(qr, 0).empty());
++  EXPECT_TRUE(Read(DrawLinear(kUpcE), Formats({"qr_code", "ean_13", "upc_a"})).empty());
++}
++
++TEST(LdsBarcodeDecoderTest, UpcAsChromeOnAndroidReportsThem) {
++  // Play services: UPC-A in 12 digits; a detector without upc_a (Vision) sees the EAN-13.
++  const Image upc_a = DrawLinear(kUpcA);
++  using R = std::vector<std::pair<int, std::string>>;
++  EXPECT_EQ(Read(upc_a, Formats({"ean_13", "upc_a"})), (R{{kUpcAFormat, "123456789012"}}));
++  EXPECT_EQ(Read(upc_a, Formats({"upc_a"})), (R{{kUpcAFormat, "123456789012"}}));
++  EXPECT_EQ(Read(upc_a, Formats({"ean_13"})), (R{{kEan13, "0123456789012"}}));
++  EXPECT_EQ(Read(DrawLinear(kUpcE), Formats({"upc_e"})), (R{{kUpcEFormat, "01234565"}}));
++}
++
++TEST(LdsBarcodeDecoderTest, AnImageItCannotTakeHasNone) {
++  Image qr = Draw({kQr.begin(), kQr.end()});
++  const uint32_t all = Formats({"qr_code"});
++  EXPECT_TRUE(Detect(qr.luminances, qr.width, qr.height + 1, all).empty());  // too few pixels
++  EXPECT_TRUE(Detect(qr.luminances, 0, 0, all).empty());
++  EXPECT_TRUE(Detect({}, 0, 0, all).empty());
++  EXPECT_TRUE(Read({std::vector<uint8_t>(64 * 48, 255), 64, 48}, ~0u).empty());  // blank
++}
++
++}  // namespace
++}  // namespace lds_zxing
+--- a/lds/tests_c.gni
++++ b/lds/tests_c.gni
+@@ -14,5 +14,6 @@
+   "video_devices_unittest.cc",
+   "mac_wheel_unittest.cc",
+   "font_fallback_unittest.cc",
++  "barcode_decoder_unittest.cc",
+ ]
+-lds_tests_c_deps = []
++lds_tests_c_deps = [ "//third_party/lds_zxing" ]
+--- a/services/shape_detection/BUILD.gn
++++ b/services/shape_detection/BUILD.gn
+@@ -100,6 +100,9 @@
+       "barcode_detection_provider_impl.cc",
+       "barcode_detection_provider_impl.h",
+     ]
++
++    # Local Device Studio (patch 0061): zxing-cpp's readers for --lds-barcode-formats.
++    deps += [ "//third_party/lds_zxing" ]
+   }
+ 
+   if (is_android) {
+--- a/services/shape_detection/barcode_detection_provider_impl.cc
++++ b/services/shape_detection/barcode_detection_provider_impl.cc
+@@ -4,24 +4,71 @@
+ 
+ #include "services/shape_detection/barcode_detection_provider_impl.h"
+ 
++#include <algorithm>
++#include <limits>
+ #include <vector>
+ 
+ #include "base/logging.h"
++#include "base/numerics/checked_math.h"
+ #include "mojo/public/cpp/bindings/self_owned_receiver.h"
+ #include "services/shape_detection/public/mojom/barcodedetection.mojom.h"
+ #include "services/shape_detection/lds_barcode_formats.h"
++#include "third_party/lds_zxing/lds_zxing.h"
++#include "third_party/skia/include/core/SkColor.h"
++#include "ui/gfx/geometry/point_f.h"
++#include "ui/gfx/geometry/rect_f.h"
+ 
+ namespace shape_detection {
+ 
+ namespace {
+ 
+-// Local Device Studio (--lds-barcode-formats, patch 0049): the device's detector, which this
+-// build has no decoder for: every image has no barcode in it.
++// Local Device Studio (--lds-barcode-formats, patch 0049): the device's detector. Patch 0061
++// (feature barcode_decoder) decodes with zxing-cpp's readers
++// (third_party/lds_zxing) the formats of the device the page asks for (all of them when it names
++// none), as Play services or Vision answer: rawValue, format, the four corners clockwise from the
++// symbol's top-left and the box around them.
+ class LdsBarcodeDetection : public mojom::BarcodeDetection {
+  public:
++  explicit LdsBarcodeDetection(uint32_t formats) : formats_(formats) {}
++
+   void Detect(const SkBitmap& bitmap, DetectCallback callback) override {
+-    std::move(callback).Run({});
++    // The luminance of Chrome's own detector on Linux (barcode_detection_impl_chrome.cc).
++    const int width = bitmap.width();
++    const int height = bitmap.height();
++    std::vector<uint8_t> luminances(
++        (base::CheckedNumeric<size_t>(width) * height).ValueOrDie());
++    for (int y = 0; y < height; y++) {
++      for (int x = 0; x < width; x++) {
++        const SkColor color = bitmap.getColor(x, y);
++        luminances[static_cast<size_t>(y) * width + x] =
++            (2 * SkColorGetR(color) + 5 * SkColorGetG(color) + SkColorGetB(color)) / 8;
++      }
++    }
++    std::vector<mojom::BarcodeDetectionResultPtr> results;
++    for (const lds_zxing::Barcode& barcode :
++         lds_zxing::Detect(luminances, width, height, formats_)) {
++      auto result = mojom::BarcodeDetectionResult::New();
++      float xmin = std::numeric_limits<float>::infinity();
++      float ymin = xmin;
++      float xmax = -xmin;
++      float ymax = -xmin;
++      for (const auto& [x, y] : barcode.corners) {
++        result->corner_points.emplace_back(x, y);
++        xmin = std::min(xmin, x);
++        ymin = std::min(ymin, y);
++        xmax = std::max(xmax, x);
++        ymax = std::max(ymax, y);
++      }
++      result->bounding_box = gfx::RectF(xmin, ymin, xmax - xmin, ymax - ymin);
++      result->raw_value = barcode.raw_value;
++      result->format = static_cast<mojom::BarcodeFormat>(barcode.format);
++      results.push_back(std::move(result));
++    }
++    std::move(callback).Run(std::move(results));
+   }
++
++ private:
++  const uint32_t formats_;  // bit i: lds::kBarcodeFormatNames[i]
+ };
+ 
+ static_assert(static_cast<int>(mojom::BarcodeFormat::AZTEC) == 0 &&
+@@ -34,8 +81,16 @@
+ void BarcodeDetectionProviderImpl::CreateBarcodeDetection(
+     mojo::PendingReceiver<shape_detection::mojom::BarcodeDetection> receiver,
+     shape_detection::mojom::BarcodeDetectorOptionsPtr options) {
+-  if (lds::LdsBarcodeFormatIndexes()) {
+-    mojo::MakeSelfOwnedReceiver(std::make_unique<LdsBarcodeDetection>(), std::move(receiver));
++  if (const auto& indexes = lds::LdsBarcodeFormatIndexes()) {
++    uint32_t formats = 0;
++    for (int i : *indexes) {
++      if (options->formats.empty() ||
++          std::ranges::contains(options->formats, static_cast<mojom::BarcodeFormat>(i))) {
++        formats |= 1u << i;
++      }
++    }
++    mojo::MakeSelfOwnedReceiver(std::make_unique<LdsBarcodeDetection>(formats),
++                                std::move(receiver));
+     return;
+   }
+   DLOG(ERROR) << "Platform not supported for Barcode Detection Service.";
+--- a/services/shape_detection/lds_barcode_formats.h
++++ b/services/shape_detection/lds_barcode_formats.h
+@@ -3,9 +3,9 @@
+ // supports, in its order (BarcodeDetector.getSupportedFormats(): Google Play services on Android,
+ // the Vision framework on a Mac), by the Shape Detection API's names (aztec, code_128, code_39,
+ // code_93, codabar, data_matrix, ean_13, ean_8, itf, pdf417, qr_code, unknown, upc_a, upc_e).
+-// This Linux build has no barcode decoder: detect() resolves with no barcodes, as for an image
+-// without one. Header-only: the startup check (content/app/lds_switches_c.inc) refuses what
+-// LdsParseBarcodeFormats does not accept.
++// detect() decodes those formats with zxing-cpp (patch 0061, feature barcode_decoder); without it
++// it resolves with no barcodes, as for an image without one. Header-only: the startup check
++// (content/app/lds_switches_c.inc) refuses what LdsParseBarcodeFormats does not accept.
+ 
+ #ifndef SERVICES_SHAPE_DETECTION_LDS_BARCODE_FORMATS_H_
+ #define SERVICES_SHAPE_DETECTION_LDS_BARCODE_FORMATS_H_
+--- /dev/null
++++ b/third_party/lds_zxing/BUILD.gn
+@@ -0,0 +1,115 @@
++# Local Device Studio (see native/chromium in LDS), patch 0061 (feature barcode_decoder):
++# zxing-cpp's readers (Apache-2.0), the open decoder behind BarcodeDetector.detect() for
++# --lds-barcode-formats (services/shape_detection/barcode_detection_provider_impl.cc).
++# native/chromium/build.sh unpacks the pinned release (zxing-cpp-3.1.1.tar.gz, checked by its
++# SHA-256) into src/; this file lists what its CMake build compiles with ZXING_READERS and without
++# writers, and Version.h stands for the header CMake generates. zxing-cpp reports errors with C++
++# exceptions: they are on in this target only, and lds_zxing.cc catches them all.
++
++static_library("lds_zxing") {
++  public = [ "lds_zxing.h" ]
++  sources = [
++    "Version.h",
++    "lds_zxing.cc",
++    "src/core/src/Barcode.cpp",
++    "src/core/src/BarcodeFormat.cpp",
++    "src/core/src/BitArray.cpp",
++    "src/core/src/BitMatrix.cpp",
++    "src/core/src/BitMatrixIO.cpp",
++    "src/core/src/CharacterSet.cpp",
++    "src/core/src/Content.cpp",
++    "src/core/src/CreateBarcode.cpp",
++    "src/core/src/ECI.cpp",
++    "src/core/src/Error.cpp",
++    "src/core/src/GTIN.cpp",
++    "src/core/src/HRI.cpp",
++    "src/core/src/JSON.cpp",
++    "src/core/src/ReadBarcode.cpp",
++    "src/core/src/ReedSolomon.cpp",
++    "src/core/src/Utf.cpp",
++    "src/core/src/WriteBarcode.cpp",
++    "src/core/src/ZXingCpp.cpp",
++    "src/core/src/BinaryBitmap.cpp",
++    "src/core/src/BitSource.cpp",
++    "src/core/src/ConcentricFinder.cpp",
++    "src/core/src/GlobalHistogramBinarizer.cpp",
++    "src/core/src/GridSampler.cpp",
++    "src/core/src/HybridBinarizer.cpp",
++    "src/core/src/LocalGrid.cpp",
++    "src/core/src/MultiFormatReader.cpp",
++    "src/core/src/PerspectiveTransform.cpp",
++    "src/core/src/ResultPoint.cpp",
++    "src/core/src/TextDecoder.cpp",
++    "src/core/src/WhiteRectDetector.cpp",
++    "src/core/src/aztec/AZDecoder.cpp",
++    "src/core/src/aztec/AZDetector.cpp",
++    "src/core/src/aztec/AZReader.cpp",
++    "src/core/src/datamatrix/DMBitLayout.cpp",
++    "src/core/src/datamatrix/DMDataBlock.cpp",
++    "src/core/src/datamatrix/DMDecoder.cpp",
++    "src/core/src/datamatrix/DMDetector.cpp",
++    "src/core/src/datamatrix/DMReader.cpp",
++    "src/core/src/datamatrix/DMVersion.cpp",
++    "src/core/src/libzueci/zueci.c",
++    "src/core/src/maxicode/MCBitMatrixParser.cpp",
++    "src/core/src/maxicode/MCDecoder.cpp",
++    "src/core/src/maxicode/MCReader.cpp",
++    "src/core/src/oned/ODCodabarReader.cpp",
++    "src/core/src/oned/ODCode128Reader.cpp",
++    "src/core/src/oned/ODCode39Reader.cpp",
++    "src/core/src/oned/ODCode93Reader.cpp",
++    "src/core/src/oned/ODDataBarCommon.cpp",
++    "src/core/src/oned/ODDataBarExpandedBitDecoder.cpp",
++    "src/core/src/oned/ODDataBarExpandedReader.cpp",
++    "src/core/src/oned/ODDataBarLimitedReader.cpp",
++    "src/core/src/oned/ODDataBarReader.cpp",
++    "src/core/src/oned/ODDXFilmEdgeReader.cpp",
++    "src/core/src/oned/ODITFReader.cpp",
++    "src/core/src/oned/ODMultiUPCEANReader.cpp",
++    "src/core/src/oned/ODReader.cpp",
++    "src/core/src/oned/ODTelepenReader.cpp",
++    "src/core/src/oned/ODUPCEANCommon.cpp",
++    "src/core/src/pdf417/MicroPDFReader.cpp",
++    "src/core/src/pdf417/PDF417.cpp",
++    "src/core/src/pdf417/PDFBarcodeValue.cpp",
++    "src/core/src/pdf417/PDFBoundingBox.cpp",
++    "src/core/src/pdf417/PDFCodewordDecoder.cpp",
++    "src/core/src/pdf417/PDFDecoder.cpp",
++    "src/core/src/pdf417/PDFDetectionResult.cpp",
++    "src/core/src/pdf417/PDFDetectionResultColumn.cpp",
++    "src/core/src/pdf417/PDFDetector.cpp",
++    "src/core/src/pdf417/PDFReader.cpp",
++    "src/core/src/pdf417/PDFScanningDecoder.cpp",
++    "src/core/src/pdf417/ZXBigInteger.cpp",
++    "src/core/src/qrcode/QRBitMatrixParser.cpp",
++    "src/core/src/qrcode/QRCodecMode.cpp",
++    "src/core/src/qrcode/QRDataBlock.cpp",
++    "src/core/src/qrcode/QRDecoder.cpp",
++    "src/core/src/qrcode/QRDetector.cpp",
++    "src/core/src/qrcode/QRErrorCorrectionLevel.cpp",
++    "src/core/src/qrcode/QRFormatInformation.cpp",
++    "src/core/src/qrcode/QRReader.cpp",
++    "src/core/src/qrcode/QRVersion.cpp",
++  ]
++  include_dirs = [
++    ".",
++    "src/core/src",
++  ]
++  # librscpp/poly.h calls std::abs without <cstdlib>, which this libc++ does not bring in otherwise.
++  cflags_cc = [
++    "-include",
++    "cstdlib",
++  ]
++  defines = [
++    "ZXING_INTERNAL",
++    "ZUECI_EMBED_NO_TO_ECI",  # libzueci's encoder is for writers
++  ]
++  configs -= [
++    "//build/config/compiler:chromium_code",
++    "//build/config/compiler:no_exceptions",
++  ]
++  configs += [
++    "//build/config/compiler:no_chromium_code",
++    "//build/config/compiler:exceptions",
++  ]
++}
+--- /dev/null
++++ b/third_party/lds_zxing/README.chromium
+@@ -0,0 +1,18 @@
++Name: zxing-cpp
++Short Name: zxing-cpp
++URL: https://github.com/zxing-cpp/zxing-cpp
++Version: 3.1.1
++Date: 2026-07-29
++License: Apache-2.0
++License File: src/LICENSE
++Security Critical: yes
++Shipped: yes
++
++Description:
++Local Device Studio (see native/chromium in LDS), patch 0061: zxing-cpp's barcode readers for
++BarcodeDetector.detect() with --lds-barcode-formats. native/chromium/build.sh unpacks the release
++archive zxing-cpp-3.1.1.tar.gz (checked by its SHA-256) into src/.
++
++Local Modifications:
++None to the sources. BUILD.gn lists the readers' files, Version.h stands for the header zxing-cpp's
++CMake build generates, lds_zxing.cc/.h are the interface to services/shape_detection.
+--- /dev/null
++++ b/third_party/lds_zxing/Version.h
+@@ -0,0 +1,23 @@
++// Local Device Studio (see native/chromium in LDS), patch 0061 (feature barcode_decoder):
++// zxing-cpp's configuration header, which its CMake build generates from core/Version.h.in.
++// Readers only, every symbology on, no writers and no experimental API.
++
++#ifndef THIRD_PARTY_LDS_ZXING_VERSION_H_
++#define THIRD_PARTY_LDS_ZXING_VERSION_H_
++
++#define ZXING_READERS
++
++#define ZXING_ENABLE_1D 1
++#define ZXING_ENABLE_AZTEC 1
++#define ZXING_ENABLE_DATAMATRIX 1
++#define ZXING_ENABLE_MAXICODE 1
++#define ZXING_ENABLE_PDF417 1
++#define ZXING_ENABLE_QRCODE 1
++
++#define ZXING_VERSION_MAJOR 3
++#define ZXING_VERSION_MINOR 1
++#define ZXING_VERSION_PATCH 1
++#define ZXING_VERSION_SUFFIX ""
++#define ZXING_VERSION_STR "3.1.1"
++
++#endif  // THIRD_PARTY_LDS_ZXING_VERSION_H_
+--- /dev/null
++++ b/third_party/lds_zxing/lds_zxing.cc
+@@ -0,0 +1,142 @@
++// Local Device Studio (see native/chromium in LDS), patch 0061 (feature barcode_decoder):
++// BarcodeDetector.detect()'s decoder for --lds-barcode-formats (lds_zxing.h).
++
++#include "third_party/lds_zxing/lds_zxing.h"
++
++#include <utility>
++
++#include "ReadBarcode.h"
++
++namespace lds_zxing {
++
++namespace {
++
++using ZXing::BarcodeFormat;
++
++// The indexes of shape_detection::lds::kBarcodeFormatNames (mojom::BarcodeFormat's order).
++enum : int {
++  kAztec,
++  kCode128,
++  kCode39,
++  kCode93,
++  kCodabar,
++  kDataMatrix,
++  kEan13,
++  kEan8,
++  kItf,
++  kPdf417,
++  kQrCode,
++  kUnknown,
++  kUpcA,
++  kUpcE,
++};
++
++// What zxing-cpp reads for each: QR Code without Micro QR and rMQR, EAN/UPC without add-ons.
++constexpr std::pair<int, BarcodeFormat> kReads[] = {
++    {kAztec, BarcodeFormat::Aztec},
++    {kCode128, BarcodeFormat::Code128},
++    {kCode39, BarcodeFormat::Code39},
++    {kCode93, BarcodeFormat::Code93},
++    {kCodabar, BarcodeFormat::Codabar},
++    {kDataMatrix, BarcodeFormat::DataMatrix},
++    {kEan13, BarcodeFormat::EAN13},
++    {kEan8, BarcodeFormat::EAN8},
++    {kItf, BarcodeFormat::ITF},
++    {kPdf417, BarcodeFormat::PDF417},
++    {kQrCode, BarcodeFormat::QRCodeModel1},
++    {kQrCode, BarcodeFormat::QRCodeModel2},
++    {kUpcA, BarcodeFormat::UPCA},
++    {kUpcE, BarcodeFormat::UPCE},
++};
++
++bool Asked(uint32_t formats, int format) {
++  return format >= 0 && (formats >> format) & 1u;
++}
++
++// The Shape Detection format of `b`, with `value` made its rawValue as Chrome on Android reports
++// it (Play services: UPC-A in 12 digits, UPC-E in 8), or -1.
++int FormatOf(const ZXing::Barcode& b, uint32_t formats, std::string& value) {
++  const BarcodeFormat f = b.format();
++  switch (ZXing::Symbology(f)) {
++    case BarcodeFormat::Aztec:
++      return kAztec;
++    case BarcodeFormat::Code128:
++      return kCode128;
++    case BarcodeFormat::Code39:
++      return kCode39;
++    case BarcodeFormat::Code93:
++      return kCode93;
++    case BarcodeFormat::Codabar:
++      return kCodabar;
++    case BarcodeFormat::DataMatrix:
++      return kDataMatrix;
++    case BarcodeFormat::ITF:
++      return kItf;
++    case BarcodeFormat::PDF417:
++      return kPdf417;
++    case BarcodeFormat::QRCode:
++      return kQrCode;
++    case BarcodeFormat::EANUPC:
++      if (f == BarcodeFormat::UPCE) {
++        // zxing-cpp gives ISO/IEC 15420's 13 digits; the symbol's own 8 are an extra.
++        if (std::string upce = b.extra(ZXing::BarcodeExtra::UPCE); !upce.empty()) {
++          value = std::move(upce);
++        }
++        return kUpcE;
++      }
++      if (f == BarcodeFormat::EAN8) {
++        return kEan8;
++      }
++      // A UPC-A symbol is an EAN-13 one with a leading 0 (zxing-cpp gives its 13 digits).
++      if (value.size() == 13 && value[0] == '0' && Asked(formats, kUpcA)) {
++        value.erase(0, 1);
++        return kUpcA;
++      }
++      return f == BarcodeFormat::EAN13 ? kEan13 : -1;
++    default:
++      return -1;
++  }
++}
++
++}  // namespace
++
++std::vector<Barcode> Detect(const std::vector<uint8_t>& luminances,
++                            int width,
++                            int height,
++                            uint32_t formats) {
++  std::vector<Barcode> out;
++  std::vector<BarcodeFormat> read;
++  for (const auto& [format, zxing_format] : kReads) {
++    if (Asked(formats, format)) {
++      read.push_back(zxing_format);
++    }
++  }
++  if (read.empty() || width <= 0 || height <= 0 ||
++      luminances.size() != static_cast<size_t>(width) * static_cast<size_t>(height)) {
++    return out;
++  }
++  try {
++    ZXing::ReaderOptions options;
++    options.formats(ZXing::BarcodeFormats(std::move(read)));
++    options.textMode(ZXing::TextMode::Plain);  // the content, without human-readable formatting
++    const ZXing::ImageView image(luminances.data(), width, height, ZXing::ImageFormat::Lum);
++    for (const ZXing::Barcode& b : ZXing::ReadBarcodes(image, options)) {
++      Barcode r;
++      r.raw_value = b.text();
++      r.format = FormatOf(b, formats, r.raw_value);
++      if (!Asked(formats, r.format)) {
++        continue;
++      }
++      const ZXing::Position& p = b.position();
++      for (size_t i = 0; i < r.corners.size(); ++i) {
++        r.corners[i] = {static_cast<float>(p[i].x), static_cast<float>(p[i].y)};
++      }
++      out.push_back(std::move(r));
++    }
++  } catch (...) {
++    out.clear();  // an image zxing-cpp refuses, or memory it cannot get: no barcode
++  }
++  return out;
++}
++
++}  // namespace lds_zxing
+--- /dev/null
++++ b/third_party/lds_zxing/lds_zxing.h
+@@ -0,0 +1,37 @@
++// Local Device Studio (see native/chromium in LDS), patch 0061 (feature barcode_decoder):
++// the barcode decoder behind BarcodeDetector.detect() for --lds-barcode-formats, zxing-cpp's
++// readers (native/chromium/build.sh unpacks the pinned release into src/). This interface has no
++// zxing-cpp and no exception in it: the library is built with exceptions, its callers are not.
++
++#ifndef THIRD_PARTY_LDS_ZXING_LDS_ZXING_H_
++#define THIRD_PARTY_LDS_ZXING_LDS_ZXING_H_
++
++#include <stdint.h>
++
++#include <array>
++#include <string>
++#include <utility>
++#include <vector>
++
++namespace lds_zxing {
++
++struct Barcode {
++  std::string raw_value;
++  // An index of shape_detection::lds::kBarcodeFormatNames (shape_detection::mojom::BarcodeFormat).
++  int format = 0;
++  // In image pixels, clockwise from the symbol's top-left corner.
++  std::array<std::pair<float, float>, 4> corners;
++};
++
++// The barcodes in a width x height image of 8-bit luminances, row by row, of the formats whose bit
++// (1 << format) is set in `formats`, with rawValue and format as Chrome on Android reports them:
++// a UPC-A symbol is upc_a with 12 digits when upc_a is asked for, else ean_13 with 13; a UPC-E is
++// its 8 digits. An image zxing-cpp cannot take has none.
++std::vector<Barcode> Detect(const std::vector<uint8_t>& luminances,
++                            int width,
++                            int height,
++                            uint32_t formats);
++
++}  // namespace lds_zxing
++
++#endif  // THIRD_PARTY_LDS_ZXING_LDS_ZXING_H_

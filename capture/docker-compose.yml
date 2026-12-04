@@ -1,0 +1,55 @@
+# lds-capture with p0f and a Let's Encrypt certificate:  DOMAIN=capture.example.org EMAIL=you@example.org docker compose up -d
+# (or put DOMAIN=... and EMAIL=... in a .env file beside this one). DOMAIN's A/AAAA record must point at this host and
+# TCP 80 must reach it. `certbot` checks that, gets the certificate and renews it; `capture` starts once it is there.
+#
+# Host networking (Linux hosts): p0f must see each visitor's own TCP SYN (TTL, window, options) and the server, the echo
+# and STUN must see the visitor's own address and port. Docker's port publishing would replace them with the NAT's or
+# the proxy's. CAP_NET_RAW: p0f's packet capture and the echo's raw socket that reads the SYN (--syn);
+# CAP_NET_BIND_SERVICE: ports below 1024. Every other capability is dropped.
+x-env: &env
+  DOMAIN: ${DOMAIN:?set DOMAIN, the name visitors open}
+  EMAIL: ${EMAIL:-}
+  NO_EMAIL: ${NO_EMAIL:-0}             # 1: register with Let's Encrypt without an e-mail
+  ACME_PORT: ${ACME_PORT:-80}          # where certbot answers HTTP-01 (another port when a web server on 80 forwards it)
+  STAGING: ${STAGING:-0}               # 1: Let's Encrypt's staging CA (testing; browsers do not trust it)
+  SELF_SIGNED: ${SELF_SIGNED:-0}       # 1: a self-signed certificate (testing only, not for real use)
+  PORT: ${PORT:-443}                   # the page, /api/net, /api/submit (TCP)
+  ECHO_PORT: ${ECHO_PORT:-8443}        # the network echo (TCP; its own TLS: it must see the raw ClientHello)
+  STUN_PORT: ${STUN_PORT:-3478}        # STUN (UDP)
+  P0F: ${P0F:-1}                       # 0: without p0f
+  AUTOSAVE: ${AUTOSAVE:-0}             # 1: store every capture without a token (the page says so in a banner)
+
+services:
+  certbot:
+    image: lds-capture
+    build: .
+    command: certbot
+    network_mode: host
+    environment: *env
+    volumes:
+      - letsencrypt:/etc/letsencrypt
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "/app/entrypoint.sh", "health"]
+      interval: 5s
+      start_period: 10m
+
+  capture:
+    image: lds-capture
+    build: .
+    command: server
+    network_mode: host
+    cap_drop: [ALL]
+    cap_add: [NET_RAW, NET_BIND_SERVICE]
+    environment: *env
+    volumes:
+      - letsencrypt:/etc/letsencrypt:ro
+      - data:/data                      # token, compare-tokens, inbox/ (the captures)
+    depends_on:
+      certbot:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  letsencrypt:
+  data:

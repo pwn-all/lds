@@ -1,0 +1,77 @@
+LDS-Features:
+Windows: noise affinity
+--- a/lds/noise_unittest.cc
++++ b/lds/noise_unittest.cc
+@@ -10,6 +10,8 @@
+ 
+ #include "third_party/blink/renderer/core/canvas_interventions/lds_noise.h"
+ 
++#include <windows.h>  // win-0103: SetProcessAffinityMask
++
+ #include <array>
+ #include <cmath>
+ #include <cstdio>
+@@ -577,6 +579,22 @@
+   }
+ };
+ 
++// win-0103: the helpers follow this process's affinity, which Windows' processor count ignores
++// (LDS's cpu_cores sets a job object's): one CPU allowed, no helper.
++TEST(LdsNoiseTest, HelpersFollowTheProcessAffinityOnWindows) {
++  DWORD_PTR process = 0, system = 0;
++  ASSERT_TRUE(::GetProcessAffinityMask(::GetCurrentProcess(), &process, &system));
++  EXPECT_EQ(lds_noise::AllowedCpus(), std::popcount(static_cast<uint64_t>(process)));
++  const DWORD_PTR one = process & (~process + 1);  // its lowest CPU
++  if (!::SetProcessAffinityMask(::GetCurrentProcess(), one)) {
++    GTEST_SKIP() << "this process may not change its affinity (a job holds it)";
++  }
++  EXPECT_EQ(lds_noise::AllowedCpus(), 1);
++  EXPECT_EQ(lds_noise::HelpersFor(lds_noise::AllowedCpus(), 8), 0);
++  ASSERT_TRUE(::SetProcessAffinityMask(::GetCurrentProcess(), process));
++  EXPECT_EQ(lds_noise::AllowedCpus(), std::popcount(static_cast<uint64_t>(process)));
++}
++
+ // Patch 0103: bands cover a large rect's rows once each, on more than one thread, each with copies
+ // of the rows just above and below it; rows that fit in one band of 2^17 pixels, no helper or no
+ // pool: one call. Helpers keep below the process's CPUs and the profile's hardwareConcurrency.
+--- a/third_party/blink/renderer/core/canvas_interventions/lds_noise.h
++++ b/third_party/blink/renderer/core/canvas_interventions/lds_noise.h
+@@ -74,6 +74,11 @@
+ #include "third_party/skia/include/core/SkImage.h"
+ #include "third_party/skia/include/core/SkImageInfo.h"
+ #include "third_party/skia/include/core/SkPixmap.h"
++// Local Device Studio (win-0103): GetProcessAffinityMask as <windows.h> declares it, which Blink's
++// headers do not include (base/win/windows_types.h has its types)
++#include "base/win/windows_types.h"
++extern "C" WINBASEAPI BOOL WINAPI GetProcessAffinityMask(HANDLE, PULONG_PTR, PULONG_PTR);
++extern "C" WINBASEAPI HANDLE WINAPI GetCurrentProcess();
+ 
+ #if defined(ARCH_CPU_X86_64)
+ #include <cpuid.h>
+@@ -821,6 +826,17 @@
+                     0, 3);
+ }
+ 
++// win-0103: the CPUs this process may run on. Windows' processor count (base::SysInfo) ignores the
++// affinity a job object gives the process (LDS's cpu_cores there: JOB_OBJECT_LIMIT_AFFINITY), its
++// affinity mask has it (one processor group's, up to 64 CPUs).
++inline int AllowedCpus() {
++  ULONG_PTR process = 0, system = 0;
++  if (::GetProcessAffinityMask(::GetCurrentProcess(), &process, &system) && process) {
++    return std::popcount(static_cast<uint64_t>(process));
++  }
++  return base::SysInfo::NumberOfProcessors();
++}
++
+ inline int Helpers() {
+   static const int helpers = [] {
+     int hardware_concurrency = 0;
+@@ -829,7 +845,7 @@
+                             "lds-hardware-concurrency"),
+                         &hardware_concurrency);
+     }
+-    return HelpersFor(base::SysInfo::NumberOfProcessors(), hardware_concurrency);
++    return HelpersFor(AllowedCpus(), hardware_concurrency);  // win-0103
+   }();
+   return helpers;
+ }

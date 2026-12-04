@@ -1,0 +1,50 @@
+macOS: accepted server trust cocoa
+--- a/Source/WebKit/NetworkProcess/cocoa/NetworkSessionCocoa.mm
++++ b/Source/WebKit/NetworkProcess/cocoa/NetworkSessionCocoa.mm
+@@ -153,6 +153,22 @@
+     return hop == "h3"_s || hop == "h2"_s || hop == "http/1.1"_s || hop == "http/1.0"_s ? hop : String();
+ }
+ 
++// LDS device-lab (mac 0036): a server's certificate the UI process accepted (UseCredential, the runner's
++// per-host check of the LDS TLS proxy's leaf) is the trust's only anchor before CFNetwork takes it: a bare
++// credentialForTrust of a trust that fails evaluation ended the handshake for an HSTS host (github.com, wikipedia.org:
++// -9836 after retries down to TLS 1.0) while a host without HSTS loaded; a trust that evaluates with exactly the
++// accepted leaf passes for every host. Nothing else changes: a trust nobody accepted is never anchored.
++static RetainPtr<NSURLCredential> ldsAcceptedServerTrust(SecTrustRef trust)
++{
++    if (RetainPtr chain = adoptCF(SecTrustCopyCertificateChain(trust)); chain && CFArrayGetCount(chain.get())) {
++        const void* leaf = CFArrayGetValueAtIndex(chain.get(), 0);
++        RetainPtr anchors = adoptCF(CFArrayCreate(kCFAllocatorDefault, &leaf, 1, &kCFTypeArrayCallBacks));
++        SecTrustSetAnchorCertificates(trust, anchors.get());
++        SecTrustSetAnchorCertificatesOnly(trust, true);
++    }
++    return [NSURLCredential credentialForTrust:trust];
++}
++
+ static NSURLSessionResponseDisposition toNSURLSessionResponseDisposition(WebCore::PolicyAction disposition)
+ {
+     switch (disposition) {
+@@ -524,8 +540,9 @@
+ {
+     session.continueDidReceiveChallenge(sessionWrapper, challenge, negotiatedLegacyTLS, taskIdentifier, networkDataTask, [completionHandler = WTF::move(completionHandler), secTrust = retainPtr(challenge.protectionSpace.serverTrust)] (WebKit::AuthenticationChallengeDisposition disposition, const WebCore::Credential& credential) mutable {
+         // FIXME: UIProcess should send us back non nil credentials but the credential IPC encoder currently only serializes ns credentials for username/password.
+-        if (disposition == WebKit::AuthenticationChallengeDisposition::UseCredential && !credential.nsCredential()) {
+-            completionHandler(NSURLSessionAuthChallengeUseCredential, [NSURLCredential credentialForTrust: secTrust.get()]);
++        // mac 0036: also when the UI process sent a credential (the runner's credentialForTrust of its copy)
++        if (disposition == WebKit::AuthenticationChallengeDisposition::UseCredential) {
++            completionHandler(NSURLSessionAuthChallengeUseCredential, ldsAcceptedServerTrust(secTrust.get()).get());
+             return;
+         }
+         completionHandler(toNSURLSessionAuthChallengeDisposition(disposition), RetainPtr { credential.nsCredential() }.get());
+@@ -643,7 +660,10 @@
+         }
+     }
+ 
+-    sessionCocoa->continueDidReceiveChallenge(CheckedRef { *_sessionWrapper }, challenge, negotiatedLegacyTLS, taskIdentifier, [self existingTask:task], [completionHandler = makeBlockPtr(completionHandler)] (WebKit::AuthenticationChallengeDisposition disposition, const WebCore::Credential& credential) mutable {
++    RetainPtr<SecTrustRef> serverTrust = [challenge.protectionSpace.authenticationMethod isEqualToString:NSURLAuthenticationMethodServerTrust] ? challenge.protectionSpace.serverTrust : nullptr;
++    sessionCocoa->continueDidReceiveChallenge(CheckedRef { *_sessionWrapper }, challenge, negotiatedLegacyTLS, taskIdentifier, [self existingTask:task], [completionHandler = makeBlockPtr(completionHandler), serverTrust = WTF::move(serverTrust)] (WebKit::AuthenticationChallengeDisposition disposition, const WebCore::Credential& credential) mutable {
++        if (serverTrust && disposition == WebKit::AuthenticationChallengeDisposition::UseCredential) // mac 0036
++            return completionHandler(NSURLSessionAuthChallengeUseCredential, ldsAcceptedServerTrust(serverTrust.get()).get());
+         completionHandler(toNSURLSessionAuthChallengeDisposition(disposition), RetainPtr { credential.nsCredential() }.get());
+     });
+ }

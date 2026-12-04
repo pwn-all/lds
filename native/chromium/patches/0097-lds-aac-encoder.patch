@@ -1,0 +1,559 @@
+LDS-Features: aac_encoder
+--- /dev/null
++++ b/lds/aac_encoder_unittest.cc
+@@ -0,0 +1,76 @@
++// Local Device Studio (see native/chromium in LDS), chain C: patch 0097's AAC encoder, FFmpeg's in
++// this Linux build (media/filters/lds_ffmpeg_aac_encoder.h): a second of a stereo tone gives AAC-LC
++// frames of 1024 samples, with the AudioSpecificConfig on the first and the capture's timestamps.
++
++#include <cmath>
++#include <memory>
++#include <numbers>
++#include <optional>
++#include <vector>
++
++#include "base/functional/bind.h"
++#include "base/test/bind.h"
++#include "base/time/time.h"
++#include "media/base/audio_bus.h"
++#include "media/base/audio_encoder.h"
++#include "media/base/encoder_status.h"
++#include "media/filters/lds_ffmpeg_aac_encoder.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace media {
++namespace {
++
++TEST(LdsAacEncoderTest, ASecondOfAStereoTone) {
++  ASSERT_TRUE(LdsFFmpegAacEncoder::IsAvailable());
++  LdsFFmpegAacEncoder encoder;
++  AudioEncoder::Options options;
++  options.codec = AudioCodec::kAAC;
++  options.channels = 2;
++  options.sample_rate = 48000;
++  options.bitrate = 128000;
++  std::vector<EncodedAudioBuffer> out;
++  std::vector<std::vector<uint8_t>> descs;
++  std::optional<EncoderStatus::Codes> status;
++  auto done = [&](EncoderStatus s) { status = s.code(); };
++  encoder.Initialize(
++      options,
++      base::BindRepeating(
++          [](std::vector<EncodedAudioBuffer>* out, std::vector<std::vector<uint8_t>>* descs,
++             EncodedAudioBuffer b, std::optional<AudioEncoder::CodecDescription> d) {
++            if (d) {
++              descs->push_back(*d);
++            }
++            out->push_back(std::move(b));
++          },
++          &out, &descs),
++      base::BindLambdaForTesting(done));
++  ASSERT_EQ(status, EncoderStatus::Codes::kOk);
++  const base::TimeTicks start = base::TimeTicks() + base::Seconds(1);
++  for (int i = 0; i < 100; ++i) {  // 100 buffers of 10 ms, as a microphone gives them
++    auto bus = AudioBus::Create(2, 480);
++    for (int ch = 0; ch < 2; ++ch) {
++      for (int f = 0; f < 480; ++f) {
++        bus->channel(ch)[f] = 0.5f * std::sin(2 * std::numbers::pi * 440 * (i * 480 + f) / 48000.0);
++      }
++    }
++    status.reset();
++    encoder.Encode(std::move(bus), start + base::Milliseconds(10 * i), base::BindLambdaForTesting(done));
++    ASSERT_EQ(status, EncoderStatus::Codes::kOk);
++  }
++  status.reset();
++  encoder.Flush(base::BindLambdaForTesting(done));
++  ASSERT_EQ(status, EncoderStatus::Codes::kOk);
++  // 48000 samples and the encoder's priming: 47 frames at least, each 1024 samples long
++  EXPECT_GE(out.size(), 47u);
++  ASSERT_EQ(descs.size(), 1u);
++  EXPECT_EQ(descs[0], (std::vector<uint8_t>{0x11, 0x90}));  // AAC-LC, 48 kHz, 2 channels
++  for (const EncodedAudioBuffer& b : out) {
++    EXPECT_GT(b.encoded_data.size(), 0u);
++    EXPECT_EQ(b.params.frames_per_buffer(), 1024);
++    EXPECT_NEAR(b.duration.InMicroseconds(), 21333, 1);
++  }
++  EXPECT_EQ(out[0].timestamp, start);
++}
++
++}  // namespace
++}  // namespace media
+--- a/lds/tests_c.gni
++++ b/lds/tests_c.gni
+@@ -27,3 +27,8 @@
+   "//third_party/lds_zxing",
+   "//media",  # media::AudioParameters of LdsAudioDevices::InputParameters (audio_devices_unittest.cc)
+ ]
++
++# patch 0097: FFmpeg's AAC encoder is Linux's (macOS and Windows encode AAC with the platform's)
++if (is_linux) {
++  lds_tests_c_sources += [ "aac_encoder_unittest.cc" ]
++}
+--- a/media/filters/BUILD.gn
++++ b/media/filters/BUILD.gn
+@@ -218,6 +218,12 @@
+         "ffmpeg_h264_to_annex_b_bitstream_converter.cc",
+         "ffmpeg_h264_to_annex_b_bitstream_converter.h",
+       ]
++      if (is_linux) {  # LDS (patch 0097): Chrome's FFmpeg's AAC encoder (proprietary_codecs, asserted in media/)
++        sources += [
++          "lds_ffmpeg_aac_encoder.cc",
++          "lds_ffmpeg_aac_encoder.h",
++        ]
++      }
+ 
+       if (enable_platform_hevc) {
+         sources += [
+--- /dev/null
++++ b/media/filters/lds_ffmpeg_aac_encoder.cc
+@@ -0,0 +1,210 @@
++// Copyright 2026 Local Device Studio. Use of this source code is governed by a BSD-style license.
++
++#include "media/filters/lds_ffmpeg_aac_encoder.h"
++
++#include <algorithm>
++#include <cstring>
++#include <utility>
++
++#include "base/containers/heap_array.h"
++#include "base/logging.h"
++#include "media/base/audio_bus.h"
++#include "media/base/audio_parameters.h"
++#include "media/base/audio_timestamp_helper.h"
++#include "media/base/converting_audio_fifo.h"
++#include "media/base/encoder_status.h"
++#include "media/base/media_util.h"
++#include "media/ffmpeg/ffmpeg_common.h"
++#include "media/ffmpeg/scoped_av_packet.h"
++
++namespace media {
++
++namespace {
++constexpr int kAacFramesPerBuffer = 1024;  // AAC-LC
++constexpr int kDefaultBitrate = 128000;    // MediaRecorder's audioBitsPerSecond default
++}  // namespace
++
++LdsFFmpegAacEncoder::LdsFFmpegAacEncoder() = default;
++LdsFFmpegAacEncoder::~LdsFFmpegAacEncoder() = default;
++
++// static
++bool LdsFFmpegAacEncoder::IsAvailable() {
++  return avcodec_find_encoder(AV_CODEC_ID_AAC) != nullptr;
++}
++
++void LdsFFmpegAacEncoder::Initialize(const Options& options,
++                                     OutputCB output_cb,
++                                     EncoderStatusCB done_cb) {
++  if (output_cb_) {
++    std::move(done_cb).Run(EncoderStatus::Codes::kEncoderInitializeTwice);
++    return;
++  }
++  if (options.codec != AudioCodec::kAAC) {
++    std::move(done_cb).Run(EncoderStatus::Codes::kEncoderUnsupportedCodec);
++    return;
++  }
++  if (options.channels < 1 || options.channels > 8 || options.sample_rate < 8000 ||
++      options.sample_rate > 96000) {
++    std::move(done_cb).Run(EncoderStatus::Codes::kEncoderUnsupportedConfig);
++    return;
++  }
++  options_ = options;
++  if (!OpenCodec()) {
++    std::move(done_cb).Run(EncoderStatus::Codes::kEncoderInitializationError);
++    return;
++  }
++  if (options_.aac.value_or(AacOptions()).format == AacOutputFormat::ADTS) {
++    NullMediaLog log;
++    if (!aac_config_.Parse(codec_desc_, &log)) {
++      std::move(done_cb).Run(EncoderStatus::Codes::kEncoderInitializationError);
++      return;
++    }
++  }
++  const AudioParameters params(AudioParameters::AUDIO_PCM_LINEAR,
++                               ChannelLayoutConfig::Guess(options_.channels),
++                               options_.sample_rate, kAacFramesPerBuffer);
++  // rebuffers to 1024 frames (and remixes a bus of other channels), never resamples
++  fifo_ = std::make_unique<ConvertingAudioFifo>(params, params);
++  timestamp_helper_ = std::make_unique<AudioTimestampHelper>(options_.sample_rate);
++  output_cb_ = std::move(output_cb);
++  std::move(done_cb).Run(EncoderStatus::Codes::kOk);
++}
++
++bool LdsFFmpegAacEncoder::OpenCodec() {
++  const AVCodec* codec = avcodec_find_encoder(AV_CODEC_ID_AAC);
++  if (!codec) {
++    DLOG(ERROR) << "this FFmpeg has no AAC encoder (patch 0097)";
++    return false;
++  }
++  context_.reset(avcodec_alloc_context3(codec));
++  frame_.reset(av_frame_alloc());
++  if (!context_ || !frame_) {
++    return false;
++  }
++  context_->sample_fmt = AV_SAMPLE_FMT_FLTP;
++  context_->sample_rate = options_.sample_rate;
++  av_channel_layout_default(&context_->ch_layout, options_.channels);
++  context_->bit_rate = options_.bitrate.value_or(kDefaultBitrate);
++  context_->profile = AV_PROFILE_AAC_LOW;
++  context_->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;  // the AudioSpecificConfig in extradata
++  if (avcodec_open2(context_.get(), codec, nullptr) < 0 ||
++      context_->frame_size != kAacFramesPerBuffer || context_->extradata_size <= 0) {
++    DLOG(ERROR) << "FFmpeg's AAC encoder did not open";
++    context_.reset();
++    return false;
++  }
++  codec_desc_.assign(context_->extradata, context_->extradata + context_->extradata_size);
++  // FFmpeg marks SBR absent after the AudioSpecificConfig (sync extension 0x2b7, AOT 5, flag 0): the
++  // two bytes alone, as AudioToolbox and Media Foundation give it
++  constexpr uint8_t kNoSbr[] = {0x56, 0xe5, 0x00};
++  if (codec_desc_.size() == 5 && std::equal(codec_desc_.begin() + 2, codec_desc_.end(), kNoSbr)) {
++    codec_desc_.resize(2);
++  }
++  next_pts_ = 0;
++  frame_->format = AV_SAMPLE_FMT_FLTP;
++  frame_->nb_samples = kAacFramesPerBuffer;
++  frame_->sample_rate = options_.sample_rate;
++  if (av_channel_layout_copy(&frame_->ch_layout, &context_->ch_layout) < 0 ||
++      av_frame_get_buffer(frame_.get(), 0) < 0) {
++    context_.reset();
++    return false;
++  }
++  return true;
++}
++
++void LdsFFmpegAacEncoder::Encode(std::unique_ptr<AudioBus> audio_bus,
++                                 base::TimeTicks capture_time,
++                                 EncoderStatusCB done_cb) {
++  if (!context_ || !fifo_) {
++    std::move(done_cb).Run(EncoderStatus::Codes::kEncoderInitializeNeverCompleted);
++    return;
++  }
++  if (!timestamp_helper_->base_timestamp()) {
++    timestamp_helper_->SetBaseTimestamp(capture_time - base::TimeTicks());
++  }
++  fifo_->Push(std::move(audio_bus));
++  while (fifo_->HasOutput()) {
++    const bool ok = EncodeFrame(fifo_->PeekOutput());
++    fifo_->PopOutput();
++    if (!ok) {
++      std::move(done_cb).Run(EncoderStatus::Codes::kEncoderFailedEncode);
++      return;
++    }
++  }
++  std::move(done_cb).Run(EncoderStatus::Codes::kOk);
++}
++
++void LdsFFmpegAacEncoder::Flush(EncoderStatusCB done_cb) {
++  if (!context_ || !fifo_) {
++    std::move(done_cb).Run(EncoderStatus::Codes::kEncoderInitializeNeverCompleted);
++    return;
++  }
++  if (!timestamp_helper_->base_timestamp()) {  // nothing was encoded
++    std::move(done_cb).Run(EncoderStatus::Codes::kOk);
++    return;
++  }
++  fifo_->Flush();  // the last frames, padded with silence
++  bool ok = true;
++  while (fifo_->HasOutput()) {
++    ok = EncodeFrame(fifo_->PeekOutput()) && ok;
++    fifo_->PopOutput();
++  }
++  ok = EncodeFrame(nullptr) && ok;  // the encoder's delayed frames
++  // an FFmpeg encoder takes no frame after the end of its stream: a new one for the next
++  ok = OpenCodec() && ok;
++  timestamp_helper_->Reset();
++  std::move(done_cb).Run(ok ? EncoderStatus::Codes::kOk
++                            : EncoderStatus::Codes::kEncoderFailedFlush);
++}
++
++bool LdsFFmpegAacEncoder::EncodeFrame(const AudioBus* bus) {
++  if (bus) {
++    if (av_frame_make_writable(frame_.get()) < 0) {
++      return false;
++    }
++    for (int ch = 0; ch < options_.channels; ++ch) {
++      const AudioBus::ConstChannel samples = bus->channel(ch);
++      std::memcpy(frame_->data[ch], samples.data(), kAacFramesPerBuffer * sizeof(float));
++    }
++    frame_->pts = next_pts_;
++    next_pts_ += kAacFramesPerBuffer;
++  }
++  if (avcodec_send_frame(context_.get(), bus ? frame_.get() : nullptr) < 0) {
++    return false;
++  }
++  for (;;) {
++    auto packet = ScopedAVPacket::Allocate();
++    const int result = avcodec_receive_packet(context_.get(), packet.get());
++    if (result == AVERROR(EAGAIN) || result == AVERROR_EOF) {
++      return true;
++    }
++    if (result < 0) {
++      return false;
++    }
++    const base::span<const uint8_t> data(packet->data, static_cast<size_t>(packet->size));
++    std::optional<CodecDescription> desc;
++    base::HeapArray<uint8_t> out;
++    if (options_.aac.value_or(AacOptions()).format == AacOutputFormat::ADTS) {
++      size_t header_size = 0;
++      out = aac_config_.CreateAdtsFromEsds(data, &header_size);
++      if (out.empty()) {
++        return false;
++      }
++    } else {
++      out = base::HeapArray<uint8_t>::CopiedFrom(data);
++      if (timestamp_helper_->frame_count() == 0) {
++        desc = codec_desc_;  // with the first frame, as the platform encoders give it
++      }
++    }
++    EncodedAudioBuffer encoded(
++        AudioParameters(AudioParameters::AUDIO_PCM_LINEAR,
++                        ChannelLayoutConfig::Guess(options_.channels), options_.sample_rate,
++                        kAacFramesPerBuffer),
++        std::move(out), base::TimeTicks() + timestamp_helper_->GetTimestamp(),
++        timestamp_helper_->GetFrameDuration(kAacFramesPerBuffer));
++    timestamp_helper_->AddFrames(kAacFramesPerBuffer);
++    output_cb_.Run(std::move(encoded), std::move(desc));
++  }
++}
++
++}  // namespace media
+--- /dev/null
++++ b/media/filters/lds_ffmpeg_aac_encoder.h
+@@ -0,0 +1,68 @@
++// Copyright 2026 Local Device Studio. Use of this source code is governed by a BSD-style license.
++//
++// Patch 0097 (feature aac_encoder): AAC-LC by this Linux build's FFmpeg (its native "aac" encoder,
++// which the patch turns on in the Chrome-branded linux x64 configuration), as the platform's
++// encoder Chrome has on macOS (AudioToolbox), Windows (Media Foundation) and Android (MediaCodec):
++// the GPU process's media::AudioEncoder for MediaRecorder's "audio/mp4; codecs=mp4a.40.2" and
++// WebCodecs' AAC, behind Chrome's own PlatformAudioEncoder feature, which LDS turns on for a
++// profile presenting one of those systems (Chrome on Linux has no AAC encoder).
++//   Output: raw AAC frames of 1024 samples with the AudioSpecificConfig as the codec description
++//   (AacOutputFormat::AAC), or ADTS frames (AacOutputFormat::ADTS), as AudioToolboxAudioEncoder.
++
++#ifndef MEDIA_FILTERS_LDS_FFMPEG_AAC_ENCODER_H_
++#define MEDIA_FILTERS_LDS_FFMPEG_AAC_ENCODER_H_
++
++#include <cstdint>
++#include <memory>
++#include <vector>
++
++#include "media/base/audio_encoder.h"
++#include "media/base/media_export.h"
++#include "media/ffmpeg/ffmpeg_deleters.h"
++#include "media/formats/mp4/aac.h"
++
++struct AVCodecContext;
++struct AVFrame;
++
++namespace media {
++
++class AudioBus;
++class AudioTimestampHelper;
++class ConvertingAudioFifo;
++
++class MEDIA_EXPORT LdsFFmpegAacEncoder final : public AudioEncoder {
++ public:
++  LdsFFmpegAacEncoder();
++  LdsFFmpegAacEncoder(const LdsFFmpegAacEncoder&) = delete;
++  LdsFFmpegAacEncoder& operator=(const LdsFFmpegAacEncoder&) = delete;
++  ~LdsFFmpegAacEncoder() override;
++
++  // Whether this build's FFmpeg has its AAC encoder (patch 0097's configuration).
++  static bool IsAvailable();
++
++  // AudioEncoder:
++  void Initialize(const Options& options,
++                  OutputCB output_cb,
++                  EncoderStatusCB done_cb) override;
++  void Encode(std::unique_ptr<AudioBus> audio_bus,
++              base::TimeTicks capture_time,
++              EncoderStatusCB done_cb) override;
++  void Flush(EncoderStatusCB done_cb) override;
++
++ private:
++  bool OpenCodec();
++  // Sends `bus` (1024 frames; nullptr: the end of the stream) and emits every packet out.
++  bool EncodeFrame(const AudioBus* bus);
++
++  std::unique_ptr<AVCodecContext, ScopedPtrAVFreeContext> context_;
++  std::unique_ptr<AVFrame, ScopedPtrAVFreeFrame> frame_;
++  std::unique_ptr<ConvertingAudioFifo> fifo_;
++  std::unique_ptr<AudioTimestampHelper> timestamp_helper_;
++  std::vector<uint8_t> codec_desc_;  // the AudioSpecificConfig
++  mp4::AAC aac_config_;              // ADTS headers from it
++  int64_t next_pts_ = 0;             // in samples
++};
++
++}  // namespace media
++
++#endif  // MEDIA_FILTERS_LDS_FFMPEG_AAC_ENCODER_H_
+--- a/media/media_options.gni
++++ b/media/media_options.gni
+@@ -329,6 +329,11 @@
+   _default_mojo_media_host = "gpu"
+ } else if (use_linux_video_acceleration) {
+   _default_mojo_media_services = [ "video_decoder" ]
++  if (is_linux && proprietary_codecs && media_use_ffmpeg) {  # Chrome's FFmpeg (media/BUILD.gn asserts it)
++    # Local Device Studio (patch 0097): the GPU process's AudioEncoder, FFmpeg's AAC
++    # (media/filters/lds_ffmpeg_aac_encoder.h), as Chrome has its platform's on macOS and Windows
++    _default_mojo_media_services += [ "audio_encoder" ]
++  }
+   _default_mojo_media_host = "gpu"
+ }
+ 
+--- a/media/mojo/services/gpu_mojo_media_client_linux.cc
++++ b/media/mojo/services/gpu_mojo_media_client_linux.cc
+@@ -8,6 +8,7 @@
+ 
+ #include "base/metrics/histogram_functions.h"
+ #include "base/task/sequenced_task_runner.h"
++#include "base/task/thread_pool.h"
+ #include "components/viz/common/resources/shared_image_format.h"
+ #include "gpu/config/gpu_feature_info.h"
+ #include "media/base/audio_decoder.h"
+@@ -15,6 +16,8 @@
+ #include "media/base/decoder.h"
+ #include "media/base/media_log.h"
+ #include "media/base/media_switches.h"
++#include "media/base/offloading_audio_encoder.h"
++#include "media/filters/lds_ffmpeg_aac_encoder.h"  // patch 0097
+ #include "media/gpu/chromeos/mailbox_video_frame_converter.h"
+ #include "media/gpu/chromeos/platform_video_frame_pool.h"
+ #include "media/gpu/chromeos/simple_video_frame_converter.h"
+@@ -233,6 +236,19 @@
+     }
+   }
+ 
++  // Local Device Studio (patch 0097): MediaRecorder's and WebCodecs' AAC by this build's FFmpeg,
++  // for a profile presenting macOS, Windows or Android (LDS turns on PlatformAudioEncoder there:
++  // GpuMojoMediaClient::CreateAudioEncoder), as Chrome encodes it with the platform's there.
++  std::unique_ptr<AudioEncoder> CreatePlatformAudioEncoder(
++      scoped_refptr<base::SequencedTaskRunner> task_runner) final {
++    if (!LdsFFmpegAacEncoder::IsAvailable()) {
++      return nullptr;
++    }
++    return std::make_unique<OffloadingAudioEncoder>(
++        std::make_unique<LdsFFmpegAacEncoder>(),
++        base::ThreadPool::CreateSequencedTaskRunner({}), std::move(task_runner));
++  }
++
+   VideoDecoderType GetPlatformDecoderImplementationType() final {
+     // Determine the preferred decoder based purely on compile-time and run-time
+     // flags. This is not intended to determine whether the selected decoder can
+--- a/third_party/blink/renderer/modules/mediarecorder/audio_track_recorder.cc
++++ b/third_party/blink/renderer/modules/mediarecorder/audio_track_recorder.cc
+@@ -27,7 +27,10 @@
+ #include "third_party/blink/renderer/platform/wtf/text/string_view.h"
+ #include "third_party/blink/renderer/platform/wtf/wtf.h"
+ 
+-#if BUILDFLAG(IS_WIN) || ((BUILDFLAG(IS_MAC) || BUILDFLAG(IS_ANDROID)) && \
++// Local Device Studio (patch 0097): Linux too, with FFmpeg's AAC in the GPU process
++// (media/filters/lds_ffmpeg_aac_encoder.h); without it start() hit the NOTREACHED below.
++#if BUILDFLAG(IS_WIN) || ((BUILDFLAG(IS_MAC) || BUILDFLAG(IS_ANDROID) || \
++                           BUILDFLAG(IS_LINUX)) &&                         \
+                           BUILDFLAG(USE_PROPRIETARY_CODECS))
+ #define HAS_AAC_ENCODER 1
+ #endif
+--- a/third_party/ffmpeg/chromium/config/Chrome/linux/x64/config.asm
++++ b/third_party/ffmpeg/chromium/config/Chrome/linux/x64/config.asm
+@@ -692,7 +692,7 @@
+ %define CONFIG_AC3DSP 0
+ %define CONFIG_ADTS_HEADER 1
+ %define CONFIG_ATSC_A53 1
+-%define CONFIG_AUDIO_FRAME_QUEUE 0
++%define CONFIG_AUDIO_FRAME_QUEUE 1
+ %define CONFIG_AUDIODSP 0
+ %define CONFIG_BLOCKDSP 0
+ %define CONFIG_BSWAPDSP 1
+@@ -759,7 +759,7 @@
+ %define CONFIG_LLAUDDSP 0
+ %define CONFIG_LLVIDDSP 0
+ %define CONFIG_LLVIDENCDSP 0
+-%define CONFIG_LPC 0
++%define CONFIG_LPC 1
+ %define CONFIG_LZF 0
+ %define CONFIG_ME_CMP 0
+ %define CONFIG_MPEG_ER 0
+--- a/third_party/ffmpeg/chromium/config/Chrome/linux/x64/config.h
++++ b/third_party/ffmpeg/chromium/config/Chrome/linux/x64/config.h
+@@ -706,7 +706,7 @@
+ #define CONFIG_AC3DSP 0
+ #define CONFIG_ADTS_HEADER 1
+ #define CONFIG_ATSC_A53 1
+-#define CONFIG_AUDIO_FRAME_QUEUE 0
++#define CONFIG_AUDIO_FRAME_QUEUE 1
+ #define CONFIG_AUDIODSP 0
+ #define CONFIG_BLOCKDSP 0
+ #define CONFIG_BSWAPDSP 1
+@@ -773,7 +773,7 @@
+ #define CONFIG_LLAUDDSP 0
+ #define CONFIG_LLVIDDSP 0
+ #define CONFIG_LLVIDENCDSP 0
+-#define CONFIG_LPC 0
++#define CONFIG_LPC 1
+ #define CONFIG_LZF 0
+ #define CONFIG_ME_CMP 0
+ #define CONFIG_MPEG_ER 0
+--- a/third_party/ffmpeg/chromium/config/Chrome/linux/x64/config_components.asm
++++ b/third_party/ffmpeg/chromium/config/Chrome/linux/x64/config_components.asm
+@@ -754,7 +754,7 @@
+ %define CONFIG_YUV4_ENCODER 0
+ %define CONFIG_ZLIB_ENCODER 0
+ %define CONFIG_ZMBV_ENCODER 0
+-%define CONFIG_AAC_ENCODER 0
++%define CONFIG_AAC_ENCODER 1
+ %define CONFIG_AC3_ENCODER 0
+ %define CONFIG_AC3_FIXED_ENCODER 0
+ %define CONFIG_ALAC_ENCODER 0
+--- a/third_party/ffmpeg/chromium/config/Chrome/linux/x64/config_components.h
++++ b/third_party/ffmpeg/chromium/config/Chrome/linux/x64/config_components.h
+@@ -756,7 +756,7 @@
+ #define CONFIG_YUV4_ENCODER 0
+ #define CONFIG_ZLIB_ENCODER 0
+ #define CONFIG_ZMBV_ENCODER 0
+-#define CONFIG_AAC_ENCODER 0
++#define CONFIG_AAC_ENCODER 1
+ #define CONFIG_AC3_ENCODER 0
+ #define CONFIG_AC3_FIXED_ENCODER 0
+ #define CONFIG_ALAC_ENCODER 0
+--- a/third_party/ffmpeg/chromium/config/Chrome/linux/x64/libavcodec/codec_list.c
++++ b/third_party/ffmpeg/chromium/config/Chrome/linux/x64/libavcodec/codec_list.c
+@@ -1,4 +1,5 @@
+ static const FFCodec * const codec_list[] = {
++    &ff_aac_encoder,
+     &ff_h264_decoder,
+     &ff_hevc_decoder,
+     &ff_aac_decoder,
+--- a/third_party/ffmpeg/ffmpeg_generated.gni
++++ b/third_party/ffmpeg/ffmpeg_generated.gni
+@@ -647,3 +647,29 @@
+     "libavcodec/x86/hevc/sao_10bit.asm",
+   ]
+ }
++
++# Local Device Studio (patch 0097, feature aac_encoder): FFmpeg's native AAC encoder for the
++# Chrome-branded linux x64 build, the objects FFmpeg's configure adds for --enable-encoder=aac over
++# this configuration (aac_encoder_select="audio_frame_queue lpc sinewin"; the AAC decoder already
++# brings aactab.c, kbdwin.c, sinewin.c and mpeg4audio_sample_rates.c)
++if (is_linux && current_cpu == "x64" && ffmpeg_branding == "Chrome") {
++  ffmpeg_c_sources += [
++    "libavcodec/aaccoder.c",
++    "libavcodec/aacenc.c",
++    "libavcodec/aacenc_is.c",
++    "libavcodec/aacenc_tns.c",
++    "libavcodec/aacencdsp.c",
++    "libavcodec/aacenctab.c",
++    "libavcodec/aacpsy.c",
++    "libavcodec/audio_frame_queue.c",
++    "libavcodec/lpc.c",
++    "libavcodec/psymodel.c",
++    "libavcodec/x86/aacencdsp_init.c",
++    "libavcodec/x86/lpc_init.c",
++    "libavutil/lls.c",  # lpc's least squares (libavutil/x86/lls_init.c and lls.asm are listed above)
++  ]
++  ffmpeg_asm_sources += [
++    "libavcodec/x86/aacencdsp.asm",
++    "libavcodec/x86/lpc.asm",
++  ]
++}

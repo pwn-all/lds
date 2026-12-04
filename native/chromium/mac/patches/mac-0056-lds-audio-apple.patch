@@ -1,0 +1,33 @@
+LDS-Features:
+macOS: audio apple
+--- a/third_party/blink/renderer/platform/audio/biquad.cc
++++ b/third_party/blink/renderer/platform/audio/biquad.cc
+@@ -56,7 +56,11 @@
+ // Mac's vDSP_deq22D path: always on a Mac, on x86-64 with --lds-audio-arch=arm64-apple.
+ static bool UsesDeq22D() {
+ #if BUILDFLAG(IS_MAC)
+-  return true;
++  // Local Device Studio (macOS layer): this Mac's own path and arm64-apple's; --lds-audio-arch=arm64
++  // (an arm64 device of another system: Chrome on Android) runs Blink's own loop, as that device does.
++  static const bool deq22d =
++      base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII("lds-audio-arch") != "arm64";
++  return deq22d;
+ #else
+   return LdsAudioApple();
+ #endif
+@@ -164,7 +168,6 @@
+     return;
+     }
+ #endif
+-#if !BUILDFLAG(IS_MAC)
+     // Create local copies of member variables
+     double x1 = x1_;
+     double x2 = x2_;
+@@ -197,7 +200,6 @@
+     x2_ = DenormalDisabler::FlushDenormalFloatToZero(x2);
+     y1_ = DenormalDisabler::FlushDenormalFloatToZero(y1);
+     y2_ = DenormalDisabler::FlushDenormalFloatToZero(y2);
+-#endif
+   }
+ }
+ 

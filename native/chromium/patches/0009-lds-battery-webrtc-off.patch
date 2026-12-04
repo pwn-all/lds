@@ -1,0 +1,71 @@
+LDS-Features: battery_fixed webrtc_off
+--- a/third_party/blink/renderer/modules/battery/battery_dispatcher.cc
++++ b/third_party/blink/renderer/modules/battery/battery_dispatcher.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "third_party/blink/renderer/modules/battery/battery_dispatcher.h"
+ 
++#include "base/command_line.h"
+ #include "services/device/public/mojom/battery_status.mojom-blink.h"
+ #include "third_party/blink/public/platform/browser_interface_broker_proxy.h"
+ #include "third_party/blink/public/platform/platform.h"
+@@ -44,6 +45,17 @@
+ 
+ void BatteryDispatcher::StartListening(LocalDOMWindow* window) {
+   DCHECK(!monitor_.is_bound());
++  // Local Device Studio (--lds-battery-fixed): the device's battery is never asked; pages see
++  // a device that is plugged in and fully charged (charging, chargingTime 0, dischargingTime
++  // Infinity, level 1: BatteryStatus()) and no change events, like Vanadium's "stub out the
++  // battery status API".
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch("lds-battery-fixed")) {
++    window->GetTaskRunner(TaskType::kMiscPlatformAPI)
++        ->PostTask(FROM_HERE,
++                   BindOnce(&BatteryDispatcher::UpdateBatteryStatus,
++                            WrapPersistent(this), BatteryStatus()));
++    return;
++  }
+   // See https://bit.ly/2S0zRAS for task types.
+   window->GetBrowserInterfaceBroker().GetInterface(
+       monitor_.BindNewPipeAndPassReceiver(
+--- a/third_party/blink/renderer/platform/runtime_enabled_features.json5
++++ b/third_party/blink/renderer/platform/runtime_enabled_features.json5
+@@ -4162,6 +4162,13 @@
+       name: "LazyParseInlineStyleSheets",
+     },
+     {
++      // Local Device Studio: RTCPeerConnection and webkitRTCPeerConnection are
++      // exposed. Turned off by --lds-webrtc-off in content/child/runtime_features.cc.
++      name: "LdsRTCPeerConnection",
++      base_feature: "none",
++      status: "stable",
++    },
++    {
+       // Allow triggering the word suggestion from left click.
+       // From crbug.com/433209485
+       name: "LeftClickToHandleSuggestion",
+--- a/third_party/blink/renderer/modules/peerconnection/rtc_peer_connection.idl
++++ b/third_party/blink/renderer/modules/peerconnection/rtc_peer_connection.idl
+@@ -64,7 +64,9 @@
+     ActiveScriptWrappable,
+     Exposed=Window,
+     LegacyWindowAlias=webkitRTCPeerConnection,
+-    LegacyWindowAlias_Measure
++    LegacyWindowAlias_Measure,
++    LegacyWindowAlias_RuntimeEnabled=LdsRTCPeerConnection,
++    RuntimeEnabled=LdsRTCPeerConnection
+ ] interface RTCPeerConnection : EventTarget {
+     [CallWith=ExecutionContext, RaisesException] constructor(optional RTCConfiguration configuration = {});
+     [CallWith=ScriptState, RaisesException] Promise<RTCSessionDescriptionInit> createOffer(optional RTCOfferOptions options = {});
+--- a/content/child/runtime_features.cc
++++ b/content/child/runtime_features.cc
+@@ -598,6 +598,10 @@
+        FeaturesFromSwitch(command_line, switches::kDisableBlinkFeatures)) {
+     WebRuntimeFeatures::EnableFeatureFromString(feature, false);
+   }
++  // Local Device Studio: WebRTC off, RTCPeerConnection is not exposed (see native/chromium in LDS).
++  if (command_line.HasSwitch("lds-webrtc-off")) {
++    WebRuntimeFeatures::EnableFeatureFromString("LdsRTCPeerConnection", false);
++  }
+ 
+   if (command_line.HasSwitch(blink::switches::kXSLTEnabledPolicy)) {
+     std::string value =

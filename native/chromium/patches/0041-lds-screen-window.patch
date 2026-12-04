@@ -1,0 +1,1298 @@
+LDS-Features: screen_avail screen_label mobile_window fullscreen_viewport popup_viewport browser_controls virtual_keyboard orientation_lock window_pixels screen_single screens screen_rotation view_offset
+--- a/chrome/browser/ui/browser_window_state.cc
++++ b/chrome/browser/ui/browser_window_state.cc
+@@ -159,14 +159,23 @@
+   CHECK(bounds, base::NotFatalUntil::M162);
+   CHECK(show_state, base::NotFatalUntil::M162);
+   *bounds = BrowserInitState::From(browser)->override_bounds();
++  // Local Device Studio (patch 0041): with a profile's viewport (--lds-viewport), a popup a page
++  // opened with a size or position (window.open features) keeps them, as Chrome on macOS and
++  // Windows gives them; the profile's --window-size and --window-position are its tabs' window.
++  const bool lds_page_popup =
++      !bounds->IsEmpty() &&
++      browser->GetType() == BrowserWindowInterface::Type::TYPE_POPUP &&
++      base::CommandLine::ForCurrentProcess()->HasSwitch("lds-viewport");
+   WindowSizer::GetBrowserWindowBoundsAndShowState(*bounds, browser, bounds,
+                                                   show_state);
+ 
+   const base::CommandLine& parsed_command_line =
+       *base::CommandLine::ForCurrentProcess();
+ 
+-  internal::UpdateWindowBoundsAndShowStateFromCommandLine(parsed_command_line,
+-                                                          bounds, show_state);
++  if (!lds_page_popup) {
++    internal::UpdateWindowBoundsAndShowStateFromCommandLine(parsed_command_line,
++                                                            bounds, show_state);
++  }
+ }
+ 
+ namespace internal {
+--- a/content/app/lds_switches_c.inc
++++ b/content/app/lds_switches_c.inc
+@@ -2,8 +2,18 @@
+ // switches in the startup check (SwitchRow in content/app/lds_switches.h, patch 0019). Only this
+ // chain's patches change this file; the headers its checks need go above the namespace.
+ 
++#include "base/strings/string_util.h"  // patch 0041
++
+ namespace content::lds {
+ 
++// patch 0041: A,B,C,D, four integers, the first two in lo1..hi1 and the others in lo2..hi2.
++inline bool Ints4(std::string_view v, int lo1, int hi1, int lo2, int hi2) {
++  const std::vector<std::string_view> p =
++      base::SplitStringPiece(v, ",", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL);
++  return p.size() == 4 && Int(p[0], lo1, hi1) && Int(p[1], lo1, hi1) && Int(p[2], lo2, hi2) &&
++         Int(p[3], lo2, hi2);
++}
++
+ inline constexpr SwitchRow kSwitchesC[] = {
+     {},  // no switch (an array may not be empty); rows below
+     // patch 0040 (api_platform): the platform whose web API answers the build gives
+@@ -14,6 +24,76 @@
+                   ? nullptr
+                   : "not android, mac, win or chromeos";
+      }},
++    // patch 0041 (screen_avail): screen.availLeft/Top/Width/Height, X,Y,W,H in DIPs
++    // (ui/display/display_util.cc)
++    {.name = "lds-screen-avail",
++     .problem = [](std::string_view v) -> const char* {
++       return Ints4(v, -16384, 16384, 1, 16384) ? nullptr : "not X,Y,W,H with sides 1..16384";
++     },
++     .needs = "lds-screen"},
++    // patch 0041 (screen_label): ScreenDetailed.label (base64 of UTF-8 text) and isInternal
++    {.name = "lds-screen-label",
++     .problem = [](std::string_view v) -> const char* {
++       std::string s;
++       return base::Base64Decode(v, &s) && !s.empty() && s.size() <= 128 &&
++                      base::IsStringUTF8(s) && std::ranges::none_of(s, [](char c) {
++                        return static_cast<unsigned char>(c) < 0x20 || c == 0x7f;
++                      })
++                  ? nullptr
++                  : "not base64 of 1..128 bytes of UTF-8 text";
++     },
++     .needs = "lds-screen"},
++    {.name = "lds-screen-internal", .problem = NoValue, .needs = "lds-screen"},
++    // patch 0041 (browser_controls): a phone browser's toolbar above the page, in DIPs
++    // (third_party/blink/renderer/core/frame/web_frame_widget_impl.cc)
++    {.name = "lds-browser-controls",
++     .problem = [](std::string_view v) -> const char* {
++       return Int(v, 1, 200) ? nullptr : "not an integer 1..200";
++     },
++     .needs = "lds-mobile"},
++    // patch 0041 (virtual_keyboard): the on-screen keyboard's height in DIPs
++    // (content/browser/renderer_host/render_widget_host_view_aura.cc)
++    {.name = "lds-virtual-keyboard",
++     .problem = [](std::string_view v) -> const char* {
++       return Int(v, 1, 2000) ? nullptr : "not an integer 1..2000";
++     },
++     .needs = "lds-mobile"},
++    // patch 0041 (orientation_lock): screen.orientation.lock() as on Android
++    // (content/browser/screen_orientation/screen_orientation_provider.cc)
++    {.name = "lds-orientation-lock", .problem = NoValue, .needs = "lds-mobile"},
++};
++
++}  // namespace content::lds
++
++// patch 0041 (screen_rotation, screens): rows added after the chain's later patches were written, in a table of
++// their own at the end of the file, so that none of those patches moves (content/app/lds_switches.h lists it)
++namespace content::lds {
++
++inline constexpr SwitchRow kSwitchesScreens[] = {
++    // patch 0041 (screen_rotation): screen.orientation.angle at the start, --lds-screen at 0
++    {.name = "lds-screen-rotation",
++     .problem = [](std::string_view v) -> const char* {
++       return v == "0" || v == "90" || v == "180" || v == "270" ? nullptr : "not 0, 90, 180 or 270";
++     },
++     .needs = "lds-screen"},
++    // patch 0041 (screens): the device's several screens, base64 of a JSON list
++    // (ui/display/lds_screen.h)
++    {.name = "lds-screens",
++     .problem = [](std::string_view v) -> const char* {
++       return display::LdsParseScreens(v) ? nullptr
++                                          : "not base64 of 2..8 screens, one current and one primary";
++     },
++     .needs = "lds-screen"},
++    // patch 0041 (view_offset): where the presented OS's Chrome has a tab's page in its window, X,Y
++    // in DIPs (content/browser/renderer_host/render_widget_host_impl.cc)
++    {.name = "lds-view-offset",
++     .problem = [](std::string_view v) -> const char* {
++       const std::vector<std::string_view> p =
++           base::SplitStringPiece(v, ",", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL);
++       return p.size() == 2 && Int(p[0], 0, 400) && Int(p[1], 0, 400) ? nullptr
++                                                                      : "not X,Y with each 0..400";
++     },
++     .needs = "lds-screen"},
+ };
+ 
+ }  // namespace content::lds
+--- a/content/browser/renderer_host/render_widget_host_impl.cc
++++ b/content/browser/renderer_host/render_widget_host_impl.cc
+@@ -85,6 +85,7 @@
+ #include "content/browser/renderer_host/render_widget_host_view_base.h"
+ #include "content/browser/renderer_host/render_widget_host_view_child_frame.h"
+ #include "content/browser/renderer_host/text_input_manager.h"
++#include "ui/display/lds_screen.h"  // Local Device Studio
+ #include "content/browser/renderer_host/unbounded_surface_window.h"
+ #include "content/browser/renderer_host/visible_time_request_trigger.h"
+ #include "content/browser/scheduler/browser_task_executor.h"
+@@ -392,6 +393,56 @@
+   }
+ }
+ 
++// Local Device Studio (patch 0041): with the profile's screen (--lds-screen), how far a window
++// is moved onto it: pages see one screen (at the origin, or its place among --lds-screens), so the
++// window (screenX/screenY), its page's view and the mouse's screen position are taken from the
++// origin of the host's display the window is on and kept inside the profile's screen, never this
++// host's coordinates (a second monitor, a window manager's place, a host screen larger than the
++// profile's). None without --lds-screen, and for a phone (--lds-mobile: Blink's device emulation
++// gives its window, the screen).
++gfx::Vector2d LdsScreenShift(RenderWidgetHostViewBase* view, const gfx::Rect& window) {
++  static const bool mobile = base::CommandLine::ForCurrentProcess()->HasSwitch("lds-mobile");
++  if (!view || mobile || display::LdsScreenDips().IsEmpty()) {
++    return gfx::Vector2d();
++  }
++  const gfx::Rect screen = view->GetScreenInfo().rect;
++  const gfx::Point host =
++      display::Screen::Get()->GetDisplayMatching(window).bounds().origin();
++  gfx::Point at = window.origin() - host.OffsetFromOrigin() + screen.OffsetFromOrigin();
++  at.SetToMin(gfx::Point(std::max(screen.x(), screen.right() - window.width()),
++                         std::max(screen.y(), screen.bottom() - window.height())));
++  at.SetToMax(screen.origin());
++  return at - window.origin();
++}
++
++// Local Device Studio (patch 0041, view_offset): --lds-view-offset=X,Y, where the presented OS's
++// Chrome has a tab's page in its window (Windows: 8 DIPs of invisible border at the side, its tab
++// strip and toolbar above; macOS: none at the side, 88 above). This host's frame puts the page
++// elsewhere (Linux's has no side border), so a page's view and the mouse's screen position move
++// by the difference: event.screenX - clientX is screenX plus the side border, as on the device.
++// Only below a main frame's window (a child frame's root is one; a popup widget's is not).
++gfx::Vector2d LdsViewOffset(RenderWidgetHostViewBase* view) {
++  static const std::optional<gfx::Vector2d> want = []() -> std::optional<gfx::Vector2d> {
++    const std::string v =
++        base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII("lds-view-offset");
++    const size_t comma = v.find(',');
++    int x = 0, y = 0;
++    if (comma == std::string::npos ||
++        !base::StringToInt(std::string_view(v).substr(0, comma), &x) ||
++        !base::StringToInt(std::string_view(v).substr(comma + 1), &y)) {
++      return std::nullopt;  // absent (the startup check refuses a malformed one)
++    }
++    return gfx::Vector2d(x, y);
++  }();
++  RenderWidgetHostViewBase* root = view && want ? view->GetRootView() : nullptr;
++  RenderWidgetHostImpl* host = root ? root->host() : nullptr;
++  if (!host || !host->owner_delegate() || display::LdsScreenDips().IsEmpty()) {
++    return gfx::Vector2d();
++  }
++  return *want - (root->GetViewBoundsWithoutTransform().origin() -
++                  root->GetBoundsInScreenWithoutTransform().origin());
++}
++
+ }  // namespace
+ 
+ ///////////////////////////////////////////////////////////////////////////////
+@@ -713,8 +764,23 @@
+ 
+   last_view_screen_rect_ = view_->GetViewBoundsWithoutTransform();
+   last_window_screen_rect_ = view_->GetBoundsInScreenWithoutTransform();
++  // Local Device Studio (patch 0041): a fullscreen tab's window is the profile's whole screen
++  // (--lds-screen: outerWidth/outerHeight, screenX/screenY 0), as on the device, whatever this
++  // host's window manager (or none, under Xvfb) made of the window; any other window, and its
++  // page's view with it, on the profile's screen (LdsScreenShift).
++  gfx::Rect view_screen_rect = last_view_screen_rect_;
++  gfx::Rect window_screen_rect = last_window_screen_rect_;
++  const gfx::Vector2d lds_shift = LdsScreenShift(view_.get(), window_screen_rect);
++  view_screen_rect.Offset(lds_shift);
++  window_screen_rect.Offset(lds_shift);
++  if (owner_delegate_ && delegate_ && delegate_->IsFullscreen() &&
++      !display::LdsScreenDips().IsEmpty()) {
++    window_screen_rect = gfx::Rect(display::LdsScreenDips());
++  } else {
++    view_screen_rect.Offset(LdsViewOffset(view_.get()));  // view_offset: the OS's frame
++  }
+   blink_widget_->UpdateScreenRects(
+-      last_view_screen_rect_, last_window_screen_rect_,
++      view_screen_rect, window_screen_rect,
+       base::BindOnce(&RenderWidgetHostImpl::OnUpdateScreenRectsAck,
+                      weak_factory_.GetWeakPtr()));
+   waiting_for_screen_rects_ack_ = true;
+@@ -1745,6 +1811,14 @@
+   }
+ 
+   input::MouseEventWithLatencyInfo mouse_with_latency(mouse_event, latency);
++  // Local Device Studio (patch 0041): the mouse on the profile's screen, as its window is there
++  // (SendScreenRects): event.screenX - clientX keeps the page's view's place
++  if (const gfx::Vector2d lds = LdsScreenShift(view_.get(), last_window_screen_rect_) +
++                                LdsViewOffset(view_.get());
++      !lds.IsZero()) {
++    mouse_with_latency.event.SetPositionInScreen(mouse_with_latency.event.PositionInScreen() +
++                                                 gfx::Vector2dF(lds));
++  }
+   GetRenderInputRouter()->DispatchInputEventWithLatencyInfo(
+       mouse_with_latency.event, &mouse_with_latency.latency,
+       &mouse_with_latency.event.GetModifiableEventLatencyMetadata());
+@@ -1785,6 +1859,12 @@
+ 
+   input::MouseWheelEventWithLatencyInfo wheel_with_latency(wheel_event,
+                                                            latency);
++  if (const gfx::Vector2d lds = LdsScreenShift(view_.get(), last_window_screen_rect_) +
++                                LdsViewOffset(view_.get());
++      !lds.IsZero()) {  // Local Device Studio (patch 0041): as a mouse event's
++    wheel_with_latency.event.SetPositionInScreen(wheel_with_latency.event.PositionInScreen() +
++                                                 gfx::Vector2dF(lds));
++  }
+   GetRenderInputRouter()->DispatchInputEventWithLatencyInfo(
+       wheel_with_latency.event, &wheel_with_latency.latency,
+       &wheel_with_latency.event.GetModifiableEventLatencyMetadata());
+--- a/content/browser/renderer_host/render_widget_host_view_aura.cc
++++ b/content/browser/renderer_host/render_widget_host_view_aura.cc
+@@ -177,6 +177,23 @@
+              base::FEATURE_DISABLED_BY_DEFAULT);
+ 
+ namespace {
++
++// Local Device Studio (patch 0041): --lds-virtual-keyboard=<DIPs>, the height of a phone's
++// on-screen keyboard; 0 without the switch.
++int LdsVirtualKeyboardHeight() {
++  static const int height = [] {
++    int h = 0;
++    return base::CommandLine::InitializedForCurrentProcess() &&
++                   base::StringToInt(base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
++                                         "lds-virtual-keyboard"),
++                                     &h) &&
++                   h > 0
++               ? h
++               : 0;
++  }();
++  return height;
++}
++
+ // Guards CHECKing that the UI compositor LSI is only ever invalid when
+ // `RenderWidgetHost` is hidden.
+ // TODO(crbug.com/330301468): Remove this once we determine the cause of failure
+@@ -3826,6 +3843,19 @@
+ #endif
+   }
+ 
++  // Local Device Studio (patch 0041): a phone's on-screen keyboard (--lds-virtual-keyboard)
++  // appears when the person focuses an editable (Android shows it for show_ime_if_needed, not
++  // for inputmode=none) and covers the bottom of the page's view: the visual viewport shrinks.
++  // It goes once nothing editable has the focus.
++  if (const int osk = LdsVirtualKeyboardHeight(); osk && host()->owner_delegate()) {
++    if (!state || state->type == ui::TEXT_INPUT_TYPE_NONE) {
++      SetInsets(gfx::Insets());
++    } else if (is_active_view && state->show_ime_if_needed &&
++               state->mode != ui::TEXT_INPUT_MODE_NONE) {
++      SetInsets(gfx::Insets::TLBR(0, 0, osk, 0));
++    }
++  }
++
+   // Ensure that selection bounds changes are sent to the IME.
+   if (state && state->type != ui::TEXT_INPUT_TYPE_NONE && is_active_view) {
+     text_input_manager->NotifySelectionBoundsChanged(updated_view);
+--- a/content/browser/screen_orientation/screen_orientation_provider.cc
++++ b/content/browser/screen_orientation/screen_orientation_provider.cc
+@@ -6,10 +6,16 @@
+ 
+ #include <utility>
+ 
++#include "base/command_line.h"        // Local Device Studio
++#include "base/functional/bind.h"     // Local Device Studio
+ #include "base/metrics/histogram_functions.h"
++#include "base/no_destructor.h"         // Local Device Studio
+ #include "content/browser/renderer_host/render_frame_host_impl.h"
+ #include "content/browser/renderer_host/render_view_host_impl.h"
++#include "content/browser/renderer_host/render_widget_host_view_base.h"  // Local Device Studio
++#include "content/browser/web_contents/lds_viewport.h"                     // Local Device Studio
+ #include "content/browser/web_contents/web_contents_impl.h"
++#include "ui/display/lds_screen.h"  // Local Device Studio
+ #include "content/public/browser/render_widget_host.h"
+ #include "content/public/browser/screen_orientation_delegate.h"
+ #include "content/public/browser/web_contents.h"
+@@ -21,10 +27,89 @@
+ 
+ ScreenOrientationDelegate* ScreenOrientationProvider::delegate_ = nullptr;
+ 
++namespace {
++
++// Local Device Studio (patch 0041): --lds-orientation-lock, screen.orientation.lock() of an
++// Android phone (ScreenOrientationDelegateAndroid) on Linux, which has no delegate: a page that
++// is not fullscreen gets SecurityError; in fullscreen a lock turns the profile's screen
++// (--lds-screen, ui/display/lds_screen.h) and the page's view (lds_viewport.h): screen.width and
++// height swap, screen.orientation.type and angle change and the page gets its change and resize
++// events. Unlocking, leaving fullscreen or another page turns it back. A phone's natural
++// orientation is portrait; angles as on Android (landscape-primary 90).
++class LdsScreenOrientationDelegate : public ScreenOrientationDelegate {
++ public:
++  bool FullScreenRequired(WebContents*) override { return true; }
++  bool ScreenOrientationProviderSupported(WebContents*) override { return true; }
++
++  void Lock(WebContents* web_contents,
++            device::mojom::ScreenOrientationLockType lock) override {
++    using enum device::mojom::ScreenOrientationLockType;
++    int angle = display::LdsScreenRotation();
++    switch (lock) {
++      case PORTRAIT_PRIMARY:
++        angle = 0;
++        break;
++      case LANDSCAPE_PRIMARY:
++        angle = 90;
++        break;
++      case PORTRAIT_SECONDARY:
++        angle = 180;
++        break;
++      case LANDSCAPE_SECONDARY:
++        angle = 270;
++        break;
++      case PORTRAIT:  // either portrait: stay if already
++        angle = angle == 90 || angle == 270 ? 0 : angle;
++        break;
++      case LANDSCAPE:
++        angle = angle == 0 || angle == 180 ? 90 : angle;
++        break;
++      default:  // ANY keeps the orientation; NATURAL was resolved by the provider
++        break;
++    }
++    LdsTurnScreen(angle);
++  }
++
++  // back to the start's angle (--lds-screen-rotation)
++  void Unlock(WebContents*) override { LdsTurnScreen(display::LdsInitialRotation()); }
++
++  // The screen turns for every page, as a device's does: each one's screen info and view.
++  static void LdsTurnScreen(int angle) {
++    if (display::LdsScreenRotation() == angle) {
++      return;
++    }
++    display::LdsSetScreenRotation(angle);
++    for (WebContentsImpl* contents : WebContentsImpl::GetAllWebContents()) {
++      contents->GetPrimaryMainFrame()->ForEachRenderFrameHost([](RenderFrameHost* rfh) {
++        if (RenderWidgetHostView* view = rfh->GetView()) {
++          static_cast<RenderWidgetHostViewBase*>(view)->UpdateScreenInfo();  // main frame first
++        }
++      });
++      LdsResizeView(contents);
++    }
++  }
++};
++
++}  // namespace
++
+ ScreenOrientationProvider::ScreenOrientationProvider(WebContents* web_contents)
+     : WebContentsObserver(web_contents),
+       lock_applied_(false),
+-      receivers_(web_contents, this) {}
++      receivers_(web_contents, this) {
++  // Local Device Studio (patch 0041): a phone's orientation lock (--lds-orientation-lock).
++  if (!delegate_ && base::CommandLine::ForCurrentProcess()->HasSwitch("lds-orientation-lock")) {
++    static base::NoDestructor<LdsScreenOrientationDelegate> lds;
++    delegate_ = lds.get();
++  }
++  // patch 0041 (screen_rotation): the rotate command (Emulation.updateScreen's rotation) turns
++  // every page's screen as a lock does
++  static const bool lds_rotate = [] {
++    display::LdsSetRotateHandler(
++        base::BindRepeating(&LdsScreenOrientationDelegate::LdsTurnScreen));
++    return true;
++  }();
++  (void)lds_rotate;
++}
+ 
+ ScreenOrientationProvider::~ScreenOrientationProvider() = default;
+ 
+--- a/content/browser/web_contents/lds_viewport.h
++++ b/content/browser/web_contents/lds_viewport.h
+@@ -3,16 +3,22 @@
+ // whatever the content area of its window is, as DevTools device metrics give it
+ // (WebContentsImpl::SetDeviceEmulationSize), so pages see it as innerWidth/innerHeight.
+ // Unset or malformed: the content area, as in stock Chromium.
++// Patch 0041: a tab in fullscreen shows the whole screen (--lds-screen, as a page locked to an
++// orientation turns it), as a device's fullscreen does; a desktop profile's popup (window.open
++// with a size) keeps the size the page asked for, as on macOS and Windows.
+ 
+ #ifndef CONTENT_BROWSER_WEB_CONTENTS_LDS_VIEWPORT_H_
+ #define CONTENT_BROWSER_WEB_CONTENTS_LDS_VIEWPORT_H_
+ 
++#include <algorithm>
+ #include <string>
+ 
+ #include "base/command_line.h"
+ #include "base/strings/string_number_conversions.h"
+-#include "content/public/browser/web_contents.h"
++#include "content/browser/web_contents/web_contents_impl.h"
++#include "content/public/browser/render_widget_host_view.h"
+ #include "content/public/common/url_utils.h"
++#include "ui/display/lds_screen.h"
+ #include "ui/gfx/geometry/size.h"
+ 
+ namespace content {
+@@ -35,11 +41,47 @@
+   return size;
+ }
+ 
++inline bool LdsMobile() {
++  static const bool mobile = base::CommandLine::InitializedForCurrentProcess() &&
++                             base::CommandLine::ForCurrentProcess()->HasSwitch("lds-mobile");
++  return mobile;
++}
++
+ // Pages only: not inner (guest) contents and not the browser's own WebUI (e.g.
+-// chrome://omnibox-popup.top-chrome/), which keep the size of their views.
+-inline bool LdsViewportApplies(WebContents* contents) {
++// chrome://omnibox-popup.top-chrome/), which keep the size of their views; not a desktop
++// profile's popup (a phone opens window.open as a tab of the viewport's size).
++inline bool LdsViewportApplies(WebContentsImpl* contents) {
+   return !LdsViewportSize().IsEmpty() && !contents->GetOuterWebContents() &&
+-         !HasWebUIScheme(contents->GetVisibleURL());
++         !HasWebUIScheme(contents->GetVisibleURL()) && (LdsMobile() || !contents->IsPopup());
++}
++
++// The view's size: the screen in fullscreen, else the viewport (its sides swapped while the
++// screen is a quarter turn from the start: the rotate command).
++inline gfx::Size LdsViewportSize(WebContentsImpl* contents) {
++  const gfx::Size screen = display::LdsScreenDips();
++  if (contents->IsFullscreen() && !screen.IsEmpty()) {
++    return screen;
++  }
++  const gfx::Size view = LdsViewportSize();
++  if (!display::LdsScreenTurned() || screen.IsEmpty()) {
++    return view;
++  }
++  // A quarter turn: the screen's sides swap, the browser's own bars (the status bar,
++  // the toolbar, the navigation bar: what the view left of the screen at the start) stay at its
++  // top and bottom, as Chrome on Android lays out a landscape phone. Swapping the view's sides
++  // gave a view as high as the screen, under a toolbar (lvh beyond the screen).
++  return gfx::Size(std::max(1, screen.width() - (screen.height() - view.width())),
++                   std::max(1, screen.height() - (screen.width() - view.height())));
++}
++
++// After fullscreen or the screen's orientation changed: the view takes its size now, not only
++// when its window's bounds change (a window manager may keep them).
++inline void LdsResizeView(WebContentsImpl* contents) {
++  if (RenderWidgetHostView* view = contents->GetRenderWidgetHostView();
++      view && LdsViewportApplies(contents)) {
++    view->SetSize(LdsViewportSize(contents));
++    contents->SendScreenRects();  // the window: the screen in fullscreen (render_widget_host_impl.cc)
++  }
+ }
+ 
+ }  // namespace content
+--- a/content/browser/web_contents/web_contents_impl.cc
++++ b/content/browser/web_contents/web_contents_impl.cc
+@@ -5087,6 +5087,7 @@
+     if (!weak_ptr) {
+       return;
+     }
++    LdsResizeView(this);  // Local Device Studio: the screen in fullscreen (lds_viewport.h)
+ 
+     if (keyboard_lock_widget_) {
+       delegate_->RequestKeyboardLock(this, esc_key_locked_);
+@@ -5121,6 +5122,7 @@
+     if (!weak_ptr) {
+       return;
+     }
++    LdsResizeView(this);  // Local Device Studio: back to the viewport (lds_viewport.h)
+ 
+     if (keyboard_lock_widget_) {
+       delegate_->CancelKeyboardLockRequest(this);
+@@ -11983,7 +11985,7 @@
+ 
+   // Local Device Studio: the profile's viewport for top-level contents (lds_viewport.h).
+   if (LdsViewportApplies(this)) {
+-    return LdsViewportSize();
++    return LdsViewportSize(this);
+   }
+ 
+   return GetContainerBounds().size();
+--- a/content/browser/web_contents/web_contents_view_aura.cc
++++ b/content/browser/web_contents/web_contents_view_aura.cc
+@@ -1413,7 +1413,8 @@
+   RenderWidgetHostView* rwhv = web_contents_->GetRenderWidgetHostView();
+   // Local Device Studio: the profile's viewport, not the content area (lds_viewport.h).
+   if (rwhv)
+-    rwhv->SetSize(LdsViewportApplies(web_contents_) ? LdsViewportSize() : new_bounds.size());
++    rwhv->SetSize(LdsViewportApplies(web_contents_) ? LdsViewportSize(web_contents_)
++                                                 : new_bounds.size());
+ 
+   // Constrained web dialogs, need to be kept centered over our content area.
+   for (size_t i = 0; i < window_->children().size(); i++) {
+--- /dev/null
++++ b/lds/screen_window_unittest.cc
+@@ -0,0 +1,102 @@
++// Local Device Studio (see native/chromium in LDS), chain C: the startup check's rows of patch 0041
++// (content/app/lds_switches_c.inc): the screen's available area and label, a phone's toolbar,
++// on-screen keyboard and orientation lock.
++
++#include "base/base64.h"
++#include "content/app/lds_switches.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "ui/display/lds_screen.h"
++
++namespace content {
++namespace {
++
++TEST(LdsScreenWindowTest, TheAvailableAreaIsFourIntegers) {
++  for (const char* v : {"0,37,1470,833", "-1920,0,1920,1040", "0,0,1,1"}) {
++    EXPECT_EQ(lds::LdsSwitchProblem("lds-screen-avail", v), nullptr) << v;
++  }
++  for (const char* v : {"", "0,0,1470", "0,0,0,833", "0,0,1470,833,1", "0, 0,1470,833", "a,0,1,1"}) {
++    EXPECT_STREQ(lds::LdsSwitchProblem("lds-screen-avail", v), "not X,Y,W,H with sides 1..16384")
++        << v;
++  }
++}
++
++TEST(LdsScreenWindowTest, TheLabelIsBase64Utf8Text) {
++  EXPECT_EQ(lds::LdsSwitchProblem("lds-screen-label", base::Base64Encode("Built-in Retina Display")),
++            nullptr);
++  EXPECT_EQ(lds::LdsSwitchProblem("lds-screen-label", base::Base64Encode("Встроенный дисплей")),
++            nullptr);
++  for (const std::string& v : {std::string(), std::string("not base64!"), base::Base64Encode("a\nb"),
++                               base::Base64Encode("\xff\xfe"), base::Base64Encode(std::string(129, 'a'))}) {
++    EXPECT_STREQ(lds::LdsSwitchProblem("lds-screen-label", v),
++                 "not base64 of 1..128 bytes of UTF-8 text")
++        << v;
++  }
++  EXPECT_EQ(lds::LdsSwitchProblem("lds-screen-internal", ""), nullptr);
++  EXPECT_STREQ(lds::LdsSwitchProblem("lds-screen-internal", "1"), "takes no value");
++}
++
++// view_offset: the page's place in the presented OS's Chrome window (Windows 8,87; macOS 0,88)
++TEST(LdsScreenWindowTest, TheViewOffsetIsTwoIntegersWithAScreen) {
++  for (const char* v : {"8,87", "0,88", "0,0", "400,400"}) {
++    EXPECT_EQ(lds::LdsSwitchProblem("lds-view-offset", v), nullptr) << v;
++  }
++  for (const char* v : {"", "8", "8,87,1", "-1,87", "8,401", "8, 87", "a,87"}) {
++    EXPECT_STREQ(lds::LdsSwitchProblem("lds-view-offset", v), "not X,Y with each 0..400") << v;
++  }
++  base::CommandLine cl(base::CommandLine::NO_PROGRAM);
++  cl.AppendSwitchASCII("lds-view-offset", "8,87");
++  EXPECT_EQ(LdsSwitchError(cl),
++            "LDS: --lds-view-offset needs --lds-screen; the browser does not start");
++  cl.AppendSwitchASCII("lds-screen", "1920x1080");
++  EXPECT_EQ(LdsSwitchError(cl), std::nullopt);
++}
++
++TEST(LdsScreenWindowTest, PhoneSwitchesNeedAPhone) {
++  EXPECT_EQ(lds::LdsSwitchProblem("lds-browser-controls", "56"), nullptr);
++  EXPECT_STREQ(lds::LdsSwitchProblem("lds-browser-controls", "0"), "not an integer 1..200");
++  EXPECT_EQ(lds::LdsSwitchProblem("lds-virtual-keyboard", "280"), nullptr);
++  EXPECT_STREQ(lds::LdsSwitchProblem("lds-virtual-keyboard", "2001"), "not an integer 1..2000");
++  EXPECT_EQ(lds::LdsSwitchProblem("lds-orientation-lock", ""), nullptr);
++  for (const char* name : {"lds-browser-controls", "lds-virtual-keyboard", "lds-orientation-lock"}) {
++    base::CommandLine cl(base::CommandLine::NO_PROGRAM);
++    cl.AppendSwitchASCII(name, std::string(name) == "lds-orientation-lock" ? "" : "56");
++    EXPECT_EQ(LdsSwitchError(cl),
++              std::string("LDS: --") + name + " needs --lds-mobile; the browser does not start");
++    cl.AppendSwitch("lds-mobile");
++    EXPECT_EQ(LdsSwitchError(cl), std::nullopt) << name;
++  }
++  base::CommandLine cl(base::CommandLine::NO_PROGRAM);
++  cl.AppendSwitchASCII("lds-screen-avail", "0,25,1440,875");
++  EXPECT_EQ(LdsSwitchError(cl),
++            "LDS: --lds-screen-avail needs --lds-screen; the browser does not start");
++}
++
++// the angle at the start; the device's screens (ui/display/lds_screen.h)
++TEST(LdsScreenWindowTest, TheRotationAndTheScreensAreChecked) {
++  for (const char* v : {"0", "90", "180", "270"}) {
++    EXPECT_EQ(lds::LdsSwitchProblem("lds-screen-rotation", v), nullptr) << v;
++  }
++  EXPECT_STREQ(lds::LdsSwitchProblem("lds-screen-rotation", "45"), "not 0, 90, 180 or 270");
++  const std::string two = base::Base64Encode(
++      R"([{"x":0,"y":0,"w":1920,"h":1080,"ax":0,"ay":0,"aw":1920,"ah":1032,"dpr":1,"depth":24,)"
++      R"("label":"","internal":false,"primary":true,"current":true},)"
++      R"({"x":1920,"y":0,"w":1280,"h":1024,"ax":1920,"ay":0,"aw":1280,"ah":976,"dpr":1.25,)"
++      R"("depth":24,"label":"DELL P1917S","internal":false,"primary":false,"current":false}])");
++  EXPECT_EQ(lds::LdsSwitchProblem("lds-screens", two), nullptr);
++  const std::optional<std::vector<display::LdsScreen>> screens = display::LdsParseScreens(two);
++  ASSERT_TRUE(screens);
++  EXPECT_TRUE((*screens)[1].rect == gfx::Rect(1920, 0, 1280, 1024));  // no PrintTo: //base only
++  EXPECT_TRUE((*screens)[0].current && (*screens)[0].primary && !(*screens)[1].current);
++  EXPECT_EQ((*screens)[1].label, "DELL P1917S");
++  EXPECT_FLOAT_EQ((*screens)[1].dpr, 1.25f);
++  const std::string one = base::Base64Encode(
++      R"([{"x":0,"y":0,"w":1920,"h":1080,"ax":0,"ay":0,"aw":1920,"ah":1032,"dpr":1,"depth":24,)"
++      R"("label":"","internal":false,"primary":true,"current":true}])");
++  for (const std::string& v : {one, base::Base64Encode("[]"), std::string("not base64!")}) {
++    EXPECT_STREQ(lds::LdsSwitchProblem("lds-screens", v),
++                 "not base64 of 2..8 screens, one current and one primary");
++  }
++}
++
++}  // namespace
++}  // namespace content
+--- a/lds/tests_c.gni
++++ b/lds/tests_c.gni
+@@ -1,4 +1,7 @@
+ # Local Device Studio, chain C (Blink surfaces, patches 0040-0049): its sources and deps of
+ # lds_unittests (lds/BUILD.gn, patch 0019). Only this chain's patches change this file.
+-lds_tests_c_sources = [ "api_platform_unittest.cc" ]
++lds_tests_c_sources = [
++  "api_platform_unittest.cc",
++  "screen_window_unittest.cc",
++]
+ lds_tests_c_deps = []
+--- a/third_party/blink/renderer/core/frame/screen_metrics_emulator.cc
++++ b/third_party/blink/renderer/core/frame/screen_metrics_emulator.cc
+@@ -4,12 +4,31 @@
+ 
+ #include "third_party/blink/renderer/core/frame/screen_metrics_emulator.h"
+ 
++#include <algorithm>  // Local Device Studio
++
++#include "base/command_line.h"  // Local Device Studio
+ #include "base/numerics/safe_conversions.h"
+ #include "third_party/blink/public/common/widget/visual_properties.h"
+ #include "third_party/blink/renderer/core/frame/web_frame_widget_impl.h"
+ 
+ namespace blink {
+ 
++namespace {
++
++// Local Device Studio (patch 0041): the emulation patch 0012 applies for --lds-mobile (no DevTools
++// client's metrics: those set a view size or position). A phone's browser window is the whole
++// screen (outerWidth/outerHeight equal screen.width/height, screenX/screenY 0), and its
++// on-screen keyboard shrinks only the visual viewport (interactive-widget=resizes-visual).
++bool LdsPhone(const DeviceEmulationParams& params) {
++  static const bool mobile = base::CommandLine::InitializedForCurrentProcess() &&
++                             base::CommandLine::ForCurrentProcess()->HasSwitch("lds-mobile");
++  return mobile && params.screen_type == mojom::EmulatedScreenType::kMobile &&
++         params.view_size.IsEmpty() && !params.view_position && params.scale == 1 &&
++         params.force_viewport_meta;
++}
++
++}  // namespace
++
+ ScreenMetricsEmulator::ScreenMetricsEmulator(
+     WebFrameWidgetImpl* frame_widget,
+     const display::ScreenInfos& screen_infos,
+@@ -139,6 +158,13 @@
+   frame_widget_->SetScreenMetricsEmulationParameters(
+       true, std::move(modified_emulation_params), cache_behavior);
+ 
++  const bool lds_phone = LdsPhone(emulation_params_);
++  if (lds_phone) {
++    // Local Device Studio: the screen as the browser reports it now (turned by an orientation
++    // lock), and the window is the screen.
++    screen_rect = gfx::Rect(original_screen_info.rect.size());
++    window_size = screen_rect.size();
++  }
+   frame_widget_->SetScreenRects(gfx::Rect(widget_pos, widget_size),
+                                 gfx::Rect(window_pos, window_size));
+ 
+@@ -159,12 +185,22 @@
+       emulated_screen_infos.mutable_current();
+   emulated_screen_info.device_scale_factor = device_scale_factor;
+   emulated_screen_info.rect = screen_rect;
+-  emulated_screen_info.available_rect = screen_rect;
++  // Local Device Studio: a phone's available area is the browser's (--lds-screen-avail: below its
++  // status bar and above its navigation bar, as Chrome on Android reports them).
++  emulated_screen_info.available_rect =
++      lds_phone ? original_screen_info.available_rect : screen_rect;
+   emulated_screen_info.orientation_type = orientation_type;
+   emulated_screen_info.orientation_angle = orientation_angle;
++  // Local Device Studio: the part of the widget the browser's insets leave visible.
++  gfx::Size visible_viewport_size = widget_size;
++  if (lds_phone && lds_inset_px_) {
++    visible_viewport_size.set_height(std::max(
++        0, widget_size.height() -
++               base::ClampCeil(lds_inset_px_ / original_screen_info.device_scale_factor)));
++  }
+   frame_widget_->SetScreenInfoAndSize(emulated_screen_infos,
+                                       /*widget_size=*/widget_size,
+-                                      /*visible_viewport_size=*/widget_size);
++                                      visible_viewport_size);
+ }
+ 
+ void ScreenMetricsEmulator::UpdateVisualProperties(
+@@ -181,6 +217,8 @@
+ 
+   original_visible_viewport_size_ =
+       visual_properties.visible_viewport_size_device_px;
++  lds_inset_px_ = std::max(0, visual_properties.new_size_device_px.height() -
++                                  visual_properties.visible_viewport_size_device_px.height());
+   original_root_viewport_segments_ =
+       visual_properties.root_widget_viewport_segments;
+   Apply();
+--- a/third_party/blink/renderer/core/frame/screen_metrics_emulator.h
++++ b/third_party/blink/renderer/core/frame/screen_metrics_emulator.h
+@@ -105,6 +105,9 @@
+   std::vector<gfx::Rect> original_root_viewport_segments_
+       ALLOW_DISCOURAGED_TYPE(
+           "WebFrameWidgetImpl::SetViewportSegments() uses STL");
++  // Local Device Studio (patch 0041): the height in device pixels of the widget's part that the
++  // browser's insets cover (a phone's on-screen keyboard, --lds-virtual-keyboard).
++  int lds_inset_px_ = 0;
+ };
+ 
+ }  // namespace blink
+--- a/third_party/blink/renderer/core/frame/web_frame_widget_impl.cc
++++ b/third_party/blink/renderer/core/frame/web_frame_widget_impl.cc
+@@ -120,6 +120,7 @@
+ #include "third_party/blink/renderer/core/frame/screen.h"
+ #include "third_party/blink/renderer/core/frame/screen_metrics_emulator.h"
+ #include "third_party/blink/renderer/core/frame/settings.h"
++#include "third_party/blink/renderer/core/frame/browser_controls.h"  // Local Device Studio
+ #include "third_party/blink/renderer/core/frame/visual_viewport.h"
+ #include "third_party/blink/renderer/core/frame/web_feature.h"
+ #include "third_party/blink/renderer/core/frame/web_local_frame_impl.h"
+@@ -457,8 +458,26 @@
+   return params;
+ }
+ 
++// Local Device Studio (patch 0041): --lds-browser-controls=<DIPs>, the height of a phone
++// browser's toolbar above the page, shown (the page's top): lvh is the viewport without it, svh and
++// dvh the viewport itself. 0 without the switch.
++int LdsBrowserControlsHeight() {
++  static const int height = [] {
++    int h = 0;
++    return base::CommandLine::InitializedForCurrentProcess() &&
++                   base::StringToInt(base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
++                                         "lds-browser-controls"),
++                                     &h) &&
++                   h > 0
++               ? h
++               : 0;
++  }();
++  return height;
++}
++
+ // Local Device Studio: with --lds-mobile, the window that child frames in another process
+-// report: the main frame's (0,0 and --lds-viewport=WxH). Empty: the real window.
++// report: the main frame's (0,0; patch 0041: of the screen's size, as the main frame's emulation
++// gives it). Empty: the real window.
+ gfx::Rect LdsMobileWindowRect() {
+   static const gfx::Rect rect = [] {
+     const base::CommandLine* cl = base::CommandLine::InitializedForCurrentProcess()
+@@ -2189,7 +2208,15 @@
+     }
+ 
+     if (DeviceEmulator() && widget_base_ && !widget_base_->WillBeDestroyed()) {
++      // Local Device Studio (patch 0041): the emulator takes the browser's screen as
++      // its original before it applies, so the widget never saw the original change: a child
++      // frame in another process kept the screen it had when a phone turned (they get the
++      // original), and window.screen sent no change event. Both as without emulation.
++      const display::ScreenInfos lds_previous = GetOriginalScreenInfos();
+       DeviceEmulator()->UpdateVisualProperties(visual_properties);
++      if (lds_previous != GetOriginalScreenInfos()) {
++        DidUpdateSurfaceAndScreen(lds_previous);
++      }
+       return;
+     }
+ 
+@@ -3803,6 +3830,15 @@
+   widget_base_->UpdateVisualProperties(visual_properties);
+   if (std::optional<DeviceEmulationParams> lds = LdsMobileEmulation(this)) {
+     EnableDeviceEmulation(*lds, mojom::blink::DeviceEmulationCacheBehavior::kKeepCache);
++    // Local Device Studio (patch 0041): the phone's toolbar, shown and shrinking the page (as
++    // Chrome on Android at the page's top); its height in Blink's space (device pixels).
++    if (const int top = LdsBrowserControlsHeight()) {
++      cc::BrowserControlsParams params = View()->GetBrowserControls().Params();
++      params.top_controls_height = top * GetScreenInfo().device_scale_factor;
++      params.browser_controls_shrink_blink_size = true;
++      View()->ResizeWithBrowserControls(View()->Size(),
++                                        View()->GetPage()->GetVisualViewport().Size(), params);
++    }
+   }
+ }
+ 
+@@ -5438,6 +5474,17 @@
+   UpdateScreenInfo(screen_infos);
+   widget_base_->SetVisibleViewportSize(visible_viewport_size);
+   Resize(widget_base_->DIPsToCeiledBlinkSpace(widget_size_in_dips));
++  // Local Device Studio (patch 0041): with --lds-mobile the emulator passes the part of the
++  // widget a phone's on-screen keyboard leaves visible (same width, in DIPs): the visual viewport
++  // (visualViewport.height) is that part, the layout viewport keeps the widget's size. The path
++  // Android's keyboard takes (anchoring, layout, the compositor's viewport, a resize event).
++  if (ForMainFrame() && !LdsMobileWindowRect().IsEmpty() &&
++      visible_viewport_size.width() == widget_size_in_dips.width() &&
++      visible_viewport_size.height() <= widget_size_in_dips.height()) {
++    View()->ResizeWithBrowserControls(
++        View()->Size(), widget_base_->DIPsToCeiledBlinkSpace(visible_viewport_size),
++        View()->GetBrowserControls().Params());
++  }
+ }
+ 
+ float WebFrameWidgetImpl::GetCompositingScaleFactor() {
+@@ -5540,7 +5587,7 @@
+   // Local Device Studio: a child frame widget reports the main frame's mobile window, so
+   // outerWidth/outerHeight and screenX/screenY agree in every frame.
+   if (ForSubframe() && !LdsMobileWindowRect().IsEmpty()) {
+-    widget_base_->SetScreenRects(widget_screen_rect, LdsMobileWindowRect());
++    widget_base_->SetScreenRects(widget_screen_rect, gfx::Rect(GetScreenInfo().rect.size()));
+     return true;
+   }
+ 
+--- a/ui/display/display_util.cc
++++ b/ui/display/display_util.cc
+@@ -4,15 +4,27 @@
+ 
+ #include "ui/display/display_util.h"
+ 
++#include <array>
++#include <atomic>
+ #include <optional>
+ #include <string>
++#include <vector>
+ 
++#include "base/base64.h"
+ #include "base/command_line.h"
++#include "base/functional/callback.h"
++#include "base/json/json_reader.h"
++#include "base/no_destructor.h"
+ #include "base/notreached.h"
+ #include "base/strings/string_number_conversions.h"
++#include "base/strings/string_split.h"
++#include "base/strings/string_util.h"
++#include "base/values.h"
+ #include "build/build_config.h"
+ #include "ui/display/display.h"
++#include "ui/display/lds_screen.h"  // Local Device Studio, patch 0041
+ #include "ui/display/screen.h"
++#include "ui/display/screen_infos.h"
+ 
+ namespace display {
+ 
+@@ -38,8 +50,175 @@
+   return size;
+ }
+ 
++// Local Device Studio (patch 0041): the switches below are checked at startup
++// (content/app/lds_switches_c.inc), so they are well-formed when present.
++const base::CommandLine* LdsSwitches() {
++  return base::CommandLine::InitializedForCurrentProcess() ? base::CommandLine::ForCurrentProcess()
++                                                           : nullptr;
++}
++
++// --lds-screen-avail=X,Y,W,H: the screen's available area (screen.availLeft/Top/Width/Height)
++// without the device's menu bar, dock or taskbar. Unset: the whole screen.
++std::optional<gfx::Rect> LdsScreenAvail() {
++  static const std::optional<gfx::Rect> rect = []() -> std::optional<gfx::Rect> {
++    const base::CommandLine* cl = LdsSwitches();
++    const std::string v = cl ? cl->GetSwitchValueASCII("lds-screen-avail") : std::string();
++    std::vector<int> n;
++    for (std::string_view s : base::SplitStringPiece(v, ",", base::KEEP_WHITESPACE,
++                                                     base::SPLIT_WANT_ALL)) {
++      int i = 0;
++      if (!base::StringToInt(s, &i)) {
++        return std::nullopt;
++      }
++      n.push_back(i);
++    }
++    if (n.size() != 4 || n[2] <= 0 || n[3] <= 0) {
++      return std::nullopt;
++    }
++    return gfx::Rect(n[0], n[1], n[2], n[3]);
++  }();
++  return rect;
++}
++
++// --lds-screen-label=<base64 UTF-8>: the device's name for its screen (ScreenDetailed.label).
++const std::optional<std::string>& LdsScreenLabel() {
++  static const base::NoDestructor<std::optional<std::string>> label([]() {
++    const base::CommandLine* cl = LdsSwitches();
++    std::string text;
++    if (!cl || !base::Base64Decode(cl->GetSwitchValueASCII("lds-screen-label"), &text) ||
++        text.empty()) {
++      return std::optional<std::string>();
++    }
++    return std::optional<std::string>(text);
++  }());
++  return *label;
++}
++
++// The angle by which a page that locked a phone's orientation turned the screen (patch 0041,
++// --lds-orientation-lock), or the rotate command (Emulation.updateScreen, LdsRotateScreen):
++// ScreenOrientationProvider sets it on the UI thread, ScreenInfo reads it. -1: not turned since
++// the start, the start's angle (--lds-screen-rotation).
++std::atomic<int> g_lds_rotation{-1};
++
++// patch 0041 (screen_rotation): what turns every page's screen (content's ScreenOrientationProvider
++// sets it), for the rotate command; null until a page exists.
++base::RepeatingCallback<void(int)>& LdsRotateHandler() {
++  static base::NoDestructor<base::RepeatingCallback<void(int)>> handler;
++  return *handler;
++}
++
++// LDS's own display ids (patch 0041): constant, so no monitor of this host plugged in or a window
++// moved to another one changes the screens a page sees (no screenschange, currentscreenchange or
++// change event). Never a real display's: displays get theirs from EDID or the platform.
++constexpr int64_t kLdsFirstDisplayId = 0x4c445300;
++
++// --lds-screens (patch 0041, feature screens): the device's screens, parsed once.
++const std::vector<LdsScreen>& LdsScreens() {
++  static const base::NoDestructor<std::vector<LdsScreen>> screens([] {
++    const base::CommandLine* cl = LdsSwitches();
++    std::optional<std::vector<LdsScreen>> parsed;
++    if (cl && cl->HasSwitch("lds-screens")) {
++      parsed = LdsParseScreens(cl->GetSwitchValueASCII("lds-screens"));
++    }
++    return parsed.value_or(std::vector<LdsScreen>());
++  }());
++  return *screens;
++}
++
++// The current one of --lds-screens, or nullptr (one screen).
++const LdsScreen* LdsCurrentScreen() {
++  for (const LdsScreen& s : LdsScreens()) {
++    if (s.current) {
++      return &s;
++    }
++  }
++  return nullptr;
++}
++
+ }  // namespace
+ 
++int LdsInitialRotation() {
++  static const int angle = [] {
++    const base::CommandLine* cl = LdsSwitches();
++    int a = 0;
++    return cl && base::StringToInt(cl->GetSwitchValueASCII("lds-screen-rotation"), &a) ? a : 0;
++  }();
++  return angle;
++}
++
++int LdsScreenRotation() {
++  const int angle = g_lds_rotation.load(std::memory_order_relaxed);
++  return angle < 0 ? LdsInitialRotation() : angle;
++}
++
++void LdsSetScreenRotation(int angle) {
++  g_lds_rotation.store(angle, std::memory_order_relaxed);
++}
++
++void LdsSetRotateHandler(base::RepeatingCallback<void(int)> handler) {
++  LdsRotateHandler() = std::move(handler);
++}
++
++bool LdsRotateScreen(int angle) {
++  if (!LdsScreenSize() || LdsRotateHandler().is_null()) {
++    return false;
++  }
++  LdsRotateHandler().Run(angle);
++  return true;
++}
++
++bool LdsScreenTurned() {
++  return (LdsScreenRotation() - LdsInitialRotation()) % 180 != 0;
++}
++
++bool LdsScreenInfosFor(const ScreenInfo& current, ScreenInfos* out) {
++  if (!LdsScreenSize()) {
++    return false;
++  }
++  *out = ScreenInfos();
++  const std::vector<LdsScreen>& many = LdsScreens();
++  if (many.empty()) {
++    ScreenInfo info = current;
++    info.display_id = kLdsFirstDisplayId;
++    info.is_primary = true;
++    out->screen_infos.push_back(info);
++    out->current_display_id = info.display_id;
++    return true;
++  }
++  for (size_t i = 0; i < many.size(); ++i) {
++    const LdsScreen& s = many[i];
++    ScreenInfo info = current;  // the profile's screen (DisplayToScreenInfo) for the current one
++    info.display_id = kLdsFirstDisplayId + static_cast<int64_t>(i);
++    info.is_primary = s.primary;
++    if (!s.current) {
++      info.rect = s.rect;
++      info.available_rect = s.avail;
++      info.device_scale_factor = s.dpr;
++      info.depth = s.depth;
++      info.depth_per_component = s.depth / 3;
++      info.label = s.label;
++      info.is_internal = s.internal;
++      info.orientation_angle = 0;
++      info.orientation_type = s.rect.width() >= s.rect.height()
++                                  ? mojom::ScreenOrientation::kLandscapePrimary
++                                  : mojom::ScreenOrientation::kPortraitPrimary;
++    } else {
++      out->current_display_id = info.display_id;
++    }
++    out->screen_infos.push_back(info);
++  }
++  return true;
++}
++
++gfx::Size LdsScreenDips() {
++  const std::optional<gfx::Size> size = LdsScreenSize();
++  if (!size) {
++    return gfx::Size();
++  }
++  const int angle = LdsScreenRotation();
++  return angle == 90 || angle == 270 ? gfx::Size(size->height(), size->width()) : *size;
++}
++
+ // static
+ void DisplayUtil::DisplayToScreenInfo(ScreenInfo* screen_info,
+                                       const Display& display) {
+@@ -92,12 +271,50 @@
+   // availLeft/availTop 0, and the orientation is that of a display of this size at angle 0.
+   // The real displays still place windows (window.screenX/Y, outerWidth/outerHeight).
+   if (const std::optional<gfx::Size> lds = LdsScreenSize()) {
+-    screen_info->rect = gfx::Rect(*lds);
+-    screen_info->available_rect = screen_info->rect;
+-    screen_info->orientation_angle = 0;
++    // patch 0041: the available area (--lds-screen-avail), the label and isInternal of the
++    // device's screen, and a phone turned by a page's orientation lock or the rotate command
++    // (LdsScreenRotation; the area is the captured one at the start's angle). One screen whatever
++    // this host's monitors (isExtended false), or the current of the device's several
++    // (--lds-screens) at its place.
++    const int angle = LdsScreenRotation();
++    const LdsScreen* current = LdsCurrentScreen();
++    screen_info->rect =
++        gfx::Rect(current ? current->rect.origin() : gfx::Point(), LdsScreenDips());
++    screen_info->available_rect = angle != LdsInitialRotation()
++                                      ? screen_info->rect
++                                      : LdsScreenAvail().value_or(screen_info->rect);
++    screen_info->is_extended = current != nullptr;
++    screen_info->is_primary = !current || current->primary;
++    screen_info->orientation_angle = angle;
++    using enum mojom::ScreenOrientation;
++    static constexpr std::array<mojom::ScreenOrientation, 4> kPortraitNatural = {
++        kPortraitPrimary, kLandscapePrimary, kPortraitSecondary, kLandscapeSecondary};
++    static constexpr std::array<mojom::ScreenOrientation, 4> kLandscapeNatural = {
++        kLandscapePrimary, kPortraitPrimary, kLandscapeSecondary, kPortraitSecondary};
++    // A phone's 180 and 270 are its secondary sides (Android's natural orientation); a desktop
++    // monitor's angle at the start is primary for its shape, as GetOrientationTypeForDesktop
++    // has the first angle it sees (stock Chrome: landscape-primary at 180).
++    const gfx::Size turned = LdsScreenDips();
+     screen_info->orientation_type =
+-        lds->width() >= lds->height() ? mojom::ScreenOrientation::kLandscapePrimary
+-                                      : mojom::ScreenOrientation::kPortraitPrimary;
++        LdsSwitches()->HasSwitch("lds-mobile")
++            ? (lds->width() >= lds->height() ? kLandscapeNatural : kPortraitNatural)[angle / 90 % 4]
++        : turned.width() >= turned.height() ? kLandscapePrimary
++                                            : kPortraitPrimary;
++    // the rest of what a page sees of its screen is the profile's too, never the
++    // monitor's this window is on, so moving it to another monitor or one changing its settings
++    // fires no change on window.screen or ScreenDetailed: the depth (--lds-color-depth, else
++    // 24-bit), the label and isInternal (unset: none and false), and an sRGB display (the device's
++    // gamut and HDR reach pages through --lds-display-color, patch 0049).
++    int depth = 0;
++    if (!base::StringToInt(LdsSwitches()->GetSwitchValueASCII("lds-color-depth"), &depth) ||
++        depth <= 0) {
++      depth = 24;
++    }
++    screen_info->depth = depth;
++    screen_info->depth_per_component = depth / 3;
++    screen_info->display_color_spaces = gfx::DisplayColorSpaces();
++    screen_info->label = LdsScreenLabel().value_or(std::string());
++    screen_info->is_internal = LdsSwitches()->HasSwitch("lds-screen-internal");
+   }
+ }
+ 
+--- /dev/null
++++ b/ui/display/lds_screen.h
+@@ -0,0 +1,116 @@
++// Local Device Studio (see native/chromium in LDS), patch 0041: the profile's screen
++// (--lds-screen, read in ui/display/display_util.cc) as the browser process turns it, and the
++// screens pages see (one, or the device's several of --lds-screens).
++
++#ifndef UI_DISPLAY_LDS_SCREEN_H_
++#define UI_DISPLAY_LDS_SCREEN_H_
++
++#include <optional>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "base/base64.h"
++#include "base/functional/callback_forward.h"
++#include "base/json/json_reader.h"
++#include "base/strings/string_util.h"
++#include "base/values.h"
++#include "ui/display/display_export.h"
++#include "ui/gfx/geometry/rect.h"
++#include "ui/gfx/geometry/size.h"
++
++namespace display {
++
++struct ScreenInfo;
++struct ScreenInfos;
++
++// The angle (0, 90, 180 or 270) by which the profile's screen is turned now: at the start
++// --lds-screen-rotation's (feature screen_rotation), then as a page's screen.orientation.lock()
++// turned a phone (--lds-orientation-lock, content/browser/screen_orientation) or the rotate
++// command (LdsRotateScreen). Every ScreenInfo built after a change carries the turned size and
++// orientation.
++DISPLAY_EXPORT int LdsScreenRotation();
++DISPLAY_EXPORT void LdsSetScreenRotation(int angle);
++DISPLAY_EXPORT int LdsInitialRotation();
++// Whether the screen is turned a quarter from the start (the page's view takes the other side).
++DISPLAY_EXPORT bool LdsScreenTurned();
++
++// The rotate command (Emulation.updateScreen's rotation, chrome/browser/devtools): turns every
++// page's screen through the handler content sets; false without --lds-screen or a handler.
++DISPLAY_EXPORT void LdsSetRotateHandler(base::RepeatingCallback<void(int)> handler);
++DISPLAY_EXPORT bool LdsRotateScreen(int angle);
++
++// The profile's screen size in DIPs as it is turned now, or an empty size without --lds-screen.
++DISPLAY_EXPORT gfx::Size LdsScreenDips();
++
++// One screen of --lds-screens=<base64 JSON> (feature screens): [{"x","y","w","h","ax","ay","aw",
++// "ah","dpr","depth","label","internal","primary","current"}, ...], 2..8 screens, one current
++// (the profile's screen, at its place) and one primary.
++struct LdsScreen {
++  gfx::Rect rect;
++  gfx::Rect avail;
++  float dpr = 1;
++  int depth = 24;
++  std::string label;
++  bool internal = false;
++  bool primary = false;
++  bool current = false;
++};
++// The screens of a --lds-screens value, or nullopt when it is malformed (the startup check,
++// content/app/lds_switches_c.inc; header-only, as lds_unittests links only //base).
++inline std::optional<std::vector<LdsScreen>> LdsParseScreens(std::string_view base64) {
++  std::string json;
++  if (!base::Base64Decode(base64, &json)) {
++    return std::nullopt;
++  }
++  const std::optional<base::Value> doc = base::JSONReader::Read(json, base::JSON_PARSE_RFC);
++  if (!doc || !doc->is_list() || doc->GetList().size() < 2 || doc->GetList().size() > 8) {
++    return std::nullopt;
++  }
++  std::vector<LdsScreen> out;
++  int current = 0, primary = 0;
++  for (const base::Value& v : doc->GetList()) {
++    const base::DictValue* d = v.GetIfDict();
++    if (!d) {
++      return std::nullopt;
++    }
++    static constexpr const char* kInts[] = {"x", "y", "w", "h", "ax", "ay", "aw", "ah"};
++    int n[8] = {};
++    for (size_t i = 0; i < 8; ++i) {
++      const std::optional<int> x = d->FindInt(kInts[i]);
++      const bool side = i % 4 >= 2;  // w, h, aw, ah
++      if (!x || *x < (side ? 1 : -16384) || *x > 16384) {
++        return std::nullopt;
++      }
++      n[i] = *x;
++    }
++    const std::optional<double> dpr = d->FindDouble("dpr");
++    const std::optional<int> depth = d->FindInt("depth");
++    const std::string* label = d->FindString("label");
++    const std::optional<bool> internal = d->FindBool("internal");
++    const std::optional<bool> is_primary = d->FindBool("primary");
++    const std::optional<bool> is_current = d->FindBool("current");
++    if (!dpr || *dpr < 0.5 || *dpr > 5 || !depth || (*depth != 24 && *depth != 30) || !label ||
++        label->size() > 128 || !base::IsStringUTF8(*label) || !internal || !is_primary ||
++        !is_current) {
++      return std::nullopt;
++    }
++    out.push_back({gfx::Rect(n[0], n[1], n[2], n[3]), gfx::Rect(n[4], n[5], n[6], n[7]),
++                   static_cast<float>(*dpr), *depth, *label, *internal, *is_primary, *is_current});
++    current += *is_current;
++    primary += *is_primary;
++  }
++  if (current != 1 || primary != 1) {
++    return std::nullopt;
++  }
++  return out;
++}
++
++// The ScreenInfos pages see with --lds-screen (Screen::GetScreenInfosNearestDisplay): `current`
++// (the nearest display's, with the profile's values) alone, or the device's several; LDS's own
++// display ids, which never change. False without --lds-screen (this host's displays).
++DISPLAY_EXPORT bool LdsScreenInfosFor(const ScreenInfo& current, ScreenInfos* out);
++
++}  // namespace display
++
++#endif  // UI_DISPLAY_LDS_SCREEN_H_
+--- a/ui/views/widget/desktop_aura/desktop_window_tree_host_platform.cc
++++ b/ui/views/widget/desktop_aura/desktop_window_tree_host_platform.cc
+@@ -31,6 +31,7 @@
+ #include "ui/compositor/layer.h"
+ #include "ui/compositor/paint_recorder.h"
+ #include "ui/display/display.h"
++#include "ui/display/lds_screen.h"  // Local Device Studio, patch 0041
+ #include "ui/display/screen.h"
+ #include "ui/display/types/display_constants.h"
+ #include "ui/gfx/geometry/dip_util.h"
+@@ -1262,6 +1263,13 @@
+     const gfx::Rect& rect_in_dip) const {
+   gfx::RectF rect_in_pixels_f =
+       GetRootTransform().MapRect(gfx::RectF(rect_in_dip));
++  // Local Device Studio (patch 0041): with the profile's screen (--lds-screen), the pixels
++  // inside the DIP rect, which ToDIPRect (enclosing) turns back into it at any scale of 1 or more:
++  // the enclosing pixels gave --window-size=866,1386 at 2.125 a 1841x2946 window and the page
++  // outerWidth/outerHeight 867x1387 (DIPs ceiled twice).
++  if (!display::LdsScreenDips().IsEmpty()) {
++    return gfx::ToEnclosedRectIgnoringError(rect_in_pixels_f, 0.001f);
++  }
+   // Due to the limitation of IEEE floating point representation and rounding
+   // error, the converted result may become slightly larger than expected value,
+   // such as 3000.0005. Allow error to round down in such case. This is
+--- a/chrome/browser/devtools/protocol/emulation_handler.cc
++++ b/chrome/browser/devtools/protocol/emulation_handler.cc
+@@ -25,6 +25,7 @@
+ #include "ui/display/display_util.h"
+ #include "ui/display/headless/headless_screen_manager.h"
+ #include "ui/display/headless/headless_screen_util.h"
++#include "ui/display/lds_screen.h"  // Local Device Studio, patch 0041
+ #include "ui/display/mojom/screen_orientation.mojom-shared.h"
+ #include "ui/display/screen.h"
+ #include "ui/display/screen_info.h"
+@@ -284,6 +285,15 @@
+     std::optional<protocol::String> label,
+     std::optional<bool> is_internal,
+     std::unique_ptr<protocol::Emulation::ScreenInfo>* out_screen_info) {
++  // Local Device Studio (patch 0041, feature screen_rotation): with --lds-screen a rotation alone
++  // turns the profile's screen in every page, as a device turned (ui/display/lds_screen.h),
++  // headless or not; the screen id is any, the profile has one screen.
++  if (rotation && !left && !top && !width && !height && !work_area_insets &&
++      !device_pixel_ratio && !color_depth && !label && !is_internal &&
++      display::Display::IsValidRotation(*rotation) && display::LdsRotateScreen(*rotation)) {
++    *out_screen_info = CreateScreenInfo(display::Screen::Get()->GetPrimaryDisplay());
++    return Response::Success();
++  }
+   if (!display::Screen::Get()->IsHeadless()) {
+     return Response::ServerError("Method is only available in headless mode");
+   }
+--- a/content/app/lds_switches.h
++++ b/content/app/lds_switches.h
+@@ -49,6 +49,7 @@
+ #include "gpu/config/lds_webgl_caps.h"
+ #include "gpu/config/lds_webgl_identity.h"
+ #include "third_party/icu/source/i18n/unicode/timezone.h"
++#include "ui/display/lds_screen.h"  // patch 0041: --lds-screens (lds_switches_c.inc)
+ 
+ namespace content {
+ 
+@@ -159,7 +160,7 @@
+ namespace lds {
+ 
+ inline constexpr base::span<const SwitchRow> kChainSwitches[] = {
+-    kSwitchesG, kSwitchesP, kSwitchesC,
++    kSwitchesG, kSwitchesP, kSwitchesC, kSwitchesScreens,  // patch 0041: kSwitchesScreens
+ #if defined(LDS_SWITCHES_TEST)
+     kSwitchesTest,
+ #endif
+--- a/ui/display/screen.cc
++++ b/ui/display/screen.cc
+@@ -15,6 +15,7 @@
+ #include "build/build_config.h"
+ #include "ui/display/display.h"
+ #include "ui/display/display_util.h"
++#include "ui/display/lds_screen.h"  // Local Device Studio, patch 0041
+ #include "ui/display/tablet_state.h"
+ #include "ui/display/types/display_constants.h"
+ #include "ui/gfx/geometry/rect.h"
+@@ -240,6 +241,11 @@
+   // because it will cause crashes elsewhere to not have a current display.
+   CHECK(current_display_exists);
+   CHECK(primary_display_exists);
++  // Local Device Studio (patch 0041): with --lds-screen pages see the profile's screen alone (or
++  // the device's several), never this host's monitors (ui/display/lds_screen.h).
++  if (ScreenInfos lds; LdsScreenInfosFor(result.current(), &lds)) {
++    return lds;
++  }
+   return result;
+ }
+ 

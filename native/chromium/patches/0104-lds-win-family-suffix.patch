@@ -1,0 +1,134 @@
+LDS-Features: font_family_suffix_win
+--- a/lds/font_fallback_unittest.cc
++++ b/lds/font_fallback_unittest.cc
+@@ -128,6 +128,26 @@
+   EXPECT_STREQ(PickWin(0x3042, kWin11, {"Yu Gothic", "MS PGothic"}), "Yu Gothic");  // あ
+ }
+ 
++// Patch 0104: Chrome on Windows' family words (font_cache_skia_win.cc), the weight's before the
++// stretch's, ASCII case ignored; a name that is only the word has none.
++TEST(LdsFontFallbackTest, WindowsFamilySuffix) {
++  const auto heavy = LdsWindowsFamilySuffix("Franklin Gothic Heavy");
++  ASSERT_TRUE(heavy);
++  EXPECT_EQ(heavy->family, "Franklin Gothic");
++  EXPECT_EQ(heavy->weight, 900);
++  const auto narrow = LdsWindowsFamilySuffix("Arial NARROW");
++  ASSERT_TRUE(narrow);
++  EXPECT_EQ(narrow->family, "Arial");
++  EXPECT_EQ(narrow->weight, 0);
++  EXPECT_EQ(narrow->stretch, 75.0f);
++  EXPECT_EQ(LdsWindowsFamilySuffix("Bahnschrift SemiCondensed")->stretch, 87.5f);
++  EXPECT_EQ(LdsWindowsFamilySuffix("Segoe UI ExtraLight")->weight, 200);
++  EXPECT_EQ(LdsWindowsFamilySuffix("Segoe UI Light")->family, "Segoe UI");
++  EXPECT_FALSE(LdsWindowsFamilySuffix("Arial"));
++  EXPECT_FALSE(LdsWindowsFamilySuffix("Sitka Small"));  // no DirectWrite word
++  EXPECT_FALSE(LdsWindowsFamilySuffix(" heavy"));
++}
++
+ TEST(LdsFontFallbackTest, TheSwitchIsChecked) {
+   EXPECT_EQ(content::lds::LdsSwitchProblem("lds-font-fallback", base::Base64Encode(kChain)),
+             nullptr);
+--- a/third_party/blink/public/common/lds_font_fallback.h
++++ b/third_party/blink/public/common/lds_font_fallback.h
+@@ -18,6 +18,7 @@
+ #include <optional>
+ #include <string>
+ #include <string_view>
++#include <utility>
+ #include <vector>
+ 
+ #include "base/base64.h"
+@@ -26,6 +27,7 @@
+ #include "base/functional/function_ref.h"
+ #include "base/json/json_reader.h"
+ #include "base/no_destructor.h"
++#include "base/strings/string_util.h"
+ #include "base/values.h"
+ #include <unicode/uchar.h>
+ #include <unicode/uscript.h>
+@@ -394,6 +396,48 @@
+   return out;
+ }
+ 
++// Patch 0104 (feature font_family_suffix_win, --lds-font-platform=win): Chrome on Windows takes
++// a family it does not have by its name less a DirectWrite weight word, else a stretch word, at that
++// weight or stretch ("Narrow" is condensed; win/font_cache_skia_win.cc: TypefacesHasWeightSuffix,
++// TypefacesHasStretchSuffix). "Franklin Gothic Heavy", which pages probe, is Franklin Gothic at 900 there and
++// "Arial Narrow" Arial condensed; fontconfig has no family of either name. The family without the
++// word with its weight (0: a stretch word) or its stretch in percent of normal.
++struct WindowsFamilySuffix {
++  std::string family;
++  int weight = 0;
++  float stretch = 0;
++};
++
++inline std::optional<WindowsFamilySuffix> LdsWindowsFamilySuffix(std::string_view family) {
++  static constexpr std::pair<std::string_view, int> kWeights[] = {
++      {" thin", 100},      {" extralight", 200}, {" ultralight", 200}, {" light", 300},
++      {" regular", 400},   {" medium", 500},     {" demibold", 600},   {" semibold", 600},
++      {" extrabold", 800}, {" ultrabold", 800},  {" black", 900},      {" heavy", 900}};
++  static constexpr std::pair<std::string_view, float> kStretches[] = {
++      {" ultracondensed", 50.0f}, {" extracondensed", 62.5f}, {" condensed", 75.0f},
++      {" narrow", 75.0f},         {" semicondensed", 87.5f},  {" semiexpanded", 112.5f},
++      {" expanded", 125.0f},      {" extraexpanded", 150.0f}, {" ultraexpanded", 200.0f}};
++  // the name less `suffix` (ASCII case ignored); none for a name that is only the word
++  auto stem = [&](std::string_view suffix) -> std::optional<std::string> {
++    if (family.size() <= suffix.size() ||
++        !base::EqualsCaseInsensitiveASCII(family.substr(family.size() - suffix.size()), suffix)) {
++      return std::nullopt;
++    }
++    return std::string(family.substr(0, family.size() - suffix.size()));
++  };
++  for (const auto& [suffix, weight] : kWeights) {
++    if (std::optional<std::string> stemmed = stem(suffix)) {
++      return WindowsFamilySuffix{*stemmed, weight, 0};
++    }
++  }
++  for (const auto& [suffix, stretch] : kStretches) {
++    if (std::optional<std::string> stemmed = stem(suffix)) {
++      return WindowsFamilySuffix{*stemmed, 0, stretch};
++    }
++  }
++  return std::nullopt;
++}
++
+ }  // namespace blink::lds
+ 
+ #endif  // THIRD_PARTY_BLINK_PUBLIC_COMMON_LDS_FONT_FALLBACK_H_
+--- a/third_party/blink/renderer/platform/fonts/skia/font_cache_skia.cc
++++ b/third_party/blink/renderer/platform/fonts/skia/font_cache_skia.cc
+@@ -40,6 +40,7 @@
+ #include "base/timer/elapsed_timer.h"
+ #include "build/build_config.h"
+ #include "skia/ext/font_utils.h"
++#include "third_party/blink/public/common/lds_font_fallback.h"
+ #include "third_party/blink/public/platform/linux/web_sandbox_support.h"
+ #include "third_party/blink/public/platform/platform.h"
+ #include "third_party/blink/public/platform/web_font_prewarmer.h"
+@@ -395,6 +396,26 @@
+   typeface = CreateTypeface(font_description, creation_params, name);
+ #endif
+ 
++  // Local Device Studio (patch 0104, --lds-font-platform=win): a family the set does not have by its
++  // name is taken as Chrome on Windows takes it, by its name less a weight or stretch word at that
++  // weight or stretch (lds::LdsWindowsFamilySuffix); the synthesis below keeps the page's own weight
++  if (!typeface && GetLdsFontPlatform() == LdsFontPlatform::kWin &&
++      creation_params.CreationType() == kCreateFontByFamily &&
++      alternate_name != AlternateFontName::kLocalUniqueFace &&
++      alternate_name != AlternateFontName::kLastResort) {
++    if (const std::optional<lds::WindowsFamilySuffix> suffix =
++            lds::LdsWindowsFamilySuffix(creation_params.Family().Utf8())) {
++      FontDescription adjusted = font_description;
++      if (suffix->weight) {
++        adjusted.SetWeight(FontSelectionValue(suffix->weight));
++      } else {
++        adjusted.SetStretch(FontSelectionValue(suffix->stretch));
++      }
++      typeface = CreateTypeface(
++          adjusted, FontFaceCreationParams(AtomicString::FromUtf8(suffix->family)), name);
++    }
++  }
++
+   if (!typeface)
+     return nullptr;
+ 

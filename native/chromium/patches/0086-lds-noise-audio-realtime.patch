@@ -1,0 +1,101 @@
+LDS-Features: noise_audio_realtime
+--- a/content/app/lds_switches_c.inc
++++ b/content/app/lds_switches_c.inc
+@@ -310,10 +310,10 @@
+        const std::vector<std::string_view> list =
+            base::SplitStringPiece(v, ",", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL);
+        return v == "none" || (!v.empty() && std::ranges::all_of(list, [](std::string_view s) {
+-                return s == "canvas" || s == "webgl" || s == "audio";
++                return s == "canvas" || s == "webgl" || s == "audio" || s == "audio_realtime";
+               }))
+                   ? nullptr
+-                  : "not none or a comma-separated subset of: canvas webgl audio";
++                  : "not none or a comma-separated subset of: canvas webgl audio audio_realtime";
+      }, .needs = "lds-farbling-seed"},
+ };
+ 
+--- a/third_party/blink/renderer/core/canvas_interventions/lds_noise.h
++++ b/third_party/blink/renderer/core/canvas_interventions/lds_noise.h
+@@ -107,7 +107,11 @@
+ // the WebGL rule (a WebGL canvas's exports and VideoFrame copies, default-framebuffer readPixels),
+ // audio the audio rule. Without the switch every surface. The startup check refuses any other
+ // value, and the switch without the seed.
+-enum class LdsNoiseSurface { kCanvas = 1, kWebGL = 2, kAudio = 4 };
++// Patch 0086 (noise_audio_realtime): audio_realtime (with audio) is the audio rule also on the
++// inputs a page reads in a realtime AudioContext (AnalyserNode, ScriptProcessorNode, AudioWorklet);
++// never on what plays, records or goes to WebRTC. Without it (and without the switch) a realtime
++// context's inputs stay exact, as patch 0007 has them.
++enum class LdsNoiseSurface { kCanvas = 1, kWebGL = 2, kAudio = 4, kAudioRealtime = 8 };
+ 
+ // K on `surface`: nullopt in "device" mode and on a surface --lds-noise-surfaces leaves out.
+ inline std::optional<uint64_t> LdsFarblingKey(LdsNoiseSurface surface) {
+@@ -121,13 +125,18 @@
+     int bits = 0;  // "none": no surface
+     for (std::string_view s :
+          base::SplitStringPiece(list, ",", base::KEEP_WHITESPACE, base::SPLIT_WANT_NONEMPTY)) {
+-      bits |= s == "canvas" ? 1 : s == "webgl" ? 2 : s == "audio" ? 4 : 0;
++      bits |= s == "canvas" ? 1 : s == "webgl" ? 2 : s == "audio" ? 4 : s == "audio_realtime" ? 12 : 0;
+     }
+     return bits;
+   }();
+   return on & static_cast<int>(surface) ? LdsFarblingKey() : std::nullopt;
+ }
+ 
++// Patch 0086: a realtime context's inputs the page reads get the audio rule too (audio_realtime).
++inline bool LdsNoiseRealtimeInputs() {
++  return LdsFarblingKey(LdsNoiseSurface::kAudioRealtime).has_value();
++}
++
+ // The surface of a pixel rule: canvas for the 2D rules, webgl for the WebGL rule.
+ inline LdsNoiseSurface LdsNoiseSurfaceOf(bool webgl) {
+   return webgl ? LdsNoiseSurface::kWebGL : LdsNoiseSurface::kCanvas;
+--- a/third_party/blink/renderer/modules/webaudio/analyser_handler.cc
++++ b/third_party/blink/renderer/modules/webaudio/analyser_handler.cc
+@@ -6,6 +6,7 @@
+ 
+ #include <bit>
+ 
++#include "third_party/blink/renderer/core/canvas_interventions/lds_noise.h"
+ #include "third_party/blink/renderer/modules/webaudio/audio_node_input.h"
+ #include "third_party/blink/renderer/modules/webaudio/audio_node_output.h"
+ #include "third_party/blink/renderer/modules/webaudio/base_audio_context.h"
+@@ -65,7 +66,8 @@
+   // AudioNode.  This must always be done so that the state of the
+   // Analyser reflects the current input.
+   analyser_.WriteInput(input_bus.get(), frames_to_process,
+-                       /*lds_noise=*/!Context()->HasRealtimeConstraint());
++                       /*lds_noise=*/!Context()->HasRealtimeConstraint() ||
++                           LdsNoiseRealtimeInputs());  // patch 0086
+ 
+   // Subsequent steps require `output_bus` to be valid.
+   if (!output_bus) {
+--- a/third_party/blink/renderer/modules/webaudio/audio_worklet_handler.cc
++++ b/third_party/blink/renderer/modules/webaudio/audio_worklet_handler.cc
+@@ -11,6 +11,7 @@
+ #include "third_party/blink/renderer/bindings/core/v8/serialization/serialized_script_value.h"
+ #include "third_party/blink/renderer/bindings/core/v8/to_v8_traits.h"
+ #include "third_party/blink/renderer/bindings/modules/v8/v8_audio_param_descriptor.h"
++#include "third_party/blink/renderer/core/canvas_interventions/lds_noise.h"
+ #include "third_party/blink/renderer/core/events/error_event.h"
+ #include "third_party/blink/renderer/core/execution_context/execution_context.h"
+ #include "third_party/blink/renderer/core/messaging/message_channel.h"
+@@ -49,7 +50,7 @@
+     const AudioWorkletNodeOptions* options)
+     : AudioHandler(NodeType::kNodeTypeAudioWorklet, node, sample_rate),
+       name_(name),
+-      lds_noise_(!node.context()->HasRealtimeConstraint()),
++      lds_noise_(!node.context()->HasRealtimeConstraint() || LdsNoiseRealtimeInputs()),  // patch 0086
+       param_handler_map_(param_handler_map) {
+   DCHECK(IsMainThread());
+ 
+--- a/third_party/blink/renderer/modules/webaudio/script_processor_node.cc
++++ b/third_party/blink/renderer/modules/webaudio/script_processor_node.cc
+@@ -310,7 +310,7 @@
+         external_input_buffer_->getChannelData(channel)->AsSpan().copy_from(
+             backing_input_buffer->getChannelData(channel)->AsSpan());
+         // Local Device Studio: the "profile" noise mode's audio rule (lds_farbling.h).
+-        if (!context()->HasRealtimeConstraint()) {
++        if (!context()->HasRealtimeConstraint() || LdsNoiseRealtimeInputs()) {  // patch 0086
+           LdsNoiseAudio(external_input_buffer_->getChannelData(channel)->AsSpan());
+         }
+       }

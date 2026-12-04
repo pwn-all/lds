@@ -1,0 +1,492 @@
+LDS-Features: audio_device_groups audio_output_latency
+--- a/content/app/lds_switches_c.inc
++++ b/content/app/lds_switches_c.inc
+@@ -270,8 +270,9 @@
+      .problem = [](std::string_view v) -> const char* {
+        return media::LdsParseAudioDevices(v)
+                   ? nullptr
+-                  : "not base64 JSON {inputs: [{name, file | live}], outputs: [name], sample_rate, "
+-                    "channels, default_named, output?: {sample_rate, channels}}";
++                  : "not base64 JSON {inputs: [{name, file | live, group?}], outputs: [name | "
++                    "{name, group}], sample_rate, channels, default_named, communications?, output?: "
++                    "{sample_rate, channels, latency?}}";
+      }, .in_file = true},
+     // patch 0070 (cpu_throttling): the profile's CPU slowdown of a renderer's main thread and
+     // workers, a rate 1..20 or the absolute path of a file that holds it (content/common/
+--- a/lds/audio_devices_unittest.cc
++++ b/lds/audio_devices_unittest.cc
+@@ -152,5 +152,58 @@
+   EXPECT_EQ(base::U16FromLittleEndian(second.first<2>()), 1u);
+ }
+ 
++TEST(LdsAudioDevicesTest, GroupsCommunicationsAndTheOutputsLatency) {  // patch 0085
++  // Chrome on a Windows laptop: Realtek's microphone and speakers one group, "communications" entries
++  const auto d = LdsParseAudioDevices(B64(
++      R"j({"inputs": [{"name": "Microphone Array (Realtek(R) Audio)", "file": "/m.wav", "group": "0"},)j"
++      R"j( {"name": "Headset", "file": "/h.wav"}],)j"
++      R"j( "outputs": [{"name": "Speakers (Realtek(R) Audio)", "group": "0"}, "HDMI"],)j"
++      R"j( "sample_rate": 48000, "channels": 1, "default_named": true, "communications": true,)j"
++      R"j( "input_latency": [128, 4096], "output": {"sample_rate": 48000, "channels": 2, "latency": 0.04}})j"));
++  ASSERT_TRUE(d);
++  EXPECT_EQ(d->inputs[0].group, "0");
++  EXPECT_EQ(d->inputs[1].group, "");
++  EXPECT_EQ(d->outputs, (std::vector<std::string>{"Speakers (Realtek(R) Audio)", "HDMI"}));
++  EXPECT_EQ(d->output_groups, (std::vector<std::string>{"0", ""}));
++  EXPECT_TRUE(d->communications);
++  EXPECT_EQ(*d->InputFile("communications"), "/m.wav");  // the first, as "default"
++  EXPECT_TRUE(d->IsOutput("communications"));
++  EXPECT_DOUBLE_EQ(d->output->latency, 0.04);
++  ASSERT_TRUE(d->InputParameters().hardware_capabilities());  // a MacBook Air's 128..4096 frames
++  EXPECT_EQ(d->InputParameters().hardware_capabilities()->min_frames_per_buffer, 128);
++  EXPECT_EQ(d->InputParameters().hardware_capabilities()->max_frames_per_buffer, 4096);
++  EXPECT_EQ(d->InputParameters().frames_per_buffer(), 480);  // 10 ms, as the device's settings
++  const auto plain = LdsParseAudioDevices(B64(
++      R"j({"inputs": [{"name": "m", "file": "/m.wav"}], "outputs": ["s"], "sample_rate": 48000,)j"
++      R"j( "channels": 1, "default_named": true, "output": {"sample_rate": 48000, "channels": 2}})j"));
++  ASSERT_TRUE(plain);
++  EXPECT_FALSE(plain->communications);
++  EXPECT_EQ(plain->InputFile("communications"), nullptr);
++  EXPECT_FALSE(plain->IsOutput("communications"));
++  EXPECT_EQ(plain->output->latency, 0);  // two buffers, as before
++  EXPECT_FALSE(plain->InputParameters().hardware_capabilities());
++  for (std::string_view json : std::initializer_list<std::string_view>{
++           R"j({"inputs": [{"name": "m", "file": "/m.wav", "group": ""}],)j"
++               R"j( "outputs": [], "sample_rate": 48000, "channels": 1, "default_named": true})j",
++           R"j({"inputs": [{"name": "m", "file": "/m.wav", "group": 0}],)j"
++               R"j( "outputs": [], "sample_rate": 48000, "channels": 1, "default_named": true})j",
++           R"j({"inputs": [], "outputs": [{"name": "s"}], "sample_rate": 48000, "channels": 1,)j"
++               R"j( "default_named": true})j",
++           R"j({"inputs": [], "outputs": [{"name": "s", "group": "0", "x": 1}],)j"
++               R"j( "sample_rate": 48000, "channels": 1, "default_named": true})j",
++           R"j({"inputs": [], "outputs": [], "sample_rate": 48000, "channels": 1,)j"
++               R"j( "default_named": true, "communications": 1})j",
++           R"j({"inputs": [], "outputs": [], "sample_rate": 48000, "channels": 1,)j"
++               R"j( "default_named": true, "input_latency": [4096, 128]})j",
++           R"j({"inputs": [], "outputs": [], "sample_rate": 48000, "channels": 1,)j"
++               R"j( "default_named": true, "input_latency": [128]})j",
++           R"j({"inputs": [], "outputs": [], "sample_rate": 48000, "channels": 1,)j"
++               R"j( "default_named": true, "output": {"sample_rate": 48000, "channels": 2, "latency": 0}})j",
++           R"j({"inputs": [], "outputs": [], "sample_rate": 48000, "channels": 1,)j"
++               R"j( "default_named": true, "output": {"sample_rate": 48000, "channels": 2, "latency": 2}})j"}) {
++    EXPECT_FALSE(LdsParseAudioDevices(B64(json))) << json;
++  }
++}
++
+ }  // namespace
+ }  // namespace media
+--- a/lds/tests_c.gni
++++ b/lds/tests_c.gni
+@@ -24,4 +24,5 @@
+ lds_tests_c_deps = [
+   "//third_party/lds_x86_estimates",
+   "//third_party/lds_zxing",
++  "//media",  # media::AudioParameters of LdsAudioDevices::InputParameters (audio_devices_unittest.cc)
+ ]
+--- a/media/audio/audio_manager_base.cc
++++ b/media/audio/audio_manager_base.cc
+@@ -309,19 +309,31 @@
+ // Patch 0066: the devices of --lds-audio-devices, the first also as "default", each its own group.
+ // AudioDeviceDescription::LocalizeDeviceDescriptions names the default "Default - <name>", or
+ // "Default" without a name (Android's and PulseAudio's: no real default device behind it).
++// Patch 0085: `groups` put devices of one class under one group id; `communications` adds Chrome
++// on Windows's "communications" entry ("Communications - <name>"), the first device again.
+ void LdsDescribe(const std::vector<std::string>& names,
++                 const std::vector<std::string>& groups,
+                  std::string (*id)(size_t),
+                  bool default_named,
++                 bool communications,
+                  AudioDeviceDescriptions* device_descriptions) {
++  auto group = [&](size_t i) {
++    return i < groups.size() && !groups[i].empty() ? "lds_group_" + groups[i] : id(i);
++  };
+   for (size_t i = 0; i < names.size(); ++i) {
+     if (i == 0) {
+       device_descriptions->emplace_back(default_named ? names[0] : std::string(),
+                                         AudioDeviceDescription::kDefaultDeviceId,
+-                                        id(0), /*is_system_default=*/true,
++                                        group(0), /*is_system_default=*/true,
+                                         /*is_communications_device=*/false);
++      if (communications) {
++        device_descriptions->emplace_back(names[0], AudioDeviceDescription::kCommunicationsDeviceId,
++                                          group(0), /*is_system_default=*/false,
++                                          /*is_communications_device=*/true);
++      }
+     }
+-    device_descriptions->emplace_back(names[i], id(i), id(i), /*is_system_default=*/i == 0,
+-                                      /*is_communications_device=*/false);
++    device_descriptions->emplace_back(names[i], id(i), group(i), /*is_system_default=*/i == 0,
++                                      /*is_communications_device=*/i == 0 && communications);
+   }
+ }
+ 
+@@ -331,11 +343,13 @@
+     AudioDeviceDescriptions* device_descriptions) {
+   CHECK(GetTaskRunner()->BelongsToCurrentThread());
+   if (const LdsAudioDevices* lds = LdsAudioDevicesFromSwitch()) {
+-    std::vector<std::string> names;
++    std::vector<std::string> names, groups;
+     for (const auto& input : lds->inputs) {
+       names.push_back(input.name);
++      groups.push_back(input.group);
+     }
+-    LdsDescribe(names, &LdsAudioDevices::InputId, lds->default_named, device_descriptions);
++    LdsDescribe(names, groups, &LdsAudioDevices::InputId, lds->default_named, lds->communications,
++                device_descriptions);
+     return;
+   }
+   bool success = GetAudioDeviceDescriptions(
+@@ -360,7 +374,8 @@
+                                         /*is_communications_device=*/false);
+       return;
+     }
+-    LdsDescribe(lds->outputs, &LdsAudioDevices::OutputId, lds->default_named, device_descriptions);
++    LdsDescribe(lds->outputs, lds->output_groups, &LdsAudioDevices::OutputId, lds->default_named,
++                lds->communications, device_descriptions);
+     return;
+   }
+   bool success = GetAudioDeviceDescriptions(
+--- a/media/audio/fake_audio_output_stream.cc
++++ b/media/audio/fake_audio_output_stream.cc
+@@ -10,10 +10,26 @@
+ #include "base/task/single_thread_task_runner.h"
+ #include "base/time/time.h"
+ #include "media/audio/audio_manager_base.h"
++#include "media/audio/lds_audio_devices.h"
+ #include "media/base/audio_bus.h"
+ 
+ namespace media {
+ 
++namespace {
++
++// Patch 0085: the profile's output reports the device's latency (AudioContext.outputLatency, which
++// Blink reads as this delay plus the buffer it renders next): that latency less one buffer.
++base::TimeDelta LdsOutputDelay(const AudioParameters& params) {
++  const LdsAudioDevices* lds = LdsAudioDevicesFromSwitch();
++  if (!lds || !lds->output || lds->output->latency <= 0) {
++    return FakeAudioWorker::ComputeFakeOutputDelay(params);
++  }
++  return std::max(base::TimeDelta(),
++                  base::Seconds(lds->output->latency) - params.GetBufferDuration());
++}
++
++}  // namespace
++
+ // static
+ AudioOutputStream* FakeAudioOutputStream::MakeFakeStream(
+     AudioManagerBase* manager, const AudioParameters& params) {
+@@ -23,7 +39,7 @@
+ FakeAudioOutputStream::FakeAudioOutputStream(AudioManagerBase* manager,
+                                              const AudioParameters& params)
+     : audio_manager_(manager),
+-      fixed_data_delay_(FakeAudioWorker::ComputeFakeOutputDelay(params)),
++      fixed_data_delay_(LdsOutputDelay(params)),
+       callback_(nullptr),
+       fake_worker_(manager->GetWorkerTaskRunner(), params),
+       audio_bus_(AudioBus::Create(params)) {}
+--- a/media/audio/lds_audio_devices.h
++++ b/media/audio/lds_audio_devices.h
+@@ -20,6 +20,17 @@
+ // is a silent one of that format (FakeAudioOutputStream, as --disable-audio-output's) and pages see
+ // its rate, channels and buffer (the stock --audio-buffer-size, else 512 frames), as from the null
+ // sink of the PulseAudio server LDS ran before; this machine's audio devices are never opened.
++//
++// Patch 0085 (features audio_device_groups, audio_output_latency): a microphone's "group" and a
++// speaker given as {"name", "group"} put the devices of one group under one groupId (a laptop's
++// audio codec lists its microphone and speakers as one); without one a device is its own group.
++// With "communications": true each list has Chrome on Windows's "Communications - <name>" entry
++// after the default one, the first device again. "output": {..., "latency": seconds} is the delay
++// the silent output reports (AudioContext.outputLatency): the device's own instead of two buffers.
++// "input_latency": [min, max] frames is the microphones' buffer range (the device's
++// MediaTrackCapabilities.latency, min / rate to max / rate; 10 ms buffers by default). Blink widens
++// that range to its fallback latency, which an Android profile (--lds-api-platform=android) has as
++// Chrome on Android's 20 ms (blink::LdsFallbackAudioLatencyMs), so a phone's 0.02 stays 0.02.
+ 
+ #ifndef MEDIA_AUDIO_LDS_AUDIO_DEVICES_H_
+ #define MEDIA_AUDIO_LDS_AUDIO_DEVICES_H_
+@@ -53,13 +64,19 @@
+     std::string name;
+     std::string file;
+     bool live = false;  // patch 0068: `file` is a ring LDS writes (LdsAudioRing), not a WAV
++    std::string group;  // patch 0085: its groupId class; empty: its own
+   };
+   struct Output {  // patch 0068
+     int sample_rate = 48000;
+     int channels = 2;
++    double latency = 0;  // patch 0085: the delay the output reports, seconds; 0: two buffers
+   };
+   std::vector<Input> inputs;
+   std::vector<std::string> outputs;
++  std::vector<std::string> output_groups;  // patch 0085: each output's group; empty: its own
++  bool communications = false;  // patch 0085: Chrome on Windows's "communications" entries
++  int input_min_frames = 0;     // patch 0085: the microphones' buffer range; 0: 10 ms only
++  int input_max_frames = 0;
+   int sample_rate = 48000;
+   int channels = 1;
+   bool default_named = true;
+@@ -69,10 +86,12 @@
+   static std::string InputId(size_t i) { return "lds_in_" + base::NumberToString(i); }
+   static std::string OutputId(size_t i) { return "lds_out_" + base::NumberToString(i); }
+ 
+-  // Input `id` ("default": the first), or nullptr for an id not in the list.
++  // Input `id` ("default", and "communications" with them: the first), or nullptr for an id not in
++  // the list.
+   const Input* FindInput(std::string_view id) const {
+     for (size_t i = 0; i < inputs.size(); ++i) {
+-      if ((i == 0 && id == "default") || id == InputId(i)) {
++      if ((i == 0 && (id == "default" || (communications && id == "communications"))) ||
++          id == InputId(i)) {
+         return &inputs[i];
+       }
+     }
+@@ -89,11 +108,19 @@
+   // pages get (audio_system_helper.cc) and what the audio service opens the stream at, also when it
+   // processes the sound itself (services/audio/input_controller.cc).
+   AudioParameters InputParameters() const {
+-    return AudioParameters(AudioParameters::AUDIO_PCM_LOW_LATENCY,
++    AudioParameters params(AudioParameters::AUDIO_PCM_LOW_LATENCY,
+                            ChannelLayoutConfig::Guess(channels), sample_rate, sample_rate / 100);
++    if (input_min_frames > 0) {  // patch 0085: the device's latency range
++      params.set_hardware_capabilities(
++          AudioParameters::HardwareCapabilities(input_min_frames, input_max_frames));
++    }
++    return params;
+   }
+ 
+   bool IsOutput(std::string_view id) const {
++    if (communications && id == "communications" && !outputs.empty()) {  // patch 0085
++      return true;
++    }
+     for (size_t i = 0; i < outputs.size(); ++i) {
+       if (id == OutputId(i)) {
+         return true;
+@@ -107,6 +134,9 @@
+ inline bool LdsDeviceName(const std::string* name) {
+   return name && !name->empty() && name->size() <= 127 && base::IsStringUTF8(*name);
+ }
++inline bool LdsGroup(const std::string* group) {  // patch 0085: none, or a short ASCII class name
++  return !group || (!group->empty() && group->size() <= 32 && base::IsStringASCII(*group));
++}
+ inline bool LdsAbsolutePath(const std::string* file) {
+   return file && file->size() <= 4096 &&
+          (file->starts_with('/') || (file->size() > 2 && (*file)[1] == ':'));
+@@ -117,6 +147,7 @@
+ inline std::optional<LdsAudioDevices> LdsParseAudioDevices(std::string_view v) {
+   using lds_audio_internal::LdsAbsolutePath;
+   using lds_audio_internal::LdsDeviceName;
++  using lds_audio_internal::LdsGroup;
+   std::string json;
+   if (!base::Base64Decode(v, &json)) {
+     return std::nullopt;
+@@ -128,7 +159,10 @@
+   const std::optional<int> channels = d ? d->FindInt("channels") : std::nullopt;
+   const std::optional<bool> named = d ? d->FindBool("default_named") : std::nullopt;
+   const base::DictValue* output = d ? d->FindDict("output") : nullptr;  // patch 0068
+-  if (!inputs || !outputs || !rate || !channels || !named || d->size() != (output ? 6u : 5u) ||
++  const std::optional<bool> communications = d ? d->FindBool("communications") : std::nullopt;
++  const base::ListValue* input_latency = d ? d->FindList("input_latency") : nullptr;  // patch 0085
++  if (!inputs || !outputs || !rate || !channels || !named ||
++      d->size() != 5u + !!output + communications.has_value() + !!input_latency ||
+       inputs->size() > 8 || outputs->size() > 8 || *rate < 8000 || *rate > 192000 || *channels < 1 ||
+       *channels > 2) {
+     return std::nullopt;
+@@ -137,31 +171,49 @@
+   out.sample_rate = *rate;
+   out.channels = *channels;
+   out.default_named = *named;
++  out.communications = communications.value_or(false);
++  if (input_latency) {
++    const std::optional<int> min = input_latency->size() == 2u ? (*input_latency)[0].GetIfInt() : std::nullopt;
++    const std::optional<int> max = input_latency->size() == 2u ? (*input_latency)[1].GetIfInt() : std::nullopt;
++    if (!min || !max || *min < 64 || *max > 16384 || *min > *max) {
++      return std::nullopt;
++    }
++    out.input_min_frames = *min;
++    out.input_max_frames = *max;
++  }
+   if (output) {
+     const std::optional<int> out_rate = output->FindInt("sample_rate");
+     const std::optional<int> out_channels = output->FindInt("channels");
+-    if (!out_rate || !out_channels || output->size() != 2u || *out_rate < 8000 || *out_rate > 192000 ||
+-        *out_channels < 1 || *out_channels > 8) {
++    const std::optional<double> latency = output->FindDouble("latency");  // patch 0085
++    if (!out_rate || !out_channels || output->size() != 2u + latency.has_value() ||
++        *out_rate < 8000 || *out_rate > 192000 || *out_channels < 1 || *out_channels > 8 ||
++        (latency && !(*latency > 0 && *latency <= 1))) {
+       return std::nullopt;
+     }
+-    out.output = LdsAudioDevices::Output{*out_rate, *out_channels};
++    out.output = LdsAudioDevices::Output{*out_rate, *out_channels, latency.value_or(0)};
+   }
+   for (const base::Value& item : *inputs) {
+     const base::DictValue* in = item.GetIfDict();
+     const std::string* name = in ? in->FindString("name") : nullptr;
+     const std::string* file = in ? in->FindString("file") : nullptr;
+     const std::string* live = in ? in->FindString("live") : nullptr;  // patch 0068
+-    if (!LdsDeviceName(name) || in->size() != 2u || !LdsAbsolutePath(file ? file : live) ||
+-        (file && !base::ToLowerASCII(*file).ends_with(".wav"))) {
++    const std::string* group = in ? in->FindString("group") : nullptr;  // patch 0085
++    if (!LdsDeviceName(name) || in->size() != 2u + !!group || !LdsAbsolutePath(file ? file : live) ||
++        (file && !base::ToLowerASCII(*file).ends_with(".wav")) || !LdsGroup(group)) {
+       return std::nullopt;
+     }
+-    out.inputs.push_back({*name, file ? *file : *live, /*live=*/!file});
++    out.inputs.push_back(
++        {*name, file ? *file : *live, /*live=*/!file, group ? *group : std::string()});
+   }
+   for (const base::Value& item : *outputs) {
+-    if (!LdsDeviceName(item.GetIfString())) {
++    const base::DictValue* o = item.GetIfDict();  // patch 0085: {"name", "group"}
++    const std::string* name = o ? o->FindString("name") : item.GetIfString();
++    const std::string* group = o ? o->FindString("group") : nullptr;
++    if (!LdsDeviceName(name) || (o && (!group || o->size() != 2u)) || !LdsGroup(group)) {
+       return std::nullopt;
+     }
+-    out.outputs.push_back(item.GetString());
++    out.outputs.push_back(*name);
++    out.output_groups.push_back(group ? *group : std::string());
+   }
+   return out;
+ }
+--- a/chrome/app/generated_resources.grd
++++ b/chrome/app/generated_resources.grd
+@@ -17751,11 +17751,10 @@
+     <message name="IDS_DEFAULT_AUDIO_DEVICE_NAME" desc="System default audio device (microphone or loudspeaker). This is typically presented to users in a drop-down list of device choices.">
+         Default
+     </message>
+-    <if expr="is_win">
++    <!-- LDS patch 0085: on every platform (Chrome on Windows's entry, with its translations) -->
+       <message name="IDS_COMMUNICATIONS_AUDIO_DEVICE_NAME" desc="System default communications audio device (microphone or loudspeaker). This is typically presented to users in a drop-down list of device choices.">
+         Communications
+       </message>
+-    </if>
+     <if expr="is_android">
+       <message name="IDS_GENERIC_AUDIO_DEVICE_NAME" desc="Generic input or output audio device of an unspecified type. Used as a final fallback if no other more specific name can be given to the audio device. This is typically presented to users in a drop-down list of device choices.">
+         Audio device
+--- a/chrome/common/media/media_resource_provider.cc
++++ b/chrome/common/media/media_resource_provider.cc
+@@ -16,10 +16,8 @@
+   switch (message_id) {
+     case media::DEFAULT_AUDIO_DEVICE_NAME:
+       return IDS_DEFAULT_AUDIO_DEVICE_NAME;
+-#if BUILDFLAG(IS_WIN)
+-    case media::COMMUNICATIONS_AUDIO_DEVICE_NAME:
++    case media::COMMUNICATIONS_AUDIO_DEVICE_NAME:  // patch 0085: every platform
+       return IDS_COMMUNICATIONS_AUDIO_DEVICE_NAME;
+-#endif
+ #if BUILDFLAG(IS_ANDROID)
+     case media::GENERIC_AUDIO_DEVICE_NAME:
+       return IDS_GENERIC_AUDIO_DEVICE_NAME;
+--- a/media/audio/audio_device_description.cc
++++ b/media/audio/audio_device_description.cc
+@@ -149,14 +149,14 @@
+ 
+ // static
+ std::string AudioDeviceDescription::GetCommunicationsDeviceName() {
+-#if BUILDFLAG(IS_WIN)
+-  return GetLocalizedStringUTF8(COMMUNICATIONS_AUDIO_DEVICE_NAME);
+-#elif BUILDFLAG(IS_CASTOS) || BUILDFLAG(IS_CAST_ANDROID)
++#if BUILDFLAG(IS_CASTOS) || BUILDFLAG(IS_CAST_ANDROID)
+   // TODO(crbug.com/1336055): Re-evaluate if this is still needed now that CMA
+   // is deprecated.
+   return "";
+ #else
+-  NOTREACHED();
++  // Patch 0085: Chrome on Windows's "Communications" entry on every host (--lds-audio-devices); stock
++  // Chromium lists one on Windows only, where this was its only caller.
++  return GetLocalizedStringUTF8(COMMUNICATIONS_AUDIO_DEVICE_NAME);
+ #endif
+ }
+ 
+--- a/media/base/fake_localized_strings.cc
++++ b/media/base/fake_localized_strings.cc
+@@ -11,10 +11,8 @@
+   switch (message_id) {
+     case DEFAULT_AUDIO_DEVICE_NAME:
+       return u"Default";
+-#if BUILDFLAG(IS_WIN)
+-    case COMMUNICATIONS_AUDIO_DEVICE_NAME:
++    case COMMUNICATIONS_AUDIO_DEVICE_NAME:  // patch 0085: every platform
+       return u"Communications";
+-#endif
+ #if BUILDFLAG(IS_ANDROID)
+     case GENERIC_AUDIO_DEVICE_NAME:
+       return u"Nameless audio device (generic)";
+--- a/media/base/localized_strings.h
++++ b/media/base/localized_strings.h
+@@ -20,9 +20,8 @@
+ // chrome/app/generated_resources.grd.
+ enum MessageId {
+   DEFAULT_AUDIO_DEVICE_NAME,
+-#if BUILDFLAG(IS_WIN)
++  // Patch 0085: on every platform (Chrome on Windows's entry, --lds-audio-devices)
+   COMMUNICATIONS_AUDIO_DEVICE_NAME,
+-#endif
+ #if BUILDFLAG(IS_ANDROID)
+   GENERIC_AUDIO_DEVICE_NAME,
+   INTERNAL_SPEAKER_AUDIO_DEVICE_NAME,
+--- a/third_party/blink/renderer/modules/mediastream/local_media_stream_audio_source.cc
++++ b/third_party/blink/renderer/modules/mediastream/local_media_stream_audio_source.cc
+@@ -56,7 +56,7 @@
+   }
+   // If the device buffer size was not provided, use a default.
+   if (frames_per_buffer <= 0) {
+-    frames_per_buffer = (params.sample_rate() * kFallbackAudioLatencyMs) / 1000;
++    frames_per_buffer = (params.sample_rate() * LdsFallbackAudioLatencyMs()) / 1000;  // patch 0085
+   }
+   params.set_format(media::AudioParameters::AUDIO_PCM_LOW_LATENCY);
+   params.set_frames_per_buffer(frames_per_buffer);
+--- a/third_party/blink/renderer/modules/mediastream/media_stream_constraints_util_audio.cc
++++ b/third_party/blink/renderer/modules/mediastream/media_stream_constraints_util_audio.cc
+@@ -1253,7 +1253,7 @@
+       ProcessingType processing_type,
+       const media::AudioParameters& device_parameters) {
+     double fallback_latency =
+-        static_cast<double>(blink::kFallbackAudioLatencyMs) / 1000;
++        static_cast<double>(blink::LdsFallbackAudioLatencyMs()) / 1000;  // patch 0085
+     double device_latency = device_parameters.GetBufferDuration().InSecondsF();
+     double allowed_latency = device_parameters.frames_per_buffer() > 0
+                                  ? device_latency
+--- a/third_party/blink/renderer/modules/mediastream/user_media_processor.cc
++++ b/third_party/blink/renderer/modules/mediastream/user_media_processor.cc
+@@ -1898,7 +1898,7 @@
+         std::max(media::WebRtcAudioProcessingSampleRateHz(),
+                  device_parameters.sample_rate())};
+     double fallback_latency =
+-        static_cast<double>(blink::kFallbackAudioLatencyMs) / 1000;
++        static_cast<double>(blink::LdsFallbackAudioLatencyMs()) / 1000;  // patch 0085
+     double min_latency, max_latency;
+     std::tie(min_latency, max_latency) =
+         blink::GetMinMaxLatenciesForAudioParameters(device_parameters);
+--- a/third_party/blink/renderer/platform/mediastream/media_stream_audio_source.cc
++++ b/third_party/blink/renderer/platform/mediastream/media_stream_audio_source.cc
+@@ -28,6 +28,7 @@
+ #include "media/base/audio_glitch_info.h"
+ #include "media/base/audio_parameters.h"
+ #include "media/media_buildflags.h"
++#include "third_party/blink/public/common/lds_api_platform.h"  // patch 0085
+ #include "third_party/blink/public/common/mediastream/media_stream_request.h"
+ #include "third_party/blink/public/platform/modules/mediastream/web_platform_media_stream_source.h"
+ #include "third_party/blink/public/platform/modules/webrtc/webrtc_logging.h"
+@@ -58,6 +59,10 @@
+ static_assert(kFallbackAudioLatencyMs <= 5000,
+               "Fallback audio latency exceeds maximum.");
+ 
++int LdsFallbackAudioLatencyMs() {
++  return lds::ApiPlatformIsAndroid() ? 20 : kFallbackAudioLatencyMs;
++}
++
+ MediaStreamAudioSource::MediaStreamAudioSource(
+     scoped_refptr<base::SingleThreadTaskRunner> task_runner,
+     bool is_local_source,
+--- a/third_party/blink/renderer/platform/mediastream/media_stream_audio_source.h
++++ b/third_party/blink/renderer/platform/mediastream/media_stream_audio_source.h
+@@ -34,6 +34,9 @@
+ namespace blink {
+ 
+ PLATFORM_EXPORT extern const int kFallbackAudioLatencyMs;
++// Local Device Studio (patch 0085): kFallbackAudioLatencyMs of the platform the profile presents:
++// Chrome on Android's 20 ms with --lds-api-platform=android (patch 0040), else this build's.
++PLATFORM_EXPORT int LdsFallbackAudioLatencyMs();
+ 
+ class MediaStreamAudioTrack;
+ class MediaStreamComponent;

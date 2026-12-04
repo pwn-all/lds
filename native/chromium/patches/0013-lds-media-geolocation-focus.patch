@@ -1,0 +1,175 @@
+LDS-Features: color_scheme forced_colors geolocation keep_focused
+--- a/content/browser/web_contents/web_contents_impl.cc
++++ b/content/browser/web_contents/web_contents_impl.cc
+@@ -4623,6 +4623,15 @@
+     SyncRendererPrefs();
+   }
+   base::trace_event::TraceSessionObserverList::AddObserver(this);
++
++  // Local Device Studio: --lds-keep-focused, the contents stay visible behind other tabs
++  // and windows (document.visibilityState, no hiding of the renderer), as with DevTools'
++  // focus emulation: a visible capturer for the lifetime of the contents.
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch("lds-keep-focused")) {
++    std::ignore = IncrementCapturerCount(gfx::Size(), /*stay_hidden=*/false,
++                                         /*stay_awake=*/false, /*is_activity=*/true)
++                      .Release();
++  }
+ }
+ 
+ void WebContentsImpl::OnWebContentsDestroyed(WebContentsImpl* web_contents) {
+@@ -8970,10 +8979,35 @@
+   return *web_preferences_.get();
+ }
+ 
++namespace {
++
++// Local Device Studio (native/chromium in LDS): --lds-color-scheme=light|dark and
++// --lds-forced-colors=active|none, the profile's media features, over whatever the theme
++// and the embedder computed: prefers-color-scheme and forced-colors in every frame and
++// renderer, and the Sec-CH-Prefers-Color-Scheme hint, which reads these preferences.
++void LdsOverrideWebPreferences(blink::web_pref::WebPreferences& prefs) {
++  static const base::NoDestructor<std::string> scheme(
++      base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII("lds-color-scheme"));
++  static const base::NoDestructor<std::string> forced(
++      base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII("lds-forced-colors"));
++  if (*scheme == "dark" || *scheme == "light") {
++    prefs.preferred_color_scheme = *scheme == "dark"
++                                       ? blink::mojom::PreferredColorScheme::kDark
++                                       : blink::mojom::PreferredColorScheme::kLight;
++    prefs.preferred_root_scrollbar_color_scheme = prefs.preferred_color_scheme;
++  }
++  if (*forced == "active" || *forced == "none") {
++    prefs.in_forced_colors = *forced == "active";
++  }
++}
++
++}  // namespace
++
+ void WebContentsImpl::SetWebPreferences(
+     const blink::web_pref::WebPreferences& prefs) {
+   OPTIONAL_TRACE_EVENT0("content", "WebContentsImpl::SetWebPreferences");
+   web_preferences_ = std::make_unique<blink::web_pref::WebPreferences>(prefs);
++  LdsOverrideWebPreferences(*web_preferences_);  // Local Device Studio
+   // Get all the RenderViewHosts (except the ones for currently back-forward
+   // cached pages), and make them send the current WebPreferences
+   // to the renderer. WebPreferences updates for back-forward cached pages will
+--- a/content/browser/renderer_host/render_widget_host_impl.cc
++++ b/content/browser/renderer_host/render_widget_host_impl.cc
+@@ -518,6 +518,9 @@
+   }
+ 
+   const auto* command_line = base::CommandLine::ForCurrentProcess();
++  // Local Device Studio: --lds-keep-focused, the browser treats the page as focused as with
++  // DevTools' focus emulation (RenderFrameHostImpl::IsFocused: clipboard, permission prompts).
++  focus_emulation_enabled_ = command_line->HasSwitch("lds-keep-focused");
+   if (!command_line->HasSwitch(switches::kDisableNewContentRenderingTimeout)) {
+     new_content_rendering_timeout_ = std::make_unique<input::TimeoutMonitor>(
+         base::BindRepeating(&RenderWidgetHostImpl::ClearDisplayedGraphics,
+--- a/services/device/geolocation/geolocation_context.cc
++++ b/services/device/geolocation/geolocation_context.cc
+@@ -7,13 +7,56 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "base/command_line.h"
+ #include "base/memory/ptr_util.h"
++#include "base/no_destructor.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_split.h"
++#include "base/time/time.h"
+ #include "mojo/public/cpp/bindings/self_owned_receiver.h"
+ #include "services/device/geolocation/geolocation_impl.h"
++#include "services/device/public/cpp/geolocation/geoposition.h"
+ #include "url/origin.h"
+ 
+ namespace device {
+ 
++namespace {
++
++// Local Device Studio (native/chromium in LDS): --lds-geolocation=LAT,LON,ACCURACY (degrees,
++// metres), the profile's fixed position. Every Geolocation of every context reports it,
++// stamped when the page connects, and no location provider of this device is started. Pages
++// still need the geolocation permission (GeolocationServiceImpl asks for it before binding);
++// a DevTools override applies over it while set. Unset or invalid: stock behaviour.
++mojom::GeopositionResultPtr LdsPosition() {
++  static const base::NoDestructor<std::vector<double>> v([] {
++    std::vector<double> out;
++    for (const std::string& s : base::SplitString(
++             base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII("lds-geolocation"),
++             ",", base::TRIM_WHITESPACE, base::SPLIT_WANT_ALL)) {
++      double d = 0;
++      if (!base::StringToDouble(s, &d)) {
++        return std::vector<double>();
++      }
++      out.push_back(d);
++    }
++    return out.size() == 3 ? out : std::vector<double>();
++  }());
++  if (v->empty()) {
++    return nullptr;
++  }
++  auto position = mojom::Geoposition::New();
++  position->latitude = (*v)[0];
++  position->longitude = (*v)[1];
++  position->accuracy = (*v)[2];
++  position->timestamp = base::Time::Now();
++  if (!ValidateGeoposition(*position)) {
++    return nullptr;
++  }
++  return mojom::GeopositionResult::NewPosition(std::move(position));
++}
++
++}  // namespace
++
+ GeolocationContext::GeolocationContext() = default;
+ 
+ GeolocationContext::~GeolocationContext() = default;
+@@ -36,6 +79,8 @@
+   impls_.push_back(base::WrapUnique<GeolocationImpl>(impl));
+   if (geoposition_override_) {
+     impl->SetOverride(*geoposition_override_);
++  } else if (mojom::GeopositionResultPtr lds = LdsPosition()) {
++    impl->SetOverride(*lds);  // Local Device Studio
+   } else {
+     impl->StartListeningForUpdates();
+   }
+@@ -75,8 +120,14 @@
+ 
+ void GeolocationContext::ClearOverride() {
+   geoposition_override_.reset();
++  // Local Device Studio: back to the profile's position, not to this device's providers.
++  mojom::GeopositionResultPtr lds = LdsPosition();
+   for (auto& impl : impls_) {
+-    impl->ClearOverride();
++    if (lds) {
++      impl->SetOverride(*lds);
++    } else {
++      impl->ClearOverride();
++    }
+   }
+ }
+ 
+--- a/third_party/blink/renderer/core/page/focus_controller.cc
++++ b/third_party/blink/renderer/core/page/focus_controller.cc
+@@ -30,6 +30,7 @@
+ #include <optional>
+ #include <ranges>
+ 
++#include "base/command_line.h"  // Local Device Studio
+ #include "base/memory/stack_allocated.h"
+ #include "third_party/blink/public/mojom/input/focus_type.mojom-blink.h"
+ #include "third_party/blink/renderer/core/accessibility/ax_object_cache.h"
+@@ -1796,7 +1797,12 @@
+       is_active_(false),
+       is_focused_(false),
+       is_changing_focused_frame_(false),
+-      is_emulating_focus_(false) {}
++      // Local Device Studio: --lds-keep-focused, every page stays focused and active
++      // (document.hasFocus(), no blur) behind other tabs and windows, as with DevTools'
++      // focus emulation but from the start and in every renderer.
++      is_emulating_focus_(base::CommandLine::InitializedForCurrentProcess() &&
++                          base::CommandLine::ForCurrentProcess()->HasSwitch(
++                              "lds-keep-focused")) {}
+ 
+ // static
+ const ContainerNode* FocusController::ReadingFlowContainerOrDisplayContents(

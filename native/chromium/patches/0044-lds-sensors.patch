@@ -1,0 +1,622 @@
+LDS-Features: sensors
+--- /dev/null
++++ b/lds/sensors_unittest.cc
+@@ -0,0 +1,95 @@
++// Local Device Studio (see native/chromium in LDS), chain C: patch 0044's parser and model of
++// --lds-sensors (services/device/generic_sensor/lds_sensors.h) and its row in the startup check.
++
++#include <cmath>
++
++#include "base/memory/scoped_refptr.h"
++#include "content/app/lds_switches.h"
++#include "services/device/generic_sensor/lds_sensors.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace device {
++namespace {
++
++constexpr char kSeed[] = "0123456789abcdef";
++
++TEST(LdsSensorsTest, TheSwitchIsNoneOrTypesPoseAndSeed) {
++  const std::optional<LdsSensors> none = LdsParseSensors("none");
++  ASSERT_TRUE(none);
++  EXPECT_FALSE(none->accelerometer || none->gyroscope || none->magnetometer);
++  const std::optional<LdsSensors> phone =
++      LdsParseSensors(std::string("agm,1.5,-0.75,212.25,") + kSeed);
++  ASSERT_TRUE(phone);
++  EXPECT_TRUE(phone->accelerometer && phone->gyroscope && phone->magnetometer);
++  EXPECT_EQ(phone->beta, 1.5);
++  EXPECT_EQ(phone->gamma, -0.75);
++  EXPECT_EQ(phone->alpha, 212.25);
++  EXPECT_EQ(phone->seed, 0x0123456789abcdefull);
++  EXPECT_EQ(content::lds::LdsSwitchProblem("lds-sensors", "none"), nullptr);
++  EXPECT_EQ(content::lds::LdsSwitchProblem("lds-sensors", std::string("a,0,0,0,") + kSeed),
++            nullptr);
++  for (const std::string v :
++       {"", "None", "gm,0,0,0,0123456789abcdef", "aa,0,0,0,0123456789abcdef",
++        "ax,0,0,0,0123456789abcdef", "a,180,0,0,0123456789abcdef", "a,0,90,0,0123456789abcdef",
++        "a,0,0,360,0123456789abcdef", "a,0,0,0,0123", "a,0,0,0", "a,0,0,0,0123456789abcdeg"}) {
++    EXPECT_FALSE(LdsParseSensors(v)) << v;
++    EXPECT_NE(content::lds::LdsSwitchProblem("lds-sensors", v), nullptr) << v;
++  }
++}
++
++TEST(LdsSensorsTest, APhoneAtRestMeasuresGravityItsPoseAndTheNorth) {
++  LdsSensors s = *LdsParseSensors(std::string("agm,20,-10,90,") + kSeed);
++  auto model = base::MakeRefCounted<LdsSensorModel>(s, 42);
++  double g = 0, beta = 0, gamma = 0, heading = 0;
++  constexpr int kN = 600;
++  for (int i = 0; i < kN; ++i) {
++    const double t = i / 60.0;
++    const std::array<double, 3> a = model->Read(LdsSensorKind::kAccelerometer, t);
++    g += std::hypot(a[0], a[1], a[2]) / kN;
++    // the inverse of R's third row: the pose the accelerometer shows, as Android computes it
++    beta += std::atan2(a[1], std::hypot(a[0], a[2])) * 180 / std::numbers::pi / kN;
++    gamma += std::atan2(-a[0], a[2]) * 180 / std::numbers::pi / kN;
++    const std::array<double, 3> e = model->Read(LdsSensorKind::kAbsoluteEuler, t);
++    heading += e[2] / kN;
++  }
++  EXPECT_NEAR(g, LdsSensorModel::kGravity, 0.08);  // the profile's bias is at most 0.04 an axis
++  EXPECT_NEAR(beta, 20, 0.5);
++  EXPECT_NEAR(gamma, -10, 0.5);
++  EXPECT_NEAR(heading, 90, 0.5);
++  // the magnetometer's field turned into the earth's frame points north (and down)
++  const std::array<double, 3> m = model->Read(LdsSensorKind::kMagnetometer, 11);
++  const auto r = LdsSensorModel::Rotation(20, -10, 90);
++  double earth[3];
++  for (int i = 0; i < 3; ++i) {
++    earth[i] = r[i][0] * m[0] + r[i][1] * m[1] + r[i][2] * m[2];
++  }
++  EXPECT_LT(std::abs(earth[0]), 4);  // east: the hard-iron bias and noise only
++  EXPECT_GT(earth[1], 12);           // north
++  EXPECT_LT(earth[2], -35);          // down
++  // at rest: no rotation beyond the noise, no linear acceleration beyond it
++  const std::array<double, 3> w = model->Read(LdsSensorKind::kGyroscope, 12);
++  const std::array<double, 3> l = model->Read(LdsSensorKind::kLinearAcceleration, 12);
++  for (int i = 0; i < 3; ++i) {
++    EXPECT_LT(std::abs(w[i]), 0.01);
++    EXPECT_LT(std::abs(l[i]), 0.1);
++  }
++}
++
++TEST(LdsSensorsTest, TheNoiseIsNewEverySessionTheTraitsAreTheProfiles) {
++  const LdsSensors s = *LdsParseSensors(std::string("ag,0,0,10,") + kSeed);
++  auto one = base::MakeRefCounted<LdsSensorModel>(s, 1);
++  auto other = base::MakeRefCounted<LdsSensorModel>(s, 2);
++  auto again = base::MakeRefCounted<LdsSensorModel>(s, 1);
++  const auto a1 = one->Read(LdsSensorKind::kAccelerometer, 0);
++  EXPECT_NE(a1, other->Read(LdsSensorKind::kAccelerometer, 0));
++  EXPECT_EQ(a1, again->Read(LdsSensorKind::kAccelerometer, 0));
++  // without a magnetometer the relative orientation still has alpha (a gyroscope); without a
++  // gyroscope it has none, as Android's
++  EXPECT_FALSE(std::isnan(one->Read(LdsSensorKind::kRelativeEuler, 1)[2]));
++  const LdsSensors no_gyro = *LdsParseSensors(std::string("a,0,0,10,") + kSeed);
++  auto plain = base::MakeRefCounted<LdsSensorModel>(no_gyro, 1);
++  EXPECT_TRUE(std::isnan(plain->Read(LdsSensorKind::kRelativeEuler, 1)[2]));
++}
++
++}  // namespace
++}  // namespace device
+--- a/services/device/generic_sensor/BUILD.gn
++++ b/services/device/generic_sensor/BUILD.gn
+@@ -35,6 +35,11 @@
+     "platform_sensor_fusion_algorithm.h",
+     "platform_sensor_provider.cc",
+     "platform_sensor_provider.h",
++
++    # Local Device Studio, patch 0044 (feature sensors): --lds-sensors
++    "lds_sensors.h",
++    "platform_sensor_provider_lds.cc",
++    "platform_sensor_provider_lds.h",
+     "platform_sensor_util.cc",
+     "platform_sensor_util.h",
+     "relative_orientation_euler_angles_fusion_algorithm_using_accelerometer.cc",
+--- /dev/null
++++ b/services/device/generic_sensor/lds_sensors.h
+@@ -0,0 +1,238 @@
++// Local Device Studio (see native/chromium in LDS), patch 0044 (feature sensors):
++// --lds-sensors=none|TYPES,BETA,GAMMA,ALPHA,SEED, the motion sensors a profile's device has.
++// "none": no sensor at all, as a desktop (this machine's own, e.g. a laptop's iio accelerometer,
++// are never read). Otherwise a phone at rest on a table: TYPES the hardware sensors it has, a
++// (accelerometer, always), g (gyroscope), m (magnetometer); BETA, GAMMA and ALPHA its pose in
++// degrees (W3C DeviceOrientation: beta in [-180, 180), gamma in [-90, 90), alpha in [0, 360),
++// counter-clockwise from north); SEED 16 hex digits, the profile's static traits (the sensors'
++// bias, the local magnetic field, where the relative orientation's alpha starts). The pose drifts
++// slowly (Ornstein-Uhlenbeck) and every reading has white noise from a generator the session
++// seeds, as a real sensor's noise is new every time. Header-only: the startup check
++// (content/app/lds_switches_c.inc) refuses what LdsParseSensors does not accept, and
++// lds_unittests checks the model.
++
++#ifndef SERVICES_DEVICE_GENERIC_SENSOR_LDS_SENSORS_H_
++#define SERVICES_DEVICE_GENERIC_SENSOR_LDS_SENSORS_H_
++
++#include <stdint.h>
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <numbers>
++#include <optional>
++#include <string_view>
++#include <vector>
++
++#include "base/memory/ref_counted.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_split.h"
++
++namespace device {
++
++struct LdsSensors {
++  bool accelerometer = false;
++  bool gyroscope = false;
++  bool magnetometer = false;
++  double beta = 0;
++  double gamma = 0;
++  double alpha = 0;
++  uint64_t seed = 0;
++};
++
++inline std::optional<LdsSensors> LdsParseSensors(std::string_view v) {
++  if (v == "none") {
++    return LdsSensors();
++  }
++  const std::vector<std::string_view> p =
++      base::SplitStringPiece(v, ",", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL);
++  LdsSensors s;
++  if (p.size() != 5 || p[0].empty() || p[0].size() > 3 || p[4].size() != 16 ||
++      !base::StringToDouble(p[1], &s.beta) || !base::StringToDouble(p[2], &s.gamma) ||
++      !base::StringToDouble(p[3], &s.alpha) || !base::HexStringToUInt64(p[4], &s.seed) ||
++      !(s.beta >= -180 && s.beta < 180) || !(s.gamma >= -90 && s.gamma < 90) ||
++      !(s.alpha >= 0 && s.alpha < 360)) {
++    return std::nullopt;
++  }
++  for (char c : p[0]) {
++    bool* f = c == 'a'   ? &s.accelerometer
++              : c == 'g' ? &s.gyroscope
++              : c == 'm' ? &s.magnetometer
++                         : nullptr;
++    if (!f || *f) {
++      return std::nullopt;  // an unknown or repeated type
++    }
++    *f = true;
++  }
++  if (!s.accelerometer) {
++    return std::nullopt;  // every phone has one
++  }
++  return s;
++}
++
++// splitmix64: a 2^64-period generator, enough for any session's readings.
++class LdsSensorRandom {
++ public:
++  explicit LdsSensorRandom(uint64_t seed) : state_(seed) {}
++  uint64_t Next() {
++    uint64_t z = (state_ += 0x9e3779b97f4a7c15ull);
++    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
++    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
++    return z ^ (z >> 31);
++  }
++  double Uniform() { return static_cast<double>(Next() >> 11) * 0x1.0p-53; }  // [0, 1)
++  double Symmetric() { return 2 * Uniform() - 1; }                            // [-1, 1)
++  double Gauss() {
++    const double u = std::max(Uniform(), 1e-300);
++    return std::sqrt(-2 * std::log(u)) * std::cos(2 * std::numbers::pi * Uniform());
++  }
++
++ private:
++  uint64_t state_;
++};
++
++enum class LdsSensorKind {
++  kAccelerometer,       // m/s^2 with gravity's reaction: +9.81 on z face up, as Android's
++  kLinearAcceleration,  // m/s^2 without gravity
++  kGravity,             // m/s^2, gravity's reaction alone
++  kGyroscope,           // rad/s
++  kMagnetometer,        // uT
++  kAbsoluteEuler,       // degrees: beta, gamma, alpha (from north)
++  kRelativeEuler,       // degrees: beta, gamma, alpha from where it started (NaN without a gyro)
++};
++
++// The phone's readings at a time (seconds of a monotonic clock): every sensor of a session reads
++// one model, so they agree with each other.
++class LdsSensorModel : public base::RefCounted<LdsSensorModel> {
++ public:
++  static constexpr double kGravity = 9.80665;
++  // white noise of one reading (a MEMS phone sensor at rest), before Chromium rounds it
++  static constexpr double kAccelNoise = 0.012, kGyroNoise = 0.0012, kMagnNoise = 0.3,
++                          kEulerNoise = 0.04, kGravityNoise = 0.002;
++  // the pose's drift: standard deviation (degrees) and time constant (s) of the OU process
++  static constexpr double kDrift = 0.05, kDriftTau = 20;
++
++  LdsSensorModel(const LdsSensors& s, uint64_t session) : s_(s), noise_(s.seed ^ session) {
++    LdsSensorRandom r(s.seed);  // the profile's static traits
++    for (double& b : accel_bias_) {
++      b = 0.04 * r.Symmetric();
++    }
++    for (double& b : gyro_bias_) {
++      b = 0.0003 * r.Symmetric();
++    }
++    for (double& b : magn_bias_) {
++      b = 3 * r.Symmetric();
++    }
++    field_north_ = 18 + 6 * r.Uniform();  // a mid-latitude field: north and down components
++    field_down_ = 40 + 10 * r.Uniform();
++    relative_offset_ = 360 * r.Uniform();
++  }
++  LdsSensorModel(const LdsSensorModel&) = delete;
++  LdsSensorModel& operator=(const LdsSensorModel&) = delete;
++
++  const LdsSensors& sensors() const { return s_; }
++
++  // x, y, z of an XYZ sensor; beta, gamma, alpha of an Euler one.
++  std::array<double, 3> Read(LdsSensorKind kind, double t) {
++    Advance(t);
++    const double beta = s_.beta + drift_[0], gamma = s_.gamma + drift_[1],
++                 alpha = s_.alpha + drift_[2];
++    switch (kind) {
++      case LdsSensorKind::kAccelerometer: {
++        std::array<double, 3> a = Up(beta, gamma);
++        for (int i = 0; i < 3; ++i) {
++          a[i] = kGravity * a[i] + accel_bias_[i] + kAccelNoise * noise_.Gauss();
++        }
++        return a;
++      }
++      case LdsSensorKind::kGravity: {
++        std::array<double, 3> a = Up(beta, gamma);
++        for (double& x : a) {
++          x = kGravity * x + kGravityNoise * noise_.Gauss();
++        }
++        return a;
++      }
++      case LdsSensorKind::kLinearAcceleration:
++        return {kAccelNoise * noise_.Gauss(), kAccelNoise * noise_.Gauss(),
++                kAccelNoise * noise_.Gauss()};
++      case LdsSensorKind::kGyroscope:
++        return {gyro_bias_[0] + kGyroNoise * noise_.Gauss(),
++                gyro_bias_[1] + kGyroNoise * noise_.Gauss(),
++                gyro_bias_[2] + kGyroNoise * noise_.Gauss()};
++      case LdsSensorKind::kMagnetometer: {
++        // the earth's field (east, north, up) in the device's frame: R^T m
++        const std::array<std::array<double, 3>, 3> r = Rotation(beta, gamma, alpha);
++        const std::array<double, 3> m = {0, field_north_, -field_down_};
++        std::array<double, 3> out;
++        for (int i = 0; i < 3; ++i) {
++          out[i] = r[0][i] * m[0] + r[1][i] * m[1] + r[2][i] * m[2] + magn_bias_[i] +
++                   kMagnNoise * noise_.Gauss();
++        }
++        return out;
++      }
++      case LdsSensorKind::kAbsoluteEuler:
++      case LdsSensorKind::kRelativeEuler: {
++        double a = alpha + kEulerNoise * noise_.Gauss();
++        if (kind == LdsSensorKind::kRelativeEuler) {
++          a = s_.gyroscope ? a + relative_offset_ : NAN;  // Android: a game rotation vector
++        }
++        return {Wrap(beta + kEulerNoise * noise_.Gauss(), -180, 360),
++                Wrap(gamma + kEulerNoise * noise_.Gauss(), -90, 180),
++                std::isnan(a) ? a : Wrap(a, 0, 360)};
++      }
++    }
++    return {};
++  }
++
++  // R = Rz(alpha) Rx(beta) Ry(gamma): device frame to earth frame (east, north, up).
++  static std::array<std::array<double, 3>, 3> Rotation(double beta, double gamma, double alpha) {
++    const double b = Rad(beta), g = Rad(gamma), a = Rad(alpha);
++    const double cb = std::cos(b), sb = std::sin(b), cg = std::cos(g), sg = std::sin(g),
++                 ca = std::cos(a), sa = std::sin(a);
++    return {{{ca * cg - sa * sb * sg, -sa * cb, ca * sg + sa * sb * cg},
++             {sa * cg + ca * sb * sg, ca * cb, sa * sg - ca * sb * cg},
++             {-cb * sg, sb, cb * cg}}};
++  }
++
++ private:
++  friend class base::RefCounted<LdsSensorModel>;
++  ~LdsSensorModel() = default;
++
++  static double Rad(double degrees) { return degrees * std::numbers::pi / 180; }
++  static double Wrap(double v, double lo, double span) {
++    v = std::fmod(v - lo, span);
++    return (v < 0 ? v + span : v) + lo;
++  }
++  // "up" in the device's frame (the third row of R): what an accelerometer at rest measures / g
++  static std::array<double, 3> Up(double beta, double gamma) {
++    return Rotation(beta, gamma, 0)[2];
++  }
++  void Advance(double t) {
++    if (!started_) {
++      started_ = true;
++      last_ = t;
++      return;
++    }
++    const double dt = t - last_;
++    if (dt <= 0) {
++      return;
++    }
++    last_ = t;
++    const double e = std::exp(-dt / kDriftTau), spread = kDrift * std::sqrt(1 - e * e);
++    for (double& d : drift_) {
++      d = d * e + spread * noise_.Gauss();
++    }
++  }
++
++  const LdsSensors s_;
++  LdsSensorRandom noise_;
++  std::array<double, 3> accel_bias_, gyro_bias_, magn_bias_;
++  double field_north_ = 0, field_down_ = 0, relative_offset_ = 0;
++  std::array<double, 3> drift_ = {0, 0, 0};
++  bool started_ = false;
++  double last_ = 0;
++};
++
++}  // namespace device
++
++#endif  // SERVICES_DEVICE_GENERIC_SENSOR_LDS_SENSORS_H_
+--- a/services/device/generic_sensor/platform_sensor_provider.cc
++++ b/services/device/generic_sensor/platform_sensor_provider.cc
+@@ -9,6 +9,7 @@
+ 
+ #include "base/functional/bind.h"
+ #include "build/build_config.h"
++#include "services/device/generic_sensor/platform_sensor_provider_lds.h"
+ #include "services/device/public/cpp/generic_sensor/sensor_reading_shared_buffer.h"
+ #include "services/device/public/mojom/sensor_provider.mojom.h"
+ 
+@@ -59,6 +60,11 @@
+ 
+ // static
+ std::unique_ptr<PlatformSensorProvider> PlatformSensorProvider::Create() {
++  // Local Device Studio (--lds-sensors, patch 0044): the profile's device has these sensors (a
++  // phone at rest) or none, whatever this machine has.
++  if (std::optional<LdsSensors> lds = PlatformSensorProviderLds::FromCommandLine()) {
++    return std::make_unique<PlatformSensorProviderLds>(*lds);
++  }
+ #if BUILDFLAG(IS_MAC)
+   return std::make_unique<PlatformSensorProviderMac>();
+ #elif BUILDFLAG(IS_ANDROID)
+--- /dev/null
++++ b/services/device/generic_sensor/platform_sensor_provider_lds.cc
+@@ -0,0 +1,169 @@
++// Local Device Studio (see native/chromium in LDS), patch 0044 (feature sensors).
++
++#include "services/device/generic_sensor/platform_sensor_provider_lds.h"
++
++#include <utility>
++
++#include "base/command_line.h"
++#include "base/functional/bind.h"
++#include "base/rand_util.h"
++#include "base/time/time.h"
++#include "base/timer/timer.h"
++#include "services/device/generic_sensor/orientation_quaternion_fusion_algorithm_using_euler_angles.h"
++#include "services/device/generic_sensor/platform_sensor.h"
++#include "services/device/generic_sensor/platform_sensor_fusion.h"
++#include "services/device/public/cpp/generic_sensor/platform_sensor_configuration.h"
++#include "services/device/public/cpp/generic_sensor/sensor_reading.h"
++#include "services/device/public/cpp/generic_sensor/sensor_traits.h"
++
++namespace device {
++
++namespace {
++
++// What the phone measures for a sensor type, as Chrome on Android has it natively: the
++// orientation and the linear acceleration and gravity are the phone's own (fused) sensors there,
++// so they come from the model too; the quaternions are Chromium's fusion of the Euler angles.
++std::optional<LdsSensorKind> KindOf(mojom::SensorType type, const LdsSensors& s) {
++  switch (type) {
++    case mojom::SensorType::ACCELEROMETER:
++      return s.accelerometer ? std::optional(LdsSensorKind::kAccelerometer) : std::nullopt;
++    case mojom::SensorType::LINEAR_ACCELERATION:
++      return s.accelerometer ? std::optional(LdsSensorKind::kLinearAcceleration) : std::nullopt;
++    case mojom::SensorType::GRAVITY:
++      return s.accelerometer ? std::optional(LdsSensorKind::kGravity) : std::nullopt;
++    case mojom::SensorType::GYROSCOPE:
++      return s.gyroscope ? std::optional(LdsSensorKind::kGyroscope) : std::nullopt;
++    case mojom::SensorType::MAGNETOMETER:
++      return s.magnetometer ? std::optional(LdsSensorKind::kMagnetometer) : std::nullopt;
++    case mojom::SensorType::ABSOLUTE_ORIENTATION_EULER_ANGLES:
++      return s.accelerometer && s.magnetometer ? std::optional(LdsSensorKind::kAbsoluteEuler)
++                                               : std::nullopt;
++    case mojom::SensorType::RELATIVE_ORIENTATION_EULER_ANGLES:
++      return s.accelerometer ? std::optional(LdsSensorKind::kRelativeEuler) : std::nullopt;
++    default:
++      return std::nullopt;  // no ambient light sensor (Chrome exposes it only behind a flag)
++  }
++}
++
++// A continuous sensor: a reading of the model at the rate the page asked for.
++class PlatformSensorLds : public PlatformSensor {
++ public:
++  PlatformSensorLds(mojom::SensorType type,
++                    SensorReadingSharedBuffer* buffer,
++                    base::WeakPtr<PlatformSensorProvider> provider,
++                    scoped_refptr<LdsSensorModel> model,
++                    LdsSensorKind kind)
++      : PlatformSensor(type, buffer, std::move(provider)), model_(std::move(model)), kind_(kind) {}
++
++  mojom::ReportingMode GetReportingMode() override { return mojom::ReportingMode::CONTINUOUS; }
++  PlatformSensorConfiguration GetDefaultConfiguration() override {
++    return PlatformSensorConfiguration(GetSensorDefaultFrequency(GetType()));
++  }
++  // A phone's hardware rate as Chrome on Android caps it: 60 Hz, the magnetometer 10 (without
++  // this the base class gives the default 10 Hz, and devicemotion would repeat values 6 times).
++  double GetMaximumSupportedFrequency() override {
++    return GetSensorMaxAllowedFrequency(GetType());
++  }
++  bool CheckSensorConfiguration(const PlatformSensorConfiguration& c) override {
++    return c.frequency() >= GetMinimumSupportedFrequency() &&
++           c.frequency() <= GetMaximumSupportedFrequency();
++  }
++
++ protected:
++  ~PlatformSensorLds() override = default;
++
++  bool StartSensor(const PlatformSensorConfiguration& c) override {
++    timer_.Start(FROM_HERE, base::Hertz(c.frequency()),
++                 base::BindRepeating(&PlatformSensorLds::Read, base::Unretained(this)));
++    return true;
++  }
++  void StopSensor() override { timer_.Stop(); }
++
++ private:
++  void Read() {
++    SensorReading r;
++    const double t = (base::TimeTicks::Now() - base::TimeTicks()).InSecondsF();
++    r.raw.timestamp = t;
++    const std::array<double, 3> v = model_->Read(kind_, t);
++    switch (kind_) {
++      case LdsSensorKind::kAccelerometer:
++      case LdsSensorKind::kLinearAcceleration:
++      case LdsSensorKind::kGravity:
++        r.accel.x = v[0];
++        r.accel.y = v[1];
++        r.accel.z = v[2];
++        break;
++      case LdsSensorKind::kGyroscope:
++        r.gyro.x = v[0];
++        r.gyro.y = v[1];
++        r.gyro.z = v[2];
++        break;
++      case LdsSensorKind::kMagnetometer:
++        r.magn.x = v[0];
++        r.magn.y = v[1];
++        r.magn.z = v[2];
++        break;
++      case LdsSensorKind::kAbsoluteEuler:
++      case LdsSensorKind::kRelativeEuler:
++        r.orientation_euler.x = v[0];  // beta
++        r.orientation_euler.y = v[1];  // gamma
++        r.orientation_euler.z = v[2];  // alpha
++        break;
++    }
++    UpdateSharedBufferAndNotifyClients(r);
++  }
++
++  scoped_refptr<LdsSensorModel> model_;
++  const LdsSensorKind kind_;
++  base::RepeatingTimer timer_;
++};
++
++}  // namespace
++
++PlatformSensorProviderLds::PlatformSensorProviderLds(const LdsSensors& sensors)
++    : model_(base::MakeRefCounted<LdsSensorModel>(sensors, base::RandUint64())) {}
++
++PlatformSensorProviderLds::~PlatformSensorProviderLds() = default;
++
++// static
++std::optional<LdsSensors> PlatformSensorProviderLds::FromCommandLine() {
++  const base::CommandLine& cl = *base::CommandLine::ForCurrentProcess();
++  if (!cl.HasSwitch("lds-sensors")) {
++    return std::nullopt;
++  }
++  // the startup check (content/app/lds_switches_c.inc) let only a valid value through
++  return LdsParseSensors(cl.GetSwitchValueASCII("lds-sensors"));
++}
++
++base::WeakPtr<PlatformSensorProvider> PlatformSensorProviderLds::AsWeakPtr() {
++  return weak_factory_.GetWeakPtr();
++}
++
++void PlatformSensorProviderLds::CreateSensorInternal(mojom::SensorType type,
++                                                     CreateSensorCallback callback) {
++  const LdsSensors& s = model_->sensors();
++  if (type == mojom::SensorType::ABSOLUTE_ORIENTATION_QUATERNION ||
++      type == mojom::SensorType::RELATIVE_ORIENTATION_QUATERNION) {
++    const bool absolute = type == mojom::SensorType::ABSOLUTE_ORIENTATION_QUATERNION;
++    if (!KindOf(absolute ? mojom::SensorType::ABSOLUTE_ORIENTATION_EULER_ANGLES
++                         : mojom::SensorType::RELATIVE_ORIENTATION_EULER_ANGLES,
++                s) ||
++        (!absolute && !s.gyroscope)) {  // a quaternion needs alpha
++      std::move(callback).Run(nullptr);
++      return;
++    }
++    PlatformSensorFusion::Create(
++        AsWeakPtr(), std::make_unique<OrientationQuaternionFusionAlgorithmUsingEulerAngles>(absolute),
++        std::move(callback));
++    return;
++  }
++  const std::optional<LdsSensorKind> kind = KindOf(type, s);
++  if (!kind) {
++    std::move(callback).Run(nullptr);
++    return;
++  }
++  std::move(callback).Run(base::MakeRefCounted<PlatformSensorLds>(
++      type, GetSensorReadingSharedBufferForType(type), AsWeakPtr(), model_, *kind));
++}
++
++}  // namespace device
+--- /dev/null
++++ b/services/device/generic_sensor/platform_sensor_provider_lds.h
+@@ -0,0 +1,36 @@
++// Local Device Studio (see native/chromium in LDS), patch 0044 (feature sensors): the sensors of
++// --lds-sensors (services/device/generic_sensor/lds_sensors.h) in place of this machine's.
++
++#ifndef SERVICES_DEVICE_GENERIC_SENSOR_PLATFORM_SENSOR_PROVIDER_LDS_H_
++#define SERVICES_DEVICE_GENERIC_SENSOR_PLATFORM_SENSOR_PROVIDER_LDS_H_
++
++#include <optional>
++
++#include "base/memory/scoped_refptr.h"
++#include "base/memory/weak_ptr.h"
++#include "services/device/generic_sensor/lds_sensors.h"
++#include "services/device/generic_sensor/platform_sensor_provider.h"
++
++namespace device {
++
++class PlatformSensorProviderLds : public PlatformSensorProvider {
++ public:
++  explicit PlatformSensorProviderLds(const LdsSensors& sensors);
++  ~PlatformSensorProviderLds() override;
++
++  // The parsed --lds-sensors of this process, or nullopt without the switch.
++  static std::optional<LdsSensors> FromCommandLine();
++
++  base::WeakPtr<PlatformSensorProvider> AsWeakPtr() override;
++
++ protected:
++  void CreateSensorInternal(mojom::SensorType type, CreateSensorCallback callback) override;
++
++ private:
++  scoped_refptr<LdsSensorModel> model_;
++  base::WeakPtrFactory<PlatformSensorProviderLds> weak_factory_{this};
++};
++
++}  // namespace device
++
++#endif  // SERVICES_DEVICE_GENERIC_SENSOR_PLATFORM_SENSOR_PROVIDER_LDS_H_
+--- a/content/app/lds_switches_c.inc
++++ b/content/app/lds_switches_c.inc
+@@ -4,6 +4,7 @@
+ 
+ #include "base/strings/string_util.h"                          // patch 0041
+ #include "content/browser/renderer_host/lds_keyboard_layout.h"  // patch 0043
++#include "services/device/generic_sensor/lds_sensors.h"  // patch 0044
+ 
+ namespace content::lds {
+ 
+@@ -85,6 +86,15 @@
+     // patch 0043 (soft_keyboard): a phone's on-screen keyboard types into editables
+     // (content/browser/renderer_host/render_widget_host_impl.cc)
+     {.name = "lds-soft-keyboard", .problem = NoValue, .needs = "lds-mobile"},
++    // patch 0044 (sensors): the device's motion sensors, none or TYPES,BETA,GAMMA,ALPHA,SEED
++    // (services/device/generic_sensor/lds_sensors.h)
++    {.name = "lds-sensors",
++     .problem = [](std::string_view v) -> const char* {
++       return device::LdsParseSensors(v)
++                  ? nullptr
++                  : "not none or TYPES,BETA,GAMMA,ALPHA,SEED (types of a, g, m with a; beta in "
++                    "[-180, 180), gamma in [-90, 90), alpha in [0, 360); 16 hex digits)";
++     }},
+ };
+ 
+ }  // namespace content::lds
+--- a/lds/tests_c.gni
++++ b/lds/tests_c.gni
+@@ -5,5 +5,6 @@
+   "screen_window_unittest.cc",
+   "keyboard_unittest.cc",
+   "touch_input_unittest.cc",
++  "sensors_unittest.cc",
+ ]
+ lds_tests_c_deps = []

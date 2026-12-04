@@ -1,0 +1,56 @@
+LDS-Features: hint_reliant_linear
+--- a/skia/ext/legacy_display_globals.cc
++++ b/skia/ext/legacy_display_globals.cc
+@@ -106,3 +106,14 @@
+ }
+ 
+ }  // namespace skia
++
++// Local Device Studio (patch 0105, third_party/skia/src/ports/SkLdsHintReliant.h): a hint-reliant
++// font keeps linear advances with a Windows or Mac identity's text (--lds-font-platform)
++bool SkLdsLinearHintReliant() {
++  if (!base::CommandLine::InitializedForCurrentProcess()) {
++    return false;
++  }
++  const std::string platform =
++      base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII("lds-font-platform");
++  return platform == "win" || platform == "mac";
++}
+--- /dev/null
++++ b/third_party/skia/src/ports/SkLdsHintReliant.h
+@@ -0,0 +1,14 @@
++// Copyright 2026 Local Device Studio. Use of this source code is governed by a BSD-style license.
++//
++// Local Device Studio, patch 0105 (feature hint_reliant_linear): with --lds-font-platform=win or mac
++// (skia/ext/legacy_display_globals.cc) a hint-reliant TrueType font (FreeType's "tricky" fonts:
++// MingLiU, PMingLiU, DFKai-SB ...) keeps linear advances where they are asked for, as DirectWrite
++// and CoreText measure it; Fontations' forced hinting rounded each advance to a whole pixel
++// (PMingLiU-ExtB's M at 32 px: 27, Chrome on Windows 26.71875). Its outline stays hinted.
++
++#ifndef SkLdsHintReliant_DEFINED
++#define SkLdsHintReliant_DEFINED
++
++bool SkLdsLinearHintReliant();
++
++#endif  // SkLdsHintReliant_DEFINED
+--- a/third_party/skia/src/ports/SkTypeface_fontations.cpp
++++ b/third_party/skia/src/ports/SkTypeface_fontations.cpp
+@@ -21,6 +21,7 @@
+ #include "src/core/SkFontPriv.h"
+ #include "src/core/SkScopeExit.h"
+ #include "src/ports/SkTypeface_fontations_priv.h"
++#include "src/ports/SkLdsHintReliant.h"  // Local Device Studio (patch 0105)
+ #include "src/ports/fontations/src/skpath_bridge.h"
+ 
+ #include <optional>
+@@ -404,7 +405,9 @@
+         if (fontations_ffi::hinting_reliant(fOutlines)) {
+             fHintingInstance = fontations_ffi::make_mono_hinting_instance(
+                     fOutlines, fScale.y(), fBridgeNormalizedCoords);
+-            fDoLinearMetrics = false;
++            // Local Device Studio (patch 0105): a Windows or Mac identity's text keeps the linear
++            // advances it asks for, as DirectWrite and CoreText measure; the outline stays hinted
++            fDoLinearMetrics = this->isLinearMetrics() && SkLdsLinearHintReliant();
+         } else {
+             if (SkMask::kBW_Format == fRec.fMaskFormat) {
+                 if (fRec.getHinting() == SkFontHinting::kNone) {

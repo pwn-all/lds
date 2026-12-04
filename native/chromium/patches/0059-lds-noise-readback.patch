@@ -1,0 +1,121 @@
+LDS-Features: profile_noise_readback
+--- a/third_party/blink/renderer/core/canvas_interventions/lds_noise.h
++++ b/third_party/blink/renderer/core/canvas_interventions/lds_noise.h
+@@ -15,6 +15,8 @@
+ //    premultiplication rounding within 0.6 of exact keeps it): drawn or composited, the export is
+ //    the device's, so an export drawn into a canvas exports the same again.
+ //  - 16-bit rule: the pixel rule on the R16G16B16A16 samples of a float16 canvas's PNG export.
++//  - With --lds-farbling-readback (patch 0059) getImageData() gets a 2D canvas's export rules too
++//    (LdsNoiseReadback); without it getImageData() stays exact.
+ //  - Audio (OfflineAudioContext data): the low 8 mantissa bits of a sample are replaced by a
+ //    hash of its other mantissa bits; sign and exponent are kept.
+ // The reference model is tests/support/lds_noise_model.py in LDS.
+@@ -98,6 +100,16 @@
+   return key;
+ }
+ 
++// K when getImageData() gets the export rules too (--lds-farbling-readback, patch 0059),
++// else nullopt: by default getImageData() stays exact. The startup check
++// refuses the switch without the seed.
++inline std::optional<uint64_t> LdsFarblingReadbackKey() {
++  static const bool readback =
++      base::CommandLine::InitializedForCurrentProcess() &&
++      base::CommandLine::ForCurrentProcess()->HasSwitch("lds-farbling-readback");
++  return readback ? LdsFarblingKey() : std::nullopt;
++}
++
+ inline uint64_t LdsNoisePixelKey(uint64_t key) {
+   return LdsFarblingMix(key ^ 0x706978656c730000u);  // "pixels"
+ }
+@@ -871,6 +883,44 @@
+   }
+ };
+ 
++// getImageData() with --lds-farbling-readback: the rules of a 2D canvas's PNG export (the pixel
++// rule, then the translucent rule) on `pm`, the unpremultiplied 8-bit RGBA the page reads at
++// (sx, sy) of a w x h canvas, decided over the whole canvas as the export decides: a read of the
++// whole canvas in place, any other from a read of the requested pixels inside the canvas with 1
++// pixel more on every side (clipped to it), which `read` fills from the canvas at a position (false
++// when it cannot). So a read of any part agrees with a read of the whole and with the export.
++// Pixels outside the canvas stay as read (zero). The rules decide from alpha and value >> 1 only
++// and applying them again changes nothing, so after putImageData() of what a read gave, a later
++// read or export of the canvas gives the same values again: nothing is noised twice. false when
++// the larger read cannot be allocated or read (counted by LdsNoiseExportFailed): the caller fails
++// the read.
++template <typename Read>
++bool LdsNoiseReadback(uint64_t key, const SkPixmap& pm, int sx, int sy, int w, int h, Read read) {
++  SkIRect inside = SkIRect::MakeXYWH(sx, sy, pm.width(), pm.height());
++  if (pm.colorType() != kRGBA_8888_SkColorType || !inside.intersect(SkIRect::MakeWH(w, h))) {
++    return true;
++  }
++  if (sx == 0 && sy == 0 && pm.width() == w && pm.height() == h) {
++    LdsNoiseExportRows(LdsNoiseRule::k2D, key, pm, 0, h);
++    return true;
++  }
++  SkIRect area = inside.makeOutset(1, 1);
++  CHECK(area.intersect(SkIRect::MakeWH(w, h)));
++  SkBitmap around;
++  if (!around.tryAllocPixels(pm.info().makeWH(area.width(), area.height())) ||
++      !read(around.pixmap(), area.x(), area.y())) {
++    LdsNoiseExportFailed("getImageData");
++    return false;
++  }
++  const int y0 = inside.y() - area.y();
++  LdsNoiseExportRows(LdsNoiseRule::k2D, key, around.pixmap(), y0, y0 + inside.height());
++  for (int y = inside.y(); y < inside.bottom(); ++y) {
++    memcpy(pm.writable_addr(inside.x() - sx, y - sy),
++           around.getAddr(inside.x() - area.x(), y - area.y()), size_t{4} * inside.width());
++  }
++  return true;
++}
++
+ // Audio: replaces the low 8 mantissa bits of each finite, non-zero sample whose low 8 bits are
+ // not all 0 by the low byte of Mix(K_au ^ its other 15 mantissa bits), so f(f(x)) = f(x),
+ // f(-x) = -f(x) and f(2x) = 2f(x); the relative change is below 2^-15.
+--- a/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
++++ b/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
+@@ -56,6 +56,7 @@
+ #include "third_party/blink/renderer/bindings/modules/v8/v8_canvas_font_variant_caps.h"
+ #include "third_party/blink/renderer/bindings/modules/v8/v8_canvas_text_rendering.h"
+ #include "third_party/blink/renderer/bindings/modules/v8/v8_draw_element_image_options.h"
++#include "third_party/blink/renderer/core/canvas_interventions/lds_noise.h"
+ #include "third_party/blink/renderer/core/css/properties/computed_style_utils.h"
+ #include "third_party/blink/renderer/core/css/style_change_reason.h"
+ #include "third_party/blink/renderer/core/dom/dom_node_ids.h"
+@@ -935,6 +936,23 @@
+           snapshot->PaintImageForCurrentFrame().GetSkImageInfo().bounds();
+       DCHECK(!bounds.intersect(SkIRect::MakeXYWH(sx, sy, sw, sh)));
+     }
++    // Local Device Studio (patch 0059, --lds-farbling-readback):
++    // the read gets a 2D canvas's export rules of the "profile" noise mode (lds_noise.h);
++    // nothing without the switch. A float16 canvas stays exact, as its 8-bit exports do. When the noise
++    // cannot be applied the read fails as stock fails out of memory, instead of going out exact.
++    if (const std::optional<uint64_t> lds_key = LdsFarblingReadbackKey();
++        lds_key && read_pixels_successful) {
++      const PaintImage image = snapshot->PaintImageForCurrentFrame();
++      auto read = [&](const SkPixmap& pm, int x, int y) {
++        return image.readPixels(pm.info(), pm.writable_addr(), pm.rowBytes(), x, y);
++      };
++      if (LdsNoiseCovers(image.GetSkImageInfo().colorType(), /*png=*/false) &&
++          !LdsNoiseReadback(*lds_key, image_data_pixmap, sx, sy, image.width(), image.height(),
++                            read)) {
++        exception_state.ThrowRangeError("Out of memory at ImageData creation");
++        return nullptr;
++      }
++    }
+   }
+ 
+   return image_data;
+--- a/content/app/lds_switches_c.inc
++++ b/content/app/lds_switches_c.inc
+@@ -243,6 +243,10 @@
+                   : "not base64 JSON [[family, fallbackFor, langs, elegant], ...] of the documented "
+                     "shape";
+      }, .in_file = true},
++    // patch 0059 (profile_noise_readback): getImageData() gets the "profile" noise mode's export
++    // rules too (third_party/blink/renderer/core/canvas_interventions/lds_noise.h); a flag, and only
++    // with the seed it is keyed by
++    {.name = "lds-farbling-readback", .problem = NoValue, .needs = "lds-farbling-seed"},
+ };
+ 
+ }  // namespace content::lds

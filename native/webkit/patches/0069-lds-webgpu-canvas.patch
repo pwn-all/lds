@@ -1,0 +1,439 @@
+Subject: [PATCH] LDS: webgpu canvas
+
+LDS-Features: webgpu_external_video
+--- a/Source/WebCore/html/canvas/GPUCanvasContext.cpp
++++ b/Source/WebCore/html/canvas/GPUCanvasContext.cpp
+@@ -29,11 +29,200 @@
+ #include "ContextDestructionObserverInlines.h"
+ #include <wtf/TZoneMallocInlines.h>
+ 
++#if USE(DAWN)
++#include "GPU.h"
++#include "GPUCanvasConfiguration.h"
++#include "GPUCompositorIntegration.h"
++#include "GPUDevice.h"
++#include "GPUPresentationContext.h"
++#include "GPUPresentationContextDescriptor.h"
++#include "GPUTexture.h"
++#include "GPUTextureUsage.h"
++#include "HTMLCanvasElement.h"
++#include "ImageBuffer.h"
++#include "OffscreenCanvas.h"
++#include "ScriptExecutionContext.h"
++#include "WebGPUCompositorIntegrationImpl.h"
++#endif
++
+ namespace WebCore {
+ 
+ WTF_MAKE_TZONE_ALLOCATED_IMPL(GPUCanvasContext);
+ 
+-#if !PLATFORM(COCOA)
++#if USE(DAWN)
++// LDS (0069): a WebGPU canvas on Dawn, GPUCanvasContextCocoa without its IOSurfaces and CALayer: the
++// presentation context's frames are textures of the configured device, and the canvas shows the presented frame read
++// back into its image buffer (WebCore paints it as a 2D canvas's: delegatesDisplay() is false for this context), which
++// toDataURL, toBlob, drawImage and the like read too. Safari's frame rules are kept: a frame is presented (and its
++// texture destroyed) when the canvas is displayed or read.
++class GPUCanvasContextDawn final : public GPUCanvasContext {
++    WTF_MAKE_TZONE_ALLOCATED_INLINE(GPUCanvasContextDawn);
++public:
++    static std::unique_ptr<GPUCanvasContextDawn> create(CanvasBase& canvas, GPU& gpu)
++    {
++        RefPtr compositorIntegration = gpu.createCompositorIntegration();
++        if (!compositorIntegration)
++            return nullptr;
++        RefPtr presentationContext = gpu.createPresentationContext(GPUPresentationContextDescriptor { *compositorIntegration });
++        if (!presentationContext)
++            return nullptr;
++        return std::unique_ptr<GPUCanvasContextDawn>(new GPUCanvasContextDawn(canvas, compositorIntegration.releaseNonNull(), presentationContext.releaseNonNull()));
++    }
++
++    DestinationColorSpace colorSpace() const final { return DestinationColorSpace::SRGB(); }
++    bool compositingResultsNeedUpdating() const final { return m_compositingResultsNeedsUpdating; }
++    bool needsPreparationForDisplay() const final { return true; }
++    void prepareForDisplay() final { readDisplayBuffer(); }
++    PixelFormat pixelFormat() const final { return m_configuration ? PixelFormat::BGRA8 : PixelFormat::BGRX8; }
++    bool isOpaque() const final { return !m_configuration || m_configuration->alphaMode == GPUCanvasAlphaMode::Opaque; }
++
++    void didUpdateCanvasSizeProperties(bool) final
++    {
++        if (RefPtr currentTexture = m_currentTexture)
++            currentTexture->destroy();
++        m_currentTexture = nullptr;
++        m_displayBuffer = nullptr;
++        auto size = canvasBase().size();
++        if (m_width == static_cast<GPUIntegerCoordinate>(size.width()) && m_height == static_cast<GPUIntegerCoordinate>(size.height()))
++            return;
++        m_width = size.width();
++        m_height = size.height();
++        if (auto configuration = std::exchange(m_configuration, std::nullopt)) {
++            unconfigure();
++            configure(WTF::move(*configuration), true);
++        }
++    }
++
++    RefPtr<ImageBuffer> surfaceBufferToImageBuffer(SurfaceBuffer) final
++    {
++        if (m_compositingResultsNeedsUpdating || !m_displayBuffer)
++            readDisplayBuffer();
++        return m_displayBuffer;
++    }
++    bool isSurfaceBufferTransparentBlack(SurfaceBuffer) const final { return false; }
++
++    RefPtr<ImageBuffer> transferToImageBuffer() final
++    {
++        readDisplayBuffer();
++        return std::exchange(m_displayBuffer, nullptr);
++    }
++
++    CanvasType canvas() final
++    {
++        if (RefPtr canvas = htmlCanvas())
++            return canvas.releaseNonNull();
++#if ENABLE(OFFSCREEN_CANVAS)
++        return downcast<OffscreenCanvas>(canvasBase());
++#else
++        RELEASE_ASSERT_NOT_REACHED();
++#endif
++    }
++
++    ExceptionOr<void> configure(GPUCanvasConfiguration&& configuration) final { return configure(WTF::move(configuration), false); }
++
++    void unconfigure() final
++    {
++        m_presentationContext->unconfigure();
++        m_configuration = std::nullopt;
++        m_currentTexture = nullptr;
++        m_displayBuffer = nullptr;
++    }
++
++    std::optional<GPUCanvasConfiguration> getConfiguration() const final
++    {
++        if (!m_configuration)
++            return std::nullopt;
++        return GPUCanvasConfiguration { m_configuration->device, m_configuration->format, m_configuration->usage, m_configuration->viewFormats, m_configuration->colorSpace, m_configuration->toneMapping, m_configuration->alphaMode };
++    }
++
++    ExceptionOr<Ref<GPUTexture>> getCurrentTexture() final
++    {
++        if (!m_configuration)
++            return Exception { ExceptionCode::InvalidStateError, "GPUCanvasContext.getCurrentTexture: canvas is not configured"_s };
++        if (RefPtr currentTexture = m_currentTexture)
++            return currentTexture.releaseNonNull();
++        m_compositingResultsNeedsUpdating = true;
++        m_displayBuffer = nullptr;
++        markCanvasChanged();
++        m_currentTexture = m_presentationContext->getCurrentTexture(0);
++        if (!m_currentTexture)
++            return Exception { ExceptionCode::OperationError, "GPUCanvasContext.getCurrentTexture: no texture"_s };
++        return Ref { *m_currentTexture };
++    }
++
++private:
++    GPUCanvasContextDawn(CanvasBase& canvas, Ref<GPUCompositorIntegration>&& compositorIntegration, Ref<GPUPresentationContext>&& presentationContext)
++        : GPUCanvasContext(canvas)
++        , m_compositorIntegration(WTF::move(compositorIntegration))
++        , m_presentationContext(WTF::move(presentationContext))
++        , m_width(canvas.width())
++        , m_height(canvas.height())
++    {
++    }
++
++    ExceptionOr<void> configure(GPUCanvasConfiguration&& configuration, bool dueToReshape)
++    {
++        if (m_configuration)
++            unconfigure();
++        if (configuration.usage & GPUTextureUsage::TRANSIENT_ATTACHMENT)
++            return Exception { ExceptionCode::TypeError, "GPUCanvasContext.configure: Can not configure a canvas with a transient backing"_s };
++        if (auto error = protect(configuration.device)->errorValidatingSupportedFormat(configuration.format))
++            return Exception { ExceptionCode::TypeError, makeString("GPUCanvasContext.configure: Unsupported texture format: "_s, *error) };
++        for (auto viewFormat : configuration.viewFormats) {
++            if (auto error = protect(configuration.device)->errorValidatingSupportedFormat(viewFormat))
++                return Exception { ExceptionCode::TypeError, makeString("Unsupported texture view format: "_s, *error) };
++        }
++        if (configuration.format != GPUTextureFormat::Bgra8unorm && configuration.format != GPUTextureFormat::Rgba8unorm && configuration.format != GPUTextureFormat::Rgba16float)
++            return Exception { ExceptionCode::TypeError, "GPUCanvasContext.configure: Unsupported context format."_s };
++        configuration.toneMapping.mode = GPUCanvasToneMappingMode::Standard; // no HDR here (Safari's without its HDR setting)
++        auto& compositorIntegration = downcast<WebGPU::CompositorIntegrationImpl>(m_compositorIntegration->backing());
++        compositorIntegration.configureRenderBuffers(m_width, m_height, configuration.alphaMode == GPUCanvasAlphaMode::Opaque);
++        if (!m_presentationContext->configure(configuration, m_width, m_height, !dueToReshape))
++            return Exception { ExceptionCode::InvalidStateError, "GPUCanvasContext.configure: Unable to configure."_s };
++        m_configuration = WTF::move(configuration);
++        return { };
++    }
++
++    // the presented frame into the image buffer the canvas paints and exports (a frame not drawn: transparent black)
++    void readDisplayBuffer()
++    {
++        m_compositingResultsNeedsUpdating = false;
++        RefPtr scriptExecutionContext = protect(canvasBase())->scriptExecutionContext();
++        auto size = canvasBase().size();
++        if (!scriptExecutionContext || size.isEmpty())
++            return;
++        if (!m_displayBuffer)
++            m_displayBuffer = ImageBuffer::create(size, RenderingMode::Unaccelerated, RenderingPurpose::Canvas, 1, DestinationColorSpace::SRGB(), PixelFormat::BGRA8, scriptExecutionContext->graphicsClient());
++        RefPtr buffer = m_displayBuffer;
++        if (!buffer || !m_configuration || !m_currentTexture)
++            return;
++        m_compositorIntegration->prepareForDisplay(0, [&] {
++            canvasBase().clearCopiedImage();
++            m_compositorIntegration->paintCompositedResultsToCanvas(*buffer, 0);
++        });
++        if (RefPtr currentTexture = std::exchange(m_currentTexture, nullptr))
++            currentTexture->destroy();
++        m_presentationContext->present(0);
++    }
++
++    const Ref<GPUCompositorIntegration> m_compositorIntegration;
++    const Ref<GPUPresentationContext> m_presentationContext;
++    std::optional<GPUCanvasConfiguration> m_configuration;
++    RefPtr<GPUTexture> m_currentTexture;
++    RefPtr<ImageBuffer> m_displayBuffer;
++    GPUIntegerCoordinate m_width { 0 };
++    GPUIntegerCoordinate m_height { 0 };
++    bool m_compositingResultsNeedsUpdating { false };
++};
++
++std::unique_ptr<GPUCanvasContext> GPUCanvasContext::create(CanvasBase& canvas, GPU& gpu, Document*)
++{
++    auto context = GPUCanvasContextDawn::create(canvas, gpu);
++    if (context)
++        context->suspendIfNeeded();
++    return context;
++}
++#elif !PLATFORM(COCOA)
+ std::unique_ptr<GPUCanvasContext> GPUCanvasContext::create(CanvasBase&, GPU&, Document*)
+ {
+     return nullptr;
+--- a/Source/WebCore/html/canvas/CanvasRenderingContext.cpp
++++ b/Source/WebCore/html/canvas/CanvasRenderingContext.cpp
+@@ -102,6 +102,10 @@
+     if (auto* context2D = dynamicDowncast<CanvasRenderingContext2DBase>(*this))
+         return context2D->isAccelerated();
+ #endif
++#if USE(DAWN)
++    if (isWebGPU()) // LDS (0069): a WebGPU canvas on Dawn is painted from its image buffer (GPUCanvasContext.cpp)
++        return false;
++#endif
+     return isPlaceholder() || isGPUBased();
+ }
+ 
+--- a/Source/WebCore/Modules/WebGPU/GPUDevice.cpp
++++ b/Source/WebCore/Modules/WebGPU/GPUDevice.cpp
+@@ -702,7 +702,7 @@
+ bool GPUDevice::addEventListener(const AtomString& eventType, Ref<EventListener>&& eventListener, const AddEventListenerOptions& options)
+ {
+     auto result = EventTarget::addEventListener(eventType, WTF::move(eventListener), options);
+-#if PLATFORM(COCOA)
++#if PLATFORM(COCOA) || USE(DAWN) // LDS (0069): Dawn reports them too
+     if (eventType == WebCore::eventNames().uncapturederrorEvent)
+         listenForUncapturedErrors();
+ #endif
+@@ -713,7 +713,7 @@
+ {
+     if (m_listeningForUncapturedErrors)
+         return;
+-#if PLATFORM(COCOA)
++#if PLATFORM(COCOA) || USE(DAWN) // LDS (0069): Dawn reports them too
+     m_listeningForUncapturedErrors = true;
+     m_backing->resolveUncapturedErrorEvent([pendingActivity = makePendingActivity(*this), weakThis = WeakPtr { *this }](bool hasUncapturedError, std::optional<WebGPU::Error>&& error) {
+         RefPtr protectedThis { weakThis };
+--- a/Source/WebKit/WebProcess/WebCoreSupport/WebChromeClient.cpp
++++ b/Source/WebKit/WebProcess/WebCoreSupport/WebChromeClient.cpp
+@@ -134,7 +134,7 @@
+ #include <wtf/TZoneMallocInlines.h>
+ 
+ #if HAVE(WEBGPU_IMPLEMENTATION)
+-#import <WebCore/WebGPUCreateImpl.h>
++#include <WebCore/WebGPUCreateImpl.h>
+ #endif
+ 
+ #if HAVE(SHAPE_DETECTION_API_IMPLEMENTATION)
+@@ -1239,7 +1239,13 @@
+ #if HAVE(WEBGPU_IMPLEMENTATION)
+ RefPtr<WebCore::WebGPU::GPU> WebChromeClient::createGPUForWebGPU() const
+ {
+-#if ENABLE(GPU_PROCESS)
++#if USE(DAWN)
++    // LDS (0069): WebGPU on Dawn runs in the web process (its CPU adapter, its callbacks on the main run loop); the
++    // GPU process's RemoteGPU would need the canvas's frames shared with this process
++    return WebCore::WebGPU::create([](WebCore::WebGPU::WorkItem&& workItem) {
++        callOnMainRunLoop(WTF::move(workItem));
++    }, nullptr);
++#elif ENABLE(GPU_PROCESS)
+     RefPtr page = m_page.get();
+     if (!page)
+         return nullptr;
+--- a/Source/WebKit/WebProcess/WebCoreSupport/WebWorkerClient.cpp
++++ b/Source/WebKit/WebProcess/WebCoreSupport/WebWorkerClient.cpp
+@@ -37,6 +37,9 @@
+ #include "WebProcess.h"
+ #include <WebCore/ImageBuffer.h>
+ #include <WebCore/Page.h>
++#if USE(DAWN)
++#include <WebCore/WebGPUCreateImpl.h>
++#endif
+ #include <cstdlib>
+ #include <wtf/TZoneMallocInlines.h>
+ 
+@@ -137,6 +140,9 @@
+     if (!dispatcher)
+         return nullptr;
+     assertIsCurrent(*dispatcher);
++#if USE(DAWN)
++    return WebWorkerClient::createGPUForWebGPU(); // LDS (0069): in this process, as the page's (WebChromeClient)
++#endif
+     return RemoteGPUProxy::create(WebGPU::DowncastConvertToBackingContext::create(), ModelDowncastConvertToBackingContext::create(), protect(ensureRenderingBackend()), *dispatcher);
+ }
+ #endif
+@@ -203,7 +209,17 @@
+ #if HAVE(WEBGPU_IMPLEMENTATION)
+ RefPtr<WebCore::WebGPU::GPU> WebWorkerClient::createGPUForWebGPU() const
+ {
++#if USE(DAWN)
++    // LDS (0069): a worker's WebGPU on Dawn in this process, its callbacks on the worker's thread
++    RefPtr dispatcher = this->dispatcher();
++    if (!dispatcher)
++        return nullptr;
++    return WebCore::WebGPU::create([dispatcher = WTF::move(dispatcher)](WebCore::WebGPU::WorkItem&& workItem) {
++        dispatcher->dispatch(WTF::move(workItem));
++    }, nullptr);
++#else
+     return nullptr;
++#endif
+ }
+ #endif
+ 
+--- a/Source/WebKit/GPUProcess/graphics/WebGPU/RemoteGPU.cpp
++++ b/Source/WebKit/GPUProcess/graphics/WebGPU/RemoteGPU.cpp
+@@ -30,7 +30,9 @@
+ 
+ #include "GPUConnectionToWebProcess.h"
+ #include "Logging.h"
++#if !USE(DAWN) // LDS (0069): Cocoa's model meshes (GPU_PROCESS_MODEL, WebKitMesh.h: simd)
+ #include "MeshImpl.h"
++#endif
+ #include "ModelObjectHeap.h"
+ #include "RemoteAdapter.h"
+ #include "RemoteCompositorIntegration.h"
+--- a/Source/WebCore/Modules/WebGPU/GPUQueue.cpp
++++ b/Source/WebCore/Modules/WebGPU/GPUQueue.cpp
+@@ -34,6 +34,7 @@
+ #include "GPUImageCopyExternalImage.h"
+ #include "GPUTexture.h"
+ #include "GPUTextureDescriptor.h"
++#include "GraphicsContext.h"
+ #include "HTMLImageElement.h"
+ #include "HTMLVideoElement.h"
+ #include "ImageBuffer.h"
+@@ -387,6 +388,24 @@
+     callback(pixelBuffer->bytes(), size.width(), size.height());
+ }
+ 
++#if USE(DAWN) && !PLATFORM(COCOA)
++// LDS (0069): an image's pixels (unpremultiplied RGBA, sRGB) as a 2D canvas holds them once it drew the image at its
++// size, EXIF orientation applied: what the Cocoa path reads from its CGImage.
++static void getImageBytesFromImage(Image* image, bool& needsPremultipliedAlpha, NOESCAPE const ImageDataCallback& callback)
++{
++    if (!image)
++        return callback({ }, 0, 0);
++    const IntSize size = flooredIntSize(image->size());
++    if (size.isEmpty())
++        return callback({ }, 0, 0);
++    RefPtr buffer = ImageBuffer::create(size, RenderingMode::Unaccelerated, RenderingPurpose::Unspecified, 1, DestinationColorSpace::SRGB(), PixelFormat::BGRA8);
++    if (!buffer)
++        return callback({ }, 0, 0);
++    buffer->context().drawImage(*image, FloatRect { { }, size });
++    getImageBytesFromImageBuffer(buffer, needsPremultipliedAlpha, callback);
++}
++#endif
++
+ #if PLATFORM(COCOA) && ENABLE(VIDEO) && ENABLE(WEB_CODECS)
+ static void clampDimension(WebGPU::Extent3D& extent3D, size_t dimension, WebGPU::IntegerCoordinate minValue)
+ {
+@@ -627,6 +646,12 @@
+                 }
+             }
+             callback(tempBuffer.span(), orientedWidth, orientedHeight);
++#elif USE(DAWN)
++            // LDS (0069): the image as a canvas draws it (its EXIF orientation applied), its pixels read back as a
++            // canvas's; an SVG image at its size
++            RefPtr cachedImage = imageElement->cachedImage();
++            RefPtr image = cachedImage ? cachedImage->image() : nullptr;
++            return getImageBytesFromImage(image.get(), needsPremultipliedAlpha, callback);
+ #else
+             return callback({ }, 0, 0);
+ #endif
+@@ -635,12 +660,36 @@
+ #if PLATFORM(COCOA)
+             if (RefPtr player = videoElement->player(); player && player->isVideoPlayer())
+                 return getImageBytesFromVideoFrame(backing, player->videoFrameForCurrentTime(), backingCopySize, callback);
++#elif USE(DAWN)
++            // LDS (0069, webgpu-4): the current frame painted into an ImageBuffer at the video's natural size, as a 2D
++            // canvas's createPattern and drawImage paint it (GStreamer's player has no nativeImageForCurrentTime)
++            RefPtr player = videoElement->player();
++            const FloatSize naturalSize = player ? player->naturalSize() : FloatSize { };
++            if (videoElement->readyState() < HTMLMediaElement::HAVE_CURRENT_DATA || flooredIntSize(naturalSize).isEmpty())
++                return callback({ }, 0, 0);
++            RefPtr buffer = videoElement->createBufferForPainting(naturalSize, RenderingMode::Unaccelerated, DestinationColorSpace::SRGB(), { PixelFormat::BGRA8 });
++            if (!buffer)
++                return callback({ }, 0, 0);
++            videoElement->paintCurrentFrameInContext(buffer->context(), FloatRect { { }, naturalSize });
++            return getImageBytesFromImageBuffer(buffer, needsPremultipliedAlpha, callback);
+ #endif
+             return callback({ }, 0, 0);
+         },
+         [&]([[maybe_unused]] const Ref<WebCodecsVideoFrame>& webCodecsFrame) -> ResultType {
+ #if PLATFORM(COCOA)
+             return getImageBytesFromVideoFrame(backing, webCodecsFrame->internalFrame(), backingCopySize, callback);
++#elif USE(DAWN)
++            // LDS (0069, webgpu-4): the frame drawn into an ImageBuffer at its display size, as a 2D canvas's
++            // drawImage(frame) draws it
++            RefPtr frame = webCodecsFrame->internalFrame();
++            const IntSize size { static_cast<int>(webCodecsFrame->displayWidth()), static_cast<int>(webCodecsFrame->displayHeight()) };
++            if (!frame || size.isEmpty())
++                return callback({ }, 0, 0);
++            RefPtr buffer = ImageBuffer::create(size, RenderingMode::Unaccelerated, RenderingPurpose::Unspecified, 1, DestinationColorSpace::SRGB(), PixelFormat::BGRA8);
++            if (!buffer)
++                return callback({ }, 0, 0);
++            buffer->context().drawVideoFrame(*frame, FloatRect { { }, size }, ImageOrientation::Orientation::None, webCodecsFrame->shoudlDiscardAlpha());
++            return getImageBytesFromImageBuffer(buffer, needsPremultipliedAlpha, callback);
+ #else
+             return callback({ }, 0, 0);
+ #endif
+@@ -672,7 +721,7 @@
+             return imageElement->originClean(*protect(context.securityOrigin()));
+         },
+         [&]([[maybe_unused]] const Ref<HTMLVideoElement>& videoElement) -> ResultType {
+-#if PLATFORM(COCOA)
++#if PLATFORM(COCOA) || USE(DAWN) // LDS (0069): Dawn ports read a video's pixels too
+             return !videoElement->taintsOrigin(*protect(context.securityOrigin()));
+ #else
+             return true;
+@@ -829,7 +878,7 @@
+ 
+ // FIXME: https://bugs.webkit.org/show_bug.cgi?id=263692 - this code should be removed, it is to unblock
+ // compiler <-> pipeline dependencies
+-#if PLATFORM(COCOA)
++#if PLATFORM(COCOA) || USE(DAWN) // LDS (0069): Dawn ports convert as Cocoa does
+ static uint32_t NODELETE convertRGBA8888ToRGB10A2(uint8_t r, uint8_t g, uint8_t b, uint8_t a)
+ {
+     uint32_t r0 = (static_cast<uint32_t>(r) << 2) | (static_cast<uint32_t>(r) >> 6);
+@@ -857,7 +906,7 @@
+     if (sourceOrigin)
+         populdateXYFromOrigin(*sourceOrigin, sourceX, sourceY);
+ 
+-#if PLATFORM(COCOA)
++#if PLATFORM(COCOA) || USE(DAWN) // LDS (0069): Dawn ports convert as Cocoa does
+     auto sizeInBytes = rgbaBytes.size();
+     auto flipAndPremultiply = [&](auto& data, bool flipY, bool premultiplyAlpha, auto oneValue) {
+         if (!rows || (!flipY && !premultiplyAlpha))
+@@ -887,7 +936,7 @@
+ #endif
+ 
+     supportedFormat = true;
+-#if PLATFORM(COCOA)
++#if PLATFORM(COCOA) || USE(DAWN) // LDS (0069): Dawn ports convert as Cocoa does
+     switch (format) {
+     case GPUTextureFormat::R8unorm: {
+         auto data = MallocSpan<uint8_t>::malloc(sizeInBytes / 4);

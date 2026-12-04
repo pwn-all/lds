@@ -1,0 +1,21 @@
+Subject: [PATCH] LDS: audio output latency
+
+LDS-Features: audio_output_latency
+--- a/Source/WebCore/platform/audio/gstreamer/AudioDestinationGStreamer.cpp
++++ b/Source/WebCore/platform/audio/gstreamer/AudioDestinationGStreamer.cpp
+@@ -230,6 +230,15 @@
+ {
+     if (!m_src)
+         return MediaTime::zeroTime();
++    // LDS 0076: the device's AudioContext.outputLatency (LDS_AUDIO_OUTPUT_LATENCY, seconds, 0 < s <= 1) instead of
++    // this host's sink's; unset, empty or out of range: GStreamer's (stock).
++    static const std::optional<double> device = []() -> std::optional<double> {
++        bool valid = false;
++        double value = StringView::fromLatin1(g_getenv("LDS_AUDIO_OUTPUT_LATENCY")).toDouble(valid);
++        return valid && value > 0 && value <= 1 ? std::optional<double>(value) : std::nullopt;
++    }();
++    if (device)
++        return MediaTime::createWithDouble(*device);
+     return fromGstClockTime(webkitWebAudioSourceGetOutputLatency(WEBKIT_WEB_AUDIO_SRC(m_src.get())));
+ }
+ 

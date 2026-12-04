@@ -1,0 +1,45 @@
+LDS-Features:
+Windows: api platform
+--- a/chrome/browser/chrome_browser_interface_binders.cc
++++ b/chrome/browser/chrome_browser_interface_binders.cc
+@@ -129,7 +129,7 @@
+ #include "third_party/blink/public/mojom/webshare/webshare.mojom.h"
+ #endif
+ 
+-#if BUILDFLAG(IS_LINUX)  // Local Device Studio (patch 0040, see native/chromium in LDS)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_WIN)  // Local Device Studio (patch 0040, its win layer)
+ #include "base/containers/flat_set.h"
+ #include "base/task/sequenced_task_runner.h"
+ #include "services/device/public/mojom/nfc.mojom.h"
+@@ -304,7 +304,7 @@
+ }
+ #endif
+ 
+-#if BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_WIN)
+ // Local Device Studio (patch 0040): the share sheet of Chrome on Android, macOS, Windows and
+ // ChromeOS when the person picks no target. This Linux build has no sheet, so share() ends as
+ // there once it is dismissed: AbortError "Share canceled" (ShareError::CANCELED).
+@@ -400,7 +400,7 @@
+   MakeReadOnlyCallback read_only_;
+   base::flat_set<uint32_t> watches_;
+ };
+-#endif  // BUILDFLAG(IS_LINUX)
++#endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_WIN)
+ 
+ void BindNetworkHintsHandler(
+     content::RenderFrameHost* frame_host,
+@@ -676,9 +676,11 @@
+   map->Add<blink::mojom::ShareService>(
+       &ForwardToJavaFrame<blink::mojom::ShareService>);
+ #endif
+-#if BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_WIN)
+   // Local Device Studio (patch 0040): the services --enable-blink-features exposes for the
+-  // platform the build presents; without a binder the first call would end the renderer.
++  // platform the build presents; without a binder the first call would end the renderer. On
++  // Windows (its win layer) LdsShareService replaces ShareServiceImpl for every presented
++  // platform, as on Linux: the sheet is dismissed, the host's share UI never opens.
+   if (blink::lds::GetApiPlatform() != blink::lds::ApiPlatform::kLinux) {
+     map->Add<blink::mojom::ShareService>(&LdsShareService::Create);
+   }

@@ -1,0 +1,145 @@
+Subject: [PATCH] LDS: build features
+
+--- a/Source/WTF/Scripts/Preferences/UnifiedWebPreferences.yaml
++++ b/Source/WTF/Scripts/Preferences/UnifiedWebPreferences.yaml
+@@ -4953,6 +4953,39 @@
+     WebCore:
+       default: false
+ 
++# LDS device-lab: window.orientation and onorientationchange (ENABLE_ORIENTATION_EVENTS, compiled in only by the
++# LDS WebKitGTK build). Off: absent, as in stock WebKitGTK and macOS Safari; LDS switches it on for an iOS device.
++LdsOrientationEventsEnabled:
++  type: bool
++  status: embedder
++  humanReadableName: "LDS orientation events"
++  humanReadableDescription: "Expose window.orientation and onorientationchange (iOS Safari)"
++  condition: ENABLE(ORIENTATION_EVENTS)
++  defaultValue:
++    WebKitLegacy:
++      default: false
++    WebKit:
++      default: false
++    WebCore:
++      default: false
++
++# LDS device-lab: the iOS-only -webkit-touch-callout CSS property (ENABLE_WEBKIT_TOUCH_CALLOUT_CSS_PROPERTY,
++# compiled in only by the LDS WebKitGTK build). Off: not parsed, as in stock WebKitGTK and macOS Safari.
++LdsWebkitTouchCalloutEnabled:
++  type: bool
++  status: embedder
++  webcoreOnChange: setNeedsRecalcStyleInAllFrames
++  humanReadableName: "LDS -webkit-touch-callout"
++  humanReadableDescription: "Parse the -webkit-touch-callout CSS property (iOS Safari)"
++  condition: ENABLE(WEBKIT_TOUCH_CALLOUT_CSS_PROPERTY)
++  defaultValue:
++    WebKitLegacy:
++      default: false
++    WebKit:
++      default: false
++    WebCore:
++      default: false
++
+ LegacyEncryptedMediaAPIEnabled:
+   type: bool
+   status: embedder
+--- a/Source/WebCore/bindings/js/WebCoreBuiltinNames.h
++++ b/Source/WebCore/bindings/js/WebCoreBuiltinNames.h
+@@ -680,6 +680,7 @@
+     macro(ondeviceorientation) \
+     macro(onnotificationclick) \
+     macro(onnotificationclose) \
++    macro(onorientationchange) \
+     macro(onpush) \
+     macro(onpushsubscriptionchange) \
+     macro(onrtctransform) \
+@@ -701,6 +702,7 @@
+     macro(opener) \
+     macro(originAgentCluster) \
+     macro(operations) \
++    macro(orientation) \
+     macro(ownerReadableStream) \
+     macro(parent) \
+     macro(pendingPullIntos) \
+--- a/Source/WebCore/SourcesGTK.txt
++++ b/Source/WebCore/SourcesGTK.txt
+@@ -110,3 +110,5 @@
+ platform/unix/SharedMemoryUnix.cpp
+ 
+ platform/xdg/MIMETypeRegistryXdg.cpp
++
++rendering/TextAutoSizing.cpp @no-unify
+--- a/Source/WebCore/css/CSSProperties.json
++++ b/Source/WebCore/css/CSSProperties.json
+@@ -13757,6 +13757,7 @@
+             ],
+             "codegen-properties": {
+                 "enable-if": "ENABLE_WEBKIT_TOUCH_CALLOUT_CSS_PROPERTY",
++                "settings-flag": "ldsWebkitTouchCalloutEnabled",
+                 "computed-style-storage-path": ["m_inheritedRareData"],
+                 "computed-style-storage-kind": "enum",
+                 "computed-style-type": "Style::WebkitTouchCallout",
+--- a/Source/WebCore/page/DOMWindow+Compat.idl
++++ b/Source/WebCore/page/DOMWindow+Compat.idl
+@@ -25,7 +25,8 @@
+ 
+ // https://compat.spec.whatwg.org/#windoworientation-interface
+ [
+-    Conditional=ORIENTATION_EVENTS
++    Conditional=ORIENTATION_EVENTS,
++    EnabledBySetting=LdsOrientationEventsEnabled
+ ] partial interface DOMWindow {
+     readonly attribute short orientation;
+     [WindowEventHandler] attribute EventHandler onorientationchange;
+--- a/Source/WebCore/html/HTMLBodyElement+Compat.idl
++++ b/Source/WebCore/html/HTMLBodyElement+Compat.idl
+@@ -25,5 +25,5 @@
+ 
+ // https://compat.spec.whatwg.org/#windoworientation-interface
+ partial interface HTMLBodyElement {
+-    [Conditional=ORIENTATION_EVENTS, WindowEventHandler] attribute EventHandler onorientationchange;
++    [Conditional=ORIENTATION_EVENTS, EnabledBySetting=LdsOrientationEventsEnabled, WindowEventHandler] attribute EventHandler onorientationchange;
+ };
+--- a/Source/WebCore/page/DOMWindow+DeviceOrientation.idl
++++ b/Source/WebCore/page/DOMWindow+DeviceOrientation.idl
+@@ -25,7 +25,8 @@
+ 
+ // https://w3c.github.io/deviceorientation/spec-source-orientation.html#deviceorientation
+ [
+-    Conditional=DEVICE_ORIENTATION
++    Conditional=DEVICE_ORIENTATION,
++    EnabledBySetting=DeviceOrientationEventEnabled
+ ] partial interface DOMWindow {
+     [SecureContext] attribute EventHandler ondeviceorientation;
+ };
+--- a/Source/WebCore/page/DOMWindow+DeviceMotion.idl
++++ b/Source/WebCore/page/DOMWindow+DeviceMotion.idl
+@@ -25,7 +25,8 @@
+ 
+ // https://w3c.github.io/deviceorientation/spec-source-orientation.html#devicemotion
+ [
+-    Conditional=DEVICE_ORIENTATION
++    Conditional=DEVICE_ORIENTATION,
++    EnabledBySetting=DeviceOrientationEventEnabled
+ ] partial interface DOMWindow {
+     [SecureContext] attribute EventHandler ondevicemotion;
+ };
+--- a/Source/WebCore/dom/DeviceMotionEvent.idl
++++ b/Source/WebCore/dom/DeviceMotionEvent.idl
+@@ -26,6 +26,7 @@
+ // https://w3c.github.io/deviceorientation/#devicemotionevent
+ [
+     Conditional=DEVICE_ORIENTATION,
++    EnabledBySetting=DeviceOrientationEventEnabled,
+     Exposed=Window,
+     SecureContext
+ ] interface DeviceMotionEvent : Event {
+--- a/Source/WebCore/dom/DeviceOrientationEvent.idl
++++ b/Source/WebCore/dom/DeviceOrientationEvent.idl
+@@ -25,6 +25,7 @@
+ 
+ [
+     Conditional=DEVICE_ORIENTATION,
++    EnabledBySetting=DeviceOrientationEventEnabled,
+     Exposed=Window,
+     SecureContext
+ ] interface DeviceOrientationEvent : Event {

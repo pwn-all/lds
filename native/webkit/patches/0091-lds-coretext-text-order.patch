@@ -1,0 +1,55 @@
+Subject: [PATCH] LDS: coretext text order
+
+LDS-Features: coretext_text_order
+--- a/Source/WebCore/platform/graphics/ComplexTextController.cpp
++++ b/Source/WebCore/platform/graphics/ComplexTextController.cpp
+@@ -713,8 +713,14 @@
+     // LDS (0084): Safari measures simple text (Latin, CJK, emoji: FontCascade::codePath) with WidthIterator, which
+     // places the glyph boxes along the whole text; here each font run's started at 0, so an emoji's box past the end
+     // after other text was lost ('a' and U+1F603 at 5 px: Safari's actualBoundingBoxRight 9.109, here 8.781)
+-    bool ldsAlongText = LDSCoreText::enabled() && m_fontCascade->codePath(m_run.get()) == FontCascade::CodePath::Simple;
++    // LDS (0091): Safari's code path, FontCascade::codePath on Cocoa (FONT_VARIANT_VIA_FEATURES): the Windows port
++    // has neither it nor FREETYPE, so its own codePath takes every kerned run of two characters or more as complex
++    auto ldsSafariPath = !m_run->characterScanForCodePath() || m_run->is8Bit() ? FontCascade::CodePath::Simple
++        : FontCascade::characterRangeCodePath(m_run->span16());
++    bool ldsAlongText = LDSCoreText::enabled() && ldsSafariPath == FontCascade::CodePath::Simple;
+     FloatPoint ldsTextOrigin;
++    bool ldsTextOrder = LDSCoreText::enabled() && ldsSafariPath != FontCascade::CodePath::Complex; // LDS (0091)
++    Vector<unsigned, 64> ldsStringOffsets; // LDS (0091): each adjusted glyph's character in the text
+ #endif
+     // We are iterating in glyph order, not string order. Compare this to WidthIterator::advanceInternal()
+     for (size_t runIndex = 0; runIndex < runCount; ++runIndex) {
+@@ -891,6 +897,10 @@
+             }
+ 
+             m_adjustedBaseAdvances.append(advance);
++#if USE(SKIA)
++            if (ldsTextOrder)
++                ldsStringOffsets.append(complexTextRun->stringLocation() + characterIndex);
++#endif
+             if (auto origins = complexTextRun->glyphOrigins(); !origins.empty()) {
+                 ASSERT(m_glyphOrigins.size() < m_adjustedBaseAdvances.size());
+                 m_glyphOrigins.grow(m_adjustedBaseAdvances.size());
+@@ -919,6 +929,22 @@
+         ldsTextOrigin = glyphOrigin;
+ #endif
+     }
++#if USE(SKIA)
++    // LDS (0091): Safari measures text that is not complex (Hebrew without points too: FontCascade::codePath) with
++    // WidthIterator, which adds the advances in the text's order, a shaped font range's put back in that order
++    // (FontCoreText.cpp's Font::applyTransforms). HarfBuzz gives a right-to-left run's glyphs in visual order: a float
++    // sum off in the last bit (שלו in Apple Chancery at 16 px, its Hebrew in .Arial Hebrew Desk Interface: Safari
++    // 25.556312561035156, here 25.55631446838379). Complex text (Arabic) is CoreText's line in Safari, its glyphs
++    // summed in visual order.
++    if (ldsTextOrder && !m_isLTROnly) {
++        Vector<unsigned, 64> order(ldsStringOffsets.size(), [](size_t i) { return static_cast<unsigned>(i); });
++        std::ranges::stable_sort(order.mutableSpan(), { }, [&](unsigned i) { return ldsStringOffsets[i]; });
++        float width = 0;
++        for (auto i : order)
++            width += m_adjustedBaseAdvances[i].width();
++        m_totalAdvance.setWidth(width);
++    }
++#endif
+ }
+ 
+ // Missing glyphs run constructor. Core Text will not generate a run of missing glyphs, instead falling back on

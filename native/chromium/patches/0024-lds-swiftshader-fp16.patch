@@ -1,0 +1,173 @@
+LDS-Features: swiftshader_fp16 angle_precision_highp
+--- a/third_party/angle/src/libANGLE/renderer/vulkan/vk_caps_utils.cpp
++++ b/third_party/angle/src/libANGLE/renderer/vulkan/vk_caps_utils.cpp
+@@ -734,6 +734,23 @@
+     mNativeCaps.fragmentHighpInt.setTwosComplementInt(32);
+     mNativeCaps.fragmentMediumpInt.setTwosComplementInt(16);
+     mNativeCaps.fragmentLowpInt.setTwosComplementInt(16);
++    // Local Device Studio (patch 0024): with enablePrecisionQualifiers off (the stock
++    // --disable-angle-features=enablePrecisionQualifiers) the translator emits no RelaxedPrecision
++    // (ShaderVk.cpp: ignorePrecisionQualifiers), so mediump and lowp compute as highp: reported as
++    // highp, as desktop and Apple GPUs report them.
++    if (!mFeatures.enablePrecisionQualifiers.enabled)
++    {
++        for (gl::TypePrecision *p : {&mNativeCaps.vertexMediumpFloat, &mNativeCaps.vertexLowpFloat,
++                                     &mNativeCaps.fragmentMediumpFloat, &mNativeCaps.fragmentLowpFloat})
++        {
++            p->setIEEEFloat();
++        }
++        for (gl::TypePrecision *p : {&mNativeCaps.vertexMediumpInt, &mNativeCaps.vertexLowpInt,
++                                     &mNativeCaps.fragmentMediumpInt, &mNativeCaps.fragmentLowpInt})
++        {
++            p->setTwosComplementInt(32);
++        }
++    }
+ 
+     // Compute shader limits.
+     mNativeCaps.maxComputeWorkGroupCount[0] = rx::LimitToInt(limitsVk.maxComputeWorkGroupCount[0]);
+--- a/third_party/swiftshader/src/Pipeline/SpirvShader.cpp
++++ b/third_party/swiftshader/src/Pipeline/SpirvShader.cpp
+@@ -26,6 +26,11 @@
+ 
+ #include <spirv/unified1/spirv.hpp>
+ 
++#include <algorithm>
++#include <cstdlib>
++#include <cstring>
++#include <vector>
++
+ namespace sw {
+ 
+ Spirv::Spirv(
+@@ -1954,6 +1959,7 @@
+ 	for(auto insn = begin; insn != end; insn++)
+ 	{
+ 		EmitInstruction(insn);
++		LdsRelax(insn);
+ 
+ 		if(shader.IsTerminator(insn.opcode()))
+ 		{
+@@ -1962,6 +1968,96 @@
+ 	}
+ }
+ 
++// Local Device Studio (patch 0024): LDS_SWIFTSHADER_FP16=1, which the GPU process sets from
++// --lds-swiftshader=fp16 while it is still single-threaded; read once.
++static bool LdsFp16()
++{
++	static const bool on = [] {
++		const char *v = std::getenv("LDS_SWIFTSHADER_FP16");
++		return v && std::strcmp(v, "1") == 0;
++	}();
++	return on;
++}
++
++// The nearest binary16 value of each lane as a float, ties to even: 65520 and above become
++// infinity, values below 2^-14 multiples of 2^-24 (subnormal halves), NaN stays NaN. Adding and
++// subtracting c = 2^(e + 13), e the lane's exponent (at least 0.5, whose ulp is 2^-24), rounds it
++// at binary16's ulp in the float unit's own round-to-nearest-even.
++static SIMD::Float LdsRoundToHalf(RValue<SIMD::Float> x)
++{
++	SIMD::UInt u = As<SIMD::UInt>(x);
++	SIMD::UInt sign = u & SIMD::UInt(0x80000000u);
++	SIMD::UInt a = u & SIMD::UInt(0x7FFFFFFFu);
++	SIMD::UInt c = Max((u & SIMD::UInt(0x7F800000u)) + SIMD::UInt(13u << 23), SIMD::UInt(0x3F000000u)) | sign;
++	SIMD::UInt r = As<SIMD::UInt>((x + As<SIMD::Float>(c)) - As<SIMD::Float>(c)) | sign;
++	SIMD::UInt isInfinite = CmpNLT(a, SIMD::UInt(0x477FF000u)) & CmpLE(a, SIMD::UInt(0x7F800000u));
++	return As<SIMD::Float>((isInfinite & (sign | SIMD::UInt(0x7F800000u))) | (~isInfinite & r));
++}
++
++// Moves the float operands of these instructions; their RelaxedPrecision results need no rounding
++// when every one of those operands is a RelaxedPrecision result, rounded already. Word positions.
++static std::vector<uint32_t> LdsMovedOperands(Spirv::InsnIterator insn)
++{
++	switch(insn.opcode())
++	{
++	case spv::OpCopyObject:
++	case spv::OpCompositeExtract:
++		return { 3 };
++	case spv::OpCompositeInsert:
++	case spv::OpVectorShuffle:
++		return { 3, 4 };
++	case spv::OpSelect:
++		return { 4, 5 };
++	case spv::OpCompositeConstruct:
++	{
++		std::vector<uint32_t> words;
++		for(uint32_t w = 3; w < insn.wordCount(); w++) words.push_back(w);
++		return words;
++	}
++	default:
++		return {};
++	}
++}
++
++// Mobile GPUs (Mali, Adreno, PowerVR) compute GLSL ES mediump and lowp in binary16. ANGLE decorates
++// the loads, arithmetic, built-in function calls and texture fetches of those types
++// RelaxedPrecision; their float results are rounded here, so each operation's result is the
++// correctly rounded binary16 one (fp32 then fp16 rounding is exact for +, -, *, / and sqrt).
++void SpirvEmitter::LdsRelax(InsnIterator insn)
++{
++	if(!LdsFp16() || !insn.hasResultAndType())
++	{
++		return;
++	}
++	auto it = intermediates.find(insn.resultId());
++	if(it == intermediates.end() || !shader.GetDecorationsForId(insn.resultId()).RelaxedPrecision)
++	{
++		return;
++	}
++	Type::ID t = insn.resultTypeId();
++	while(shader.getType(t).opcode() == spv::OpTypeVector || shader.getType(t).opcode() == spv::OpTypeMatrix)
++	{
++		t = shader.getType(t).element;
++	}
++	const Type &type = shader.getType(t);
++	if(type.opcode() != spv::OpTypeFloat || type.definition.word(2) != 32)
++	{
++		return;  // integers, booleans, pointers, structs: unchanged
++	}
++	const std::vector<uint32_t> moved = LdsMovedOperands(insn);
++	if(!moved.empty() && std::all_of(moved.begin(), moved.end(), [&](uint32_t w) {
++		   return shader.GetDecorationsForId(Object::ID(insn.word(w))).RelaxedPrecision;
++	   }))
++	{
++		return;  // data movement of values rounded already
++	}
++	Intermediate &dst = it->second;
++	for(uint32_t i = 0; i < dst.componentCount; i++)
++	{
++		dst.replace(i, LdsRoundToHalf(dst.Float(i)));
++	}
++}
++
+ void SpirvEmitter::EmitInstruction(InsnIterator insn)
+ {
+ 	auto opcode = insn.opcode();
+--- a/third_party/swiftshader/src/Pipeline/SpirvShader.hpp
++++ b/third_party/swiftshader/src/Pipeline/SpirvShader.hpp
+@@ -125,6 +125,14 @@
+ 		return As<SIMD::UInt>(scalar[i]);  // TODO(b/128539387): RValue<SIMD::UInt>(scalar)
+ 	}
+ 
++	// Local Device Studio (patch 0024): a component already set, replaced (SpirvEmitter::LdsRelax).
++	void replace(uint32_t i, RValue<SIMD::Float> &&value)
++	{
++		ASSERT(i < componentCount);
++		ASSERT(scalar[i] != nullptr);
++		scalar[i] = value.value();
++	}
++
+ 	// No copy/move construction or assignment
+ 	Intermediate(const Intermediate &) = delete;
+ 	Intermediate(Intermediate &&) = delete;
+@@ -1527,6 +1535,9 @@
+ 
+ 	void EmitInstructions(InsnIterator begin, InsnIterator end);
+ 	void EmitInstruction(InsnIterator insn);
++	// Local Device Studio (patch 0024): with LDS_SWIFTSHADER_FP16=1, the instruction's float result
++	// rounded to binary16 when SPIR-V decorates it RelaxedPrecision.
++	void LdsRelax(InsnIterator insn);
+ 
+ 	// Helper for implementing OpStore, which doesn't take an InsnIterator so it
+ 	// can also store independent operands.

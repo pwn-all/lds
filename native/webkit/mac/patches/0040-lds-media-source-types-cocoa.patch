@@ -1,0 +1,35 @@
+macOS: media source types cocoa
+--- a/Source/WebCore/platform/graphics/MediaPlayer.cpp
++++ b/Source/WebCore/platform/graphics/MediaPlayer.cpp
+@@ -1279,7 +1279,7 @@
+ // its container only; a codec alone (WebCodecs) is allowed when any container lists it. Everything else is not
+ // supported, and an allowed type still needs this Mac's engines: LDS never claims a type the engine cannot play.
+ // Unset or empty: stock (true).
+-static bool ldsMediaAllows(const String& containerType, const Vector<String>& codecs, bool encoding)
++static bool ldsMediaAllows(const String& containerType, const Vector<String>& codecs, bool encoding, bool mediaSource = false)
+ {
+     using Items = Vector<std::pair<String, String>>; // (container, codec or empty)
+     auto parse = [](const char* name) -> std::optional<Items> {
+@@ -1298,7 +1298,10 @@
+     };
+     static NeverDestroyed<std::optional<Items>> decoding = parse("LDS_MEDIA_TYPES");
+     static NeverDestroyed<std::optional<Items>> encodingTypes = parse("LDS_MEDIA_ENCODE_TYPES");
+-    auto& items = encoding ? encodingTypes.get() : decoding.get();
++    // mac 0040: 0104's LDS_MEDIA_SOURCE_TYPES, MediaSource's own list where the device's MediaSource answers differ
++    // from its canPlayType (a Mac's Safari, AVFoundation's parser: hev1 yes, audio/flac no). Unset: LDS_MEDIA_TYPES.
++    static NeverDestroyed<std::optional<Items>> mediaSourceTypes = parse("LDS_MEDIA_SOURCE_TYPES");
++    auto& items = encoding ? encodingTypes.get() : mediaSource && mediaSourceTypes.get() ? mediaSourceTypes.get() : decoding.get();
+     if (!items)
+         return true;
+     auto container = containerType.convertToASCIILowercase(); // empty: a codec alone, under any container
+@@ -1332,7 +1335,9 @@
+ 
+ MediaPlayer::SupportsType MediaPlayer::supportsType(const MediaEngineSupportParameters& parameters, const MediaPlayerEngineSelection& selection)
+ {
+-    if (!ldsMediaTypeAllowed(parameters.type, false)) // LDS device-lab: the device's media types (mac 0016)
++    // LDS device-lab: the device's media types (mac 0016), MediaSource's (isTypeSupported, MediaCapabilities for
++    // media-source) from its own list (mac 0040)
++    if (!ldsMediaAllows(parameters.type.containerType(), parameters.type.codecs(), false, parameters.platformType == PlatformMediaDecodingType::MediaSource))
+         return SupportsType::IsNotSupported;
+ 
+     // 4.8.10.3 MIME types - The canPlayType(type) method must return the empty string if type is a type that the

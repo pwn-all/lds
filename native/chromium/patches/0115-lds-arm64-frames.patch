@@ -1,0 +1,72 @@
+LDS-Features: arm64_frames
+--- a/v8/src/flags/flag-definitions.h
++++ b/v8/src/flags/flag-definitions.h
+@@ -393,6 +393,12 @@
+             "float typed array and DataView stores write ARM's default NaN "
+             "(sign bit clear) where x86 arithmetic made its own (sign bit set)")
+ 
++// Local Device Studio (patch 0115): an ARM64 device's JS frame sizes on x64
++DEFINE_BOOL(lds_arm64_frames, false,
++            "x64: pad JS frames (interpreter, Sparkplug, Maglev, Turbofan) by "
++            "the slots ARM64's 16-byte stack alignment adds, so a recursion "
++            "goes as deep as on an ARM64 device")
++
+ // If the following flag is set to `true`, the SharedArrayBuffer constructor is
+ // enabled per context depending on the callback set via
+ // `SetSharedArrayBufferConstructorEnabledCallback`. If no callback is set, the
+--- a/v8/src/interpreter/bytecode-array-builder.cc
++++ b/v8/src/interpreter/bytecode-array-builder.cc
+@@ -100,6 +100,15 @@
+     register_optimizer_->Flush();
+     register_count = register_optimizer_->maxiumum_register_index() + 1;
+   }
++#if V8_TARGET_ARCH_X64
++  // Local Device Studio (patch 0115, --lds-arm64-frames): ARM64's interpreter
++  // and Sparkplug frame rounds the register file and the receiver with the
++  // parameters each to an even slot count (16-byte stack alignment); x64's
++  // frame of the same size has these slots as registers nothing uses.
++  if (v8_flags.lds_arm64_frames) {
++    register_count += (register_count & 1) + (parameter_count() & 1);
++  }
++#endif  // V8_TARGET_ARCH_X64
+ 
+   DirectHandle<TrustedByteArray> handler_table =
+       handler_table_builder()->ToHandlerTable(isolate);
+--- a/v8/src/compiler/backend/x64/code-generator-x64.cc
++++ b/v8/src/compiler/backend/x64/code-generator-x64.cc
+@@ -8403,6 +8403,14 @@
+   }
+   if (V8_X64_16BYTE_STACK_ALIGNMENT_BOOL) {
+     frame->AlignFrame(2 * kSystemPointerSize);
++  } else if (v8_flags.lds_arm64_frames && call_descriptor->IsJSFunctionCall()) {
++    // Local Device Studio (patch 0115, --lds-arm64-frames): an ARM64 JS
++    // frame's size: the frame rounded to an even slot count (AlignFrame(16)
++    // there) and the slot ARM64 pads an odd count of the receiver and the
++    // parameters with (ArgumentPaddingSlots), as slots nothing uses.
++    int padding = (frame->GetTotalFrameSlotCount() & 1) +
++                  (call_descriptor->ParameterSlotCount() & 1);
++    if (padding) frame->AllocateSavedCalleeRegisterSlots(padding);
+   }
+ }
+ 
+--- a/v8/src/maglev/maglev-regalloc.cc
++++ b/v8/src/maglev/maglev-regalloc.cc
+@@ -250,6 +250,18 @@
+   if ((tagged_stack_slots + untagged_stack_slots) % 2 == 0) {
+     untagged_stack_slots++;
+   }
++#elif V8_TARGET_ARCH_X64
++  // Local Device Studio (patch 0115, --lds-arm64-frames): ARM64's frame size,
++  // the same slot as above and the slot ARM64 pads an odd count of the
++  // receiver and the parameters with (ArgumentPaddingSlots), untagged.
++  if (v8_flags.lds_arm64_frames) {
++    static_assert(StandardFrameConstants::kFixedSlotCount % 2 == 1);
++    if ((tagged_stack_slots + untagged_stack_slots) % 2 == 0) {
++      untagged_stack_slots++;
++    }
++    untagged_stack_slots +=
++        compilation_info_->toplevel_compilation_unit()->parameter_count() & 1;
++  }
+ #endif  // V8_TARGET_ARCH_ARM64
+   graph_->set_tagged_stack_slots(tagged_stack_slots);
+   graph_->set_untagged_stack_slots(untagged_stack_slots);

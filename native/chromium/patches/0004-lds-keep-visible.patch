@@ -1,0 +1,27 @@
+LDS-Features: keep_visible
+--- a/third_party/blink/renderer/core/page/page.cc
++++ b/third_party/blink/renderer/core/page/page.cc
+@@ -22,6 +22,7 @@
+ #include "third_party/blink/renderer/core/page/page.h"
+ 
+ #include "base/check.h"
++#include "base/command_line.h"
+ #include "base/compiler_specific.h"
+ #include "base/feature_list.h"
+ #include "third_party/blink/public/common/features.h"
+@@ -806,6 +807,15 @@
+ void Page::SetVisibilityState(
+     mojom::blink::PageVisibilityState visibility_state,
+     bool is_initial_state) {
++  // Local Device Studio: --lds-keep-visible keeps every page "visible" (document.visibilityState,
++  // no visibilitychange) while its tab is in the background or its window is minimized, like a page
++  // that stays in front. Chrome may still pause the frames of a page that is really hidden.
++  static const bool lds_keep_visible =
++      base::CommandLine::InitializedForCurrentProcess() &&
++      base::CommandLine::ForCurrentProcess()->HasSwitch("lds-keep-visible");
++  if (lds_keep_visible) {
++    visibility_state = mojom::blink::PageVisibilityState::kVisible;
++  }
+   if (lifecycle_state_->visibility == visibility_state)
+     return;
+ 

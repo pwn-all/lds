@@ -1,0 +1,377 @@
+LDS-Features: keyboard_layout soft_keyboard android_process_key
+--- a/content/app/lds_switches_c.inc
++++ b/content/app/lds_switches_c.inc
+@@ -2,7 +2,8 @@
+ // switches in the startup check (SwitchRow in content/app/lds_switches.h, patch 0019). Only this
+ // chain's patches change this file; the headers its checks need go above the namespace.
+ 
+-#include "base/strings/string_util.h"  // patch 0041
++#include "base/strings/string_util.h"                          // patch 0041
++#include "content/browser/renderer_host/lds_keyboard_layout.h"  // patch 0043
+ 
+ namespace content::lds {
+ 
+@@ -74,6 +75,16 @@
+                   ? nullptr
+                   : "not RADIUS,FORCE,DX,DY (radius in (0, 100], force in (0, 1], integers)";
+      }},
++    // patch 0043 (keyboard_layout): navigator.keyboard.getLayoutMap(), none or base64 JSON
++    // {code: key} (content/browser/renderer_host/lds_keyboard_layout.h)
++    {.name = "lds-keyboard-layout",
++     .problem = [](std::string_view v) -> const char* {
++       return LdsParseKeyboardLayout(v) ? nullptr
++                                        : "not none or base64 JSON {code: key} of the documented shape";
++     }, .in_file = true},
++    // patch 0043 (soft_keyboard): a phone's on-screen keyboard types into editables
++    // (content/browser/renderer_host/render_widget_host_impl.cc)
++    {.name = "lds-soft-keyboard", .problem = NoValue, .needs = "lds-mobile"},
+ };
+ 
+ }  // namespace content::lds
+--- /dev/null
++++ b/content/browser/renderer_host/lds_keyboard_layout.h
+@@ -0,0 +1,69 @@
++// Local Device Studio (see native/chromium in LDS), patch 0043 (feature keyboard_layout):
++// --lds-keyboard-layout=none|<base64 JSON>, what navigator.keyboard.getLayoutMap() resolves
++// with: "none" an empty map (as Chrome on Android, which has no layout to report), else the
++// device's map, a JSON object {"KeyA": "a", ...} of KeyboardEvent.code names (1..32 printable
++// ASCII characters) and the key each gives without modifiers (1..16 bytes of UTF-8 text), at
++// most 512 entries. Typed keys keep this host's layout: the map is what pages read. Header-only:
++// the startup check (content/app/lds_switches_c.inc) refuses what LdsParseKeyboardLayout does.
++
++#ifndef CONTENT_BROWSER_RENDERER_HOST_LDS_KEYBOARD_LAYOUT_H_
++#define CONTENT_BROWSER_RENDERER_HOST_LDS_KEYBOARD_LAYOUT_H_
++
++#include <algorithm>
++#include <optional>
++#include <string>
++#include <string_view>
++
++#include "base/base64.h"
++#include "base/command_line.h"
++#include "base/containers/flat_map.h"
++#include "base/json/json_reader.h"
++#include "base/no_destructor.h"
++#include "base/strings/string_util.h"
++#include "base/values.h"
++
++namespace content {
++
++inline std::optional<base::flat_map<std::string, std::string>> LdsParseKeyboardLayout(
++    std::string_view v) {
++  if (v == "none") {
++    return base::flat_map<std::string, std::string>();
++  }
++  std::string json;
++  std::optional<base::DictValue> dict;
++  if (base::Base64Decode(v, &json)) {
++    dict = base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC);
++  }
++  if (!dict || dict->empty() || dict->size() > 512) {
++    return std::nullopt;
++  }
++  base::flat_map<std::string, std::string> map;
++  for (const auto [code, key] : *dict) {
++    if (code.empty() || code.size() > 32 ||
++        !std::ranges::all_of(code, [](char c) { return c > 0x20 && c < 0x7f; }) ||
++        !key.is_string() || key.GetString().empty() || key.GetString().size() > 16 ||
++        !base::IsStringUTF8(key.GetString())) {
++      return std::nullopt;
++    }
++    map[code] = key.GetString();
++  }
++  return map;
++}
++
++// The browser's layout map: unset without the switch (the host's own).
++inline const std::optional<base::flat_map<std::string, std::string>>& LdsKeyboardLayout() {
++  static const base::NoDestructor<std::optional<base::flat_map<std::string, std::string>>> map(
++      []() -> std::optional<base::flat_map<std::string, std::string>> {
++        if (!base::CommandLine::InitializedForCurrentProcess() ||
++            !base::CommandLine::ForCurrentProcess()->HasSwitch("lds-keyboard-layout")) {
++          return std::nullopt;
++        }
++        return LdsParseKeyboardLayout(
++            base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII("lds-keyboard-layout"));
++      }());
++  return *map;
++}
++
++}  // namespace content
++
++#endif  // CONTENT_BROWSER_RENDERER_HOST_LDS_KEYBOARD_LAYOUT_H_
+--- a/content/browser/renderer_host/render_widget_host_impl.cc
++++ b/content/browser/renderer_host/render_widget_host_impl.cc
+@@ -32,6 +32,7 @@
+ #include "base/metrics/histogram_macros.h"
+ #include "base/observer_list.h"
+ #include "base/strings/string_number_conversions.h"
++#include "base/strings/utf_string_conversion_utils.h"  // Local Device Studio
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/task/current_thread.h"
+ #include "base/task/single_thread_task_runner.h"
+@@ -84,6 +85,10 @@
+ #include "content/browser/renderer_host/render_widget_host_owner_delegate.h"
+ #include "content/browser/renderer_host/render_widget_host_view_base.h"
+ #include "content/browser/renderer_host/render_widget_host_view_child_frame.h"
++#include "base/no_destructor.h"                                   // Local Device Studio
++#include "content/browser/renderer_host/lds_keyboard_layout.h"  // Local Device Studio
++#include "third_party/icu/source/common/unicode/uchar.h"         // Local Device Studio
++#include "ui/events/keycodes/dom/dom_key.h"                      // Local Device Studio
+ #include "content/browser/renderer_host/text_input_manager.h"
+ #include "ui/display/lds_screen.h"  // Local Device Studio
+ #include "content/browser/renderer_host/unbounded_surface_window.h"
+@@ -195,6 +200,137 @@
+ namespace content {
+ namespace {
+ 
++// Local Device Studio (patch 0043, feature soft_keyboard): --lds-soft-keyboard, a phone's
++// on-screen keyboard. A phone has no hardware keys: while an editable has the focus, a printable
++// key (the X display, LDS's live view, DevTools' Input domain) types as Android's keyboards do,
++// a keydown and keyup with key "Unidentified" and keyCode 229 around the text, letters and digits
++// composing the current word (compositionstart/update, beforeinput/input insertCompositionText),
++// any other character ending the word (compositionend) and inserted as itself (insertText).
++// Backspace shortens the word being composed. Other keys (Enter, arrows, Backspace without a word,
++// shortcuts) and keys without a focused editable end the word and pass as a hardware keyboard's.
++struct LdsSoftKeyboardState {
++  int process_id = -1;
++  int routing_id = -1;
++  int32_t node_id = 0;
++  std::u16string word;   // composing in that widget's focused node
++  base::flat_set<int> swallow_up;  // keys down whose keyup becomes keyCode 229 (rollover)
++  bool swallow_char = false;
++};
++
++LdsSoftKeyboardState& LdsSoftState() {
++  static base::NoDestructor<LdsSoftKeyboardState> state;
++  return *state;
++}
++
++input::NativeWebKeyboardEvent Lds229(blink::WebInputEvent::Type type,
++                                     const input::NativeWebKeyboardEvent& from) {
++  // kFromDebugger stays: DevTools' Input domain (the live view) waits for its key's ack
++  input::NativeWebKeyboardEvent key(
++      type, from.GetModifiers() & blink::WebInputEvent::kFromDebugger, from.TimeStamp());
++  key.windows_key_code = ui::VKEY_PROCESSKEY;
++  key.dom_key = ui::DomKey::UNIDENTIFIED;
++  key.dom_code = static_cast<int>(ui::DomCode::NONE);
++  key.skip_if_unhandled = true;  // an IME's key: no browser shortcut
++  return key;
++}
++
++// The widget's editable lost the focus (or another one has it): Blink ended the word there, so
++// the next key starts a new one, also when the focus comes back to the same node.
++void LdsSoftKeyboardFocusChanged(RenderWidgetHostImpl* host,
++                                 const ui::mojom::TextInputState& state) {
++  LdsSoftKeyboardState& st = LdsSoftState();
++  if (st.process_id == host->GetProcess()->GetDeprecatedID() &&
++      st.routing_id == host->GetRoutingID() &&
++      (state.type == ui::TEXT_INPUT_TYPE_NONE || state.node_id != st.node_id)) {
++    st.word.clear();
++    st.node_id = 0;
++  }
++}
++
++// Called first for every key; true when the soft keyboard consumed it.
++bool LdsSoftKeyboardHandles(RenderWidgetHostImpl* host,
++                            const input::NativeWebKeyboardEvent& key,
++                            const ui::LatencyInfo& latency) {
++  static const bool on = base::CommandLine::InitializedForCurrentProcess() &&
++                         base::CommandLine::ForCurrentProcess()->HasSwitch("lds-soft-keyboard");
++  if (!on || key.windows_key_code == ui::VKEY_PROCESSKEY) {
++    return false;
++  }
++  LdsSoftKeyboardState& st = LdsSoftState();
++  const auto type = key.GetType();
++  if (type == blink::WebInputEvent::Type::kChar && st.swallow_char) {
++    st.swallow_char = false;
++    return true;
++  }
++  if (type == blink::WebInputEvent::Type::kKeyUp) {
++    if (!st.swallow_up.erase(key.windows_key_code)) {
++      return false;
++    }
++    host->ForwardKeyboardEventWithCommands(
++        Lds229(blink::WebInputEvent::Type::kKeyUp, key), latency, {}, nullptr);
++    return true;
++  }
++  if (type != blink::WebInputEvent::Type::kRawKeyDown &&
++      type != blink::WebInputEvent::Type::kKeyDown) {
++    return false;
++  }
++  st.swallow_char = false;  // a new key: only its own character follows
++  RenderWidgetHostViewBase* view = host->GetView();
++  TextInputManager* manager = view ? view->GetTextInputManager() : nullptr;
++  const ui::mojom::TextInputState* state = manager ? manager->GetTextInputState() : nullptr;
++  const bool editing = state && state->type != ui::TEXT_INPUT_TYPE_NONE &&
++                       state->mode != ui::TEXT_INPUT_MODE_NONE;
++  const int process = host->GetProcess()->GetDeprecatedID();
++  if (!editing || st.process_id != process || st.routing_id != host->GetRoutingID() ||
++      st.node_id != state->node_id) {
++    st.word.clear();  // another widget or node: Blink ended that word when it lost the focus
++    st.swallow_up.clear();
++    st.process_id = process;
++    st.routing_id = host->GetRoutingID();
++    st.node_id = editing ? state->node_id : 0;
++  }
++  const bool modifiers = key.GetModifiers() & (blink::WebInputEvent::kControlKey |
++                                               blink::WebInputEvent::kAltKey |
++                                               blink::WebInputEvent::kMetaKey);
++  const ui::DomKey dom_key = ui::DomKey(key.dom_key);
++  const char32_t ch = dom_key.IsCharacter() ? dom_key.ToCharacter() : 0;
++  const bool printable = editing && !modifiers && ch >= 0x20 && ch != 0x7f;
++  const bool erase = editing && !modifiers && key.windows_key_code == ui::VKEY_BACK &&
++                     !st.word.empty();
++  if (!printable && !erase) {
++    if (!st.word.empty()) {
++      st.word.clear();
++      host->ImeFinishComposingText(false);  // the word stays as typed
++    }
++    return false;
++  }
++  host->ForwardKeyboardEventWithCommands(
++      Lds229(blink::WebInputEvent::Type::kRawKeyDown, key), latency, {}, nullptr);
++  st.swallow_up.insert(key.windows_key_code);
++  st.swallow_char = printable;  // its character event, if one follows (X, the live view)
++  std::u16string text;
++  if (printable) {
++    base::WriteUnicodeCharacter(static_cast<base_icu::UChar32>(ch), &text);
++  }
++  if (erase) {
++    const bool pair = st.word.size() >= 2 && st.word.back() >= 0xDC00 && st.word.back() <= 0xDFFF;
++    const size_t cut = st.word.size() - (pair ? 2 : 1);
++    st.word.resize(cut);
++  } else if (u_isalnum(static_cast<UChar32>(ch))) {
++    st.word += text;
++  } else {
++    if (!st.word.empty()) {
++      st.word.clear();
++      host->ImeFinishComposingText(false);
++    }
++    host->ImeCommitText(text, {}, gfx::Range::InvalidRange(), 0);
++    return true;
++  }
++  const int end = static_cast<int>(st.word.size());
++  host->ImeSetComposition(st.word, {}, gfx::Range::InvalidRange(), end, end);
++  return true;
++}
++
+ constexpr gfx::Rect kInvalidScreenRect(std::numeric_limits<int>::max(),
+                                        std::numeric_limits<int>::max(),
+                                        0,
+@@ -1937,6 +2073,11 @@
+     return;
+   }
+ 
++  // Local Device Studio (patch 0043): a phone's on-screen keyboard (LdsSoftKeyboardHandles).
++  if (LdsSoftKeyboardHandles(this, key_event, latency)) {
++    return;
++  }
++
+   // Dismiss any active unbounded surface when the Escape key is pressed.
+   if (GetView() &&
+       (key_event.GetType() == WebInputEvent::Type::kRawKeyDown ||
+@@ -3631,6 +3772,7 @@
+ 
+ void RenderWidgetHostImpl::TextInputStateChanged(
+     ui::mojom::TextInputStatePtr state) {
++  LdsSoftKeyboardFocusChanged(this, *state);  // Local Device Studio (patch 0043)
+   saved_text_input_state_for_suppression_.reset();
+   if (!view_) {
+     return;
+@@ -3888,6 +4030,10 @@
+ 
+ base::flat_map<std::string, std::string>
+ RenderWidgetHostImpl::GetKeyboardLayoutMap() {
++  // Local Device Studio (patch 0043): the device's layout, or none (lds_keyboard_layout.h).
++  if (const std::optional<base::flat_map<std::string, std::string>>& lds = LdsKeyboardLayout()) {
++    return *lds;
++  }
+   if (!view_) {
+     return {};
+   }
+--- /dev/null
++++ b/lds/keyboard_unittest.cc
+@@ -0,0 +1,45 @@
++// Local Device Studio (see native/chromium in LDS), chain C: patch 0043's parser of
++// --lds-keyboard-layout (content/browser/renderer_host/lds_keyboard_layout.h) and the startup
++// check's rows of --lds-keyboard-layout and --lds-soft-keyboard.
++
++#include "base/base64.h"
++#include "content/app/lds_switches.h"
++#include "content/browser/renderer_host/lds_keyboard_layout.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace content {
++namespace {
++
++constexpr char kBad[] = "not none or base64 JSON {code: key} of the documented shape";
++
++TEST(LdsKeyboardTest, TheLayoutIsNoneOrAMapOfCodesToKeys) {
++  EXPECT_EQ(LdsParseKeyboardLayout("none"), (base::flat_map<std::string, std::string>()));
++  const std::string german = base::Base64Encode(R"({"KeyY": "z", "KeyZ": "y", "Semicolon": "ö"})");
++  const auto map = LdsParseKeyboardLayout(german);
++  ASSERT_TRUE(map);
++  EXPECT_EQ(map->size(), 3u);
++  EXPECT_EQ(map->at("KeyY"), "z");
++  EXPECT_EQ(map->at("Semicolon"), "ö");
++  EXPECT_EQ(lds::LdsSwitchProblem("lds-keyboard-layout", german), nullptr);
++  EXPECT_EQ(lds::LdsSwitchProblem("lds-keyboard-layout", "none"), nullptr);
++  for (const std::string& v :
++       {std::string(), std::string("None"), base::Base64Encode("{}"), base::Base64Encode("[]"),
++        base::Base64Encode(R"({"KeyA": 1})"), base::Base64Encode(R"({"KeyA": ""})"),
++        base::Base64Encode(R"({"Key A": "a"})"),
++        base::Base64Encode(R"({"KeyA": "aaaaaaaaaaaaaaaaa"})")}) {
++    EXPECT_FALSE(LdsParseKeyboardLayout(v)) << v;
++    EXPECT_STREQ(lds::LdsSwitchProblem("lds-keyboard-layout", v), kBad) << v;
++  }
++}
++
++TEST(LdsKeyboardTest, TheSoftKeyboardNeedsAPhone) {
++  EXPECT_EQ(lds::LdsSwitchProblem("lds-soft-keyboard", ""), nullptr);
++  EXPECT_STREQ(lds::LdsSwitchProblem("lds-soft-keyboard", "1"), "takes no value");
++  base::CommandLine cl(base::CommandLine::NO_PROGRAM);
++  cl.AppendSwitch("lds-soft-keyboard");
++  EXPECT_EQ(LdsSwitchError(cl),
++            "LDS: --lds-soft-keyboard needs --lds-mobile; the browser does not start");
++}
++
++}  // namespace
++}  // namespace content
+--- a/lds/tests_c.gni
++++ b/lds/tests_c.gni
+@@ -3,6 +3,7 @@
+ lds_tests_c_sources = [
+   "api_platform_unittest.cc",
+   "screen_window_unittest.cc",
++  "keyboard_unittest.cc",
+   "touch_input_unittest.cc",
+ ]
+ lds_tests_c_deps = []
+--- a/third_party/blink/renderer/core/events/keyboard_event.cc
++++ b/third_party/blink/renderer/core/events/keyboard_event.cc
+@@ -24,6 +24,7 @@
+ 
+ #include "build/build_config.h"
+ #include "third_party/blink/public/common/input/web_input_event.h"
++#include "third_party/blink/public/common/lds_api_platform.h"  // Local Device Studio
+ #include "third_party/blink/public/platform/platform.h"
+ #include "third_party/blink/renderer/bindings/core/v8/v8_keyboard_event_init.h"
+ #include "third_party/blink/renderer/core/editing/ime/input_method_controller.h"
+@@ -133,12 +134,13 @@
+   else
+     key_code_ = char_code_;
+ 
+-#if BUILDFLAG(IS_ANDROID)
++  // Local Device Studio (patch 0043, feature android_process_key): also when the profile shows
++  // Android (--lds-api-platform=android), e.g. DevTools' nativeVirtualKeyCode 229.
+   // FIXME: Check to see if this applies to other OS.
+   // If the key event belongs to IME composition then propagate to JS.
+-  if (key.native_key_code == 0xE5)  // VKEY_PROCESSKEY
++  if ((BUILDFLAG(IS_ANDROID) || lds::ApiPlatformIsAndroid()) &&
++      key.native_key_code == 0xE5)  // VKEY_PROCESSKEY
+     key_code_ = 0xE5;
+-#endif
+ }
+ 
+ KeyboardEvent::KeyboardEvent(const AtomicString& event_type,

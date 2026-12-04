@@ -1,0 +1,258 @@
+Windows: webrtc
+diff --git a/Source/WebCore/Modules/mediastream/PeerConnectionBackend.cpp b/Source/WebCore/Modules/mediastream/PeerConnectionBackend.cpp
+index 477141ed4..379c1a149 100644
+--- a/Source/WebCore/Modules/mediastream/PeerConnectionBackend.cpp
++++ b/Source/WebCore/Modules/mediastream/PeerConnectionBackend.cpp
+@@ -108,7 +108,7 @@ std::optional<RTCRtpCapabilities> PeerConnectionBackend::senderCapabilities(Scri
+ }
+ #endif // USE(LIBWEBRTC) || USE(GSTREAMER_WEBRTC)
+ 
+-#if PLATFORM(WPE) || PLATFORM(GTK)
++#if PLATFORM(WPE) || PLATFORM(GTK) || (PLATFORM(WIN) && USE(GSTREAMER))
+ class JSONFileHandler {
+ public:
+     JSONFileHandler(String&& path)
+@@ -188,7 +188,7 @@ PeerConnectionBackend::PeerConnectionBackend(RTCPeerConnection& peerConnection)
+     m_logIdentifierString = makeString(hex(reinterpret_cast<uintptr_t>(this)));
+ #endif
+ 
+-#if !RELEASE_LOG_DISABLED && (PLATFORM(WPE) || PLATFORM(GTK))
++#if !RELEASE_LOG_DISABLED && (PLATFORM(WPE) || PLATFORM(GTK) || (PLATFORM(WIN) && USE(GSTREAMER)))
+     m_jsonFilePath = String::fromUTF8(getenv("WEBKIT_WEBRTC_JSON_EVENTS_FILE"));
+     if (!m_jsonFilePath.isEmpty())
+         jsonFileHandler().addClient(m_logIdentifier);
+@@ -200,7 +200,7 @@ PeerConnectionBackend::PeerConnectionBackend(RTCPeerConnection& peerConnection)
+ 
+ PeerConnectionBackend::~PeerConnectionBackend()
+ {
+-#if !RELEASE_LOG_DISABLED && (PLATFORM(WPE) || PLATFORM(GTK))
++#if !RELEASE_LOG_DISABLED && (PLATFORM(WPE) || PLATFORM(GTK) || (PLATFORM(WIN) && USE(GSTREAMER)))
+     ALWAYS_LOG(LOGIDENTIFIER, "Disposing PeerConnection"_s);
+     m_logger->removeMessageHandlerObserver(*this);
+ 
+@@ -209,7 +209,7 @@ PeerConnectionBackend::~PeerConnectionBackend()
+ #endif
+ }
+ 
+-#if !RELEASE_LOG_DISABLED && (PLATFORM(WPE) || PLATFORM(GTK))
++#if !RELEASE_LOG_DISABLED && (PLATFORM(WPE) || PLATFORM(GTK) || (PLATFORM(WIN) && USE(GSTREAMER)))
+ void PeerConnectionBackend::handleLogMessage(const WTFLogChannel& channel, WTFLogLevel, std::optional<WTFLogLocation>, const Vector<JSONLogValue>& values)
+ {
+     auto name = StringView::fromLatin1(channel.name);
+@@ -253,7 +253,7 @@ void PeerConnectionBackend::handleLogMessage(const WTFLogChannel& channel, WTFLo
+     }
+     emitJSONLogEvent(WTF::move(event));
+ }
+-#endif // !RELEASE_LOG_DISABLED && (PLATFORM(WPE) || PLATFORM(GTK))
++#endif // !RELEASE_LOG_DISABLED && (PLATFORM(WPE) || PLATFORM(GTK) || (PLATFORM(WIN) && USE(GSTREAMER)))
+ 
+ void PeerConnectionBackend::createOffer(RTCOfferOptions&& options, CreateCallback&& callback)
+ {
+@@ -863,7 +863,7 @@ String PeerConnectionBackend::generateJSONLogEvent(LogEvent&& logEvent, bool isF
+ 
+ void PeerConnectionBackend::emitJSONLogEvent(String&& event)
+ {
+-#if PLATFORM(WPE) || PLATFORM(GTK)
++#if PLATFORM(WPE) || PLATFORM(GTK) || (PLATFORM(WIN) && USE(GSTREAMER))
+     if (!isJSONLogStreamingEnabled())
+         return;
+ 
+diff --git a/Source/WebCore/Modules/mediastream/PeerConnectionBackend.h b/Source/WebCore/Modules/mediastream/PeerConnectionBackend.h
+index 383eb77f4..76c2d8577 100644
+--- a/Source/WebCore/Modules/mediastream/PeerConnectionBackend.h
++++ b/Source/WebCore/Modules/mediastream/PeerConnectionBackend.h
+@@ -92,7 +92,7 @@ class PeerConnectionBackend
+     : public CanMakeWeakPtr<PeerConnectionBackend>
+ #if !RELEASE_LOG_DISABLED
+     , private LoggerHelper
+-#if PLATFORM(WPE) || PLATFORM(GTK)
++#if PLATFORM(WPE) || PLATFORM(GTK) || (PLATFORM(WIN) && USE(GSTREAMER))
+     , public Logger::MessageHandlerObserver
+ #endif
+ #endif
+@@ -175,7 +175,7 @@ public:
+     uint64_t logIdentifier() const final { return m_logIdentifier; }
+     ASCIILiteral logClassName() const override { return "PeerConnectionBackend"_s; }
+     WTFLogChannel& NODELETE logChannel() const final;
+-#if PLATFORM(WPE) || PLATFORM(GTK)
++#if PLATFORM(WPE) || PLATFORM(GTK) || (PLATFORM(WIN) && USE(GSTREAMER))
+     void handleLogMessage(const WTFLogChannel&, WTFLogLevel, std::optional<WTFLogLocation>, const Vector<JSONLogValue>&) final;
+ #endif
+ #endif
+@@ -252,7 +252,7 @@ protected:
+ 
+     void NODELETE validateSDP(const String&) const;
+ 
+-#if PLATFORM(WPE) || PLATFORM(GTK)
++#if PLATFORM(WPE) || PLATFORM(GTK) || (PLATFORM(WIN) && USE(GSTREAMER))
+     bool isJSONLogStreamingEnabled() const { return !m_jsonFilePath.isEmpty(); }
+ #endif
+ 
+@@ -291,7 +291,7 @@ private:
+     bool m_finishedGatheringCandidates { false };
+     bool m_isProcessingLocalDescriptionAnswer { false };
+ 
+-#if PLATFORM(WPE) || PLATFORM(GTK)
++#if PLATFORM(WPE) || PLATFORM(GTK) || (PLATFORM(WIN) && USE(GSTREAMER))
+     String m_jsonFilePath;
+ #endif
+ };
+diff --git a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerWebRTCUtils.cpp b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerWebRTCUtils.cpp
+index 56ddb34dd..cbc09a2c0 100644
+--- a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerWebRTCUtils.cpp
++++ b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerWebRTCUtils.cpp
+@@ -28,6 +28,7 @@
+ #include <cstdint>
+ #include <limits>
+ #include <openssl/bn.h>
++#include <openssl/ec.h>
+ #include <openssl/rsa.h>
+ #include <openssl/ssl.h>
+ #include <wtf/CryptographicallyRandomNumber.h>
+@@ -418,6 +419,37 @@ std::optional<Ref<RTCCertificate>> generateCertificate(Ref<SecurityOrigin>&& ori
+     ensureDebugCategoryInitialized();
+     EvpPKeyPtr privateKey;
+ 
++#if defined(LIBRESSL_VERSION_NUMBER)
++    // LDS (native/webkit/win 0017): the Windows port's LibreSSL (vcpkg's, curl's) has no OpenSSL 3 key generation
++    // (EVP_PKEY_Q_keygen, OSSL_PARAM): the same keys through EC_KEY and RSA_generate_key_ex
++    switch (info.type) {
++    case PeerConnectionBackend::CertificateInformation::Type::ECDSAP256: {
++        EC_KEY* ecKey = EC_KEY_new_by_curve_name(NID_X9_62_prime256v1);
++        if (!ecKey)
++            return { };
++        EC_KEY_set_asn1_flag(ecKey, OPENSSL_EC_NAMED_CURVE);
++        privateKey.reset(EVP_PKEY_new());
++        if (!privateKey || !EC_KEY_generate_key(ecKey) || !EVP_PKEY_assign_EC_KEY(privateKey.get(), ecKey)) {
++            EC_KEY_free(ecKey);
++            return { };
++        }
++        break;
++    }
++    case PeerConnectionBackend::CertificateInformation::Type::RSASSAPKCS1v15: {
++        int publicExponent = info.rsaParameters ? info.rsaParameters->publicExponent : 65537;
++        auto modulusLength = info.rsaParameters ? info.rsaParameters->modulusLength : 2048;
++        auto exponent = BIGNUMPtr(BN_new());
++        RSA* rsa = RSA_new();
++        privateKey.reset(EVP_PKEY_new());
++        if (!rsa || !privateKey || !BN_set_word(exponent.get(), publicExponent)
++            || !RSA_generate_key_ex(rsa, modulusLength, exponent.get(), nullptr) || !EVP_PKEY_assign_RSA(privateKey.get(), rsa)) {
++            RSA_free(rsa);
++            return { };
++        }
++        break;
++    }
++    }
++#else
+     switch (info.type) {
+     case PeerConnectionBackend::CertificateInformation::Type::ECDSAP256: {
+         char curveName[] = "prime256v1";
+@@ -471,6 +503,7 @@ std::optional<Ref<RTCCertificate>> generateCertificate(Ref<SecurityOrigin>&& ori
+         break;
+     }
+     }
++#endif
+ 
+     auto x509 = X509Ptr(X509_new());
+     if (!x509) {
+diff --git a/Source/WebCore/platform/rice/RiceUtilities.h b/Source/WebCore/platform/rice/RiceUtilities.h
+index 47427497b..f9b13b9cb 100644
+--- a/Source/WebCore/platform/rice/RiceUtilities.h
++++ b/Source/WebCore/platform/rice/RiceUtilities.h
+@@ -29,6 +29,11 @@
+ #include <wtf/text/StringBuilder.h>
+ #include <wtf/text/WTFString.h>
+ 
++#if OS(WINDOWS)
++#include <glib.h>
++#include <wtf/glib/GRefPtr.h>
++#endif
++
+ namespace WebCore {
+ 
+ static inline String riceAddressToString(const RiceAddress* address, bool includePort = true)
+@@ -115,6 +120,43 @@ static inline RTCIceProtocol riceTransmitTransportToIceProtocol(const RiceTransm
+     return RTCIceProtocol::Udp;
+ }
+ 
++#if OS(WINDOWS)
++// LDS (native/webkit/win 0017): on the GLib ports the ICE agent's and RiceBackend's RunLoop is a thread running its own
++// GMainContext; the Windows port's RunLoop is Win32's, so the context runs on a GLib thread of its own (the same
++// mainContext() for the sources they attach and wake).
++class RiceContextThread {
++    WTF_MAKE_NONCOPYABLE(RiceContextThread);
++public:
++    explicit RiceContextThread(const char* name)
++        : m_context(adoptGRef(g_main_context_new()))
++        , m_loop(adoptGRef(g_main_loop_new(m_context.get(), FALSE)))
++    {
++        m_thread = g_thread_new(name, [](gpointer data) -> gpointer {
++            auto* loop = static_cast<GMainLoop*>(data);
++            g_main_context_push_thread_default(g_main_loop_get_context(loop));
++            g_main_loop_run(loop);
++            g_main_context_pop_thread_default(g_main_loop_get_context(loop));
++            return nullptr;
++        }, m_loop.get());
++    }
++    ~RiceContextThread()
++    {
++        // through the context: a loop that has not started running yet quits once it does
++        g_main_context_invoke(m_context.get(), [](gpointer data) -> gboolean {
++            g_main_loop_quit(static_cast<GMainLoop*>(data));
++            return G_SOURCE_REMOVE;
++        }, m_loop.get());
++        g_thread_join(m_thread);
++    }
++    GMainContext* mainContext() const { return m_context.get(); }
++
++private:
++    GRefPtr<GMainContext> m_context;
++    GRefPtr<GMainLoop> m_loop;
++    GThread* m_thread { nullptr };
++};
++#endif
++
+ } // namespace WebCore
+ 
+ #endif // USE(LIBRICE)
+diff --git a/Source/WebKit/NetworkProcess/webrtc/rice/RiceBackend.h b/Source/WebKit/NetworkProcess/webrtc/rice/RiceBackend.h
+index 422915f1f..cbc2892fc 100644
+--- a/Source/WebKit/NetworkProcess/webrtc/rice/RiceBackend.h
++++ b/Source/WebKit/NetworkProcess/webrtc/rice/RiceBackend.h
+@@ -40,6 +40,10 @@
+ #include <wtf/Identified.h>
+ #include <wtf/RefCounted.h>
+ #include <wtf/RunLoop.h>
++
++#if OS(WINDOWS)
++#include <WebCore/RiceUtilities.h> // LDS (win 0017): RiceContextThread
++#endif
+ #include <wtf/TZoneMalloc.h>
+ #include <wtf/ThreadSafeRefCounted.h>
+ #include <wtf/ThreadSafeWeakPtr.h>
+@@ -106,7 +110,11 @@ private:
+ 
+     WeakPtr<NetworkConnectionToWebProcess> m_connection;
+ 
++#if OS(WINDOWS)
++    std::unique_ptr<WebCore::RiceContextThread> m_runLoop; // LDS (win 0017): RiceUtilities.h
++#else
+     RefPtr<RunLoop> m_runLoop;
++#endif
+ 
+     void configureSockets();
+ 
+diff --git a/Source/cmake/GStreamerChecks.cmake b/Source/cmake/GStreamerChecks.cmake
+index d36e7190e..40d2ee16e 100644
+--- a/Source/cmake/GStreamerChecks.cmake
++++ b/Source/cmake/GStreamerChecks.cmake
+@@ -57,7 +57,8 @@ if (ENABLE_MEDIA_STREAM AND ENABLE_WEB_RTC)
+         SET_AND_EXPOSE_TO_BUILD(USE_LIBWEBRTC FALSE)
+         # OpenSSL is required for SFrame encryption support.
+         find_package(OpenSSL)
+-        if (NOT OPENSSL_FOUND OR OPENSSL_VERSION VERSION_LESS "3.0.0")
++        # LDS (win 0017): the Windows port's LibreSSL (vcpkg; OpenSSL 1.x's API) does: GStreamerWebRTCUtils.cpp has its keys
++        if (NOT OPENSSL_FOUND OR (OPENSSL_VERSION VERSION_LESS "3.0.0" AND NOT WIN32))
+             message(FATAL_ERROR "OpenSSL 3 is needed for ENABLE_WEB_RTC.")
+         endif ()
+ 

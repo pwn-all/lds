@@ -1,0 +1,3015 @@
+Subject: [PATCH] LDS: webgpu dawn
+
+LDS-Features: webgpu_caps
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUAdapterImpl.cpp
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUAdapterImpl.cpp
+@@ -30,12 +30,465 @@
+ 
+ #include "WebGPUConvertToBackingContext.h"
+ #include "WebGPUDeviceImpl.h"
++#if USE(DAWN)
++#include "WebGPUInternalError.h"
++#include "WebGPUOutOfMemoryError.h"
++#include "WebGPUValidationError.h"
++#include <bit>
++#include <cstdlib>
++#include <wtf/text/StringToIntegerConversion.h>
++#else
+ #include <WebGPU/WebGPUExt.h>
+ #include <wtf/BlockPtr.h>
++#endif
+ #include <wtf/TZoneMallocInlines.h>
+ 
+ namespace WebCore::WebGPU {
+ 
++#if USE(DAWN)
++// LDS (0068): the adapter on Dawn. What a page learns of it is the device's, never this host's (Dawn's CPU
++// adapter, the prefix's SwiftShader): its name LDS_WEBGPU_ADAPTER (GPUAdapterInfo reports the first word, as Safari of its Metal
++// device's: "Apple M2" is "apple"; unset: "Apple GPU", WebKit's own generic GPU, patch 0005), its features and limits
++// lowered to the device's by LDS_WEBGPU_FEATURES and LDS_WEBGPU_LIMITS (the WebKit side of LDS Chromium's
++// --lds-webgpu-caps, patch 0028), no fallback adapter (Safari's Metal adapter is none).
++struct LDSLimit {
++    ASCIILiteral name;
++    uint64_t defaultValue; // https://gpuweb.github.io/gpuweb/#limit-default
++    bool isAlignment;
++    uint64_t (*get)(const WGPULimits&);
++    void (*set)(WGPULimits&, uint64_t);
++};
++#define LDS_LIMIT(name, defaultValue, isAlignment) { #name ""_s, defaultValue, isAlignment, \
++    [](const WGPULimits& limits) -> uint64_t { return limits.name; }, \
++    [](WGPULimits& limits, uint64_t value) { limits.name = static_cast<decltype(limits.name)>(value); } }
++static constexpr LDSLimit ldsLimitTable[] = {
++    LDS_LIMIT(maxTextureDimension1D, 8192, false),
++    LDS_LIMIT(maxTextureDimension2D, 8192, false),
++    LDS_LIMIT(maxTextureDimension3D, 2048, false),
++    LDS_LIMIT(maxTextureArrayLayers, 256, false),
++    LDS_LIMIT(maxBindGroups, 4, false),
++    LDS_LIMIT(maxBindGroupsPlusVertexBuffers, 24, false),
++    LDS_LIMIT(maxBindingsPerBindGroup, 1000, false),
++    LDS_LIMIT(maxDynamicUniformBuffersPerPipelineLayout, 8, false),
++    LDS_LIMIT(maxDynamicStorageBuffersPerPipelineLayout, 4, false),
++    LDS_LIMIT(maxSampledTexturesPerShaderStage, 16, false),
++    LDS_LIMIT(maxSamplersPerShaderStage, 16, false),
++    LDS_LIMIT(maxStorageBuffersPerShaderStage, 8, false),
++    LDS_LIMIT(maxStorageTexturesPerShaderStage, 4, false),
++    LDS_LIMIT(maxUniformBuffersPerShaderStage, 12, false),
++    LDS_LIMIT(maxUniformBufferBindingSize, 65536, false),
++    LDS_LIMIT(maxStorageBufferBindingSize, 134217728, false),
++    LDS_LIMIT(minUniformBufferOffsetAlignment, 256, true),
++    LDS_LIMIT(minStorageBufferOffsetAlignment, 256, true),
++    LDS_LIMIT(maxVertexBuffers, 8, false),
++    LDS_LIMIT(maxBufferSize, 268435456, false),
++    LDS_LIMIT(maxVertexAttributes, 16, false),
++    LDS_LIMIT(maxVertexBufferArrayStride, 2048, false),
++    LDS_LIMIT(maxInterStageShaderVariables, 16, false),
++    LDS_LIMIT(maxColorAttachments, 8, false),
++    LDS_LIMIT(maxColorAttachmentBytesPerSample, 32, false),
++    LDS_LIMIT(maxComputeWorkgroupStorageSize, 16384, false),
++    LDS_LIMIT(maxComputeInvocationsPerWorkgroup, 256, false),
++    LDS_LIMIT(maxComputeWorkgroupSizeX, 256, false),
++    LDS_LIMIT(maxComputeWorkgroupSizeY, 256, false),
++    LDS_LIMIT(maxComputeWorkgroupSizeZ, 64, false),
++    LDS_LIMIT(maxComputeWorkgroupsPerDimension, 65535, false),
++};
++#undef LDS_LIMIT
++
++static const char* ldsEnvironment(const char* name)
++{
++    const char* value = getenv(name);
++    return value && *value ? value : nullptr;
++}
++
++static String adapterName(WGPUAdapter)
++{
++    if (auto* name = ldsEnvironment("LDS_WEBGPU_ADAPTER"))
++        return String::fromUTF8(name);
++    return "Apple GPU"_s;
++}
++
++static Vector<String> ownFeatureNames(WGPUAdapter adapter, ConvertToBackingContext& convertToBackingContext)
++{
++    WGPUSupportedFeatures supported = WGPU_SUPPORTED_FEATURES_INIT;
++    wgpuAdapterGetFeatures(adapter, &supported);
++    Vector<String> result;
++    for (size_t i = 0; i < supported.featureCount; ++i) {
++        if (auto name = convertToBackingContext.featureName(supported.features[i]); !name.isNull())
++            result.append(WTF::move(name));
++    }
++    wgpuSupportedFeaturesFreeMembers(supported);
++    return result;
++}
++
++// LDS_WEBGPU_FEATURES ("float32-filterable,shader-f16,..."): only these of the adapter's features, in this order (the
++// device's); requestDevice refuses the others with a TypeError (GPUAdapter), as any feature an adapter lacks
++static Ref<SupportedFeatures> supportedFeatures(WGPUAdapter adapter, ConvertToBackingContext& convertToBackingContext)
++{
++    auto own = ownFeatureNames(adapter, convertToBackingContext);
++    auto* allowed = ldsEnvironment("LDS_WEBGPU_FEATURES");
++    if (!allowed)
++        return SupportedFeatures::create(WTF::move(own));
++    Vector<String> offered;
++    for (auto name : StringView::fromLatin1(allowed).split(',')) {
++        for (auto& feature : own) {
++            if (name == StringView(feature) && !offered.contains(feature))
++                offered.append(feature);
++        }
++    }
++    return SupportedFeatures::create(WTF::move(offered));
++}
++
++// LDS_WEBGPU_LIMITS ("maxTextureDimension2D=8192,maxBufferSize=268435456,..."): a maximum lowered to min(own, value),
++// an alignment raised to max(own, value); a value worse than WebGPU's default, an alignment that is no power of two,
++// an unknown name or a malformed number is ignored. requestDevice refuses a required limit better than these.
++static void lowerLimits(WGPULimits& limits)
++{
++    auto* list = ldsEnvironment("LDS_WEBGPU_LIMITS");
++    if (!list)
++        return;
++    for (auto item : StringView::fromLatin1(list).split(',')) {
++        size_t equals = item.find('=');
++        if (equals == notFound)
++            continue;
++        auto value = parseInteger<uint64_t>(item.substring(equals + 1), 10, WTF::ParseIntegerWhitespacePolicy::Disallow);
++        if (!value)
++            continue;
++        for (auto& limit : ldsLimitTable) {
++            if (item.left(equals) != StringView(limit.name))
++                continue;
++            uint64_t own = limit.get(limits);
++            if (limit.isAlignment && *value <= limit.defaultValue && std::has_single_bit(*value))
++                limit.set(limits, std::max(own, *value));
++            else if (!limit.isAlignment && *value >= limit.defaultValue)
++                limit.set(limits, std::min(own, *value));
++        }
++    }
++}
++
++static Ref<SupportedLimits> supportedLimits(const WGPULimits& limits)
++{
++    // https://www.w3.org/TR/webgpu/#devices: the storage limits of the vertex and fragment stages are the per-stage
++    // ones (Dawn reports them only for compatibility mode)
++    return SupportedLimits::create(
++        limits.maxTextureDimension1D,
++        limits.maxTextureDimension2D,
++        limits.maxTextureDimension3D,
++        limits.maxTextureArrayLayers,
++        limits.maxBindGroups,
++        limits.maxBindGroupsPlusVertexBuffers,
++        limits.maxBindingsPerBindGroup,
++        limits.maxDynamicUniformBuffersPerPipelineLayout,
++        limits.maxDynamicStorageBuffersPerPipelineLayout,
++        limits.maxSampledTexturesPerShaderStage,
++        limits.maxSamplersPerShaderStage,
++        limits.maxStorageBuffersPerShaderStage,
++        limits.maxStorageTexturesPerShaderStage,
++        limits.maxUniformBuffersPerShaderStage,
++        limits.maxUniformBufferBindingSize,
++        limits.maxStorageBufferBindingSize,
++        limits.minUniformBufferOffsetAlignment,
++        limits.minStorageBufferOffsetAlignment,
++        limits.maxVertexBuffers,
++        limits.maxBufferSize,
++        limits.maxVertexAttributes,
++        limits.maxVertexBufferArrayStride,
++        limits.maxInterStageShaderVariables,
++        limits.maxColorAttachments,
++        limits.maxColorAttachmentBytesPerSample,
++        limits.maxComputeWorkgroupStorageSize,
++        limits.maxComputeInvocationsPerWorkgroup,
++        limits.maxComputeWorkgroupSizeX,
++        limits.maxComputeWorkgroupSizeY,
++        limits.maxComputeWorkgroupSizeZ,
++        limits.maxComputeWorkgroupsPerDimension,
++        limits.maxStorageBuffersPerShaderStage,
++        limits.maxStorageTexturesPerShaderStage,
++        limits.maxStorageBuffersPerShaderStage,
++        limits.maxStorageTexturesPerShaderStage);
++}
++
++static Ref<SupportedLimits> supportedLimits(WGPUAdapter adapter)
++{
++    WGPULimits limits = WGPU_LIMITS_INIT;
++    auto status = wgpuAdapterGetLimits(adapter, &limits);
++    ASSERT_UNUSED(status, status == WGPUStatus_Success);
++    lowerLimits(limits);
++    return supportedLimits(limits);
++}
++
++static uint32_t subgroupSize(WGPUAdapter adapter, bool max)
++{
++    WGPUAdapterInfo info = WGPU_ADAPTER_INFO_INIT;
++    if (wgpuAdapterGetInfo(adapter, &info) != WGPUStatus_Success)
++        return 0;
++    uint32_t result = max ? info.subgroupMaxSize : info.subgroupMinSize;
++    wgpuAdapterInfoFreeMembers(info);
++    return result;
++}
++
++WTF_MAKE_TZONE_ALLOCATED_IMPL(AdapterImpl);
++
++AdapterImpl::AdapterImpl(WebGPUPtr<WGPUAdapter>&& adapter, ConvertToBackingContext& convertToBackingContext)
++    : Adapter(adapterName(adapter.get()), supportedFeatures(adapter.get(), convertToBackingContext), supportedLimits(adapter.get()), false, subgroupSize(adapter.get(), false), subgroupSize(adapter.get(), true))
++    , m_backing(WTF::move(adapter))
++    , m_convertToBackingContext(convertToBackingContext)
++{
++}
++
++AdapterImpl::~AdapterImpl() = default;
++
++static WGPULimits webGPUDefaultLimits()
++{
++    WGPULimits limits = WGPU_LIMITS_INIT;
++    for (auto& limit : ldsLimitTable)
++        limit.set(limits, limit.defaultValue);
++    return limits;
++}
++
++static bool NODELETE setMaxIntegerValue(uint32_t& limitValue, uint64_t i)
++{
++    CheckedUint32 narrowed = i;
++    if (narrowed.hasOverflowed())
++        return false;
++    if (uint32_t narrowedValue = narrowed.value(); narrowedValue > limitValue)
++        limitValue = narrowedValue;
++    return true;
++}
++
++static bool NODELETE setMaxIntegerValue(uint64_t& limitValue, uint64_t i)
++{
++    if (i > limitValue)
++        limitValue = i;
++    return true;
++}
++
++static bool NODELETE setAlignmentIntegerValue(uint32_t& limitValue, uint64_t i, uint32_t supportedAlignment)
++{
++    CheckedUint32 narrowed = i;
++    if (narrowed.hasOverflowed())
++        return false;
++    uint32_t narrowedValue = narrowed.value();
++    if (narrowedValue < supportedAlignment || (narrowedValue % supportedAlignment))
++        return false;
++    if (narrowedValue < limitValue)
++        limitValue = narrowedValue;
++    return true;
++}
++
++static std::optional<Error> dawnError(WGPUErrorType type, const String& message)
++{
++    switch (type) {
++    case WGPUErrorType_Validation:
++        return { { ValidationError::create(message) } };
++    case WGPUErrorType_OutOfMemory:
++        return { { OutOfMemoryError::create() } };
++    case WGPUErrorType_Internal:
++        return { { InternalError::create(message) } };
++    default:
++        return std::nullopt;
++    }
++}
++
++void DawnDeviceEvents::uncapturedError(WGPUErrorType type, String&& message)
++{
++    m_errors.append({ type, WTF::move(message) });
++    if (m_errorHandler)
++        whenUncapturedError(std::exchange(m_errorHandler, { }));
++}
++
++void DawnDeviceEvents::whenUncapturedError(CompletionHandler<void(bool, std::optional<Error>&&)>&& handler)
++{
++    if (m_errors.isEmpty()) {
++        m_errorHandler = WTF::move(handler);
++        return;
++    }
++    auto [type, message] = m_errors.takeFirst();
++    handler(type != WGPUErrorType_NoError, dawnError(type, message));
++}
++
++void DawnDeviceEvents::lost(WGPUDeviceLostReason reason)
++{
++    m_lostReason = reason == WGPUDeviceLostReason_Destroyed ? DeviceLostReason::Destroyed : DeviceLostReason::Unknown;
++    if (m_lostHandler)
++        std::exchange(m_lostHandler, { })(*m_lostReason);
++}
++
++void DawnDeviceEvents::whenLost(CompletionHandler<void(DeviceLostReason)>&& handler)
++{
++    if (m_lostReason)
++        handler(*m_lostReason);
++    else
++        m_lostHandler = WTF::move(handler);
++}
++
++String dawnString(WGPUStringView string)
++{
++    if (!string.data)
++        return emptyString();
++    size_t length = string.length == WGPU_STRLEN ? strlen(string.data) : string.length;
++    return String::fromUTF8(unsafeMakeSpan(string.data, length));
++}
++
++void AdapterImpl::requestDevice(const DeviceDescriptor& descriptor, CompletionHandler<void(RefPtr<Device>&&)>&& callback)
++{
++    auto label = descriptor.label.utf8();
++    Ref convertToBackingContext = m_convertToBackingContext;
++
++    Vector<WGPUFeatureName> features;
++    for (auto featureName : descriptor.requiredFeatures) {
++        auto feature = convertToBackingContext->convertToBacking(featureName);
++        if (feature == WGPUFeatureName_Force32) {
++            callback(nullptr);
++            return;
++        }
++        if (!features.contains(feature))
++            features.append(feature);
++    }
++    auto addImplied = [&](WGPUFeatureName requested, WGPUFeatureName implied) {
++        if (features.contains(requested) && !features.contains(implied) && wgpuAdapterHasFeature(m_backing.get(), implied))
++            features.append(implied);
++    };
++    addImplied(WGPUFeatureName_TextureFormatsTier2, WGPUFeatureName_TextureFormatsTier1);
++    addImplied(WGPUFeatureName_TextureFormatsTier1, WGPUFeatureName_RG11B10UfloatRenderable);
++    if (!features.contains(WGPUFeatureName_CoreFeaturesAndLimits) && wgpuAdapterHasFeature(m_backing.get(), WGPUFeatureName_CoreFeaturesAndLimits))
++        features.append(WGPUFeatureName_CoreFeaturesAndLimits);
++
++    auto limits = webGPUDefaultLimits();
++    auto& supportedLimits = this->limits();
++    for (const auto& pair : descriptor.requiredLimits) {
++#define SET_MAX_VALUE(LIMIT) \
++        else if (pair.key == #LIMIT ""_s) { \
++            if (pair.value > supportedLimits.LIMIT() || !setMaxIntegerValue(limits.LIMIT, pair.value)) { \
++                callback(nullptr); \
++                return; \
++            } \
++        }
++#define SET_ALIGNMENT_VALUE(LIMIT) \
++        else if (pair.key == #LIMIT ""_s) { \
++            if (!setAlignmentIntegerValue(limits.LIMIT, pair.value, supportedLimits.LIMIT())) { \
++                callback(nullptr); \
++                return; \
++            } \
++        }
++#define CHECK_PER_STAGE_VALUE(LIMIT) \
++        else if (pair.key == #LIMIT ""_s) { \
++            if (pair.value > supportedLimits.LIMIT()) { \
++                callback(nullptr); \
++                return; \
++            } \
++        }
++        if (false) { }
++        SET_MAX_VALUE(maxTextureDimension1D)
++        SET_MAX_VALUE(maxTextureDimension2D)
++        SET_MAX_VALUE(maxTextureDimension3D)
++        SET_MAX_VALUE(maxTextureArrayLayers)
++        SET_MAX_VALUE(maxBindGroups)
++        SET_MAX_VALUE(maxBindGroupsPlusVertexBuffers)
++        SET_MAX_VALUE(maxBindingsPerBindGroup)
++        SET_MAX_VALUE(maxDynamicUniformBuffersPerPipelineLayout)
++        SET_MAX_VALUE(maxDynamicStorageBuffersPerPipelineLayout)
++        SET_MAX_VALUE(maxSampledTexturesPerShaderStage)
++        SET_MAX_VALUE(maxSamplersPerShaderStage)
++        SET_MAX_VALUE(maxStorageBuffersPerShaderStage)
++        SET_MAX_VALUE(maxStorageTexturesPerShaderStage)
++        SET_MAX_VALUE(maxUniformBuffersPerShaderStage)
++        SET_MAX_VALUE(maxUniformBufferBindingSize)
++        SET_MAX_VALUE(maxStorageBufferBindingSize)
++        SET_ALIGNMENT_VALUE(minUniformBufferOffsetAlignment)
++        SET_ALIGNMENT_VALUE(minStorageBufferOffsetAlignment)
++        SET_MAX_VALUE(maxVertexBuffers)
++        SET_MAX_VALUE(maxBufferSize)
++        SET_MAX_VALUE(maxVertexAttributes)
++        SET_MAX_VALUE(maxVertexBufferArrayStride)
++        SET_MAX_VALUE(maxInterStageShaderVariables)
++        SET_MAX_VALUE(maxColorAttachments)
++        SET_MAX_VALUE(maxColorAttachmentBytesPerSample)
++        SET_MAX_VALUE(maxComputeWorkgroupStorageSize)
++        SET_MAX_VALUE(maxComputeInvocationsPerWorkgroup)
++        SET_MAX_VALUE(maxComputeWorkgroupSizeX)
++        SET_MAX_VALUE(maxComputeWorkgroupSizeY)
++        SET_MAX_VALUE(maxComputeWorkgroupSizeZ)
++        SET_MAX_VALUE(maxComputeWorkgroupsPerDimension)
++        CHECK_PER_STAGE_VALUE(maxStorageBuffersInFragmentStage)
++        CHECK_PER_STAGE_VALUE(maxStorageTexturesInFragmentStage)
++        CHECK_PER_STAGE_VALUE(maxStorageBuffersInVertexStage)
++        CHECK_PER_STAGE_VALUE(maxStorageTexturesInVertexStage)
++        else {
++            callback(nullptr);
++            return;
++        }
++#undef CHECK_PER_STAGE_VALUE
++#undef SET_ALIGNMENT_VALUE
++#undef SET_MAX_VALUE
++    }
++
++    // shortcut: Dawn's reference to the events is never released (it may report an uncaptured error after the device
++    // is gone): a few bytes per device a page creates
++    Ref events = DawnDeviceEvents::create();
++    auto* eventsForDawn = &events.copyRef().leakRef();
++    WGPUDeviceDescriptor backingDescriptor = WGPU_DEVICE_DESCRIPTOR_INIT;
++    backingDescriptor.label = { label.data(), label.length() };
++    backingDescriptor.requiredFeatureCount = features.size();
++    backingDescriptor.requiredFeatures = features.size() ? features.span().data() : nullptr;
++    backingDescriptor.requiredLimits = &limits;
++    backingDescriptor.defaultQueue.label = wgpuStringView("queue");
++    backingDescriptor.deviceLostCallbackInfo = {
++        .nextInChain = nullptr,
++        .mode = WGPUCallbackMode_AllowProcessEvents,
++        .callback = [](const WGPUDevice*, WGPUDeviceLostReason reason, WGPUStringView, void* userdata, void*) {
++            static_cast<DawnDeviceEvents*>(userdata)->lost(reason);
++        },
++        .userdata1 = eventsForDawn,
++        .userdata2 = nullptr,
++    };
++    backingDescriptor.uncapturedErrorCallbackInfo = {
++        .nextInChain = nullptr,
++        .callback = [](const WGPUDevice*, WGPUErrorType type, WGPUStringView message, void* userdata, void*) {
++            static_cast<DawnDeviceEvents*>(userdata)->uncapturedError(type, dawnString(message));
++        },
++        .userdata1 = eventsForDawn,
++        .userdata2 = nullptr,
++    };
++
++    Vector<String> requestedFeatureNames;
++    for (auto feature : features) {
++        if (auto name = convertToBackingContext->featureName(feature); !name.isNull())
++            requestedFeatureNames.append(WTF::move(name));
++    }
++    auto requestedFeatures = SupportedFeatures::create(WTF::move(requestedFeatureNames));
++    auto requestedLimits = WebGPU::supportedLimits(limits);
++
++    using Handler = Function<void(WGPURequestDeviceStatus, WGPUDevice)>;
++    auto* handler = new Handler([convertToBackingContext, callback = WTF::move(callback), requestedLimits = WTF::move(requestedLimits), requestedFeatures = WTF::move(requestedFeatures), events = WTF::move(events)](WGPURequestDeviceStatus status, WGPUDevice device) mutable {
++        convertToBackingContext->dawnDidCall();
++        if (status != WGPURequestDeviceStatus_Success || !device) {
++            callback(nullptr);
++            return;
++        }
++        callback(DeviceImpl::create(adoptWebGPU(device), WTF::move(requestedFeatures), WTF::move(requestedLimits), convertToBackingContext, WTF::move(events)));
++    });
++    WGPURequestDeviceCallbackInfo callbackInfo {
++        .nextInChain = nullptr,
++        .mode = WGPUCallbackMode_AllowProcessEvents,
++        .callback = [](WGPURequestDeviceStatus status, WGPUDevice device, WGPUStringView, void* userdata, void*) {
++            std::unique_ptr<Handler> handler { static_cast<Handler*>(userdata) };
++            (*handler)(status, device);
++        },
++        .userdata1 = handler,
++        .userdata2 = nullptr,
++    };
++    convertToBackingContext->dawnWillCall();
++    wgpuAdapterRequestDevice(m_backing.get(), &backingDescriptor, callbackInfo);
++}
++
++bool AdapterImpl::xrCompatible()
++{
++    return false;
++}
++#else
++
+ static String adapterName(WGPUAdapter adapter)
+ {
+     WGPUAdapterProperties properties;
+@@ -336,6 +789,7 @@
+ {
+     return wgpuAdapterXRCompatible(m_backing.get());
+ }
++#endif
+ 
+ } // namespace WebCore::WebGPU
+ 
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUAdapterImpl.h
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUAdapterImpl.h
+@@ -29,7 +29,9 @@
+ 
+ #include "WebGPUAdapter.h"
+ #include "WebGPUPtr.h"
++#if !USE(DAWN)
+ #include <WebGPU/WebGPU.h>
++#endif
+ #include <wtf/Deque.h>
+ #include <wtf/TZoneMalloc.h>
+ 
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUBindGroupImpl.cpp
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUBindGroupImpl.cpp
+@@ -30,7 +30,9 @@
+ 
+ #include "WebGPUConvertToBackingContext.h"
+ #include "WebGPUExternalTextureImpl.h"
++#if !USE(DAWN)
+ #include <WebGPU/WebGPUExt.h>
++#endif
+ #include <wtf/TZoneMallocInlines.h>
+ 
+ namespace WebCore::WebGPU {
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUBindGroupImpl.h
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUBindGroupImpl.h
+@@ -30,7 +30,9 @@
+ #include "WebGPUBindGroup.h"
+ #include "WebGPUExternalTexture.h"
+ #include "WebGPUPtr.h"
++#if !USE(DAWN)
+ #include <WebGPU/WebGPU.h>
++#endif
+ #include <wtf/TZoneMalloc.h>
+ 
+ namespace WebCore::WebGPU {
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUBindGroupLayoutImpl.cpp
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUBindGroupLayoutImpl.cpp
+@@ -29,7 +29,9 @@
+ #if HAVE(WEBGPU_IMPLEMENTATION)
+ 
+ #include "WebGPUConvertToBackingContext.h"
++#if !USE(DAWN)
+ #include <WebGPU/WebGPUExt.h>
++#endif
+ #include <wtf/TZoneMallocInlines.h>
+ 
+ namespace WebCore::WebGPU {
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUBindGroupLayoutImpl.h
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUBindGroupLayoutImpl.h
+@@ -29,7 +29,9 @@
+ 
+ #include "WebGPUBindGroupLayout.h"
+ #include "WebGPUPtr.h"
++#if !USE(DAWN)
+ #include <WebGPU/WebGPU.h>
++#endif
+ #include <wtf/TZoneMalloc.h>
+ 
+ namespace WebCore::WebGPU {
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUBufferImpl.cpp
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUBufferImpl.cpp
+@@ -29,8 +29,10 @@
+ #if HAVE(WEBGPU_IMPLEMENTATION)
+ 
+ #include "WebGPUConvertToBackingContext.h"
++#if !USE(DAWN)
+ #include <WebGPU/WebGPUExt.h>
+ #include <wtf/BlockPtr.h>
++#endif
+ #include <wtf/TZoneMallocInlines.h>
+ 
+ namespace WebCore::WebGPU {
+@@ -45,6 +47,81 @@
+ 
+ BufferImpl::~BufferImpl() = default;
+ 
++#if USE(DAWN)
++// LDS (0068): buffers on Dawn. A mapped range is Dawn's while the buffer is mapped: getMappedRange gives it to the DOM
++// (which copies it into its ArrayBuffer) and copyFrom writes the ArrayBuffer back before the unmap.
++static Size64 getMappedSize(WGPUBuffer buffer, std::optional<Size64> size, Size64 offset)
++{
++    if (size.has_value())
++        return size.value();
++    auto bufferSize = wgpuBufferGetSize(buffer);
++    return bufferSize > offset ? (bufferSize - offset) : 0;
++}
++
++void BufferImpl::mapAsync(MapModeFlags mapModeFlags, Size64 offset, std::optional<Size64> size, CompletionHandler<void(bool)>&& callback)
++{
++    Ref convertToBackingContext = m_convertToBackingContext;
++    auto backingMapModeFlags = convertToBackingContext->convertMapModeFlagsToBacking(mapModeFlags);
++    auto usedSize = getMappedSize(m_backing.get(), size, offset);
++    using Handler = Function<void(WGPUMapAsyncStatus)>;
++    auto* handler = new Handler([convertToBackingContext, callback = WTF::move(callback)](WGPUMapAsyncStatus status) mutable {
++        convertToBackingContext->dawnDidCall();
++        callback(status == WGPUMapAsyncStatus_Success);
++    });
++    WGPUBufferMapCallbackInfo callbackInfo {
++        .nextInChain = nullptr,
++        .mode = WGPUCallbackMode_AllowProcessEvents,
++        .callback = [](WGPUMapAsyncStatus status, WGPUStringView, void* userdata, void*) {
++            std::unique_ptr<Handler> handler { static_cast<Handler*>(userdata) };
++            (*handler)(status);
++        },
++        .userdata1 = handler,
++        .userdata2 = nullptr,
++    };
++    convertToBackingContext->dawnWillCall();
++    wgpuBufferMapAsync(m_backing.get(), backingMapModeFlags, static_cast<size_t>(offset), static_cast<size_t>(usedSize), callbackInfo);
++}
++
++void BufferImpl::getMappedRange(Size64 offset, std::optional<Size64> size, NOESCAPE const Function<void(std::span<uint8_t>)>& callback)
++{
++    auto usedSize = static_cast<size_t>(getMappedSize(m_backing.get(), size, offset));
++    auto* data = static_cast<const uint8_t*>(wgpuBufferGetConstMappedRange(m_backing.get(), static_cast<size_t>(offset), usedSize));
++    callback(data ? unsafeMakeSpan(const_cast<uint8_t*>(data), usedSize) : std::span<uint8_t> { });
++}
++
++std::span<uint8_t> BufferImpl::getBufferContents()
++{
++    return { };
++}
++
++void BufferImpl::copyFrom(std::span<const uint8_t> data, size_t offset)
++{
++    // a buffer mapped for writing (or at creation); a read mapping has no writable range and keeps its contents
++    if (auto* destination = static_cast<uint8_t*>(wgpuBufferGetMappedRange(m_backing.get(), offset, data.size())))
++        memcpySpan(unsafeMakeSpan(destination, data.size()), data);
++}
++
++void BufferImpl::unmap()
++{
++    wgpuBufferUnmap(m_backing.get());
++}
++
++void BufferImpl::destroy()
++{
++    wgpuBufferDestroy(m_backing.get());
++}
++
++void BufferImpl::generateAValidationError()
++{
++    // shortcut: the buffer does not know its device here (wgpuDeviceInjectError); its mappedAtCreation of a size over
++    // the limit is refused by the DOM as before, without the device's validation error
++}
++
++void BufferImpl::setLabelInternal(const String& label)
++{
++    wgpuBufferSetLabel(m_backing.get(), label.utf8().data());
++}
++#else
+ static Size64 getMappedSize(WGPUBuffer buffer, std::optional<Size64> size, Size64 offset)
+ {
+     if (size.has_value())
+@@ -120,6 +197,7 @@
+ {
+     wgpuBufferSetLabel(m_backing.get(), label.utf8().data());
+ }
++#endif
+ 
+ } // namespace WebCore::WebGPU
+ 
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUBufferImpl.h
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUBufferImpl.h
+@@ -29,7 +29,9 @@
+ 
+ #include "WebGPUBuffer.h"
+ #include "WebGPUPtr.h"
++#if !USE(DAWN)
+ #include <WebGPU/WebGPU.h>
++#endif
+ #include <wtf/Deque.h>
+ #include <wtf/TZoneMalloc.h>
+ 
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUCommandBufferImpl.cpp
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUCommandBufferImpl.cpp
+@@ -29,7 +29,9 @@
+ #if HAVE(WEBGPU_IMPLEMENTATION)
+ 
+ #include "WebGPUConvertToBackingContext.h"
++#if !USE(DAWN)
+ #include <WebGPU/WebGPUExt.h>
++#endif
+ #include <wtf/TZoneMallocInlines.h>
+ 
+ namespace WebCore::WebGPU {
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUCommandBufferImpl.h
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUCommandBufferImpl.h
+@@ -29,7 +29,9 @@
+ 
+ #include "WebGPUCommandBuffer.h"
+ #include "WebGPUPtr.h"
++#if !USE(DAWN)
+ #include <WebGPU/WebGPU.h>
++#endif
+ #include <wtf/TZoneMalloc.h>
+ 
+ namespace WebCore::WebGPU {
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUCommandEncoderImpl.cpp
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUCommandEncoderImpl.cpp
+@@ -36,8 +36,11 @@
+ #include "WebGPURenderPassEncoderImpl.h"
+ #include "WebGPUTextureImpl.h"
+ #include "WebGPUTextureViewImpl.h"
++#if !USE(DAWN)
+ #include <WebGPU/WebGPUExt.h>
++#endif
+ #include <wtf/TZoneMalloc.h>
++#include <wtf/TZoneMallocInlines.h>
+ 
+ namespace WebCore::WebGPU {
+ 
+@@ -51,6 +54,90 @@
+ 
+ CommandEncoderImpl::~CommandEncoderImpl() = default;
+ 
++#if USE(DAWN)
++// LDS (0068): passes on Dawn's webgpu.h; an attachment given as a texture gets the texture's default view (Dawn
++// attaches views only), kept alive for the call
++static WGPUTextureView dawnAttachmentView(ConvertToBackingContext& convertToBackingContext, Texture* texture, TextureView* textureView, Vector<WebGPUPtr<WGPUTextureView>>& defaultViews)
++{
++    if (textureView)
++        return convertToBackingContext.convertToBacking(*textureView);
++    if (!texture)
++        return nullptr;
++    defaultViews.append(adoptWebGPU(wgpuTextureCreateView(convertToBackingContext.convertToBacking(*texture), nullptr)));
++    return defaultViews.last().get();
++}
++
++RefPtr<RenderPassEncoder> CommandEncoderImpl::beginRenderPass(const RenderPassDescriptor& descriptor)
++{
++    auto label = descriptor.label.utf8();
++    Ref convertToBackingContext = m_convertToBackingContext;
++    Vector<WebGPUPtr<WGPUTextureView>> defaultViews;
++    Vector<WGPURenderPassColorAttachment> colorAttachments;
++    for (const auto& colorAttachment : descriptor.colorAttachments) {
++        WGPURenderPassColorAttachment backing = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
++        if (colorAttachment) {
++            backing.view = dawnAttachmentView(convertToBackingContext, RefPtr { colorAttachment->texture() }.get(), RefPtr { colorAttachment->textureView() }.get(), defaultViews);
++            backing.depthSlice = colorAttachment->depthSlice.value_or(WGPU_DEPTH_SLICE_UNDEFINED);
++            backing.resolveTarget = dawnAttachmentView(convertToBackingContext, RefPtr { colorAttachment->resolveTexture() }.get(), RefPtr { colorAttachment->resolveTextureView() }.get(), defaultViews);
++            backing.loadOp = convertToBackingContext->convertToBacking(colorAttachment->loadOp);
++            backing.storeOp = convertToBackingContext->convertToBacking(colorAttachment->storeOp);
++            backing.clearValue = colorAttachment->clearValue ? convertToBackingContext->convertToBacking(*colorAttachment->clearValue) : WGPUColor { 0, 0, 0, 0 };
++        }
++        colorAttachments.append(backing);
++    }
++
++    std::optional<WGPURenderPassDepthStencilAttachment> depthStencilAttachment;
++    if (auto& attachment = descriptor.depthStencilAttachment) {
++        depthStencilAttachment = WGPURenderPassDepthStencilAttachment {
++            .nextInChain = nullptr,
++            .view = dawnAttachmentView(convertToBackingContext, RefPtr { attachment->texture() }.get(), RefPtr { attachment->textureView() }.get(), defaultViews),
++            .depthLoadOp = attachment->depthLoadOp ? convertToBackingContext->convertToBacking(*attachment->depthLoadOp) : WGPULoadOp_Undefined,
++            .depthStoreOp = attachment->depthStoreOp ? convertToBackingContext->convertToBacking(*attachment->depthStoreOp) : WGPUStoreOp_Undefined,
++            .depthClearValue = attachment->depthClearValue,
++            .depthReadOnly = attachment->depthReadOnly,
++            .stencilLoadOp = attachment->stencilLoadOp ? convertToBackingContext->convertToBacking(*attachment->stencilLoadOp) : WGPULoadOp_Undefined,
++            .stencilStoreOp = attachment->stencilStoreOp ? convertToBackingContext->convertToBacking(*attachment->stencilStoreOp) : WGPUStoreOp_Undefined,
++            .stencilClearValue = attachment->stencilClearValue,
++            .stencilReadOnly = attachment->stencilReadOnly,
++        };
++    }
++
++    WGPUPassTimestampWrites timestampWrites {
++        .nextInChain = nullptr,
++        .querySet = descriptor.timestampWrites ? convertToBackingContext->convertToBacking(*protect(descriptor.timestampWrites->querySet)) : nullptr,
++        .beginningOfPassWriteIndex = descriptor.timestampWrites ? descriptor.timestampWrites->beginningOfPassWriteIndex : WGPU_QUERY_SET_INDEX_UNDEFINED,
++        .endOfPassWriteIndex = descriptor.timestampWrites ? descriptor.timestampWrites->endOfPassWriteIndex : WGPU_QUERY_SET_INDEX_UNDEFINED,
++    };
++    // maxDrawCount is a WebGPU hint Dawn takes as WGPURenderPassMaxDrawCount; its default needs none
++    WGPURenderPassDescriptor backingDescriptor {
++        .nextInChain = nullptr,
++        .label = { label.data(), label.length() },
++        .colorAttachmentCount = colorAttachments.size(),
++        .colorAttachments = colorAttachments.size() ? colorAttachments.span().data() : nullptr,
++        .depthStencilAttachment = depthStencilAttachment ? &depthStencilAttachment.value() : nullptr,
++        .occlusionQuerySet = descriptor.occlusionQuerySet ? convertToBackingContext->convertToBacking(*protect(descriptor.occlusionQuerySet)) : nullptr,
++        .timestampWrites = timestampWrites.querySet ? &timestampWrites : nullptr,
++    };
++    return RenderPassEncoderImpl::create(adoptWebGPU(wgpuCommandEncoderBeginRenderPass(m_backing.get(), &backingDescriptor)), convertToBackingContext);
++}
++
++RefPtr<ComputePassEncoder> CommandEncoderImpl::beginComputePass(const std::optional<ComputePassDescriptor>& descriptor)
++{
++    auto label = (descriptor ? descriptor->label : emptyString()).utf8();
++    WGPUPassTimestampWrites timestampWrites {
++        .nextInChain = nullptr,
++        .querySet = (descriptor && descriptor->timestampWrites && descriptor->timestampWrites->querySet) ? m_convertToBackingContext->convertToBacking(*protect(descriptor->timestampWrites->querySet)) : nullptr,
++        .beginningOfPassWriteIndex = (descriptor && descriptor->timestampWrites) ? descriptor->timestampWrites->beginningOfPassWriteIndex : WGPU_QUERY_SET_INDEX_UNDEFINED,
++        .endOfPassWriteIndex = (descriptor && descriptor->timestampWrites) ? descriptor->timestampWrites->endOfPassWriteIndex : WGPU_QUERY_SET_INDEX_UNDEFINED,
++    };
++    WGPUComputePassDescriptor backingDescriptor {
++        .nextInChain = nullptr,
++        .label = { label.data(), label.length() },
++        .timestampWrites = timestampWrites.querySet ? &timestampWrites : nullptr,
++    };
++    return ComputePassEncoderImpl::create(adoptWebGPU(wgpuCommandEncoderBeginComputePass(m_backing.get(), &backingDescriptor)), m_convertToBackingContext);
++}
++#else
+ RefPtr<RenderPassEncoder> CommandEncoderImpl::beginRenderPass(const RenderPassDescriptor& descriptor)
+ {
+     auto label = descriptor.label.utf8();
+@@ -141,6 +228,7 @@
+ 
+     return ComputePassEncoderImpl::create(adoptWebGPU(wgpuCommandEncoderBeginComputePass(m_backing.get(), &backingDescriptor)), m_convertToBackingContext);
+ }
++#endif
+ 
+ void CommandEncoderImpl::copyBufferToBuffer(
+     const Buffer& source,
+@@ -276,9 +364,17 @@
+ 
+ RefPtr<CommandBuffer> CommandEncoderImpl::finish(const CommandBufferDescriptor& descriptor)
+ {
++#if USE(DAWN)
++    auto label = descriptor.label.utf8();
++    WGPUCommandBufferDescriptor backingDescriptor {
++        .nextInChain = nullptr,
++        .label = { label.data(), label.length() },
++    };
++#else
+     WGPUCommandBufferDescriptor backingDescriptor {
+         .label = descriptor.label,
+     };
++#endif
+ 
+     return CommandBufferImpl::create(adoptWebGPU(wgpuCommandEncoderFinish(m_backing.get(), &backingDescriptor)), m_convertToBackingContext);
+ }
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUCommandEncoderImpl.h
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUCommandEncoderImpl.h
+@@ -29,7 +29,9 @@
+ 
+ #include "WebGPUCommandEncoder.h"
+ #include "WebGPUPtr.h"
++#if !USE(DAWN)
+ #include <WebGPU/WebGPU.h>
++#endif
+ #include <wtf/TZoneMalloc.h>
+ 
+ namespace WebCore::WebGPU {
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUCompositorIntegrationImpl.cpp
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUCompositorIntegrationImpl.cpp
+@@ -32,13 +32,22 @@
+ #include "WebGPUDevice.h"
+ #include "WebGPUQueue.h"
+ #include "WebGPUTextureFormat.h"
++#if PLATFORM(COCOA)
+ #include <CoreFoundation/CoreFoundation.h>
+ #include <WebCore/IOSurface.h>
++#endif
++#include <WebCore/ImageBuffer.h>
+ #include <WebCore/NativeImage.h>
++#if !USE(DAWN)
+ #include <WebGPU/WebGPUExt.h>
++#endif
++#if PLATFORM(COCOA)
+ #include <pal/spi/cg/CoreGraphicsSPI.h>
++#endif
+ #include <wtf/TZoneMallocInlines.h>
++#if PLATFORM(COCOA)
+ #include <wtf/spi/cocoa/IOSurfaceSPI.h>
++#endif
+ 
+ namespace WebCore::WebGPU {
+ 
+@@ -51,6 +60,48 @@
+ 
+ CompositorIntegrationImpl::~CompositorIntegrationImpl() = default;
+ 
++#if USE(DAWN)
++// LDS (0068): on Dawn the canvas's frames are the presentation context's textures, read back into the canvas's image
++// buffer (GPUCanvasContext.cpp): the page's work comes before the copy on the same queue
++void CompositorIntegrationImpl::prepareForDisplay(uint32_t frameIndex, CompletionHandler<void()>&& completionHandler)
++{
++    if (RefPtr presentationContext = m_presentationContext)
++        presentationContext->present(frameIndex);
++    completionHandler();
++}
++
++void CompositorIntegrationImpl::configureRenderBuffers(int width, int height, bool opaque)
++{
++    constexpr int max2DTextureSize = 16384;
++    m_width = std::max(1, std::min(max2DTextureSize, width));
++    m_height = std::max(1, std::min(max2DTextureSize, height));
++    if (RefPtr presentationContext = m_presentationContext) {
++        static_cast<PresentationContext*>(presentationContext.get())->unconfigure();
++        presentationContext->setSize(m_width, m_height);
++        presentationContext->setAlphaMode(opaque);
++    }
++}
++
++void CompositorIntegrationImpl::updateContentsHeadroom(float)
++{
++}
++
++void CompositorIntegrationImpl::withDisplayBufferAsNativeImage(uint32_t, Function<void(WebCore::NativeImage*)> completion)
++{
++    RefPtr presentationContext = m_presentationContext;
++    RefPtr buffer = presentationContext ? ImageBuffer::create(FloatSize(m_width, m_height), RenderingMode::Unaccelerated, RenderingPurpose::Canvas, 1, DestinationColorSpace::SRGB(), PixelFormat::BGRA8) : nullptr;
++    if (!buffer || !presentationContext->copyPresentedTexture(*buffer))
++        return completion(nullptr);
++    RefPtr image = buffer->copyNativeImage();
++    completion(image.get());
++}
++
++void CompositorIntegrationImpl::paintCompositedResultsToCanvas(WebCore::ImageBuffer& buffer, uint32_t)
++{
++    if (RefPtr presentationContext = m_presentationContext)
++        presentationContext->copyPresentedTexture(buffer);
++}
++#else
+ void CompositorIntegrationImpl::prepareForDisplay(uint32_t frameIndex, CompletionHandler<void()>&& completionHandler)
+ {
+     if (RefPtr presentationContext = m_presentationContext)
+@@ -150,6 +201,7 @@
+ {
+     ASSERT_NOT_REACHED();
+ }
++#endif
+ 
+ } // namespace WebCore::WebGPU
+ 
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUCompositorIntegrationImpl.h
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUCompositorIntegrationImpl.h
+@@ -30,8 +30,12 @@
+ #include "WebGPUCompositorIntegration.h"
+ 
+ #include "WebGPUPresentationContextImpl.h"
+-#include <WebCore/IOSurface.h>
++#if !USE(DAWN)
+ #include <WebGPU/WebGPU.h>
++#endif
++#if PLATFORM(COCOA)
++#include <WebCore/IOSurface.h>
++#endif
+ #include <wtf/CompletionHandler.h>
+ #include <wtf/Function.h>
+ #include <wtf/TZoneMalloc.h>
+@@ -40,8 +44,10 @@
+ #if PLATFORM(COCOA)
+ #include <wtf/MachSendRight.h>
+ #include <wtf/RetainPtr.h>
++#if PLATFORM(COCOA)
+ #include <wtf/spi/cocoa/IOSurfaceSPI.h>
+ #endif
++#endif
+ 
+ namespace WebCore {
+ class Device;
+@@ -68,6 +74,7 @@
+         m_presentationContext = presentationContext;
+     }
+ 
++#if PLATFORM(COCOA)
+     void registerCallbacks(WTF::Function<void(CFArrayRef)>&& renderBuffersWereRecreatedCallback, WTF::Function<void(CompletionHandler<void()>&&)>&& onSubmittedWorkScheduledCallback)
+     {
+         ASSERT(!m_renderBuffersWereRecreatedCallback);
+@@ -75,6 +82,11 @@
+         ASSERT(!m_onSubmittedWorkScheduledCallback);
+         m_onSubmittedWorkScheduledCallback = WTF::move(onSubmittedWorkScheduledCallback);
+     }
++#endif
++#if USE(DAWN)
++    // LDS (0068): the canvas's size and alpha mode, which Cocoa gives with its IOSurfaces (recreateRenderBuffers)
++    void configureRenderBuffers(int width, int height, bool opaque);
++#endif
+ 
+     void withDisplayBufferAsNativeImage(uint32_t bufferIndex, Function<void(WebCore::NativeImage*)>) final;
+     void NODELETE paintCompositedResultsToCanvas(WebCore::ImageBuffer&, uint32_t) final;
+@@ -105,6 +117,10 @@
+     WTF::Function<void(CompletionHandler<void()>&&)> m_onSubmittedWorkScheduledCallback;
+ 
+     RefPtr<PresentationContextImpl> m_presentationContext;
++#if USE(DAWN)
++    int m_width { 1 };
++    int m_height { 1 };
++#endif
+     const Ref<ConvertToBackingContext> m_convertToBackingContext;
+     WeakPtr<Device> m_device;
+ };
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUComputePassEncoderImpl.cpp
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUComputePassEncoderImpl.cpp
+@@ -33,7 +33,9 @@
+ #include "WebGPUComputePipelineImpl.h"
+ #include "WebGPUConvertToBackingContext.h"
+ #include "WebGPUQuerySetImpl.h"
++#if !USE(DAWN)
+ #include <WebGPU/WebGPUExt.h>
++#endif
+ #include <wtf/TZoneMallocInlines.h>
+ 
+ namespace WebCore::WebGPU {
+@@ -74,10 +76,19 @@
+     wgpuComputePassEncoderSetBindGroup(m_backing.get(), index, bindGroup ? m_convertToBackingContext->convertToBacking(*bindGroup) : nullptr, WTF::move(offsets));
+ }
+ 
++#if USE(DAWN)
++// LDS (0068): a Uint32Array's offsets (Cocoa's GPU process took them; here Dawn does)
++void ComputePassEncoderImpl::setBindGroup(Index32 index, const BindGroup* bindGroup, std::span<const uint32_t> offsets, Size64 start, Size32 length)
++{
++    auto used = offsets.subspan(start, length);
++    wgpuComputePassEncoderSetBindGroup(m_backing.get(), index, bindGroup ? m_convertToBackingContext->convertToBacking(*bindGroup) : nullptr, used.size(), used.data());
++}
++#else
+ void ComputePassEncoderImpl::setBindGroup(Index32, const BindGroup*, std::span<const uint32_t>, Size64, Size32)
+ {
+     RELEASE_ASSERT_NOT_REACHED();
+ }
++#endif
+ 
+ void ComputePassEncoderImpl::pushDebugGroup(String&& groupLabel)
+ {
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUComputePassEncoderImpl.h
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUComputePassEncoderImpl.h
+@@ -29,7 +29,9 @@
+ 
+ #include "WebGPUComputePassEncoder.h"
+ #include "WebGPUPtr.h"
++#if !USE(DAWN)
+ #include <WebGPU/WebGPU.h>
++#endif
+ #include <wtf/TZoneMalloc.h>
+ 
+ namespace WebCore::WebGPU {
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUComputePipelineImpl.cpp
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUComputePipelineImpl.cpp
+@@ -30,7 +30,9 @@
+ 
+ #include "WebGPUBindGroupLayoutImpl.h"
+ #include "WebGPUConvertToBackingContext.h"
++#if !USE(DAWN)
+ #include <WebGPU/WebGPUExt.h>
++#endif
+ #include <wtf/TZoneMallocInlines.h>
+ 
+ namespace WebCore::WebGPU {
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUComputePipelineImpl.h
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUComputePipelineImpl.h
+@@ -29,7 +29,9 @@
+ 
+ #include "WebGPUComputePipeline.h"
+ #include "WebGPUPtr.h"
++#if !USE(DAWN)
+ #include <WebGPU/WebGPU.h>
++#endif
+ #include <wtf/HashMap.h>
+ #include <wtf/TZoneMalloc.h>
+ 
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUConvertToBackingContext.cpp
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUConvertToBackingContext.cpp
+@@ -56,13 +56,98 @@
+ #include "WebGPUVertexFormat.h"
+ #include "WebGPUVertexStepMode.h"
+ #include "WebGPUXREye.h"
++#if USE(DAWN)
++#include <wtf/RunLoop.h>
++#else
+ #include <WebGPU/WebGPUExt.h>
++#endif
+ #include <wtf/TZoneMallocInlines.h>
+ 
+ namespace WebCore::WebGPU {
+ 
+ WTF_MAKE_TZONE_ALLOCATED_IMPL(ConvertToBackingContext);
+ 
++#if USE(DAWN)
++void ConvertToBackingContext::setDawnInstance(WGPUInstance instance, Function<void(Function<void()>&&)>&& scheduleWork)
++{
++    m_dawnInstance = instance;
++    m_dawnScheduleWork = WTF::move(scheduleWork);
++}
++
++void ConvertToBackingContext::dawnWillCall()
++{
++    ++m_dawnPending;
++    if (m_dawnPumping || !m_dawnScheduleWork)
++        return;
++    m_dawnPumping = true;
++    m_dawnScheduleWork([protectedThis = Ref { *this }] {
++        protectedThis->dawnPump();
++    });
++}
++
++void ConvertToBackingContext::dawnDidCall()
++{
++    ASSERT(m_dawnPending);
++    if (m_dawnPending)
++        --m_dawnPending;
++}
++
++void ConvertToBackingContext::dawnPump()
++{
++    wgpuInstanceProcessEvents(m_dawnInstance.get());
++    if (!m_dawnPending) {
++        m_dawnPumping = false;
++        return;
++    }
++    // the GPU's work is not done yet: again in a millisecond on the main thread, at once on another (a worker's run
++    // loop has no WTF timers), each time after the thread's other work
++    if (isMainThread()) {
++        RunLoop::mainSingleton().dispatchAfter(1_ms, [protectedThis = Ref { *this }] {
++            protectedThis->dawnPump();
++        });
++        return;
++    }
++    m_dawnScheduleWork([protectedThis = Ref { *this }] {
++        protectedThis->dawnPump();
++    });
++}
++
++bool ConvertToBackingContext::dawnWait(WGPUFuture future)
++{
++    WGPUFutureWaitInfo wait { future, false };
++    constexpr uint64_t timeout = 5'000'000'000; // ns
++    return wgpuInstanceWaitAny(m_dawnInstance.get(), 1, &wait, timeout) == WGPUWaitStatus_Success && wait.completed;
++}
++
++String ConvertToBackingContext::featureName(WGPUFeatureName feature)
++{
++    switch (feature) {
++    case WGPUFeatureName_DepthClipControl: return "depth-clip-control"_s;
++    case WGPUFeatureName_Depth32FloatStencil8: return "depth32float-stencil8"_s;
++    case WGPUFeatureName_TextureCompressionBC: return "texture-compression-bc"_s;
++    case WGPUFeatureName_TextureCompressionBCSliced3D: return "texture-compression-bc-sliced-3d"_s;
++    case WGPUFeatureName_TextureCompressionETC2: return "texture-compression-etc2"_s;
++    case WGPUFeatureName_TextureCompressionASTC: return "texture-compression-astc"_s;
++    case WGPUFeatureName_TextureCompressionASTCSliced3D: return "texture-compression-astc-sliced-3d"_s;
++    case WGPUFeatureName_TimestampQuery: return "timestamp-query"_s;
++    case WGPUFeatureName_IndirectFirstInstance: return "indirect-first-instance"_s;
++    case WGPUFeatureName_ShaderF16: return "shader-f16"_s;
++    case WGPUFeatureName_RG11B10UfloatRenderable: return "rg11b10ufloat-renderable"_s;
++    case WGPUFeatureName_BGRA8UnormStorage: return "bgra8unorm-storage"_s;
++    case WGPUFeatureName_Float32Filterable: return "float32-filterable"_s;
++    case WGPUFeatureName_Float32Blendable: return "float32-blendable"_s;
++    case WGPUFeatureName_ClipDistances: return "clip-distances"_s;
++    case WGPUFeatureName_DualSourceBlending: return "dual-source-blending"_s;
++    case WGPUFeatureName_CoreFeaturesAndLimits: return "core-features-and-limits"_s;
++    case WGPUFeatureName_TextureFormatsTier1: return "texture-formats-tier1"_s;
++    case WGPUFeatureName_TextureFormatsTier2: return "texture-formats-tier2"_s;
++    case WGPUFeatureName_PrimitiveIndex: return "primitive-index"_s;
++    case WGPUFeatureName_Subgroups: return "subgroups"_s;
++    default: return { }; // Dawn's own (dawn-*, chromium-*, ...), not WebGPU's
++    }
++}
++#endif
++
+ WGPUAddressMode ConvertToBackingContext::convertToBacking(AddressMode addressMode)
+ {
+     switch (addressMode) {
+@@ -222,10 +307,16 @@
+         return WGPUFeatureName_RG11B10UfloatRenderable;
+     case FeatureName::Float32Filterable:
+         return WGPUFeatureName_Float32Filterable;
++#if USE(DAWN)
++    case FeatureName::Float16Renderable: // WebKit's proposal, not in Dawn: no adapter offers it (AdapterImpl)
++    case FeatureName::Float32Renderable:
++        return WGPUFeatureName_Force32;
++#else
+     case FeatureName::Float16Renderable:
+         return WGPUFeatureName_Float16Renderable;
+     case FeatureName::Float32Renderable:
+         return WGPUFeatureName_Float32Renderable;
++#endif
+     case FeatureName::Float32Blendable:
+         return WGPUFeatureName_Float32Blendable;
+     case FeatureName::ClipDistances:
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUConvertToBackingContext.h
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUConvertToBackingContext.h
+@@ -35,10 +35,10 @@
+ #include "WebGPUOrigin2D.h"
+ #include "WebGPUOrigin3D.h"
+ #include "WebGPUShaderStage.h"
++#include "WebGPUPtr.h"
+ #include "WebGPUTextureUsage.h"
+-#include <WebGPU/WebGPU.h>
+-#include <WebGPU/WebGPUExt.h>
+ #include <cstdint>
++#include <wtf/Function.h>
+ #include <wtf/RefCounted.h>
+ #include <wtf/TZoneMalloc.h>
+ 
+@@ -176,6 +176,29 @@
+     virtual WGPUXRProjectionLayer convertToBacking(const XRProjectionLayer&) = 0;
+     virtual WGPUXRSubImage convertToBacking(const XRSubImage&) = 0;
+     virtual WGPUXRView convertToBacking(const XRView&) = 0;
++
++#if USE(DAWN)
++    // LDS (0068): the GPU's Dawn instance. Dawn runs a callback (WGPUCallbackMode_AllowProcessEvents) in
++    // wgpuInstanceProcessEvents, which runs on the thread of the GPU while one is pending: each call that takes a
++    // callback says so with dawnWillCall(), its callback with dawnDidCall(). Also ticks the devices (their deferred work).
++    void setDawnInstance(WGPUInstance, Function<void(Function<void()>&&)>&& scheduleWork);
++    WGPUInstance dawnInstance() const { return m_dawnInstance.get(); }
++    void dawnWillCall();
++    void dawnDidCall();
++    // Blocks until the future's callback (WGPUCallbackMode_WaitAnyOnly) ran, at most a few seconds: false otherwise
++    bool dawnWait(WGPUFuture);
++    String featureName(WGPUFeatureName); // WebGPU's name of Dawn's feature, null when WebGPU has none
++#endif
++
++#if USE(DAWN)
++private:
++    void dawnPump();
++
++    WebGPUPtr<WGPUInstance> m_dawnInstance;
++    Function<void(Function<void()>&&)> m_dawnScheduleWork;
++    unsigned m_dawnPending { 0 };
++    bool m_dawnPumping { false };
++#endif
+ };
+ 
+ } // namespace WebCore::WebGPU
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUCreateImpl.cpp
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUCreateImpl.cpp
+@@ -32,8 +32,10 @@
+ #include "WebGPUDowncastConvertToBackingContext.h"
+ #include "WebGPUImpl.h"
+ #include "WebGPUPtr.h"
++#if !USE(DAWN)
+ #include <WebGPU/WebGPUExt.h>
+ #include <wtf/BlockPtr.h>
++#endif
+ 
+ #if PLATFORM(COCOA)
+ #include <wtf/darwin/WeakLinking.h>
+@@ -43,6 +45,26 @@
+ 
+ namespace WebCore::WebGPU {
+ 
++#if USE(DAWN)
++// LDS (0068): a Dawn instance whose callbacks run on the GPU's thread (ConvertToBackingContext::dawnWillCall), with
++// timed waits for the canvas's synchronous readback (CompositorIntegrationImpl)
++RefPtr<GPU> create(ScheduleWorkFunction&& scheduleWorkFunction, const WebCore::ProcessIdentity*)
++{
++    WGPUInstanceFeatureName timedWaitAny = WGPUInstanceFeatureName_TimedWaitAny;
++    WGPUInstanceDescriptor descriptor {
++        .nextInChain = nullptr,
++        .requiredFeatureCount = 1,
++        .requiredFeatures = &timedWaitAny,
++        .requiredLimits = nullptr,
++    };
++    auto instance = adoptWebGPU(wgpuCreateInstance(&descriptor));
++    if (!instance)
++        return nullptr;
++    auto convertToBackingContext = DowncastConvertToBackingContext::create();
++    convertToBackingContext->setDawnInstance(instance.get(), WTF::move(scheduleWorkFunction));
++    return GPUImpl::create(WTF::move(instance), convertToBackingContext);
++}
++#else
+ RefPtr<GPU> create(ScheduleWorkFunction&& scheduleWorkFunction, const WebCore::ProcessIdentity* webProcessIdentity)
+ {
+ #if !HAVE(TASK_IDENTITY_TOKEN)
+@@ -72,6 +94,7 @@
+     auto convertToBackingContext = DowncastConvertToBackingContext::create();
+     return GPUImpl::create(WTF::move(instance), convertToBackingContext);
+ }
++#endif
+ 
+ } // namespace WebCore::WebGPU
+ 
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUDeviceImpl.cpp
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUDeviceImpl.cpp
+@@ -36,6 +36,11 @@
+ #include "WebGPUBufferImpl.h"
+ #include "WebGPUCommandEncoderDescriptor.h"
+ #include "WebGPUCommandEncoderImpl.h"
++#if USE(DAWN)
++#include "WebGPUCommandBufferImpl.h"
++#include "WebGPUComputePassEncoderImpl.h"
++#include "WebGPURenderPassEncoderImpl.h"
++#endif
+ #include "WebGPUComputePipelineDescriptor.h"
+ #include "WebGPUComputePipelineImpl.h"
+ #include "WebGPUConvertToBackingContext.h"
+@@ -62,9 +67,13 @@
+ #include "WebGPUTextureViewImpl.h"
+ #include "WebGPUValidationError.h"
+ #include "WebGPUXRBindingImpl.h"
+-#include <CoreGraphics/CGColorSpace.h>
++#if !USE(DAWN)
+ #include <WebGPU/WebGPUExt.h>
+ #include <wtf/BlockPtr.h>
++#endif
++#if PLATFORM(COCOA)
++#include <CoreGraphics/CGColorSpace.h>
++#endif
+ #include <wtf/SegmentedVector.h>
+ #include <wtf/TZoneMallocInlines.h>
+ 
+@@ -77,6 +86,572 @@
+ 
+ WTF_MAKE_TZONE_ALLOCATED_IMPL(DeviceImpl);
+ 
++#if USE(DAWN)
++// LDS (0068): the device on Dawn's webgpu.h. Labels and names are string views of UTF-8 copies kept alive for the call;
++// a texture bound directly gets its default view (Dawn binds views only); compilation hints and external textures
++// (video) are not passed on.
++static WGPUStringView dawnStringView(const CString& string)
++{
++    return { string.data(), string.length() };
++}
++
++static WGPUStringView dawnStringView(const std::optional<CString>& string)
++{
++    return string ? dawnStringView(*string) : WGPUStringView { nullptr, WGPU_STRLEN };
++}
++
++DeviceImpl::DeviceImpl(WebGPUPtr<WGPUDevice>&& device, Ref<SupportedFeatures>&& features, Ref<SupportedLimits>&& limits, ConvertToBackingContext& convertToBackingContext)
++    : Device(WTF::move(features), WTF::move(limits))
++    , m_backing(device.copyRef())
++    , m_convertToBackingContext(convertToBackingContext)
++    , m_queue(QueueImpl::create(adoptWebGPU(wgpuDeviceGetQueue(device.get())), convertToBackingContext))
++{
++}
++
++DeviceImpl::~DeviceImpl() = default;
++
++Ref<Queue> DeviceImpl::queue()
++{
++    return m_queue;
++}
++
++void DeviceImpl::destroy()
++{
++    wgpuDeviceDestroy(m_backing.get());
++    // its loss is reported in the event pump: run it once (the lost callback is no pending call of a page)
++    Ref convertToBackingContext = m_convertToBackingContext;
++    convertToBackingContext->dawnWillCall();
++    convertToBackingContext->dawnDidCall();
++}
++
++RefPtr<XRBinding> DeviceImpl::createXRBinding()
++{
++    return nullptr;
++}
++
++RefPtr<Buffer> DeviceImpl::createBuffer(const BufferDescriptor& descriptor)
++{
++    auto label = descriptor.label.utf8();
++    Ref convertToBackingContext = m_convertToBackingContext;
++    WGPUBufferDescriptor backingDescriptor {
++        .nextInChain = nullptr,
++        .label = dawnStringView(label),
++        .usage = convertToBackingContext->convertBufferUsageFlagsToBacking(descriptor.usage),
++        .size = descriptor.size,
++        .mappedAtCreation = descriptor.mappedAtCreation,
++    };
++    return BufferImpl::create(adoptWebGPU(wgpuDeviceCreateBuffer(m_backing.get(), &backingDescriptor)), convertToBackingContext);
++}
++
++RefPtr<Texture> DeviceImpl::createTexture(const TextureDescriptor& descriptor)
++{
++    auto label = descriptor.label.utf8();
++    Ref convertToBackingContext = m_convertToBackingContext;
++    auto backingTextureFormats = descriptor.viewFormats.map([&](TextureFormat textureFormat) {
++        return convertToBackingContext->convertToBacking(textureFormat);
++    });
++    WGPUTextureDescriptor backingDescriptor {
++        .nextInChain = nullptr,
++        .label = dawnStringView(label),
++        .usage = convertToBackingContext->convertTextureUsageFlagsToBacking(descriptor.usage),
++        .dimension = convertToBackingContext->convertToBacking(descriptor.dimension),
++        .size = convertToBackingContext->convertToBacking(descriptor.size),
++        .format = convertToBackingContext->convertToBacking(descriptor.format),
++        .mipLevelCount = descriptor.mipLevelCount,
++        .sampleCount = descriptor.sampleCount,
++        .viewFormatCount = backingTextureFormats.size(),
++        .viewFormats = backingTextureFormats.size() ? backingTextureFormats.span().data() : nullptr,
++    };
++    return TextureImpl::create(adoptWebGPU(wgpuDeviceCreateTexture(m_backing.get(), &backingDescriptor)), descriptor.format, descriptor.dimension, convertToBackingContext);
++}
++
++RefPtr<Sampler> DeviceImpl::createSampler(const SamplerDescriptor& descriptor)
++{
++    auto label = descriptor.label.utf8();
++    Ref convertToBackingContext = m_convertToBackingContext;
++    WGPUSamplerDescriptor backingDescriptor {
++        .nextInChain = nullptr,
++        .label = dawnStringView(label),
++        .addressModeU = convertToBackingContext->convertToBacking(descriptor.addressModeU),
++        .addressModeV = convertToBackingContext->convertToBacking(descriptor.addressModeV),
++        .addressModeW = convertToBackingContext->convertToBacking(descriptor.addressModeW),
++        .magFilter = convertToBackingContext->convertToBacking(descriptor.magFilter),
++        .minFilter = convertToBackingContext->convertToBacking(descriptor.minFilter),
++        .mipmapFilter = convertToBackingContext->convertToBacking(descriptor.mipmapFilter),
++        .lodMinClamp = descriptor.lodMinClamp,
++        .lodMaxClamp = descriptor.lodMaxClamp,
++        .compare = descriptor.compare ? convertToBackingContext->convertToBacking(*descriptor.compare) : WGPUCompareFunction_Undefined,
++        .maxAnisotropy = descriptor.maxAnisotropy,
++    };
++    return SamplerImpl::create(adoptWebGPU(wgpuDeviceCreateSampler(m_backing.get(), &backingDescriptor)), convertToBackingContext);
++}
++
++RefPtr<ExternalTexture> DeviceImpl::importExternalTexture(const ExternalTextureDescriptor&)
++{
++    return nullptr; // shortcut: no video frames as external textures on Dawn yet (importExternalTexture throws)
++}
++
++RefPtr<BindGroupLayout> DeviceImpl::createBindGroupLayout(const BindGroupLayoutDescriptor& descriptor)
++{
++    auto label = descriptor.label.utf8();
++    Ref convertToBackingContext = m_convertToBackingContext;
++    auto backingEntries = WTF::map(descriptor.entries, [&](auto& entry) {
++        WGPUBindGroupLayoutEntry backingEntry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
++        backingEntry.binding = entry.binding;
++        backingEntry.visibility = convertToBackingContext->convertShaderStageFlagsToBacking(entry.visibility);
++        if (entry.buffer) {
++            backingEntry.buffer.type = convertToBackingContext->convertToBacking(entry.buffer->type);
++            backingEntry.buffer.hasDynamicOffset = entry.buffer->hasDynamicOffset;
++            backingEntry.buffer.minBindingSize = entry.buffer->minBindingSize;
++        }
++        if (entry.sampler)
++            backingEntry.sampler.type = convertToBackingContext->convertToBacking(entry.sampler->type);
++        if (entry.texture && !entry.externalTexture) {
++            backingEntry.texture.sampleType = convertToBackingContext->convertToBacking(entry.texture->sampleType);
++            backingEntry.texture.viewDimension = convertToBackingContext->convertToBacking(entry.texture->viewDimension);
++            backingEntry.texture.multisampled = entry.texture->multisampled;
++        }
++        if (entry.storageTexture) {
++            backingEntry.storageTexture.access = convertToBackingContext->convertToBacking(entry.storageTexture->access);
++            backingEntry.storageTexture.format = convertToBackingContext->convertToBacking(entry.storageTexture->format);
++            backingEntry.storageTexture.viewDimension = convertToBackingContext->convertToBacking(entry.storageTexture->viewDimension);
++        }
++        return backingEntry;
++    });
++    WGPUBindGroupLayoutDescriptor backingDescriptor {
++        .nextInChain = nullptr,
++        .label = dawnStringView(label),
++        .entryCount = backingEntries.size(),
++        .entries = backingEntries.size() ? backingEntries.span().data() : nullptr,
++    };
++    return BindGroupLayoutImpl::create(adoptWebGPU(wgpuDeviceCreateBindGroupLayout(m_backing.get(), &backingDescriptor)), convertToBackingContext);
++}
++
++RefPtr<PipelineLayout> DeviceImpl::createPipelineLayout(const PipelineLayoutDescriptor& descriptor)
++{
++    // WebCore's "auto" layout is one without bind group layouts (GPUDevice::createAutoPipelineLayout): Dawn's is none
++    if (!descriptor.bindGroupLayouts)
++        return PipelineLayoutImpl::create(nullptr, m_convertToBackingContext);
++    auto label = descriptor.label.utf8();
++    Vector<WGPUBindGroupLayout> backingBindGroupLayouts;
++    if (descriptor.bindGroupLayouts) {
++        backingBindGroupLayouts = descriptor.bindGroupLayouts->map([&convertToBackingContext = m_convertToBackingContext.get()](auto bindGroupLayout) {
++            return convertToBackingContext.convertToBacking(bindGroupLayout.get());
++        });
++    }
++    WGPUPipelineLayoutDescriptor backingDescriptor {
++        .nextInChain = nullptr,
++        .label = dawnStringView(label),
++        .bindGroupLayoutCount = backingBindGroupLayouts.size(),
++        .bindGroupLayouts = backingBindGroupLayouts.size() ? backingBindGroupLayouts.span().data() : nullptr,
++        .immediateSize = 0,
++    };
++    return PipelineLayoutImpl::create(adoptWebGPU(wgpuDeviceCreatePipelineLayout(m_backing.get(), &backingDescriptor)), m_convertToBackingContext);
++}
++
++RefPtr<BindGroup> DeviceImpl::createBindGroup(const BindGroupDescriptor& descriptor)
++{
++    auto label = descriptor.label.utf8();
++    Ref convertToBackingContext = m_convertToBackingContext;
++    Vector<WebGPUPtr<WGPUTextureView>> defaultViews;
++    auto backingEntries = descriptor.entries.map([&](const auto& bindGroupEntry) {
++        WGPUBindGroupEntry backingEntry = WGPU_BIND_GROUP_ENTRY_INIT;
++        backingEntry.binding = bindGroupEntry.binding;
++        WTF::switchOn(bindGroupEntry.resource, [&](const BufferBinding& binding) {
++            backingEntry.buffer = convertToBackingContext->convertToBacking(binding.buffer);
++            backingEntry.offset = binding.offset;
++            backingEntry.size = binding.size.value_or(WGPU_WHOLE_SIZE);
++        }, [&](const std::reference_wrapper<Sampler>& sampler) {
++            backingEntry.sampler = convertToBackingContext->convertToBacking(sampler.get());
++        }, [&](const std::reference_wrapper<Texture>& texture) {
++            defaultViews.append(adoptWebGPU(wgpuTextureCreateView(convertToBackingContext->convertToBacking(texture.get()), nullptr)));
++            backingEntry.textureView = defaultViews.last().get();
++        }, [&](const std::reference_wrapper<TextureView>& textureView) {
++            backingEntry.textureView = convertToBackingContext->convertToBacking(textureView.get());
++        }, [&](const std::reference_wrapper<ExternalTexture>&) {
++        });
++        return backingEntry;
++    });
++    WGPUBindGroupDescriptor backingDescriptor {
++        .nextInChain = nullptr,
++        .label = dawnStringView(label),
++        .layout = convertToBackingContext->convertToBacking(protect(descriptor.layout)),
++        .entryCount = backingEntries.size(),
++        .entries = backingEntries.size() ? backingEntries.span().data() : nullptr,
++    };
++    return BindGroupImpl::create(adoptWebGPU(wgpuDeviceCreateBindGroup(m_backing.get(), &backingDescriptor)), convertToBackingContext);
++}
++
++RefPtr<ShaderModule> DeviceImpl::createShaderModule(const ShaderModuleDescriptor& descriptor)
++{
++    auto label = descriptor.label.utf8();
++    auto code = descriptor.code.utf8();
++    WGPUShaderSourceWGSL wgsl {
++        .chain = { .next = nullptr, .sType = WGPUSType_ShaderSourceWGSL },
++        .code = dawnStringView(code),
++    };
++    WGPUShaderModuleDescriptor backingDescriptor {
++        .nextInChain = &wgsl.chain,
++        .label = dawnStringView(label),
++    };
++    return ShaderModuleImpl::create(adoptWebGPU(wgpuDeviceCreateShaderModule(m_backing.get(), &backingDescriptor)), m_convertToBackingContext);
++}
++
++static std::optional<CString> dawnEntryPoint(const String& entryPoint)
++{
++    if (entryPoint.isNull())
++        return std::nullopt;
++    auto result = entryPoint.utf8();
++    if (entryPoint.length() != String::fromUTF8(result.data()).length())
++        return invalidEntryPointName();
++    return result;
++}
++
++static Vector<CString> dawnConstantNames(const auto& constants)
++{
++    return constants.map([](const auto& constant) {
++        bool lengthsMatch = constant.key.length() == String::fromUTF8(constant.key.utf8().data()).length();
++        return lengthsMatch ? constant.key.utf8() : CString("");
++    });
++}
++
++static Vector<WGPUConstantEntry> dawnConstants(const auto& constants, const Vector<CString>& names)
++{
++    return Vector<WGPUConstantEntry>(constants.size(), [&](size_t i) {
++        return WGPUConstantEntry { .nextInChain = nullptr, .key = dawnStringView(names[i]), .value = constants[i].value };
++    });
++}
++
++template <typename T>
++static auto convertToBacking(const ComputePipelineDescriptor& descriptor, ConvertToBackingContext& convertToBackingContext, T&& callback)
++{
++    auto label = descriptor.label.utf8();
++    auto entryPoint = dawnEntryPoint(descriptor.compute.entryPoint);
++    auto constantNames = dawnConstantNames(descriptor.compute.constants);
++    auto constants = dawnConstants(descriptor.compute.constants, constantNames);
++    WGPUComputePipelineDescriptor backingDescriptor {
++        .nextInChain = nullptr,
++        .label = dawnStringView(label),
++        .layout = descriptor.layout ? convertToBackingContext.convertToBacking(*protect(descriptor.layout)) : nullptr,
++        .compute = {
++            .nextInChain = nullptr,
++            .module = convertToBackingContext.convertToBacking(protect(descriptor.compute.module)),
++            .entryPoint = dawnStringView(entryPoint),
++            .constantCount = constants.size(),
++            .constants = constants.size() ? constants.span().data() : nullptr,
++        },
++    };
++    return callback(backingDescriptor);
++}
++
++RefPtr<ComputePipeline> DeviceImpl::createComputePipeline(const ComputePipelineDescriptor& descriptor)
++{
++    return convertToBacking(descriptor, m_convertToBackingContext, [backing = m_backing, &convertToBackingContext = m_convertToBackingContext.get()](const WGPUComputePipelineDescriptor& backingDescriptor) {
++        return ComputePipelineImpl::create(adoptWebGPU(wgpuDeviceCreateComputePipeline(backing.get(), &backingDescriptor)), convertToBackingContext);
++    });
++}
++
++template <typename T>
++static auto convertToBacking(const RenderPipelineDescriptor& descriptor, ConvertToBackingContext& convertToBackingContext, T&& callback)
++{
++    auto label = descriptor.label.utf8();
++    auto vertexEntryPoint = dawnEntryPoint(descriptor.vertex.entryPoint);
++    auto vertexConstantNames = dawnConstantNames(descriptor.vertex.constants);
++    auto vertexConstants = dawnConstants(descriptor.vertex.constants, vertexConstantNames);
++
++    auto backingAttributes = descriptor.vertex.buffers.map([&convertToBackingContext](const auto& buffer) -> Vector<WGPUVertexAttribute> {
++        if (!buffer)
++            return { };
++        return buffer->attributes.map([&convertToBackingContext](const auto& attribute) {
++            return WGPUVertexAttribute {
++                .nextInChain = nullptr,
++                .format = convertToBackingContext.convertToBacking(attribute.format),
++                .offset = attribute.offset,
++                .shaderLocation = attribute.shaderLocation,
++            };
++        });
++    });
++    Vector<WGPUVertexBufferLayout> backingBuffers(descriptor.vertex.buffers.size(), [&](size_t i) {
++        const auto& buffer = descriptor.vertex.buffers[i];
++        return WGPUVertexBufferLayout {
++            .nextInChain = nullptr,
++            .stepMode = buffer ? convertToBackingContext.convertToBacking(buffer->stepMode) : WGPUVertexStepMode_Undefined,
++            .arrayStride = buffer ? buffer->arrayStride : 0,
++            .attributeCount = backingAttributes[i].size(),
++            .attributes = backingAttributes[i].size() ? backingAttributes[i].span().data() : nullptr,
++        };
++    });
++
++    WGPUDepthStencilState depthStencilState = WGPU_DEPTH_STENCIL_STATE_INIT;
++    if (auto& depthStencil = descriptor.depthStencil) {
++        auto face = [&](const StencilFaceState& state) {
++            return WGPUStencilFaceState {
++                .compare = convertToBackingContext.convertToBacking(state.compare),
++                .failOp = convertToBackingContext.convertToBacking(state.failOp),
++                .depthFailOp = convertToBackingContext.convertToBacking(state.depthFailOp),
++                .passOp = convertToBackingContext.convertToBacking(state.passOp),
++            };
++        };
++        depthStencilState.format = convertToBackingContext.convertToBacking(depthStencil->format);
++        depthStencilState.depthWriteEnabled = !depthStencil->depthWriteEnabled ? WGPUOptionalBool_Undefined : *depthStencil->depthWriteEnabled ? WGPUOptionalBool_True : WGPUOptionalBool_False;
++        depthStencilState.depthCompare = depthStencil->depthCompare ? convertToBackingContext.convertToBacking(*depthStencil->depthCompare) : WGPUCompareFunction_Undefined;
++        depthStencilState.stencilFront = face(depthStencil->stencilFront);
++        depthStencilState.stencilBack = face(depthStencil->stencilBack);
++        depthStencilState.stencilReadMask = depthStencil->stencilReadMask.value_or(0xFFFFFFFF);
++        depthStencilState.stencilWriteMask = depthStencil->stencilWriteMask.value_or(0xFFFFFFFF);
++        depthStencilState.depthBias = depthStencil->depthBias;
++        depthStencilState.depthBiasSlopeScale = depthStencil->depthBiasSlopeScale;
++        depthStencilState.depthBiasClamp = depthStencil->depthBiasClamp;
++    }
++
++    std::optional<CString> fragmentEntryPoint;
++    Vector<CString> fragmentConstantNames;
++    Vector<WGPUConstantEntry> fragmentConstants;
++    Vector<std::optional<WGPUBlendState>> blendStates;
++    Vector<WGPUColorTargetState> colorTargets;
++    if (auto& fragment = descriptor.fragment) {
++        fragmentEntryPoint = dawnEntryPoint(fragment->entryPoint);
++        fragmentConstantNames = dawnConstantNames(fragment->constants);
++        fragmentConstants = dawnConstants(fragment->constants, fragmentConstantNames);
++        blendStates = fragment->targets.map([&convertToBackingContext](const auto& target) -> std::optional<WGPUBlendState> {
++            if (!target || !target->blend)
++                return std::nullopt;
++            return WGPUBlendState {
++                .color = {
++                    .operation = convertToBackingContext.convertToBacking(target->blend->color.operation),
++                    .srcFactor = convertToBackingContext.convertToBacking(target->blend->color.srcFactor),
++                    .dstFactor = convertToBackingContext.convertToBacking(target->blend->color.dstFactor),
++                },
++                .alpha = {
++                    .operation = convertToBackingContext.convertToBacking(target->blend->alpha.operation),
++                    .srcFactor = convertToBackingContext.convertToBacking(target->blend->alpha.srcFactor),
++                    .dstFactor = convertToBackingContext.convertToBacking(target->blend->alpha.dstFactor),
++                },
++            };
++        });
++        colorTargets = Vector<WGPUColorTargetState>(fragment->targets.size(), [&](size_t i) {
++            if (auto& target = fragment->targets[i]) {
++                return WGPUColorTargetState {
++                    .nextInChain = nullptr,
++                    .format = convertToBackingContext.convertToBacking(target->format),
++                    .blend = blendStates[i] ? &*blendStates[i] : nullptr,
++                    .writeMask = convertToBackingContext.convertColorWriteFlagsToBacking(target->writeMask),
++                };
++            }
++            return WGPUColorTargetState { .nextInChain = nullptr, .format = WGPUTextureFormat_Undefined, .blend = nullptr, .writeMask = WGPUColorWriteMask_None };
++        });
++    }
++
++    WGPUFragmentState fragmentState {
++        .nextInChain = nullptr,
++        .module = descriptor.fragment ? convertToBackingContext.convertToBacking(protect(descriptor.fragment->module)) : nullptr,
++        .entryPoint = dawnStringView(fragmentEntryPoint),
++        .constantCount = fragmentConstants.size(),
++        .constants = fragmentConstants.size() ? fragmentConstants.span().data() : nullptr,
++        .targetCount = colorTargets.size(),
++        .targets = colorTargets.size() ? colorTargets.span().data() : nullptr,
++    };
++
++    WGPURenderPipelineDescriptor backingDescriptor {
++        .nextInChain = nullptr,
++        .label = dawnStringView(label),
++        .layout = descriptor.layout ? convertToBackingContext.convertToBacking(*protect(descriptor.layout)) : nullptr,
++        .vertex = {
++            .nextInChain = nullptr,
++            .module = convertToBackingContext.convertToBacking(protect(descriptor.vertex.module)),
++            .entryPoint = dawnStringView(vertexEntryPoint),
++            .constantCount = vertexConstants.size(),
++            .constants = vertexConstants.size() ? vertexConstants.span().data() : nullptr,
++            .bufferCount = backingBuffers.size(),
++            .buffers = backingBuffers.size() ? backingBuffers.span().data() : nullptr,
++        },
++        .primitive = {
++            .nextInChain = nullptr,
++            .topology = descriptor.primitive ? convertToBackingContext.convertToBacking(descriptor.primitive->topology) : WGPUPrimitiveTopology_TriangleList,
++            .stripIndexFormat = descriptor.primitive && descriptor.primitive->stripIndexFormat ? convertToBackingContext.convertToBacking(*descriptor.primitive->stripIndexFormat) : WGPUIndexFormat_Undefined,
++            .frontFace = descriptor.primitive ? convertToBackingContext.convertToBacking(descriptor.primitive->frontFace) : WGPUFrontFace_CCW,
++            .cullMode = descriptor.primitive ? convertToBackingContext.convertToBacking(descriptor.primitive->cullMode) : WGPUCullMode_None,
++            .unclippedDepth = descriptor.primitive && descriptor.primitive->unclippedDepth,
++        },
++        .depthStencil = descriptor.depthStencil ? &depthStencilState : nullptr,
++        .multisample = {
++            .nextInChain = nullptr,
++            .count = descriptor.multisample ? descriptor.multisample->count : 1,
++            .mask = descriptor.multisample ? descriptor.multisample->mask : 0xFFFFFFFFU,
++            .alphaToCoverageEnabled = descriptor.multisample ? descriptor.multisample->alphaToCoverageEnabled : false,
++        },
++        .fragment = descriptor.fragment ? &fragmentState : nullptr,
++    };
++    return callback(backingDescriptor);
++}
++
++RefPtr<RenderPipeline> DeviceImpl::createRenderPipeline(const RenderPipelineDescriptor& descriptor)
++{
++    return convertToBacking(descriptor, m_convertToBackingContext, [backing = m_backing.copyRef(), &convertToBackingContext = m_convertToBackingContext.get()](const WGPURenderPipelineDescriptor& backingDescriptor) {
++        return RenderPipelineImpl::create(adoptWebGPU(wgpuDeviceCreateRenderPipeline(backing.get(), &backingDescriptor)), convertToBackingContext);
++    });
++}
++
++void DeviceImpl::createComputePipelineAsync(const ComputePipelineDescriptor& descriptor, CompletionHandler<void(RefPtr<ComputePipeline>&&, String&&)>&& callback)
++{
++    convertToBacking(descriptor, m_convertToBackingContext, [backing = m_backing.copyRef(), convertToBackingContext = m_convertToBackingContext.copyRef(), callback = WTF::move(callback)](const WGPUComputePipelineDescriptor& backingDescriptor) mutable {
++        using Handler = Function<void(WGPUCreatePipelineAsyncStatus, WGPUComputePipeline, String&&)>;
++        auto* handler = new Handler([convertToBackingContext, callback = WTF::move(callback)](WGPUCreatePipelineAsyncStatus status, WGPUComputePipeline pipeline, String&& message) mutable {
++            convertToBackingContext->dawnDidCall();
++            if (status == WGPUCreatePipelineAsyncStatus_Success)
++                callback(ComputePipelineImpl::create(adoptWebGPU(pipeline), convertToBackingContext), ""_s);
++            else
++                callback(nullptr, WTF::move(message));
++        });
++        WGPUCreateComputePipelineAsyncCallbackInfo callbackInfo {
++            .nextInChain = nullptr,
++            .mode = WGPUCallbackMode_AllowProcessEvents,
++            .callback = [](WGPUCreatePipelineAsyncStatus status, WGPUComputePipeline pipeline, WGPUStringView message, void* userdata, void*) {
++                std::unique_ptr<Handler> handler { static_cast<Handler*>(userdata) };
++                (*handler)(status, pipeline, dawnString(message));
++            },
++            .userdata1 = handler,
++            .userdata2 = nullptr,
++        };
++        convertToBackingContext->dawnWillCall();
++        wgpuDeviceCreateComputePipelineAsync(backing.get(), &backingDescriptor, callbackInfo);
++    });
++}
++
++void DeviceImpl::createRenderPipelineAsync(const RenderPipelineDescriptor& descriptor, CompletionHandler<void(RefPtr<RenderPipeline>&&, String&&)>&& callback)
++{
++    convertToBacking(descriptor, m_convertToBackingContext, [backing = m_backing.copyRef(), convertToBackingContext = m_convertToBackingContext.copyRef(), callback = WTF::move(callback)](const WGPURenderPipelineDescriptor& backingDescriptor) mutable {
++        using Handler = Function<void(WGPUCreatePipelineAsyncStatus, WGPURenderPipeline, String&&)>;
++        auto* handler = new Handler([convertToBackingContext, callback = WTF::move(callback)](WGPUCreatePipelineAsyncStatus status, WGPURenderPipeline pipeline, String&& message) mutable {
++            convertToBackingContext->dawnDidCall();
++            if (status == WGPUCreatePipelineAsyncStatus_Success)
++                callback(RenderPipelineImpl::create(adoptWebGPU(pipeline), convertToBackingContext), ""_s);
++            else
++                callback(nullptr, WTF::move(message));
++        });
++        WGPUCreateRenderPipelineAsyncCallbackInfo callbackInfo {
++            .nextInChain = nullptr,
++            .mode = WGPUCallbackMode_AllowProcessEvents,
++            .callback = [](WGPUCreatePipelineAsyncStatus status, WGPURenderPipeline pipeline, WGPUStringView message, void* userdata, void*) {
++                std::unique_ptr<Handler> handler { static_cast<Handler*>(userdata) };
++                (*handler)(status, pipeline, dawnString(message));
++            },
++            .userdata1 = handler,
++            .userdata2 = nullptr,
++        };
++        convertToBackingContext->dawnWillCall();
++        wgpuDeviceCreateRenderPipelineAsync(backing.get(), &backingDescriptor, callbackInfo);
++    });
++}
++
++RefPtr<CommandEncoder> DeviceImpl::createCommandEncoder(const std::optional<CommandEncoderDescriptor>& descriptor)
++{
++    CString label = descriptor ? descriptor->label.utf8() : CString(""_s);
++    WGPUCommandEncoderDescriptor backingDescriptor { .nextInChain = nullptr, .label = dawnStringView(label) };
++    return CommandEncoderImpl::create(adoptWebGPU(wgpuDeviceCreateCommandEncoder(m_backing.get(), &backingDescriptor)), m_convertToBackingContext);
++}
++
++RefPtr<RenderBundleEncoder> DeviceImpl::createRenderBundleEncoder(const RenderBundleEncoderDescriptor& descriptor)
++{
++    auto label = descriptor.label.utf8();
++    Ref convertToBackingContext = m_convertToBackingContext;
++    auto backingColorFormats = descriptor.colorFormats.map([&](auto colorFormat) {
++        return colorFormat ? convertToBackingContext->convertToBacking(*colorFormat) : WGPUTextureFormat_Undefined;
++    });
++    WGPURenderBundleEncoderDescriptor backingDescriptor {
++        .nextInChain = nullptr,
++        .label = dawnStringView(label),
++        .colorFormatCount = backingColorFormats.size(),
++        .colorFormats = backingColorFormats.size() ? backingColorFormats.span().data() : nullptr,
++        .depthStencilFormat = descriptor.depthStencilFormat ? convertToBackingContext->convertToBacking(*descriptor.depthStencilFormat) : WGPUTextureFormat_Undefined,
++        .sampleCount = descriptor.sampleCount,
++        .depthReadOnly = descriptor.depthReadOnly,
++        .stencilReadOnly = descriptor.stencilReadOnly,
++    };
++    return RenderBundleEncoderImpl::create(adoptWebGPU(wgpuDeviceCreateRenderBundleEncoder(m_backing.get(), &backingDescriptor)), convertToBackingContext);
++}
++
++RefPtr<QuerySet> DeviceImpl::createQuerySet(const QuerySetDescriptor& descriptor)
++{
++    auto label = descriptor.label.utf8();
++    Ref convertToBackingContext = m_convertToBackingContext;
++    WGPUQuerySetDescriptor backingDescriptor {
++        .nextInChain = nullptr,
++        .label = dawnStringView(label),
++        .type = convertToBackingContext->convertToBacking(descriptor.type),
++        .count = descriptor.count,
++    };
++    return QuerySetImpl::create(adoptWebGPU(wgpuDeviceCreateQuerySet(m_backing.get(), &backingDescriptor)), convertToBackingContext);
++}
++
++void DeviceImpl::pushErrorScope(ErrorFilter errorFilter)
++{
++    wgpuDevicePushErrorScope(m_backing.get(), protect(m_convertToBackingContext)->convertToBacking(errorFilter));
++}
++
++void DeviceImpl::popErrorScope(CompletionHandler<void(bool, std::optional<Error>&&)>&& callback)
++{
++    Ref convertToBackingContext = m_convertToBackingContext;
++    using Handler = Function<void(WGPUPopErrorScopeStatus, WGPUErrorType, String&&)>;
++    auto* handler = new Handler([convertToBackingContext, callback = WTF::move(callback)](WGPUPopErrorScopeStatus status, WGPUErrorType type, String&& message) mutable {
++        convertToBackingContext->dawnDidCall();
++        if (status != WGPUPopErrorScopeStatus_Success) {
++            callback(false, std::nullopt);
++            return;
++        }
++        std::optional<Error> error;
++        switch (type) {
++        case WGPUErrorType_Validation:
++            error = { { ValidationError::create(WTF::move(message)) } };
++            break;
++        case WGPUErrorType_OutOfMemory:
++            error = { { OutOfMemoryError::create() } };
++            break;
++        case WGPUErrorType_Internal:
++            error = { { InternalError::create(WTF::move(message)) } };
++            break;
++        default:
++            break;
++        }
++        callback(true, WTF::move(error));
++    });
++    WGPUPopErrorScopeCallbackInfo callbackInfo {
++        .nextInChain = nullptr,
++        .mode = WGPUCallbackMode_AllowProcessEvents,
++        .callback = [](WGPUPopErrorScopeStatus status, WGPUErrorType type, WGPUStringView message, void* userdata, void*) {
++            std::unique_ptr<Handler> handler { static_cast<Handler*>(userdata) };
++            (*handler)(status, type, dawnString(message));
++        },
++        .userdata1 = handler,
++        .userdata2 = nullptr,
++    };
++    convertToBackingContext->dawnWillCall();
++    wgpuDevicePopErrorScope(m_backing.get(), callbackInfo);
++}
++
++void DeviceImpl::resolveUncapturedErrorEvent(CompletionHandler<void(bool, std::optional<Error>&&)>&& callback)
++{
++    if (RefPtr events = m_events)
++        events->whenUncapturedError(WTF::move(callback));
++    else
++        callback(false, std::nullopt);
++}
++
++void DeviceImpl::resolveDeviceLostPromise(CompletionHandler<void(WebCore::WebGPU::DeviceLostReason)>&& callback)
++{
++    if (RefPtr events = m_events)
++        events->whenLost(WTF::move(callback));
++}
++
++void DeviceImpl::pauseAllErrorReporting(bool)
++{
++}
++
++void DeviceImpl::setLabelInternal(const String& label)
++{
++    wgpuDeviceSetLabel(m_backing.get(), label.utf8().data());
++}
++#else
+ DeviceImpl::DeviceImpl(WebGPUPtr<WGPUDevice>&& device, Ref<SupportedFeatures>&& features, Ref<SupportedLimits>&& limits, ConvertToBackingContext& convertToBackingContext)
+     : Device(WTF::move(features), WTF::move(limits))
+     , m_backing(device.copyRef())
+@@ -186,10 +761,12 @@
+     return WGPUColorSpace::SRGB;
+ }
+ 
++#if PLATFORM(COCOA) && ENABLE(VIDEO)
+ void DeviceImpl::updateExternalTexture(const WebCore::WebGPU::ExternalTexture&, const WebCore::MediaPlayerIdentifier&)
+ {
+     RELEASE_ASSERT_NOT_REACHED();
+ }
++#endif
+ 
+ RefPtr<ExternalTexture> DeviceImpl::importExternalTexture(const ExternalTextureDescriptor& descriptor)
+ {
+@@ -743,6 +1320,75 @@
+     wgpuDeviceSetLabel(m_backing.get(), label.utf8().data());
+ }
+ 
++#endif
++
++#if USE(DAWN)
++Ref<CommandEncoder> DeviceImpl::invalidCommandEncoder()
++{
++    if (!m_invalidCommandEncoder) {
++        auto encoder = adoptWebGPU(wgpuDeviceCreateCommandEncoder(m_backing.get(), nullptr));
++        adoptWebGPU(wgpuCommandEncoderFinish(encoder.get(), nullptr)); // finished: every further command is invalid
++        m_invalidCommandEncoder = CommandEncoderImpl::create(WTF::move(encoder), m_convertToBackingContext);
++    }
++    return *m_invalidCommandEncoder;
++}
++
++Ref<CommandBuffer> DeviceImpl::invalidCommandBuffer()
++{
++    if (!m_invalidCommandBuffer) {
++        auto encoder = adoptWebGPU(wgpuDeviceCreateCommandEncoder(m_backing.get(), nullptr));
++        auto commands = adoptWebGPU(wgpuCommandEncoderFinish(encoder.get(), nullptr));
++        WGPUCommandBuffer submitted = commands.get();
++        wgpuQueueSubmit(protect(m_convertToBackingContext)->convertToBacking(m_queue.get()), 1, &submitted); // submitted once: never again
++        m_invalidCommandBuffer = CommandBufferImpl::create(WTF::move(commands), m_convertToBackingContext);
++    }
++    return *m_invalidCommandBuffer;
++}
++
++Ref<RenderPassEncoder> DeviceImpl::invalidRenderPassEncoder()
++{
++    if (!m_invalidRenderPassEncoder) {
++        WGPUTextureDescriptor textureDescriptor = WGPU_TEXTURE_DESCRIPTOR_INIT;
++        textureDescriptor.usage = WGPUTextureUsage_RenderAttachment;
++        textureDescriptor.size = { 1, 1, 1 };
++        textureDescriptor.format = WGPUTextureFormat_RGBA8Unorm;
++        auto texture = adoptWebGPU(wgpuDeviceCreateTexture(m_backing.get(), &textureDescriptor));
++        auto view = adoptWebGPU(wgpuTextureCreateView(texture.get(), nullptr));
++        WGPURenderPassColorAttachment attachment = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
++        attachment.view = view.get();
++        attachment.loadOp = WGPULoadOp_Clear;
++        attachment.storeOp = WGPUStoreOp_Discard;
++        WGPURenderPassDescriptor descriptor = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
++        descriptor.colorAttachmentCount = 1;
++        descriptor.colorAttachments = &attachment;
++        auto encoder = adoptWebGPU(wgpuDeviceCreateCommandEncoder(m_backing.get(), nullptr));
++        auto pass = adoptWebGPU(wgpuCommandEncoderBeginRenderPass(encoder.get(), &descriptor));
++        wgpuRenderPassEncoderEnd(pass.get()); // ended: every further command is invalid
++        m_invalidRenderPassEncoder = RenderPassEncoderImpl::create(WTF::move(pass), m_convertToBackingContext);
++    }
++    return *m_invalidRenderPassEncoder;
++}
++
++Ref<ComputePassEncoder> DeviceImpl::invalidComputePassEncoder()
++{
++    if (!m_invalidComputePassEncoder) {
++        auto encoder = adoptWebGPU(wgpuDeviceCreateCommandEncoder(m_backing.get(), nullptr));
++        auto pass = adoptWebGPU(wgpuCommandEncoderBeginComputePass(encoder.get(), nullptr));
++        wgpuComputePassEncoderEnd(pass.get());
++        m_invalidComputePassEncoder = ComputePassEncoderImpl::create(WTF::move(pass), m_convertToBackingContext);
++    }
++    return *m_invalidComputePassEncoder;
++}
++
++Ref<BindGroupLayout> DeviceImpl::emptyBindGroupLayout() const
++{
++    if (!m_emptyBindGroupLayout) {
++        WGPUBindGroupLayoutDescriptor descriptor = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
++        m_emptyBindGroupLayout = BindGroupLayoutImpl::create(adoptWebGPU(wgpuDeviceCreateBindGroupLayout(m_backing.get(), &descriptor)), m_convertToBackingContext);
++    }
++    return *m_emptyBindGroupLayout;
++}
++#else
+ Ref<CommandEncoder> DeviceImpl::invalidCommandEncoder()
+ {
+     RELEASE_ASSERT_NOT_REACHED();
+@@ -766,6 +1412,7 @@
+ {
+     RELEASE_ASSERT_NOT_REACHED();
+ }
++#endif
+ 
+ } // namespace WebCore::WebGPU
+ 
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUDeviceImpl.h
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUDeviceImpl.h
+@@ -31,7 +31,13 @@
+ #include "WebGPUPtr.h"
+ #include "WebGPUQueueImpl.h"
+ #include <WebCore/MediaPlayerIdentifier.h>
++#if USE(DAWN)
++#include "WebGPUDeviceLostReason.h"
++#include "WebGPUError.h"
++#include <wtf/CompletionHandler.h>
++#else
+ #include <WebGPU/WebGPU.h>
++#endif
+ #include <wtf/Deque.h>
+ #include <wtf/TZoneMalloc.h>
+ 
+@@ -40,9 +46,35 @@
+ class ConvertToBackingContext;
+ enum class DeviceLostReason : uint8_t;
+ 
++#if USE(DAWN)
++// LDS (0068): what Dawn reports of a device through the callbacks of its descriptor (AdapterImpl::requestDevice),
++// kept until WebCore asks for it (resolveUncapturedErrorEvent, resolveDeviceLostPromise); on the GPU's thread
++class DawnDeviceEvents : public RefCounted<DawnDeviceEvents> {
++public:
++    static Ref<DawnDeviceEvents> create() { return adoptRef(*new DawnDeviceEvents); }
++    void uncapturedError(WGPUErrorType, String&&);
++    void lost(WGPUDeviceLostReason);
++    void whenUncapturedError(CompletionHandler<void(bool, std::optional<Error>&&)>&&);
++    void whenLost(CompletionHandler<void(DeviceLostReason)>&&);
++private:
++    Deque<std::pair<WGPUErrorType, String>> m_errors;
++    CompletionHandler<void(bool, std::optional<Error>&&)> m_errorHandler;
++    std::optional<DeviceLostReason> m_lostReason;
++    CompletionHandler<void(DeviceLostReason)> m_lostHandler;
++};
++#endif
++
+ class DeviceImpl final : public Device {
+     WTF_MAKE_TZONE_ALLOCATED(DeviceImpl);
+ public:
++#if USE(DAWN)
++    static Ref<DeviceImpl> create(WebGPUPtr<WGPUDevice>&& device, Ref<SupportedFeatures>&& features, Ref<SupportedLimits>&& limits, ConvertToBackingContext& convertToBackingContext, Ref<DawnDeviceEvents>&& events)
++    {
++        Ref result = adoptRef(*new DeviceImpl(WTF::move(device), WTF::move(features), WTF::move(limits), convertToBackingContext));
++        result->m_events = WTF::move(events);
++        return result;
++    }
++#endif
+     static Ref<DeviceImpl> create(WebGPUPtr<WGPUDevice>&& device, Ref<SupportedFeatures>&& features, Ref<SupportedLimits>&& limits, ConvertToBackingContext& convertToBackingContext)
+     {
+         return adoptRef(*new DeviceImpl(WTF::move(device), WTF::move(features), WTF::move(limits), convertToBackingContext));
+@@ -73,7 +105,9 @@
+     RefPtr<Texture> createTexture(const TextureDescriptor&) final;
+     RefPtr<Sampler> createSampler(const SamplerDescriptor&) final;
+     RefPtr<ExternalTexture> importExternalTexture(const ExternalTextureDescriptor&) final;
++#if PLATFORM(COCOA) && ENABLE(VIDEO)
+     void NODELETE updateExternalTexture(const WebCore::WebGPU::ExternalTexture&, const WebCore::MediaPlayerIdentifier&) final;
++#endif
+ 
+     RefPtr<BindGroupLayout> createBindGroupLayout(const BindGroupLayoutDescriptor&) final;
+     RefPtr<PipelineLayout> createPipelineLayout(const PipelineLayoutDescriptor&) final;
+@@ -98,15 +132,34 @@
+     void setLabelInternal(const String&) final;
+     void pauseAllErrorReporting(bool pause) final;
+ 
++#if USE(DAWN)
++    // LDS (0068): what the DOM puts in place of a finished encoder, a submitted command buffer and an ended pass
++    // (on Cocoa the GPU process's RemoteDeviceProxy answers them): one of each per device, finished, submitted or
++    // ended, so that a page's further use of them is invalid as WebGPU says
++    Ref<CommandEncoder> invalidCommandEncoder() final;
++    Ref<CommandBuffer> invalidCommandBuffer() final;
++    Ref<RenderPassEncoder> invalidRenderPassEncoder() final;
++    Ref<ComputePassEncoder> invalidComputePassEncoder() final;
++    Ref<BindGroupLayout> emptyBindGroupLayout() const final;
++#else
+     [[noreturn]] Ref<CommandEncoder> NODELETE invalidCommandEncoder() final;
+     [[noreturn]] Ref<CommandBuffer> NODELETE invalidCommandBuffer() final;
+     [[noreturn]] Ref<RenderPassEncoder> NODELETE invalidRenderPassEncoder() final;
+     [[noreturn]] Ref<ComputePassEncoder> NODELETE invalidComputePassEncoder() final;
+     [[noreturn]] Ref<BindGroupLayout> NODELETE emptyBindGroupLayout() const final;
++#endif
+ 
+     WebGPUPtr<WGPUDevice> m_backing;
+     const Ref<ConvertToBackingContext> m_convertToBackingContext;
+     const Ref<QueueImpl> m_queue;
++#if USE(DAWN)
++    RefPtr<DawnDeviceEvents> m_events;
++    RefPtr<CommandEncoder> m_invalidCommandEncoder;
++    RefPtr<CommandBuffer> m_invalidCommandBuffer;
++    RefPtr<RenderPassEncoder> m_invalidRenderPassEncoder;
++    RefPtr<ComputePassEncoder> m_invalidComputePassEncoder;
++    mutable RefPtr<BindGroupLayout> m_emptyBindGroupLayout;
++#endif
+ };
+ 
+ } // namespace WebCore::WebGPU
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUDowncastConvertToBackingContext.cpp
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUDowncastConvertToBackingContext.cpp
+@@ -182,6 +182,28 @@
+     return downcast<CompositorIntegrationImpl>(compositorIntegration);
+ }
+ 
++#if USE(DAWN)
++// LDS (0068): no WebXR objects on Dawn (XRBindingImpl and its kin build with ENABLE(WEBGPU), Cocoa's)
++WGPUXRBinding DowncastConvertToBackingContext::convertToBacking(const XRBinding&)
++{
++    return nullptr;
++}
++
++WGPUXRProjectionLayer DowncastConvertToBackingContext::convertToBacking(const XRProjectionLayer&)
++{
++    return nullptr;
++}
++
++WGPUXRSubImage DowncastConvertToBackingContext::convertToBacking(const XRSubImage&)
++{
++    return nullptr;
++}
++
++WGPUXRView DowncastConvertToBackingContext::convertToBacking(const XRView&)
++{
++    return nullptr;
++}
++#else
+ WGPUXRBinding DowncastConvertToBackingContext::convertToBacking(const XRBinding& xrBinding)
+ {
+     return downcast<XRBindingImpl>(xrBinding).backing();
+@@ -201,6 +223,7 @@
+ {
+     return downcast<XRViewImpl>(xrView).backing();
+ }
++#endif
+ 
+ } // namespace WebCore::WebGPU
+ 
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUExternalTextureImpl.cpp
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUExternalTextureImpl.cpp
+@@ -30,7 +30,9 @@
+ 
+ #include "WebGPUConvertToBackingContext.h"
+ #include "WebGPUExternalTextureDescriptor.h"
++#if !USE(DAWN)
+ #include <WebGPU/WebGPUExt.h>
++#endif
+ #include <wtf/TZoneMallocInlines.h>
+ 
+ namespace WebCore::WebGPU {
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUExternalTextureImpl.h
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUExternalTextureImpl.h
+@@ -31,8 +31,10 @@
+ #include "WebGPUExternalTextureDescriptor.h"
+ #include "WebGPUPredefinedColorSpace.h"
+ #include "WebGPUPtr.h"
++#if !USE(DAWN)
+ #include <WebGPU/WebGPU.h>
+ #include <WebGPU/WebGPUExt.h>
++#endif
+ #include <wtf/TZoneMalloc.h>
+ 
+ namespace WebCore::WebGPU {
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUImpl.cpp
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUImpl.cpp
+@@ -36,8 +36,10 @@
+ #include <WebCore/GraphicsContext.h>
+ #include <WebCore/IntSize.h>
+ #include <WebCore/NativeImage.h>
++#if !USE(DAWN)
+ #include <WebGPU/WebGPUExt.h>
+ #include <wtf/BlockPtr.h>
++#endif
+ #include <wtf/TZoneMallocInlines.h>
+ 
+ namespace WebCore::WebGPU {
+@@ -52,6 +54,61 @@
+ 
+ GPUImpl::~GPUImpl() = default;
+ 
++#if USE(DAWN)
++// LDS (0068): only a CPU adapter on Dawn's Vulkan backend (lavapipe or SwiftShader), never a GPU of this host: an adapter
++// of another type is refused (null), and the runner gives the Vulkan loader the software driver only (VK_DRIVER_FILES;
++// Dawn's forceFallbackAdapter takes SwiftShader alone). Its identity is not the host's either (AdapterImpl, LDS_WEBGPU_*).
++void GPUImpl::requestAdapter(const RequestAdapterOptions& options, CompletionHandler<void(RefPtr<Adapter>&&)>&& callback)
++{
++    Ref convertToBackingContext = m_convertToBackingContext;
++    WGPURequestAdapterOptions backingOptions {
++        .nextInChain = nullptr,
++        .featureLevel = WGPUFeatureLevel_Core,
++        .powerPreference = WGPUPowerPreference_Undefined,
++        .forceFallbackAdapter = false,
++        .backendType = WGPUBackendType_Vulkan,
++        .compatibleSurface = nullptr,
++    };
++    UNUSED_PARAM(options); // one adapter, whatever the page prefers: Safari's Metal adapter has no fallback either
++    using Handler = Function<void(WGPURequestAdapterStatus, WGPUAdapter)>;
++    auto* handler = new Handler([convertToBackingContext, callback = WTF::move(callback)](WGPURequestAdapterStatus status, WGPUAdapter adapter) mutable {
++        convertToBackingContext->dawnDidCall();
++        WGPUAdapterInfo info = WGPU_ADAPTER_INFO_INIT;
++        bool isCPU = status == WGPURequestAdapterStatus_Success && wgpuAdapterGetInfo(adapter, &info) == WGPUStatus_Success && info.adapterType == WGPUAdapterType_CPU;
++        if (status == WGPURequestAdapterStatus_Success)
++            wgpuAdapterInfoFreeMembers(info);
++        if (!isCPU) {
++            if (adapter)
++                wgpuAdapterRelease(adapter);
++            callback(nullptr);
++            return;
++        }
++        callback(AdapterImpl::create(adoptWebGPU(adapter), convertToBackingContext));
++    });
++    WGPURequestAdapterCallbackInfo callbackInfo {
++        .nextInChain = nullptr,
++        .mode = WGPUCallbackMode_AllowProcessEvents,
++        .callback = [](WGPURequestAdapterStatus status, WGPUAdapter adapter, WGPUStringView, void* userdata, void*) {
++            std::unique_ptr<Handler> handler { static_cast<Handler*>(userdata) };
++            (*handler)(status, adapter);
++        },
++        .userdata1 = handler,
++        .userdata2 = nullptr,
++    };
++    convertToBackingContext->dawnWillCall();
++    wgpuInstanceRequestAdapter(m_backing.get(), &backingOptions, callbackInfo);
++}
++
++// LDS (0068): the canvas's textures are the presentation context's own (no IOSurface), read back by the compositor
++// integration into the canvas's image buffer (GPUCanvasContext.cpp)
++RefPtr<PresentationContext> GPUImpl::createPresentationContext(const PresentationContextDescriptor& presentationContextDescriptor)
++{
++    Ref compositorIntegration { m_convertToBackingContext->convertToBacking(protect(presentationContextDescriptor.compositorIntegration)) };
++    auto result = PresentationContextImpl::create(nullptr, m_convertToBackingContext);
++    compositorIntegration->setPresentationContext(result);
++    return result;
++}
++#else
+ static void requestAdapterCallback(WGPURequestAdapterStatus status, WGPUAdapter adapter, const char* message, void* userdata)
+ {
+     auto block = reinterpret_cast<void(^)(WGPURequestAdapterStatus, WGPUAdapter, const char*)>(userdata);
+@@ -110,6 +167,7 @@
+     compositorIntegration->setPresentationContext(result);
+     return result;
+ }
++#endif
+ 
+ RefPtr<CompositorIntegration> GPUImpl::createCompositorIntegration()
+ {
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUImpl.h
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUImpl.h
+@@ -30,8 +30,10 @@
+ #include "WebGPU.h"
+ #include "WebGPUConvertToBackingContext.h"
+ #include "WebGPUPtr.h"
++#if !USE(DAWN)
+ #include <WebGPU/WebGPU.h>
+ #include <WebGPU/WebGPUExt.h>
++#endif
+ #include <wtf/CompletionHandler.h>
+ #include <wtf/Deque.h>
+ #include <wtf/Function.h>
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUPipelineLayoutImpl.cpp
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUPipelineLayoutImpl.cpp
+@@ -29,7 +29,9 @@
+ #if HAVE(WEBGPU_IMPLEMENTATION)
+ 
+ #include "WebGPUConvertToBackingContext.h"
++#if !USE(DAWN)
+ #include <WebGPU/WebGPUExt.h>
++#endif
+ #include <wtf/TZoneMallocInlines.h>
+ 
+ namespace WebCore::WebGPU {
+@@ -46,6 +48,10 @@
+ 
+ void PipelineLayoutImpl::setLabelInternal(const String& label)
+ {
++#if USE(DAWN)
++    if (!m_backing) // the auto layout (DeviceImpl::createPipelineLayout)
++        return;
++#endif
+     wgpuPipelineLayoutSetLabel(m_backing.get(), label.utf8().data());
+ }
+ 
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUPipelineLayoutImpl.h
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUPipelineLayoutImpl.h
+@@ -29,7 +29,9 @@
+ 
+ #include "WebGPUPipelineLayout.h"
+ #include "WebGPUPtr.h"
++#if !USE(DAWN)
+ #include <WebGPU/WebGPU.h>
++#endif
+ #include <wtf/TZoneMalloc.h>
+ 
+ namespace WebCore::WebGPU {
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUPresentationContextImpl.cpp
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUPresentationContextImpl.cpp
+@@ -28,12 +28,19 @@
+ 
+ #if HAVE(WEBGPU_IMPLEMENTATION)
+ 
++#include "ImageBuffer.h"
+ #include "NativeImage.h"
++#include "PixelBuffer.h"
++#include <bit>
++#include <cmath>
++#include <wtf/TZoneMallocInlines.h>
+ #include "WebGPUCanvasConfiguration.h"
+ #include "WebGPUConvertToBackingContext.h"
+ #include "WebGPUDeviceImpl.h"
+ #include "WebGPUTextureImpl.h"
++#if !USE(DAWN)
+ #include <WebGPU/WebGPUExt.h>
++#endif
+ 
+ #if PLATFORM(COCOA)
+ #include <wtf/MachSendRight.h>
+@@ -57,6 +64,153 @@
+     m_height = height;
+ }
+ 
++#if USE(DAWN)
++bool PresentationContextImpl::configure(const CanvasConfiguration& canvasConfiguration)
++{
++    Ref convertToBackingContext = m_convertToBackingContext;
++    m_format = canvasConfiguration.format;
++    m_device = convertToBackingContext->convertToBacking(protect(canvasConfiguration.device));
++    // the canvas reads its frames back: a copy source always (the page's texture reports its configured usage)
++    m_usage = convertToBackingContext->convertTextureUsageFlagsToBacking(canvasConfiguration.usage) | WGPUTextureUsage_CopySrc;
++    m_viewFormats = canvasConfiguration.viewFormats.map([&](auto format) {
++        return convertToBackingContext->convertToBacking(format);
++    });
++    m_opaque = canvasConfiguration.compositingAlphaMode == CanvasAlphaMode::Opaque;
++    m_currentTexture = nullptr;
++    m_presentedTexture = nullptr;
++    return true;
++}
++
++void PresentationContextImpl::unconfigure()
++{
++    m_device = nullptr;
++    m_format = TextureFormat::Bgra8unorm;
++    m_width = 0;
++    m_height = 0;
++    m_currentTexture = nullptr;
++    m_presentedTexture = nullptr;
++}
++
++RefPtr<Texture> PresentationContextImpl::getCurrentTexture(uint32_t)
++{
++    if (!m_device)
++        return nullptr;
++    if (!m_currentTexture) {
++        Ref convertToBackingContext = m_convertToBackingContext;
++        WGPUTextureDescriptor descriptor = WGPU_TEXTURE_DESCRIPTOR_INIT;
++        descriptor.label = wgpuStringView("canvas backing");
++        descriptor.usage = m_usage;
++        descriptor.dimension = WGPUTextureDimension_2D;
++        descriptor.size = { std::max(1u, m_width), std::max(1u, m_height), 1 };
++        descriptor.format = convertToBackingContext->convertToBacking(m_format);
++        descriptor.viewFormatCount = m_viewFormats.size();
++        descriptor.viewFormats = m_viewFormats.size() ? m_viewFormats.span().data() : nullptr;
++        auto texture = adoptWebGPU(wgpuDeviceCreateTexture(m_device.get(), &descriptor));
++        if (!texture)
++            return nullptr;
++        m_currentTexture = TextureImpl::create(WTF::move(texture), m_format, TextureDimension::_2d, convertToBackingContext);
++    }
++    return m_currentTexture;
++}
++
++void PresentationContextImpl::present(uint32_t, bool)
++{
++    if (RefPtr currentTexture = m_currentTexture)
++        m_presentedTexture = protect(m_convertToBackingContext)->convertToBacking(*currentTexture);
++    m_currentTexture = nullptr;
++}
++
++RefPtr<WebCore::NativeImage> PresentationContextImpl::getMetalTextureAsNativeImage(uint32_t, bool& isIOSurfaceSupportedFormat)
++{
++    isIOSurfaceSupportedFormat = false;
++    return nullptr;
++}
++
++static float halfToFloat(uint16_t half)
++{
++    uint32_t sign = (half & 0x8000) << 16, exponent = (half >> 10) & 0x1f, mantissa = half & 0x3ff;
++    uint32_t bits;
++    if (!exponent)
++        return (sign ? -1.f : 1.f) * std::ldexp(static_cast<float>(mantissa), -24);
++    if (exponent == 31)
++        bits = sign | 0x7f800000 | (mantissa << 13);
++    else
++        bits = sign | ((exponent + 112) << 23) | (mantissa << 13);
++    return std::bit_cast<float>(bits);
++}
++
++bool PresentationContextImpl::copyPresentedTexture(WebCore::ImageBuffer& imageBuffer)
++{
++    if (!m_device || !m_presentedTexture)
++        return false;
++    uint32_t width = wgpuTextureGetWidth(m_presentedTexture.get()), height = wgpuTextureGetHeight(m_presentedTexture.get());
++    bool isHalfFloat = m_format == TextureFormat::Rgba16float;
++    uint32_t texelSize = isHalfFloat ? 8 : 4;
++    uint32_t bytesPerRow = roundUpToMultipleOf<256>(width * texelSize);
++    uint64_t size = static_cast<uint64_t>(bytesPerRow) * height;
++
++    WGPUBufferDescriptor bufferDescriptor = WGPU_BUFFER_DESCRIPTOR_INIT;
++    bufferDescriptor.usage = WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst;
++    bufferDescriptor.size = size;
++    auto buffer = adoptWebGPU(wgpuDeviceCreateBuffer(m_device.get(), &bufferDescriptor));
++    auto encoder = adoptWebGPU(wgpuDeviceCreateCommandEncoder(m_device.get(), nullptr));
++    if (!buffer || !encoder)
++        return false;
++    WGPUTexelCopyTextureInfo source { m_presentedTexture.get(), 0, { 0, 0, 0 }, WGPUTextureAspect_All };
++    WGPUTexelCopyBufferInfo destination { { 0, bytesPerRow, height }, buffer.get() };
++    WGPUExtent3D extent { width, height, 1 };
++    wgpuCommandEncoderCopyTextureToBuffer(encoder.get(), &source, &destination, &extent);
++    auto commands = adoptWebGPU(wgpuCommandEncoderFinish(encoder.get(), nullptr));
++    auto queue = adoptWebGPU(wgpuDeviceGetQueue(m_device.get()));
++    WGPUCommandBuffer commandBuffer = commands.get();
++    wgpuQueueSubmit(queue.get(), 1, &commandBuffer);
++
++    bool mapped = false;
++    WGPUBufferMapCallbackInfo callbackInfo {
++        .nextInChain = nullptr,
++        .mode = WGPUCallbackMode_WaitAnyOnly,
++        .callback = [](WGPUMapAsyncStatus status, WGPUStringView, void* userdata, void*) {
++            *static_cast<bool*>(userdata) = status == WGPUMapAsyncStatus_Success;
++        },
++        .userdata1 = &mapped,
++        .userdata2 = nullptr,
++    };
++    auto future = wgpuBufferMapAsync(buffer.get(), WGPUMapMode_Read, 0, size, callbackInfo);
++    if (!m_convertToBackingContext->dawnWait(future) || !mapped)
++        return false;
++    auto* data = static_cast<const uint8_t*>(wgpuBufferGetConstMappedRange(buffer.get(), 0, size));
++    if (!data) {
++        wgpuBufferUnmap(buffer.get());
++        return false;
++    }
++    // 8-bit RGBA or BGRA rows, premultiplied (WebGPU's canvas contents); rgba16float clamped to 8 bits
++    Vector<uint8_t> pixels(static_cast<size_t>(width) * height * 4);
++    auto mapped8 = unsafeMakeSpan(data, size);
++    for (uint32_t y = 0; y < height; ++y) {
++        auto row = mapped8.subspan(static_cast<size_t>(y) * bytesPerRow);
++        auto out = pixels.mutableSpan().subspan(static_cast<size_t>(y) * width * 4, width * 4);
++        if (isHalfFloat) {
++            for (uint32_t i = 0; i < width * 4; ++i) {
++                uint16_t half = row[i * 2] | (row[i * 2 + 1] << 8);
++                out[i] = static_cast<uint8_t>(std::clamp(halfToFloat(half), 0.f, 1.f) * 255.f + 0.5f);
++            }
++        } else
++            memcpySpan(out, row.first(width * 4));
++        if (m_opaque) {
++            for (uint32_t x = 0; x < width; ++x)
++                out[x * 4 + 3] = 255;
++        }
++    }
++    wgpuBufferUnmap(buffer.get());
++    auto pixelFormat = m_format == TextureFormat::Bgra8unorm || m_format == TextureFormat::Bgra8unormSRGB ? PixelFormat::BGRA8 : PixelFormat::RGBA8;
++    PixelBufferFormat format { AlphaPremultiplication::Premultiplied, pixelFormat, DestinationColorSpace::SRGB() };
++    auto view = PixelBufferSourceView::create(format, IntSize(width, height), pixels.span());
++    if (!view)
++        return false;
++    imageBuffer.putPixelBuffer(*view, IntRect(0, 0, width, height));
++    return true;
++}
++#else
+ static WGPUToneMappingMode NODELETE convertToToneMappingMode(WebCore::WebGPU::CanvasToneMappingMode toneMappingMode)
+ {
+     switch (toneMappingMode) {
+@@ -172,6 +326,7 @@
+ 
+     return nullptr;
+ }
++#endif
+ 
+ } // namespace WebCore::WebGPU
+ 
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUPresentationContextImpl.h
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUPresentationContextImpl.h
+@@ -31,14 +31,25 @@
+ #include "WebGPUPresentationContext.h"
+ #include "WebGPUPtr.h"
+ #include "WebGPUTextureFormat.h"
+-#include <IOSurface/IOSurfaceRef.h>
++#if !USE(DAWN)
+ #include <WebGPU/WebGPU.h>
++#endif
++#if PLATFORM(COCOA)
++#include <IOSurface/IOSurfaceRef.h>
++#endif
+ #include <wtf/TZoneMalloc.h>
+ 
++namespace WebCore {
++class ImageBuffer;
++}
++
+ namespace WebCore::WebGPU {
+ 
+ class ConvertToBackingContext;
+ class TextureImpl;
++#if USE(DAWN)
++class Device;
++#endif
+ 
+ class PresentationContextImpl final : public PresentationContext {
+     WTF_MAKE_TZONE_ALLOCATED(PresentationContextImpl);
+@@ -57,6 +68,11 @@
+     WGPUSurface backing() const { return m_backing.get(); }
+     bool isPresentationContextImpl() const final { return true; }
+     RefPtr<WebCore::NativeImage> getMetalTextureAsNativeImage(uint32_t bufferIndex, bool& isIOSurfaceSupportedFormat) final;
++#if USE(DAWN)
++    // LDS (0068): the presented frame's pixels into the canvas's image buffer (a copy to a buffer, mapped: waits)
++    bool copyPresentedTexture(WebCore::ImageBuffer&);
++    void setAlphaMode(bool opaque) { m_opaque = opaque; }
++#endif
+ 
+ private:
+     friend class DowncastConvertToBackingContext;
+@@ -78,7 +94,17 @@
+     uint32_t m_height { 0 };
+ 
+     WebGPUPtr<WGPUSurface> m_backing;
++#if USE(DAWN)
++    // LDS (0068): the canvas's textures are this context's own, made for each frame on the configured device; the
++    // presented one stays until the next frame is presented, for the canvas to show and export
++    WebGPUPtr<WGPUDevice> m_device;
++    WGPUTextureUsage m_usage { 0 };
++    Vector<WGPUTextureFormat> m_viewFormats;
++    WebGPUPtr<WGPUTexture> m_presentedTexture;
++    bool m_opaque { true };
++#else
+     WebGPUPtr<WGPUSwapChain> m_swapChain;
++#endif
+     const Ref<ConvertToBackingContext> m_convertToBackingContext;
+     RefPtr<TextureImpl> m_currentTexture;
+ };
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUPtr.h
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUPtr.h
+@@ -27,11 +27,123 @@
+ 
+ #if HAVE(WEBGPU_IMPLEMENTATION)
+ 
++#if USE(DAWN)
++#include <webgpu/webgpu.h>
++#include <wtf/Vector.h>
++#include <wtf/text/WTFString.h>
++#else
+ #include <WebGPU/WebGPU.h>
+ #include <WebGPU/WebGPUExt.h>
++#endif
+ #include <type_traits>
+ #include <wtf/RefPtr.h>
+ 
++#if USE(DAWN)
++// LDS (0068): this implementation calls WebKit's own C API (Source/WebGPU's WebGPU.h, Metal); on Dawn
++// it calls Dawn's webgpu.h. The names and forms WebKit's API has and Dawn's lacks, on Dawn's (C++ overloads of its
++// C functions); the calls whose meaning differs (callbacks, limits, surfaces) are changed where they are made.
++using WGPUBufferUsageFlags = WGPUBufferUsage;
++using WGPUTextureUsageFlags = WGPUTextureUsage;
++using WGPUShaderStageFlags = WGPUShaderStage;
++using WGPUColorWriteMaskFlags = WGPUColorWriteMask;
++using WGPUMapModeFlags = WGPUMapMode;
++using WGPUImageCopyTexture = WGPUTexelCopyTextureInfo;
++using WGPUImageCopyBuffer = WGPUTexelCopyBufferInfo;
++using WGPUTextureDataLayout = WGPUTexelCopyBufferLayout;
++
++inline constexpr WGPUVertexFormat WGPUVertexFormat_Unorm1010102 = WGPUVertexFormat_Unorm10_10_10_2;
++inline constexpr WGPUVertexFormat WGPUVertexFormat_Unorm8x4Bgra = WGPUVertexFormat_Unorm8x4BGRA;
++inline constexpr WGPUTextureUsage WGPUTextureUsage_Transient = WGPUTextureUsage_TransientAttachment;
++
++inline WGPUStringView wgpuStringView(const char* string) { return { string, WGPU_STRLEN }; }
++
++// Dawn has no invalid handles WebKit's API reports (an error object is a handle too): a handle is valid when it exists
++#define LDS_WGPU_HANDLE(Type) \
++    inline void wgpu##Type##Reference(WGPU##Type handle) { wgpu##Type##AddRef(handle); } \
++    inline bool wgpu##Type##IsValid(WGPU##Type handle) { return !!handle; }
++#define LDS_WGPU_LABELED_HANDLE(Type) LDS_WGPU_HANDLE(Type) \
++    inline void wgpu##Type##SetLabel(WGPU##Type handle, const char* label) { wgpu##Type##SetLabel(handle, wgpuStringView(label)); }
++#define LDS_WGPU_DEBUG_COMMANDS(Type) \
++    inline void wgpu##Type##InsertDebugMarker(WGPU##Type handle, const char* label) { wgpu##Type##InsertDebugMarker(handle, wgpuStringView(label)); } \
++    inline void wgpu##Type##PushDebugGroup(WGPU##Type handle, const char* label) { wgpu##Type##PushDebugGroup(handle, wgpuStringView(label)); }
++LDS_WGPU_HANDLE(Adapter)
++LDS_WGPU_HANDLE(Instance)
++LDS_WGPU_HANDLE(Surface)
++LDS_WGPU_LABELED_HANDLE(BindGroup)
++LDS_WGPU_LABELED_HANDLE(BindGroupLayout)
++LDS_WGPU_LABELED_HANDLE(Buffer)
++LDS_WGPU_LABELED_HANDLE(CommandBuffer)
++LDS_WGPU_LABELED_HANDLE(CommandEncoder)
++LDS_WGPU_LABELED_HANDLE(ComputePassEncoder)
++LDS_WGPU_LABELED_HANDLE(ComputePipeline)
++LDS_WGPU_LABELED_HANDLE(Device)
++LDS_WGPU_LABELED_HANDLE(ExternalTexture)
++LDS_WGPU_LABELED_HANDLE(PipelineLayout)
++LDS_WGPU_LABELED_HANDLE(QuerySet)
++LDS_WGPU_LABELED_HANDLE(Queue)
++LDS_WGPU_LABELED_HANDLE(RenderBundle)
++LDS_WGPU_LABELED_HANDLE(RenderBundleEncoder)
++LDS_WGPU_LABELED_HANDLE(RenderPassEncoder)
++LDS_WGPU_LABELED_HANDLE(RenderPipeline)
++LDS_WGPU_LABELED_HANDLE(Sampler)
++LDS_WGPU_LABELED_HANDLE(ShaderModule)
++LDS_WGPU_LABELED_HANDLE(Texture)
++LDS_WGPU_LABELED_HANDLE(TextureView)
++LDS_WGPU_DEBUG_COMMANDS(CommandEncoder)
++LDS_WGPU_DEBUG_COMMANDS(ComputePassEncoder)
++LDS_WGPU_DEBUG_COMMANDS(RenderBundleEncoder)
++LDS_WGPU_DEBUG_COMMANDS(RenderPassEncoder)
++#undef LDS_WGPU_DEBUG_COMMANDS
++#undef LDS_WGPU_LABELED_HANDLE
++#undef LDS_WGPU_HANDLE
++
++inline void wgpuComputePassEncoderSetBindGroup(WGPUComputePassEncoder encoder, uint32_t index, WGPUBindGroup group, std::optional<Vector<uint32_t>>&& offsets)
++{
++    wgpuComputePassEncoderSetBindGroup(encoder, index, group, offsets ? offsets->size() : 0, offsets ? offsets->span().data() : nullptr);
++}
++inline void wgpuRenderPassEncoderSetBindGroup(WGPURenderPassEncoder encoder, uint32_t index, WGPUBindGroup group, std::optional<Vector<uint32_t>>&& offsets)
++{
++    wgpuRenderPassEncoderSetBindGroup(encoder, index, group, offsets ? offsets->size() : 0, offsets ? offsets->span().data() : nullptr);
++}
++inline void wgpuRenderBundleEncoderSetBindGroupWithDynamicOffsets(WGPURenderBundleEncoder encoder, uint32_t index, WGPUBindGroup group, std::optional<Vector<uint32_t>>&& offsets)
++{
++    wgpuRenderBundleEncoderSetBindGroup(encoder, index, group, offsets ? offsets->size() : 0, offsets ? offsets->span().data() : nullptr);
++}
++inline void wgpuQueueWriteBuffer(WGPUQueue queue, WGPUBuffer buffer, uint64_t offset, std::span<uint8_t> data)
++{
++    wgpuQueueWriteBuffer(queue, buffer, offset, data.data(), data.size());
++}
++inline void wgpuQueueWriteTexture(WGPUQueue queue, const WGPUTexelCopyTextureInfo* destination, std::span<uint8_t> data, const WGPUTexelCopyBufferLayout* layout, const WGPUExtent3D* size)
++{
++    wgpuQueueWriteTexture(queue, destination, data.data(), data.size(), layout, size);
++}
++
++// the canvas's presentation context has no surface on Dawn (PresentationContextImpl)
++inline bool wgpuPresentationContextIsValid(WGPUSurface) { return true; }
++
++// WebKit's own: a destroyed texture made usable again (video frames), external textures updated in place (Cocoa's
++// video); a video's external texture is not imported on Dawn (DeviceImpl::importExternalTexture)
++inline void wgpuTextureUndestroy(WGPUTexture) { }
++inline void wgpuExternalTextureUndestroy(WGPUExternalTexture) { }
++inline bool wgpuBindGroupUpdateExternalTextures(WGPUBindGroup, WGPUExternalTexture) { return false; }
++
++namespace WebCore::WebGPU {
++String dawnString(WGPUStringView); // WebGPUAdapterImpl.cpp
++}
++
++// WebKit's WebXR objects, which Dawn's API lacks: never created on Dawn (ENABLE_WEBXR is off)
++#define LDS_WGPU_ABSENT_HANDLE(Type) \
++    typedef struct WGPU##Type##Impl* WGPU##Type; \
++    inline void wgpu##Type##Reference(WGPU##Type) { } \
++    inline void wgpu##Type##Release(WGPU##Type) { } \
++    inline bool wgpu##Type##IsValid(WGPU##Type) { return false; }
++LDS_WGPU_ABSENT_HANDLE(XRBinding)
++LDS_WGPU_ABSENT_HANDLE(XRProjectionLayer)
++LDS_WGPU_ABSENT_HANDLE(XRSubImage)
++LDS_WGPU_ABSENT_HANDLE(XRView)
++#undef LDS_WGPU_ABSENT_HANDLE
++#endif
++
+ namespace WebCore::WebGPU {
+ 
+ template<typename WGPUT>
+@@ -85,7 +197,9 @@
+ template <> struct WebGPURefDerefTraits<WGPUSampler> : public BaseWebGPURefDerefTraits<WGPUSampler, wgpuSamplerReference, wgpuSamplerRelease> { };
+ template <> struct WebGPURefDerefTraits<WGPUShaderModule> : public BaseWebGPURefDerefTraits<WGPUShaderModule, wgpuShaderModuleReference, wgpuShaderModuleRelease> { };
+ template <> struct WebGPURefDerefTraits<WGPUSurface> : public BaseWebGPURefDerefTraits<WGPUSurface, wgpuSurfaceReference, wgpuSurfaceRelease> { };
++#if !USE(DAWN)
+ template <> struct WebGPURefDerefTraits<WGPUSwapChain> : public BaseWebGPURefDerefTraits<WGPUSwapChain, wgpuSwapChainReference, wgpuSwapChainRelease> { };
++#endif
+ template <> struct WebGPURefDerefTraits<WGPUTexture> : public BaseWebGPURefDerefTraits<WGPUTexture, wgpuTextureReference, wgpuTextureRelease> { };
+ template <> struct WebGPURefDerefTraits<WGPUTextureView> : public BaseWebGPURefDerefTraits<WGPUTextureView, wgpuTextureViewReference, wgpuTextureViewRelease> { };
+ template <> struct WebGPURefDerefTraits<WGPUExternalTexture> : public BaseWebGPURefDerefTraits<WGPUExternalTexture, wgpuExternalTextureReference, wgpuExternalTextureRelease> { };
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUQuerySetImpl.cpp
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUQuerySetImpl.cpp
+@@ -29,7 +29,9 @@
+ #if HAVE(WEBGPU_IMPLEMENTATION)
+ 
+ #include "WebGPUConvertToBackingContext.h"
++#if !USE(DAWN)
+ #include <WebGPU/WebGPUExt.h>
++#endif
+ #include <wtf/TZoneMallocInlines.h>
+ 
+ namespace WebCore::WebGPU {
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUQuerySetImpl.h
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUQuerySetImpl.h
+@@ -29,7 +29,9 @@
+ 
+ #include "WebGPUPtr.h"
+ #include "WebGPUQuerySet.h"
++#if !USE(DAWN)
+ #include <WebGPU/WebGPU.h>
++#endif
+ #include <wtf/TZoneMalloc.h>
+ 
+ namespace WebCore::WebGPU {
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUQueueImpl.cpp
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUQueueImpl.cpp
+@@ -32,8 +32,10 @@
+ #include "WebGPUCommandBufferImpl.h"
+ #include "WebGPUConvertToBackingContext.h"
+ #include "WebGPUTextureImpl.h"
++#if !USE(DAWN)
+ #include <WebGPU/WebGPUExt.h>
+ #include <wtf/BlockPtr.h>
++#endif
+ #include <wtf/TZoneMallocInlines.h>
+ 
+ namespace WebCore::WebGPU {
+@@ -48,6 +50,64 @@
+ 
+ QueueImpl::~QueueImpl() = default;
+ 
++#if USE(DAWN)
++// LDS (0068): the queue on Dawn. Its callback runs in the GPU's event pump (ConvertToBackingContext::dawnWillCall),
++// which also ticks the device while submitted work runs (Dawn's deferred deletions, error reports).
++void QueueImpl::submit(Vector<Ref<WebGPU::CommandBuffer>>&& commandBuffers)
++{
++    auto backingCommandBuffers = commandBuffers.map([&](auto commandBuffer) {
++        return protect(m_convertToBackingContext)->convertToBacking(commandBuffer);
++    });
++    wgpuQueueSubmit(m_backing.get(), backingCommandBuffers.size(), backingCommandBuffers.span().data());
++    onSubmittedWorkDone([] { });
++}
++
++void QueueImpl::onSubmittedWorkDone(CompletionHandler<void()>&& callback)
++{
++    Ref convertToBackingContext = m_convertToBackingContext;
++    using Handler = Function<void()>;
++    auto* handler = new Handler([convertToBackingContext, callback = WTF::move(callback)]() mutable {
++        convertToBackingContext->dawnDidCall();
++        callback();
++    });
++    WGPUQueueWorkDoneCallbackInfo callbackInfo {
++        .nextInChain = nullptr,
++        .mode = WGPUCallbackMode_AllowProcessEvents,
++        .callback = [](WGPUQueueWorkDoneStatus, WGPUStringView, void* userdata, void*) {
++            std::unique_ptr<Handler> handler { static_cast<Handler*>(userdata) };
++            (*handler)();
++        },
++        .userdata1 = handler,
++        .userdata2 = nullptr,
++    };
++    convertToBackingContext->dawnWillCall();
++    wgpuQueueOnSubmittedWorkDone(m_backing.get(), callbackInfo);
++}
++
++void QueueImpl::writeBuffer(const Buffer& buffer, Size64 bufferOffset, std::span<const uint8_t> source, Size64 dataOffset, std::optional<Size64> size)
++{
++    auto data = source.subspan(dataOffset, size.value_or(source.size() - dataOffset));
++    wgpuQueueWriteBuffer(m_backing.get(), protect(m_convertToBackingContext)->convertToBacking(buffer), bufferOffset, data.data(), data.size());
++}
++
++void QueueImpl::writeTexture(const ImageCopyTexture& destination, std::span<const uint8_t> source, const ImageDataLayout& dataLayout, const Extent3D& size)
++{
++    Ref convertToBackingContext = m_convertToBackingContext;
++    WGPUTexelCopyTextureInfo backingDestination {
++        .texture = convertToBackingContext->convertToBacking(protect(destination.texture)),
++        .mipLevel = destination.mipLevel,
++        .origin = destination.origin ? convertToBackingContext->convertToBacking(*destination.origin) : WGPUOrigin3D { 0, 0, 0 },
++        .aspect = convertToBackingContext->convertToBacking(destination.aspect),
++    };
++    WGPUTexelCopyBufferLayout backingDataLayout {
++        .offset = dataLayout.offset,
++        .bytesPerRow = dataLayout.bytesPerRow.value_or(WGPU_COPY_STRIDE_UNDEFINED),
++        .rowsPerImage = dataLayout.rowsPerImage.value_or(WGPU_COPY_STRIDE_UNDEFINED),
++    };
++    WGPUExtent3D backingSize = convertToBackingContext->convertToBacking(size);
++    wgpuQueueWriteTexture(m_backing.get(), &backingDestination, source.data(), source.size(), &backingDataLayout, &backingSize);
++}
++#else
+ void QueueImpl::submit(Vector<Ref<WebGPU::CommandBuffer>>&& commandBuffers)
+ {
+     auto backingCommandBuffers = commandBuffers.map([&](auto commandBuffer) {
+@@ -90,6 +150,7 @@
+ {
+     RELEASE_ASSERT_NOT_REACHED();
+ }
++#endif
+ 
+ void QueueImpl::writeBufferNoCopy(
+     const Buffer& buffer,
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUQueueImpl.h
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUQueueImpl.h
+@@ -29,7 +29,9 @@
+ 
+ #include "WebGPUPtr.h"
+ #include "WebGPUQueue.h"
++#if !USE(DAWN)
+ #include <WebGPU/WebGPU.h>
++#endif
+ #include <wtf/Deque.h>
+ #include <wtf/TZoneMalloc.h>
+ 
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPURenderBundleEncoderImpl.cpp
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPURenderBundleEncoderImpl.cpp
+@@ -33,7 +33,9 @@
+ #include "WebGPUConvertToBackingContext.h"
+ #include "WebGPURenderBundleImpl.h"
+ #include "WebGPURenderPipelineImpl.h"
++#if !USE(DAWN)
+ #include <WebGPU/WebGPUExt.h>
++#endif
+ #include <wtf/TZoneMallocInlines.h>
+ 
+ namespace WebCore::WebGPU {
+@@ -94,6 +96,14 @@
+     wgpuRenderBundleEncoderSetBindGroupWithDynamicOffsets(m_backing.get(), index, bindGroup ? m_convertToBackingContext->convertToBacking(*bindGroup) : nullptr, WTF::move(dynamicOffsets));
+ }
+ 
++#if USE(DAWN)
++// LDS (0068): a Uint32Array's offsets (Cocoa's GPU process took them; here Dawn does)
++void RenderBundleEncoderImpl::setBindGroup(Index32 index, const BindGroup* bindGroup, std::span<const uint32_t> offsets, Size64 start, Size32 length)
++{
++    auto used = offsets.subspan(start, length);
++    wgpuRenderBundleEncoderSetBindGroup(m_backing.get(), index, bindGroup ? m_convertToBackingContext->convertToBacking(*bindGroup) : nullptr, used.size(), used.data());
++}
++#else
+ void RenderBundleEncoderImpl::setBindGroup(Index32, const BindGroup*,
+     std::span<const uint32_t>,
+     Size64,
+@@ -101,6 +111,7 @@
+ {
+     RELEASE_ASSERT_NOT_REACHED();
+ }
++#endif
+ 
+ void RenderBundleEncoderImpl::pushDebugGroup(String&& groupLabel)
+ {
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPURenderBundleEncoderImpl.h
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPURenderBundleEncoderImpl.h
+@@ -29,7 +29,9 @@
+ 
+ #include "WebGPUPtr.h"
+ #include "WebGPURenderBundleEncoder.h"
++#if !USE(DAWN)
+ #include <WebGPU/WebGPU.h>
++#endif
+ #include <wtf/TZoneMalloc.h>
+ 
+ namespace WebCore::WebGPU {
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPURenderBundleImpl.cpp
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPURenderBundleImpl.cpp
+@@ -29,7 +29,9 @@
+ #if HAVE(WEBGPU_IMPLEMENTATION)
+ 
+ #include "WebGPUConvertToBackingContext.h"
++#if !USE(DAWN)
+ #include <WebGPU/WebGPUExt.h>
++#endif
+ #include <wtf/TZoneMallocInlines.h>
+ 
+ namespace WebCore::WebGPU {
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPURenderBundleImpl.h
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPURenderBundleImpl.h
+@@ -29,7 +29,9 @@
+ 
+ #include "WebGPUPtr.h"
+ #include "WebGPURenderBundle.h"
++#if !USE(DAWN)
+ #include <WebGPU/WebGPU.h>
++#endif
+ #include <wtf/TZoneMalloc.h>
+ 
+ namespace WebCore::WebGPU {
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPURenderPassEncoderImpl.cpp
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPURenderPassEncoderImpl.cpp
+@@ -34,7 +34,9 @@
+ #include "WebGPUQuerySetImpl.h"
+ #include "WebGPURenderBundleImpl.h"
+ #include "WebGPURenderPipelineImpl.h"
++#if !USE(DAWN)
+ #include <WebGPU/WebGPUExt.h>
++#endif
+ #include <wtf/TZoneMallocInlines.h>
+ 
+ namespace WebCore::WebGPU {
+@@ -94,10 +96,19 @@
+     wgpuRenderPassEncoderSetBindGroup(m_backing.get(), index, bindGroup ? m_convertToBackingContext->convertToBacking(*bindGroup) : nullptr, WTF::move(dynamicOffsets));
+ }
+ 
++#if USE(DAWN)
++// LDS (0068): a Uint32Array's offsets (Cocoa's GPU process took them; here Dawn does)
++void RenderPassEncoderImpl::setBindGroup(Index32 index, const BindGroup* bindGroup, std::span<const uint32_t> offsets, Size64 start, Size32 length)
++{
++    auto used = offsets.subspan(start, length);
++    wgpuRenderPassEncoderSetBindGroup(m_backing.get(), index, bindGroup ? m_convertToBackingContext->convertToBacking(*bindGroup) : nullptr, used.size(), used.data());
++}
++#else
+ void RenderPassEncoderImpl::setBindGroup(Index32, const BindGroup*, std::span<const uint32_t>, Size64, Size32)
+ {
+     RELEASE_ASSERT_NOT_REACHED();
+ }
++#endif
+ 
+ void RenderPassEncoderImpl::pushDebugGroup(String&& groupLabel)
+ {
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPURenderPassEncoderImpl.h
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPURenderPassEncoderImpl.h
+@@ -29,7 +29,9 @@
+ 
+ #include "WebGPUPtr.h"
+ #include "WebGPURenderPassEncoder.h"
++#if !USE(DAWN)
+ #include <WebGPU/WebGPU.h>
++#endif
+ #include <wtf/TZoneMalloc.h>
+ 
+ namespace WebCore::WebGPU {
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPURenderPipelineImpl.cpp
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPURenderPipelineImpl.cpp
+@@ -30,7 +30,9 @@
+ 
+ #include "WebGPUBindGroupLayoutImpl.h"
+ #include "WebGPUConvertToBackingContext.h"
++#if !USE(DAWN)
+ #include <WebGPU/WebGPUExt.h>
++#endif
+ #include <wtf/TZoneMallocInlines.h>
+ 
+ namespace WebCore::WebGPU {
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPURenderPipelineImpl.h
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPURenderPipelineImpl.h
+@@ -29,7 +29,9 @@
+ 
+ #include "WebGPUPtr.h"
+ #include "WebGPURenderPipeline.h"
++#if !USE(DAWN)
+ #include <WebGPU/WebGPU.h>
++#endif
+ #include <wtf/HashMap.h>
+ #include <wtf/TZoneMalloc.h>
+ 
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUSamplerImpl.cpp
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUSamplerImpl.cpp
+@@ -29,7 +29,9 @@
+ #if HAVE(WEBGPU_IMPLEMENTATION)
+ 
+ #include "WebGPUConvertToBackingContext.h"
++#if !USE(DAWN)
+ #include <WebGPU/WebGPUExt.h>
++#endif
+ #include <wtf/TZoneMallocInlines.h>
+ 
+ namespace WebCore::WebGPU {
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUSamplerImpl.h
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUSamplerImpl.h
+@@ -29,7 +29,9 @@
+ 
+ #include "WebGPUPtr.h"
+ #include "WebGPUSampler.h"
++#if !USE(DAWN)
+ #include <WebGPU/WebGPU.h>
++#endif
+ #include <wtf/TZoneMalloc.h>
+ 
+ namespace WebCore::WebGPU {
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUShaderModuleImpl.cpp
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUShaderModuleImpl.cpp
+@@ -32,9 +32,13 @@
+ #include "WebGPUCompilationMessage.h"
+ #include "WebGPUCompilationMessageType.h"
+ #include "WebGPUConvertToBackingContext.h"
++#if !USE(DAWN)
+ #include <WebGPU/WebGPUExt.h>
++#endif
+ 
++#if !USE(DAWN)
+ #include <wtf/BlockPtr.h>
++#endif
+ #include <wtf/TZoneMallocInlines.h>
+ 
+ namespace WebCore::WebGPU {
+@@ -63,6 +67,35 @@
+     }
+ }
+ 
++#if USE(DAWN)
++// LDS (0068): Dawn's messages (Tint's; line positions already 1-based), in the GPU's event pump
++void ShaderModuleImpl::compilationInfo(CompletionHandler<void(Ref<CompilationInfo>&&)>&& callback)
++{
++    Ref convertToBackingContext = m_convertToBackingContext;
++    using Handler = Function<void(const WGPUCompilationInfo*)>;
++    auto* handler = new Handler([convertToBackingContext, callback = WTF::move(callback)](const WGPUCompilationInfo* compilationInfo) mutable {
++        convertToBackingContext->dawnDidCall();
++        Vector<Ref<CompilationMessage>> messages;
++        if (compilationInfo) {
++            for (auto& message : unsafeMakeSpan(compilationInfo->messages, compilationInfo->messageCount))
++                messages.append(CompilationMessage::create(dawnString(message.message), convertFromBacking(message.type), message.lineNum, message.linePos, message.offset, message.length));
++        }
++        callback(CompilationInfo::create(WTF::move(messages)));
++    });
++    WGPUCompilationInfoCallbackInfo callbackInfo {
++        .nextInChain = nullptr,
++        .mode = WGPUCallbackMode_AllowProcessEvents,
++        .callback = [](WGPUCompilationInfoRequestStatus, const WGPUCompilationInfo* compilationInfo, void* userdata, void*) {
++            std::unique_ptr<Handler> handler { static_cast<Handler*>(userdata) };
++            (*handler)(compilationInfo);
++        },
++        .userdata1 = handler,
++        .userdata2 = nullptr,
++    };
++    convertToBackingContext->dawnWillCall();
++    wgpuShaderModuleGetCompilationInfo(m_backing.get(), callbackInfo);
++}
++#else
+ static void compilationInfoCallback(WGPUCompilationInfoRequestStatus status, const WGPUCompilationInfo* compilationInfo, void* userdata)
+ {
+     auto block = reinterpret_cast<void(^)(WGPUCompilationInfoRequestStatus, const WGPUCompilationInfo*)>(userdata);
+@@ -87,6 +120,7 @@
+ 
+     wgpuShaderModuleGetCompilationInfo(m_backing.get(), &compilationInfoCallback, Block_copy(blockPtr.get()));
+ }
++#endif
+ 
+ void ShaderModuleImpl::setLabelInternal(const String& label)
+ {
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUShaderModuleImpl.h
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUShaderModuleImpl.h
+@@ -29,7 +29,9 @@
+ 
+ #include "WebGPUPtr.h"
+ #include "WebGPUShaderModule.h"
++#if !USE(DAWN)
+ #include <WebGPU/WebGPU.h>
++#endif
+ #include <wtf/TZoneMalloc.h>
+ 
+ namespace WebCore::WebGPU {
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUTextureImpl.cpp
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUTextureImpl.cpp
+@@ -32,7 +32,9 @@
+ #include "WebGPUTextureView.h"
+ #include "WebGPUTextureViewDescriptor.h"
+ #include "WebGPUTextureViewImpl.h"
++#if !USE(DAWN)
+ #include <WebGPU/WebGPUExt.h>
++#endif
+ #include <wtf/TZoneMallocInlines.h>
+ 
+ namespace WebCore::WebGPU {
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUTextureImpl.h
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUTextureImpl.h
+@@ -32,7 +32,9 @@
+ #include "WebGPUTexture.h"
+ #include "WebGPUTextureDimension.h"
+ #include "WebGPUTextureFormat.h"
++#if !USE(DAWN)
+ #include <WebGPU/WebGPU.h>
++#endif
+ #include <wtf/TZoneMalloc.h>
+ 
+ namespace WebCore::WebGPU {
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUTextureViewImpl.cpp
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUTextureViewImpl.cpp
+@@ -29,7 +29,9 @@
+ #if HAVE(WEBGPU_IMPLEMENTATION)
+ 
+ #include "WebGPUConvertToBackingContext.h"
++#if !USE(DAWN)
+ #include <WebGPU/WebGPUExt.h>
++#endif
+ #include <wtf/TZoneMallocInlines.h>
+ 
+ namespace WebCore::WebGPU {
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUTextureViewImpl.h
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUTextureViewImpl.h
+@@ -29,7 +29,9 @@
+ 
+ #include "WebGPUPtr.h"
+ #include "WebGPUTextureView.h"
++#if !USE(DAWN)
+ #include <WebGPU/WebGPU.h>
++#endif
+ #include <wtf/TZoneMalloc.h>
+ 
+ namespace WebCore::WebGPU {

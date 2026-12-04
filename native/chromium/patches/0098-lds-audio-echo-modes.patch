@@ -1,0 +1,124 @@
+LDS-Features: audio_echo_modes
+--- a/content/app/lds_switches_c.inc
++++ b/content/app/lds_switches_c.inc
+@@ -273,8 +273,8 @@
+        return media::LdsParseAudioDevices(v)
+                   ? nullptr
+                   : "not base64 JSON {inputs: [{name, file | live, group?}], outputs: [name | "
+-                    "{name, group}], sample_rate, channels, default_named, communications?, output?: "
+-                    "{sample_rate, channels, latency?}}";
++                    "{name, group}], sample_rate, channels, default_named, communications?, "
++                    "echo_canceller?, output?: {sample_rate, channels, latency?}}";
+      }, .in_file = true},
+     // patch 0070 (cpu_throttling): the profile's CPU slowdown of a renderer's main thread and
+     // workers, a rate 1..20 or the absolute path of a file that holds it (content/common/
+--- a/lds/audio_devices_unittest.cc
++++ b/lds/audio_devices_unittest.cc
+@@ -205,5 +205,22 @@
+   }
+ }
+ 
++TEST(LdsAudioDevicesTest, ThePlatformsEchoCanceller) {  // patch 0098: a Mac's, an Android phone's
++  const auto phone = LdsParseAudioDevices(B64(
++      R"j({"inputs": [{"name": "Default", "file": "/m.wav"}], "outputs": [], "sample_rate": 48000,)j"
++      R"j( "channels": 2, "default_named": false, "echo_canceller": true})j"));
++  ASSERT_TRUE(phone);
++  EXPECT_TRUE(phone->echo_canceller);
++  EXPECT_EQ(phone->InputParameters().effects(), AudioParameters::ECHO_CANCELLER);
++  EXPECT_EQ(phone->InputParameters().channels(), 2);
++  const auto desktop = LdsParseAudioDevices(B64(
++      R"j({"inputs": [], "outputs": [], "sample_rate": 48000, "channels": 1, "default_named": false})j"));
++  ASSERT_TRUE(desktop);
++  EXPECT_EQ(desktop->InputParameters().effects(), AudioParameters::NO_EFFECTS);
++  EXPECT_FALSE(LdsParseAudioDevices(B64(
++      R"j({"inputs": [], "outputs": [], "sample_rate": 48000, "channels": 1, "default_named": false,)j"
++      R"j( "echo_canceller": 1})j")));
++}
++
+ }  // namespace
+ }  // namespace media
+--- a/media/audio/lds_audio_devices.h
++++ b/media/audio/lds_audio_devices.h
+@@ -31,6 +31,11 @@
+ // MediaTrackCapabilities.latency, min / rate to max / rate; 10 ms buffers by default). Blink widens
+ // that range to its fallback latency, which an Android profile (--lds-api-platform=android) has as
+ // Chrome on Android's 20 ms (blink::LdsFallbackAudioLatencyMs), so a phone's 0.02 stays 0.02.
++//
++// Patch 0098 (feature audio_echo_modes): "echo_canceller": true gives the microphones the platform's
++// echo canceller (AudioParameters::ECHO_CANCELLER), as a Mac's voice processing and an Android
++// phone's AEC report it, so getCapabilities() lists echoCancellation "all" as the device's Chrome
++// does (its OS cancels: the engine runs no echo canceller of its own on the file's sound).
+ 
+ #ifndef MEDIA_AUDIO_LDS_AUDIO_DEVICES_H_
+ #define MEDIA_AUDIO_LDS_AUDIO_DEVICES_H_
+@@ -80,6 +85,7 @@
+   int sample_rate = 48000;
+   int channels = 1;
+   bool default_named = true;
++  bool echo_canceller = false;   // patch 0098: the platform's echo canceller ("all")
+   std::optional<Output> output;  // patch 0068: the profile's output format, silent; none: the machine's
+ 
+   // The raw ids: "default" is the first device of a kind; the pages see them hashed, as any.
+@@ -114,6 +120,9 @@
+       params.set_hardware_capabilities(
+           AudioParameters::HardwareCapabilities(input_min_frames, input_max_frames));
+     }
++    if (echo_canceller) {  // patch 0098
++      params.set_effects(AudioParameters::ECHO_CANCELLER);
++    }
+     return params;
+   }
+ 
+@@ -161,8 +170,9 @@
+   const base::DictValue* output = d ? d->FindDict("output") : nullptr;  // patch 0068
+   const std::optional<bool> communications = d ? d->FindBool("communications") : std::nullopt;
+   const base::ListValue* input_latency = d ? d->FindList("input_latency") : nullptr;  // patch 0085
++  const std::optional<bool> echo = d ? d->FindBool("echo_canceller") : std::nullopt;  // patch 0098
+   if (!inputs || !outputs || !rate || !channels || !named ||
+-      d->size() != 5u + !!output + communications.has_value() + !!input_latency ||
++      d->size() != 5u + !!output + communications.has_value() + !!input_latency + echo.has_value() ||
+       inputs->size() > 8 || outputs->size() > 8 || *rate < 8000 || *rate > 192000 || *channels < 1 ||
+       *channels > 2) {
+     return std::nullopt;
+@@ -172,6 +182,7 @@
+   out.channels = *channels;
+   out.default_named = *named;
+   out.communications = communications.value_or(false);
++  out.echo_canceller = echo.value_or(false);
+   if (input_latency) {
+     const std::optional<int> min = input_latency->size() == 2u ? (*input_latency)[0].GetIfInt() : std::nullopt;
+     const std::optional<int> max = input_latency->size() == 2u ? (*input_latency)[1].GetIfInt() : std::nullopt;
+--- a/third_party/blink/renderer/modules/mediastream/media_stream_constraints_util_audio.cc
++++ b/third_party/blink/renderer/modules/mediastream/media_stream_constraints_util_audio.cc
+@@ -20,6 +20,7 @@
+ #include "media/media_buildflags.h"
+ #include "media/webrtc/constants.h"
+ #include "media/webrtc/webrtc_features.h"
++#include "third_party/blink/public/common/lds_api_platform.h"  // patch 0098
+ #include "third_party/blink/public/common/mediastream/media_stream_controls.h"
+ #include "third_party/blink/public/platform/web_string.h"
+ #include "third_party/blink/public/web/modules/mediastream/media_stream_video_source.h"
+@@ -884,7 +885,10 @@
+     if (ShouldSupportExtendedEchoCancellationModes(api)) {
+       // kRemoteOnly is not supported on mobile platforms.
+ #if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
+-      echo_cancellation_modes.push_back(EchoCancellationMode::kRemoteOnly);
++      // Local Device Studio (patch 0098): nor in a profile presenting Android (Chrome on Android)
++      if (!lds::ApiPlatformIsAndroid()) {
++        echo_cancellation_modes.push_back(EchoCancellationMode::kRemoteOnly);
++      }
+ #endif
+       if (EchoCanceller::IsSystemWideAecAvailable(
+               device_parameters.effects())) {
+@@ -1670,7 +1674,10 @@
+   if (RuntimeEnabledFeatures::GetUserMediaEchoCancellationModesEnabled() &&
+       type == mojom::blink::MediaStreamType::DEVICE_AUDIO_CAPTURE) {
+ #if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
+-    result.push_back(EchoCancellationMode::kRemoteOnly);
++    // Local Device Studio (patch 0098): getCapabilities() as Chrome on Android lists it too
++    if (!lds::ApiPlatformIsAndroid()) {
++      result.push_back(EchoCancellationMode::kRemoteOnly);
++    }
+ #endif
+     if (EchoCanceller::IsSystemWideAecAvailable(platform_effects)) {
+       result.push_back(EchoCancellationMode::kAll);

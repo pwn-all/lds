@@ -1,0 +1,240 @@
+macOS: speech voices cocoa
+--- a/Source/WebCore/platform/cocoa/PlatformSpeechSynthesizerCocoa.mm
++++ b/Source/WebCore/platform/cocoa/PlatformSpeechSynthesizerCocoa.mm
+@@ -40,6 +40,11 @@
+ #import <wtf/BlockObjCExceptions.h>
+ #import <wtf/MainThread.h>
+ #import <wtf/RetainPtr.h>
++#import <wtf/JSONValues.h>
++#import <wtf/NeverDestroyed.h>
++#import <wtf/RunLoop.h>
++#import <wtf/WeakObjCPtr.h>
++#import <wtf/text/Base64.h>
+ 
+ #import <pal/cocoa/AVFoundationSoftLink.h>
+ 
+@@ -320,6 +325,175 @@
+ 
+ @end
+ 
++// LDS device-lab (mac/0015, 0041's counterpart): this build never asks AVSpeechSynthesizer, whose voices are this
++// Mac's. speechSynthesis.getVoices() is the device's list (LDS_SPEECH_VOICES: the base64 of a JSON array [{"name",
++// "lang", "local", "default"[, "uri"]}, ...], at most 512, in the device's order; unset, empty or not accepted: no
++// voices) and nothing is spoken: speak() gives start, a word boundary at every word and end at a speaking pace (about
++// 14 characters a second at rate 1, scaled by the utterance's rate), as 0041 on GTK and LDS Chromium's 0047.
++namespace {
++
++struct LdsVoice {
++    String uri;
++    String name;
++    String lang;
++    bool local { true };
++    bool isDefault { false };
++};
++
++std::optional<Vector<LdsVoice>> ldsParseSpeechVoices(const char* value)
++{
++    auto json = base64Decode(StringView::fromLatin1(value));
++    RefPtr parsed = json ? JSON::Value::parseJSON(String::fromUTF8(json->span())) : nullptr;
++    RefPtr list = parsed ? parsed->asArray() : nullptr;
++    if (!list || list->length() > 512)
++        return std::nullopt;
++    Vector<LdsVoice> voices;
++    for (auto& item : *list) {
++        RefPtr voice = item->asObject();
++        if (!voice)
++            return std::nullopt;
++        auto name = voice->getString("name"_s);
++        auto lang = voice->getString("lang"_s);
++        auto local = voice->getBoolean("local"_s);
++        auto isDefault = voice->getBoolean("default"_s);
++        auto uri = voice->getString("uri"_s);
++        if (name.isEmpty() || name.utf8().length() > 256 || lang.isNull() || lang.length() > 35 || !lang.containsOnlyASCII()
++            || !local || !isDefault || voice->size() != (uri.isNull() ? 4u : 5u) || (!uri.isNull() && uri.isEmpty()))
++            return std::nullopt;
++        voices.append({ uri.isNull() ? name : uri, name, lang, *local, *isDefault });
++    }
++    return voices;
++}
++
++const Vector<LdsVoice>& ldsSpeechVoices()
++{
++    static NeverDestroyed<Vector<LdsVoice>> voices = [] {
++        const char* value = getenv("LDS_SPEECH_VOICES");
++        if (!value || !*value)
++            return Vector<LdsVoice> { };
++        auto parsed = ldsParseSpeechVoices(value);
++        if (!parsed)
++            WTFLogAlways("LDS_SPEECH_VOICES is not base64 JSON [{name, lang, local, default[, uri]}] of the documented shape: no voices");
++        return parsed ? WTF::move(*parsed) : Vector<LdsVoice> { };
++    }();
++    return voices.get();
++}
++
++} // namespace
++
++@interface LdsSilentSpeechWrapper : WebSpeechSynthesisWrapper {
++    unsigned m_ldsNext; // where the next word may start
++    unsigned m_ldsLast; // the character of the last event: the time spoken so far
++    double m_ldsCharSeconds;
++    bool m_ldsPaused;
++    unsigned m_ldsGeneration; // an event scheduled before a pause or cancel does nothing
++}
++@end
++
++@implementation LdsSilentSpeechWrapper
++
++- (void)speakUtterance:(RefPtr<WebCore::PlatformSpeechSynthesisUtterance>&&)utterance
++{
++    if (!utterance)
++        return;
++    m_utterance = WTF::move(utterance);
++    float rate = m_utterance->rate(); // 0.1..10, 1 by default
++    m_ldsCharSeconds = 1.0 / (14.0 * (rate > 0 ? std::clamp(rate, 0.1f, 10.0f) : 1.0f));
++    m_ldsNext = m_ldsLast = 0;
++    m_ldsPaused = false;
++    if (RefPtr synthesizer = m_synthesizerObject.get()) {
++        if (RefPtr client = synthesizer->client())
++            client->didStartSpeaking(Ref { *m_utterance });
++    }
++    if (m_utterance)
++        [self ldsSchedule];
++}
++
++- (void)pause
++{
++    if (!m_utterance)
++        return;
++    ++m_ldsGeneration;
++    m_ldsPaused = true;
++    if (RefPtr synthesizer = m_synthesizerObject.get()) {
++        if (RefPtr client = synthesizer->client())
++            client->didPauseSpeaking(Ref { *m_utterance });
++    }
++}
++
++- (void)resume
++{
++    if (!m_utterance)
++        return;
++    bool wasPaused = std::exchange(m_ldsPaused, false);
++    if (RefPtr synthesizer = m_synthesizerObject.get()) {
++        if (RefPtr client = synthesizer->client())
++            client->didResumeSpeaking(Ref { *m_utterance });
++    }
++    if (wasPaused && m_utterance)
++        [self ldsSchedule];
++}
++
++- (void)cancel
++{
++    if (!m_utterance)
++        return;
++    ++m_ldsGeneration;
++    RefPtr utterance = std::exchange(m_utterance, nullptr);
++    if (RefPtr synthesizer = m_synthesizerObject.get()) {
++        if (RefPtr client = synthesizer->client())
++            client->didFinishSpeaking(*utterance);
++    }
++}
++
++// The next word's start and end, or the end of the text (true).
++- (std::tuple<bool, unsigned, unsigned>)ldsNextWord
++{
++    auto space = [](char16_t c) { return c == ' ' || (c >= '\t' && c <= '\r'); };
++    const String& text = m_utterance->text();
++    unsigned start = m_ldsNext;
++    while (start < text.length() && space(text[start]))
++        ++start;
++    unsigned stop = start;
++    while (stop < text.length() && !space(text[stop]))
++        ++stop;
++    return { start >= text.length(), std::min(start, text.length()), stop };
++}
++
++// The next word's boundary or the end, at the time its first character is reached.
++- (void)ldsSchedule
++{
++    unsigned at = std::get<1>([self ldsNextWord]);
++    unsigned generation = ++m_ldsGeneration;
++    RunLoop::mainSingleton().dispatchAfter(Seconds((at - m_ldsLast) * m_ldsCharSeconds), [weakSelf = WeakObjCPtr<LdsSilentSpeechWrapper>(self), generation] {
++        if (RetainPtr strongSelf = weakSelf.get())
++            [strongSelf ldsEvent:generation];
++    });
++}
++
++- (void)ldsEvent:(unsigned)generation
++{
++    if (generation != m_ldsGeneration || !m_utterance)
++        return;
++    auto [end, at, stop] = [self ldsNextWord];
++    m_ldsLast = at;
++    RefPtr synthesizer = m_synthesizerObject.get();
++    RefPtr client = synthesizer ? synthesizer->client() : nullptr;
++    if (end) {
++        RefPtr utterance = std::exchange(m_utterance, nullptr);
++        if (client)
++            client->didFinishSpeaking(*utterance);
++        return;
++    }
++    if (client)
++        client->boundaryEventOccurred(Ref { *m_utterance }, WebCore::SpeechBoundary::SpeechWordBoundary, at, stop - at);
++    m_ldsNext = stop;
++    if (m_utterance)
++        [self ldsSchedule];
++}
++
++@end
++
+ namespace WebCore {
+ 
+ Ref<PlatformSpeechSynthesizer> PlatformSpeechSynthesizer::create(PlatformSpeechSynthesizerClient& client)
+@@ -344,36 +518,9 @@
+ 
+ void PlatformSpeechSynthesizer::initializeVoiceList()
+ {
+-    if (!PAL::isAVFoundationFrameworkAvailable())
+-        return;
+-
+-    BEGIN_BLOCK_OBJC_EXCEPTIONS
+-
+-    Class avSpeechSynthesisVoiceClass = PAL::getAVSpeechSynthesisVoiceClassSingleton();
+-
+-    // Support older OS versions that don't have the asynchronous version yet.
+-    // Remove this once 26.3 is the minimum OS version supported by Safari.
+-    if (![avSpeechSynthesisVoiceClass respondsToSelector:@selector(speechVoicesIncludingSuperCompactWithCompletionHandler:)]) {
+-        appendVoices([avSpeechSynthesisVoiceClass speechVoicesIncludingSuperCompact]);
+-        return;
+-    }
+-
+-    WeakPtr weakThis { *this };
+-    [avSpeechSynthesisVoiceClass speechVoicesIncludingSuperCompactWithCompletionHandler:^(NSArray<AVSpeechSynthesisVoice *> *voices) {
+-        callOnMainThread([weakThis, voices = RetainPtr { voices }]() {
+-            BEGIN_BLOCK_OBJC_EXCEPTIONS
+-            RefPtr protectedThis = weakThis.get();
+-            if (!protectedThis)
+-                return;
+-
+-            protectedThis->appendVoices(voices.get());
+-            if (RefPtr client = protectedThis->client())
+-                client->voicesDidChange();
+-            END_BLOCK_OBJC_EXCEPTIONS
+-        });
+-    }];
+-
+-    END_BLOCK_OBJC_EXCEPTIONS
++    // LDS device-lab (mac/0015): the device's voices, in its order; AVSpeechSynthesisVoice's are this Mac's.
++    for (auto& voice : ldsSpeechVoices())
++        m_voiceList.append(PlatformSpeechSynthesisVoice::create(voice.uri, voice.name, voice.lang, voice.local, voice.isDefault));
+ }
+ 
+ void PlatformSpeechSynthesizer::pause()
+@@ -389,7 +536,7 @@
+ void PlatformSpeechSynthesizer::speak(RefPtr<PlatformSpeechSynthesisUtterance>&& utterance)
+ {
+     if (!m_platformSpeechWrapper)
+-        m_platformSpeechWrapper = adoptNS([[WebSpeechSynthesisWrapper alloc] initWithSpeechSynthesizer:this]);
++        m_platformSpeechWrapper = adoptNS([[LdsSilentSpeechWrapper alloc] initWithSpeechSynthesizer:this]); // LDS: mac/0015
+ 
+     [m_platformSpeechWrapper speakUtterance:utterance.get()];
+ }

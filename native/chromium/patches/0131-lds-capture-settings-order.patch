@@ -1,0 +1,69 @@
+LDS-Features: capture_settings_order
+--- a/third_party/blink/renderer/modules/mediastream/apply_constraints_processor.cc
++++ b/third_party/blink/renderer/modules/mediastream/apply_constraints_processor.cc
+@@ -19,6 +19,7 @@
+ #include "third_party/blink/renderer/modules/mediastream/media_stream_constraints_util_video_device.h"
+ #include "third_party/blink/renderer/modules/mediastream/media_stream_utils.h"
+ #include "third_party/blink/renderer/modules/mediastream/media_stream_video_track.h"
++#include "third_party/blink/renderer/modules/mediastream/video_track_adapter.h"  // LDS (patch 0131)
+ #include "third_party/blink/renderer/platform/mediastream/media_stream_audio_source.h"
+ #include "third_party/blink/renderer/platform/mediastream/media_stream_audio_track.h"
+ #include "third_party/blink/renderer/platform/mediastream/media_stream_source.h"
+@@ -477,9 +478,28 @@
+   DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
+   task_runner_->PostTask(
+       FROM_HERE,
+-      blink::BindOnce(
+-          &ApplyConstraintsProcessor::CleanupRequest, WrapWeakPersistent(this),
+-          BindOnce(&RequestSucceeded, WrapPersistent(current_request_.Get()))));
++      blink::BindOnce(&ApplyConstraintsProcessor::SucceededWithTargetSize,
++                      WrapWeakPersistent(this)));
++}
++
++void ApplyConstraintsProcessor::SucceededWithTargetSize() {
++  DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
++  // LDS (patch 0131): a video track shows the size of its new settings when the promise resolves, as a
++  // device's track does before frames of the new configuration came. A frame the old settings adapted
++  // could post its size after ReconfigureTrack() (a busy host: a Pixel's 1280x720 rung read 480x640).
++  if (MediaStreamVideoTrack* track =
++          video_source_ ? GetCurrentVideoTrack() : nullptr) {
++    const std::optional<media::VideoCaptureFormat> format =
++        video_source_->GetCurrentFormat();
++    gfx::Size size;
++    if (format && VideoTrackAdapter::CalculateDesiredSize(
++                      /*is_rotated=*/false, format->frame_size,
++                      track->adapter_settings(), &size)) {
++      track->SetTargetSize(size.width(), size.height());
++    }
++  }
++  CleanupRequest(
++      BindOnce(&RequestSucceeded, WrapPersistent(current_request_.Get())));
+ }
+ 
+ void ApplyConstraintsProcessor::ApplyConstraintsFailed(
+--- a/third_party/blink/renderer/modules/mediastream/apply_constraints_processor.h
++++ b/third_party/blink/renderer/modules/mediastream/apply_constraints_processor.h
+@@ -90,6 +90,7 @@
+ 
+   // General helpers
+   void ApplyConstraintsSucceeded();
++  void SucceededWithTargetSize();  // LDS (patch 0131)
+   void ApplyConstraintsFailed(const char* failed_constraint_name);
+   void CannotApplyConstraints(const String& message);
+   void CleanupRequest(base::OnceClosure user_media_request_callback);
+--- a/third_party/blink/renderer/platform/video_capture/video_capture_impl.cc
++++ b/third_party/blink/renderer/platform/video_capture/video_capture_impl.cc
+@@ -788,6 +788,13 @@
+ 
+ void VideoCaptureImpl::StopCapture(int client_id) {
+   DCHECK_CALLED_ON_VALID_THREAD(io_thread_checker_);
++  // LDS (patch 0131): the last client's Stop goes to the browser before the client hears it stopped. A
++  // source restarting for applyConstraints() asks the browser for the formats not in use as soon as it
++  // heard; with this thread descheduled in between (a busy host) the device was still in use and its old
++  // format the only one offered (a MacBook camera's 3840x2160 rung restarted at 1760x1328).
++  if (clients_.size() == 1 && clients_.contains(client_id)) {
++    StopDevice();
++  }
+   // A client ID can be in only one client list.
+   // If this ID is in any client list, we can just remove it from
+   // that client list and don't have to run the other following RemoveClient().

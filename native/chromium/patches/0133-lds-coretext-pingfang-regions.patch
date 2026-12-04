@@ -1,0 +1,241 @@
+LDS-Features: coretext_pingfang_regions coretext_device_band
+--- a/lds/font_fallback_unittest.cc
++++ b/lds/font_fallback_unittest.cc
+@@ -303,6 +303,24 @@
+   EXPECT_EQ(LdsPingFangUIFace(900, 18), ".PingFangUIDisplaySC-Heavy");
+ }
+ 
++TEST(LdsFontFallbackTest, PingFangUIRegionsAndTheDeviceSizeBandAsChromeOnAMac) {
++  // patch 0133: Chrome 158 on macOS 27.2: what .PingFang UI SC lacks in TC's face,
++  // else HK's, at SC's instance; 28 px is the small band only with its own optical size (28 CSS px)
++  EXPECT_EQ(kLdsPingFangUIRegions[0], "SC");
++  EXPECT_EQ(kLdsPingFangUIRegions[1], "TC");
++  EXPECT_EQ(kLdsPingFangUIRegions[2], "HK");
++  EXPECT_EQ(LdsPingFangUIFace(400, 16, -1, "TC"), ".PingFangUITextTC-Regular");
++  EXPECT_EQ(LdsPingFangUIFace(400, 32, 16, "HK"), ".PingFangUIDisplayHK-Regular");
++  EXPECT_EQ(LdsPingFangUIFace(100, 12, -1, "HK"), ".PingFangUIDisplayHK-Ultralight");
++  EXPECT_FALSE(LdsCoreTextLargeSize(16));
++  EXPECT_TRUE(LdsCoreTextLargeSize(18, 9));
++  EXPECT_FALSE(LdsCoreTextLargeSize(28));
++  EXPECT_FALSE(LdsCoreTextLargeSize(28, 28));
++  EXPECT_TRUE(LdsCoreTextLargeSize(28, 14));
++  EXPECT_EQ(LdsPingFangUIFace(300, 28, 14), ".PingFangUIDisplaySC-Light");
++  EXPECT_EQ(LdsPingFangUIFace(500, 28, 14), ".PingFangUIDisplaySC-Medium");
++}
++
+ TEST(LdsFontFallbackTest, TheSystemFontFallsBackByWeightAndSize) {
+   // patch 0129: ☺ after system-ui in Chrome 158 on macOS 27.2: Menlo at 100 to 300 from 18 px but
+   // 28, Helvetica below and at 400, Helvetica's bold face (the family) from 500
+--- a/third_party/blink/public/common/lds_font_fallback.h
++++ b/third_party/blink/public/common/lds_font_fallback.h
+@@ -841,9 +841,13 @@
+ // from the system font it makes (font_matcher_mac.mm MatchSystemUIFont: the wght variation of the CSS
+ // weight, the bold trait from 600), which reaches CoreText's fallback only at 18 px and above, but 28
+ // (`large`); in the DOM at a Mac's 2x the device size counts (Chrome 158 on macOS 27.2: ☺
+-// at 300 Helvetica on a canvas at 16 px, Menlo in a span at 16 CSS px, as at 32).
+-inline bool LdsCoreTextLargeSize(float size) {
+-  return size >= 18 && size != 28;
++// at 300 Helvetica on a canvas at 16 px, Menlo in a span at 16 CSS px, as at 32). Patch 0133: 28 is
++// the font made at 28 px with its own optical size (`specified`, the CSS size; negative: `size`): a span
++// of 14 CSS px at 2x (28 device px) follows the weight, as do 9 to 13 (Chrome 158,
++// CSS.getPlatformFontsForNode of 8697 code points at 9 weights, 8 to 64 px at 1x and 8 to 32 CSS px at
++// 2x: ※ at 100 in .Lucida Grande UI at 14 CSS px at 2x, Helvetica Neue at 28 px at 1x).
++inline bool LdsCoreTextLargeSize(float size, float specified = -1.0f) {
++  return size >= 18 && !(size == 28 && (specified < 0 || specified == 28));
+ }
+ 
+ // The walked weight (100 to 900) CoreText's fallback from the system font at `css_weight` follows: the
+@@ -859,9 +863,12 @@
+ // the 400 table's (LdsCoreTextTableFace) where the walk at that weight and size band gives the same
+ // family, else that walk's (lds_coretext_weight_tables.h; ☺ at 300 from 18 px Menlo, not Helvetica;
+ // kana at 600 to 900 .CJK Symbols Fallback SC). Null where no face has `c`.
+-inline const CoreTextFallbackFace* LdsCoreTextSystemFace(int css_weight, float size, UChar32 c) {
++inline const CoreTextFallbackFace* LdsCoreTextSystemFace(int css_weight,
++                                                         float size,
++                                                         UChar32 c,
++                                                         float specified = -1.0f) {
+   if (const CoreTextFallbackFace* face =
+-          coreTextWeightFace(LdsCoreTextWalkedWeight(css_weight), LdsCoreTextLargeSize(size),
++          coreTextWeightFace(LdsCoreTextWalkedWeight(css_weight), LdsCoreTextLargeSize(size, specified),
+                              static_cast<char32_t>(c))) {
+     return face;
+   }
+@@ -875,8 +882,12 @@
+ // and 300 Light, 400 Regular, 500 Medium, 600 Semibold, 700 Bold, 800 and 900 Heavy), Text below 20
+ // px; where its weight trait is not the CSS weight's (ToCTFontWeight), Chrome's match by weight takes
+ // the Display face's nearest instance, the Default (wght 499) before Medium. Chrome 158 on macOS 27.2,
+-// CSS.getPlatformFontsForNode of 永 at 11 weights x 14 sizes, 154 of 154.
+-inline std::string LdsPingFangUIFace(int css_weight, float size) {
++// CSS.getPlatformFontsForNode of 永 at 11 weights x 14 sizes, 154 of 154. Patch 0133: the
++// same face of the region `region` (SC, TC, HK: what SC lacks, below).
++inline std::string LdsPingFangUIFace(int css_weight,
++                                     float size,
++                                     float specified = -1.0f,
++                                     std::string_view region = "SC") {
+   static constexpr std::pair<const char*, float> kInstances[] = {
+       {"Ultralight", -0.8f}, {"Thin", -0.6f},     {"Light", -0.4f}, {"Regular", 0.0f}, {"Default", 0.23f},
+       {"Medium", 0.23f},     {"Semibold", 0.3f},  {"Bold", 0.4f},   {"Heavy", 0.56f}};
+@@ -888,11 +899,12 @@
+   static constexpr const char* kVaried[] = {"Thin", "Light", "Light", "Regular", "Medium",
+                                             "Semibold", "Bold", "Heavy", "Heavy"};
+   const std::pair<const char*, float> cascade =
+-      !LdsCoreTextLargeSize(size) ? named(bucket >= 600 ? "Bold" : "Regular")
+-                                  : named(kVaried[bucket / 100 - 1]);
++      !LdsCoreTextLargeSize(size, specified) ? named(bucket >= 600 ? "Bold" : "Regular")
++                                             : named(kVaried[bucket / 100 - 1]);
+   const float weight = LdsToCTFontWeight(css_weight);
+   if (cascade.second == weight) {
+-    return std::string(".PingFangUI") + (size < 20 ? "Text" : "Display") + "SC-" + cascade.first;
++    return std::string(".PingFangUI") + (size < 20 ? "Text" : "Display") + std::string(region) + "-" +
++           cascade.first;
+   }
+   const std::pair<const char*, float>* best = &kInstances[0];
+   for (const auto& instance : kInstances) {
+@@ -900,9 +912,16 @@
+       best = &instance;
+     }
+   }
+-  return std::string(".PingFangUIDisplaySC-") + best->first;
++  return std::string(".PingFangUIDisplay") + std::string(region) + "-" + best->first;
+ }
+ 
++// Local Device Studio (patch 0133, feature coretext_pingfang_regions, --lds-font-platform=mac): the
++// regions of .PingFang UI CoreText takes after the system font, in order: a code point SC lacks in TC's
++// face, else in HK's (macOS 27.2's PingFangUI.ttc: of the 1185 Ext B to Ext G code points SC lacks, 203
++// are in TC, 25 of them also in HK, CoreText's walk takes TC for all 203 and HK for the other 982;
++// Chrome 158 draws them so, in the faces LdsPingFangUIFace names).
++inline constexpr std::string_view kLdsPingFangUIRegions[] = {"SC", "TC", "HK"};
++
+ }  // namespace blink::lds
+ 
+ #endif  // THIRD_PARTY_BLINK_PUBLIC_COMMON_LDS_FONT_FALLBACK_H_
+--- a/third_party/blink/renderer/platform/fonts/linux/font_cache_linux.cc
++++ b/third_party/blink/renderer/platform/fonts/linux/font_cache_linux.cc
+@@ -165,7 +165,8 @@
+                                               std::string_view family,
+                                               const SimpleFontData& primary,
+                                               UChar32 c,
+-                                              bool regular_entry = false) {
++                                              bool regular_entry = false,
++                                              std::optional<float> cascade_weight = std::nullopt) {
+   auto own = [&](const SimpleFontData* data) -> const SimpleFontData* {
+     SkString name;
+     if (data) {
+@@ -184,6 +185,19 @@
+   const base::span<const lds::LdsCoreTextFaceWeight> faces = lds::LdsCoreTextFaces(family);
+   const SkTypeface* primary_face = primary.PlatformData().Typeface();
+   if (faces.empty() || !primary_face) {
++    // patch 0133: where CoreText's cascade face is the family's Regular (`cascade_weight`, the system font below 18
++    // px), Chrome's match by weight takes the CSS weight's face only with `c`, else that Regular (Helvetica Neue's
++    // UltraLight lacks ※ and ƀ: Regular in Chrome 158 at 100 to 500, LDS found none and fell to Apple Symbols)
++    if (cascade_weight) {
++      if (const SimpleFontData* data = by_family()) {
++        return data;
++      }
++      FontDescription regular(description);
++      regular.SetWeight(kNormalWeightValue);
++      return with_character(own(LdsEmboldenedAfter(cache, regular, primary,
++                                                   cache.GetFontData(regular, AtomicString::FromUtf8(family)),
++                                                   family, AlternateFontName::kAllowAlternate)));
++    }
+     return by_family();
+   }
+   auto face = [&](const lds::LdsCoreTextFaceWeight& f) {
+@@ -196,8 +210,10 @@
+   const float primary_weight = LdsCoreTextWeight(*primary_face);
+   const bool italic = primary_face->isItalic() || primary.PlatformData().SyntheticItalic();
+   const bool bold = primary_weight >= 0.3f || primary.PlatformData().SyntheticBold();
++  // patch 0133: `cascade_weight`, the weight trait CoreText's cascade gives the fallback where it is not
++  // the primary face's (the system font's below 18 px: its Regular's)
+   const lds::LdsCoreTextFaceWeight* substitute = lds::LdsCoreTextNearestFace(
+-      faces, regular_entry ? 0.0f : primary_weight, !regular_entry && italic);
++      faces, regular_entry ? 0.0f : cascade_weight.value_or(primary_weight), !regular_entry && italic);
+   const float weight = lds::LdsToCTFontWeight(description.Weight());
+   if (weight != substitute->weight || italic != substitute->italic ||
+       bold != (substitute->weight >= 0.3f)) {
+@@ -276,19 +292,25 @@
+                                                UChar32 c,
+                                                bool system) {
+   // patch 0129: after the system font the face at the text's weight and size (the walks at each)
++  const int css_weight = static_cast<int>(static_cast<float>(description.Weight()));
+   const lds::CoreTextFallbackFace* entry =
+-      system ? lds::LdsCoreTextSystemFace(static_cast<int>(static_cast<float>(description.Weight())),
+-                                          description.EffectiveFontSize(), c)
++      system ? lds::LdsCoreTextSystemFace(css_weight, description.EffectiveFontSize(), c,
++                                          description.SpecifiedSize())
+              : lds::LdsCoreTextTableFace(system, c);
+   if (entry && system && std::string_view(entry->family) == lds::kCoreTextPingFang) {
+     // patch 0129: PingFang's other characters after the system font (U+FE10 ...) in .PingFang UI SC's
+-    // face Chrome takes for Han (lds::LdsPingFangUIFace)
+-    const SimpleFontData* data = cache.GetFontData(
+-        description,
+-        AtomicString::FromUtf8(lds::LdsPingFangUIFace(
+-            static_cast<int>(static_cast<float>(description.Weight())), description.EffectiveFontSize())),
+-        AlternateFontName::kLocalUniqueFace);
+-    return data && data->GlyphForCharacter(c) ? data : nullptr;
++    // face Chrome takes for Han (lds::LdsPingFangUIFace); patch 0133: what SC lacks in TC's, else HK's
++    for (std::string_view region : lds::kLdsPingFangUIRegions) {
++      const SimpleFontData* data = cache.GetFontData(
++          description,
++          AtomicString::FromUtf8(lds::LdsPingFangUIFace(css_weight, description.EffectiveFontSize(),
++                                                        description.SpecifiedSize(), region)),
++          AlternateFontName::kLocalUniqueFace);
++      if (data && data->GlyphForCharacter(c)) {
++        return data;
++      }
++    }
++    return nullptr;
+   }
+   if (!entry || std::string_view(entry->family) == lds::kCoreTextPingFang) {
+     return nullptr;
+@@ -300,6 +322,14 @@
+       return data;
+     }
+   }
++  // patch 0133: below 18 px (and at 28 with its own optical size) the system font's wght does not reach
++  // CoreText's fallback: its cascade face is the family's Regular (Chrome 158 on macOS 27.2: ※ and ƀ at
++  // 100 to 500 in Helvetica Neue, whose UltraLight lacks them, not Apple Symbols or Arial), and Chrome's
++  // match by weight (GetAlternateFontPlatformData) takes the CSS weight's face only where it has `c`
++  if (system && css_weight < 600 &&
++      !lds::LdsCoreTextLargeSize(description.EffectiveFontSize(), description.SpecifiedSize())) {
++    return LdsCoreTextFallbackFace(cache, description, family, primary, c, false, 0.0f);
++  }
+   return LdsCoreTextFallbackFace(cache, description, family, primary, c);
+ }
+ 
+@@ -423,7 +453,9 @@
+       const String primary = own_family(font_data_to_substitute);
+       const char* const songti[] = {"Songti SC"};
+       const char* const system[] = {".PingFang UI Text SC", "Heiti SC"};
+-      const char* const pingfang[] = {"PingFang SC", "Songti SC"};
++      // patch 0133: what PingFang SC lacks (Ext B ...) in PingFang TC, else HK, as CoreText's cascade (Chrome 158
++      // after sans-serif); Songti SC drew HK's
++      const char* const pingfang[] = {"PingFang SC", "PingFang TC", "PingFang HK", "Songti SC"};
+       const char* const pingfang_tc[] = {"PingFang TC", "Songti TC"};
+       const char* const japanese[] = {"Hiragino Kaku Gothic ProN"};
+       const char* const korean[] = {"Apple SD Gothic Neo"};
+@@ -447,13 +479,17 @@
+         // the user imported PingFangUI.ttc; else the stand-in below
+         if (list.data() == system) {
+           const base::AutoReset<bool> hidden_faces(&LdsCoreTextHiddenLookup(), true);
+-          const std::string name = lds::LdsPingFangUIFace(
+-              static_cast<int>(static_cast<float>(font_description.Weight())),
+-              font_description.EffectiveFontSize());
+-          const SimpleFontData* data = GetFontData(font_description, AtomicString::FromUtf8(name),
+-                                                   AlternateFontName::kLocalUniqueFace);
+-          if (data && own_family(data) == ".PingFang UI SC" && data->GlyphForCharacter(c)) {
+-            return data;
++          // patch 0133: Han SC lacks (Ext B ...) in TC's face, else HK's, as CoreText's cascade
++          for (std::string_view region : lds::kLdsPingFangUIRegions) {
++            const std::string name = lds::LdsPingFangUIFace(
++                static_cast<int>(static_cast<float>(font_description.Weight())),
++                font_description.EffectiveFontSize(), font_description.SpecifiedSize(), region);
++            const SimpleFontData* data = GetFontData(font_description, AtomicString::FromUtf8(name),
++                                                     AlternateFontName::kLocalUniqueFace);
++            if (data && own_family(data) == String::FromUtf8(".PingFang UI " + std::string(region)) &&
++                data->GlyphForCharacter(c)) {
++              return data;
++            }
+           }
+         }
+         for (const char* family : list) {

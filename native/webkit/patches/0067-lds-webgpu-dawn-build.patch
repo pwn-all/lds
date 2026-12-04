@@ -1,0 +1,55 @@
+Subject: [PATCH] LDS: webgpu dawn build
+
+--- a/Source/cmake/OptionsGTK.cmake
++++ b/Source/cmake/OptionsGTK.cmake
+@@ -63,6 +63,8 @@
+ WEBKIT_OPTION_DEFINE(USE_SKIA_OPENTYPE_SVG "Whether to use the Skia built-in support for OpenType SVG fonts." PUBLIC ON)
+ WEBKIT_OPTION_DEFINE(USE_SYSTEM_SYSPROF_CAPTURE "Whether to use a system-provided libsysprof-capture" PUBLIC ON)
+ WEBKIT_OPTION_DEFINE(USE_VULKAN "Whether to build support to use Vulkan." PUBLIC ${ENABLE_EXPERIMENTAL_FEATURES})
++# LDS (0067): WebGPU on Dawn, a software Vulkan adapter
++WEBKIT_OPTION_DEFINE(USE_DAWN "Whether to implement WebGPU with Dawn." PRIVATE OFF)
+ WEBKIT_OPTION_DEFINE(ENABLE_JSC_RESTRICTED_OPTIONS_BY_DEFAULT "Whether to enable dangerous development options in JSC by default." PRIVATE OFF)
+ 
+ WEBKIT_OPTION_DEPEND(ENABLE_DOCUMENTATION ENABLE_INTROSPECTION)
+@@ -384,6 +386,13 @@
+     endif ()
+ endif ()
+ 
++if (USE_DAWN)
++    find_package(Dawn CONFIG)
++    if (NOT TARGET dawn::webgpu_dawn)
++        message(FATAL_ERROR "Dawn (Dawn_DIR: its DawnConfig.cmake) is required for USE_DAWN")
++    endif ()
++endif ()
++
+ if (USE_VULKAN)
+     find_package(volk CONFIG)
+     if (NOT TARGET volk::volk OR NOT TARGET volk::volk_headers)
+--- a/Source/WTF/wtf/PlatformHave.h
++++ b/Source/WTF/wtf/PlatformHave.h
+@@ -1007,6 +1007,11 @@
+ #define HAVE_SHAPE_DETECTION_API_IMPLEMENTATION 1
+ #endif
+ 
++// LDS (0067): WebCore's WebGPU implementation on Dawn's webgpu.h
++#if !PLATFORM(COCOA) && defined(USE_DAWN) && USE_DAWN // USE() is PlatformUse.h's, included later
++#define HAVE_WEBGPU_IMPLEMENTATION 1
++#endif
++
+ #if HAVE(WEBGPU_IMPLEMENTATION) && (PLATFORM(MAC) || PLATFORM(IOS) || PLATFORM(VISION))
+ #define HAVE_COREVIDEO_METAL_SUPPORT COREVIDEO_SUPPORTS_METAL
+ #endif
+--- a/Source/WebCore/PlatformGTK.cmake
++++ b/Source/WebCore/PlatformGTK.cmake
+@@ -184,6 +184,11 @@
+     list(APPEND WebCore_PRIVATE_LIBRARIES Secret::Secret)
+ endif ()
+ 
++# LDS (0067): Dawn, linked in (a static library: its symbols stay inside libwebkit2gtk)
++if (USE_DAWN)
++    list(APPEND WebCore_LIBRARIES dawn::webgpu_dawn)
++endif ()
++
+ if (USE_VULKAN)
+     list(APPEND WebCore_PRIVATE_LIBRARIES volk::volk)
+     list(APPEND WebCore_PRIVATE_INCLUDE_DIRECTORIES

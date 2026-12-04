@@ -1,0 +1,20 @@
+LDS-Features:
+macOS: window close
+--- a/components/remote_cocoa/browser/scoped_cg_window_id.cc
++++ b/components/remote_cocoa/browser/scoped_cg_window_id.cc
+@@ -34,9 +34,13 @@
+   DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
+   weak_factory_.InvalidateWeakPtrs();
+ 
++  // Local Device Studio (mac-0041): outside a window server session (an SSH session, a daemon) every
++  // window's number is 0, so a second window replaced the first's entry and the second destructor
++  // erased end(): the browser crashed at every window close, before the profile's cookies were saved.
+   auto found = GetMap().find(cg_window_id_);
+-  DCHECK_EQ(found->second, this);
+-  GetMap().erase(found);
++  if (found != GetMap().end() && found->second == this) {
++    GetMap().erase(found);
++  }
+ 
+   for (auto& observer : observer_list_)
+     observer.OnScopedCGWindowIDDestroyed(cg_window_id_);

@@ -1,0 +1,1634 @@
+LDS-Features: coretext_weight_fallback coretext_pingfang_ui coretext_fallback_bold
+--- a/lds/font_fallback_unittest.cc
++++ b/lds/font_fallback_unittest.cc
+@@ -282,6 +282,47 @@
+   EXPECT_EQ(family(false, 0x10FFFF), "");
+ }
+ 
++TEST(LdsFontFallbackTest, PingFangUIAsChromeOnAMac) {
++  // patch 0129: Chrome 158 on macOS 27.2's face of 永 after system-ui (CSS.getPlatformFontsForNode at 1x)
++  EXPECT_EQ(LdsPingFangUIFace(400, 16), ".PingFangUITextSC-Regular");
++  EXPECT_EQ(LdsPingFangUIFace(400, 20), ".PingFangUIDisplaySC-Regular");
++  EXPECT_EQ(LdsPingFangUIFace(350, 19), ".PingFangUITextSC-Regular");
++  EXPECT_EQ(LdsPingFangUIFace(700, 12), ".PingFangUITextSC-Bold");
++  EXPECT_EQ(LdsPingFangUIFace(100, 12), ".PingFangUIDisplaySC-Ultralight");
++  EXPECT_EQ(LdsPingFangUIFace(100, 18), ".PingFangUIDisplaySC-Ultralight");  // the cascade's Thin
++  EXPECT_EQ(LdsPingFangUIFace(300, 18), ".PingFangUITextSC-Light");
++  EXPECT_EQ(LdsPingFangUIFace(300, 28), ".PingFangUIDisplaySC-Light");
++  EXPECT_EQ(LdsPingFangUIFace(500, 16), ".PingFangUIDisplaySC-Default");
++  EXPECT_EQ(LdsPingFangUIFace(500, 18), ".PingFangUITextSC-Medium");
++  EXPECT_EQ(LdsPingFangUIFace(500, 24), ".PingFangUIDisplaySC-Medium");
++  EXPECT_EQ(LdsPingFangUIFace(500, 28), ".PingFangUIDisplaySC-Default");
++  EXPECT_EQ(LdsPingFangUIFace(450, 19), ".PingFangUIDisplaySC-Default");
++  EXPECT_EQ(LdsPingFangUIFace(600, 16), ".PingFangUIDisplaySC-Semibold");
++  EXPECT_EQ(LdsPingFangUIFace(600, 19), ".PingFangUITextSC-Semibold");
++  EXPECT_EQ(LdsPingFangUIFace(800, 18), ".PingFangUITextSC-Heavy");
++  EXPECT_EQ(LdsPingFangUIFace(900, 18), ".PingFangUIDisplaySC-Heavy");
++}
++
++TEST(LdsFontFallbackTest, TheSystemFontFallsBackByWeightAndSize) {
++  // patch 0129: ☺ after system-ui in Chrome 158 on macOS 27.2: Menlo at 100 to 300 from 18 px but
++  // 28, Helvetica below and at 400, Helvetica's bold face (the family) from 500
++  auto family = [](int weight, float size, UChar32 c) -> std::string_view {
++    const CoreTextFallbackFace* face = LdsCoreTextSystemFace(weight, size, c);
++    return face ? face->family : "";
++  };
++  EXPECT_EQ(family(300, 16, 0x263A), "Helvetica");
++  EXPECT_EQ(family(300, 18, 0x263A), "Menlo");
++  EXPECT_EQ(family(100, 48, 0x263A), "Menlo");
++  EXPECT_EQ(family(300, 28, 0x263A), "Helvetica");
++  EXPECT_EQ(family(400, 20, 0x263A), "Helvetica");
++  EXPECT_EQ(family(700, 20, 0x263A), "Helvetica");
++  EXPECT_EQ(family(400, 16, 0x5E9), ".SF Hebrew");  // the 400 table elsewhere
++  EXPECT_EQ(LdsCoreTextWalkedWeight(350), 400);
++  EXPECT_EQ(LdsCoreTextWalkedWeight(450), 400);
++  EXPECT_EQ(LdsCoreTextWalkedWeight(149), 100);
++  EXPECT_EQ(LdsCoreTextWalkedWeight(950), 900);
++}
++
+ TEST(LdsFontFallbackTest, TheSwitchIsChecked) {
+   EXPECT_EQ(content::lds::LdsSwitchProblem("lds-font-fallback", base::Base64Encode(kChain)),
+             nullptr);
+--- a/third_party/blink/public/common/lds_font_fallback.h
++++ b/third_party/blink/public/common/lds_font_fallback.h
+@@ -31,6 +31,7 @@
+ #include "base/strings/string_util.h"
+ #include "base/values.h"
+ #include "third_party/blink/public/common/lds_coretext_fallback_tables.h"
++#include "third_party/blink/public/common/lds_coretext_weight_tables.h"
+ #include <unicode/uchar.h>
+ #include <unicode/uscript.h>
+ 
+@@ -836,6 +837,72 @@
+   return &kCoreTextFallbackFaces[std::prev(it)->face];
+ }
+ 
++// Local Device Studio (patch 0129): Chrome on macOS falls back after the system font as CoreText does
++// from the system font it makes (font_matcher_mac.mm MatchSystemUIFont: the wght variation of the CSS
++// weight, the bold trait from 600), which reaches CoreText's fallback only at 18 px and above, but 28
++// (`large`); in the DOM at a Mac's 2x the device size counts (Chrome 158 on macOS 27.2: ☺
++// at 300 Helvetica on a canvas at 16 px, Menlo in a span at 16 CSS px, as at 32).
++inline bool LdsCoreTextLargeSize(float size) {
++  return size >= 18 && size != 28;
++}
++
++// The walked weight (100 to 900) CoreText's fallback from the system font at `css_weight` follows: the
++// nearest, a tie toward 400 (Chrome 158 at 350 as at 400, at 450 not as at 500). shortcut: 250, 550,
++// 650, 750 and 850 are not measured; walk them if a page uses one.
++inline int LdsCoreTextWalkedWeight(int css_weight) {
++  const int tie = css_weight % 100 == 50 ? (css_weight < 400 ? 50 : -50) : 0;
++  return std::clamp((css_weight + tie + 50) / 100 * 100, 100, 900);
++}
++
++// Local Device Studio (patch 0129, feature coretext_weight_fallback, --lds-font-platform=mac): the face
++// CoreText's CTFontCreateForString takes for `c` after the system font at `css_weight` and `size`:
++// the 400 table's (LdsCoreTextTableFace) where the walk at that weight and size band gives the same
++// family, else that walk's (lds_coretext_weight_tables.h; ☺ at 300 from 18 px Menlo, not Helvetica;
++// kana at 600 to 900 .CJK Symbols Fallback SC). Null where no face has `c`.
++inline const CoreTextFallbackFace* LdsCoreTextSystemFace(int css_weight, float size, UChar32 c) {
++  if (const CoreTextFallbackFace* face =
++          coreTextWeightFace(LdsCoreTextWalkedWeight(css_weight), LdsCoreTextLargeSize(size),
++                             static_cast<char32_t>(c))) {
++    return face;
++  }
++  return LdsCoreTextTableFace(/*system=*/true, c);
++}
++
++// Local Device Studio (patch 0129, feature coretext_pingfang_ui, --lds-font-platform=mac): the face of
++// .PingFang UI SC (PingFangUI.ttc's hidden Text and Display faces) Chrome on macOS draws Han with after
++// the system font, by its PostScript name. CoreText's cascade gives a named instance: below 18 px and at
++// 28 the Regular's or (from 600, the bold trait) the Bold's, else the wght variation's (100 Thin, 200
++// and 300 Light, 400 Regular, 500 Medium, 600 Semibold, 700 Bold, 800 and 900 Heavy), Text below 20
++// px; where its weight trait is not the CSS weight's (ToCTFontWeight), Chrome's match by weight takes
++// the Display face's nearest instance, the Default (wght 499) before Medium. Chrome 158 on macOS 27.2,
++// CSS.getPlatformFontsForNode of 永 at 11 weights x 14 sizes, 154 of 154.
++inline std::string LdsPingFangUIFace(int css_weight, float size) {
++  static constexpr std::pair<const char*, float> kInstances[] = {
++      {"Ultralight", -0.8f}, {"Thin", -0.6f},     {"Light", -0.4f}, {"Regular", 0.0f}, {"Default", 0.23f},
++      {"Medium", 0.23f},     {"Semibold", 0.3f},  {"Bold", 0.4f},   {"Heavy", 0.56f}};
++  auto named = [](const char* sub) {
++    return *std::find_if(std::begin(kInstances), std::end(kInstances),
++                         [&](const auto& i) { return std::string_view(i.first) == sub; });
++  };
++  const int bucket = LdsCoreTextWalkedWeight(css_weight);
++  static constexpr const char* kVaried[] = {"Thin", "Light", "Light", "Regular", "Medium",
++                                            "Semibold", "Bold", "Heavy", "Heavy"};
++  const std::pair<const char*, float> cascade =
++      !LdsCoreTextLargeSize(size) ? named(bucket >= 600 ? "Bold" : "Regular")
++                                  : named(kVaried[bucket / 100 - 1]);
++  const float weight = LdsToCTFontWeight(css_weight);
++  if (cascade.second == weight) {
++    return std::string(".PingFangUI") + (size < 20 ? "Text" : "Display") + "SC-" + cascade.first;
++  }
++  const std::pair<const char*, float>* best = &kInstances[0];
++  for (const auto& instance : kInstances) {
++    if (std::abs(instance.second - weight) < std::abs(best->second - weight)) {
++      best = &instance;
++    }
++  }
++  return std::string(".PingFangUIDisplaySC-") + best->first;
++}
++
+ }  // namespace blink::lds
+ 
+ #endif  // THIRD_PARTY_BLINK_PUBLIC_COMMON_LDS_FONT_FALLBACK_H_
+--- /dev/null
++++ b/third_party/blink/public/common/lds_coretext_weight_tables.h
+@@ -0,0 +1,1226 @@
++// Generated from CoreText's fallback on macOS 27.2 (weights); do not edit.
++#pragma once
++
++#include <algorithm>
++#include <cstdint>
++#include <iterator>
++#include <tuple>
++
++#include "third_party/blink/public/common/lds_coretext_fallback_tables.h"
++
++namespace blink::lds {
++
++struct CoreTextWeightRange {
++  int weight;
++  bool large;
++  char32_t first;
++  char32_t last;
++  uint16_t face;
++};
++
++inline constexpr CoreTextFallbackFace kCoreTextWeightFaces[] = {
++    {".Apple Color Emoji UI", ".AppleColorEmojiUI"},
++    {".Apple SD Gothic NeoI", ".AppleSDGothicNeoI-Heavy"},
++    {".Apple SD Gothic NeoI", ".AppleSDGothicNeoI-Light"},
++    {".Apple SD Gothic NeoI", ".AppleSDGothicNeoI-Medium"},
++    {".Apple SD Gothic NeoI", ".AppleSDGothicNeoI-SemiBold"},
++    {".Apple SD Gothic NeoI", ".AppleSDGothicNeoI-UltraLight"},
++    {".Aqua Kana", "AquaKana"},
++    {".CJK Symbols Fallback SC", ".CJKSymbolsFallbackSC-Light"},
++    {".CJK Symbols Fallback SC", ".CJKSymbolsFallbackSC-Medium"},
++    {".CJK Symbols Fallback SC", ".CJKSymbolsFallbackSC-Semibold"},
++    {".CJK Symbols Fallback SC", ".CJKSymbolsFallbackSC-Thin"},
++    {".Hiragino Kaku Gothic Interface", ".HiraKakuInterface-W1"},
++    {".Hiragino Kaku Gothic Interface", ".HiraKakuInterface-W2"},
++    {".Hiragino Kaku Gothic Interface", ".HiraKakuInterface-W5"},
++    {".Hiragino Sans GB Interface", ".HiraginoSansGBInterface-W6"},
++    {".Lucida Grande UI", ".LucidaGrandeUI"},
++    {".Lucida Grande UI", ".LucidaGrandeUI-Bold"},
++    {".PingFang", ".PingFang"},
++    {".SF Arabic", ".SFArabic-Light"},
++    {".SF Arabic", ".SFArabic-Medium"},
++    {".SF Arabic", ".SFArabic-Semibold"},
++    {".SF Arabic", ".SFArabic-Thin"},
++    {"Apple Symbols", "AppleSymbols"},
++    {"Arial", "ArialMT"},
++    {"Arial Unicode MS", "ArialUnicodeMS"},
++    {"Galvji", "Galvji"},
++    {"Geneva", "Geneva"},
++    {"Helvetica", "Helvetica-Bold"},
++    {"Helvetica", "Helvetica-Light"},
++    {"Helvetica Neue", "HelveticaNeue-Light"},
++    {"Helvetica Neue", "HelveticaNeue-Medium"},
++    {"Helvetica Neue", "HelveticaNeue-Thin"},
++    {"Kokonor", "Kokonor"},
++    {"Menlo", "Menlo-Bold"},
++    {"Menlo", "Menlo-Regular"},
++    {"STIX Two Math", "STIXTwoMath-Regular"},
++};
++
++// after the system font at a CSS weight other than 400 (and Chrome's size band): where the family is not
++// kCoreTextSystemRanges'; sorted by weight, band and first code point
++inline constexpr CoreTextWeightRange kCoreTextWeightRanges[] = {
++    {100, true, 0x7F, 0x7F, 31},
++    {100, true, 0x180, 0x180, 15},
++    {100, true, 0x182, 0x183, 15},
++    {100, true, 0x186, 0x186, 15},
++    {100, true, 0x189, 0x189, 15},
++    {100, true, 0x18B, 0x18D, 15},
++    {100, true, 0x196, 0x196, 15},
++    {100, true, 0x19A, 0x19A, 15},
++    {100, true, 0x19D, 0x19E, 15},
++    {100, true, 0x1A6, 0x1A6, 15},
++    {100, true, 0x1AE, 0x1AE, 15},
++    {100, true, 0x1B1, 0x1B1, 15},
++    {100, true, 0x1B8, 0x1B9, 15},
++    {100, true, 0x1BB, 0x1BB, 15},
++    {100, true, 0x1EE, 0x1EF, 15},
++    {100, true, 0x1F7, 0x1F7, 15},
++    {100, true, 0x21C, 0x21D, 15},
++    {100, true, 0x220, 0x220, 15},
++    {100, true, 0x238, 0x239, 28},
++    {100, true, 0x23D, 0x23E, 34},
++    {100, true, 0x241, 0x241, 34},
++    {100, true, 0x243, 0x243, 23},
++    {100, true, 0x244, 0x245, 34},
++    {100, true, 0x246, 0x24B, 23},
++    {100, true, 0x24C, 0x24D, 34},
++    {100, true, 0x24E, 0x24F, 23},
++    {100, true, 0x2B3, 0x2B3, 15},
++    {100, true, 0x2B5, 0x2B6, 15},
++    {100, true, 0x2BD, 0x2BD, 15},
++    {100, true, 0x2C1, 0x2C1, 11},
++    {100, true, 0x2C2, 0x2C5, 15},
++    {100, true, 0x2CA, 0x2CB, 17},
++    {100, true, 0x2CD, 0x2CF, 15},
++    {100, true, 0x2D2, 0x2D7, 15},
++    {100, true, 0x2DF, 0x2DF, 15},
++    {100, true, 0x2E1, 0x2E1, 11},
++    {100, true, 0x2E2, 0x2E3, 15},
++    {100, true, 0x2E5, 0x2E9, 11},
++    {100, true, 0x2EA, 0x2EB, 10},
++    {100, true, 0x2EC, 0x2ED, 15},
++    {100, true, 0x2EF, 0x2FF, 15},
++    {100, true, 0x305, 0x305, 11},
++    {100, true, 0x30D, 0x30E, 15},
++    {100, true, 0x310, 0x310, 15},
++    {100, true, 0x321, 0x322, 15},
++    {100, true, 0x32B, 0x32B, 15},
++    {100, true, 0x333, 0x333, 15},
++    {100, true, 0x33E, 0x33F, 15},
++    {100, true, 0x342, 0x343, 15},
++    {100, true, 0x345, 0x34E, 15},
++    {100, true, 0x350, 0x357, 15},
++    {100, true, 0x358, 0x358, 34},
++    {100, true, 0x359, 0x359, 35},
++    {100, true, 0x35A, 0x35A, 25},
++    {100, true, 0x35B, 0x35B, 23},
++    {100, true, 0x360, 0x360, 15},
++    {100, true, 0x362, 0x36F, 15},
++    {100, true, 0x37A, 0x37A, 15},
++    {100, true, 0x37B, 0x37D, 23},
++    {100, true, 0x3F2, 0x3FB, 15},
++    {100, true, 0x3FC, 0x3FF, 34},
++    {100, true, 0x464, 0x469, 15},
++    {100, true, 0x46C, 0x46D, 15},
++    {100, true, 0x470, 0x471, 15},
++    {100, true, 0x478, 0x479, 15},
++    {100, true, 0x500, 0x501, 15},
++    {100, true, 0x1D08, 0x1D09, 15},
++    {100, true, 0x1D11, 0x1D14, 15},
++    {100, true, 0x1D16, 0x1D17, 15},
++    {100, true, 0x1D1D, 0x1D1F, 15},
++    {100, true, 0x1D43, 0x1D5B, 15},
++    {100, true, 0x1D5D, 0x1D5F, 15},
++    {100, true, 0x1D61, 0x1D68, 15},
++    {100, true, 0x1D6A, 0x1D6B, 15},
++    {100, true, 0x1D6C, 0x1D6E, 23},
++    {100, true, 0x1D71, 0x1D73, 23},
++    {100, true, 0x1D75, 0x1D75, 23},
++    {100, true, 0x1D7A, 0x1D7A, 23},
++    {100, true, 0x1DC0, 0x1DC1, 23},
++    {100, true, 0x1DC4, 0x1DC5, 23},
++    {100, true, 0x1DC6, 0x1DC7, 25},
++    {100, true, 0x1DC8, 0x1DCA, 23},
++    {100, true, 0x1E9A, 0x1E9A, 15},
++    {100, true, 0x1F00, 0x1F15, 15},
++    {100, true, 0x1F18, 0x1F1D, 15},
++    {100, true, 0x1F20, 0x1F45, 15},
++    {100, true, 0x1F48, 0x1F4D, 15},
++    {100, true, 0x1F50, 0x1F57, 15},
++    {100, true, 0x1F59, 0x1F59, 15},
++    {100, true, 0x1F5B, 0x1F5B, 15},
++    {100, true, 0x1F5D, 0x1F5D, 15},
++    {100, true, 0x1F5F, 0x1F6F, 15},
++    {100, true, 0x1F70, 0x1F73, 11},
++    {100, true, 0x1F74, 0x1F7D, 15},
++    {100, true, 0x1F80, 0x1FAF, 15},
++    {100, true, 0x1FB2, 0x1FB4, 15},
++    {100, true, 0x1FB6, 0x1FB7, 15},
++    {100, true, 0x1FBA, 0x1FBB, 15},
++    {100, true, 0x1FBD, 0x1FBE, 15},
++    {100, true, 0x1FC0, 0x1FC4, 15},
++    {100, true, 0x1FC6, 0x1FCB, 15},
++    {100, true, 0x1FCD, 0x1FCF, 15},
++    {100, true, 0x1FD2, 0x1FD3, 15},
++    {100, true, 0x1FD6, 0x1FD7, 15},
++    {100, true, 0x1FDA, 0x1FDB, 15},
++    {100, true, 0x1FDD, 0x1FDF, 15},
++    {100, true, 0x1FE2, 0x1FE7, 15},
++    {100, true, 0x1FEA, 0x1FEF, 15},
++    {100, true, 0x1FF2, 0x1FF4, 15},
++    {100, true, 0x1FF6, 0x1FFB, 15},
++    {100, true, 0x1FFD, 0x1FFD, 15},
++    {100, true, 0x200E, 0x200F, 21},
++    {100, true, 0x2017, 0x2017, 15},
++    {100, true, 0x202A, 0x202E, 15},
++    {100, true, 0x2031, 0x2031, 15},
++    {100, true, 0x2035, 0x2035, 10},
++    {100, true, 0x2036, 0x2036, 5},
++    {100, true, 0x2037, 0x2037, 15},
++    {100, true, 0x203B, 0x203B, 10},
++    {100, true, 0x203C, 0x203C, 11},
++    {100, true, 0x203E, 0x203E, 11},
++    {100, true, 0x2040, 0x2040, 15},
++    {100, true, 0x2045, 0x2046, 15},
++    {100, true, 0x2047, 0x2049, 11},
++    {100, true, 0x204A, 0x204A, 15},
++    {100, true, 0x204C, 0x204E, 5},
++    {100, true, 0x204F, 0x2050, 15},
++    {100, true, 0x2051, 0x2051, 11},
++    {100, true, 0x2052, 0x2052, 15},
++    {100, true, 0x2055, 0x2056, 22},
++    {100, true, 0x2057, 0x2057, 15},
++    {100, true, 0x2058, 0x2059, 22},
++    {100, true, 0x205A, 0x205A, 11},
++    {100, true, 0x205B, 0x205C, 22},
++    {100, true, 0x205D, 0x205D, 11},
++    {100, true, 0x205E, 0x205E, 22},
++    {100, true, 0x2061, 0x2063, 22},
++    {100, true, 0x206A, 0x206F, 22},
++    {100, true, 0x2094, 0x2094, 34},
++    {100, true, 0x20A0, 0x20A0, 15},
++    {100, true, 0x2102, 0x2102, 34},
++    {100, true, 0x210D, 0x210D, 34},
++    {100, true, 0x2119, 0x211A, 34},
++    {100, true, 0x2121, 0x2121, 10},
++    {100, true, 0x2127, 0x2127, 11},
++    {100, true, 0x2129, 0x2129, 15},
++    {100, true, 0x2132, 0x2132, 15},
++    {100, true, 0x213A, 0x213A, 15},
++    {100, true, 0x213B, 0x213B, 11},
++    {100, true, 0x2141, 0x2143, 15},
++    {100, true, 0x214B, 0x214B, 15},
++    {100, true, 0x214D, 0x214E, 22},
++    {100, true, 0x215F, 0x215F, 15},
++    {100, true, 0x2210, 0x2210, 22},
++    {100, true, 0x2423, 0x2423, 11},
++    {100, true, 0x2500, 0x2501, 10},
++    {100, true, 0x2503, 0x2503, 10},
++    {100, true, 0x250C, 0x250C, 10},
++    {100, true, 0x250F, 0x2510, 10},
++    {100, true, 0x2513, 0x2514, 10},
++    {100, true, 0x2517, 0x2518, 10},
++    {100, true, 0x251B, 0x251B, 10},
++    {100, true, 0x2588, 0x2588, 10},
++    {100, true, 0x2639, 0x263B, 34},
++    {100, true, 0x266A, 0x266A, 11},
++    {100, true, 0x29F5, 0x29F5, 22},
++    {100, true, 0x2C60, 0x2C61, 23},
++    {100, true, 0x2C63, 0x2C63, 23},
++    {100, true, 0x2C64, 0x2C64, 34},
++    {100, true, 0x2C66, 0x2C6C, 23},
++    {100, true, 0x2C75, 0x2C76, 34},
++    {100, true, 0x2E00, 0x2E16, 26},
++    {100, true, 0x2E17, 0x2E17, 23},
++    {100, true, 0x2E1C, 0x2E1D, 26},
++    {100, true, 0xA700, 0xA707, 22},
++    {100, true, 0xA708, 0xA716, 34},
++    {100, true, 0xA717, 0xA71A, 22},
++    {100, true, 0xA720, 0xA721, 23},
++    {100, true, 0xFE10, 0xFE10, 31},
++    {100, true, 0xFE13, 0xFE16, 31},
++    {100, true, 0xFE19, 0xFE19, 31},
++    {100, true, 0xFE31, 0xFE38, 31},
++    {100, true, 0xFE47, 0xFE48, 31},
++    {100, true, 0xFFA1, 0xFFA1, 24},
++    {100, true, 0xFFA4, 0xFFA4, 24},
++    {100, true, 0xFFA7, 0xFFA7, 24},
++    {200, true, 0x7F, 0x7F, 29},
++    {200, true, 0x180, 0x180, 15},
++    {200, true, 0x182, 0x183, 15},
++    {200, true, 0x186, 0x186, 15},
++    {200, true, 0x189, 0x189, 15},
++    {200, true, 0x18B, 0x18D, 15},
++    {200, true, 0x196, 0x196, 15},
++    {200, true, 0x19A, 0x19A, 15},
++    {200, true, 0x19D, 0x19E, 15},
++    {200, true, 0x1A6, 0x1A6, 15},
++    {200, true, 0x1AE, 0x1AE, 15},
++    {200, true, 0x1B1, 0x1B1, 15},
++    {200, true, 0x1B8, 0x1B9, 15},
++    {200, true, 0x1BB, 0x1BB, 15},
++    {200, true, 0x1EE, 0x1EF, 15},
++    {200, true, 0x1F7, 0x1F7, 15},
++    {200, true, 0x21C, 0x21D, 15},
++    {200, true, 0x220, 0x220, 15},
++    {200, true, 0x238, 0x239, 28},
++    {200, true, 0x23D, 0x23E, 34},
++    {200, true, 0x241, 0x241, 34},
++    {200, true, 0x243, 0x243, 23},
++    {200, true, 0x244, 0x245, 34},
++    {200, true, 0x246, 0x24B, 23},
++    {200, true, 0x24C, 0x24D, 34},
++    {200, true, 0x24E, 0x24F, 23},
++    {200, true, 0x2B3, 0x2B3, 15},
++    {200, true, 0x2B5, 0x2B6, 15},
++    {200, true, 0x2BD, 0x2BD, 15},
++    {200, true, 0x2C1, 0x2C1, 12},
++    {200, true, 0x2C2, 0x2C5, 15},
++    {200, true, 0x2CA, 0x2CB, 17},
++    {200, true, 0x2CD, 0x2CF, 15},
++    {200, true, 0x2D2, 0x2D7, 15},
++    {200, true, 0x2DF, 0x2DF, 15},
++    {200, true, 0x2E1, 0x2E1, 12},
++    {200, true, 0x2E2, 0x2E3, 15},
++    {200, true, 0x2E5, 0x2E9, 12},
++    {200, true, 0x2EA, 0x2EB, 7},
++    {200, true, 0x2EC, 0x2ED, 15},
++    {200, true, 0x2EF, 0x2FF, 15},
++    {200, true, 0x305, 0x305, 12},
++    {200, true, 0x30D, 0x30E, 15},
++    {200, true, 0x310, 0x310, 15},
++    {200, true, 0x321, 0x322, 15},
++    {200, true, 0x32B, 0x32B, 15},
++    {200, true, 0x333, 0x333, 15},
++    {200, true, 0x33E, 0x33F, 15},
++    {200, true, 0x342, 0x343, 15},
++    {200, true, 0x345, 0x34E, 15},
++    {200, true, 0x34F, 0x34F, 18},
++    {200, true, 0x350, 0x357, 15},
++    {200, true, 0x358, 0x358, 34},
++    {200, true, 0x359, 0x359, 35},
++    {200, true, 0x35A, 0x35A, 25},
++    {200, true, 0x35B, 0x35B, 23},
++    {200, true, 0x360, 0x360, 15},
++    {200, true, 0x362, 0x36F, 15},
++    {200, true, 0x374, 0x375, 15},
++    {200, true, 0x37A, 0x37A, 15},
++    {200, true, 0x37B, 0x37D, 23},
++    {200, true, 0x3F2, 0x3FB, 15},
++    {200, true, 0x3FC, 0x3FF, 34},
++    {200, true, 0x464, 0x469, 15},
++    {200, true, 0x46C, 0x46D, 15},
++    {200, true, 0x470, 0x471, 15},
++    {200, true, 0x478, 0x479, 15},
++    {200, true, 0x500, 0x501, 15},
++    {200, true, 0x1D08, 0x1D09, 15},
++    {200, true, 0x1D11, 0x1D14, 15},
++    {200, true, 0x1D16, 0x1D17, 15},
++    {200, true, 0x1D1D, 0x1D1F, 15},
++    {200, true, 0x1D43, 0x1D5B, 15},
++    {200, true, 0x1D5D, 0x1D5F, 15},
++    {200, true, 0x1D61, 0x1D68, 15},
++    {200, true, 0x1D6A, 0x1D6B, 15},
++    {200, true, 0x1D6C, 0x1D6E, 23},
++    {200, true, 0x1D71, 0x1D73, 23},
++    {200, true, 0x1D75, 0x1D75, 23},
++    {200, true, 0x1D7A, 0x1D7A, 23},
++    {200, true, 0x1DC0, 0x1DC1, 23},
++    {200, true, 0x1DC4, 0x1DC5, 23},
++    {200, true, 0x1DC6, 0x1DC7, 25},
++    {200, true, 0x1DC8, 0x1DCA, 23},
++    {200, true, 0x1E9A, 0x1E9A, 15},
++    {200, true, 0x1F00, 0x1F15, 15},
++    {200, true, 0x1F18, 0x1F1D, 15},
++    {200, true, 0x1F20, 0x1F45, 15},
++    {200, true, 0x1F48, 0x1F4D, 15},
++    {200, true, 0x1F50, 0x1F57, 15},
++    {200, true, 0x1F59, 0x1F59, 15},
++    {200, true, 0x1F5B, 0x1F5B, 15},
++    {200, true, 0x1F5D, 0x1F5D, 15},
++    {200, true, 0x1F5F, 0x1F6F, 15},
++    {200, true, 0x1F70, 0x1F73, 12},
++    {200, true, 0x1F74, 0x1F7D, 15},
++    {200, true, 0x1F80, 0x1FAF, 15},
++    {200, true, 0x1FB0, 0x1FB0, 2},
++    {200, true, 0x1FB1, 0x1FB4, 15},
++    {200, true, 0x1FB6, 0x1FB7, 15},
++    {200, true, 0x1FB8, 0x1FB8, 2},
++    {200, true, 0x1FB9, 0x1FBB, 15},
++    {200, true, 0x1FBC, 0x1FBC, 2},
++    {200, true, 0x1FBD, 0x1FBE, 15},
++    {200, true, 0x1FC0, 0x1FC4, 15},
++    {200, true, 0x1FC6, 0x1FCB, 15},
++    {200, true, 0x1FCC, 0x1FCC, 2},
++    {200, true, 0x1FCD, 0x1FCF, 15},
++    {200, true, 0x1FD0, 0x1FD0, 2},
++    {200, true, 0x1FD1, 0x1FD3, 15},
++    {200, true, 0x1FD6, 0x1FD7, 15},
++    {200, true, 0x1FD8, 0x1FD8, 2},
++    {200, true, 0x1FD9, 0x1FDB, 15},
++    {200, true, 0x1FDD, 0x1FDF, 15},
++    {200, true, 0x1FE0, 0x1FE0, 2},
++    {200, true, 0x1FE1, 0x1FE7, 15},
++    {200, true, 0x1FE8, 0x1FE8, 2},
++    {200, true, 0x1FE9, 0x1FEF, 15},
++    {200, true, 0x1FF2, 0x1FF4, 15},
++    {200, true, 0x1FF6, 0x1FFB, 15},
++    {200, true, 0x1FFC, 0x1FFC, 2},
++    {200, true, 0x1FFD, 0x1FFD, 15},
++    {200, true, 0x200E, 0x200F, 18},
++    {200, true, 0x2017, 0x2017, 15},
++    {200, true, 0x202A, 0x202E, 15},
++    {200, true, 0x2031, 0x2031, 15},
++    {200, true, 0x2035, 0x2035, 7},
++    {200, true, 0x2036, 0x2036, 2},
++    {200, true, 0x2037, 0x2037, 15},
++    {200, true, 0x203B, 0x203B, 7},
++    {200, true, 0x203C, 0x203C, 12},
++    {200, true, 0x203E, 0x203E, 12},
++    {200, true, 0x2040, 0x2040, 15},
++    {200, true, 0x2045, 0x2046, 15},
++    {200, true, 0x2047, 0x2049, 12},
++    {200, true, 0x204A, 0x204A, 15},
++    {200, true, 0x204C, 0x204E, 2},
++    {200, true, 0x204F, 0x2050, 15},
++    {200, true, 0x2051, 0x2051, 12},
++    {200, true, 0x2052, 0x2052, 15},
++    {200, true, 0x2055, 0x2056, 22},
++    {200, true, 0x2057, 0x2057, 15},
++    {200, true, 0x2058, 0x2059, 22},
++    {200, true, 0x205A, 0x205A, 12},
++    {200, true, 0x205B, 0x205C, 22},
++    {200, true, 0x205D, 0x205D, 12},
++    {200, true, 0x205E, 0x205E, 22},
++    {200, true, 0x2061, 0x2063, 22},
++    {200, true, 0x206A, 0x206F, 22},
++    {200, true, 0x2094, 0x2094, 34},
++    {200, true, 0x20A0, 0x20A0, 15},
++    {200, true, 0x2102, 0x2102, 34},
++    {200, true, 0x210D, 0x210D, 34},
++    {200, true, 0x2113, 0x2113, 7},
++    {200, true, 0x2119, 0x211A, 34},
++    {200, true, 0x2121, 0x2121, 7},
++    {200, true, 0x2127, 0x2127, 12},
++    {200, true, 0x2129, 0x2129, 15},
++    {200, true, 0x212E, 0x212E, 7},
++    {200, true, 0x2132, 0x2132, 15},
++    {200, true, 0x213A, 0x213A, 15},
++    {200, true, 0x213B, 0x213B, 12},
++    {200, true, 0x2141, 0x2143, 15},
++    {200, true, 0x214B, 0x214B, 15},
++    {200, true, 0x214D, 0x214E, 22},
++    {200, true, 0x215F, 0x215F, 15},
++    {200, true, 0x2210, 0x2210, 22},
++    {200, true, 0x2215, 0x2215, 22},
++    {200, true, 0x2423, 0x2423, 12},
++    {200, true, 0x2500, 0x2501, 7},
++    {200, true, 0x2503, 0x2503, 7},
++    {200, true, 0x250C, 0x250C, 7},
++    {200, true, 0x250F, 0x2510, 7},
++    {200, true, 0x2513, 0x2514, 7},
++    {200, true, 0x2517, 0x2518, 7},
++    {200, true, 0x251B, 0x251B, 7},
++    {200, true, 0x2588, 0x2588, 7},
++    {200, true, 0x2639, 0x263B, 34},
++    {200, true, 0x266A, 0x266A, 12},
++    {200, true, 0x29F5, 0x29F5, 22},
++    {200, true, 0x2C60, 0x2C61, 23},
++    {200, true, 0x2C63, 0x2C63, 23},
++    {200, true, 0x2C64, 0x2C64, 34},
++    {200, true, 0x2C66, 0x2C6C, 23},
++    {200, true, 0x2C75, 0x2C76, 34},
++    {200, true, 0x2E00, 0x2E16, 26},
++    {200, true, 0x2E17, 0x2E17, 23},
++    {200, true, 0x2E1C, 0x2E1D, 26},
++    {200, true, 0xA700, 0xA707, 22},
++    {200, true, 0xA708, 0xA716, 34},
++    {200, true, 0xA717, 0xA71A, 22},
++    {200, true, 0xA720, 0xA721, 23},
++    {200, true, 0xFE10, 0xFE10, 29},
++    {200, true, 0xFE13, 0xFE16, 29},
++    {200, true, 0xFE19, 0xFE19, 29},
++    {200, true, 0xFE31, 0xFE38, 29},
++    {200, true, 0xFE47, 0xFE48, 29},
++    {200, true, 0xFFA1, 0xFFA1, 24},
++    {200, true, 0xFFA4, 0xFFA4, 24},
++    {200, true, 0xFFA7, 0xFFA7, 24},
++    {300, true, 0x7F, 0x7F, 29},
++    {300, true, 0x180, 0x180, 15},
++    {300, true, 0x182, 0x183, 15},
++    {300, true, 0x186, 0x186, 15},
++    {300, true, 0x189, 0x189, 15},
++    {300, true, 0x18B, 0x18D, 15},
++    {300, true, 0x196, 0x196, 15},
++    {300, true, 0x19A, 0x19A, 15},
++    {300, true, 0x19D, 0x19E, 15},
++    {300, true, 0x1A6, 0x1A6, 15},
++    {300, true, 0x1AE, 0x1AE, 15},
++    {300, true, 0x1B1, 0x1B1, 15},
++    {300, true, 0x1B8, 0x1B9, 15},
++    {300, true, 0x1BB, 0x1BB, 15},
++    {300, true, 0x1EE, 0x1EF, 15},
++    {300, true, 0x1F7, 0x1F7, 15},
++    {300, true, 0x21C, 0x21D, 15},
++    {300, true, 0x220, 0x220, 15},
++    {300, true, 0x238, 0x239, 28},
++    {300, true, 0x23D, 0x23E, 34},
++    {300, true, 0x241, 0x241, 34},
++    {300, true, 0x243, 0x243, 23},
++    {300, true, 0x244, 0x245, 34},
++    {300, true, 0x246, 0x24B, 23},
++    {300, true, 0x24C, 0x24D, 34},
++    {300, true, 0x24E, 0x24F, 23},
++    {300, true, 0x2B3, 0x2B3, 15},
++    {300, true, 0x2B5, 0x2B6, 15},
++    {300, true, 0x2BD, 0x2BD, 15},
++    {300, true, 0x2C1, 0x2C1, 12},
++    {300, true, 0x2C2, 0x2C5, 15},
++    {300, true, 0x2CA, 0x2CB, 17},
++    {300, true, 0x2CD, 0x2CF, 15},
++    {300, true, 0x2D2, 0x2D7, 15},
++    {300, true, 0x2DF, 0x2DF, 15},
++    {300, true, 0x2E1, 0x2E1, 12},
++    {300, true, 0x2E2, 0x2E3, 15},
++    {300, true, 0x2E5, 0x2E9, 12},
++    {300, true, 0x2EA, 0x2EB, 7},
++    {300, true, 0x2EC, 0x2ED, 15},
++    {300, true, 0x2EF, 0x2FF, 15},
++    {300, true, 0x305, 0x305, 12},
++    {300, true, 0x30D, 0x30E, 15},
++    {300, true, 0x310, 0x310, 15},
++    {300, true, 0x321, 0x322, 15},
++    {300, true, 0x32B, 0x32B, 15},
++    {300, true, 0x333, 0x333, 15},
++    {300, true, 0x33E, 0x33F, 15},
++    {300, true, 0x342, 0x343, 15},
++    {300, true, 0x345, 0x34E, 15},
++    {300, true, 0x34F, 0x34F, 18},
++    {300, true, 0x350, 0x357, 15},
++    {300, true, 0x358, 0x358, 34},
++    {300, true, 0x359, 0x359, 35},
++    {300, true, 0x35A, 0x35A, 25},
++    {300, true, 0x35B, 0x35B, 23},
++    {300, true, 0x360, 0x360, 15},
++    {300, true, 0x362, 0x36F, 15},
++    {300, true, 0x374, 0x375, 15},
++    {300, true, 0x37A, 0x37A, 15},
++    {300, true, 0x37B, 0x37D, 23},
++    {300, true, 0x3F2, 0x3FB, 15},
++    {300, true, 0x3FC, 0x3FF, 34},
++    {300, true, 0x464, 0x469, 15},
++    {300, true, 0x46C, 0x46D, 15},
++    {300, true, 0x470, 0x471, 15},
++    {300, true, 0x478, 0x479, 15},
++    {300, true, 0x500, 0x501, 15},
++    {300, true, 0x1D08, 0x1D09, 15},
++    {300, true, 0x1D11, 0x1D14, 15},
++    {300, true, 0x1D16, 0x1D17, 15},
++    {300, true, 0x1D1D, 0x1D1F, 15},
++    {300, true, 0x1D43, 0x1D5B, 15},
++    {300, true, 0x1D5D, 0x1D5F, 15},
++    {300, true, 0x1D61, 0x1D68, 15},
++    {300, true, 0x1D6A, 0x1D6B, 15},
++    {300, true, 0x1D6C, 0x1D6E, 23},
++    {300, true, 0x1D71, 0x1D73, 23},
++    {300, true, 0x1D75, 0x1D75, 23},
++    {300, true, 0x1D7A, 0x1D7A, 23},
++    {300, true, 0x1DC0, 0x1DC1, 23},
++    {300, true, 0x1DC4, 0x1DC5, 23},
++    {300, true, 0x1DC6, 0x1DC7, 25},
++    {300, true, 0x1DC8, 0x1DCA, 23},
++    {300, true, 0x1E9A, 0x1E9A, 15},
++    {300, true, 0x1F00, 0x1F15, 15},
++    {300, true, 0x1F18, 0x1F1D, 15},
++    {300, true, 0x1F20, 0x1F45, 15},
++    {300, true, 0x1F48, 0x1F4D, 15},
++    {300, true, 0x1F50, 0x1F57, 15},
++    {300, true, 0x1F59, 0x1F59, 15},
++    {300, true, 0x1F5B, 0x1F5B, 15},
++    {300, true, 0x1F5D, 0x1F5D, 15},
++    {300, true, 0x1F5F, 0x1F6F, 15},
++    {300, true, 0x1F70, 0x1F73, 12},
++    {300, true, 0x1F74, 0x1F7D, 15},
++    {300, true, 0x1F80, 0x1FAF, 15},
++    {300, true, 0x1FB0, 0x1FB0, 2},
++    {300, true, 0x1FB1, 0x1FB4, 15},
++    {300, true, 0x1FB6, 0x1FB7, 15},
++    {300, true, 0x1FB8, 0x1FB8, 2},
++    {300, true, 0x1FB9, 0x1FBB, 15},
++    {300, true, 0x1FBC, 0x1FBC, 2},
++    {300, true, 0x1FBD, 0x1FBE, 15},
++    {300, true, 0x1FC0, 0x1FC4, 15},
++    {300, true, 0x1FC6, 0x1FCB, 15},
++    {300, true, 0x1FCC, 0x1FCC, 2},
++    {300, true, 0x1FCD, 0x1FCF, 15},
++    {300, true, 0x1FD0, 0x1FD0, 2},
++    {300, true, 0x1FD1, 0x1FD3, 15},
++    {300, true, 0x1FD6, 0x1FD7, 15},
++    {300, true, 0x1FD8, 0x1FD8, 2},
++    {300, true, 0x1FD9, 0x1FDB, 15},
++    {300, true, 0x1FDD, 0x1FDF, 15},
++    {300, true, 0x1FE0, 0x1FE0, 2},
++    {300, true, 0x1FE1, 0x1FE7, 15},
++    {300, true, 0x1FE8, 0x1FE8, 2},
++    {300, true, 0x1FE9, 0x1FEF, 15},
++    {300, true, 0x1FF2, 0x1FF4, 15},
++    {300, true, 0x1FF6, 0x1FFB, 15},
++    {300, true, 0x1FFC, 0x1FFC, 2},
++    {300, true, 0x1FFD, 0x1FFD, 15},
++    {300, true, 0x200E, 0x200F, 18},
++    {300, true, 0x2017, 0x2017, 15},
++    {300, true, 0x202A, 0x202E, 15},
++    {300, true, 0x2031, 0x2031, 15},
++    {300, true, 0x2035, 0x2035, 7},
++    {300, true, 0x2036, 0x2036, 2},
++    {300, true, 0x2037, 0x2037, 15},
++    {300, true, 0x203B, 0x203B, 7},
++    {300, true, 0x203C, 0x203C, 12},
++    {300, true, 0x203E, 0x203E, 12},
++    {300, true, 0x2040, 0x2040, 15},
++    {300, true, 0x2045, 0x2046, 15},
++    {300, true, 0x2047, 0x2049, 12},
++    {300, true, 0x204A, 0x204A, 15},
++    {300, true, 0x204C, 0x204E, 2},
++    {300, true, 0x204F, 0x2050, 15},
++    {300, true, 0x2051, 0x2051, 12},
++    {300, true, 0x2052, 0x2052, 15},
++    {300, true, 0x2055, 0x2056, 22},
++    {300, true, 0x2057, 0x2057, 15},
++    {300, true, 0x2058, 0x2059, 22},
++    {300, true, 0x205A, 0x205A, 12},
++    {300, true, 0x205B, 0x205C, 22},
++    {300, true, 0x205D, 0x205D, 12},
++    {300, true, 0x205E, 0x205E, 22},
++    {300, true, 0x2061, 0x2063, 22},
++    {300, true, 0x206A, 0x206F, 22},
++    {300, true, 0x2094, 0x2094, 34},
++    {300, true, 0x20A0, 0x20A0, 15},
++    {300, true, 0x2102, 0x2102, 34},
++    {300, true, 0x210D, 0x210D, 34},
++    {300, true, 0x2113, 0x2113, 7},
++    {300, true, 0x2119, 0x211A, 34},
++    {300, true, 0x2121, 0x2121, 7},
++    {300, true, 0x2127, 0x2127, 12},
++    {300, true, 0x2129, 0x2129, 15},
++    {300, true, 0x212E, 0x212E, 7},
++    {300, true, 0x2132, 0x2132, 15},
++    {300, true, 0x213A, 0x213A, 15},
++    {300, true, 0x213B, 0x213B, 12},
++    {300, true, 0x2141, 0x2143, 15},
++    {300, true, 0x214B, 0x214B, 15},
++    {300, true, 0x214D, 0x214E, 22},
++    {300, true, 0x215F, 0x215F, 15},
++    {300, true, 0x2210, 0x2210, 22},
++    {300, true, 0x2215, 0x2215, 22},
++    {300, true, 0x2423, 0x2423, 12},
++    {300, true, 0x2500, 0x2501, 7},
++    {300, true, 0x2503, 0x2503, 7},
++    {300, true, 0x250C, 0x250C, 7},
++    {300, true, 0x250F, 0x2510, 7},
++    {300, true, 0x2513, 0x2514, 7},
++    {300, true, 0x2517, 0x2518, 7},
++    {300, true, 0x251B, 0x251B, 7},
++    {300, true, 0x2588, 0x2588, 7},
++    {300, true, 0x2639, 0x263B, 34},
++    {300, true, 0x266A, 0x266A, 12},
++    {300, true, 0x29F5, 0x29F5, 22},
++    {300, true, 0x2C60, 0x2C61, 23},
++    {300, true, 0x2C63, 0x2C63, 23},
++    {300, true, 0x2C64, 0x2C64, 34},
++    {300, true, 0x2C66, 0x2C6C, 23},
++    {300, true, 0x2C75, 0x2C76, 34},
++    {300, true, 0x2E00, 0x2E16, 26},
++    {300, true, 0x2E17, 0x2E17, 23},
++    {300, true, 0x2E1C, 0x2E1D, 26},
++    {300, true, 0xA700, 0xA707, 22},
++    {300, true, 0xA708, 0xA716, 34},
++    {300, true, 0xA717, 0xA71A, 22},
++    {300, true, 0xA720, 0xA721, 23},
++    {300, true, 0xFE10, 0xFE10, 29},
++    {300, true, 0xFE13, 0xFE16, 29},
++    {300, true, 0xFE19, 0xFE19, 29},
++    {300, true, 0xFE31, 0xFE38, 29},
++    {300, true, 0xFE47, 0xFE48, 29},
++    {300, true, 0xFFA1, 0xFFA1, 24},
++    {300, true, 0xFFA4, 0xFFA4, 24},
++    {300, true, 0xFFA7, 0xFFA7, 24},
++    {500, true, 0x7F, 0x7F, 30},
++    {500, true, 0x180, 0x180, 16},
++    {500, true, 0x182, 0x183, 16},
++    {500, true, 0x186, 0x186, 16},
++    {500, true, 0x189, 0x189, 16},
++    {500, true, 0x18B, 0x18D, 16},
++    {500, true, 0x196, 0x196, 16},
++    {500, true, 0x19A, 0x19A, 16},
++    {500, true, 0x19D, 0x19E, 16},
++    {500, true, 0x1A6, 0x1A8, 16},
++    {500, true, 0x1AE, 0x1AE, 16},
++    {500, true, 0x1B1, 0x1B1, 16},
++    {500, true, 0x1B8, 0x1B9, 16},
++    {500, true, 0x1BB, 0x1BB, 16},
++    {500, true, 0x1EE, 0x1EF, 16},
++    {500, true, 0x1F7, 0x1F7, 16},
++    {500, true, 0x21C, 0x21D, 16},
++    {500, true, 0x220, 0x220, 16},
++    {500, true, 0x238, 0x239, 27},
++    {500, true, 0x23D, 0x23E, 27},
++    {500, true, 0x241, 0x241, 27},
++    {500, true, 0x243, 0x24F, 27},
++    {500, true, 0x2B3, 0x2B3, 16},
++    {500, true, 0x2B5, 0x2B6, 16},
++    {500, true, 0x2BD, 0x2BD, 16},
++    {500, true, 0x2C1, 0x2C1, 13},
++    {500, true, 0x2C2, 0x2C5, 16},
++    {500, true, 0x2CA, 0x2CB, 17},
++    {500, true, 0x2CD, 0x2CF, 16},
++    {500, true, 0x2D2, 0x2D7, 16},
++    {500, true, 0x2DF, 0x2DF, 16},
++    {500, true, 0x2E1, 0x2E1, 13},
++    {500, true, 0x2E2, 0x2E3, 16},
++    {500, true, 0x2E5, 0x2E9, 13},
++    {500, true, 0x2EA, 0x2EB, 8},
++    {500, true, 0x2EC, 0x2ED, 16},
++    {500, true, 0x2EF, 0x2FF, 16},
++    {500, true, 0x305, 0x305, 13},
++    {500, true, 0x30D, 0x30E, 16},
++    {500, true, 0x310, 0x310, 16},
++    {500, true, 0x312, 0x312, 16},
++    {500, true, 0x314, 0x314, 16},
++    {500, true, 0x316, 0x317, 16},
++    {500, true, 0x321, 0x322, 16},
++    {500, true, 0x32B, 0x32B, 16},
++    {500, true, 0x333, 0x333, 16},
++    {500, true, 0x33E, 0x33F, 16},
++    {500, true, 0x342, 0x343, 16},
++    {500, true, 0x345, 0x34E, 16},
++    {500, true, 0x34F, 0x34F, 19},
++    {500, true, 0x350, 0x357, 16},
++    {500, true, 0x358, 0x35B, 27},
++    {500, true, 0x360, 0x360, 16},
++    {500, true, 0x362, 0x36F, 16},
++    {500, true, 0x374, 0x375, 16},
++    {500, true, 0x37A, 0x37A, 16},
++    {500, true, 0x37B, 0x37D, 27},
++    {500, true, 0x3F2, 0x3FB, 16},
++    {500, true, 0x3FC, 0x3FF, 27},
++    {500, true, 0x464, 0x469, 16},
++    {500, true, 0x46C, 0x46D, 16},
++    {500, true, 0x470, 0x471, 16},
++    {500, true, 0x478, 0x479, 16},
++    {500, true, 0x500, 0x501, 16},
++    {500, true, 0x1D08, 0x1D09, 16},
++    {500, true, 0x1D11, 0x1D14, 16},
++    {500, true, 0x1D16, 0x1D17, 16},
++    {500, true, 0x1D1D, 0x1D1F, 16},
++    {500, true, 0x1D43, 0x1D5B, 16},
++    {500, true, 0x1D5D, 0x1D5F, 16},
++    {500, true, 0x1D61, 0x1D68, 16},
++    {500, true, 0x1D6A, 0x1D6B, 16},
++    {500, true, 0x1D6C, 0x1D6E, 27},
++    {500, true, 0x1D71, 0x1D73, 27},
++    {500, true, 0x1D75, 0x1D75, 27},
++    {500, true, 0x1D7A, 0x1D7A, 27},
++    {500, true, 0x1DA3, 0x1DA3, 33},
++    {500, true, 0x1DC0, 0x1DC1, 27},
++    {500, true, 0x1DC4, 0x1DCA, 27},
++    {500, true, 0x1E9A, 0x1E9B, 16},
++    {500, true, 0x1F00, 0x1F15, 16},
++    {500, true, 0x1F18, 0x1F1D, 16},
++    {500, true, 0x1F20, 0x1F45, 16},
++    {500, true, 0x1F48, 0x1F4D, 16},
++    {500, true, 0x1F50, 0x1F57, 16},
++    {500, true, 0x1F59, 0x1F59, 16},
++    {500, true, 0x1F5B, 0x1F5B, 16},
++    {500, true, 0x1F5D, 0x1F5D, 16},
++    {500, true, 0x1F5F, 0x1F6F, 16},
++    {500, true, 0x1F70, 0x1F73, 13},
++    {500, true, 0x1F74, 0x1F7D, 16},
++    {500, true, 0x1F80, 0x1FAF, 16},
++    {500, true, 0x1FB0, 0x1FB0, 3},
++    {500, true, 0x1FB1, 0x1FB4, 16},
++    {500, true, 0x1FB6, 0x1FB7, 16},
++    {500, true, 0x1FB8, 0x1FB8, 3},
++    {500, true, 0x1FB9, 0x1FBB, 16},
++    {500, true, 0x1FBC, 0x1FBC, 3},
++    {500, true, 0x1FBD, 0x1FBE, 16},
++    {500, true, 0x1FC0, 0x1FC4, 16},
++    {500, true, 0x1FC6, 0x1FCB, 16},
++    {500, true, 0x1FCC, 0x1FCC, 3},
++    {500, true, 0x1FCD, 0x1FCF, 16},
++    {500, true, 0x1FD0, 0x1FD0, 3},
++    {500, true, 0x1FD1, 0x1FD3, 16},
++    {500, true, 0x1FD6, 0x1FD7, 16},
++    {500, true, 0x1FD8, 0x1FD8, 3},
++    {500, true, 0x1FD9, 0x1FDB, 16},
++    {500, true, 0x1FDD, 0x1FDF, 16},
++    {500, true, 0x1FE0, 0x1FE0, 3},
++    {500, true, 0x1FE1, 0x1FE7, 16},
++    {500, true, 0x1FE8, 0x1FE8, 3},
++    {500, true, 0x1FE9, 0x1FEF, 16},
++    {500, true, 0x1FF2, 0x1FF4, 16},
++    {500, true, 0x1FF6, 0x1FFB, 16},
++    {500, true, 0x1FFC, 0x1FFC, 3},
++    {500, true, 0x1FFD, 0x1FFD, 16},
++    {500, true, 0x200E, 0x200F, 19},
++    {500, true, 0x2017, 0x2017, 16},
++    {500, true, 0x201B, 0x201B, 3},
++    {500, true, 0x201F, 0x201F, 3},
++    {500, true, 0x2024, 0x2024, 16},
++    {500, true, 0x2025, 0x2025, 17},
++    {500, true, 0x2027, 0x2027, 8},
++    {500, true, 0x202A, 0x202E, 16},
++    {500, true, 0x2031, 0x2031, 16},
++    {500, true, 0x2035, 0x2035, 8},
++    {500, true, 0x2036, 0x2036, 3},
++    {500, true, 0x2037, 0x2037, 16},
++    {500, true, 0x203B, 0x203B, 8},
++    {500, true, 0x203C, 0x203C, 13},
++    {500, true, 0x203E, 0x203E, 13},
++    {500, true, 0x2040, 0x2040, 16},
++    {500, true, 0x2045, 0x2046, 16},
++    {500, true, 0x2047, 0x2049, 13},
++    {500, true, 0x204A, 0x204B, 16},
++    {500, true, 0x204C, 0x204E, 3},
++    {500, true, 0x204F, 0x2050, 16},
++    {500, true, 0x2051, 0x2051, 13},
++    {500, true, 0x2052, 0x2052, 16},
++    {500, true, 0x2055, 0x2056, 27},
++    {500, true, 0x2057, 0x2057, 16},
++    {500, true, 0x2058, 0x2059, 27},
++    {500, true, 0x205A, 0x205A, 13},
++    {500, true, 0x205B, 0x205C, 27},
++    {500, true, 0x205D, 0x205D, 13},
++    {500, true, 0x205E, 0x205E, 27},
++    {500, true, 0x2061, 0x2063, 27},
++    {500, true, 0x206A, 0x206F, 27},
++    {500, true, 0x2094, 0x2094, 27},
++    {500, true, 0x20A0, 0x20A0, 16},
++    {500, true, 0x2102, 0x2102, 27},
++    {500, true, 0x210D, 0x210D, 27},
++    {500, true, 0x2119, 0x211A, 27},
++    {500, true, 0x2121, 0x2121, 8},
++    {500, true, 0x2127, 0x2127, 13},
++    {500, true, 0x2129, 0x2129, 16},
++    {500, true, 0x2132, 0x2132, 16},
++    {500, true, 0x213A, 0x213A, 16},
++    {500, true, 0x213B, 0x213B, 13},
++    {500, true, 0x2141, 0x2143, 16},
++    {500, true, 0x214B, 0x214B, 16},
++    {500, true, 0x214D, 0x214E, 27},
++    {500, true, 0x215F, 0x215F, 16},
++    {500, true, 0x2210, 0x2210, 22},
++    {500, true, 0x2423, 0x2423, 13},
++    {500, true, 0x2500, 0x2501, 8},
++    {500, true, 0x2503, 0x2503, 8},
++    {500, true, 0x250C, 0x250C, 8},
++    {500, true, 0x250F, 0x2510, 8},
++    {500, true, 0x2513, 0x2514, 8},
++    {500, true, 0x2517, 0x2518, 8},
++    {500, true, 0x251B, 0x251B, 8},
++    {500, true, 0x254C, 0x254F, 22},
++    {500, true, 0x2575, 0x257F, 22},
++    {500, true, 0x2588, 0x2588, 8},
++    {500, true, 0x2639, 0x2639, 27},
++    {500, true, 0x263B, 0x263B, 27},
++    {500, true, 0x266A, 0x266A, 13},
++    {500, true, 0x2C60, 0x2C61, 27},
++    {500, true, 0x2C63, 0x2C64, 27},
++    {500, true, 0x2C66, 0x2C6C, 27},
++    {500, true, 0x2C75, 0x2C76, 27},
++    {500, true, 0x2E00, 0x2E17, 27},
++    {500, true, 0x2E1C, 0x2E1D, 27},
++    {500, true, 0xA700, 0xA71A, 27},
++    {500, true, 0xA720, 0xA721, 27},
++    {500, true, 0xFE10, 0xFE10, 30},
++    {500, true, 0xFE13, 0xFE16, 30},
++    {500, true, 0xFE19, 0xFE19, 30},
++    {500, true, 0xFE31, 0xFE38, 30},
++    {500, true, 0xFE47, 0xFE48, 30},
++    {500, true, 0xFFA1, 0xFFA1, 27},
++    {500, true, 0xFFA4, 0xFFA4, 27},
++    {500, true, 0xFFA7, 0xFFA7, 27},
++    {600, false, 0x1DA3, 0x1DA3, 33},
++    {600, false, 0x254C, 0x254F, 22},
++    {600, false, 0x2575, 0x257F, 22},
++    {600, true, 0x7F, 0x7F, 30},
++    {600, true, 0x180, 0x180, 16},
++    {600, true, 0x182, 0x183, 16},
++    {600, true, 0x186, 0x186, 16},
++    {600, true, 0x189, 0x189, 16},
++    {600, true, 0x18B, 0x18D, 16},
++    {600, true, 0x196, 0x196, 16},
++    {600, true, 0x19A, 0x19A, 16},
++    {600, true, 0x19D, 0x19E, 16},
++    {600, true, 0x1A6, 0x1A8, 16},
++    {600, true, 0x1AE, 0x1AE, 16},
++    {600, true, 0x1B1, 0x1B1, 16},
++    {600, true, 0x1B8, 0x1B9, 16},
++    {600, true, 0x1BB, 0x1BB, 16},
++    {600, true, 0x1EE, 0x1EF, 16},
++    {600, true, 0x1F7, 0x1F7, 16},
++    {600, true, 0x21C, 0x21D, 16},
++    {600, true, 0x220, 0x220, 16},
++    {600, true, 0x238, 0x239, 27},
++    {600, true, 0x23D, 0x23E, 27},
++    {600, true, 0x241, 0x241, 27},
++    {600, true, 0x243, 0x24F, 27},
++    {600, true, 0x2B3, 0x2B3, 16},
++    {600, true, 0x2B5, 0x2B6, 16},
++    {600, true, 0x2BD, 0x2BD, 16},
++    {600, true, 0x2C1, 0x2C1, 13},
++    {600, true, 0x2C2, 0x2C5, 16},
++    {600, true, 0x2CA, 0x2CB, 17},
++    {600, true, 0x2CD, 0x2CF, 16},
++    {600, true, 0x2D2, 0x2D7, 16},
++    {600, true, 0x2DF, 0x2DF, 16},
++    {600, true, 0x2E1, 0x2E1, 13},
++    {600, true, 0x2E2, 0x2E3, 16},
++    {600, true, 0x2E5, 0x2E9, 13},
++    {600, true, 0x2EA, 0x2EB, 9},
++    {600, true, 0x2EC, 0x2ED, 16},
++    {600, true, 0x2EF, 0x2FF, 16},
++    {600, true, 0x305, 0x305, 13},
++    {600, true, 0x30D, 0x30E, 16},
++    {600, true, 0x310, 0x310, 16},
++    {600, true, 0x312, 0x312, 16},
++    {600, true, 0x314, 0x314, 16},
++    {600, true, 0x316, 0x317, 16},
++    {600, true, 0x321, 0x322, 16},
++    {600, true, 0x32B, 0x32B, 16},
++    {600, true, 0x333, 0x333, 16},
++    {600, true, 0x33E, 0x33F, 16},
++    {600, true, 0x342, 0x343, 16},
++    {600, true, 0x345, 0x34E, 16},
++    {600, true, 0x34F, 0x34F, 20},
++    {600, true, 0x350, 0x357, 16},
++    {600, true, 0x358, 0x35B, 27},
++    {600, true, 0x360, 0x360, 16},
++    {600, true, 0x362, 0x36F, 16},
++    {600, true, 0x374, 0x375, 16},
++    {600, true, 0x37A, 0x37A, 16},
++    {600, true, 0x37B, 0x37D, 27},
++    {600, true, 0x3F2, 0x3FB, 16},
++    {600, true, 0x3FC, 0x3FF, 27},
++    {600, true, 0x464, 0x469, 16},
++    {600, true, 0x46C, 0x46D, 16},
++    {600, true, 0x470, 0x471, 16},
++    {600, true, 0x478, 0x479, 16},
++    {600, true, 0x500, 0x501, 16},
++    {600, true, 0x1D08, 0x1D09, 16},
++    {600, true, 0x1D11, 0x1D14, 16},
++    {600, true, 0x1D16, 0x1D17, 16},
++    {600, true, 0x1D1D, 0x1D1F, 16},
++    {600, true, 0x1D43, 0x1D5B, 16},
++    {600, true, 0x1D5D, 0x1D5F, 16},
++    {600, true, 0x1D61, 0x1D68, 16},
++    {600, true, 0x1D6A, 0x1D6B, 16},
++    {600, true, 0x1D6C, 0x1D6E, 27},
++    {600, true, 0x1D71, 0x1D73, 27},
++    {600, true, 0x1D75, 0x1D75, 27},
++    {600, true, 0x1D7A, 0x1D7A, 27},
++    {600, true, 0x1DA3, 0x1DA3, 33},
++    {600, true, 0x1DC0, 0x1DC1, 27},
++    {600, true, 0x1DC4, 0x1DCA, 27},
++    {600, true, 0x1E9A, 0x1E9B, 16},
++    {600, true, 0x1F00, 0x1F15, 16},
++    {600, true, 0x1F18, 0x1F1D, 16},
++    {600, true, 0x1F20, 0x1F45, 16},
++    {600, true, 0x1F48, 0x1F4D, 16},
++    {600, true, 0x1F50, 0x1F57, 16},
++    {600, true, 0x1F59, 0x1F59, 16},
++    {600, true, 0x1F5B, 0x1F5B, 16},
++    {600, true, 0x1F5D, 0x1F5D, 16},
++    {600, true, 0x1F5F, 0x1F6F, 16},
++    {600, true, 0x1F70, 0x1F73, 13},
++    {600, true, 0x1F74, 0x1F7D, 16},
++    {600, true, 0x1F80, 0x1FAF, 16},
++    {600, true, 0x1FB0, 0x1FB0, 4},
++    {600, true, 0x1FB1, 0x1FB4, 16},
++    {600, true, 0x1FB6, 0x1FB7, 16},
++    {600, true, 0x1FB8, 0x1FB8, 4},
++    {600, true, 0x1FB9, 0x1FBB, 16},
++    {600, true, 0x1FBC, 0x1FBC, 4},
++    {600, true, 0x1FBD, 0x1FBE, 16},
++    {600, true, 0x1FC0, 0x1FC4, 16},
++    {600, true, 0x1FC6, 0x1FCB, 16},
++    {600, true, 0x1FCC, 0x1FCC, 4},
++    {600, true, 0x1FCD, 0x1FCF, 16},
++    {600, true, 0x1FD0, 0x1FD0, 4},
++    {600, true, 0x1FD1, 0x1FD3, 16},
++    {600, true, 0x1FD6, 0x1FD7, 16},
++    {600, true, 0x1FD8, 0x1FD8, 4},
++    {600, true, 0x1FD9, 0x1FDB, 16},
++    {600, true, 0x1FDD, 0x1FDF, 16},
++    {600, true, 0x1FE0, 0x1FE0, 4},
++    {600, true, 0x1FE1, 0x1FE7, 16},
++    {600, true, 0x1FE8, 0x1FE8, 4},
++    {600, true, 0x1FE9, 0x1FEF, 16},
++    {600, true, 0x1FF2, 0x1FF4, 16},
++    {600, true, 0x1FF6, 0x1FFB, 16},
++    {600, true, 0x1FFC, 0x1FFC, 4},
++    {600, true, 0x1FFD, 0x1FFD, 16},
++    {600, true, 0x200E, 0x200F, 20},
++    {600, true, 0x2017, 0x2017, 16},
++    {600, true, 0x201B, 0x201B, 4},
++    {600, true, 0x201F, 0x201F, 4},
++    {600, true, 0x2024, 0x2024, 16},
++    {600, true, 0x2025, 0x2025, 17},
++    {600, true, 0x2027, 0x2027, 9},
++    {600, true, 0x202A, 0x202E, 16},
++    {600, true, 0x2031, 0x2031, 16},
++    {600, true, 0x2035, 0x2035, 9},
++    {600, true, 0x2036, 0x2036, 4},
++    {600, true, 0x2037, 0x2037, 16},
++    {600, true, 0x203B, 0x203B, 9},
++    {600, true, 0x203C, 0x203C, 13},
++    {600, true, 0x203E, 0x203E, 13},
++    {600, true, 0x2040, 0x2040, 16},
++    {600, true, 0x2045, 0x2046, 16},
++    {600, true, 0x2047, 0x2049, 13},
++    {600, true, 0x204A, 0x204B, 16},
++    {600, true, 0x204C, 0x204E, 4},
++    {600, true, 0x204F, 0x2050, 16},
++    {600, true, 0x2051, 0x2051, 13},
++    {600, true, 0x2052, 0x2052, 16},
++    {600, true, 0x2055, 0x2056, 27},
++    {600, true, 0x2057, 0x2057, 16},
++    {600, true, 0x2058, 0x2059, 27},
++    {600, true, 0x205A, 0x205A, 13},
++    {600, true, 0x205B, 0x205C, 27},
++    {600, true, 0x205D, 0x205D, 13},
++    {600, true, 0x205E, 0x205E, 27},
++    {600, true, 0x2061, 0x2063, 27},
++    {600, true, 0x206A, 0x206F, 27},
++    {600, true, 0x2094, 0x2094, 27},
++    {600, true, 0x20A0, 0x20A0, 16},
++    {600, true, 0x2102, 0x2102, 27},
++    {600, true, 0x210D, 0x210D, 27},
++    {600, true, 0x2119, 0x211A, 27},
++    {600, true, 0x2121, 0x2121, 9},
++    {600, true, 0x2127, 0x2127, 13},
++    {600, true, 0x2129, 0x2129, 16},
++    {600, true, 0x2132, 0x2132, 16},
++    {600, true, 0x213A, 0x213A, 16},
++    {600, true, 0x213B, 0x213B, 13},
++    {600, true, 0x2141, 0x2143, 16},
++    {600, true, 0x214B, 0x214B, 16},
++    {600, true, 0x214D, 0x214E, 27},
++    {600, true, 0x215F, 0x215F, 16},
++    {600, true, 0x2210, 0x2210, 22},
++    {600, true, 0x2423, 0x2423, 13},
++    {600, true, 0x2500, 0x2501, 9},
++    {600, true, 0x2503, 0x2503, 9},
++    {600, true, 0x250C, 0x250C, 9},
++    {600, true, 0x250F, 0x2510, 9},
++    {600, true, 0x2513, 0x2514, 9},
++    {600, true, 0x2517, 0x2518, 9},
++    {600, true, 0x251B, 0x251B, 9},
++    {600, true, 0x254C, 0x254F, 22},
++    {600, true, 0x2575, 0x257F, 22},
++    {600, true, 0x2588, 0x2588, 9},
++    {600, true, 0x2639, 0x2639, 27},
++    {600, true, 0x263B, 0x263B, 27},
++    {600, true, 0x266A, 0x266A, 13},
++    {600, true, 0x2C60, 0x2C61, 27},
++    {600, true, 0x2C63, 0x2C64, 27},
++    {600, true, 0x2C66, 0x2C6C, 27},
++    {600, true, 0x2C75, 0x2C76, 27},
++    {600, true, 0x2E00, 0x2E17, 27},
++    {600, true, 0x2E1C, 0x2E1D, 27},
++    {600, true, 0xA700, 0xA71A, 27},
++    {600, true, 0xA720, 0xA721, 27},
++    {600, true, 0xFE10, 0xFE10, 30},
++    {600, true, 0xFE13, 0xFE16, 30},
++    {600, true, 0xFE19, 0xFE19, 30},
++    {600, true, 0xFE31, 0xFE38, 30},
++    {600, true, 0xFE47, 0xFE48, 30},
++    {600, true, 0xFFA1, 0xFFA1, 27},
++    {600, true, 0xFFA4, 0xFFA4, 27},
++    {600, true, 0xFFA7, 0xFFA7, 27},
++    {700, false, 0x1DA3, 0x1DA3, 33},
++    {700, false, 0x254C, 0x254F, 22},
++    {700, false, 0x2575, 0x257F, 22},
++    {700, true, 0x1DA3, 0x1DA3, 33},
++    {700, true, 0x254C, 0x254F, 22},
++    {700, true, 0x2575, 0x257F, 22},
++    {800, false, 0x1DA3, 0x1DA3, 33},
++    {800, false, 0x254C, 0x254F, 22},
++    {800, false, 0x2575, 0x257F, 22},
++    {800, true, 0x193, 0x193, 16},
++    {800, true, 0x3D0, 0x3D1, 16},
++    {800, true, 0x3D5, 0x3D5, 1},
++    {800, true, 0x3DB, 0x3DB, 16},
++    {800, true, 0xFD6, 0xFD6, 32},
++    {800, true, 0x1DA3, 0x1DA3, 33},
++    {800, true, 0x210F, 0x210F, 22},
++    {800, true, 0x2135, 0x2135, 16},
++    {800, true, 0x21CB, 0x21CC, 33},
++    {800, true, 0x21D0, 0x21D0, 1},
++    {800, true, 0x2306, 0x2306, 1},
++    {800, true, 0x2307, 0x2307, 22},
++    {800, true, 0x239B, 0x23A6, 33},
++    {800, true, 0x23AA, 0x23AA, 33},
++    {800, true, 0x23B0, 0x23B1, 22},
++    {800, true, 0x23BE, 0x23CC, 22},
++    {800, true, 0x24EB, 0x24F2, 1},
++    {800, true, 0x24F4, 0x24F4, 1},
++    {800, true, 0x254C, 0x254F, 22},
++    {800, true, 0x2575, 0x257F, 22},
++    {800, true, 0x25AA, 0x25AB, 16},
++    {800, true, 0x25B1, 0x25B1, 1},
++    {800, true, 0x25D0, 0x25D1, 1},
++    {800, true, 0x25D2, 0x25D3, 33},
++    {800, true, 0x25FB, 0x25FC, 1},
++    {800, true, 0x2616, 0x2617, 33},
++    {800, true, 0x2668, 0x2669, 1},
++    {800, true, 0x266B, 0x266B, 33},
++    {800, true, 0x266C, 0x266C, 1},
++    {800, true, 0x2672, 0x267D, 33},
++    {800, true, 0x26CB, 0x26CB, 35},
++    {800, true, 0x2B1A, 0x2B1A, 33},
++    {800, true, 0x2B25, 0x2B26, 35},
++    {800, true, 0x2B29, 0x2B29, 35},
++    {800, true, 0x3018, 0x3019, 1},
++    {800, true, 0x3030, 0x3030, 35},
++    {800, true, 0x3033, 0x3035, 14},
++    {800, true, 0x303B, 0x303C, 6},
++    {800, true, 0x303D, 0x303D, 0},
++    {800, true, 0x309F, 0x30A0, 6},
++    {800, true, 0x30FF, 0x30FF, 6},
++    {800, true, 0x3190, 0x319F, 6},
++    {800, true, 0x31F0, 0x31FF, 6},
++    {800, true, 0x325C, 0x325F, 6},
++    {800, true, 0x3297, 0x3297, 0},
++    {800, true, 0x32B1, 0x32BF, 6},
++    {800, true, 0x32D0, 0x32FE, 6},
++    {800, true, 0x3301, 0x3302, 6},
++    {800, true, 0x3304, 0x3304, 6},
++    {800, true, 0x3306, 0x330C, 6},
++    {800, true, 0x330E, 0x3313, 6},
++    {800, true, 0x3317, 0x3317, 6},
++    {800, true, 0x3319, 0x331D, 6},
++    {800, true, 0x331F, 0x3321, 6},
++    {800, true, 0x3324, 0x3325, 6},
++    {800, true, 0x3328, 0x3329, 6},
++    {800, true, 0x332D, 0x3330, 6},
++    {800, true, 0x3332, 0x3332, 6},
++    {800, true, 0x3334, 0x3335, 6},
++    {800, true, 0x3337, 0x3338, 6},
++    {800, true, 0x333A, 0x333A, 6},
++    {800, true, 0x333C, 0x3341, 6},
++    {800, true, 0x3343, 0x3346, 6},
++    {800, true, 0x3348, 0x3348, 6},
++    {800, true, 0x334B, 0x334C, 6},
++    {800, true, 0x334F, 0x3350, 6},
++    {800, true, 0x3352, 0x3356, 6},
++    {800, true, 0x3371, 0x3371, 6},
++    {800, true, 0x338D, 0x338D, 1},
++    {800, true, 0x339B, 0x339B, 1},
++    {800, true, 0x33D7, 0x33D7, 6},
++    {800, true, 0x33DA, 0x33DA, 6},
++    {800, true, 0xF862, 0xF862, 1},
++    {800, true, 0xF87A, 0xF87A, 1},
++    {800, true, 0xF87F, 0xF87F, 1},
++    {800, true, 0xFE45, 0xFE46, 6},
++    {800, true, 0x1F202, 0x1F202, 0},
++    {800, true, 0x1F237, 0x1F237, 0},
++    {900, false, 0x1DA3, 0x1DA3, 33},
++    {900, false, 0x254C, 0x254F, 22},
++    {900, false, 0x2575, 0x257F, 22},
++    {900, true, 0x193, 0x193, 16},
++    {900, true, 0x3D0, 0x3D1, 16},
++    {900, true, 0x3D5, 0x3D5, 1},
++    {900, true, 0x3DB, 0x3DB, 16},
++    {900, true, 0xFD6, 0xFD6, 32},
++    {900, true, 0x1DA3, 0x1DA3, 33},
++    {900, true, 0x210F, 0x210F, 22},
++    {900, true, 0x2135, 0x2135, 16},
++    {900, true, 0x21CB, 0x21CC, 33},
++    {900, true, 0x21D0, 0x21D0, 1},
++    {900, true, 0x2306, 0x2306, 1},
++    {900, true, 0x2307, 0x2307, 22},
++    {900, true, 0x239B, 0x23A6, 33},
++    {900, true, 0x23AA, 0x23AA, 33},
++    {900, true, 0x23B0, 0x23B1, 22},
++    {900, true, 0x23BE, 0x23CC, 22},
++    {900, true, 0x24EB, 0x24F2, 1},
++    {900, true, 0x24F4, 0x24F4, 1},
++    {900, true, 0x254C, 0x254F, 22},
++    {900, true, 0x2575, 0x257F, 22},
++    {900, true, 0x25AA, 0x25AB, 16},
++    {900, true, 0x25B1, 0x25B1, 1},
++    {900, true, 0x25D0, 0x25D1, 1},
++    {900, true, 0x25D2, 0x25D3, 33},
++    {900, true, 0x25FB, 0x25FC, 1},
++    {900, true, 0x2616, 0x2617, 33},
++    {900, true, 0x2668, 0x2669, 1},
++    {900, true, 0x266B, 0x266B, 33},
++    {900, true, 0x266C, 0x266C, 1},
++    {900, true, 0x2672, 0x267D, 33},
++    {900, true, 0x26CB, 0x26CB, 35},
++    {900, true, 0x2B1A, 0x2B1A, 33},
++    {900, true, 0x2B25, 0x2B26, 35},
++    {900, true, 0x2B29, 0x2B29, 35},
++    {900, true, 0x3018, 0x3019, 1},
++    {900, true, 0x3030, 0x3030, 35},
++    {900, true, 0x3033, 0x3035, 14},
++    {900, true, 0x303B, 0x303C, 6},
++    {900, true, 0x303D, 0x303D, 0},
++    {900, true, 0x309F, 0x30A0, 6},
++    {900, true, 0x30FF, 0x30FF, 6},
++    {900, true, 0x3190, 0x319F, 6},
++    {900, true, 0x31F0, 0x31FF, 6},
++    {900, true, 0x325C, 0x325F, 6},
++    {900, true, 0x3297, 0x3297, 0},
++    {900, true, 0x32B1, 0x32BF, 6},
++    {900, true, 0x32D0, 0x32FE, 6},
++    {900, true, 0x3301, 0x3302, 6},
++    {900, true, 0x3304, 0x3304, 6},
++    {900, true, 0x3306, 0x330C, 6},
++    {900, true, 0x330E, 0x3313, 6},
++    {900, true, 0x3317, 0x3317, 6},
++    {900, true, 0x3319, 0x331D, 6},
++    {900, true, 0x331F, 0x3321, 6},
++    {900, true, 0x3324, 0x3325, 6},
++    {900, true, 0x3328, 0x3329, 6},
++    {900, true, 0x332D, 0x3330, 6},
++    {900, true, 0x3332, 0x3332, 6},
++    {900, true, 0x3334, 0x3335, 6},
++    {900, true, 0x3337, 0x3338, 6},
++    {900, true, 0x333A, 0x333A, 6},
++    {900, true, 0x333C, 0x3341, 6},
++    {900, true, 0x3343, 0x3346, 6},
++    {900, true, 0x3348, 0x3348, 6},
++    {900, true, 0x334B, 0x334C, 6},
++    {900, true, 0x334F, 0x3350, 6},
++    {900, true, 0x3352, 0x3356, 6},
++    {900, true, 0x3371, 0x3371, 6},
++    {900, true, 0x338D, 0x338D, 1},
++    {900, true, 0x339B, 0x339B, 1},
++    {900, true, 0x33D7, 0x33D7, 6},
++    {900, true, 0x33DA, 0x33DA, 6},
++    {900, true, 0xF862, 0xF862, 1},
++    {900, true, 0xF87A, 0xF87A, 1},
++    {900, true, 0xF87F, 0xF87F, 1},
++    {900, true, 0xFE45, 0xFE46, 6},
++    {900, true, 0x1F202, 0x1F202, 0},
++    {900, true, 0x1F237, 0x1F237, 0},
++};
++
++// The face after the system font for `c` at CSS weight `weight` (to the nearest 100, half up) where its family is
++// not the 400 table's; `large`: Chrome's band (18 px and up but 28). Null: the 400 table's face.
++inline const CoreTextFallbackFace* coreTextWeightFace(int weight, bool large, char32_t c) {
++  const int bucket = std::clamp((weight + 50) / 100 * 100, 100, 900);
++  auto key = [](const CoreTextWeightRange& r) { return std::make_tuple(r.weight, r.large, r.first); };
++  const auto it = std::upper_bound(std::begin(kCoreTextWeightRanges), std::end(kCoreTextWeightRanges),
++      std::make_tuple(bucket, large, c), [&](const auto& v, const CoreTextWeightRange& r) { return v < key(r); });
++  if (it == std::begin(kCoreTextWeightRanges)) {
++    return nullptr;
++  }
++  const CoreTextWeightRange& r = *std::prev(it);
++  return r.weight == bucket && r.large == large && c <= r.last ? &kCoreTextWeightFaces[r.face] : nullptr;
++}
++
++}  // namespace blink::lds
+--- a/third_party/blink/renderer/platform/fonts/linux/font_cache_linux.cc
++++ b/third_party/blink/renderer/platform/fonts/linux/font_cache_linux.cc
+@@ -71,9 +71,35 @@
+   return false;
+ }
+ 
++// Local Device Studio (patch 0129, --lds-font-platform=mac): an hvgl face's (PingFang's) CoreText
++// weight trait, its named instance's from its wght (lds::LdsToCTFontWeight: 600 Semibold 0.3, bold);
++// nullopt for another face.
++std::optional<float> LdsHvglWeightTrait(const SkTypeface& typeface) {
++  constexpr SkFourByteTag kWght = SkSetFourByteTag('w', 'g', 'h', 't');
++  const int count = typeface.getVariationDesignPosition({});
++  if (!typeface.getTableSize(SkSetFourByteTag('h', 'v', 'g', 'l')) || count <= 0) {
++    return std::nullopt;
++  }
++  Vector<SkFontArguments::VariationPosition::Coordinate> position(count);
++  if (typeface.getVariationDesignPosition(position) != count) {
++    return std::nullopt;
++  }
++  for (const auto& coordinate : position) {
++    if (coordinate.axis == kWght) {
++      return lds::LdsToCTFontWeight(static_cast<int>(std::lround(coordinate.value)));
++    }
++  }
++  return std::nullopt;
++}
++
+ // Local Device Studio (patch 0120, --lds-font-platform=mac): a typeface's CoreText weight trait
+ // (lds::LdsCoreTextWeightOf: by its PostScript name, else its OS/2 weight class).
+ float LdsCoreTextWeight(const SkTypeface& typeface) {
++  // patch 0129: an hvgl face (PingFang) by its instance's wght: FreeType and Fontations name every
++  // instance by the face's default (PingFang SC's Medium), CoreText by its named instance
++  if (const std::optional<float> trait = LdsHvglWeightTrait(typeface)) {
++    return *trait;
++  }
+   SkString name;
+   typeface.getPostScriptName(&name);
+   uint8_t os2[2] = {};
+@@ -84,6 +110,39 @@
+   return lds::LdsCoreTextWeightOf(std::string_view(name.c_str(), name.size()), weight_class);
+ }
+ 
++// Local Device Studio (patch 0129, feature coretext_fallback_bold, --lds-font-platform=mac): Chrome on
++// macOS emboldens the face it falls back to where the primary font has the bold trait (or is
++// emboldened itself) and that face has not (mac/font_cache_mac.mm GetAlternateFontPlatformData:
++// synthetic_bold = (traits & kCTFontTraitBold) && !(substitute_font_traits & kCTFontTraitBold)), at
++// any weight: Han after Impact (bold there, 0120) at 400 PingFang SC Regular emboldened, 永's box at
++// 16 px top 13.4466 where the plain face's is 13.1527; kana in Hiragino Sans W3 and Han in Songti SC
++// after Bradley Hand the same (Chrome 158 on macOS 27.2). A face of weight trait 0.3 and
++// up is bold (LdsCoreTextBold), an hvgl instance by its wght.
++const SimpleFontData* LdsEmboldenedAfter(FontCache& cache,
++                                         const FontDescription& description,
++                                         const SimpleFontData& primary,
++                                         const SimpleFontData* data,
++                                         std::string_view name,
++                                         AlternateFontName alternate) {
++  const SkTypeface* primary_face = primary.PlatformData().Typeface();
++  if (!data || !primary_face || data->PlatformData().SyntheticBold() ||
++      !(LdsCoreTextWeight(*primary_face) >= 0.3f || primary.PlatformData().SyntheticBold()) ||
++      LdsCoreTextWeight(*data->PlatformData().Typeface()) >= 0.3f ||
++      description.GetFontSynthesisWeight() != FontDescription::kAutoFontSynthesisWeight) {
++    return data;
++  }
++  FontDescription emboldened(description);
++  emboldened.SetSyntheticBold(true);
++  const SimpleFontData* bold =
++      cache.GetFontData(emboldened, AtomicString::FromUtf8(name), alternate);
++  SkString was, is;
++  data->PlatformData().Typeface()->getFamilyName(&was);
++  if (bold) {
++    bold->PlatformData().Typeface()->getFamilyName(&is);
++  }
++  return bold && bold->PlatformData().SyntheticBold() && was == is ? bold : data;
++}
++
+ // Local Device Studio (patch 0120, feature coretext_weights, --lds-font-platform=mac): the face of
+ // `family` Chrome on macOS takes for `c` after `primary` (mac/font_cache_mac.mm GetSubstituteFont,
+ // GetAlternateFontPlatformData): CTFontCreateForString's, the cascade's face at the primary font's
+@@ -114,8 +173,10 @@
+   auto with_character = [&](const SimpleFontData* data) {
+     return data && data->GlyphForCharacter(c) ? data : nullptr;
+   };
+-  auto by_family = [&]() {
+-    return with_character(own(cache.GetFontData(description, AtomicString::FromUtf8(family))));
++  auto by_family = [&]() {  // patch 0129: emboldened after a bold primary, as Chrome on macOS
++    return with_character(own(LdsEmboldenedAfter(
++        cache, description, primary, cache.GetFontData(description, AtomicString::FromUtf8(family)),
++        family, AlternateFontName::kAllowAlternate)));
+   };
+   const base::span<const lds::LdsCoreTextFaceWeight> faces = lds::LdsCoreTextFaces(family);
+   const SkTypeface* primary_face = primary.PlatformData().Typeface();
+@@ -123,8 +184,11 @@
+     return by_family();
+   }
+   auto face = [&](const lds::LdsCoreTextFaceWeight& f) {
+-    return own(cache.GetFontData(description, AtomicString::FromUtf8(f.postscript_name),
+-                                 AlternateFontName::kLocalUniqueFace));
++    return own(LdsEmboldenedAfter(
++        cache, description, primary,
++        cache.GetFontData(description, AtomicString::FromUtf8(f.postscript_name),
++                          AlternateFontName::kLocalUniqueFace),
++        f.postscript_name, AlternateFontName::kLocalUniqueFace));
+   };
+   const float primary_weight = LdsCoreTextWeight(*primary_face);
+   const bool italic = primary_face->isItalic() || primary.PlatformData().SyntheticItalic();
+@@ -208,7 +272,21 @@
+                                                const SimpleFontData& primary,
+                                                UChar32 c,
+                                                bool system) {
+-  const lds::CoreTextFallbackFace* entry = lds::LdsCoreTextTableFace(system, c);
++  // patch 0129: after the system font the face at the text's weight and size (the walks at each)
++  const lds::CoreTextFallbackFace* entry =
++      system ? lds::LdsCoreTextSystemFace(static_cast<int>(static_cast<float>(description.Weight())),
++                                          description.EffectiveFontSize(), c)
++             : lds::LdsCoreTextTableFace(system, c);
++  if (entry && system && std::string_view(entry->family) == lds::kCoreTextPingFang) {
++    // patch 0129: PingFang's other characters after the system font (U+FE10 ...) in .PingFang UI SC's
++    // face Chrome takes for Han (lds::LdsPingFangUIFace)
++    const SimpleFontData* data = cache.GetFontData(
++        description,
++        AtomicString::FromUtf8(lds::LdsPingFangUIFace(
++            static_cast<int>(static_cast<float>(description.Weight())), description.EffectiveFontSize())),
++        AlternateFontName::kLocalUniqueFace);
++    return data && data->GlyphForCharacter(c) ? data : nullptr;
++  }
+   if (!entry || std::string_view(entry->family) == lds::kCoreTextPingFang) {
+     return nullptr;
+   }
+@@ -354,6 +432,20 @@
+           : LdsSongtiCascade(primary)                 ? base::span<const char* const>(songti)
+           : primary == "System Font"                  ? base::span<const char* const>(system)
+                                                       : base::span<const char* const>(pingfang);
++      // patch 0129 (feature coretext_pingfang_ui): after the system font .PingFang UI SC's face and
++      // instance Chrome on macOS takes (lds::LdsPingFangUIFace), found by its PostScript name where
++      // the user imported PingFangUI.ttc; else the stand-in below
++      if (families.data() == system) {
++        const base::AutoReset<bool> hidden_faces(&LdsCoreTextHiddenLookup(), true);
++        const std::string name = lds::LdsPingFangUIFace(
++            static_cast<int>(static_cast<float>(font_description.Weight())),
++            font_description.EffectiveFontSize());
++        const SimpleFontData* data = GetFontData(font_description, AtomicString::FromUtf8(name),
++                                                 AlternateFontName::kLocalUniqueFace);
++        if (data && own_family(data) == ".PingFang UI SC" && data->GlyphForCharacter(c)) {
++          return data;
++        }
++      }
+       for (const char* family : families) {
+         // patch 0120: CoreText's face of a list's own family; a stand-in (second) as fontconfig's
+         if (font_data_to_substitute && family == families.front()) {
+--- a/third_party/blink/renderer/platform/fonts/skia/font_cache_skia.cc
++++ b/third_party/blink/renderer/platform/fonts/skia/font_cache_skia.cc
+@@ -536,6 +536,19 @@
+   // Patch 0120: the trait is CoreText's weight trait of 0.3 or more (lds::LdsCoreTextBold), not the
+   // OS/2 class: Hiragino Sans W5 (500) and Impact (400) are bold there, Bodoni 72 Oldstyle Bold not
+   auto lds_coretext_bold = [](const SkTypeface& face) {
++    // Patch 0129: an OpenType variable face (STAT) by its instance's wght, as CoreText gives a variation its
++    // weight trait (ToCTFontWeight): PingFang SC's Semibold, system-ui and .CJK Symbols Fallback SC at 600
++    // drew emboldened here (FreeType and Fontations name an instance by the face's default), plain in
++    // Chrome 158 on macOS 27.2 ('Ab永12' at 600 10px system-ui, box left 0.345 px, not 0.123)
++    if (face.getTableSize(SkSetFourByteTag('S', 'T', 'A', 'T'))) {
++      SkFontArguments::VariationPosition::Coordinate position[8];
++      const int count = face.getVariationDesignPosition(position);
++      for (int i = 0; count <= 8 && i < count; ++i) {
++        if (position[i].axis == SkSetFourByteTag('w', 'g', 'h', 't')) {
++          return lds::LdsToCTFontWeight(static_cast<int>(std::lround(position[i].value))) >= 0.3f;
++        }
++      }
++    }
+     SkString name;
+     face.getPostScriptName(&name);
+     uint8_t os2[2] = {};
+--- a/chrome/app/chrome_main_delegate.cc
++++ b/chrome/app/chrome_main_delegate.cc
+@@ -1581,6 +1581,10 @@
+     if (platform == "mac" || platform == "win") {
+       SkLds::SetMetricCompatibleMatches(false);
+     }
++    // Local Device Studio (patch 0129): a family's member of the requested width first, as Chrome on macOS
++    if (platform == "mac") {
++      SkLds::SetStretchFirst(true);
++    }
+   }
+ #endif
+ 
+--- a/third_party/skia/src/ports/SkFontConfigInterface_direct.cpp
++++ b/third_party/skia/src/ports/SkFontConfigInterface_direct.cpp
+@@ -38,6 +38,17 @@
+     return gLdsMetricCompatible.load(std::memory_order_relaxed);
+ }
+ 
++// LDS patch 0129: set once in the browser process (--lds-font-platform=mac), read on the font service's sequence.
++static std::atomic<bool> gLdsStretchFirst{false};
++
++void SkLds::SetStretchFirst(bool on) {
++    gLdsStretchFirst.store(on, std::memory_order_relaxed);
++}
++
++bool SkLds::StretchFirst() {
++    return gLdsStretchFirst.load(std::memory_order_relaxed);
++}
++
+ namespace {
+ 
+ // FontConfig was thread antagonistic until 2.10.91 with known thread safety issues until 2.13.93.
+@@ -734,6 +745,52 @@
+         return false;
+     }
+ 
++    // LDS patch 0129 (SkLds::StretchFirst): the family's face of the requested width and the match's slant, by CSS's
++    // weight rule, before fontconfig's nearer weight of another width, as Chrome on macOS takes a family's member
++    // (Google Chrome 158 on macOS 27.2: Futura at 800 Futura Bold, Helvetica Neue at 900 HelveticaNeue-Bold)
++    UniqueFcFontSet sameWidth;
++    const int wantWidth = get_int(pattern.get(), FC_WIDTH, FC_WIDTH_NORMAL);
++    const char* matchFamily = get_string(match, FC_FAMILY);
++    // a static face only: a variable font's named instance gets the text's wdth and wght anyway (system-ui's SF at 800
++    // matched Semi Expanded Bold, whose other axes Chrome's own instance has)
++    if (SkLds::StretchFirst() && matchFamily && (get_int(match, FC_INDEX, 0) >> 16) == 0 &&
++        get_int(match, FC_WIDTH, FC_WIDTH_NORMAL) != wantWidth) {
++        UniqueFcPattern want(FcPatternCreate());
++        FcPatternAddString(want.get(), FC_FAMILY, reinterpret_cast<const FcChar8*>(matchFamily));
++        FcPatternAddInteger(want.get(), FC_WIDTH, wantWidth);
++        FcPatternAddInteger(want.get(), FC_SLANT, get_int(match, FC_SLANT, FC_SLANT_ROMAN));
++        FcPatternAddBool(want.get(), FC_SCALABLE, FcTrue);
++        FcObjectSet* objects = FcObjectSetBuild(FC_FAMILY, FC_FILE, FC_INDEX, FC_WEIGHT, FC_WIDTH, FC_SLANT, nullptr);
++        sameWidth.reset(FcFontList(fc, want.get(), objects));
++        FcObjectSetDestroy(objects);
++        const int desired = SkScalarRoundToInt(FcWeightToOpenTypeDouble(get_int(pattern.get(), FC_WEIGHT, FC_WEIGHT_REGULAR)));
++        auto rank = [desired](int face) {  // CSS Fonts 4 5.2: 400 looks up to 500 first, below 400 down, else up
++            if (desired >= 400 && desired <= 500) {
++                return face >= desired && face <= 500 ? face - desired
++                       : face < desired               ? 1000 + desired - face
++                                                      : 2000 + face - 500;
++            }
++            return desired < 400 ? (face <= desired ? desired - face : 1000 + face - desired)
++                                 : (face >= desired ? face - desired : 1000 + desired - face);
++        };
++        FcPattern* best = nullptr;
++        int bestRank = 0;
++        for (int i = 0; sameWidth && i < sameWidth->nfont; ++i) {
++            FcPattern* face = sameWidth->fonts[i];
++            if ((get_int(face, FC_INDEX, 0) >> 16) != 0) {
++                continue;
++            }
++            const int r = rank(SkScalarRoundToInt(FcWeightToOpenTypeDouble(get_int(face, FC_WEIGHT, FC_WEIGHT_REGULAR))));
++            if (!best || r < bestRank) {
++                best = face;
++                bestRank = r;
++            }
++        }
++        if (best) {
++            match = best;
++        }
++    }
++
+     // From here out we just extract our results from 'match'
+     post_config_family = get_string(match, FC_FAMILY);
+     if (!post_config_family) {
+--- a/third_party/skia/src/ports/SkLdsFontMatching.h
++++ b/third_party/skia/src/ports/SkLdsFontMatching.h
+@@ -10,6 +10,11 @@
+ // default, as Chrome on Linux; off as on macOS and Windows, where CSS falls through to the next family.
+ void SetMetricCompatibleMatches(bool on);
+ bool MetricCompatibleMatches();
++// Local Device Studio (patch 0129): whether a family's face of the requested width comes before a nearer weight of
++// another width (CSS's order, as Chrome on macOS: Futura at 800 is Futura Bold, not Condensed ExtraBold); off by
++// default, as Chrome on Linux (fontconfig ranks weight before width).
++void SetStretchFirst(bool on);
++bool StretchFirst();
+ }  // namespace SkLds
+ 
+ #endif  // SkLdsFontMatching_DEFINED

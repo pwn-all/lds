@@ -1,0 +1,921 @@
+LDS-Features: codecs_deny media_caps display_color system_colors wheel barcode_formats webxr physical_memory icu_android frame_rate window_chrome
+--- a/base/i18n/icu_util.cc
++++ b/base/i18n/icu_util.cc
+@@ -17,6 +17,7 @@
+ #include <memory>
+ #include <string>
+ 
++#include "base/command_line.h"
+ #include "base/compiler_specific.h"
+ #include "base/containers/span.h"
+ #include "base/debug/alias.h"
+@@ -167,6 +168,16 @@
+   debug::Alias(tmp_buffer);
+ #endif
+   data_path = data_path.AppendASCII(kIcuDataFileName);
++#if BUILDFLAG(IS_LINUX)
++  // Local Device Studio (--lds-icu-data=android, patch 0049, feature icu_android): the ICU data
++  // Chrome on Android ships (third_party/icu/android/icudtl.dat: its locales, collation and break
++  // dictionaries, for Intl), installed next to this one by native/chromium/build.sh. The zygote
++  // gets the switch too (zygote_communication_linux.cc): renderers keep the zygote's ICU.
++  if (CommandLine::InitializedForCurrentProcess() &&
++      CommandLine::ForCurrentProcess()->GetSwitchValueASCII("lds-icu-data") == "android") {
++    data_path = data_path.DirName().AppendASCII("icudtl-android.dat");
++  }
++#endif
+ 
+ #if BUILDFLAG(IS_WIN)
+   // TODO(brucedawson): http://crbug.com/445616
+--- a/components/viz/common/frame_sinks/delay_based_time_source.cc
++++ b/components/viz/common/frame_sinks/delay_based_time_source.cc
+@@ -38,6 +38,21 @@
+                ? base::Seconds(1) / fps
+                : base::TimeDelta();
+   }();
++  // patch 0049 (feature frame_rate): --lds-frame-rate=N, the device's display rate exactly (a
++  // 120 Hz phone or ProMotion Mac above this machine's 60 too), whatever the host's vsync says.
++  static const base::TimeDelta exact = [] {
++    int fps = 0;
++    return base::CommandLine::InitializedForCurrentProcess() &&
++                   base::StringToInt(base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
++                                         "lds-frame-rate"),
++                                     &fps) &&
++                   fps > 0
++               ? base::Seconds(1) / fps
++               : base::TimeDelta();
++  }();
++  if (!exact.is_zero()) {
++    return exact;
++  }
+   return std::max(interval, min);
+ }
+ 
+--- a/content/app/lds_switches_c.inc
++++ b/content/app/lds_switches_c.inc
+@@ -10,6 +10,9 @@
+ #include "media/capture/video/linux/lds_camera_facing.h"  // patch 0046
+ #include "content/browser/speech/lds_speech.h"  // patch 0047
+ #include "content/browser/webauth/lds_webauthn.h"  // patch 0048
++#include "media/base/lds_media.h"  // patch 0049
++#include "services/shape_detection/lds_barcode_formats.h"  // patch 0049
++#include "third_party/blink/public/common/lds_system_colors.h"  // patch 0049
+ 
+ namespace content::lds {
+ 
+@@ -145,6 +148,79 @@
+                                   : "not base64 JSON {uvpaa, conditional, hybrid[, capabilities]} "
+                                     "of the documented shape";
+      }, .in_file = true},
++    // patch 0049 (codecs_deny): codecs the device lacks, NAME[,NAME] (media/base/lds_media.h)
++    {.name = "lds-codecs-deny",
++     .problem = [](std::string_view v) -> const char* {
++       return media::lds::ParseCodecsDeny(v) ? nullptr : "not 1..32 codec names";
++     }},
++    // patch 0049 (media_caps): MediaCapabilities and WebCodecs hardware answers, base64 JSON
++    // {codec: [smooth, powerEfficient, hardware]}
++    {.name = "lds-media-caps",
++     .problem = [](std::string_view v) -> const char* {
++       return media::lds::ParseMediaCaps(v)
++                  ? nullptr
++                  : "not base64 JSON {codec: [smooth, powerEfficient, hardware]} of 1..16 codecs";
++     }, .in_file = true},
++    // patch 0049 (display_color): the display's gamut and HDR, GAMUT,HDR
++    // (third_party/blink/renderer/core/css/media_values.cc)
++    {.name = "lds-display-color",
++     .problem = [](std::string_view v) -> const char* {
++       const std::vector<std::string_view> p =
++           base::SplitStringPiece(v, ",", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL);
++       return p.size() == 2 && (p[0] == "srgb" || p[0] == "p3" || p[0] == "rec2020") &&
++                      (p[1] == "0" || p[1] == "1")
++                  ? nullptr
++                  : "not GAMUT,HDR (srgb, p3 or rec2020; 0 or 1)";
++     }},
++    // patch 0049 (system_colors): CSS system colors, base64 JSON {light, dark: {keyword: RRGGBBAA}}
++    // (third_party/blink/public/common/lds_system_colors.h)
++    {.name = "lds-system-colors",
++     .problem = [](std::string_view v) -> const char* {
++       return blink::lds::LdsParseSystemColors(v)
++                  ? nullptr
++                  : "not base64 JSON {light, dark: {keyword: RRGGBBAA}} of the documented shape";
++     }, .in_file = true},
++    // patch 0049 (wheel): pixels a wheel notch scrolls (ui/events/blink/web_input_event.cc)
++    {.name = "lds-wheel",
++     .problem = [](std::string_view v) -> const char* {
++       return Int(v, 1, 1000) ? nullptr : "not an integer 1..1000";
++     }},
++    // patch 0049 (barcode_formats): BarcodeDetector.getSupportedFormats(), FORMAT[,FORMAT]
++    // (services/shape_detection/lds_barcode_formats.h)
++    {.name = "lds-barcode-formats",
++     .problem = [](std::string_view v) -> const char* {
++       return shape_detection::lds::LdsParseBarcodeFormats(v)
++                  ? nullptr
++                  : "not 1..14 distinct barcode format names";
++     }},
++    // patch 0049 (webxr): the immersive XR modes, none or MODE[,MODE]
++    // (content/browser/xr/service/vr_service_impl.cc)
++    {.name = "lds-xr",
++     .problem = [](std::string_view v) -> const char* {
++       const std::vector<std::string_view> p =
++           base::SplitStringPiece(v, ",", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL);
++       const bool modes = std::ranges::all_of(p, [](std::string_view m) {
++         return m == "immersive-vr" || m == "immersive-ar";
++       }) && !(p.size() == 2 && p[0] == p[1]);
++       return v == "none" || (!p.empty() && p.size() <= 2 && modes) ? nullptr
++                                                      : "not none or immersive-vr, immersive-ar";
++     }},
++    // patch 0049 (physical_memory): the device's memory in MiB, for V8's heap (gin/isolate_holder.cc)
++    {.name = "lds-physical-memory",
++     .problem = [](std::string_view v) -> const char* {
++       return Int(v, 256, 1048576) ? nullptr : "not an integer 256..1048576 (MiB)";
++     }},
++    // patch 0049 (icu_android): Chrome on Android's ICU data (base/i18n/icu_util.cc)
++    {.name = "lds-icu-data",
++     .problem = [](std::string_view v) -> const char* {
++       return v == "android" ? nullptr : "not android";
++     }},
++    // patch 0049 (frame_rate): the display's frame rate exactly
++    // (components/viz/common/frame_sinks/delay_based_time_source.cc)
++    {.name = "lds-frame-rate",
++     .problem = [](std::string_view v) -> const char* {
++       return Int(v, 1, 240) ? nullptr : "not an integer 1..240";
++     }},
+ };
+ 
+ }  // namespace content::lds
+--- a/content/browser/xr/service/vr_service_impl.cc
++++ b/content/browser/xr/service/vr_service_impl.cc
+@@ -8,12 +8,14 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "base/command_line.h"
+ #include "base/containers/to_vector.h"
+ #include "base/dcheck_is_on.h"
+ #include "base/feature_list.h"
+ #include "base/functional/bind.h"
+ #include "base/metrics/histogram_macros.h"
+ #include "base/stl_util.h"
++#include "base/strings/string_split.h"
+ #include "base/task/sequenced_task_runner.h"
+ #include "base/time/time.h"
+ #include "base/trace_event/common/trace_event_common.h"
+@@ -919,6 +921,25 @@
+   TRACE_EVENT("xr", "VRServiceImpl::SupportsSession: received",
+               perfetto::Flow::Global(options->trace_id));
+ 
++  // Local Device Studio (--lds-xr=none|MODE[,MODE], patch 0049, feature webxr): the immersive
++  // session modes the profile's device supports (immersive-ar: ARCore on an Android phone), not
++  // this machine's XR runtimes; inline stays Chromium's. requestSession() for an immersive mode
++  // still finds no runtime here and rejects with NotSupportedError.
++  static const std::optional<std::string> lds_xr = []() -> std::optional<std::string> {
++    const base::CommandLine& cl = *base::CommandLine::ForCurrentProcess();
++    return cl.HasSwitch("lds-xr") ? std::optional(cl.GetSwitchValueASCII("lds-xr"))
++                                  : std::nullopt;
++  }();
++  if (lds_xr && options->mode != device::mojom::XRSessionMode::kInline) {
++    const char* mode = options->mode == device::mojom::XRSessionMode::kImmersiveAr
++                           ? "immersive-ar"
++                           : "immersive-vr";
++    const std::vector<std::string_view> modes =
++        base::SplitStringPiece(*lds_xr, ",", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL);
++    std::move(callback).Run(std::ranges::find(modes, std::string_view(mode)) != modes.end());
++    return;
++  }
++
+   if (!IsRenderFrameHostVisible()) {
+     bool is_supported_when_hidden = false;
+ #if BUILDFLAG(IS_ANDROID)
+--- a/content/common/zygote/zygote_communication_linux.cc
++++ b/content/common/zygote/zygote_communication_linux.cc
+@@ -273,6 +273,9 @@
+       sandbox::policy::switches::kDisableLandlockSandbox,
+       sandbox::policy::switches::kDisableSeccompFilterSandbox,
+       sandbox::policy::switches::kNoSandbox,
++      // Local Device Studio (patch 0049): the ICU data the zygote loads for every renderer
++      // (base/i18n/icu_util.cc)
++      "lds-icu-data",
+   };
+   cmd_line.CopySwitchesFrom(browser_command_line, kForwardSwitches);
+ 
+--- a/extensions/renderer/native_extension_bindings_system.cc
++++ b/extensions/renderer/native_extension_bindings_system.cc
+@@ -725,7 +725,15 @@
+     // context types, especially on a given platform. Something to think about
+     // for when we generate features.
+     bool is_any_feature_available_to_page = false;
++    // Local Device Studio (patch 0049, feature window_chrome): Chrome on Android has no extension
++    // system, so its pages have no chrome.app (window.chrome is loadTimes and csi there).
++    static const bool lds_android =
++        base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII("lds-api-platform") ==
++        "android";
+     for (std::string_view feature_name : kWebAvailableFeatures) {
++      if (lds_android && feature_name == "app") {
++        continue;
++      }
+       if (context->GetAvailability(feature_name).is_available()) {
+         // chrome.app is exposed to all webpages, we ignore it for this check.
+         if (feature_name != "app") {
+--- a/gin/isolate_holder.cc
++++ b/gin/isolate_holder.cc
+@@ -14,6 +14,8 @@
+ 
+ #include "base/byte_size.h"
+ #include "base/check_op.h"
++#include "base/command_line.h"
++#include "base/strings/string_number_conversions.h"
+ #include "base/system/sys_info.h"
+ #include "base/task/current_thread.h"
+ #include "base/task/single_thread_task_runner.h"
+@@ -189,8 +191,22 @@
+   std::unique_ptr<v8::Isolate::CreateParams> params =
+       std::make_unique<v8::Isolate::CreateParams>();
+   params->code_event_handler = DebugImpl::GetJitCodeEventHandler();
++  // Local Device Studio (--lds-physical-memory=MIB, patch 0049, feature physical_memory): V8 sizes
++  // the heap (performance.memory.jsHeapSizeLimit) from the profile's device's memory, not this
++  // machine's; on Android V8 gives the old generation a quarter of it, not half
++  // (Heap::OldGenerationSizeFromPhysicalMemory), so an Android profile passes half.
++  static const uint64_t lds_physical = [] {
++    const base::CommandLine* cl = base::CommandLine::InitializedForCurrentProcess()
++                                      ? base::CommandLine::ForCurrentProcess()
++                                      : nullptr;
++    uint64_t mib = 0;
++    if (!cl || !base::StringToUint64(cl->GetSwitchValueASCII("lds-physical-memory"), &mib)) {
++      return uint64_t{0};
++    }
++    return mib * 1024 * 1024 / (cl->GetSwitchValueASCII("lds-api-platform") == "android" ? 2 : 1);
++  }();
+   params->constraints.ConfigureDefaults(
+-      base::SysInfo::AmountOfTotalPhysicalMemory().InBytes(),
++      lds_physical ? lds_physical : base::SysInfo::AmountOfTotalPhysicalMemory().InBytes(),
+       base::SysInfo::AmountOfVirtualMemory().InBytes());
+   params->array_buffer_allocator = g_array_buffer_allocator;
+   params->allow_atomics_wait = true;
+--- /dev/null
++++ b/lds/platform_media_unittest.cc
+@@ -0,0 +1,102 @@
++// Local Device Studio (see native/chromium in LDS), chain C: patch 0049's parsers (media/base/
++// lds_media.h, third_party/blink/public/common/lds_system_colors.h, services/shape_detection/
++// lds_barcode_formats.h) and its rows in the startup check.
++
++#include <initializer_list>
++#include <string>
++#include <tuple>
++#include <vector>
++
++#include "base/base64.h"
++#include "content/app/lds_switches.h"
++#include "media/base/lds_media.h"
++#include "services/shape_detection/lds_barcode_formats.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "third_party/blink/public/common/lds_system_colors.h"
++
++namespace content {
++namespace {
++
++bool Ok(const char* name, const std::string& v) {
++  return lds::LdsSwitchProblem(name, v) == nullptr;
++}
++
++TEST(LdsPlatformMediaTest, CodecsTheDeviceLacksAndItsAnswers) {
++  const auto deny = media::lds::ParseCodecsDeny("hevc,ac3,eac3");
++  ASSERT_TRUE(deny);
++  EXPECT_TRUE(deny->contains("hevc") && deny->contains("eac3") && !deny->contains("h264"));
++  EXPECT_TRUE(Ok("lds-codecs-deny", "av1"));
++  for (const char* v : {"", "hevc,", "HEVC", "h264 ", "a,,b", "abcdefghijklmnopq"}) {
++    EXPECT_FALSE(media::lds::ParseCodecsDeny(v)) << v;
++    EXPECT_FALSE(Ok("lds-codecs-deny", v)) << v;
++  }
++  const std::string caps =
++      base::Base64Encode(R"({"h264": [true, true, true], "av1": [true, false, false]})");
++  const auto c = media::lds::ParseMediaCaps(caps);
++  ASSERT_TRUE(c);
++  EXPECT_TRUE(c->at("h264").power_efficient && c->at("h264").hardware);
++  EXPECT_FALSE(c->at("av1").power_efficient || c->at("av1").hardware);
++  EXPECT_TRUE(c->at("av1").smooth);
++  EXPECT_TRUE(Ok("lds-media-caps", caps));
++  for (const std::string& v :
++       {std::string(), base::Base64Encode("{}"), base::Base64Encode(R"({"h264": [true, true]})"),
++        base::Base64Encode(R"({"h264": [1, 1, 1]})"), base::Base64Encode(R"({"H264": [true, true, true]})"),
++        base::Base64Encode(R"({"h264": {"smooth": true}})")}) {
++    EXPECT_FALSE(media::lds::ParseMediaCaps(v)) << v;
++    EXPECT_FALSE(Ok("lds-media-caps", v)) << v;
++  }
++}
++
++TEST(LdsPlatformMediaTest, SystemColorsPerScheme) {
++  const std::string v = base::Base64Encode(
++      R"({"light": {"highlight": "b3d7ffff", "canvastext": "000000ff"},)"
++      R"( "dark": {"highlight": "3f638bff"}})");
++  const auto c = blink::lds::LdsParseSystemColors(v);
++  ASSERT_TRUE(c);
++  EXPECT_EQ((*c)[0].at("highlight"), 0xb3d7ffffu);
++  EXPECT_EQ((*c)[1].at("highlight"), 0x3f638bffu);
++  EXPECT_FALSE((*c)[1].contains("canvastext"));  // left out: this build's own
++  EXPECT_TRUE(Ok("lds-system-colors", v));
++  for (const std::string& s :
++       {std::string(), base::Base64Encode("{}"), base::Base64Encode(R"({"dim": {}})"),
++        base::Base64Encode(R"({"light": {"Highlight": "b3d7ffff"}})"),
++        base::Base64Encode(R"({"light": {"highlight": "b3d7ff"}})"),
++        base::Base64Encode(R"j({"light": {"highlight": "rgb(1,2,3)"}})j"),
++        base::Base64Encode(R"({"light": {"highlight": 1}})")}) {
++    EXPECT_FALSE(blink::lds::LdsParseSystemColors(s)) << s;
++    EXPECT_FALSE(Ok("lds-system-colors", s)) << s;
++  }
++}
++
++TEST(LdsPlatformMediaTest, BarcodeFormatsInTheDevicesOrder) {
++  const auto f = shape_detection::lds::LdsParseBarcodeFormats("qr_code,aztec,upc_e");
++  ASSERT_TRUE(f);
++  EXPECT_EQ(*f, (std::vector<int>{10, 0, 13}));
++  EXPECT_TRUE(Ok("lds-barcode-formats", "code_128"));
++  for (const char* v : {"", "qr", "qr_code,qr_code", "qr_code,"}) {
++    EXPECT_FALSE(shape_detection::lds::LdsParseBarcodeFormats(v)) << v;
++    EXPECT_FALSE(Ok("lds-barcode-formats", v)) << v;
++  }
++}
++
++TEST(LdsPlatformMediaTest, TheSimpleSwitches) {
++  for (const auto& [name, good, bad] :
++       std::initializer_list<std::tuple<const char*, const char*, const char*>>{
++           {"lds-display-color", "p3,1", "p3"},
++           {"lds-display-color", "srgb,0", "adobe,1"},
++           {"lds-display-color", "rec2020,1", "p3,2"},
++           {"lds-wheel", "100", "0"},
++           {"lds-xr", "none", ""},
++           {"lds-xr", "immersive-ar", "immersive-ar,immersive-ar"},
++           {"lds-xr", "immersive-vr,immersive-ar", "inline"},
++           {"lds-physical-memory", "8192", "128"},
++           {"lds-icu-data", "android", "common"},
++           {"lds-frame-rate", "120", "241"},
++       }) {
++    EXPECT_TRUE(Ok(name, good)) << name << "=" << good;
++    EXPECT_FALSE(Ok(name, bad)) << name << "=" << bad;
++  }
++}
++
++}  // namespace
++}  // namespace content
+--- a/lds/tests_c.gni
++++ b/lds/tests_c.gni
+@@ -10,5 +10,6 @@
+   "camera_facing_unittest.cc",
+   "speech_unittest.cc",
+   "webauthn_unittest.cc",
++  "platform_media_unittest.cc",
+ ]
+ lds_tests_c_deps = []
+--- /dev/null
++++ b/media/base/lds_media.h
+@@ -0,0 +1,118 @@
++// Local Device Studio (see native/chromium in LDS), patch 0049 (features codecs_deny, media_caps):
++// the profile's device's media support where it differs from this Linux build's.
++//
++// --lds-codecs-deny=NAME[,NAME...]: codecs the device lacks, by media::GetCodecName (video: h264,
++// hevc, vp8, vp9, av1, theora, dolbyvision; audio: aac, mp3, opus, vorbis, flac, ac3, eac3, ...).
++// IsDecoderSupportedVideoType/AudioType (canPlayType, MediaSource.isTypeSupported,
++// MediaCapabilities.decodingInfo, WebCodecs isConfigSupported) and IsEncoderSupportedVideoType
++// answer no for them. Only lowering: a codec this build cannot decode stays unsupported.
++//
++// --lds-media-caps=<base64 of JSON {"<video codec name>": [smooth, powerEfficient, hardware]}>:
++// the device's MediaCapabilities.decodingInfo() answers for a video codec it decodes (one entry
++// per codec, every resolution alike) and whether it has a hardware decoder for it; WebCodecs then
++// accepts hardwareAcceleration "prefer-hardware" for that codec (decoded by this build's own
++// decoder, as Chrome falls back when its hardware decoder fails). 1..16 codecs.
++//
++// Header-only: the startup check (content/app/lds_switches_c.inc) refuses what these parsers do
++// not accept.
++
++#ifndef MEDIA_BASE_LDS_MEDIA_H_
++#define MEDIA_BASE_LDS_MEDIA_H_
++
++#include <algorithm>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <utility>
++
++#include "base/base64.h"
++#include "base/command_line.h"
++#include "base/containers/flat_map.h"
++#include "base/containers/flat_set.h"
++#include "base/json/json_reader.h"
++#include "base/no_destructor.h"
++#include "base/strings/string_split.h"
++#include "base/values.h"
++
++namespace media::lds {
++
++// A codec name: 1..16 of [a-z0-9_-], as GetCodecName spells them.
++inline bool CodecName(std::string_view s) {
++  return !s.empty() && s.size() <= 16 && std::ranges::all_of(s, [](char c) {
++    return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
++  });
++}
++
++inline std::optional<base::flat_set<std::string>> ParseCodecsDeny(std::string_view v) {
++  base::flat_set<std::string> names;
++  for (std::string_view s :
++       base::SplitStringPiece(v, ",", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL)) {
++    if (!CodecName(s)) {
++      return std::nullopt;
++    }
++    names.emplace(s);
++  }
++  if (names.empty() || names.size() > 32) {
++    return std::nullopt;
++  }
++  return names;
++}
++
++inline bool CodecDenied(const std::string& name) {
++  static const base::NoDestructor<base::flat_set<std::string>> denied([] {
++    if (!base::CommandLine::InitializedForCurrentProcess() ||
++        !base::CommandLine::ForCurrentProcess()->HasSwitch("lds-codecs-deny")) {
++      return base::flat_set<std::string>();
++    }
++    return ParseCodecsDeny(base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
++                               "lds-codecs-deny"))
++        .value_or(base::flat_set<std::string>());
++  }());
++  return denied->contains(name);
++}
++
++struct MediaCap {
++  bool smooth = false;
++  bool power_efficient = false;
++  bool hardware = false;
++};
++
++inline std::optional<base::flat_map<std::string, MediaCap>> ParseMediaCaps(std::string_view v) {
++  std::string json;
++  std::optional<base::DictValue> dict;
++  if (base::Base64Decode(v, &json)) {
++    dict = base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC);
++  }
++  if (!dict || dict->empty() || dict->size() > 16) {
++    return std::nullopt;
++  }
++  base::flat_map<std::string, MediaCap> caps;
++  for (const auto [name, value] : *dict) {
++    const base::ListValue* l = value.GetIfList();
++    if (!CodecName(name) || !l || l->size() != 3 ||
++        !std::ranges::all_of(*l, [](const base::Value& b) { return b.is_bool(); })) {
++      return std::nullopt;
++    }
++    caps[name] = {(*l)[0].GetBool(), (*l)[1].GetBool(), (*l)[2].GetBool()};
++  }
++  return caps;
++}
++
++// The device's answers for a video codec (by GetCodecName), or nullptr: this build's own.
++inline const MediaCap* GetMediaCap(const std::string& codec) {
++  static const base::NoDestructor<base::flat_map<std::string, MediaCap>> caps([] {
++    if (!base::CommandLine::InitializedForCurrentProcess() ||
++        !base::CommandLine::ForCurrentProcess()->HasSwitch("lds-media-caps")) {
++      return base::flat_map<std::string, MediaCap>();
++    }
++    return ParseMediaCaps(
++               base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII("lds-media-caps"))
++        .value_or(base::flat_map<std::string, MediaCap>());
++  }());
++  auto it = caps->find(codec);
++  return it == caps->end() ? nullptr : &it->second;
++}
++
++}  // namespace media::lds
++
++#endif  // MEDIA_BASE_LDS_MEDIA_H_
+--- a/media/base/supported_types.cc
++++ b/media/base/supported_types.cc
+@@ -10,6 +10,7 @@
+ #include "base/no_destructor.h"
+ #include "base/notreached.h"
+ #include "build/build_config.h"
++#include "media/base/lds_media.h"
+ #include "media/base/media.h"
+ #include "media/base/media_client.h"
+ #include "media/base/media_switches.h"
+@@ -413,18 +414,28 @@
+ }  // namespace
+ 
+ bool IsDecoderSupportedAudioType(const AudioType& type) {
++  // Local Device Studio (--lds-codecs-deny, patch 0049): the device lacks this codec.
++  if (lds::CodecDenied(GetCodecName(type.codec))) {
++    return false;
++  }
+   if (auto* media_client = GetMediaClient())
+     return media_client->IsDecoderSupportedAudioType(type);
+   return IsDefaultDecoderSupportedAudioType(type);
+ }
+ 
+ bool IsDecoderSupportedVideoType(const VideoType& type) {
++  if (lds::CodecDenied(GetCodecName(type.codec))) {  // Local Device Studio, as above
++    return false;
++  }
+   if (auto* media_client = GetMediaClient())
+     return media_client->IsDecoderSupportedVideoType(type);
+   return IsDefaultDecoderSupportedVideoType(type);
+ }
+ 
+ bool IsEncoderSupportedVideoType(const VideoType& type) {
++  if (lds::CodecDenied(GetCodecName(type.codec))) {  // Local Device Studio, as above
++    return false;
++  }
+   if (auto* media_client = GetMediaClient()) {
+     return media_client->IsEncoderSupportedVideoType(type);
+   }
+--- a/services/shape_detection/barcode_detection_provider_impl.cc
++++ b/services/shape_detection/barcode_detection_provider_impl.cc
+@@ -4,18 +4,54 @@
+ 
+ #include "services/shape_detection/barcode_detection_provider_impl.h"
+ 
++#include <vector>
++
+ #include "base/logging.h"
++#include "mojo/public/cpp/bindings/self_owned_receiver.h"
++#include "services/shape_detection/public/mojom/barcodedetection.mojom.h"
++#include "services/shape_detection/lds_barcode_formats.h"
+ 
+ namespace shape_detection {
+ 
++namespace {
++
++// Local Device Studio (--lds-barcode-formats, patch 0049): the device's detector, which this
++// build has no decoder for: every image has no barcode in it.
++class LdsBarcodeDetection : public mojom::BarcodeDetection {
++ public:
++  void Detect(const SkBitmap& bitmap, DetectCallback callback) override {
++    std::move(callback).Run({});
++  }
++};
++
++static_assert(static_cast<int>(mojom::BarcodeFormat::AZTEC) == 0 &&
++              static_cast<int>(mojom::BarcodeFormat::QR_CODE) == 10 &&
++              static_cast<int>(mojom::BarcodeFormat::UPC_E) == 13 &&
++              lds::kBarcodeFormatNames.size() == 14);
++
++}  // namespace
++
+ void BarcodeDetectionProviderImpl::CreateBarcodeDetection(
+     mojo::PendingReceiver<shape_detection::mojom::BarcodeDetection> receiver,
+     shape_detection::mojom::BarcodeDetectorOptionsPtr options) {
++  if (lds::LdsBarcodeFormatIndexes()) {
++    mojo::MakeSelfOwnedReceiver(std::make_unique<LdsBarcodeDetection>(), std::move(receiver));
++    return;
++  }
+   DLOG(ERROR) << "Platform not supported for Barcode Detection Service.";
+ }
+ 
+ void BarcodeDetectionProviderImpl::EnumerateSupportedFormats(
+     EnumerateSupportedFormatsCallback callback) {
++  // Local Device Studio: the formats the device's detector supports, in the device's order.
++  if (const auto& indexes = lds::LdsBarcodeFormatIndexes()) {
++    std::vector<mojom::BarcodeFormat> formats;
++    for (int i : *indexes) {
++      formats.push_back(static_cast<mojom::BarcodeFormat>(i));
++    }
++    std::move(callback).Run(formats);
++    return;
++  }
+   DLOG(ERROR) << "Platform not supported for Barcode Detection Service.";
+   std::move(callback).Run({});
+ }
+--- /dev/null
++++ b/services/shape_detection/lds_barcode_formats.h
+@@ -0,0 +1,62 @@
++// Local Device Studio (see native/chromium in LDS), patch 0049 (feature barcode_formats):
++// --lds-barcode-formats=FORMAT[,FORMAT...], the formats the profile's device's BarcodeDetector
++// supports, in its order (BarcodeDetector.getSupportedFormats(): Google Play services on Android,
++// the Vision framework on a Mac), by the Shape Detection API's names (aztec, code_128, code_39,
++// code_93, codabar, data_matrix, ean_13, ean_8, itf, pdf417, qr_code, unknown, upc_a, upc_e).
++// This Linux build has no barcode decoder: detect() resolves with no barcodes, as for an image
++// without one. Header-only: the startup check (content/app/lds_switches_c.inc) refuses what
++// LdsParseBarcodeFormats does not accept.
++
++#ifndef SERVICES_SHAPE_DETECTION_LDS_BARCODE_FORMATS_H_
++#define SERVICES_SHAPE_DETECTION_LDS_BARCODE_FORMATS_H_
++
++#include <algorithm>
++#include <array>
++#include <optional>
++#include <string_view>
++#include <vector>
++
++#include "base/command_line.h"
++#include "base/no_destructor.h"
++#include "base/strings/string_split.h"
++
++namespace shape_detection::lds {
++
++// In the order of shape_detection::mojom::BarcodeFormat (barcode_detection_provider_impl.cc
++// asserts it).
++inline constexpr std::array<std::string_view, 14> kBarcodeFormatNames = {
++    "aztec",  "code_128", "code_39", "code_93", "codabar", "data_matrix", "ean_13",
++    "ean_8",  "itf",      "pdf417",  "qr_code", "unknown", "upc_a",       "upc_e"};
++
++// Indexes into kBarcodeFormatNames; 1..14 distinct names.
++inline std::optional<std::vector<int>> LdsParseBarcodeFormats(std::string_view v) {
++  std::vector<int> formats;
++  for (std::string_view s :
++       base::SplitStringPiece(v, ",", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL)) {
++    const auto it = std::ranges::find(kBarcodeFormatNames, s);
++    const int i = static_cast<int>(it - kBarcodeFormatNames.begin());
++    if (it == kBarcodeFormatNames.end() || std::ranges::find(formats, i) != formats.end()) {
++      return std::nullopt;
++    }
++    formats.push_back(i);
++  }
++  if (formats.empty()) {
++    return std::nullopt;
++  }
++  return formats;
++}
++
++inline const std::optional<std::vector<int>>& LdsBarcodeFormatIndexes() {
++  static const base::NoDestructor<std::optional<std::vector<int>>> formats([] {
++    return base::CommandLine::InitializedForCurrentProcess() &&
++                   base::CommandLine::ForCurrentProcess()->HasSwitch("lds-barcode-formats")
++               ? LdsParseBarcodeFormats(base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
++                     "lds-barcode-formats"))
++               : std::nullopt;
++  }());
++  return *formats;
++}
++
++}  // namespace shape_detection::lds
++
++#endif  // SERVICES_SHAPE_DETECTION_LDS_BARCODE_FORMATS_H_
+--- /dev/null
++++ b/third_party/blink/public/common/lds_system_colors.h
+@@ -0,0 +1,81 @@
++// Local Device Studio (see native/chromium in LDS), patch 0049 (feature system_colors):
++// --lds-system-colors=<base64 of JSON {"light": {"<keyword>": "RRGGBBAA", ...}, "dark": {...}}>,
++// the CSS system colors (Canvas, CanvasText, Highlight, AccentColor, ButtonFace, the deprecated
++// ones, ...) of the profile's device in its light and dark color schemes, in place of this
++// machine's (LayoutTheme::SystemColor: the GTK theme's selection colors, Linux's defaults).
++// Keywords are Blink's lowercase CSS value names (1..40 of [a-z-]); a keyword or scheme left out
++// keeps this build's value. At most 64 keywords per scheme. Header-only: the startup check
++// (content/app/lds_switches_c.inc) refuses what LdsParseSystemColors does not accept.
++
++#ifndef THIRD_PARTY_BLINK_PUBLIC_COMMON_LDS_SYSTEM_COLORS_H_
++#define THIRD_PARTY_BLINK_PUBLIC_COMMON_LDS_SYSTEM_COLORS_H_
++
++#include <stdint.h>
++
++#include <algorithm>
++#include <array>
++#include <optional>
++#include <string>
++#include <string_view>
++
++#include "base/base64.h"
++#include "base/command_line.h"
++#include "base/containers/flat_map.h"
++#include "base/json/json_reader.h"
++#include "base/no_destructor.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/values.h"
++
++namespace blink::lds {
++
++// [0]: light, [1]: dark; keyword -> 0xRRGGBBAA.
++using SystemColors = std::array<base::flat_map<std::string, uint32_t>, 2>;
++
++inline std::optional<SystemColors> LdsParseSystemColors(std::string_view v) {
++  std::string json;
++  std::optional<base::DictValue> dict;
++  if (base::Base64Decode(v, &json)) {
++    dict = base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC);
++  }
++  if (!dict || dict->empty()) {
++    return std::nullopt;
++  }
++  SystemColors colors;
++  for (const auto [scheme, value] : *dict) {
++    const base::DictValue* map = value.GetIfDict();
++    if ((scheme != "light" && scheme != "dark") || !map || map->size() > 64) {
++      return std::nullopt;
++    }
++    for (const auto [keyword, color] : *map) {
++      uint32_t rgba = 0;
++      const std::string* hex = color.GetIfString();
++      if (keyword.empty() || keyword.size() > 40 ||
++          !std::ranges::all_of(keyword, [](char c) { return (c >= 'a' && c <= 'z') || c == '-'; }) ||
++          !hex || hex->size() != 8 || !base::HexStringToUInt(*hex, &rgba)) {
++        return std::nullopt;
++      }
++      colors[scheme == "dark"][keyword] = rgba;
++    }
++  }
++  return colors;
++}
++
++// The device's color for a keyword in a scheme (dark or not), or nullopt: this build's own.
++inline std::optional<uint32_t> LdsSystemColor(std::string_view keyword, bool dark) {
++  static const base::NoDestructor<SystemColors> colors([] {
++    if (!base::CommandLine::InitializedForCurrentProcess() ||
++        !base::CommandLine::ForCurrentProcess()->HasSwitch("lds-system-colors")) {
++      return SystemColors();
++    }
++    return LdsParseSystemColors(
++               base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII("lds-system-colors"))
++        .value_or(SystemColors());
++  }());
++  const auto& map = (*colors)[dark];
++  auto it = map.find(std::string(keyword));
++  return it == map.end() ? std::nullopt : std::optional(it->second);
++}
++
++}  // namespace blink::lds
++
++#endif  // THIRD_PARTY_BLINK_PUBLIC_COMMON_LDS_SYSTEM_COLORS_H_
+--- a/third_party/blink/renderer/core/css/media_values.cc
++++ b/third_party/blink/renderer/core/css/media_values.cc
+@@ -51,6 +51,37 @@
+   return depth;
+ }
+ 
++// Local Device Studio (--lds-display-color=GAMUT,HDR, patch 0049, feature display_color): the
++// device's display, srgb, p3 or rec2020 and whether it shows HDR (1) or not (0), in place of this
++// machine's for (color-gamut), (dynamic-range) and (video-dynamic-range); unset: this machine's.
++// DevTools media feature overrides still win.
++struct LdsDisplayColor {
++  ColorSpaceGamut gamut;
++  bool hdr;
++};
++
++const std::optional<LdsDisplayColor>& GetLdsDisplayColor() {
++  static const std::optional<LdsDisplayColor> color([] {
++    std::optional<LdsDisplayColor> c;
++    if (!base::CommandLine::InitializedForCurrentProcess()) {
++      return c;
++    }
++    const std::string v =
++        base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII("lds-display-color");
++    const size_t comma = v.find(',');
++    if (comma == std::string::npos) {
++      return c;  // unset (a malformed value never gets past the startup check)
++    }
++    const std::string gamut = v.substr(0, comma), hdr = v.substr(comma + 1);
++    c = LdsDisplayColor{gamut == "rec2020" ? ColorSpaceGamut::BT2020
++                        : gamut == "p3"    ? ColorSpaceGamut::P3
++                                           : ColorSpaceGamut::SRGB,
++                        hdr == "1"};
++    return c;
++  }());
++  return color;
++}
++
+ }  // namespace
+ 
+ ForcedColors CSSValueIDToForcedColors(CSSValueID id) {
+@@ -219,6 +250,9 @@
+ bool MediaValues::CalculateDeviceSupportsHDR(LocalFrame* frame) {
+   DCHECK(frame);
+   DCHECK(frame->GetPage());
++  if (GetLdsDisplayColor()) {
++    return GetLdsDisplayColor()->hdr;
++  }
+   return frame->GetPage()
+       ->GetChromeClient()
+       .GetScreenInfo(*frame)
+@@ -416,6 +450,9 @@
+       frame->GetPage()->GetMediaFeatureOverrides();
+   std::optional<ColorSpaceGamut> override_value =
+       overrides ? overrides->GetColorGamut() : std::nullopt;
++  if (!override_value && GetLdsDisplayColor()) {
++    return GetLdsDisplayColor()->gamut;
++  }
+   return override_value.value_or(color_space_utilities::GetColorSpaceGamut(
+       frame->GetPage()->GetChromeClient().GetScreenInfo(*frame)));
+ }
+--- a/third_party/blink/renderer/core/layout/layout_theme.cc
++++ b/third_party/blink/renderer/core/layout/layout_theme.cc
+@@ -22,6 +22,7 @@
+ #include "third_party/blink/renderer/core/layout/layout_theme.h"
+ 
+ #include "build/build_config.h"
++#include "third_party/blink/public/common/lds_system_colors.h"
+ #include "third_party/blink/public/common/renderer_preferences/renderer_preferences.h"
+ #include "third_party/blink/public/resources/grit/blink_resources.h"
+ #include "third_party/blink/public/strings/grit/blink_strings.h"
+@@ -632,6 +633,12 @@
+ 
+ Color LayoutTheme::SystemColor(CSSValueID css_value_id,
+                                const ColorThemeInfo& theme_info) const {
++  // Local Device Studio (--lds-system-colors, patch 0049): the device's own system colors.
++  if (std::optional<uint32_t> rgba = lds::LdsSystemColor(
++          GetCSSValueName(css_value_id),
++          theme_info.color_scheme == mojom::blink::ColorScheme::kDark)) {
++    return Color::FromRGBA(*rgba >> 24, (*rgba >> 16) & 0xff, (*rgba >> 8) & 0xff, *rgba & 0xff);
++  }
+   if (theme_info.color_provider && !WebTestSupport::IsRunningWebTest()) {
+     return SystemColorFromColorProvider(css_value_id, theme_info);
+   }
+--- a/third_party/blink/renderer/modules/media_capabilities/media_capabilities.cc
++++ b/third_party/blink/renderer/modules/media_capabilities/media_capabilities.cc
+@@ -19,6 +19,7 @@
+ #include "base/task/single_thread_task_runner.h"
+ #include "media/base/media_switches.h"
+ #include "media/base/media_util.h"
++#include "media/base/lds_media.h"
+ #include "media/base/mime_util.h"
+ #include "media/base/supported_types.h"
+ #include "media/base/supported_video_decoder_config.h"
+@@ -1425,6 +1426,19 @@
+     info->setKeySystemAccess(access);
+     resolver->Resolve(info);
+     return;
++  }
++
++  // Local Device Studio (--lds-media-caps, patch 0049): the device's own answers for this codec
++  // (its hardware decoders), not this machine's perf history and GPU.
++  if (const media::lds::MediaCap* cap =
++          media::lds::GetMediaCap(media::GetCodecName(video_codec))) {
++    auto* info = MediaCapabilitiesDecodingInfo::Create();
++    info->setSupported(true);
++    info->setSmooth(cap->smooth);
++    info->setPowerEfficient(cap->power_efficient);
++    info->setKeySystemAccess(access);
++    resolver->Resolve(info);
++    return;
+   }
+ 
+   const VideoConfiguration* video_config = decoding_config->video();
+--- a/third_party/blink/renderer/modules/webcodecs/video_decoder.cc
++++ b/third_party/blink/renderer/modules/webcodecs/video_decoder.cc
+@@ -13,6 +13,7 @@
+ #include "base/task/bind_post_task.h"
+ #include "base/time/time.h"
+ #include "media/base/decoder_buffer.h"
++#include "media/base/lds_media.h"
+ #include "media/base/limits.h"
+ #include "media/base/media_util.h"
+ #include "media/base/mime_util.h"
+@@ -302,6 +303,13 @@
+ 
+   // Run the "Check Configuration Support" algorithm.
+   HardwarePreference hw_pref = GetHardwareAccelerationPreference(*config_copy);
++  // Local Device Studio (--lds-media-caps, patch 0049): the device has a hardware decoder for
++  // this codec; this build's own decoder stands in for it.
++  const media::lds::MediaCap* lds_cap =
++      media::lds::GetMediaCap(media::GetCodecName(video_type->codec));
++  if (hw_pref == HardwarePreference::kPreferHardware && lds_cap && lds_cap->hardware) {
++    hw_pref = HardwarePreference::kNoPreference;
++  }
+   VideoDecoderSupport* support = VideoDecoderSupport::Create();
+   support->setConfig(config_copy);
+ 
+@@ -350,6 +358,15 @@
+ HardwarePreference VideoDecoder::GetHardwarePreference(
+     const ConfigType& config) {
+   auto config_pref = GetHardwareAccelerationPreference(config);
++  if (config_pref == HardwarePreference::kPreferHardware) {  // Local Device Studio, as above
++    String unused;
++    std::optional<media::VideoType> type = IsValidVideoDecoderConfig(config, &unused);
++    const media::lds::MediaCap* cap =
++        type ? media::lds::GetMediaCap(media::GetCodecName(type->codec)) : nullptr;
++    if (cap && cap->hardware) {
++      config_pref = HardwarePreference::kNoPreference;
++    }
++  }
+   if (decoder_specific_data_.decoder_helper &&
+       decoder_specific_data_.decoder_helper->RequiresSoftwareDecoder()) {
+     // This should have already been verified by isConfigSupported().
+--- a/ui/events/blink/web_input_event.cc
++++ b/ui/events/blink/web_input_event.cc
+@@ -6,8 +6,10 @@
+ 
+ #include <utility>
+ 
++#include "base/command_line.h"
+ #include "base/feature_list.h"
+ #include "base/notimplemented.h"
++#include "base/strings/string_number_conversions.h"
+ #include "build/build_config.h"
+ #include "third_party/blink/public/common/features.h"
+ #include "ui/base/ui_base_features.h"
+@@ -477,6 +479,22 @@
+       webkit_event.delta_x / MouseWheelEvent::kWheelDelta;
+   webkit_event.wheel_ticks_y =
+       webkit_event.delta_y / MouseWheelEvent::kWheelDelta;
++  // Local Device Studio (--lds-wheel=N, patch 0049, feature wheel): a wheel notch scrolls N pixels
++  // (WheelEvent.deltaY) as on the profile's device (100 on Windows), not this machine's 120; the
++  // ticks (wheelDelta) stay 120 per notch, as everywhere. Precise and page deltas stay.
++  static const int lds_notch = [] {
++    int n = 0;
++    return base::CommandLine::InitializedForCurrentProcess() &&
++                   base::StringToInt(
++                       base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII("lds-wheel"),
++                       &n)
++               ? n
++               : 0;
++  }();
++  if (lds_notch > 0 && webkit_event.delta_units == ui::ScrollGranularity::kScrollByPixel) {
++    webkit_event.delta_x = webkit_event.delta_x * lds_notch / MouseWheelEvent::kWheelDelta;
++    webkit_event.delta_y = webkit_event.delta_y * lds_notch / MouseWheelEvent::kWheelDelta;
++  }
+   webkit_event.tilt_x = event.pointer_details().tilt_x;
+   webkit_event.tilt_y = event.pointer_details().tilt_y;
+   webkit_event.force = event.pointer_details().force;

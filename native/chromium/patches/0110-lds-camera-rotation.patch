@@ -1,0 +1,224 @@
+LDS-Features: camera_rotation
+--- a/lds/file_cameras_unittest.cc
++++ b/lds/file_cameras_unittest.cc
+@@ -178,5 +178,22 @@
+   }
+ }
+ 
++TEST(LdsFileCamerasTest, APhonesCamerasTurnInPortrait) {  // patch 0110: a Pixel's two, in portrait
++  const auto pixel = LdsParseFileCameras(B64(
++      R"([{"file": "/c.mjpeg", "name": "camera 1, facing front", "facing": "user", "rotation": 270},)"
++      R"( {"file": "/c.mjpeg", "name": "camera 0, facing back", "facing": "environment", "rotation": 90},)"
++      R"( {"file": "/c.mjpeg", "name": "c"}])"));
++  ASSERT_TRUE(pixel);
++  EXPECT_EQ((*pixel)[0].rotation, 270);
++  EXPECT_EQ((*pixel)[1].rotation, 90);
++  EXPECT_EQ((*pixel)[2].rotation, 0);
++  for (std::string_view json : std::initializer_list<std::string_view>{
++           R"([{"file": "/c.mjpeg", "name": "c", "rotation": 45}])",
++           R"([{"file": "/c.mjpeg", "name": "c", "rotation": "90"}])",
++           R"([{"file": "/c.mjpeg", "name": "c", "rotation": -90}])"}) {
++    EXPECT_FALSE(LdsParseFileCameras(B64(json))) << json;
++  }
++}
++
+ }  // namespace
+ }  // namespace media
+--- a/media/capture/video/create_video_capture_device_factory.cc
++++ b/media/capture/video/create_video_capture_device_factory.cc
+@@ -82,7 +82,7 @@
+       const LdsFileCamera& cam = cameras_[i];
+       if (DeviceId(i) == descriptor.device_id) {
+         return VideoCaptureErrorOrDevice(std::make_unique<FileVideoCaptureDevice>(
+-            base::FilePath::FromUTF8Unsafe(cam.file), Formats(cam), cam.photo));
++            base::FilePath::FromUTF8Unsafe(cam.file), Formats(cam), cam.photo, cam.rotation));
+       }
+     }
+     return VideoCaptureErrorOrDevice(
+--- a/media/capture/video/file_video_capture_device.cc
++++ b/media/capture/video/file_video_capture_device.cc
+@@ -381,6 +381,32 @@
+   return file_parser;
+ }
+ 
++namespace {
++
++// LDS (patch 0110): an I420 frame of |size| turned clockwise by |degrees| (90, 180, 270), as
++// VideoCaptureDeviceClient turns an Android camera's frames (libyuv).
++std::vector<uint8_t> LdsRotateI420(const std::vector<uint8_t>& frame,
++                                   const gfx::Size& size,
++                                   int degrees) {
++  const int w = size.width(), h = size.height();
++  const bool turned = degrees != 180;
++  const int ow = turned ? h : w;
++  std::vector<uint8_t> out(frame.size());
++  const uint8_t* y = frame.data();
++  const uint8_t* u = UNSAFE_TODO(y + w * h);
++  const uint8_t* v = UNSAFE_TODO(u + (w / 2) * (h / 2));
++  uint8_t* oy = out.data();
++  uint8_t* ou = UNSAFE_TODO(oy + w * h);
++  uint8_t* ov = UNSAFE_TODO(ou + (w / 2) * (h / 2));
++  const libyuv::RotationMode mode = degrees == 90    ? libyuv::kRotate90
++                                    : degrees == 180 ? libyuv::kRotate180
++                                                     : libyuv::kRotate270;
++  libyuv::I420Rotate(y, w, u, w / 2, v, w / 2, oy, ow, ou, ow / 2, ov, ow / 2, w, h, mode);
++  return out;
++}
++
++}  // namespace
++
+ std::vector<uint8_t> FileVideoCaptureDevice::CropPTZRegion(
+     const uint8_t* frame,
+     size_t frame_buffer_size,
+@@ -532,12 +558,14 @@
+ FileVideoCaptureDevice::FileVideoCaptureDevice(
+     const base::FilePath& file_path,
+     std::vector<VideoCaptureFormat> formats,
+-    std::optional<LdsFileCamera::Photo> photo)
++    std::optional<LdsFileCamera::Photo> photo,
++    int rotation)
+     : capture_thread_("CaptureThread"),
+       file_path_(file_path),
+       lds_formats_(std::move(formats)),
+       lds_camera_(true),
+-      lds_photo_(std::move(photo)) {}
++      lds_photo_(std::move(photo)),
++      lds_rotation_(rotation) {}
+ 
+ FileVideoCaptureDevice::~FileVideoCaptureDevice() {
+   DCHECK(thread_checker_.CalledOnValidThread());
+@@ -580,6 +608,17 @@
+ 
+ void FileVideoCaptureDevice::OnGetPhotoState(GetPhotoStateCallback callback) {
+   DCHECK(capture_thread_.task_runner()->BelongsToCurrentThread());
++  // LDS (patch 0110): a phone's camera answers two frames later, as VideoCaptureDeviceAndroid answers
++  // after its first frame and a round through Java. getUserMedia() resolves once ImageCapture (made with
++  // the page's track) has the state, so the track has a frame's settings by then, the turned size, as
++  // on the phone; answered at once, a busy host's page read the started format's (640x480, not
++  // 480x640; after one frame still now and then with every core busy).
++  if (lds_rotation_ && !lds_answering_) {
++    lds_photo_requests_.emplace_back(
++        lds_frames_sent_ + 2, base::BindOnce(&FileVideoCaptureDevice::OnGetPhotoState,
++                                             base::Unretained(this), std::move(callback)));
++    return;
++  }
+ 
+   auto photo_capabilities = mojo::CreateEmptyPhotoState();
+ 
+@@ -889,6 +928,7 @@
+   DCHECK(capture_thread_.task_runner()->BelongsToCurrentThread());
+   file_parser_.reset();
+   lds_file_size_ = gfx::Size();  // the next start parses the file again
++  lds_photo_requests_.clear();  // patch 0110: a request still waiting gets no state (its default)
+   client_.reset();
+   next_frame_time_ = base::TimeTicks();
+ }
+@@ -912,6 +952,12 @@
+   ptz_format.pixel_format = ptz_pixel_format;
+ 
+   CHECK(!ptz_frame.empty());
++  if (lds_rotation_ && ptz_pixel_format == PIXEL_FORMAT_I420) {  // LDS (patch 0110)
++    ptz_frame = LdsRotateI420(ptz_frame, ptz_format.frame_size, lds_rotation_);
++    if (lds_rotation_ != 180) {
++      ptz_format.frame_size.SetSize(ptz_format.frame_size.height(), ptz_format.frame_size.width());
++    }
++  }
+ 
+   const base::TimeTicks current_time = base::TimeTicks::Now();
+   if (first_ref_time_.is_null()) {
+@@ -919,7 +965,7 @@
+   }
+ 
+   if (video_capture_use_mappable_buffer_) {
+-    const gfx::Size& buffer_size = capture_format_.frame_size;
++    const gfx::Size& buffer_size = ptz_format.frame_size;  // LDS (patch 0110): turned
+     scoped_refptr<gpu::ClientSharedImage> shared_image;
+     VideoCaptureDevice::Client::Buffer capture_buffer;
+     auto reserve_result = AllocateNV12SharedImage(
+@@ -968,6 +1014,15 @@
+         /*capture_begin_timestamp=*/std::nullopt, VideoFrameMetadata{});
+   }
+ 
++  ++lds_frames_sent_;  // LDS (patch 0110)
++  lds_answering_ = true;
++  while (!lds_photo_requests_.empty() && lds_photo_requests_.front().first <= lds_frames_sent_) {
++    base::OnceClosure request = std::move(lds_photo_requests_.front().second);
++    lds_photo_requests_.pop_front();
++    std::move(request).Run();
++  }
++  lds_answering_ = false;
++
+   // Process waiting photo callbacks
+   while (!take_photo_callbacks_.empty()) {
+     auto cb = std::move(take_photo_callbacks_.front());
+--- a/media/capture/video/file_video_capture_device.h
++++ b/media/capture/video/file_video_capture_device.h
+@@ -11,6 +11,7 @@
+ #include <optional>
+ #include <vector>
+ 
++#include "base/containers/circular_deque.h"  // LDS (patch 0110)
+ #include "base/containers/queue.h"
+ #include "base/files/file.h"
+ #include "base/files/memory_mapped_file.h"
+@@ -52,9 +53,14 @@
+   // scaled (as CropPTZRegion scales), at its frame rate. Empty: the file's own format, as above.
+   // LDS (patch 0096, "photo"): an LDS camera's ImageCapture state is |photo|, the device camera's,
+   // and never the file's pan, tilt and zoom; nullopt: none, its photo size the track's.
++  // LDS (patch 0110, "rotation"): each frame turned clockwise by |rotation| (90, 180, 270) after its
++  // format's size, as Chrome on Android turns a phone camera's frames to the screen: the started
++  // format keeps the camera's own size, the frames have it turned. Its ImageCapture state comes after
++  // its frames, as VideoCaptureDeviceAndroid answers it.
+   FileVideoCaptureDevice(const base::FilePath& file_path,
+                          std::vector<VideoCaptureFormat> formats,
+-                         std::optional<LdsFileCamera::Photo> photo = std::nullopt);
++                         std::optional<LdsFileCamera::Photo> photo = std::nullopt,
++                         int rotation = 0);
+ 
+   FileVideoCaptureDevice(const FileVideoCaptureDevice&) = delete;
+   FileVideoCaptureDevice& operator=(const FileVideoCaptureDevice&) = delete;
+@@ -118,6 +124,12 @@
+   // (current values as the page set them)
+   const bool lds_camera_ = false;
+   std::optional<LdsFileCamera::Photo> lds_photo_;
++  const int lds_rotation_ = 0;  // patch 0110
++  // Patch 0110: a turned camera's GetPhotoState waits for two frames (capture thread): the frames sent,
++  // each request with the count it is answered at
++  uint64_t lds_frames_sent_ = 0;
++  bool lds_answering_ = false;
++  base::circular_deque<std::pair<uint64_t, base::OnceClosure>> lds_photo_requests_;
+ 
+   // The max zoom-able integer level that can be zoomed-in with respect to
+   // aspect ratio of original file.
+--- a/media/capture/video/lds_file_cameras.h
++++ b/media/capture/video/lds_file_cameras.h
+@@ -84,6 +84,9 @@
+     std::vector<std::string> fill_light_mode;         // off, auto, flash
+   };
+   std::optional<Photo> photo;
++  // Patch 0110: the clockwise turn of its frames, as Chrome on Android turns a phone camera's frames to the
++  // screen (90 or 270 in portrait); 0 none
++  int rotation = 0;
+ };
+ 
+ // Patch 0096: "photo" of a camera of --lds-file-cameras, or nullopt when it is malformed.
+@@ -239,7 +242,10 @@
+     const std::string* facing = d ? d->FindString("facing") : nullptr;
+     const base::ListValue* formats = d ? d->FindList("formats") : nullptr;
+     const base::DictValue* photo = d ? d->FindDict("photo") : nullptr;  // patch 0096
+-    if (!file || !name || d->size() != 2u + !!model + !!facing + !!formats + !!photo) {
++    const std::optional<int> rotation = d ? d->FindInt("rotation") : std::nullopt;  // patch 0110
++    if (!file || !name ||
++        d->size() != 2u + !!model + !!facing + !!formats + !!photo + rotation.has_value() ||
++        (rotation && *rotation != 0 && *rotation != 90 && *rotation != 180 && *rotation != 270)) {
+       return std::nullopt;
+     }
+     const std::string lower = base::ToLowerASCII(*file);
+@@ -278,6 +284,7 @@
+     if (photo && !(cam.photo = LdsParseCameraPhoto(*photo))) {
+       return std::nullopt;
+     }
++    cam.rotation = rotation.value_or(0);
+     out.push_back(std::move(cam));
+   }
+   return out;

@@ -1,0 +1,53 @@
+Windows: webrtc series files
+diff --git a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerIceAgent.cpp b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerIceAgent.cpp
+index e95e84256..26847c15c 100644
+--- a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerIceAgent.cpp
++++ b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerIceAgent.cpp
+@@ -73,6 +73,7 @@ enum class AgentState : uint8_t {
+     Closed
+ };
+ 
++
+ typedef struct _WebKitGstIceAgentPrivate {
+     ~_WebKitGstIceAgentPrivate()
+     {
+@@ -94,7 +95,11 @@ typedef struct _WebKitGstIceAgentPrivate {
+     Lock streamsLock;
+     StreamHashMap streams WTF_GUARDED_BY_LOCK(streamsLock);
+ 
++#if OS(WINDOWS)
++    std::unique_ptr<RiceContextThread> runLoop; // LDS (win 0017): RiceUtilities.h
++#else
+     RefPtr<RunLoop> runLoop;
++#endif
+ 
+     Lock stateLock;
+     AgentState state WTF_GUARDED_BY_LOCK(stateLock) { AgentState::Open };
+@@ -759,7 +764,11 @@ static void webkitGstWebRTCIceAgentConstructed(GObject* object)
+ 
+     // FIXME: We are abusing ASCIILiteral here, it would be good to have String support for the
+     // RunLoop name.
++#if OS(WINDOWS)
++    priv->runLoop = std::make_unique<RiceContextThread>(threadNameCString.data());
++#else
+     priv->runLoop = RunLoop::create(ASCIILiteral::fromLiteralUnsafe(threadNameCString.data()));
++#endif
+     priv->agent = adoptGRef(rice_agent_new(true, true));
+ }
+ 
+diff --git a/Source/WebKit/NetworkProcess/webrtc/rice/RiceBackend.cpp b/Source/WebKit/NetworkProcess/webrtc/rice/RiceBackend.cpp
+index 3fc45c253..76fdcc724 100644
+--- a/Source/WebKit/NetworkProcess/webrtc/rice/RiceBackend.cpp
++++ b/Source/WebKit/NetworkProcess/webrtc/rice/RiceBackend.cpp
+@@ -281,7 +281,11 @@ RiceBackend::RiceBackend(NetworkConnectionToWebProcess& connection)
+     auto threadName = makeString("webrtc-rice-"_s, id);
+     counter.exchangeAdd(1);
+ 
++#if OS(WINDOWS)
++    m_runLoop = std::make_unique<WebCore::RiceContextThread>(threadName.ascii().data());
++#else
+     m_runLoop = RunLoop::create(ASCIILiteral::fromLiteralUnsafe(threadName.ascii().data()));
++#endif
+ }
+ 
+ RiceBackend::~RiceBackend()

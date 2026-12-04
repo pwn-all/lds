@@ -1,0 +1,23 @@
+Subject: [PATCH] LDS: turn allocation
+
+--- a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerIceAgent.cpp
++++ b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerIceAgent.cpp
+@@ -297,11 +297,15 @@
+     if (isTurns)
+         tlsConfig = adoptGRef(rice_tls_config_new_openssl(relayTransport));
+ 
++    if (!riceAddress) [[unlikely]]
++        return;
++
+     GUniquePtr<RiceTurnConfig> config(rice_turn_config_new(relayTransport, riceAddress.get(), credentials.get()));
+-    rice_turn_config_add_address_family(config.get(), RICE_ADDRESS_FAMILY_IPV4);
+-    rice_turn_config_add_address_family(config.get(), RICE_ADDRESS_FAMILY_IPV6);
++    // LDS (patch 0066): the allocation Safari's libwebrtc asks for, one relay of the server's own address family and
++    // the plain USERNAME (RFC 5766); requiring RFC 8489's USERHASH made every server without it (coturn) refuse.
++    rice_turn_config_add_address_family(config.get(), rice_address_get_family(riceAddress.get()));
+     rice_turn_config_set_allocation_transport(config.get(), RICE_TRANSPORT_TYPE_UDP);
+-    rice_turn_config_set_anonymous_username(config.get(), RICE_FEATURE_REQUIRED);
++    rice_turn_config_set_anonymous_username(config.get(), RICE_FEATURE_DISABLED);
+     rice_turn_config_add_supported_integrity(config.get(), RICE_INTEGRITY_ALGORITHM_SHA1);
+     rice_turn_config_add_supported_integrity(config.get(), RICE_INTEGRITY_ALGORITHM_SHA256);
+     if (tlsConfig)

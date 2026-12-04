@@ -1,0 +1,840 @@
+Subject: [PATCH] LDS: coretext gx arithmetic
+
+LDS-Features: coretext_gx_arithmetic
+--- a/Source/WebCore/platform/graphics/ComplexTextController.cpp
++++ b/Source/WebCore/platform/graphics/ComplexTextController.cpp
+@@ -920,6 +920,10 @@
+             auto glyphBounds = font->boundsForGlyph(glyph);
+ #endif
+             glyphBounds.move(glyphOrigin.x(), glyphOrigin.y());
++#if USE(SKIA)
++            // LDS (0094): Safari's boxes move by CoreText's pen, its base advances' heights (y up) taken as y down
++            glyphBounds.move(0, complexTextRun->ldsPenY(glyphIndex));
++#endif
+             m_minGlyphBoundingBoxX = std::min(m_minGlyphBoundingBoxX, glyphBounds.x());
+             m_maxGlyphBoundingBoxX = std::max(m_maxGlyphBoundingBoxX, glyphBounds.maxX());
+             m_minGlyphBoundingBoxY = std::min(m_minGlyphBoundingBoxY, glyphBounds.y());
+@@ -951,6 +955,24 @@
+     }
+     if (ldsTextOrder)
+         ldsApplyWidthIteratorRules(hasExtraSpacing, ldsStringOffsets, ldsShaped);
++    // LDS (0094): complex right-to-left text in several runs (Arabic after a font without it: its space in that font)
++    // Safari sums run by run in the text's order, each run's glyphs in visual order (runs here are in visual order):
++    // 'مرحبا بالعالم' after Arial Hebrew at 48 px, Safari 27.2 211.9190216064453, the visual order's 211.91905212402344;
++    // CoreText's runs of 210 cells in 21 families, Safari's widths, all of the multi-run Arabic ones
++    if (LDSCoreText::enabled() && ldsSafariPath == FontCascade::CodePath::Complex && !m_run->ltr() && runCount > 1 && !hasExtraSpacing) {
++        size_t end = m_adjustedBaseAdvances.size();
++        float width = 0;
++        for (size_t runIndex = runCount; runIndex--;) {
++            size_t count = m_complexTextRuns[runIndex]->glyphCount();
++            if (count > end)
++                break;
++            for (size_t i = end - count; i < end; ++i)
++                width += m_adjustedBaseAdvances[i].width();
++            end -= count;
++        }
++        if (!end)
++            m_totalAdvance.setWidth(width);
++    }
+ #endif
+ }
+ 
+--- a/Source/WebCore/platform/graphics/ComplexTextController.h
++++ b/Source/WebCore/platform/graphics/ComplexTextController.h
+@@ -127,6 +127,10 @@
+         bool isMonotonic() const { return m_isMonotonic; }
+         void setIsNonMonotonic();
+         float textAutospaceSize() const { return m_textAutospaceSize; }
++#if USE(SKIA)
++        // LDS (0094): how far CoreText's pen has moved the glyph across the line (a cross-stream kerx's offset)
++        float ldsPenY(unsigned i) const { return i < m_ldsPenY.size() ? m_ldsPenY[i] : 0; }
++#endif
+ 
+     private:
+         ComplexTextRun(CTRunRef, const Font&, std::span<const char16_t> characters, unsigned stringLocation, unsigned indexBegin, unsigned indexEnd);
+@@ -153,6 +157,9 @@
+         bool m_isLTR;
+         bool m_isMonotonic { true };
+         float m_textAutospaceSize { 0 };
++#if USE(SKIA)
++        Vector<float> m_ldsPenY;
++#endif
+     };
+ private:
+     ComplexTextController(const TextRun&, const FontCascade&);
+--- a/Source/WebCore/platform/graphics/skia/ComplexTextControllerSkia.cpp
++++ b/Source/WebCore/platform/graphics/skia/ComplexTextControllerSkia.cpp
+@@ -117,6 +117,17 @@
+         m_baseAdvances[i] = { advanceX, advanceY };
+         m_glyphOrigins[i] = { offsetX, offsetY };
+     }
++    // LDS (0094): a cross-stream kerning face's baseline steps as CoreText's pen, which Safari's glyph boxes follow
++    // (ComplexTextController::adjustGlyphsAndAdvances moves each box by the pen, its base advances' heights): the
++    // run's first glyph's step is its origin, each other's is the pen. Mishafi's 'كتب يكتب' at 48 px: Safari's box
++    // ascent 24.953125 (the 'ت' 2.25 px up, its box 2.25 px down), 27.203125 so
++    if (LDSCoreText::enabled() && m_font->platformData().orientation() == FontOrientation::Horizontal) {
++        if (auto* typeface = m_font->platformData().skFont().getTypeface(); typeface && LDSCoreText::crossStream(*typeface)) {
++            m_ldsPenY.grow(m_glyphCount);
++            for (unsigned i = 1; i < m_glyphCount; ++i)
++                m_ldsPenY[i] = harfBuzzPositionToFloat(glyphPositions[i].y_offset);
++        }
++    }
+     WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
+     m_initialAdvance = toFloatSize(m_glyphOrigins[0]);
+ }
+@@ -267,6 +278,7 @@
+     }
+     auto* hbFace = hb_font_get_face(hbFont);
+     bool ldsLegacyKerning = LDSCoreText::enabled() && !hb_ot_layout_has_positioning(hbFace);
++    bool ldsComplex = LDSCoreText::enabled() && !lds.widthIterator; // LDS (0094)
+     bool ldsVariableKerning = LDSCoreText::enabled() && m_fontCascade->enableKerning() && hb_ot_var_has_data(hbFace)
+         && hb_ot_layout_has_positioning(hbFace) && fontPlatformData.orientation() == FontOrientation::Horizontal;
+ 
+@@ -284,7 +296,11 @@
+         hb_buffer_add_utf16(buffer.get(), reinterpret_cast<const uint16_t*>(characters.data()), characters.size(), run.startIndex, run.endIndex - run.startIndex);
+ 
+         hb_shape(hbFont, buffer.get(), featuresData, featuresSize);
+-        if (ldsLegacyKerning && HB_DIRECTION_IS_FORWARD(hb_buffer_get_direction(buffer.get()))) {
++        // LDS (0094): a right-to-left run of complex text alike, its glyphs in visual order (Baghdad's 'مرحبا' at 48 px:
++        // CoreText's run has -1.3125 on the glyph to the left of the pair, HarfBuzz on the right one's advance and
++        // offset: Safari's box right 57.6796875, 57.9140625 so; Geeza Pro's 'مرحبا بالعالم' after Arial Hebrew, a
++        // float sum of other advances, 1 ulp off). Simple text (Hebrew without points) keeps its order (0091)
++        if (ldsLegacyKerning && (HB_DIRECTION_IS_FORWARD(hb_buffer_get_direction(buffer.get())) || ldsComplex)) {
+             // LDS (0092): HarfBuzz's 'kern' and 'kerx' machine (hb-kern.hh) splits a pair's kerning, half on the first
+             // glyph's advance, the rest on the second's advance and offset (a state-table kerx adds a value to both
+             // too); CoreText puts it on the first glyph (Optima's 'iv' at 13 px: -18 units on 'i', Safari 95.84899139,
+--- a/Source/WebCore/platform/graphics/skia/FontCacheSkia.cpp
++++ b/Source/WebCore/platform/graphics/skia/FontCacheSkia.cpp
+@@ -142,6 +142,30 @@
+ static sk_sp<SkTypeface> ldsWithTraitVariations(sk_sp<SkTypeface>&&, const FontDescription&, bool traits);
+ static sk_sp<SkTypeface> ldsWithOpticalSize(sk_sp<SkTypeface>&&, float size, const FontDescription&);
+ 
++// LDS (0094): a variable face at its fvar named instance `instance` (fontconfig's index >> 16, 1 on; 0: its default),
++// every axis as the instance has it
++[[maybe_unused]] static sk_sp<SkTypeface> ldsWithNamedInstance(sk_sp<SkTypeface>&& typeface, unsigned instance)
++{
++    auto fvar = typeface ? typeface->copyTableData(SkSetFourByteTag('f', 'v', 'a', 'r')) : nullptr;
++    auto table = LDSCoreText::bytesOf(fvar);
++    unsigned axesOffset = LDSCoreText::bigEndian(table, 4, 2), axisCount = LDSCoreText::bigEndian(table, 8, 2);
++    unsigned axisSize = LDSCoreText::bigEndian(table, 10, 2), instanceCount = LDSCoreText::bigEndian(table, 12, 2);
++    unsigned instanceSize = LDSCoreText::bigEndian(table, 14, 2);
++    if (!instance || instance > instanceCount || !axisCount)
++        return WTF::move(typeface);
++    size_t at = axesOffset + static_cast<size_t>(axisCount) * axisSize + static_cast<size_t>(instance - 1) * instanceSize + 4;
++    Vector<SkFontArguments::VariationPosition::Coordinate> position;
++    for (unsigned a = 0; a < axisCount; ++a) {
++        position.append({ LDSCoreText::bigEndian(table, axesOffset + static_cast<size_t>(a) * axisSize, 4),
++            static_cast<int32_t>(LDSCoreText::bigEndian(table, at + 4 * a, 4)) / 65536.f });
++    }
++    SkFontArguments arguments;
++    arguments.setVariationDesignPosition({ position.span().data(), static_cast<int>(position.size()) });
++    if (auto named = typeface->makeClone(arguments))
++        return named;
++    return WTF::move(typeface);
++}
++
+ // LDS (0089): one typeface per face and variation position (`face`: its file and index). A face the fallback made
+ // anew for each character was a Font of its own for each (FontPlatformData compares typefaces by identity), so the
+ // text became a run per character, each shaped alone: سلام after system-ui in isolated forms, 39.34 px at 16 px where
+@@ -235,7 +259,7 @@
+     // the session's fontconfig lists when the user imported their Mac's files (FcFontList keeps no request rules): the
+     // face of the text's CSS weight (.Hiragino Kaku Gothic Interface W4 at 400, as CoreText's), a variable one (.SF
+     // Hebrew) at the text's weight and optical size, as the system font
+-    auto pick = [&](std::string_view family) -> RefPtr<Font> {
++    auto pick = [&](std::string_view family, bool composite = false) -> RefPtr<Font> {
+         if (family == ".Apple Color Emoji UI")
+             return emojiUI();
+         if (!family.starts_with('.'))
+@@ -246,8 +270,11 @@
+         if (!hidden)
+             return nullptr;
+         float size = description.computedSize();
+-        hidden = ldsWithTraitVariations(WTF::move(hidden), description, true);
+-        if (description.opticalSizing() == FontOpticalSizing::Auto)
++        if (composite) // LDS (0094): a composite's face at its named instance as fvar has it (.SF Bangla Light: wght 274.315, opsz 28)
++            hidden = ldsWithNamedInstance(WTF::move(hidden), chosen->index >> 16);
++        else
++            hidden = ldsWithTraitVariations(WTF::move(hidden), description, true);
++        if (description.opticalSizing() == FontOpticalSizing::Auto && !composite)
+             hidden = ldsWithOpticalSize(WTF::move(hidden), size, description);
+         hidden = ldsSharedFace(WTF::move(hidden), chosen->file + ' ' + std::to_string(chosen->index & 0xFFFF));
+         FontPlatformData data(WTF::move(hidden), size, false, false, description.orientation(), description.widthVariant(), description.textRenderingMode(), FontCache::computeFeatures(description, { }));
+@@ -263,13 +290,14 @@
+         auto entry = LDSCoreText::tableFace(true, character);
+         if (!entry)
+             return nullptr;
++        bool composite = LDSCoreText::throughComposite(character);
+         for (auto family : LDSCoreText::systemCJKFirst(entry->family, description.computedLocale().string().utf8().data())) {
+-            if (RefPtr font = pick(family))
++            if (RefPtr font = pick(family, composite))
+                 return font;
+         }
+         if (std::string_view(entry->family) == LDSCoreText::kCoreTextPingFang)
+             return nullptr;
+-        return pick(entry->family);
++        return pick(entry->family, composite);
+     }
+     auto list = LDSCoreText::cascade(LDSCoreText::classOf(*face), description.computedLocale().string().utf8().data());
+     for (auto entry : list) {
+@@ -685,25 +713,38 @@
+ // Safari draws font-family: "Al Bayan Bold" where a fontconfig family match finds nothing (a Mac's Safari lists 337
+ // fonts on a font-listing page, an LDS Safari session 201). With LDS_APPLE_CSS (patch 0036: a Safari profile) the face whose
+ // full name it is, among the session's own fonts (fontconfig's current configuration), when no family has the name.
++// LDS (0094): and by its PostScript name ("AlBayan", "Helvetica-Bold", "HiraginoSans-W3"): Safari 27.2 finds 670 of
++// 697 PostScript names on macOS 27.2, all of those its fonts include (Al Bayan's family name is Arabic first,
++// so fontconfig's family match missed its "AlBayan"); either name case-insensitively but blank for blank, as CoreText
++// ("albayan" and "helvetica bold" draw, "AlBayan Bold" and "Kufi Standard GK" do not: fontconfig's own comparison
++// ignores blanks)
+ static sk_sp<SkTypeface> ldsFaceByFullName(SkFontMgr& manager, const CString& name)
+ {
+-    FcPattern* pattern = FcPatternCreate();
+-    FcPatternAddString(pattern, FC_FULLNAME, reinterpret_cast<const FcChar8*>(name.data()));
+-    FcObjectSet* objects = FcObjectSetBuild(FC_FILE, FC_INDEX, nullptr);
+-    FcFontSet* fonts = FcFontList(nullptr, pattern, objects);
+     sk_sp<SkTypeface> typeface;
+-    if (fonts && fonts->nfont > 0) {
+-        FcChar8* file = nullptr;
+-        int index = 0;
+-        if (FcPatternGetString(fonts->fonts[0], FC_FILE, 0, &file) == FcResultMatch && file) {
+-            FcPatternGetInteger(fonts->fonts[0], FC_INDEX, 0, &index);
+-            typeface = manager.makeFromFile(reinterpret_cast<const char*>(file), index);
++    for (const char* key : { FC_FULLNAME, FC_POSTSCRIPT_NAME }) {
++        FcPattern* pattern = FcPatternCreate();
++        FcPatternAddString(pattern, key, reinterpret_cast<const FcChar8*>(name.data()));
++        FcObjectSet* objects = FcObjectSetBuild(FC_FILE, FC_INDEX, key, nullptr);
++        FcFontSet* fonts = FcFontList(nullptr, pattern, objects);
++        for (int i = 0; fonts && i < fonts->nfont && !typeface; ++i) {
++            bool same = false;
++            FcChar8* value = nullptr;
++            for (int n = 0; !same && FcPatternGetString(fonts->fonts[i], key, n, &value) == FcResultMatch; ++n)
++                same = value && !FcStrCmpIgnoreCase(value, reinterpret_cast<const FcChar8*>(name.data()));
++            FcChar8* file = nullptr;
++            int index = 0;
++            if (same && FcPatternGetString(fonts->fonts[i], FC_FILE, 0, &file) == FcResultMatch && file) {
++                FcPatternGetInteger(fonts->fonts[i], FC_INDEX, 0, &index);
++                typeface = manager.makeFromFile(reinterpret_cast<const char*>(file), index);
++            }
+         }
++        if (fonts)
++            FcFontSetDestroy(fonts);
++        FcObjectSetDestroy(objects);
++        FcPatternDestroy(pattern);
++        if (typeface)
++            break;
+     }
+-    if (fonts)
+-        FcFontSetDestroy(fonts);
+-    FcObjectSetDestroy(objects);
+-    FcPatternDestroy(pattern);
+     return typeface;
+ }
+ #endif
+--- a/Source/WebCore/platform/graphics/skia/LDSCoreText.h
++++ b/Source/WebCore/platform/graphics/skia/LDSCoreText.h
+@@ -224,20 +224,26 @@
+     std::vector<double> coordinates(axisCount);
+     bool mapped = bigEndian(avar, 0, 2) == 1 && bigEndian(avar, 6, 2) == axisCount;
+     size_t segment = 8;
+-    auto fixed = [&](size_t at) { return static_cast<int32_t>(bigEndian(fvar, at, 4)) / 65536.0; };
++    auto fixed = [&](size_t at) { return static_cast<int64_t>(static_cast<int32_t>(bigEndian(fvar, at, 4))); };
+     auto f2dot14 = [&](size_t at) { return static_cast<int64_t>(static_cast<int16_t>(bigEndian(avar, at, 2))); };
+     for (unsigned i = 0; i < axisCount; ++i) {
+         size_t at = axesOffset + static_cast<size_t>(i) * axisSize;
+-        double minimum = fixed(at + 4), byDefault = fixed(at + 8), maximum = fixed(at + 12), value = byDefault;
++        int64_t minimum = fixed(at + 4), byDefault = fixed(at + 8), maximum = fixed(at + 12), value = byDefault;
+         for (auto& coordinate : design) {
+-            if (coordinate.axis == bigEndian(fvar, at, 4))
+-                value = std::clamp<double>(coordinate.value, minimum, maximum);
++            if (coordinate.axis != bigEndian(fvar, at, 4))
++                continue;
++            // LDS (0094): CoreText's: a value within 1e-4 of the default is the default, else the value in 16.16
++            // toward zero, clamped to fvar's extremes; Safari's own clamp first, to the extremes as
++            // CTFontCopyVariationAxes lists them (4 decimals, truncated: Skia's wdth 1.3, not 1.3000031;
++            // UnrealizedCoreTextFont.cpp). Skia on macOS 27.2: 2 570 464 of 2 570 464 advances of 6179 instances
++            double v = std::clamp<double>(coordinate.value, std::trunc(minimum / 6.5536) / 10000, std::trunc(maximum / 6.5536) / 10000);
++            if (std::abs(v - byDefault / 65536.0) >= 1e-4)
++                value = std::clamp<int64_t>(static_cast<int64_t>(v * 65536), minimum, maximum);
+         }
+-        double n = value < byDefault && byDefault > minimum ? (value - byDefault) / (byDefault - minimum)
+-            : value > byDefault && maximum > byDefault ? (value - byDefault) / (maximum - byDefault) : 0;
+-        // in 16.16 toward zero, through avar in 16.16, then F2DOT14 rounded: CoreText's (SF's space at 18 to 27 px,
+-        // opsz 18 to 27, 10 of 10; rounding the 16.16 value 8)
+-        int64_t x = static_cast<int64_t>(std::trunc(n * 65536));
++        // the 16.16 quotient toward zero (CoreText's FixedDiv), through avar in 16.16, then F2DOT14 rounded half up:
++        // CoreText's (SF's space at 18 to 27 px, opsz 18 to 27, 10 of 10; Skia's outline points at 924 instances)
++        int64_t x = value < byDefault && byDefault > minimum ? (value - byDefault) * 65536 / (byDefault - minimum)
++            : value > byDefault && maximum > byDefault ? (value - byDefault) * 65536 / (maximum - byDefault) : 0;
+         if (mapped) {
+             unsigned count = bigEndian(avar, segment, 2);
+             for (unsigned k = 1; k < count; ++k) {
+@@ -347,6 +353,200 @@
+     return delta ? std::optional<double>(*units + std::round(*delta * 65536) / 65536) : std::nullopt;
+ }
+ 
++// LDS (0094): a TrueType GX instance's advance in whole font units as CoreText computes it from gvar's phantom points
++// (a variable face without HVAR: Skia, .ThonburiUI), at CoreText's normalized coordinates (instanceCoordinates): each
++// tuple's scalar in double, its delta times the scalar in float, summed in float; only the advance point's delta counts
++// (a composite's left side bearing point moves, its advance does not). A simple glyph's sum rounded half away from zero
++// onto hmtx's advance, a composite's position (hmtx's advance plus the sum, in float) rounded half up. Skia on macOS
++// 27.2 (CTFontGetAdvancesForGlyphs at 2048 px, all 591 glyphs at 6179 instances and at each of 32766 weights):
++// 16 201 120 of 16 201 120 simple and 6 815 375 of 6 815 375 composite advances (FreeType's: 'b' at CSS 900 1207,
++// CoreText's 1206). nullopt where the tables do not give it (no gvar, a broken one): FreeType's stands.
++inline std::optional<int> gxAdvanceUnits(const SkTypeface& face, uint16_t glyph)
++{
++    struct Tables {
++        sk_sp<SkData> gvar, glyf, loca;
++        bool longLoca { false };
++        std::vector<double> coordinates;
++    };
++    thread_local std::map<SkTypefaceID, std::optional<Tables>> known;
++    auto it = known.find(face.uniqueID());
++    if (it == known.end()) {
++        if (known.size() >= 64)
++            known.clear();
++        std::optional<Tables> tables;
++        auto gvar = face.copyTableData(tag('g', 'v', 'a', 'r'));
++        auto glyf = gvar ? face.copyTableData(tag('g', 'l', 'y', 'f')) : nullptr;
++        auto loca = glyf ? face.copyTableData(tag('l', 'o', 'c', 'a')) : nullptr;
++        auto format = tableS16(face, tag('h', 'e', 'a', 'd'), 50);
++        if (loca && format)
++            tables = Tables { gvar, glyf, loca, *format == 1, instanceCoordinates(face) };
++        it = known.emplace(face.uniqueID(), std::move(tables)).first;
++    }
++    auto& last = it->second;
++    auto units = advanceUnits(face, glyph);
++    if (!last || !units)
++        return std::nullopt;
++    auto gvar = bytesOf(last->gvar), glyf = bytesOf(last->glyf), loca = bytesOf(last->loca);
++    auto offset = [&](uint32_t g) -> std::optional<size_t> {
++        size_t at = last->longLoca ? 4 * static_cast<size_t>(g) : 2 * static_cast<size_t>(g);
++        if (at + (last->longLoca ? 4 : 2) > loca.size())
++            return std::nullopt;
++        return last->longLoca ? bigEndian(loca, at, 4) : 2 * static_cast<size_t>(bigEndian(loca, at, 2));
++    };
++    auto start = offset(glyph), end = offset(glyph + 1u);
++    if (!start || !end || *end < *start || *end > glyf.size())
++        return std::nullopt;
++    // the glyph's points before the phantom ones: a simple glyph's outline points, a composite's components
++    unsigned points = 0;
++    bool composite = false;
++    if (*end - *start >= 10) {
++        int contours = static_cast<int16_t>(bigEndian(glyf, *start, 2));
++        if (contours >= 0)
++            points = contours ? bigEndian(glyf, *start + 10 + 2 * static_cast<size_t>(contours - 1), 2) + 1 : 0;
++        else {
++            composite = true;
++            for (size_t at = *start + 10; at + 4 <= *end; ++points) {
++                unsigned flags = bigEndian(glyf, at, 2);
++                at += 4 + (flags & 1 ? 4 : 2) + (flags & 0x80 ? 8 : flags & 0x40 ? 4 : flags & 8 ? 2 : 0);
++                if (!(flags & 0x20)) {
++                    ++points;
++                    break;
++                }
++            }
++        }
++    }
++    unsigned axisCount = bigEndian(gvar, 4, 2), glyphCount = bigEndian(gvar, 12, 2), flags = bigEndian(gvar, 14, 2);
++    size_t shared = bigEndian(gvar, 8, 4), array = bigEndian(gvar, 16, 4);
++    if (bigEndian(gvar, 0, 2) != 1 || glyph >= glyphCount || axisCount != last->coordinates.size())
++        return std::nullopt;
++    auto dataOffset = [&](uint32_t g) -> size_t { return flags & 1 ? bigEndian(gvar, 20 + 4 * static_cast<size_t>(g), 4) : 2 * static_cast<size_t>(bigEndian(gvar, 20 + 2 * static_cast<size_t>(g), 2)); };
++    size_t data = array + dataOffset(glyph), dataEnd = array + dataOffset(glyph + 1u);
++    float delta = 0;
++    if (dataEnd > data && dataEnd <= gvar.size()) {
++        auto variations = gvar.subspan(data, dataEnd - data);
++        unsigned header = bigEndian(variations, 0, 2), count = header & 0x0FFF;
++        size_t serialized = bigEndian(variations, 2, 2), at = 4;
++        // packed point numbers (all of them: nullopt)
++        auto readPoints = [&](size_t& p) -> std::optional<std::vector<unsigned>> {
++            unsigned n = bigEndian(variations, p++, 1);
++            if (n & 0x80)
++                n = ((n & 0x7F) << 8) | bigEndian(variations, p++, 1);
++            if (!n)
++                return std::nullopt;
++            std::vector<unsigned> out;
++            unsigned value = 0;
++            while (out.size() < n && p < variations.size()) {
++                unsigned control = bigEndian(variations, p++, 1), run = (control & 0x7F) + 1;
++                for (unsigned k = 0; k < run && out.size() < n; ++k) {
++                    value += control & 0x80 ? bigEndian(variations, p, 2) : bigEndian(variations, p, 1);
++                    p += control & 0x80 ? 2 : 1;
++                    out.push_back(value);
++                }
++            }
++            return out;
++        };
++        size_t p = serialized;
++        std::optional<std::vector<unsigned>> sharedPoints;
++        if (header & 0x8000)
++            sharedPoints = readPoints(p);
++        const unsigned advancePoint = points + 1, total = points + 4;
++        for (unsigned t = 0; t < count && at + 4 <= variations.size(); ++t) {
++            unsigned size = bigEndian(variations, at, 2), index = bigEndian(variations, at + 2, 2);
++            at += 4;
++            size_t peakAt = index & 0x8000 ? at : shared + 2 * static_cast<size_t>(index & 0x0FFF) * axisCount;
++            auto peakSpan = index & 0x8000 ? variations : gvar;
++            if (index & 0x8000)
++                at += 2 * axisCount;
++            size_t intermediate = at;
++            if (index & 0x4000)
++                at += 4 * axisCount;
++            double scalar = 1;
++            for (unsigned a = 0; a < axisCount && scalar; ++a) {
++                double peak = static_cast<int16_t>(bigEndian(peakSpan, peakAt + 2 * a, 2)) / 16384.0, v = last->coordinates[a];
++                if (!peak)
++                    continue;
++                if (!v) {
++                    scalar = 0;
++                    break;
++                }
++                if (index & 0x4000) {
++                    double from = static_cast<int16_t>(bigEndian(variations, intermediate + 2 * a, 2)) / 16384.0;
++                    double to = static_cast<int16_t>(bigEndian(variations, intermediate + 2 * (axisCount + a), 2)) / 16384.0;
++                    scalar = v < from || v > to ? 0 : v < peak ? scalar * (v - from) / (peak - from) : v > peak ? scalar * (to - v) / (to - peak) : scalar;
++                } else
++                    scalar = (v < 0) != (peak < 0) || std::abs(v) > std::abs(peak) ? 0 : scalar * v / peak;
++            }
++            size_t tupleData = p;
++            p += size;
++            if (!scalar)
++                continue;
++            size_t q = tupleData;
++            auto tuplePoints = index & 0x2000 ? readPoints(q) : sharedPoints;
++            unsigned listed = tuplePoints ? tuplePoints->size() : total, position = listed;
++            for (unsigned k = 0; k < listed; ++k) {
++                if ((tuplePoints ? (*tuplePoints)[k] : k) == advancePoint)
++                    position = k;
++            }
++            if (position == listed)
++                continue;
++            // the x deltas: runs of bytes, words, zeros or longs (0x00, 0x40, 0x80, 0xC0); the advance point's
++            for (unsigned k = 0; k <= position && q < variations.size();) {
++                unsigned control = bigEndian(variations, q++, 1), run = (control & 0x3F) + 1;
++                unsigned width = (control & 0xC0) == 0x80 ? 0 : (control & 0xC0) == 0x40 ? 2 : (control & 0xC0) == 0xC0 ? 4 : 1;
++                if (position < k + run) {
++                    int value = !width ? 0 : width == 1 ? static_cast<int8_t>(bigEndian(variations, q + (position - k), 1))
++                        : width == 2 ? static_cast<int16_t>(bigEndian(variations, q + 2 * (position - k), 2))
++                        : static_cast<int32_t>(bigEndian(variations, q + 4 * (position - k), 4));
++                    delta += static_cast<float>(scalar * value);
++                    break;
++                }
++                q += static_cast<size_t>(width) * run;
++                k += run;
++            }
++        }
++    }
++    if (composite)
++        return static_cast<int>(std::floor(static_cast<double>(static_cast<float>(*units) + delta) + 0.5));
++    return *units + static_cast<int>(std::lround(delta));
++}
++
++// LDS (0094): whether the face kerns across the line by an Apple 'kern' (version 1, coverage 0x4000) or 'kerx'
++// (0x40000000) subtable and has no GPOS (Waseem, Mishafi, Diwan Thuluth: the cursive joins step the baseline). CoreText
++// gives such a step as its run's base advance heights, the pen moving (the first glyph's own step as its origin);
++// HarfBuzz as each glyph's y offset, its attachment chain's sum (hb-aat-layout-kerx-table.hh)
++inline bool crossStream(const SkTypeface& face)
++{
++    thread_local std::map<SkTypefaceID, bool> known;
++    auto it = known.find(face.uniqueID());
++    if (it != known.end())
++        return it->second;
++    if (known.size() >= 64)
++        known.clear();
++    bool cross = false;
++    if (!face.getTableSize(tag('G', 'P', 'O', 'S'))) {
++        auto kern = face.getTableSize(tag('k', 'e', 'r', 'n')) ? face.copyTableData(tag('k', 'e', 'r', 'n')) : nullptr;
++        auto k = bytesOf(kern);
++        if (bigEndian(k, 0, 4) == 0x00010000) {
++            for (size_t at = 8, i = 0, n = bigEndian(k, 4, 4); i < n && at + 8 <= k.size() && !cross; ++i) {
++                cross = bigEndian(k, at + 4, 2) & 0x4000;
++                if (bigEndian(k, at, 4) < 8)
++                    break;
++                at += bigEndian(k, at, 4);
++            }
++        }
++        auto kerx = face.getTableSize(tag('k', 'e', 'r', 'x')) ? face.copyTableData(tag('k', 'e', 'r', 'x')) : nullptr;
++        auto x = bytesOf(kerx);
++        for (size_t at = 8, i = 0, n = bigEndian(x, 4, 4); i < n && at + 8 <= x.size() && !cross; ++i) {
++            cross = bigEndian(x, at + 4, 4) & 0x40000000;
++            if (bigEndian(x, at, 4) < 8)
++                break;
++            at += bigEndian(x, at, 4);
++        }
++    }
++    known.emplace(face.uniqueID(), cross);
++    return cross;
++}
++
+ // CoreText's advance of `glyph` at the font's size (exactAdvance in double, advance as WebKit stores it), or `skiaWidth`
+ // where its rule is not modelled (an emboldened, skewed or scaled face: Skia's, as before). A tracked face's
+ // (tracked()) has its 'trak' value in it in whole units, as CTFontGetAdvancesForGlyphs (SF's space 4.1875 at 16 px, its
+@@ -377,7 +577,8 @@
+         linear.setSubpixel(true);
+         linear.setHinting(SkFontHinting::kNone);
+         linear.setLinearMetrics(true);
+-        double units = std::round(linear.getWidth(glyph) * *upem / size);
++        auto gx = gxAdvanceUnits(*face, glyph); // LDS (0094): CoreText's gvar arithmetic, not FreeType's
++        double units = gx ? *gx : std::round(linear.getWidth(glyph) * *upem / size);
+         return std::floor(units * 65536 / *upem) / 65536 * size + track * size / *upem;
+     }
+     auto units = advanceUnits(*face, glyph);
+@@ -471,6 +672,23 @@
+     return { x, y, w, h };
+ }
+ 
++// LDS (0094): whether `glyph` is a TrueType composite glyph (glyf's numberOfContours below 0)
++inline bool compositeGlyph(const SkTypeface& face, uint16_t glyph)
++{
++    auto format = tableS16(face, tag('h', 'e', 'a', 'd'), 50);
++    if (!format)
++        return false;
++    std::optional<uint32_t> at;
++    if (*format == 1) {
++        auto hi = tableU16(face, tag('l', 'o', 'c', 'a'), 4u * glyph), lo = tableU16(face, tag('l', 'o', 'c', 'a'), 4u * glyph + 2);
++        if (hi && lo)
++            at = (static_cast<uint32_t>(*hi) << 16) | *lo;
++    } else if (auto half = tableU16(face, tag('l', 'o', 'c', 'a'), 2u * glyph))
++        at = 2u * *half;
++    auto contours = at ? tableS16(face, tag('g', 'l', 'y', 'f'), *at) : std::nullopt;
++    return contours && *contours < 0;
++}
++
+ // HarfBuzz's drawing of an outline into a Skia path, y down (LDS 0092)
+ inline hb_draw_funcs_t* pathDrawing()
+ {
+@@ -539,8 +757,12 @@
+         auto b = outline.isEmpty() || scale <= 0 ? std::nullopt : std::optional<SkRect>(outline.computeBounds());
+         if (b) {
+             double k = size / scale, units = static_cast<double>(*upem) / scale;
+-            auto down = [&](float v) { return std::floor(std::round(v * units * 64) / 64) / units; };
+-            auto up = [&](float v) { return std::ceil(std::round(v * units * 64) / 64) / units; };
++            // LDS (0094): a variable face's composite glyph has its points in whole units (Kefa III's '2', a
++            // component, at wght 300 to 800: CoreText's top 640 at 600, HarfBuzz's 640.4, 10.25 px at 16 px so),
++            // a simple glyph's in 1/64 unit (its 'a' at 550: 164.28125)
++            double grid = face->getVariationDesignPosition({ }) > 0 && compositeGlyph(*face, glyph) ? 1 : 64;
++            auto down = [&](float v) { return std::floor(std::round(v * units * grid) / grid) / units; };
++            auto up = [&](float v) { return std::ceil(std::round(v * units * grid) / grid) / units; };
+             // LDS (0093): scaled corner by corner, as CGRectApplyAffineTransform (y up)
+             double left = down(b->left()) * k, right = up(b->right()) * k, bottom = -up(b->bottom()) * k, top = -down(b->top()) * k;
+             return CGBox { left, bottom, right - left, top - bottom };
+@@ -1250,6 +1472,17 @@
+     return &kCoreTextFallbackFaces[std::prev(it)->face];
+ }
+ 
++// LDS (0094): whether the system font's cascade draws `c` through a composite entry (.AppleIndicFont's .SF Bangla):
++// Safari 27.2 draws such a face at its default instance (U+0980 at 16 px 9.168, .SF Bangla's opsz 28), a system
++// fallback's and a named entry's at the text's optical size (U+A8FB in .SF Devanagari 3.824, opsz 17; U+31A0 in .CJK
++// Symbols Fallback SC 15.7136, opsz 19), 480 of 480 widths of 16 characters at 10 sizes and 3 weights
++inline bool throughComposite(char32_t c)
++{
++    std::span<const CoreTextFallbackRange> ranges(kCoreTextCompositeRanges);
++    auto it = std::upper_bound(ranges.begin(), ranges.end(), c, [](char32_t v, const CoreTextFallbackRange& r) { return v < r.first; });
++    return it != ranges.begin() && c <= std::prev(it)->last;
++}
++
+ // The system font's CJK faces a content language puts first, where the table's face is one of them (macOS 27.2,
+ // CTFontCreateForStringWithLanguage after the system font: ja .Hiragino Kaku Gothic Interface, then .Hiragino Sans GB
+ // Interface; ko .Apple SD Gothic NeoI, each 48236 of 48236 CJK code points; traditional Chinese .CJK Symbols Fallback
+@@ -1289,7 +1522,7 @@
+ 
+ // Apple 'kern' (version 1) variation subtables, which HarfBuzz skips: the pair's kerning at the face's variation, in
+ // font units, as CoreText takes it: the plain subtables' value plus each variation subtable's scaled by its gvar shared
+-// tuple's scalar at the instance (normalized in floating point, no avar), toward zero in whole units. Skia on macOS
++// tuple's scalar at the instance (CoreText's normalized coordinates, LDS 0094), toward zero in whole units. Skia on macOS
+ // 27.2 (CTLine at 2048000 px): at wdth 1.3 'r'+next -52, not -53 (the axis' maximum 1.3000031 makes the scalar
+ // 0.99999), at 1.25 -49, at wght 3.2 'r' -35, '0'+'1' +10, all 13 of 13 pairs. nullopt where the face has no such
+ // table or is at its default: HarfBuzz's kerning stands. `base` the plain subtables' value (what HarfBuzz added).
+@@ -1345,24 +1578,14 @@
+             if (varies && face.getVariationDesignParameters({ axes.data(), axes.size() }) == axisCount
+                 && face.getVariationDesignPosition({ position.data(), position.size() }) == axisCount
+                 && static_cast<int>(bigEndian(g, 4, 2)) == axisCount) {
+-                // normalized coordinates in floating point (CoreText's for kerning: 0.99999 at Skia's 1.3)
+-                std::vector<double> coordinates(axisCount);
+-                bool atDefault = true;
+-                for (int a = 0; a < axisCount; ++a) {
+-                    double v = axes[a].def;
+-                    for (auto& c : position) {
+-                        if (c.axis == axes[a].tag)
+-                            v = c.value;
+-                    }
+-                    // LDS (0093): at most the axis' extremes as CoreText lists them (4 decimals, truncated: Skia's
+-                    // wdth 1.3, not 1.3000031), where Safari's GX instance is (UnrealizedCoreTextFont.cpp: at font-stretch
+-                    // 150%, wdth 1.375, 'r'+next -52 as at 1.3; CoreText at 1.3000031 -53)
+-                    v = std::clamp<double>(v, std::trunc(axes[a].min * 10000) / 10000, std::trunc(axes[a].max * 10000) / 10000);
+-                    v = std::clamp<double>(v, axes[a].min, axes[a].max);
+-                    coordinates[a] = v > axes[a].def ? (v - axes[a].def) / (axes[a].max - axes[a].def)
+-                        : v < axes[a].def ? (v - axes[a].def) / (axes[a].def - axes[a].min) : 0;
+-                    atDefault = atDefault && !coordinates[a];
+-                }
++                // LDS (0094): CoreText's normalized coordinates, as its gvar's (instanceCoordinates: F2DOT14 of a
++                // 16.16 quotient toward zero), not floating point: at font-stretch 112.5% 'e'+'f' is -5 (wdth 6827 /
++                // 16384: 12 * 0.41669 -> 5), not -4 (12 * 0.41666 = 4.99995); Skia's 9901 axis points and Safari 27.2's 456
++                // pairs at its own instances, all of them
++                auto coordinates = instanceCoordinates(face);
++                bool atDefault = std::ranges::all_of(coordinates, [](double c) { return !c; });
++                if (static_cast<int>(coordinates.size()) != axisCount)
++                    atDefault = true;
+                 unsigned sharedCount = bigEndian(g, 6, 2);
+                 size_t shared = bigEndian(g, 8, 4);
+                 for (unsigned t = 0; t < sharedCount && !atDefault; ++t) {
+--- a/Source/WebCore/platform/graphics/skia/LDSCoreTextFallback.h
++++ b/Source/WebCore/platform/graphics/skia/LDSCoreTextFallback.h
+@@ -1457,4 +1457,240 @@
+     {0x100BB7, 0x100BB7, 18},
+ };
+ 
++// after the system font, through a composite entry of its cascade list (.AppleIndicFont ...):
++// the face at its named instance, as CoreText's composite gives it (LDS WebKit 0094)
++inline constexpr CoreTextFallbackRange kCoreTextCompositeRanges[] = {
++    {0x7F, 0x7F, 1},
++    {0x193, 0x193, 7},
++    {0x3D0, 0x3D1, 7},
++    {0x3D5, 0x3D5, 7},
++    {0x3DB, 0x3DB, 7},
++    {0x77A, 0x77B, 12},
++    {0x964, 0x965, 16},
++    {0x980, 0x9FD, 16},
++    {0xE01, 0xE5B, 28},
++    {0xFD6, 0xFD6, 7},
++    {0x1100, 0x1112, 1},
++    {0x115F, 0x1175, 1},
++    {0x119E, 0x119E, 1},
++    {0x11A2, 0x11C2, 1},
++    {0x20D2, 0x20D2, 1},
++    {0x20D8, 0x20D8, 1},
++    {0x20DF, 0x20DF, 1},
++    {0x210A, 0x210A, 7},
++    {0x210F, 0x210F, 7},
++    {0x2135, 0x2135, 7},
++    {0x2139, 0x2139, 31},
++    {0x2195, 0x2195, 1},
++    {0x21B0, 0x21B4, 1},
++    {0x21B6, 0x21B7, 1},
++    {0x21BC, 0x21BC, 1},
++    {0x21C0, 0x21C0, 1},
++    {0x21C4, 0x21C6, 7},
++    {0x21CB, 0x21CC, 7},
++    {0x21CD, 0x21CD, 1},
++    {0x21CF, 0x21CF, 1},
++    {0x21D0, 0x21D0, 7},
++    {0x21D1, 0x21D1, 1},
++    {0x21D2, 0x21D2, 7},
++    {0x21D3, 0x21D3, 1},
++    {0x21D4, 0x21D4, 7},
++    {0x21E0, 0x21E3, 1},
++    {0x21E6, 0x21E9, 7},
++    {0x21F0, 0x21F0, 1},
++    {0x21F5, 0x21F5, 7},
++    {0x2200, 0x220E, 31},
++    {0x2213, 0x2214, 31},
++    {0x2216, 0x22EE, 31},
++    {0x22F0, 0x22FF, 31},
++    {0x2306, 0x2307, 7},
++    {0x2312, 0x2312, 7},
++    {0x2314, 0x2314, 1},
++    {0x2322, 0x2323, 1},
++    {0x2329, 0x232A, 7},
++    {0x239B, 0x23AD, 7},
++    {0x23B0, 0x23B1, 7},
++    {0x23BE, 0x23CC, 7},
++    {0x2469, 0x2490, 7},
++    {0x249C, 0x24FE, 7},
++    {0x2504, 0x250B, 7},
++    {0x250D, 0x250E, 7},
++    {0x2511, 0x2512, 7},
++    {0x2515, 0x2516, 7},
++    {0x2519, 0x251A, 7},
++    {0x251C, 0x254B, 7},
++    {0x2550, 0x2550, 7},
++    {0x255E, 0x255E, 7},
++    {0x2561, 0x2561, 7},
++    {0x256A, 0x256A, 7},
++    {0x256D, 0x2573, 7},
++    {0x2581, 0x2587, 7},
++    {0x2589, 0x258F, 7},
++    {0x2591, 0x2592, 1},
++    {0x2594, 0x2595, 7},
++    {0x25A2, 0x25A2, 7},
++    {0x25A3, 0x25A9, 1},
++    {0x25AA, 0x25AB, 7},
++    {0x25AD, 0x25AD, 1},
++    {0x25B1, 0x25B1, 7},
++    {0x25B5, 0x25B9, 1},
++    {0x25BF, 0x25C3, 1},
++    {0x25C6, 0x25C7, 7},
++    {0x25C8, 0x25C8, 1},
++    {0x25C9, 0x25C9, 7},
++    {0x25CE, 0x25D3, 7},
++    {0x25E2, 0x25E5, 7},
++    {0x25EF, 0x25EF, 7},
++    {0x25FB, 0x25FC, 7},
++    {0x2600, 0x2603, 7},
++    {0x2609, 0x2609, 30},
++    {0x260E, 0x260E, 7},
++    {0x260F, 0x260F, 1},
++    {0x2610, 0x2610, 31},
++    {0x2616, 0x2617, 7},
++    {0x261C, 0x261F, 7},
++    {0x262F, 0x262F, 1},
++    {0x2640, 0x2640, 7},
++    {0x2642, 0x2642, 7},
++    {0x2668, 0x2669, 7},
++    {0x266B, 0x266C, 7},
++    {0x2672, 0x267D, 7},
++    {0x26AA, 0x26AB, 7},
++    {0x26BE, 0x26BE, 7},
++    {0x26CB, 0x26CB, 7},
++    {0x2702, 0x2702, 7},
++    {0x2716, 0x2716, 30},
++    {0x271A, 0x271A, 7},
++    {0x2720, 0x2720, 30},
++    {0x2723, 0x2723, 30},
++    {0x2731, 0x2731, 30},
++    {0x273D, 0x273D, 30},
++    {0x273F, 0x2740, 7},
++    {0x2741, 0x2741, 30},
++    {0x2747, 0x2747, 30},
++    {0x2756, 0x2756, 7},
++    {0x277F, 0x277F, 7},
++    {0x2793, 0x2794, 30},
++    {0x279B, 0x279C, 30},
++    {0x279E, 0x279E, 30},
++    {0x27A1, 0x27A1, 7},
++    {0x27B2, 0x27B2, 30},
++    {0x27B5, 0x27B5, 30},
++    {0x27C0, 0x27C4, 31},
++    {0x27C7, 0x27CA, 31},
++    {0x27D0, 0x27EB, 31},
++    {0x2939, 0x2939, 1},
++    {0x2962, 0x2965, 1},
++    {0x2980, 0x29F4, 31},
++    {0x29F6, 0x2A0F, 31},
++    {0x2A11, 0x2A11, 31},
++    {0x2A16, 0x2AFF, 31},
++    {0x2B05, 0x2B07, 7},
++    {0x2B1A, 0x2B1A, 7},
++    {0x2B25, 0x2B26, 7},
++    {0x2B29, 0x2B29, 7},
++    {0x2B60, 0x2B83, 7},
++    {0x2B95, 0x2B95, 7},
++    {0x2E40, 0x2E40, 7},
++    {0x3004, 0x3007, 7},
++    {0x3012, 0x3013, 7},
++    {0x3018, 0x3019, 7},
++    {0x301F, 0x3020, 7},
++    {0x3030, 0x3030, 7},
++    {0x3033, 0x3036, 7},
++    {0x303B, 0x303D, 7},
++    {0x3041, 0x30FF, 7},
++    {0x3131, 0x318E, 1},
++    {0x3190, 0x319F, 7},
++    {0x31F0, 0x31FF, 7},
++    {0x3200, 0x321C, 1},
++    {0x3251, 0x325F, 7},
++    {0x3260, 0x327F, 1},
++    {0x3297, 0x3297, 7},
++    {0x3299, 0x3299, 7},
++    {0x32B1, 0x32BF, 7},
++    {0x32D0, 0x32FE, 7},
++    {0x3300, 0x332B, 7},
++    {0x332D, 0x3357, 7},
++    {0x3371, 0x3371, 7},
++    {0x337B, 0x337F, 7},
++    {0x3380, 0x3384, 1},
++    {0x3385, 0x3389, 7},
++    {0x338A, 0x338C, 1},
++    {0x338D, 0x3390, 7},
++    {0x3391, 0x3395, 1},
++    {0x3396, 0x3398, 7},
++    {0x3399, 0x339A, 1},
++    {0x339B, 0x33A6, 7},
++    {0x33A7, 0x33AF, 1},
++    {0x33B0, 0x33B3, 7},
++    {0x33B4, 0x33C1, 1},
++    {0x33C2, 0x33C2, 7},
++    {0x33C3, 0x33C3, 1},
++    {0x33C4, 0x33C4, 7},
++    {0x33C5, 0x33C7, 1},
++    {0x33C8, 0x33C8, 7},
++    {0x33C9, 0x33CA, 1},
++    {0x33CB, 0x33CD, 7},
++    {0x33CF, 0x33D0, 1},
++    {0x33D3, 0x33D3, 1},
++    {0x33D4, 0x33D4, 7},
++    {0x33D6, 0x33D6, 1},
++    {0x33D7, 0x33D8, 7},
++    {0x33DA, 0x33DA, 7},
++    {0x33DB, 0x33DD, 1},
++    {0xA7B5, 0xA7B5, 7},
++    {0xAB53, 0xAB53, 7},
++    {0xAC00, 0xD7A3, 1},
++    {0xF805, 0xF80C, 1},
++    {0xF83D, 0xF85F, 1},
++    {0xF862, 0xF862, 7},
++    {0xF863, 0xF879, 1},
++    {0xF87A, 0xF87A, 7},
++    {0xF87B, 0xF87E, 1},
++    {0xF87F, 0xF87F, 7},
++    {0xFA6B, 0xFA6D, 7},
++    {0xFDF4, 0xFDF4, 12},
++    {0xFDFB, 0xFDFB, 12},
++    {0xFDFD, 0xFDFD, 12},
++    {0xFE45, 0xFE46, 7},
++    {0xFE59, 0xFE5A, 30},
++    {0xFF40, 0xFF40, 7},
++    {0xFF5C, 0xFF5C, 7},
++    {0xFF5F, 0xFF60, 7},
++    {0xFF66, 0xFF9F, 7},
++    {0xFFE0, 0xFFE4, 7},
++    {0xFFE6, 0xFFE6, 30},
++    {0xFFE8, 0xFFE8, 7},
++    {0x1F100, 0x1F100, 7},
++    {0x1F110, 0x1F129, 7},
++    {0x1F202, 0x1F202, 7},
++    {0x1F237, 0x1F237, 7},
++    {0x1F310, 0x1F310, 31},
++    {0x1F3A4, 0x1F3A4, 31},
++    {0x2053F, 0x2053F, 7},
++    {0x207C8, 0x207C8, 7},
++    {0x20984, 0x20984, 7},
++    {0x237F1, 0x237F1, 7},
++    {0x25AD7, 0x25AD7, 7},
++    {0x26222, 0x26222, 7},
++    {0x2A9E6, 0x2A9E6, 7},
++    {0x2B746, 0x2B746, 7},
++    {0x2B751, 0x2B753, 7},
++    {0x2B75A, 0x2B75A, 7},
++    {0x2B75C, 0x2B75C, 7},
++    {0x2B765, 0x2B777, 7},
++    {0x2B77C, 0x2B794, 7},
++    {0x2B7AC, 0x2B7AC, 7},
++    {0x2B7AF, 0x2B7AF, 7},
++    {0x2B7BD, 0x2B7BD, 7},
++    {0x2B7C9, 0x2B7C9, 7},
++    {0x2B7CF, 0x2B7D8, 7},
++    {0x2B7F0, 0x2B7F0, 7},
++    {0x2B80D, 0x2B81A, 7},
++    {0x2D544, 0x2D544, 7},
++    {0x2E278, 0x2E278, 7},
++    {0x2E569, 0x2E6EA, 7},
++};
++
+ }  // namespace WebCore::LDSCoreText
+--- a/Source/WebCore/platform/graphics/skia/SkiaHarfBuzzFont.cpp
++++ b/Source/WebCore/platform/graphics/skia/SkiaHarfBuzzFont.cpp
+@@ -136,6 +136,15 @@
+         Vector<SkFontArguments::VariationPosition::Coordinate> axisValues(axisCount);
+         if (typeface.getVariationDesignPosition(axisValues.mutableSpan()) > 0)
+             hb_font_set_variations(hbFont.get(), reinterpret_cast<hb_variation_t*>(axisValues.mutableSpan().data()), axisValues.size());
++        // LDS (0094): the instance at CoreText's normalized coordinates (HarfBuzz rounds its own float quotient to
++        // F2DOT14): the outlines boxed (Skia's 'g' at CSS 900) and the variations shaping applies are CoreText's
++        if (LDSCoreText::enabled()) {
++            Vector<int> coordinates;
++            for (double coordinate : LDSCoreText::instanceCoordinates(typeface))
++                coordinates.append(static_cast<int>(std::lround(coordinate * 16384)));
++            if (!coordinates.isEmpty())
++                hb_font_set_var_coords_normalized(hbFont.get(), coordinates.span().data(), coordinates.size());
++        }
+     }
+ 
+     // Create a subfont with custom functions so that the missing ones are taken from the parent.

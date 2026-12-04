@@ -1,0 +1,90 @@
+Windows: rice io 0.4.3 windows
+diff --git a/src/capi.rs b/src/capi.rs
+index fcb1c10..492dbc8 100644
+--- a/src/capi.rs
++++ b/src/capi.rs
+@@ -17,7 +17,16 @@ use core::ffi::c_void;
+ use libc;
+ use std::collections::HashMap;
+ use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
++#[cfg(unix)]
+ use std::os::fd::{AsFd, AsRawFd};
++#[cfg(windows)]
++use std::os::windows::io::AsRawSocket;
++
++// Local Device Studio (native/webkit/win): Winsock's setsockopt (std links ws2_32), for the socket buffer sizes
++#[cfg(windows)]
++unsafe extern "system" {
++    fn setsockopt(s: usize, level: i32, optname: i32, optval: *const u8, optlen: i32) -> i32;
++}
+ use std::sync::{Arc, Mutex, Once, OnceLock};
+ use std::{panic, thread};
+ 
+@@ -427,6 +436,31 @@ pub struct RiceSockets {
+ }
+ 
+ impl RiceSockets {
++    #[cfg(windows)]
++    fn set_buffer_sizes_on_socket(&self, socket: usize, send_buf_size: u32, recv_buf_size: u32) {
++        const SOL_SOCKET: i32 = 0xffff;
++        const SO_SNDBUF: i32 = 0x1001;
++        const SO_RCVBUF: i32 = 0x1002;
++        unsafe {
++            setsockopt(socket, SOL_SOCKET, SO_SNDBUF, &send_buf_size as *const _ as *const u8, 4);
++            setsockopt(socket, SOL_SOCKET, SO_RCVBUF, &recv_buf_size as *const _ as *const u8, 4);
++        }
++    }
++
++    #[cfg(windows)]
++    fn set_buffer_sizes(&self, send_buf_size: u32, recv_buf_size: u32) {
++        let inner = self.inner.lock().unwrap();
++        for udp in inner.udp_sockets.values() {
++            let socket = udp.inner.socket.get_ref().as_raw_socket() as usize;
++            self.set_buffer_sizes_on_socket(socket, send_buf_size, recv_buf_size);
++        }
++        for tcp in inner.tcp_sockets.values() {
++            let socket = tcp.inner.socket.get_ref().as_raw_socket() as usize;
++            self.set_buffer_sizes_on_socket(socket, send_buf_size, recv_buf_size);
++        }
++    }
++
++    #[cfg(unix)]
+     fn set_buffer_sizes_on_socket(&self, fd: i32, send_buf_size: u32, recv_buf_size: u32) {
+         unsafe {
+             libc::setsockopt(
+@@ -446,6 +480,7 @@ impl RiceSockets {
+         }
+     }
+ 
++    #[cfg(unix)]
+     fn set_buffer_sizes(&self, send_buf_size: u32, recv_buf_size: u32) {
+         let inner = self.inner.lock().unwrap();
+         for udp in inner.udp_sockets.values() {
+@@ -517,6 +552,19 @@ impl RiceSockets {
+         }
+     }
+ 
++    #[cfg(windows)]
++    fn set_tos(&self, tos: i32) {
++        let inner = self.inner.lock().unwrap();
++        let sockets = inner.udp_sockets.values().map(|udp| udp.inner.socket.get_ref().as_raw_socket())
++            .chain(inner.tcp_sockets.values().map(|tcp| tcp.inner.socket.get_ref().as_raw_socket()));
++        for socket in sockets {
++            unsafe {
++                setsockopt(socket as usize, 0, 3, &tos as *const _ as *const u8, 4);
++                setsockopt(socket as usize, 41, 39, &tos as *const _ as *const u8, 4);
++            }
++        }
++    }
++
+     #[cfg(not(windows))]
+     fn set_tos_on_socket(&self, fd: i32, tos: i32) {
+         unsafe {
+@@ -660,7 +708,6 @@ pub unsafe extern "C" fn rice_sockets_set_notify(
+ /// Set the Type-Of-Service (TOS) field on the `RiceSockets`.
+ ///
+ /// This function is multi-threading safe.
+-#[cfg(not(windows))]
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn rice_sockets_set_tos(sockets: *const RiceSockets, tos: i32) {
+     unsafe {

@@ -1,0 +1,71 @@
+Subject: [PATCH] LDS: storage languages
+
+--- a/Source/WebKit/NetworkProcess/soup/NetworkProcessSoup.cpp
++++ b/Source/WebKit/NetworkProcess/soup/NetworkProcessSoup.cpp
+@@ -52,6 +52,21 @@
+ 
+ static CString buildAcceptLanguages(const Vector<String>& languages)
+ {
++    // LDS device-lab: the captured device's Accept-Language header as its browser writes it (Safari: each preferred
++    // language followed by its base language, q-values 0.9, 0.8, ...), from LDS_ACCEPT_LANGUAGE (visible ASCII and
++    // spaces; otherwise stock). navigator.language and Intl keep the preferred languages.
++    static const CString ldsAcceptLanguage = [] {
++        const char* value = getenv("LDS_ACCEPT_LANGUAGE");
++        if (!value || !*value)
++            return CString();
++        auto header = StringView::fromLatin1(value);
++        if (header.find([](char16_t c) { return c < 0x20 || c > 0x7e; }) != notFound)
++            return CString();
++        return header.utf8();
++    }();
++    if (!ldsAcceptLanguage.isNull())
++        return ldsAcceptLanguage;
++
+     size_t languagesCount = languages.size();
+ 
+     // Ignore "C" locale.
+--- a/Source/WebKit/NetworkProcess/storage/NetworkStorageManager.cpp
++++ b/Source/WebKit/NetworkProcess/storage/NetworkStorageManager.cpp
+@@ -73,6 +73,7 @@
+ #include <wtf/TZoneMallocInlines.h>
+ #include <wtf/text/Base64.h>
+ #include <wtf/text/MakeString.h>
++#include <wtf/text/StringToIntegerConversion.h>
+ 
+ #define MESSAGE_CHECK(assertion, connection) MESSAGE_CHECK_BASE(assertion, connection)
+ #define MESSAGE_CHECK_COMPLETION(assertion, connection, completion) MESSAGE_CHECK_COMPLETION_BASE(assertion, connection, completion)
+@@ -749,6 +750,21 @@
+         RELEASE_LOG_ERROR(Storage, "%p - NetworkStorageManager::donePrepareForTimeBasedEviction sessionID=%" PRIu64 " failed to write eviction timestamp file", this, m_sessionID.toUInt64());
+ }
+ 
++// LDS device-lab: the captured device's StorageManager quota, from LDS_STORAGE_QUOTA_BYTES (a positive integer; otherwise
++// stock): each first-party origin's quota and what navigator.storage.estimate() reports, third parties the stock share
++// of it; no quota increase is asked for.
++static std::optional<uint64_t> ldsStorageQuota()
++{
++    static const std::optional<uint64_t> quota = []() -> std::optional<uint64_t> {
++        const char* value = getenv("LDS_STORAGE_QUOTA_BYTES");
++        auto bytes = value ? parseInteger<uint64_t>(StringView::fromLatin1(value)) : std::nullopt;
++        if (!bytes || !*bytes)
++            return std::nullopt;
++        return bytes;
++    }();
++    return quota;
++}
++
+ OriginQuotaManager::Parameters NetworkStorageManager::originQuotaManagerParameters(const WebCore::ClientOrigin& origin)
+ {
+     OriginQuotaManager::IncreaseQuotaFunction increaseQuotaFunction = [sessionID = m_sessionID, origin, connection = m_parentConnection] (auto identifier, auto currentQuota, auto currentUsage, auto requestedIncrease) mutable {
+@@ -758,7 +774,11 @@
+     // Use double for multiplication to preserve precision.
+     double quota = m_defaultOriginQuota;
+     double standardReportedQuota = m_standardVolumeCapacity ? *m_standardVolumeCapacity : 0.0;
+-    if (m_originQuotaRatio && m_originQuotaRatioEnabled) {
++    if (auto ldsQuota = ldsStorageQuota()) {
++        quota = *ldsQuota;
++        standardReportedQuota = 0;
++        increaseQuotaFunction = { };
++    } else if (m_originQuotaRatio && m_originQuotaRatioEnabled) {
+         std::optional<uint64_t> volumeCapacity;
+         if (m_volumeCapacityOverride)
+             volumeCapacity = m_volumeCapacityOverride;

@@ -1,0 +1,129 @@
+LDS-Features: proxy_locked ipv4_only
+--- a/components/proxy_config/pref_proxy_config_tracker_impl.cc
++++ b/components/proxy_config/pref_proxy_config_tracker_impl.cc
+@@ -9,6 +9,7 @@
+ #include <memory>
+ #include <utility>
+ 
++#include "base/command_line.h"
+ #include "base/functional/bind.h"
+ #include "base/location.h"
+ #include "base/logging.h"
+@@ -621,6 +622,22 @@
+     policy::PolicyService* policy_service) {
+   // Clear the configuration and source.
+   *config = net::ProxyConfigWithAnnotation();
++
++  // Local Device Studio: --lds-proxy-locked (feature proxy_locked) keeps the proxy of the stock
++  // command-line switches (chrome_command_line_pref_store.cc), so neither policy, an extension
++  // nor the system settings can send traffic around it; without --proxy-server it is direct.
++  const base::CommandLine* cl = base::CommandLine::ForCurrentProcess();
++  if (cl->HasSwitch("lds-proxy-locked")) {
++    PrefConfigToNetConfig(
++        ProxyConfigDictionary(cl->HasSwitch("proxy-server")
++                                  ? ProxyConfigDictionary::CreateFixedServers(
++                                        cl->GetSwitchValueASCII("proxy-server"),
++                                        cl->GetSwitchValueASCII("proxy-bypass-list"))
++                                  : ProxyConfigDictionary::CreateDirect()),
++        config);
++    return ProxyPrefs::CONFIG_OTHER_PRECEDE;
++  }
++
+   const PrefService::Preference* pref =
+       pref_service->FindPreference(proxy_config::prefs::kProxy);
+   DCHECK(pref);
+--- /dev/null
++++ b/net/base/lds_ipv4_only.h
+@@ -0,0 +1,21 @@
++// Local Device Studio (see native/chromium in LDS): --lds-ipv4-only (feature ipv4_only) makes the
++// network stack IPv4-only, as on a host without IPv6: the resolver asks for no AAAA record
++// (host_resolver_manager.cc) and no TCP or UDP socket, WebRTC's included, opens for IPv6
++// (tcp_socket_posix.cc, udp_socket_posix.cc). Without it: stock.
++
++#ifndef NET_BASE_LDS_IPV4_ONLY_H_
++#define NET_BASE_LDS_IPV4_ONLY_H_
++
++#include "base/command_line.h"
++
++namespace net {
++
++inline bool LdsIpv4Only() {
++  static const bool on = base::CommandLine::InitializedForCurrentProcess() &&
++                         base::CommandLine::ForCurrentProcess()->HasSwitch("lds-ipv4-only");
++  return on;
++}
++
++}  // namespace net
++
++#endif  // NET_BASE_LDS_IPV4_ONLY_H_
+--- a/net/dns/host_resolver_manager.cc
++++ b/net/dns/host_resolver_manager.cc
+@@ -67,6 +67,7 @@
+ #include "net/base/completion_once_callback.h"
+ #include "net/base/ech_mode.h"
+ #include "net/base/features.h"
++#include "net/base/lds_ipv4_only.h"  // Local Device Studio
+ #include "net/base/host_port_pair.h"
+ #include "net/base/ip_address.h"
+ #include "net/base/ip_endpoint.h"
+@@ -832,11 +833,13 @@
+   // resolution based on a probe. Prior logic ensures that this is an automatic
+   // query, so the code requesting the resolution should be amenable to
+   // receiving an IPv6 resolution.
+-  if (!use_local_ipv6 && !is_ip && !last_ipv6_probe_result_ &&
+-      !ipv6_reachability_override_ &&
+-      // TODO(crbug.com/519138300): Until we support non-default network
+-      // IPv6 connectivity checks, always assume IPv6 connectivity.
+-      out_job_key.GetTargetNetwork() == handles::kInvalidNetworkHandle) {
++  // Local Device Studio: never with --lds-ipv4-only (net/base/lds_ipv4_only.h).
++  if (LdsIpv4Only() ||
++      (!use_local_ipv6 && !is_ip && !last_ipv6_probe_result_ &&
++       !ipv6_reachability_override_ &&
++       // TODO(crbug.com/519138300): Until we support non-default network
++       // IPv6 connectivity checks, always assume IPv6 connectivity.
++       out_job_key.GetTargetNetwork() == handles::kInvalidNetworkHandle)) {
+     out_job_key.flags |= HOST_RESOLVER_DEFAULT_FAMILY_SET_DUE_TO_NO_IPV6;
+     effective_types.Remove(DnsQueryType::AAAA);
+   }
+--- a/net/socket/tcp_socket_posix.cc
++++ b/net/socket/tcp_socket_posix.cc
+@@ -29,6 +29,7 @@
+ #include "net/base/features.h"
+ #include "net/base/io_buffer.h"
+ #include "net/base/ip_endpoint.h"
++#include "net/base/lds_ipv4_only.h"  // Local Device Studio
+ #include "net/base/net_errors.h"
+ #include "net/base/network_activity_monitor.h"
+ #include "net/base/network_change_notifier.h"
+@@ -190,6 +191,10 @@
+ 
+ int TCPSocketPosix::Open(AddressFamily family) {
+   DCHECK(!socket_);
++  // Local Device Studio: no IPv6 with --lds-ipv4-only (net/base/lds_ipv4_only.h).
++  if (family == ADDRESS_FAMILY_IPV6 && LdsIpv4Only()) {
++    return ERR_ADDRESS_UNREACHABLE;
++  }
+   socket_ = std::make_unique<SocketPosix>();
+   int rv = socket_->Open(ConvertAddressFamily(family));
+   if (rv != OK)
+--- a/net/socket/udp_socket_posix.cc
++++ b/net/socket/udp_socket_posix.cc
+@@ -44,6 +44,7 @@
+ #include "net/base/ip_address.h"
+ #include "net/base/ip_address_util.h"
+ #include "net/base/ip_endpoint.h"
++#include "net/base/lds_ipv4_only.h"  // Local Device Studio
+ #include "net/base/net_errors.h"
+ #include "net/base/network_activity_monitor.h"
+ #include "net/base/network_interfaces.h"
+@@ -243,6 +244,10 @@
+ int UDPSocketPosix::Open(AddressFamily address_family) {
+   DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
+   DCHECK_EQ(socket_, kInvalidSocket);
++  // Local Device Studio: no IPv6 with --lds-ipv4-only (net/base/lds_ipv4_only.h).
++  if (address_family == ADDRESS_FAMILY_IPV6 && LdsIpv4Only()) {
++    return ERR_ADDRESS_UNREACHABLE;
++  }
+ 
+   auto owned_socket_count = TryAcquireGlobalUDPSocketCount();
+   if (owned_socket_count.empty())

@@ -1,0 +1,389 @@
+Subject: [PATCH] LDS: webgpu gpu process
+
+LDS-Features: webgpu_gpu_process
+--- a/Source/WebCore/Modules/WebGPU/InternalAPI/WebGPUCompositorIntegration.h
++++ b/Source/WebCore/Modules/WebGPU/InternalAPI/WebGPUCompositorIntegration.h
+@@ -61,6 +61,12 @@
+     virtual Vector<MachSendRight> recreateRenderBuffers(int width, int height, WebCore::DestinationColorSpace&&, WebCore::AlphaPremultiplication, WebCore::WebGPU::TextureFormat, unsigned bufferCount, Device&) = 0;
+ #endif
+ 
++#if USE(DAWN)
++    // LDS (0070): the canvas's size and opacity for the presentation context's own textures (0068), here or, through
++    // WebKit's RemoteCompositorIntegrationProxy, in the GPU process
++    virtual void configureRenderBuffers(int width, int height, bool opaque) = 0;
++#endif
++
+     virtual void prepareForDisplay(uint32_t frameIndex, CompletionHandler<void()>&&) = 0;
+     virtual void withDisplayBufferAsNativeImage(uint32_t bufferIndex, Function<void(WebCore::NativeImage*)>) = 0;
+     virtual void paintCompositedResultsToCanvas(WebCore::ImageBuffer&, uint32_t bufferIndex) = 0;
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUCompositorIntegrationImpl.h
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUCompositorIntegrationImpl.h
+@@ -85,7 +85,7 @@
+ #endif
+ #if USE(DAWN)
+     // LDS (0068): the canvas's size and alpha mode, which Cocoa gives with its IOSurfaces (recreateRenderBuffers)
+-    void configureRenderBuffers(int width, int height, bool opaque);
++    void configureRenderBuffers(int width, int height, bool opaque) final;
+ #endif
+ 
+     void withDisplayBufferAsNativeImage(uint32_t bufferIndex, Function<void(WebCore::NativeImage*)>) final;
+--- a/Source/WebCore/html/canvas/GPUCanvasContext.cpp
++++ b/Source/WebCore/html/canvas/GPUCanvasContext.cpp
+@@ -42,7 +42,7 @@
+ #include "ImageBuffer.h"
+ #include "OffscreenCanvas.h"
+ #include "ScriptExecutionContext.h"
+-#include "WebGPUCompositorIntegrationImpl.h"
++#include "WebGPUCompositorIntegration.h"
+ #endif
+ 
+ namespace WebCore {
+@@ -175,8 +175,8 @@
+         if (configuration.format != GPUTextureFormat::Bgra8unorm && configuration.format != GPUTextureFormat::Rgba8unorm && configuration.format != GPUTextureFormat::Rgba16float)
+             return Exception { ExceptionCode::TypeError, "GPUCanvasContext.configure: Unsupported context format."_s };
+         configuration.toneMapping.mode = GPUCanvasToneMappingMode::Standard; // no HDR here (Safari's without its HDR setting)
+-        auto& compositorIntegration = downcast<WebGPU::CompositorIntegrationImpl>(m_compositorIntegration->backing());
+-        compositorIntegration.configureRenderBuffers(m_width, m_height, configuration.alphaMode == GPUCanvasAlphaMode::Opaque);
++        // here or in the GPU process (0070: WebKit's RemoteCompositorIntegrationProxy)
++        m_compositorIntegration->backing().configureRenderBuffers(m_width, m_height, configuration.alphaMode == GPUCanvasAlphaMode::Opaque);
+         if (!m_presentationContext->configure(configuration, m_width, m_height, !dueToReshape))
+             return Exception { ExceptionCode::InvalidStateError, "GPUCanvasContext.configure: Unable to configure."_s };
+         m_configuration = WTF::move(configuration);
+--- a/Source/WebKit/WebProcess/GPU/graphics/WebGPU/RemoteCompositorIntegrationProxy.h
++++ b/Source/WebKit/WebProcess/GPU/graphics/WebGPU/RemoteCompositorIntegrationProxy.h
+@@ -95,6 +95,9 @@
+ #if PLATFORM(COCOA)
+     Vector<MachSendRight> recreateRenderBuffers(int width, int height, WebCore::DestinationColorSpace&&, WebCore::AlphaPremultiplication, WebCore::WebGPU::TextureFormat, unsigned bufferCount, WebCore::WebGPU::Device&) override;
+ #endif
++#if USE(DAWN)
++    void configureRenderBuffers(int width, int height, bool opaque) final;
++#endif
+ 
+     void prepareForDisplay(uint32_t frameIndex, CompletionHandler<void()>&&) override;
+     void updateContentsHeadroom(float) override;
+--- a/Source/WebKit/WebProcess/GPU/graphics/WebGPU/RemoteCompositorIntegrationProxy.cpp
++++ b/Source/WebKit/WebProcess/GPU/graphics/WebGPU/RemoteCompositorIntegrationProxy.cpp
+@@ -35,6 +35,10 @@
+ #include <WebCore/ImageBuffer.h>
+ #include <WebCore/WebGPUTextureFormat.h>
+ #include <wtf/TZoneMallocInlines.h>
++#if USE(DAWN)
++#include <WebCore/PixelBuffer.h>
++#include <WebCore/SharedMemory.h>
++#endif
+ 
+ namespace WebKit::WebGPU {
+ 
+@@ -75,8 +79,35 @@
+     completionHandler();
+ }
+ 
++#if USE(DAWN)
++void RemoteCompositorIntegrationProxy::configureRenderBuffers(int width, int height, bool opaque)
++{
++    auto sendResult = send(Messages::RemoteCompositorIntegration::ConfigureRenderBuffers(width, height, opaque));
++    UNUSED_VARIABLE(sendResult);
++}
++#endif
++
+ void RemoteCompositorIntegrationProxy::paintCompositedResultsToCanvas(WebCore::ImageBuffer& buffer, uint32_t bufferIndex)
+ {
++#if USE(DAWN)
++    // LDS (0070): a canvas buffer of this process (GTK and WPE paint canvases here) takes the GPU process's read back
++    // frame, its premultiplied BGRA bytes as they are (the in-process path's copy); a buffer in the GPU process (the
++    // ports whose canvases render there) is painted there, as on Cocoa
++    if (!buffer.isRemoteImageBufferProxy()) {
++        auto size = buffer.backendSize();
++        auto sendResult = sendSync(Messages::RemoteCompositorIntegration::ReadCompositedResults(bufferIndex, size));
++        if (!sendResult.succeeded())
++            return;
++        auto [handle] = sendResult.takeReply();
++        RefPtr memory = handle ? WebCore::SharedMemory::map(WTF::move(*handle), WebCore::SharedMemory::Protection::ReadOnly) : nullptr;
++        if (!memory)
++            return;
++        WebCore::PixelBufferFormat format { WebCore::AlphaPremultiplication::Premultiplied, WebCore::PixelFormat::BGRA8, WebCore::DestinationColorSpace::SRGB() };
++        if (auto pixels = WebCore::PixelBufferSourceView::create(format, size, memory->span()))
++            buffer.putPixelBuffer(*pixels, { { }, size }, { }, WebCore::AlphaPremultiplication::Premultiplied);
++        return;
++    }
++#endif
+     buffer.flushDrawingContext();
+     auto sendResult = sendSync(Messages::RemoteCompositorIntegration::PaintCompositedResultsToCanvas(buffer.renderingResourceIdentifier(), bufferIndex));
+     UNUSED_VARIABLE(sendResult);
+--- a/Source/WebKit/GPUProcess/graphics/WebGPU/RemoteCompositorIntegration.h
++++ b/Source/WebKit/GPUProcess/graphics/WebGPU/RemoteCompositorIntegration.h
+@@ -33,6 +33,10 @@
+ #include <WebCore/AlphaPremultiplication.h>
+ #include <WebCore/RenderingResourceIdentifier.h>
+ #include <WebCore/WebGPUIntegralTypes.h>
++#if USE(DAWN)
++#include <WebCore/IntSize.h>
++#include <WebCore/SharedMemory.h>
++#endif
+ #include <wtf/Ref.h>
+ #include <wtf/TZoneMalloc.h>
+ #include <wtf/WeakRef.h>
+@@ -99,6 +103,10 @@
+     void recreateRenderBuffers(int width, int height, WebCore::DestinationColorSpace&&, WebCore::AlphaPremultiplication, WebCore::WebGPU::TextureFormat, unsigned bufferCount, WebKit::WebGPUIdentifier deviceIdentifier, CompletionHandler<void(Vector<MachSendRight>&&)>&&);
+ #endif
+ 
++#if USE(DAWN)
++    void configureRenderBuffers(int width, int height, bool opaque);
++    void readCompositedResults(uint32_t bufferIndex, WebCore::IntSize, CompletionHandler<void(std::optional<WebCore::SharedMemory::Handle>&&)>&&);
++#endif
+     void prepareForDisplay(uint32_t frameIndex, CompletionHandler<void(bool)>&&);
+     void updateContentsHeadroom(float);
+ 
+--- a/Source/WebKit/GPUProcess/graphics/WebGPU/RemoteCompositorIntegration.cpp
++++ b/Source/WebKit/GPUProcess/graphics/WebGPU/RemoteCompositorIntegration.cpp
+@@ -36,6 +36,10 @@
+ #include "WebGPUObjectHeap.h"
+ #include <WebCore/WebGPUCompositorIntegration.h>
+ #include <WebCore/WebGPUDevice.h>
++#if USE(DAWN)
++#include <WebCore/ImageBuffer.h>
++#include <WebCore/PixelBuffer.h>
++#endif
+ #include <wtf/TZoneMallocInlines.h>
+ 
+ #define MESSAGE_CHECK_COMPLETION(assertion, completion) MESSAGE_CHECK_COMPLETION_BASE(assertion, m_streamConnection, completion)
+@@ -86,6 +90,33 @@
+ }
+ #endif
+ 
++#if USE(DAWN)
++void RemoteCompositorIntegration::configureRenderBuffers(int width, int height, bool opaque)
++{
++    protect(m_backing)->configureRenderBuffers(width, height, opaque);
++}
++
++// LDS (0070): the presented frame for a canvas buffer of the web process (GTK, WPE): read back here into a buffer of
++// the canvas's size and format (0068's copy, as the in-process path paints the canvas's own buffer), its premultiplied
++// BGRA bytes handed over as they are
++void RemoteCompositorIntegration::readCompositedResults(uint32_t bufferIndex, WebCore::IntSize size, CompletionHandler<void(std::optional<WebCore::SharedMemory::Handle>&&)>&& completionHandler)
++{
++    constexpr int maxSide = 16384; // the canvas's largest texture (configureRenderBuffers)
++    MESSAGE_CHECK_COMPLETION(size.width() > 0 && size.height() > 0 && size.width() <= maxSide && size.height() <= maxSide, completionHandler(std::nullopt));
++    RefPtr buffer = WebCore::ImageBuffer::create(WebCore::FloatSize(size), WebCore::RenderingMode::Unaccelerated, WebCore::RenderingPurpose::Canvas, 1, WebCore::DestinationColorSpace::SRGB(), WebCore::PixelFormat::BGRA8);
++    if (!buffer)
++        return completionHandler(std::nullopt);
++    protect(m_backing)->paintCompositedResultsToCanvas(*buffer, bufferIndex);
++    WebCore::PixelBufferFormat format { WebCore::AlphaPremultiplication::Premultiplied, WebCore::PixelFormat::BGRA8, WebCore::DestinationColorSpace::SRGB() };
++    RefPtr pixels = buffer->getPixelBuffer(format, { { }, size });
++    RefPtr memory = pixels ? WebCore::SharedMemory::allocate(pixels->bytes().size()) : nullptr;
++    if (!memory)
++        return completionHandler(std::nullopt);
++    memcpySpan(memory->mutableSpan(), pixels->bytes());
++    completionHandler(memory->createHandle(WebCore::SharedMemory::Protection::ReadOnly));
++}
++#endif
++
+ void RemoteCompositorIntegration::prepareForDisplay(uint32_t frameIndex, CompletionHandler<void(bool)>&& completionHandler)
+ {
+     protect(m_backing)->prepareForDisplay(frameIndex, [completionHandler = WTF::move(completionHandler)]() mutable {
+--- a/Source/WebKit/GPUProcess/graphics/WebGPU/RemoteCompositorIntegration.messages.in
++++ b/Source/WebKit/GPUProcess/graphics/WebGPU/RemoteCompositorIntegration.messages.in
+@@ -32,6 +32,10 @@
+ #if PLATFORM(COCOA)
+     void RecreateRenderBuffers(int width, int height, WebCore::DestinationColorSpace destinationColorSpace, enum:uint8_t WebCore::AlphaPremultiplication alphaMode, WebCore::WebGPU::TextureFormat textureFormat, unsigned bufferCount, WebKit::WebGPUIdentifier deviceIdentifier) -> (Vector<MachSendRight> renderBuffers) Synchronous NotStreamEncodableReply
+ #endif
++#if USE(DAWN)
++    void ConfigureRenderBuffers(int width, int height, bool opaque)
++    void ReadCompositedResults(uint32_t bufferIndex, WebCore::IntSize size) -> (std::optional<WebCore::SharedMemory::Handle> pixels) Synchronous NotStreamEncodableReply
++#endif
+     void PrepareForDisplay(uint32_t frameIndex) -> (bool dummy) Synchronous NotStreamEncodableReply // Because CanvasRenderingContext::prepareForDisplay() requires the layer contents synchronously, this needs to be Synchronous.
+     void PaintCompositedResultsToCanvas(WebCore::RenderingResourceIdentifier imageBuffer, uint32_t bufferIndex) -> () Synchronous
+     void Destruct()
+--- a/Source/WebKit/WebProcess/WebCoreSupport/WebChromeClient.cpp
++++ b/Source/WebKit/WebProcess/WebCoreSupport/WebChromeClient.cpp
+@@ -1239,13 +1239,8 @@
+ #if HAVE(WEBGPU_IMPLEMENTATION)
+ RefPtr<WebCore::WebGPU::GPU> WebChromeClient::createGPUForWebGPU() const
+ {
+-#if USE(DAWN)
+-    // LDS (0069): WebGPU on Dawn runs in the web process (its CPU adapter, its callbacks on the main run loop); the
+-    // GPU process's RemoteGPU would need the canvas's frames shared with this process
+-    return WebCore::WebGPU::create([](WebCore::WebGPU::WorkItem&& workItem) {
+-        callOnMainRunLoop(WTF::move(workItem));
+-    }, nullptr);
+-#elif ENABLE(GPU_PROCESS)
++#if ENABLE(GPU_PROCESS)
++    // LDS (0070): WebGPU on Dawn in the GPU process, as Safari's: Dawn, Tint and SwiftShader never in this process
+     RefPtr page = m_page.get();
+     if (!page)
+         return nullptr;
+--- a/Source/WebKit/WebProcess/WebCoreSupport/WebWorkerClient.cpp
++++ b/Source/WebKit/WebProcess/WebCoreSupport/WebWorkerClient.cpp
+@@ -140,9 +140,7 @@
+     if (!dispatcher)
+         return nullptr;
+     assertIsCurrent(*dispatcher);
+-#if USE(DAWN)
+-    return WebWorkerClient::createGPUForWebGPU(); // LDS (0069): in this process, as the page's (WebChromeClient)
+-#endif
++    // LDS (0070): a worker's WebGPU on Dawn in the GPU process too, as the page's (WebChromeClient)
+     return RemoteGPUProxy::create(WebGPU::DowncastConvertToBackingContext::create(), ModelDowncastConvertToBackingContext::create(), protect(ensureRenderingBackend()), *dispatcher);
+ }
+ #endif
+--- a/Source/WebKit/UIProcess/GPU/GPUProcessProxy.cpp
++++ b/Source/WebKit/UIProcess/GPU/GPUProcessProxy.cpp
+@@ -74,6 +74,10 @@
+ #include <wtf/cocoa/RuntimeApplicationChecksCocoa.h>
+ #endif
+ 
++#if ENABLE(BUBBLEWRAP_SANDBOX) && USE(DAWN)
++#include <wtf/text/CStringView.h>
++#endif
++
+ #if USE(GBM)
+ #include "DRMMainDevice.h"
+ #endif
+@@ -509,6 +513,14 @@
+ {
+     launchOptions.processType = ProcessLauncher::ProcessType::GPU;
+     AuxiliaryProcessProxy::getLaunchOptions(launchOptions);
++#if ENABLE(BUBBLEWRAP_SANDBOX) && USE(DAWN)
++    // LDS (0070): the GPU process runs WebGPU's Dawn, Tint and SwiftShader, so it is sandboxed as tightly as the
++    // launcher sandboxes any process but the web process: bubblewrap with its own mount, PID, IPC, UTS and network
++    // namespaces, read-only system and library directories, no devices but /dev's basics, the seccomp filter (stock
++    // GTK and WPE start it unsandboxed). As the web process's, WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS turns it off.
++    auto disable = CStringView::unsafeFromUTF8(getenv("WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS"));
++    launchOptions.extraInitializationData.set("enable-sandbox"_s, disable && disable != "0"_s ? "false"_s : "true"_s);
++#endif
+ }
+ 
+ void GPUProcessProxy::connectionWillOpen(IPC::Connection&)
+--- a/Source/WebKit/Scripts/webkit/opaque_ipc_types.tracking.in
++++ b/Source/WebKit/Scripts/webkit/opaque_ipc_types.tracking.in
+@@ -434,6 +434,7 @@
+ }
+ 
+ [UnsafeWrapper] std::optional<WebCore::SharedMemory::Handle> {
++    [NotSentFromWebContent] MessageParamReply RemoteCompositorIntegration.ReadCompositedResults pixels
+     [Legacy] MessageParamReply WebPage.DrawPagesForPrinting data
+     [Legacy] MessageParamReply WebPage.DrawPagesForPrintingDuringDOMPrintOperation data
+     [Legacy] MessageParamReply RemoteMediaResourceLoader.DataReceived remoteData
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUImpl.cpp
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUImpl.cpp
+@@ -72,7 +72,6 @@
+     UNUSED_PARAM(options); // one adapter, whatever the page prefers: Safari's Metal adapter has no fallback either
+     using Handler = Function<void(WGPURequestAdapterStatus, WGPUAdapter)>;
+     auto* handler = new Handler([convertToBackingContext, callback = WTF::move(callback)](WGPURequestAdapterStatus status, WGPUAdapter adapter) mutable {
+-        convertToBackingContext->dawnDidCall();
+         WGPUAdapterInfo info = WGPU_ADAPTER_INFO_INIT;
+         bool isCPU = status == WGPURequestAdapterStatus_Success && wgpuAdapterGetInfo(adapter, &info) == WGPUStatus_Success && info.adapterType == WGPUAdapterType_CPU;
+         if (status == WGPURequestAdapterStatus_Success)
+@@ -85,9 +84,11 @@
+         }
+         callback(AdapterImpl::create(adoptWebGPU(adapter), convertToBackingContext));
+     });
++    // LDS (0070): answered before this returns (Dawn finds its adapters synchronously), as Cocoa's WebGPU answers: the
++    // GPU process's RemoteGPU replies to the web process's synchronous RequestAdapter within the call
+     WGPURequestAdapterCallbackInfo callbackInfo {
+         .nextInChain = nullptr,
+-        .mode = WGPUCallbackMode_AllowProcessEvents,
++        .mode = WGPUCallbackMode_WaitAnyOnly,
+         .callback = [](WGPURequestAdapterStatus status, WGPUAdapter adapter, WGPUStringView, void* userdata, void*) {
+             std::unique_ptr<Handler> handler { static_cast<Handler*>(userdata) };
+             (*handler)(status, adapter);
+@@ -95,8 +96,7 @@
+         .userdata1 = handler,
+         .userdata2 = nullptr,
+     };
+-    convertToBackingContext->dawnWillCall();
+-    wgpuInstanceRequestAdapter(m_backing.get(), &backingOptions, callbackInfo);
++    convertToBackingContext->dawnWait(wgpuInstanceRequestAdapter(m_backing.get(), &backingOptions, callbackInfo));
+ }
+ 
+ // LDS (0068): the canvas's textures are the presentation context's own (no IOSurface), read back by the compositor
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUAdapterImpl.cpp
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUAdapterImpl.cpp
+@@ -462,16 +462,16 @@
+ 
+     using Handler = Function<void(WGPURequestDeviceStatus, WGPUDevice)>;
+     auto* handler = new Handler([convertToBackingContext, callback = WTF::move(callback), requestedLimits = WTF::move(requestedLimits), requestedFeatures = WTF::move(requestedFeatures), events = WTF::move(events)](WGPURequestDeviceStatus status, WGPUDevice device) mutable {
+-        convertToBackingContext->dawnDidCall();
+         if (status != WGPURequestDeviceStatus_Success || !device) {
+             callback(nullptr);
+             return;
+         }
+         callback(DeviceImpl::create(adoptWebGPU(device), WTF::move(requestedFeatures), WTF::move(requestedLimits), convertToBackingContext, WTF::move(events)));
+     });
++    // LDS (0070): answered before this returns, as requestAdapter (GPUImpl): RemoteAdapter's RequestDevice is synchronous
+     WGPURequestDeviceCallbackInfo callbackInfo {
+         .nextInChain = nullptr,
+-        .mode = WGPUCallbackMode_AllowProcessEvents,
++        .mode = WGPUCallbackMode_WaitAnyOnly,
+         .callback = [](WGPURequestDeviceStatus status, WGPUDevice device, WGPUStringView, void* userdata, void*) {
+             std::unique_ptr<Handler> handler { static_cast<Handler*>(userdata) };
+             (*handler)(status, device);
+@@ -479,8 +479,7 @@
+         .userdata1 = handler,
+         .userdata2 = nullptr,
+     };
+-    convertToBackingContext->dawnWillCall();
+-    wgpuAdapterRequestDevice(m_backing.get(), &backingDescriptor, callbackInfo);
++    convertToBackingContext->dawnWait(wgpuAdapterRequestDevice(m_backing.get(), &backingDescriptor, callbackInfo));
+ }
+ 
+ bool AdapterImpl::xrCompatible()
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUDeviceImpl.h
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUDeviceImpl.h
+@@ -159,6 +159,7 @@
+     RefPtr<RenderPassEncoder> m_invalidRenderPassEncoder;
+     RefPtr<ComputePassEncoder> m_invalidComputePassEncoder;
+     mutable RefPtr<BindGroupLayout> m_emptyBindGroupLayout;
++    unsigned m_errorReportingPauses { 0 };
+ #endif
+ };
+ 
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUDeviceImpl.cpp
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUDeviceImpl.cpp
+@@ -643,8 +643,30 @@
+         events->whenLost(WTF::move(callback));
+ }
+ 
+-void DeviceImpl::pauseAllErrorReporting(bool)
++// LDS (0070): the errors of a paused stretch go to error scopes of their own, popped and dropped: WebKit's
++// RemoteDeviceProxy makes its invalid encoder, passes and command buffer (on purpose) right after the device, between
++// pauseAllErrorReporting(true) and (false), and those errors reached the page as uncaptured errors
++void DeviceImpl::pauseAllErrorReporting(bool pause)
+ {
++    constexpr WGPUErrorFilter filters[] = { WGPUErrorFilter_Internal, WGPUErrorFilter_OutOfMemory, WGPUErrorFilter_Validation };
++    if (pause) {
++        if (!m_errorReportingPauses++) {
++            for (auto filter : filters)
++                wgpuDevicePushErrorScope(m_backing.get(), filter);
++        }
++        return;
++    }
++    if (!m_errorReportingPauses || --m_errorReportingPauses)
++        return;
++    for (size_t i = 0; i < std::size(filters); ++i) {
++        wgpuDevicePopErrorScope(m_backing.get(), WGPUPopErrorScopeCallbackInfo {
++            .nextInChain = nullptr,
++            .mode = WGPUCallbackMode_AllowSpontaneous,
++            .callback = [](WGPUPopErrorScopeStatus, WGPUErrorType, WGPUStringView, void*, void*) { },
++            .userdata1 = nullptr,
++            .userdata2 = nullptr,
++        });
++    }
+ }
+ 
+ void DeviceImpl::setLabelInternal(const String& label)
+--- a/Source/WebKit/WebProcess/GPU/graphics/WebGPU/RemoteDeviceProxy.cpp
++++ b/Source/WebKit/WebProcess/GPU/graphics/WebGPU/RemoteDeviceProxy.cpp
+@@ -175,6 +175,13 @@
+ 
+ RefPtr<WebCore::WebGPU::ExternalTexture> RemoteDeviceProxy::importExternalTexture(const WebCore::WebGPU::ExternalTextureDescriptor& descriptor)
+ {
++#if USE(DAWN)
++    // Local Device Studio (0070, webgpu-4): Dawn's implementation imports no video frame (0068's DeviceImpl answers
++    // none), and the GPU process's RemoteDevice ends the whole connection on that (MESSAGE_CHECK): every later call of
++    // the page's WebGPU then went unanswered (createBindGroup, popErrorScope, requestAdapter). Refused here instead:
++    // GPUDevice.importExternalTexture throws InvalidStateError and the page's other WebGPU work goes on.
++    return nullptr;
++#endif
+     auto identifier = WebGPUIdentifier::generate();
+ 
+     auto convertedDescriptor = m_convertToBackingContext->convertToBacking(descriptor);

@@ -1,0 +1,147 @@
+LDS-Features: noise_readback_webgl
+--- a/third_party/blink/renderer/core/canvas_interventions/lds_farbling.h
++++ b/third_party/blink/renderer/core/canvas_interventions/lds_farbling.h
+@@ -44,8 +44,9 @@
+   if (!LdsNoiseCovers(info.colorType(), png)) {
+     return image;
+   }
+-  std::optional<SkBitmap> bitmap =
+-      LdsNoiseExportBitmap(info, rule, *key, [&](const SkPixmap& pm) {
++  // patch 0101: `rule` is the canvas's kind (its surface above); its pixels get LdsNoiseRuleOf's
++  std::optional<SkBitmap> bitmap = LdsNoiseExportBitmap(
++      info, LdsNoiseRuleOf(rule == LdsNoiseRule::kWebGL), *key, [&](const SkPixmap& pm) {
+         return paint_image.readPixels(pm.info(), pm.writable_addr(), pm.rowBytes(), 0, 0);
+       });
+   if (!bitmap) {
+@@ -62,9 +63,14 @@
+ // exports. drawImage() into a 2D canvas keeps the exact snapshot: the target's own reads apply the
+ // same rules. Without the switch (or with the canvas left out by --lds-noise-surfaces) `image` as
+ // it is; nullptr when the noise cannot be applied: the caller fails as on a source it cannot read.
+-inline scoped_refptr<StaticBitmapImage> LdsNoiseSourceImage(scoped_refptr<StaticBitmapImage> image) {
+-  return LdsFarblingReadbackKey() ? LdsFarbleImage(std::move(image), LdsNoiseRule::k2D, /*png=*/false)
+-                                  : image;
++// Patch 0101: `webgl`, a WebGL canvas (createImageBitmap, WebGPU copies) as its readPixels reads it
++// (LdsNoiseRuleOf), on the webgl surface.
++inline scoped_refptr<StaticBitmapImage> LdsNoiseSourceImage(scoped_refptr<StaticBitmapImage> image,
++                                                            bool webgl = false) {
++  return LdsFarblingReadbackKey()
++             ? LdsFarbleImage(std::move(image), webgl ? LdsNoiseRule::kWebGL : LdsNoiseRule::k2D,
++                              /*png=*/false)
++             : image;
+ }
+ 
+ }  // namespace blink
+--- a/third_party/blink/renderer/core/canvas_interventions/lds_noise.h
++++ b/third_party/blink/renderer/core/canvas_interventions/lds_noise.h
+@@ -289,6 +289,15 @@
+   kWebGL,  // WebGL: every opaque 8-neighbour differs (none of a flat primitive); 1 in 8
+ };
+ 
++// Patch 0101 (noise_readback_webgl): the pixel rule of a canvas's reads and exports, `webgl` for a
++// WebGL canvas. With --lds-farbling-readback a WebGL canvas takes the 2D rule too: getImageData()
++// of a 2D canvas it is drawn into reads its pixels with the 2D rule, and readPixels, its exports
++// and VideoFrame copies now read them alike (the rule is idempotent and decides only from the
++// pixels, so drawing them again changes nothing). Without the switch the WebGL rule, as before.
++inline LdsNoiseRule LdsNoiseRuleOf(bool webgl) {
++  return webgl && !LdsFarblingReadbackKey() ? LdsNoiseRule::kWebGL : LdsNoiseRule::k2D;
++}
++
+ // Whether a bitmap of w x h pixels of `bytes_per_pixel`, `stride` bytes apart, fits in `size`.
+ inline bool LdsNoiseFits(size_t size, size_t stride, int w, int h, size_t bytes_per_pixel = 4) {
+   if (w <= 0 || h <= 0) {
+--- a/third_party/blink/renderer/core/html/canvas/canvas_async_blob_creator.cc
++++ b/third_party/blink/renderer/core/html/canvas/canvas_async_blob_creator.cc
+@@ -242,7 +242,7 @@
+     return;  // e.g. a float16 JPEG: unchanged
+   }
+   std::optional<LdsNoiseRowSource> noise = LdsNoiseRowSource::Create(
+-      skia_image_, src_data_, webgl ? LdsNoiseRule::kWebGL : LdsNoiseRule::k2D, *key);
++      skia_image_, src_data_, LdsNoiseRuleOf(webgl), *key);  // patch 0101
+   if (!noise) {
+     static_bitmap_image_loaded_ = false;  // the blob fails, as any toBlob() out of memory
+     return;
+--- a/third_party/blink/renderer/core/imagebitmap/image_bitmap.cc
++++ b/third_party/blink/renderer/core/imagebitmap/image_bitmap.cc
+@@ -370,8 +370,10 @@
+     return;
+   scoped_refptr<StaticBitmapImage> input =
+       To<StaticBitmapImage>(image_input.get());
+-  // Local Device Studio (patch 0079): a 2D canvas as getImageData() reads it.
+-  if (canvas->IsRenderingContext2D() && !(input = LdsNoiseSourceImage(input))) {
++  // Local Device Studio (patch 0079): a 2D canvas as getImageData() reads it; patch 0101: a WebGL
++  // canvas as its readPixels reads it.
++  if ((canvas->IsRenderingContext2D() || canvas->IsWebGL()) &&
++      !(input = LdsNoiseSourceImage(input, canvas->IsWebGL()))) {
+     return;
+   }
+ 
+@@ -399,8 +401,10 @@
+ 
+   if (status != kNormalSourceImageStatus)
+     return;
+-  // Local Device Studio (patch 0079): a 2D canvas as getImageData() reads it.
+-  if (offscreen_canvas->IsRenderingContext2D() && !(input = LdsNoiseSourceImage(input))) {
++  // Local Device Studio (patch 0079): a 2D canvas as getImageData() reads it; patch 0101: a WebGL
++  // canvas as its readPixels reads it.
++  if ((offscreen_canvas->IsRenderingContext2D() || offscreen_canvas->IsWebGL()) &&
++      !(input = LdsNoiseSourceImage(input, offscreen_canvas->IsWebGL()))) {
+     return;
+   }
+ 
+--- a/third_party/blink/renderer/modules/webcodecs/video_frame.cc
++++ b/third_party/blink/renderer/modules/webcodecs/video_frame.cc
+@@ -1556,7 +1556,8 @@
+     // media ARGB/XRGB are B, G, R, A in memory.
+     const bool bgra =
+         lds_format == media::PIXEL_FORMAT_ARGB || lds_format == media::PIXEL_FORMAT_XRGB;
+-    LdsNoiseRect(*lds_webgl ? LdsNoiseRule::kWebGL : LdsNoiseRule::k2D, *LdsFarblingKey(), px,
++    // patch 0101: a WebGL canvas's frame with the rule of its readPixels
++    LdsNoiseRect(LdsNoiseRuleOf(*lds_webgl), *LdsFarblingKey(), px,
+                  stride, area.width(), area.height(), bgra, x0, x0 + src_rect.width(), y0,
+                  y0 + src_rect.height(), copied, stride);  // in place
+     const base::span<uint8_t> dest = buffer.subspan(dest_layout.Offset(0));
+--- a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
++++ b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
+@@ -5583,9 +5583,10 @@
+     const size_t extent = (to_y - from_y - 1) * row_bytes + size_t{4} * (to_x - from_x);
+     base::span<uint8_t> inside = dest.subspan(first, extent);
+     const uint64_t key = *LdsFarblingKey();
++    const LdsNoiseRule rule = LdsNoiseRuleOf(/*webgl=*/true);  // patch 0101
+     if (whole) {
+       if (ContextGL()->GetGraphicsResetStatusKHR() == GL_NO_ERROR) {
+-        LdsNoiseRows(LdsNoiseRule::kWebGL, key, inside, inside, row_bytes, to_x, to_y,
++        LdsNoiseRows(rule, key, inside, inside, row_bytes, to_x, to_y,
+                      /*bgra=*/false, 0, to_y);
+       }
+       return;
+@@ -5624,12 +5625,12 @@
+       }
+       const base::span<uint8_t> out = inside.subspan((sy - from_y) * row_bytes);
+       if (!shared) {
+-        LdsNoiseRect(LdsNoiseRule::kWebGL, key, area, stride, w, ah, /*bgra=*/false,
++        LdsNoiseRect(rule, key, area, stride, w, ah, /*bgra=*/false,
+                      from_x - x0, to_x - x0, sy - ay, ey - ay, out, row_bytes, /*clear=*/area);
+         continue;
+       }
+       const base::span<uint8_t> rect = area.subspan((sy - ay) * stride + size_t{4} * (from_x - x0));
+-      LdsNoiseRect(LdsNoiseRule::kWebGL, key, area, stride, w, ah, /*bgra=*/false, from_x - x0,
++      LdsNoiseRect(rule, key, area, stride, w, ah, /*bgra=*/false, from_x - x0,
+                    to_x - x0, sy - ay, ey - ay, rect, stride);  // in place
+       for (int row = 0; row < ey - sy; ++row) {
+         out.subspan(row * row_bytes, run).copy_from(rect.subspan(row * stride, run));
+--- a/third_party/blink/renderer/modules/webgpu/external_image_utils.cc
++++ b/third_party/blink/renderer/modules/webgpu/external_image_utils.cc
+@@ -159,9 +159,10 @@
+ 
+   std::optional<ExternalImageSource> source =
+       GetExternalImageSourceFromCanvasImageSource(canvas, dst_info, exception_state);
+-  // Local Device Studio (patch 0079): a 2D canvas as getImageData() reads it.
+-  if (source && source->image && canvas->IsRenderingContext2D() &&
+-      !(source->image = LdsNoiseSourceImage(source->image))) {
++  // Local Device Studio (patch 0079): a 2D canvas as getImageData() reads it; patch 0101: a WebGL
++  // canvas as its readPixels reads it.
++  if (source && source->image && (canvas->IsRenderingContext2D() || canvas->IsWebGL()) &&
++      !(source->image = LdsNoiseSourceImage(source->image, canvas->IsWebGL()))) {
+     exception_state.ThrowRangeError("Out of memory");
+     return {};
+   }

@@ -1,0 +1,128 @@
+LDS-Features: android_generic_families
+--- a/third_party/blink/renderer/platform/fonts/font_selector.cc
++++ b/third_party/blink/renderer/platform/fonts/font_selector.cc
+@@ -5,6 +5,7 @@
+ #include "third_party/blink/renderer/platform/fonts/font_selector.h"
+ 
+ #include "build/build_config.h"
++#include "third_party/blink/public/common/lds_font_fallback.h"  // patch 0127
+ #include "third_party/blink/public/mojom/use_counter/metrics/web_feature.mojom-blink.h"
+ #include "third_party/blink/renderer/platform/fonts/alternate_font_family.h"
+ #include "third_party/blink/renderer/platform/fonts/font_cache.h"
+@@ -13,10 +14,82 @@
+ #include "third_party/blink/renderer/platform/fonts/font_fallback_map.h"
+ #include "third_party/blink/renderer/platform/fonts/font_family.h"
+ #include "third_party/blink/renderer/platform/fonts/generic_font_family_settings.h"
++#include "third_party/blink/renderer/platform/fonts/simple_font_data.h"
+ #include "third_party/blink/renderer/platform/instrumentation/use_counter.h"
++#include "third_party/blink/renderer/platform/text/layout_locale.h"
+ 
+ namespace blink {
+ 
++#if !BUILDFLAG(IS_ANDROID)
++namespace {
++
++// Local Device Studio (patch 0127, feature android_generic_families): Chrome on
++// Android's FontCache::GetGenericFamilyNameForScript (android/font_cache_android.cc) over an Android
++// identity's fonts.xml families (--lds-font-fallback, patch 0053): `family` itself for serif and
++// monospace, `fallback` without a content locale or for one not of a CJK or Nastaliq script, else
++// the family Skia's matchFamilyStyleCharacter(nullptr) gives that script's sample character for
++// the text's locales (the CJK face of the language). Empty: none (Blink then asks for the name).
++AtomicString LdsAndroidGenericFamily(const lds::FontFallback& chain,
++                                     const AtomicString& family,
++                                     const AtomicString& fallback,
++                                     const FontDescription& font_description) {
++  if (family == font_family_names::kSerif || family == font_family_names::kMonospace) {
++    return family;
++  }
++  const LayoutLocale* content_locale = font_description.Locale();
++  if (!content_locale) {
++    return fallback;
++  }
++  UChar32 sample;
++  switch (content_locale->GetScriptForFont()) {
++    case USCRIPT_SIMPLIFIED_HAN:
++    case USCRIPT_TRADITIONAL_HAN:
++    case USCRIPT_KATAKANA_OR_HIRAGANA:
++      sample = 0x4E00;
++      break;
++    case USCRIPT_HANGUL:
++      sample = 0xAC00;
++      break;
++    case USCRIPT_ARABIC_NASTALIQ:
++      sample = 0x06CC;
++      break;
++    default:
++      return fallback;
++  }
++  // FontCache::GetBcp47LocaleForRequest for text, the highest priority last
++  Vector<const char*, 4> locales;
++  if (const LayoutLocale* han = LayoutLocale::LocaleForHan(content_locale)) {
++    locales.push_back(han->LocaleForHanForSkFontMgr());
++  }
++  locales.push_back(LayoutLocale::GetDefault().LocaleForSkFontMgr());
++  locales.push_back(content_locale->LocaleForSkFontMgr());
++  const int i = lds::LdsAndroidFallback(chain, "", base::span(locales), [&](size_t k) {
++    const SimpleFontData* data =
++        FontCache::Get().GetFontData(font_description, AtomicString::FromUtf8(chain[k].family));
++    return data && data->PlatformData().FontContainsCharacter(sample);
++  });
++  return i < 0 ? g_empty_atom : AtomicString::FromUtf8(chain[i].family);
++}
++
++// Android's default typeface (SkFontMgr_Android: "sans-serif" if fonts.xml has it, else its first
++// family): what FontCache::GetLastResortFallbackFont gives Chrome on Android for a text without a
++// generic family once -webkit-standard resolved to none.
++AtomicString LdsAndroidDefaultFamily(const lds::FontFallback& chain) {
++  const lds::FallbackFamily* first = nullptr;
++  for (const lds::FallbackFamily& f : chain) {
++    if (!f.fallback_for && f.family == "sans-serif") {
++      return AtomicString::FromUtf8(f.family);
++    }
++    if (!first && !f.fallback_for) {
++      first = &f;
++    }
++  }
++  return first ? AtomicString::FromUtf8(first->family) : g_empty_atom;
++}
++
++}  // namespace
++#endif  // !BUILDFLAG(IS_ANDROID)
++
+ AtomicString FontSelector::FamilyNameFromSettings(
+     const GenericFontFamilySettings& settings,
+     const FontDescription& font_description,
+@@ -69,6 +142,33 @@
+         generic_family_name, generic_family_name, font_description);
+   }
+ #else   // BUILDFLAG(IS_ANDROID)
++  // Local Device Studio (patch 0127): an Android identity's generic families as the branch above
++  // resolves them, not from the settings. -webkit-standard, the family FontFallbackList tries after
++  // the page's, is the text's own generic family there (cursive's Cyrillic then falls back through
++  // fonts.xml, to Noto Sans CJK on Android 17, not to the settings' Times New Roman, as on a
++  // Pixel 9a); with none, Android's last resort, its default family.
++  if (const lds::FontFallback* android = lds::LdsAndroidFontFallback()) {
++    if (font_description.GenericFamily() == FontDescription::kStandardFamily ||
++        font_description.GenericFamily() == FontDescription::kWebkitBodyFamily ||
++        generic_family_name == font_family_names::kWebkitStandard) {
++      AtomicString name =
++          LdsAndroidGenericFamily(*android, font_family_names::kWebkitStandard,
++                                  GetFallbackFontFamily(font_description), font_description);
++      return name.empty() && generic_family_name == font_family_names::kWebkitStandard &&
++                     generic_family.FamilyIsGeneric()
++                 ? LdsAndroidDefaultFamily(*android)
++                 : name;
++    }
++    if (generic_family_name == font_family_names::kSerif ||
++        generic_family_name == font_family_names::kSansSerif ||
++        generic_family_name == font_family_names::kCursive ||
++        generic_family_name == font_family_names::kFantasy ||
++        generic_family_name == font_family_names::kMonospace) {
++      return LdsAndroidGenericFamily(*android, generic_family_name, generic_family_name,
++                                     font_description);
++    }
++    return g_empty_atom;
++  }
+   UScriptCode script = font_description.GetScriptForFont();
+   if (font_description.GenericFamily() == FontDescription::kStandardFamily ||
+       font_description.GenericFamily() == FontDescription::kWebkitBodyFamily)

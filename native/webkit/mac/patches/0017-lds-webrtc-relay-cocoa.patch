@@ -1,0 +1,376 @@
+macOS: webrtc relay cocoa
+--- a/Source/WebKit/NetworkProcess/webrtc/NetworkRTCUDPSocketCocoa.h
++++ b/Source/WebKit/NetworkProcess/webrtc/NetworkRTCUDPSocketCocoa.h
+@@ -73,6 +73,15 @@
+     const Ref<NetworkRTCUDPSocketCocoaConnections> m_connections;
+ };
+ 
++// LDS device-lab (native/webkit/mac 0017, GTK 0009's counterpart): ICE through the profile's network. The port of
++// LDS_WEBRTC_UDP_RELAY (the session's UDP relay on 127.0.0.1); 0 for any other value (nothing is sent), nullopt when
++// unset or empty (stock).
++std::optional<uint16_t> ldsWebRTCRelayPort();
++// A UDP socket of the ICE agents on 127.0.0.1, talking to the relay only; null when none could be made.
++std::unique_ptr<NetworkRTCProvider::Socket> createLDSRelayUDPSocket(WebCore::LibWebRTCSocketIdentifier, NetworkRTCProvider&, const webrtc::SocketAddress&, uint16_t relayPort, Ref<IPC::Connection>&&);
++// The addresses of `name` through the relay's name request (blocking, at most 10 s); nullopt when it has none.
++std::optional<Vector<RTCNetwork::IPAddress>> ldsRelayResolve(uint16_t relayPort, const String& name);
++
+ } // namespace WebKit
+ 
+ #endif // USE(LIBWEBRTC) && PLATFORM(COCOA)
+--- a/Source/WebKit/NetworkProcess/webrtc/NetworkRTCUDPSocketCocoa.mm
++++ b/Source/WebKit/NetworkProcess/webrtc/NetworkRTCUDPSocketCocoa.mm
+@@ -33,12 +33,17 @@
+ #include "NetworkRTCUtilitiesCocoa.h"
+ #include "RTCSocketCreationFlags.h"
+ #include <WebCore/STUNMessageParsing.h>
++#include <fcntl.h>
+ #include <ifaddrs.h>
+ #include <net/if.h>
++#include <netinet/in.h>
++#include <sys/socket.h>
++#include <unistd.h>
+ #include <pal/spi/cocoa/NetworkSPI.h>
+ #include <webrtc/rtc_base/async_packet_socket.h>
+ #include <webrtc/rtc_base/time_utils.h>
+ #include <wtf/BlockPtr.h>
++#include <wtf/Scope.h>
+ #include <wtf/SoftLinking.h>
+ #include <wtf/SystemFree.h>
+ #include <wtf/TZoneMallocInlines.h>
+@@ -46,6 +51,7 @@
+ #include <wtf/cocoa/SpanCocoa.h>
+ #include <wtf/darwin/DispatchOSObject.h>
+ #include <wtf/posix/SocketPOSIX.h>
++#include <wtf/text/StringToIntegerConversion.h>
+ 
+ namespace WebKit {
+ 
+@@ -449,6 +455,209 @@
+     }).get());
+ }
+ 
++// LDS device-lab (native/webkit/mac 0017, GTK 0009's counterpart): ICE through the profile's network. With
++// LDS_WEBRTC_UDP_RELAY=<port> each UDP socket of the ICE agents is one BSD socket on 127.0.0.1 connected to the LDS
++// relay of the session (lds.network.udp_relay.LoopbackUdpRelay) instead of Network.framework connections on this
++// Mac's interfaces: every datagram goes to the relay with its destination in an RFC 1928 UDP request header (as LDS
++// Chromium patch 0003 and GTK 0009 send WebRTC's), the socket takes only the relay's datagrams (connect), and those
++// name their sender in the same header. The web process knows the socket by the address it asked for (the monitor's
++// placeholder, never an interface of this Mac) with its loopback port. Any other value than a port: nothing is sent.
++std::optional<uint16_t> ldsWebRTCRelayPort()
++{
++    static const std::optional<uint16_t> port = []() -> std::optional<uint16_t> {
++        const char* value = getenv("LDS_WEBRTC_UDP_RELAY");
++        if (!value || !*value)
++            return std::nullopt;
++        return parseInteger<uint16_t>(StringView::fromLatin1(value)).value_or(0);
++    }();
++    return port;
++}
++
++// The RFC 1928 address of `address` (an IPv4 or IPv6 address, else a name the relay resolves) and its port.
++static bool ldsAppendSocksAddress(Vector<uint8_t>& out, const webrtc::SocketAddress& address)
++{
++    auto ip = address.ipaddr();
++    if (ip.family() == AF_INET) {
++        auto bytes = ip.ipv4_address();
++        out.append(1);
++        out.append(asByteSpan(bytes));
++    } else if (ip.family() == AF_INET6) {
++        auto bytes = ip.ipv6_address();
++        out.append(4);
++        out.append(asByteSpan(bytes));
++    } else {
++        auto& name = address.hostname();
++        if (name.empty() || name.size() > 255)
++            return false;
++        out.append(3);
++        out.append(static_cast<uint8_t>(name.size()));
++        out.append(byteCast<uint8_t>(std::span { name }));
++    }
++    out.append(static_cast<uint8_t>(address.port() >> 8));
++    out.append(static_cast<uint8_t>(address.port() & 0xff));
++    return true;
++}
++
++// An address as the relay writes it (type 1 and 4 bytes, or type 4 and 16 bytes) at the start of `bytes`.
++static std::optional<webrtc::IPAddress> ldsReadAddress(std::span<const uint8_t> bytes)
++{
++    if (bytes.size() >= 5 && bytes[0] == 1) {
++        in_addr address;
++        memcpySpan(asMutableByteSpan(address), bytes.subspan(1, 4));
++        return webrtc::IPAddress { address };
++    }
++    if (bytes.size() >= 17 && bytes[0] == 4) {
++        in6_addr address;
++        memcpySpan(asMutableByteSpan(address), bytes.subspan(1, 16));
++        return webrtc::IPAddress { address };
++    }
++    return std::nullopt;
++}
++
++// `fd` connected to the relay on 127.0.0.1 (bound to loopback first when asked), and its local port.
++static bool ldsConnectToRelay(int fd, uint16_t relayPort, bool bindToLoopback, uint16_t& localPort)
++{
++    struct sockaddr_in address { };
++    address.sin_len = sizeof(address);
++    address.sin_family = AF_INET;
++    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++    if (bindToLoopback && ::bind(fd, reinterpret_cast<struct sockaddr*>(&address), sizeof(address)))
++        return false;
++    auto relay = address;
++    relay.sin_port = htons(relayPort);
++    if (::connect(fd, reinterpret_cast<struct sockaddr*>(&relay), sizeof(relay)))
++        return false;
++    socklen_t length = sizeof(address);
++    if (::getsockname(fd, reinterpret_cast<struct sockaddr*>(&address), &length))
++        return false;
++    localPort = ntohs(address.sin_port);
++    return true;
++}
++
++class LDSRelayUDPSocket final : public NetworkRTCProvider::Socket {
++    WTF_MAKE_TZONE_ALLOCATED(LDSRelayUDPSocket);
++public:
++    LDSRelayUDPSocket(WebCore::LibWebRTCSocketIdentifier identifier, NetworkRTCProvider& rtcProvider, int fd, Ref<IPC::Connection>&& connection)
++        : m_rtcProvider(rtcProvider)
++        , m_identifier(identifier)
++        , m_fd(fd)
++        , m_connection(WTF::move(connection))
++        , m_source(adoptOSObject(dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, fd, 0, udpSocketQueueSingleton())))
++    {
++        // Each datagram of the relay: \0\0\0, its sender's address and port, the payload.
++        dispatch_source_set_event_handler(m_source.get(), makeBlockPtr([fd, identifier, connection = m_connection.copyRef(), buffer = Vector<uint8_t>(65536)]() mutable {
++            for (;;) {
++                auto received = ::recv(fd, buffer.mutableSpan().data(), buffer.size(), 0);
++                if (received < 0)
++                    return;
++                auto datagram = buffer.span().first(received);
++                if (datagram.size() < 4 || datagram[0] || datagram[1] || datagram[2])
++                    continue;
++                auto from = ldsReadAddress(datagram.subspan(3));
++                size_t header = from ? 3 + (from->family() == AF_INET ? 5 : 17) + 2 : 0;
++                if (!from || datagram.size() < header)
++                    continue;
++                uint16_t port = (datagram[header - 2] << 8) | datagram[header - 1];
++                connection->send(Messages::LibWebRTCNetwork::SignalReadPacket { identifier, datagram.subspan(header), RTCNetwork::IPAddress(*from), port, webrtc::TimeMicros(), WebRTCNetwork::EcnMarking::kNotEct }, 0);
++            }
++        }).get());
++        dispatch_source_set_cancel_handler(m_source.get(), makeBlockPtr([fd] {
++            ::close(fd);
++        }).get());
++        dispatch_resume(m_source.get());
++    }
++
++    ~LDSRelayUDPSocket()
++    {
++        if (m_source)
++            dispatch_source_cancel(m_source.get());
++    }
++
++private:
++    WebCore::LibWebRTCSocketIdentifier identifier() const final { return m_identifier; }
++    Type type() const final { return Type::UDP; }
++
++    void close() final
++    {
++        if (auto source = std::exchange(m_source, nullptr))
++            dispatch_source_cancel(source.get());
++        Ref { m_rtcProvider.get() }->takeSocket(m_identifier);
++    }
++
++    void setOption(int, int) final { } // DSCP and buffer sizes: the relay's own sockets carry the datagrams on
++
++    void sendTo(std::span<const uint8_t> data, const webrtc::SocketAddress& address, const webrtc::AsyncSocketPacketOptions& options) final
++    {
++        Vector<uint8_t> datagram { 0, 0, 0 };
++        if (!m_source || !ldsAppendSocksAddress(datagram, address))
++            return;
++        datagram.append(data);
++        if (::send(m_fd, datagram.span().data(), datagram.size(), 0) < 0)
++            RELEASE_LOG_ERROR(WebRTC, "LDSRelayUDPSocket::sendTo failed with error %d", errno);
++        m_connection->send(Messages::LibWebRTCNetwork::SignalSentPacket { m_identifier, options.packet_id, webrtc::TimeMillis() }, 0);
++    }
++
++    CheckedRef<NetworkRTCProvider> m_rtcProvider;
++    WebCore::LibWebRTCSocketIdentifier m_identifier;
++    int m_fd;
++    const Ref<IPC::Connection> m_connection;
++    OSObjectPtr<dispatch_source_t> m_source;
++};
++
++WTF_MAKE_TZONE_ALLOCATED_IMPL(LDSRelayUDPSocket);
++
++std::unique_ptr<NetworkRTCProvider::Socket> createLDSRelayUDPSocket(WebCore::LibWebRTCSocketIdentifier identifier, NetworkRTCProvider& rtcProvider, const webrtc::SocketAddress& address, uint16_t relayPort, Ref<IPC::Connection>&& connection)
++{
++    int fd = relayPort ? ::socket(AF_INET, SOCK_DGRAM, 0) : -1;
++    if (fd < 0)
++        return nullptr;
++    uint16_t localPort = 0;
++    if (!ldsConnectToRelay(fd, relayPort, true, localPort) || ::fcntl(fd, F_SETFL, O_NONBLOCK) == -1) {
++        ::close(fd);
++        return nullptr;
++    }
++    connection->send(Messages::LibWebRTCNetwork::SignalAddressReady(identifier, RTCNetwork::SocketAddress(webrtc::SocketAddress { address.ipaddr(), localPort })), 0);
++    return makeUnique<LDSRelayUDPSocket>(identifier, rtcProvider, fd, WTF::move(connection));
++}
++
++// The relay's name request (\0\0\xfe\x03, length, name) and its answer (\0\0\xfe, count, the addresses).
++std::optional<Vector<RTCNetwork::IPAddress>> ldsRelayResolve(uint16_t relayPort, const String& name)
++{
++    auto ascii = name.utf8();
++    if (!relayPort || name.isEmpty() || !name.containsOnlyASCII() || ascii.length() > 255)
++        return std::nullopt;
++    int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
++    if (fd < 0)
++        return std::nullopt;
++    auto closeSocket = makeScopeExit([fd] {
++        ::close(fd);
++    });
++    struct timeval timeout { 10, 0 };
++    uint16_t localPort = 0;
++    if (::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) || !ldsConnectToRelay(fd, relayPort, false, localPort))
++        return std::nullopt;
++    Vector<uint8_t> request { 0, 0, 0xfe, 3, static_cast<uint8_t>(ascii.length()) };
++    request.append(byteCast<uint8_t>(ascii.span()));
++    if (::send(fd, request.span().data(), request.size(), 0) < 0)
++        return std::nullopt;
++    std::array<uint8_t, 512> reply;
++    auto received = ::recv(fd, reply.data(), reply.size(), 0);
++    if (received < 4 || reply[0] || reply[1] || reply[2] != 0xfe)
++        return std::nullopt;
++    auto rest = std::span<const uint8_t> { reply }.first(received).subspan(4);
++    Vector<RTCNetwork::IPAddress> addresses;
++    for (unsigned i = 0; i < reply[3]; i++) {
++        auto address = ldsReadAddress(rest);
++        if (!address)
++            break;
++        addresses.append(RTCNetwork::IPAddress { *address });
++        rest = rest.subspan(address->family() == AF_INET ? 5 : 17);
++    }
++    if (addresses.isEmpty())
++        return std::nullopt;
++    return addresses;
++}
++
+ } // namespace WebKit
+ 
+ #endif // USE(LIBWEBRTC) && PLATFORM(COCOA)
+--- a/Source/WebKit/NetworkProcess/webrtc/NetworkRTCProvider.cpp
++++ b/Source/WebKit/NetworkProcess/webrtc/NetworkRTCProvider.cpp
+@@ -41,6 +41,7 @@
+ #include <WebCore/LibWebRTCMacros.h>
+ #include <WebCore/LibWebRTCProvider.h>
+ #include <wtf/MainThread.h>
++#include <wtf/Threading.h>
+ #include <wtf/text/WTFString.h>
+ 
+ #if PLATFORM(COCOA)
+@@ -206,6 +207,18 @@
+         return;
+     }
+ 
++#if PLATFORM(COCOA)
++    if (auto relay = ldsWebRTCRelayPort()) { // LDS (mac 0017): names through the session's relay, never this Mac's resolver
++        Thread::create("LDS ICE resolver"_s, [relay = *relay, address = WTF::move(address).isolatedCopy(), connection = m_ipcConnection.copyRef(), identifier] {
++            if (auto addresses = ldsRelayResolve(relay, address))
++                connection->send(Messages::WebRTCResolver::SetResolvedAddress(*addresses), identifier);
++            else
++                connection->send(Messages::WebRTCResolver::ResolvedAddressError(1), identifier);
++        })->detach();
++        return;
++    }
++#endif
++
+     WebCore::DNSCompletionHandler completionHandler = [connection = m_connection, identifier](auto&& result) {
+         ASSERT(isMainRunLoop());
+         if (!connection)
+@@ -283,6 +296,14 @@
+         return;
+     }
+ 
++    if (auto relay = ldsWebRTCRelayPort()) { // LDS (mac 0017): a loopback socket to the session's relay; IPv4 only, none without its port
++        if (auto socket = rtcAddress.family() == AF_INET ? createLDSRelayUDPSocket(identifier, *this, rtcAddress, *relay, m_ipcConnection.copyRef()) : nullptr)
++            addSocket(identifier, WTF::move(socket));
++        else
++            signalSocketIsClosed(identifier);
++        return;
++    }
++
+     auto socket = makeUnique<NetworkRTCUDPSocketCocoa>(identifier, *this, rtcAddress, m_ipcConnection.copyRef(), String(attributedBundleIdentifierFromPageIdentifier(pageIdentifier)), flags, WTF::move(domain));
+     addSocket(identifier, WTF::move(socket));
+ }
+@@ -302,6 +323,10 @@
+         signalSocketIsClosed(identifier);
+         return;
+     }
++    if (ldsWebRTCRelayPort()) { // LDS (mac 0017): no ICE-TCP, no TURN over TCP or TLS behind the relay
++        signalSocketIsClosed(identifier);
++        return;
++    }
+ 
+     auto socket = NetworkRTCTCPSocketCocoa::createClientTCPSocket(identifier, *this, rtcRemoteAddress, options, attributedBundleIdentifierFromPageIdentifier(pageIdentifier), flags, domain, m_ipcConnection.copyRef());
+     if (socket)
+@@ -312,7 +337,7 @@
+ 
+ void NetworkRTCProvider::getInterfaceName(URL&& url, WebPageProxyIdentifier pageIdentifier, RTCSocketCreationFlags flags, WebCore::RegistrableDomain&& domain, CompletionHandler<void(String&&)>&& completionHandler)
+ {
+-    if (!url.protocolIsInHTTPFamily()) {
++    if (!url.protocolIsInHTTPFamily() || ldsWebRTCRelayPort()) { // LDS (mac 0017): no connection from this Mac's interfaces
+         completionHandler({ });
+         return;
+     }
+--- a/Source/WebKit/NetworkProcess/webrtc/NetworkRTCSharedMonitor.cpp
++++ b/Source/WebKit/NetworkProcess/webrtc/NetworkRTCSharedMonitor.cpp
+@@ -34,6 +34,10 @@
+ #include <wtf/NeverDestroyed.h>
+ #include <wtf/WorkQueue.h>
+ 
++#if PLATFORM(COCOA)
++#include "NetworkRTCUDPSocketCocoa.h"
++#endif
++
+ namespace WebKit {
+ 
+ NetworkRTCSharedMonitor& NetworkRTCSharedMonitor::singleton()
+@@ -105,6 +109,14 @@
+ 
+ void NetworkRTCSharedMonitor::updateNetworks()
+ {
++#if PLATFORM(COCOA)
++    // LDS (native/webkit/mac 0017): ICE goes through the session's relay, so the web process learns no interface or
++    // default address of this Mac: its IPv4 default is a placeholder (TEST-NET-1, as GTK 0009's agent), no IPv6.
++    if (ldsWebRTCRelayPort()) {
++        onGatheredNetworks(RTCNetwork::IPAddress { webrtc::IPAddress { 0xC0000201u } }, { }, { });
++        return;
++    }
++#endif
+     auto aggregator = IPAddressCallbackAggregator::create([] (auto&& ipv4, auto&& ipv6, auto&& networkList) mutable {
+         NetworkRTCSharedMonitor::singleton().onGatheredNetworks(WTF::move(ipv4), WTF::move(ipv6), WTF::move(networkList));
+     });
+--- a/Source/WebKit/NetworkProcess/webrtc/NetworkMDNSRegister.cpp
++++ b/Source/WebKit/NetworkProcess/webrtc/NetworkMDNSRegister.cpp
+@@ -37,6 +37,10 @@
+ #include <wtf/darwin/DispatchExtras.h>
+ #endif
+ 
++#if ENABLE_MDNS && USE(LIBWEBRTC)
++#include "NetworkRTCUDPSocketCocoa.h"
++#endif
++
+ namespace WebKit {
+ 
+ #define MDNS_RELEASE_LOG(fmt, ...) RELEASE_LOG(Network, "%p - NetworkMDNSRegister::" fmt, this, ##__VA_ARGS__)
+@@ -127,6 +131,13 @@
+         return Vector<String>();
+     }).iterator->value.append(name);
+ 
++#if USE(LIBWEBRTC)
++    // LDS (native/webkit/mac 0017): with ICE through the session's relay the name is the page's alone, never announced
++    // on this Mac's LAN (DNSServiceRegisterRecord would publish it with the monitor's address).
++    if (ldsWebRTCRelayPort())
++        return completionHandler(name, { });
++#endif
++
+     DNSServiceRef service;
+     auto iterator = m_services.find(documentIdentifier);
+     if (iterator == m_services.end()) {

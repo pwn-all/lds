@@ -1,0 +1,141 @@
+macOS: font files cocoa
+--- a/Source/WebCore/platform/graphics/cocoa/FontCacheCoreText.cpp
++++ b/Source/WebCore/platform/graphics/cocoa/FontCacheCoreText.cpp
+@@ -54,6 +54,8 @@
+ #include <wtf/cf/NotificationCenterCF.h>
+ #include <wtf/cf/TypeCastsCF.h>
+ #include <wtf/cocoa/RuntimeApplicationChecksCocoa.h>
++#include <wtf/JSONValues.h>
++#include <wtf/text/Base64.h>
+ #include <wtf/unicode/CharacterNames.h>
+ 
+ namespace WebCore {
+@@ -506,6 +508,33 @@
+     return familyName && isAllowlistedFamily(AtomString { String { familyName.get() } });
+ }
+ 
++// LDS device-lab (mac 0038): LDS_FONT_ALIASES (the base64 of a JSON object, at most 256 names: a name of the set the
++// device's CoreText answers with another family, as macOS 26 answers "Kefa" with Kefa III, which macOS 27.2 answers with
++// none) -> that family, looked up where this Mac has no family of the name. Unset or malformed: none (logged).
++static String ldsFontAlias(const String& family)
++{
++    static NeverDestroyed<HashMap<String, String, ASCIICaseInsensitiveHash>> aliases = [] {
++        HashMap<String, String, ASCIICaseInsensitiveHash> map;
++        const char* value = getenv("LDS_FONT_ALIASES");
++        if (!value || !*value)
++            return map;
++        auto json = base64Decode(StringView::fromLatin1(value));
++        RefPtr parsed = json ? JSON::Value::parseJSON(String::fromUTF8(json->span())) : nullptr;
++        RefPtr object = parsed ? parsed->asObject() : nullptr;
++        if (!object || object->size() > 256) {
++            WTFLogAlways("LDS_FONT_ALIASES is not the base64 of a JSON object of at most 256 names: no alias");
++            return map;
++        }
++        for (auto& [name, target] : *object) {
++            auto targetName = target->asString();
++            if (!name.isEmpty() && !targetName.isEmpty())
++                map.set(name, targetName);
++        }
++        return map;
++    }();
++    return aliases.get().get(family);
++}
++
+ static FontLookup platformFontLookupWithFamily(FontDatabase& fontDatabase, const AtomString& family, FontSelectionRequest request, OptionSet<FontLookupOptions> options)
+ {
+     bool allowlisted = isAllowlistedFamily(family);
+@@ -518,6 +547,13 @@
+     }
+ 
+     const auto& familyFonts = fontDatabase.collectionForFamily(family.string());
++    if (allowlisted && familyFonts.isEmpty()) { // LDS (mac 0038): the device's CoreText's answer for the name
++        if (auto target = ldsFontAlias(family.string()); !target.isEmpty()) {
++            const auto& aliasedFonts = fontDatabase.collectionForFamily(target);
++            if (const auto* installedFont = aliasedFonts.isEmpty() ? nullptr : findClosestFont(aliasedFonts, request))
++                return { installedFont->fontDescriptor.get(), false };
++        }
++    }
+     if (!allowlisted || familyFonts.isEmpty()) { // LDS (mac 0012): a name outside the set is only a face's
+         // The CSS spec states that font-family only accepts a name of an actual font family. However, in WebKit, we claim to also
+         // support supplying a PostScript name instead. However, this creates problems when the other properties (font-weight,
+--- a/Source/WebKit/Shared/mac/AuxiliaryProcessMac.mm
++++ b/Source/WebKit/Shared/mac/AuxiliaryProcessMac.mm
+@@ -684,6 +684,10 @@
+     // rings, its microphones' WAV files), which the web and GPU processes read; unset: the framework directory again
+     const char* ldsMedia = getenv("LDS_MEDIA_DIR");
+     sandboxParameters.addPathParameter("LDS_MEDIA_DIR"_s, ldsMedia && *ldsMedia == '/' ? ldsMedia : bundlePath.utf8().data());
++    // LDS device-lab (mac 0038): the identity's font files (LDS_FONT_DIR, an absolute directory), which the web process
++    // registers; unset: the framework directory again
++    const char* ldsFonts = getenv("LDS_FONT_DIR");
++    sandboxParameters.addPathParameter("LDS_FONT_DIR"_s, ldsFonts && *ldsFonts == '/' ? ldsFonts : bundlePath.utf8().data());
+     sandboxParameters.addConfDirectoryParameter("DARWIN_USER_TEMP_DIR"_s, _CS_DARWIN_USER_TEMP_DIR);
+     sandboxParameters.addConfDirectoryParameter("DARWIN_USER_CACHE_DIR"_s, _CS_DARWIN_USER_CACHE_DIR);
+ 
+--- a/Source/WebKit/WebProcess/cocoa/WebProcessCocoa.mm
++++ b/Source/WebKit/WebProcess/cocoa/WebProcessCocoa.mm
+@@ -419,6 +419,45 @@
+         families.append(".LDS no font by name"_s);
+     return families;
+ }
++
++// LDS device-lab (mac 0038): the identity's own font files, from LDS_FONT_DIR (an absolute directory this process's
++// sandbox may read: AuxiliaryProcessMac.mm) and LDS_FONT_FILES (the base64 of a JSON array of at most 8192 file names
++// in it), registered for this process before its font cache is made, as GTK's and Windows' sessions get the library's
++// files through fontconfig: the profile's families this Mac lacks (another macOS's Kefa III, the downloadable Songti SC
++// and "... MN" families) draw from the device's files; LDS_FONT_FAMILIES still names the only families a page finds.
++// An entry with a path separator, or a malformed value: none registered (logged). Unset: stock.
++static void ldsRegisterFontFiles()
++{
++    const char* directory = getenv("LDS_FONT_DIR");
++    const char* value = getenv("LDS_FONT_FILES");
++    if (!directory || *directory != '/' || !value || !*value)
++        return;
++    auto json = base64Decode(StringView::fromLatin1(value));
++    RefPtr parsed = json ? JSON::Value::parseJSON(String::fromUTF8(json->span())) : nullptr;
++    RefPtr array = parsed ? parsed->asArray() : nullptr;
++    if (!array || array->length() > 8192) {
++        WTFLogAlways("LDS_FONT_FILES is not the base64 of a JSON array of at most 8192 file names: none registered");
++        return;
++    }
++    RetainPtr base = [NSURL fileURLWithPath:[NSString stringWithUTF8String:directory] isDirectory:YES];
++    RetainPtr urls = adoptNS([[NSMutableArray alloc] initWithCapacity:array->length()]);
++    for (auto& item : *array) {
++        auto name = item->asString();
++        if (name.isEmpty() || name.contains('/') || name == "."_s || name == ".."_s) {
++            WTFLogAlways("LDS_FONT_FILES has an entry that is not a file name: none registered");
++            return;
++        }
++        [urls addObject:[base URLByAppendingPathComponent:name.createNSString().get() isDirectory:NO]];
++    }
++    CFArrayRef errors = nullptr;
++    ALLOW_DEPRECATED_DECLARATIONS_BEGIN
++    bool registered = CTFontManagerRegisterFontsForURLs((__bridge CFArrayRef)urls.get(), kCTFontManagerScopeProcess, &errors);
++    ALLOW_DEPRECATED_DECLARATIONS_END
++    if (!registered)
++        WTFLogAlways("LDS_FONT_FILES: %ld of %lu files not registered", errors ? static_cast<long>(CFArrayGetCount(errors)) : 0L, static_cast<unsigned long>([urls count]));
++    if (errors)
++        CFRelease(errors);
++}
+ #endif
+ 
+ void WebProcess::platformInitializeWebProcess(WebProcessCreationParameters& parameters)
+@@ -521,6 +560,7 @@
+     [NSURLCache setSharedURLCache:urlCache.get()];
+ 
+ #if PLATFORM(MAC)
++    ldsRegisterFontFiles(); // LDS (mac 0038): before the font cache's first lookup
+     WebCore::FontCache::setFontAllowlist(ldsFontFamilies().value_or(parameters.fontAllowList));
+ #endif
+ 
+--- a/Source/WebKit/WebProcess/com.apple.WebProcess.sb.in
++++ b/Source/WebKit/WebProcess/com.apple.WebProcess.sb.in
+@@ -742,6 +742,9 @@
+ ;; LDS device-lab (mac 0029): the session's capture media (LDS_MEDIA_DIR, AuxiliaryProcessMac.mm)
+ (allow file-read* (subpath (param "LDS_MEDIA_DIR")))
+ 
++;; LDS device-lab (mac 0038): the identity's font files (LDS_FONT_DIR, AuxiliaryProcessMac.mm), registered for the process
++(allow file-read* (subpath (param "LDS_FONT_DIR")))
++
+ ;; Allow issuing extensions to system libraries that the Network process can already read.
+ ;; This is to avoid warnings attempting to create extensions for these resources.
+ (allow-read-directory-and-issue-read-extensions "/System/Library/PrivateFrameworks/WebInspectorUI.framework")

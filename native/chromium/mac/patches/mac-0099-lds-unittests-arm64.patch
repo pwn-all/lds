@@ -1,0 +1,60 @@
+LDS-Features:
+macOS: unittests arm64
+--- a/lds/tests_p.gni
++++ b/lds/tests_p.gni
+@@ -1,11 +1,17 @@
+ # Local Device Studio, chain P (platform, patches 0030-0039): its sources and deps of
+ # lds_unittests (lds/BUILD.gn, patch 0019). Only this chain's patches change this file.
+-lds_tests_p_sources = [
+-  "p_audio_arch_unittest.cc",
+-  "p_libm_math_unittest.cc",
+-  "p_libm_unittest.cc",
+-  "p_raster_arch_unittest.cc",
+-]
++lds_tests_p_sources = []
++
++# The x86-64 host's code paths, its models of arm64's and the libm it interposes (macOS layer: an
++# arm64 build has none of them yet, mac-0031)
++if (current_cpu == "x64") {
++  lds_tests_p_sources += [
++    "p_audio_arch_unittest.cc",
++    "p_libm_math_unittest.cc",
++    "p_libm_unittest.cc",
++    "p_raster_arch_unittest.cc",
++  ]
++}
+ lds_tests_p_deps = []
+ 
+ # 0037's fontconfig matching: Linux's font stack
+--- a/lds/tests_c.gni
++++ b/lds/tests_c.gni
+@@ -19,10 +19,14 @@
+   "barcode_decoder_unittest.cc",
+   "file_cameras_unittest.cc",
+   "audio_devices_unittest.cc",
+-  "raster_vendor_unittest.cc",
+   "variations_client_unittest.cc",
+   "webrtc_codecs_unittest.cc",
+ ]
++
++# x86's reciprocal estimates against the host's own instructions (macOS layer: an arm64 build has no x86 code paths)
++if (current_cpu == "x64") {
++  lds_tests_c_sources += [ "raster_vendor_unittest.cc" ]
++}
+ lds_tests_c_deps = [
+   "//third_party/lds_x86_estimates",
+   "//third_party/lds_zxing",
+--- a/lds/p_libm_unittest.cc
++++ b/lds/p_libm_unittest.cc
+@@ -92,7 +92,11 @@
+     for (const auto& a : kAnswers) {
+       volatile double x = D(a[0]);
+       double s, c;
++#if defined(__APPLE__)  // macOS layer: Apple's libm names it __sincos
++      __sincos(x, &s, &c);
++#else
+       sincos(x, &s, &c);
++#endif
+       bad += U(std::sin(x)) != a[1] || U(std::cos(x)) != a[3] || U(s) != a[1] || U(c) != a[3];
+     }
+     std::_Exit(bad ? 1 : 0);

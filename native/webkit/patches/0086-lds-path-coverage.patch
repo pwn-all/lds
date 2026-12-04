@@ -1,0 +1,218 @@
+Subject: [PATCH] LDS: path coverage
+
+LDS-Features: path_coverage_apple
+--- a/Source/ThirdParty/skia/src/core/SkScan_AntiPath.cpp
++++ b/Source/ThirdParty/skia/src/core/SkScan_AntiPath.cpp
+@@ -13,12 +13,202 @@
+ #include "include/private/SkMath.h"
+ #include "src/core/SkAAClip.h"
+ #include "src/core/SkBlitter.h"
++#include "src/core/SkGeometry.h"
+ #include "src/core/SkPathRaw.h"
+ #include "src/core/SkRasterClip.h"
+ #include "src/core/SkScan.h"
+ #include "src/core/SkScanPriv.h"
+ 
++#include <cmath>
+ #include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <vector>
++
++// LDS device-lab: LDS_PATH_COVERAGE=apple fills an anti-aliased path as CoreGraphics does, for a Safari identity off
++// Apple's systems: each pixel's exact area coverage of the path flattened into lines (signed-area accumulation), a
++// curve halved until each piece's midpoint lies within 1/20 px of its chord, alpha = coverage x 255 rounded. Fitted to
++// CoreGraphics on macOS 27.2: a 2x2 arc test gives Safari's 185/229/47 (Skia's analytic AA: 192/244/53, which
++// pages know from Blink only), and circles of radius 1-60 px differ in 482 of 29181 pixels (Skia's: 1448, up to
++// 89). A nonzero fill only; even-odd, inverse fills, paths over 4M pixels and paths that cover a place twice keep
++// Skia's analytic AA.
++namespace {
++
++bool ldsAppleCoverage()
++{
++    static const bool apple = [] {
++        const char* value = getenv("LDS_PATH_COVERAGE");
++        return value && !strcmp(value, "apple");
++    }();
++    return apple;
++}
++
++constexpr float kLdsFlatness = 0.05f;
++constexpr int kLdsMaxDepth = 16;
++constexpr int64_t kLdsMaxPixels = 1 << 22;
++
++// font-rs's accumulation: a line adds its signed area to the cells it crosses; a row's running sum is the coverage
++struct LdsCoverage {
++    int fLeft, fTop, fWidth, fHeight;
++    std::vector<float> fCells;
++
++    explicit LdsCoverage(const SkIRect& r)
++        : fLeft(r.fLeft), fTop(r.fTop), fWidth(r.width()), fHeight(r.height()), fCells(size_t(r.width() + 2) * r.height(), 0) { }
++
++    void line(SkPoint p0, SkPoint p1)
++    {
++        p0.offset(-fLeft, -fTop);
++        p1.offset(-fLeft, -fTop);
++        if (p0.fY == p1.fY || !p0.isFinite() || !p1.isFinite())
++            return;
++        float dir = 1;
++        if (p0.fY > p1.fY) {
++            std::swap(p0, p1);
++            dir = -1;
++        }
++        float dxdy = (p1.fX - p0.fX) / (p1.fY - p0.fY);
++        int yEnd = std::min(fHeight, (int)ceilf(p1.fY));
++        for (int y = std::max(0, (int)floorf(p0.fY)); y < yEnd; ++y) {
++            float* row = &fCells[size_t(y) * (fWidth + 2)];
++            float top = std::max((float)y, p0.fY), dy = std::min((float)(y + 1), p1.fY) - top;
++            float x = p0.fX + (top - p0.fY) * dxdy, xNext = x + dxdy * dy, d = dy * dir;
++            float xa = std::clamp(std::min(x, xNext), 0.f, (float)fWidth), xb = std::clamp(std::max(x, xNext), 0.f, (float)fWidth);
++            int ia = (int)floorf(xa), ib = (int)ceilf(xb);
++            if (ib <= ia + 1) {
++                float m = 0.5f * (xa + xb) - ia;
++                row[ia] += d - d * m;
++                row[ia + 1] += d * m;
++                continue;
++            }
++            float s = 1 / (xb - xa), fa = xa - ia, a0 = 0.5f * s * (1 - fa) * (1 - fa), fb = xb - ib + 1, am = 0.5f * s * fb * fb;
++            row[ia] += d * a0;
++            if (ib == ia + 2)
++                row[ia + 1] += d * (1 - a0 - am);
++            else {
++                float a1 = s * (1.5f - fa);
++                row[ia + 1] += d * (a1 - a0);
++                for (int i = ia + 2; i < ib - 1; ++i)
++                    row[i] += d * s;
++                float a2 = a1 + (ib - ia - 3) * s;
++                row[ib - 1] += d * (1 - a2 - am);
++            }
++            row[ib] += d * am;
++        }
++    }
++
++    static float sagitta(SkPoint a, SkPoint m, SkPoint b)
++    {
++        float length = SkPoint::Distance(a, b);
++        return length ? fabsf((b.fX - a.fX) * (a.fY - m.fY) - (a.fX - m.fX) * (b.fY - a.fY)) / length : SkPoint::Distance(a, m);
++    }
++
++    void conic(const SkConic& c, int depth)
++    {
++        if (depth >= kLdsMaxDepth || sagitta(c.fPts[0], c.evalAt(0.5f), c.fPts[2]) <= kLdsFlatness) {
++            line(c.fPts[0], c.fPts[2]);
++            return;
++        }
++        SkConic halves[2];
++        if (!c.chopAt(0.5f, halves)) {
++            line(c.fPts[0], c.fPts[2]);
++            return;
++        }
++        conic(halves[0], depth + 1);
++        conic(halves[1], depth + 1);
++    }
++
++    void cubic(const SkPoint p[4], int depth)
++    {
++        // its control points' distance from the chord (3/4 of it bounds the curve's): an S-curve's midpoint can lie on
++        // the chord; for an arc's cubic it is the arc's own sagitta
++        float flat = 0.75f * std::max(sagitta(p[0], p[1], p[3]), sagitta(p[0], p[2], p[3]));
++        if (depth >= kLdsMaxDepth || flat <= kLdsFlatness) {
++            line(p[0], p[3]);
++            return;
++        }
++        SkPoint halves[7];
++        SkChopCubicAtHalf(p, halves);
++        cubic(halves, depth + 1);
++        cubic(halves + 3, depth + 1);
++    }
++};
++
++// the path's coverage on `ir`, blitted on its rows inside `clip`; false (nothing blitted): not this path's case
++bool ldsAppleFillPath(const SkPathRaw& path, SkBlitter* blitter, const SkIRect& ir, const SkIRect& clip)
++{
++    if (path.fillType() != SkPathFillType::kWinding || (int64_t)ir.width() * ir.height() > kLdsMaxPixels)
++        return false;
++    SkIRect visible;
++    if (!visible.intersect(ir, clip))
++        return true;
++    LdsCoverage coverage(ir);
++    SkPoint start = { 0, 0 }, last = { 0, 0 };
++    bool open = false;
++    SkPathIter iter = path.iter();
++    while (auto rec = iter.next()) {
++        const SkPoint* p = rec->fPoints.data();
++        switch (rec->fVerb) {
++        case SkPathVerb::kMove:
++            if (open)
++                coverage.line(last, start);  // a fill closes every contour
++            start = last = p[0];
++            open = true;
++            break;
++        case SkPathVerb::kLine:
++            coverage.line(p[0], p[1]);
++            last = p[1];
++            break;
++        case SkPathVerb::kQuad:
++            coverage.conic(SkConic(p, 1), 0);
++            last = p[2];
++            break;
++        case SkPathVerb::kConic:
++            coverage.conic(SkConic(p, rec->conicWeight()), 0);
++            last = p[2];
++            break;
++        case SkPathVerb::kCubic:
++            coverage.cubic(p, 0);
++            last = p[3];
++            break;
++        case SkPathVerb::kClose:
++            coverage.line(last, start);
++            last = start;
++            open = false;
++            break;
++        }
++    }
++    if (open)
++        coverage.line(last, start);
++    // the running sums become the coverage; a path that covers some place twice (a self-crossing star, overlapping
++    // contours of one direction) is left to Skia's AA, which keeps the crossings' coverage: summed areas would not
++    int stride = ir.width() + 2;
++    for (int y = 0; y < ir.height(); ++y) {
++        float* row = &coverage.fCells[size_t(y) * stride], sum = 0;
++        for (int x = 0; x < ir.width(); ++x) {
++            sum += row[x];
++            if (fabsf(sum) > 1.001f)
++                return false;
++            row[x] = fabsf(sum);
++        }
++    }
++    int width = visible.width();
++    std::vector<SkAlpha> alphas(width);
++    std::vector<int16_t> runs(width + 1, 1);
++    runs[width] = 0;
++    for (int y = visible.fTop; y < visible.fBottom; ++y) {
++        const float* row = &coverage.fCells[size_t(y - ir.fTop) * stride + (visible.fLeft - ir.fLeft)];
++        bool any = false;
++        for (int i = 0; i < width; ++i) {
++            alphas[i] = (SkAlpha)lrintf(std::min(1.f, row[i]) * 255);
++            any |= alphas[i] != 0;
++        }
++        if (any)
++            blitter->blitAntiH(visible.fLeft, y, alphas.data(), runs.data());
++    }
++    return true;
++}
++
++} // namespace
+ 
+ static SkIRect safeRoundOut(const SkRect& src) {
+     // roundOut will pin huge floats to max/min int
+@@ -127,7 +317,8 @@
+         sk_blit_above(blitter, ir, *clipRgn);
+     }
+ 
+-    SkScan::AAAFillPath(path, blitter, ir, clipRgn->getBounds(), forceRLE);
++    if (isInverse || !ldsAppleCoverage() || !ldsAppleFillPath(path, blitter, ir, clipRgn->getBounds()))
++        SkScan::AAAFillPath(path, blitter, ir, clipRgn->getBounds(), forceRLE);
+ 
+     if (isInverse) {
+         sk_blit_below(blitter, ir, *clipRgn);

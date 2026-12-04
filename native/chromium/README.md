@@ -1,0 +1,63 @@
+# Building LDS Chromium
+
+LDS runs Chrome identities only on its own Chromium build: **Chromium 158.0.8127.107** (the current Stable; `VERSION`
+pins the source and its checksum) with the changes in this directory. Build it once per machine and per Chromium
+release; LDS finds the result by itself and checks it against its manifest before every start.
+
+`python3 native/stable.py` tells whether the pinned version is still the current Stable; the recipes build only that.
+Before downloading anything, each recipe checks the free disk and memory and picks how many jobs to run.
+
+## Linux (x86_64)
+
+Ubuntu 26.04 or Debian, about 25 GB of disk, 4 hours on 8 cores. Fedora and Silverblue: inside a `toolbox` or
+`distrobox` with Ubuntu 26.04; the result runs on the host.
+
+```sh
+sudo apt install build-essential git python3 curl xz-utils ninja-build
+native/chromium/build.sh ~/chromium-build /opt/lds-chromium-158.0.8127.107
+```
+
+The first argument is the work directory (sources and build tree), the second where the build is installed. Running the
+same command again after an update rebuilds only what changed.
+
+## Windows 11+
+
+Visual Studio 2026 or its Build Tools with "Desktop development with C++" and ATL, Git and Python 3 on `PATH`; about
+60 GB for the source tree.
+
+```bat
+powershell -ExecutionPolicy Bypass -File native\chromium\win\setup.ps1 -Root C:\cr
+native\chromium\win\build.cmd C:\cr 16 %ProgramData%\LDS\lds-chromium-158.0.8127.107
+```
+
+`setup.ps1` checks out the release and the Windows SDK it needs; `build.cmd` builds, runs the build's tests and
+installs into the last argument. The second argument is the number of jobs (about 2.5 GB of memory each).
+
+## macOS (Apple Silicon)
+
+Xcode (not only the Command Line Tools) and Git. Intel Macs are not supported.
+
+```sh
+mkdir -p ~/cr && cd ~/cr
+git clone https://chromium.googlesource.com/chromium/tools/depot_tools.git
+export PATH="$HOME/cr/depot_tools:$PATH"
+cat > .gclient <<'GCLIENT'
+solutions = [{"name": "src", "url": "https://chromium.googlesource.com/chromium/src.git@refs/tags/158.0.8127.107",
+              "managed": False, "custom_deps": {}, "custom_vars": {}}]
+target_os = ["mac"]
+GCLIENT
+gclient sync --no-history
+cd -   # back to the LDS checkout
+native/chromium/mac/build.sh ~/cr 6 ~/Library/Application\ Support/LDS/lds-chromium-158.0.8127.107
+```
+
+## Where LDS looks for builds
+
+| OS | Location |
+|---|---|
+| Linux | `/opt/lds-chromium-<version>` |
+| Windows | `%ProgramData%\LDS\lds-chromium-<version>` |
+| macOS | `~/Library/Application Support/LDS/lds-chromium-<version>` |
+
+Another location: `chromium_path` in the configuration or `LDS_CHROMIUM`. Settings → Browser builds → Refresh picks up
+a new build; `lds doctor` shows which build is in use.

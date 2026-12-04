@@ -1,0 +1,147 @@
+macOS: camera frames cocoa
+--- a/Source/WebCore/platform/mediastream/cocoa/MockRealtimeVideoSourceCocoa.h
++++ b/Source/WebCore/platform/mediastream/cocoa/MockRealtimeVideoSourceCocoa.h
+@@ -58,6 +58,7 @@
+     PlatformLayer* platformLayer() const;
+     void updateSampleBuffer() final;
+     bool canResizeVideoFrames() const final { return true; }
++    RefPtr<NativeImage> ldsDecodeJPEG(std::span<const uint8_t>) final; // LDS (mac 0031): VideoToolbox's
+ 
+     std::unique_ptr<ImageTransferSessionVT> m_imageTransferSession;
+     size_t m_pixelGenerationFailureCount { 0 };
+--- a/Source/WebCore/platform/mediastream/cocoa/MockRealtimeVideoSourceCocoa.mm
++++ b/Source/WebCore/platform/mediastream/cocoa/MockRealtimeVideoSourceCocoa.mm
+@@ -33,9 +33,12 @@
+ 
+ #if ENABLE(MEDIA_STREAM)
+ 
++#import "CVUtilities.h"
++#import "ColorSpaceCG.h"
+ #import "GraphicsContextCG.h"
+ #import "ImageBuffer.h"
+ #import "ImageTransferSessionVT.h"
++#import "Logging.h"
+ #import "MediaConstraints.h"
+ #import "MockRealtimeMediaSourceCenter.h"
+ #import "NativeImage.h"
+@@ -51,6 +54,7 @@
+ #import <wtf/MediaTime.h>
+ 
+ #import "CoreVideoSoftLink.h"
++#import "VideoToolboxSoftLink.h"
+ #import <pal/cf/CoreMediaSoftLink.h>
+ 
+ namespace WebCore {
+@@ -85,6 +89,69 @@
+ 
+ MockRealtimeVideoSourceMac::~MockRealtimeVideoSourceMac() = default;
+ 
++// LDS (mac 0031): a camera file's or ring's JPEG picture (0056, 0064) decoded by VideoToolbox. Cocoa captures in the
++// GPU process, which switches ImageIO's decoding off (GPUProcess.cpp: setImageSourceAllowableTypes({ })), so
++// ImageDecoderCG gave no picture and every frame was the fill colour (black); VideoToolbox's JPEG decoder is not
++// ImageIO, and the GPU process keeps its restriction. It takes 4:2:0 pictures only (4:2:2 and 4:4:4 fail: LDS renders its
++// cameras' JPEGs 4:2:0, lds.media.cameras.pipeline). A web process that captures (CaptureVideoInGPUProcessEnabled off) has
++// no VideoToolbox JPEG decoder in its sandbox: ImageIO there.
++static RefPtr<NativeImage> ldsDecodeJPEGWithVideoToolbox(std::span<const uint8_t> jpeg)
++{
++    // the format description must have the picture's size: its frame header's (SOFn, FFC0-FFCF but DHT, JPG and DAC)
++    int32_t width = 0, height = 0;
++    for (size_t i = 2; i + 9 < jpeg.size() && jpeg[i] == 0xFF;) {
++        uint8_t marker = jpeg[i + 1];
++        if (marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 && marker != 0xCC) {
++            height = jpeg[i + 5] << 8 | jpeg[i + 6];
++            width = jpeg[i + 7] << 8 | jpeg[i + 8];
++            break;
++        }
++        i += 2 + (jpeg[i + 2] << 8 | jpeg[i + 3]);
++    }
++    CMVideoFormatDescriptionRef rawFormat = nullptr;
++    if (!width || !height || PAL::CMVideoFormatDescriptionCreate(kCFAllocatorDefault, kCMVideoCodecType_JPEG, width, height, nullptr, &rawFormat))
++        return nullptr;
++    RetainPtr format = adoptCF(rawFormat);
++    CMBlockBufferRef rawBlock = nullptr;
++    if (PAL::CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, const_cast<uint8_t*>(jpeg.data()), jpeg.size(), kCFAllocatorNull, nullptr, 0, jpeg.size(), 0, &rawBlock))
++        return nullptr;
++    RetainPtr block = adoptCF(rawBlock);
++    CMSampleBufferRef rawSample = nullptr;
++    size_t size = jpeg.size();
++    if (PAL::CMSampleBufferCreateReady(kCFAllocatorDefault, block.get(), format.get(), 1, 0, nullptr, 1, &size, &rawSample))
++        return nullptr;
++    RetainPtr sample = adoptCF(rawSample);
++    // shortcut: a session per picture (about 1.5 ms of a 1280x720 picture's 4 ms); keep one per size if clips cost too much
++    VTDecompressionSessionRef rawSession = nullptr;
++    NSDictionary *attributes = @{ (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA) };
++    if (auto error = VTDecompressionSessionCreate(kCFAllocatorDefault, format.get(), nullptr, (__bridge CFDictionaryRef)attributes, nullptr, &rawSession)) {
++        RELEASE_LOG_ERROR(WebRTC, "LDS_CAPTURE_LIST: no VideoToolbox JPEG decoder for the camera's picture (%d)", static_cast<int>(error));
++        return nullptr;
++    }
++    RetainPtr session = adoptCF(rawSession);
++    __block RetainPtr<CVPixelBufferRef> picture;
++    auto status = VTDecompressionSessionDecodeFrameWithOutputHandler(session.get(), sample.get(), 0, nullptr, ^(OSStatus result, VTDecodeInfoFlags, CVImageBufferRef image, CMTime, CMTime) {
++        if (!result && image && CFGetTypeID(image) == CVPixelBufferGetTypeID())
++            picture = (CVPixelBufferRef)image;
++    });
++    VTDecompressionSessionWaitForAsynchronousFrames(session.get());
++    VTDecompressionSessionInvalidate(session.get());
++    if (status || !picture) {
++        RELEASE_LOG_ERROR(WebRTC, "LDS_CAPTURE_LIST: VideoToolbox decoded no picture of the camera's JPEG (%d; 4:2:0 only)", static_cast<int>(status));
++        return nullptr;
++    }
++    // an untagged JPEG is sRGB, as ImageIO takes it (VideoToolbox's colour attachments turned red into 245, 36, 0)
++    RetainPtr image = createImageFrom32BGRAPixelBuffer(WTF::move(picture), sRGBColorSpaceSingleton());
++    return image ? NativeImage::create(WTF::move(image)) : nullptr;
++}
++
++RefPtr<NativeImage> MockRealtimeVideoSourceMac::ldsDecodeJPEG(std::span<const uint8_t> jpeg)
++{
++    if (RefPtr image = ldsDecodeJPEGWithVideoToolbox(jpeg))
++        return image;
++    return MockRealtimeVideoSource::ldsDecodeJPEG(jpeg);
++}
++
+ void MockRealtimeVideoSourceMac::updateSampleBuffer()
+ {
+     ASSERT(!isMainThread());
+--- a/Source/WebCore/platform/mock/MockRealtimeVideoSource.cpp
++++ b/Source/WebCore/platform/mock/MockRealtimeVideoSource.cpp
+@@ -198,16 +198,22 @@
+ // LDS (0056): the next frame of the camera's MJPEG file (JPEG pictures one after another, as ffmpeg's mjpeg muxer and
+ // Chromium's file camera have them), decoded with WebCore's own image decoders and scaled to the capture size; a
+ // one-frame file (a photo) is decoded once. False when the file cannot be read: the test pattern.
++RefPtr<NativeImage> MockRealtimeVideoSource::ldsDecodeJPEG(std::span<const uint8_t> jpeg)
++{
++    Ref frame = SharedBuffer::create(jpeg);
++    RefPtr decoder = ImageDecoder::create(frame.get(), "image/jpeg"_s, AlphaOption::Premultiplied, GammaAndColorProfileOption::Applied);
++    if (!decoder)
++        return nullptr;
++    decoder->setData(frame.get(), true);
++    auto image = decoder->createFrameImageAtIndex(0);
++    return image ? NativeImage::create(WTF::move(image)) : nullptr;
++}
++
+ bool MockRealtimeVideoSource::drawLDSFile(GraphicsContext& context)
+ {
+     auto decode = [&](std::span<const uint8_t> jpeg) {
+-        Ref frame = SharedBuffer::create(jpeg);
+-        RefPtr decoder = ImageDecoder::create(frame.get(), "image/jpeg"_s, AlphaOption::Premultiplied, GammaAndColorProfileOption::Applied);
+-        if (decoder) {
+-            decoder->setData(frame.get(), true);
+-            if (auto image = decoder->createFrameImageAtIndex(0))
+-                m_ldsImage = NativeImage::create(WTF::move(image));
+-        }
++        if (RefPtr image = ldsDecodeJPEG(jpeg))
++            m_ldsImage = WTF::move(image);
+     };
+     if (m_ldsFile.endsWith(".ring"_s)) {
+         // 0064: a live camera, the newest frame of LDS's ring (decoded once per new frame; the last one while nothing
+--- a/Source/WebCore/platform/mock/MockRealtimeVideoSource.h
++++ b/Source/WebCore/platform/mock/MockRealtimeVideoSource.h
+@@ -67,6 +67,8 @@
+     MockRealtimeVideoSource(String&& deviceID, AtomString&& name, MediaDeviceHashSalts&&, std::optional<PageIdentifier>);
+ 
+     virtual void updateSampleBuffer() = 0;
++    // LDS (0056): one JPEG picture of a camera's file or ring (WebCore's image decoders; Cocoa: mac 0031)
++    virtual RefPtr<NativeImage> ldsDecodeJPEG(std::span<const uint8_t>);
+ 
+     Seconds elapsedTime();
+     void settingsDidChange(OptionSet<RealtimeMediaSourceSettings::Flag>) override;

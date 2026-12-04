@@ -1,0 +1,378 @@
+LDS-Features: webgl_caps
+--- a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
++++ b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
+@@ -32,11 +32,13 @@
+ 
+ #include "base/bit_cast.h"
+ #include "base/byte_size.h"
++#include "base/command_line.h"
+ #include "base/compiler_specific.h"
+ #include "base/feature_list.h"
+ #include "base/memory/scoped_refptr.h"
+ #include "base/metrics/histogram_functions.h"
+ #include "base/metrics/histogram_macros.h"
++#include "base/no_destructor.h"
+ #include "base/notimplemented.h"
+ #include "base/numerics/checked_math.h"
+ #include "base/strings/stringprintf.h"
+@@ -59,6 +61,7 @@
+ #include "gpu/command_buffer/common/sync_token.h"
+ #include "gpu/config/gpu_driver_bug_workaround_type.h"
+ #include "gpu/config/gpu_feature_info.h"
++#include "gpu/config/lds_webgl_caps.h"
+ #include "media/base/format_utils.h"
+ #include "media/base/video_frame.h"
+ #include "media/gfx/paint_canvas_video_renderer.h"
+@@ -773,16 +776,55 @@
+   return context_provider;
+ }
+ 
++namespace {
++
++// Local Device Studio: the WebGL versions and extensions a page may use, from the stock
++// --disable-webgl(2) switches and --lds-webgl-caps (gpu/config/lds_webgl_caps.h). Parsed
++// once per process and read from worker threads too, hence std:: types.
++struct LdsWebGLCaps {
++  bool webgl1 = true;
++  bool webgl2 = true;
++  std::array<std::optional<std::vector<std::string>>, 2> extensions;  // WebGL1, WebGL2
++};
++
++const LdsWebGLCaps& GetLdsWebGLCaps() {
++  static const base::NoDestructor<LdsWebGLCaps> caps([] {
++    LdsWebGLCaps c;
++    if (base::CommandLine::InitializedForCurrentProcess()) {
++      const base::CommandLine& cl = *base::CommandLine::ForCurrentProcess();
++      c.webgl1 = !cl.HasSwitch("disable-webgl");
++      c.webgl2 = c.webgl1 && !cl.HasSwitch("disable-webgl2");
++    }
++    if (std::optional<base::DictValue> json = gpu::LdsWebGLCapsSwitch()) {
++      c.webgl2 = c.webgl2 && json->FindBool("webgl2").value_or(true);
++      for (size_t i = 0; i < 2; ++i) {
++        if (const base::ListValue* list = json->FindList(i ? "ext2" : "ext1")) {
++          auto& names = c.extensions[i].emplace();
++          for (const base::Value& name : *list) {
++            names.push_back(name.GetString());
++          }
++        }
++      }
++    }
++    return c;
++  }());
++  return *caps;
++}
++
++}  // namespace
++
+ std::unique_ptr<WebGraphicsContext3DProvider>
+ WebGLRenderingContextBase::CreateWebGraphicsContext3DProvider(
+     CanvasRenderingContextHost* host,
+     const CanvasContextCreationAttributesCore& attributes,
+     Platform::WebGLContextType context_type,
+     Platform::WebGLContextInfo* context_info) {
++  // Local Device Studio: GetLdsWebGLCaps() applies to every canvas; stock Chrome honours
++  // --disable-webgl(2) only for HTMLCanvasElement, not OffscreenCanvas (also in workers).
+   if ((context_type == Platform::kWebGL1ContextType &&
+-       !host->IsWebGL1Enabled()) ||
++       (!host->IsWebGL1Enabled() || !GetLdsWebGLCaps().webgl1)) ||
+       (context_type == Platform::kWebGL2ContextType &&
+-       !host->IsWebGL2Enabled())) {
++       (!host->IsWebGL2Enabled() || !GetLdsWebGLCaps().webgl2))) {
+     host->HostDispatchEvent(WebGLContextEvent::Create(
+         event_type_names::kWebglcontextcreationerror,
+         "disabled by enterprise policy or commandline switch"));
+@@ -3096,6 +3138,12 @@
+     return;
+   if (!ValidateCompressedTexFormat("compressedTexImage2D", internalformat))
+     return;
++  // Local Device Studio: ANGLE checks only the host's limits; enforce the reported ones,
++  // which --lds-webgl-caps may lower (here and in the other texture/renderbuffer calls).
++  if (!ValidateTexFuncLevel("compressedTexImage2D", target, level) ||
++      !ValidateTexFuncDimensions("compressedTexImage2D", kTexImage, target,
++                                 level, width, height, 1))
++    return;
+   GLsizei data_length;
+   if (!ExtractDataLengthIfValid("compressedTexImage2D", data, &data_length))
+     return;
+@@ -3197,6 +3245,10 @@
+     return;
+   if (!ValidateSettableTexFormat("copyTexImage2D", internalformat))
+     return;
++  if (!ValidateTexFuncLevel("copyTexImage2D", target, level) ||
++      !ValidateTexFuncDimensions("copyTexImage2D", kTexImage, target, level,
++                                 width, height, 1))
++    return;
+   WebGLFramebuffer* read_framebuffer_binding = nullptr;
+   if (!ValidateReadBufferAndGetInfo("copyTexImage2D", read_framebuffer_binding))
+     return;
+@@ -3933,6 +3985,12 @@
+     return false;
+   if (disabled_extensions_.Contains(String(tracker->ExtensionName())))
+     return false;
++  // Local Device Studio: only the extensions listed for the profile's device, if any.
++  const auto& allowed = GetLdsWebGLCaps().extensions[IsWebGL2() ? 1 : 0];
++  if (allowed &&
++      !std::ranges::contains(*allowed, std::string_view(tracker->ExtensionName()))) {
++    return false;
++  }
+   return true;
+ }
+ 
+@@ -5532,6 +5590,12 @@
+   }
+   if (!ValidateSize(function_name, width, height))
+     return;
++  if (width > max_renderbuffer_size_ || height > max_renderbuffer_size_) {
++    // Local Device Studio: enforce the reported limit (--lds-webgl-caps may lower it).
++    SynthesizeGLError(GL_INVALID_VALUE, function_name,
++                      "width or height > MAX_RENDERBUFFER_SIZE");
++    return;
++  }
+   RenderbufferStorageImpl(target, 0, internalformat, width, height,
+                           function_name);
+   ApplyDepthAndStencilTest();
+@@ -7728,7 +7792,10 @@
+                                          GLsizei height) {
+   if (isContextLost())
+     return;
+-  ContextGL()->Viewport(x, y, width, height);
++  // Local Device Studio: clamp like GL to MAX_VIEWPORT_DIMS as reported, which
++  // --lds-webgl-caps may lower below the host's (ANGLE clamps to the host's only).
++  ContextGL()->Viewport(x, y, std::min(width, max_viewport_dims_[0]),
++                        std::min(height, max_viewport_dims_[1]));
+ }
+ 
+ // Added to provide a unified interface with CanvasRenderingContext2D. Prefer
+--- a/third_party/blink/renderer/modules/webgl/webgl2_rendering_context_base.cc
++++ b/third_party/blink/renderer/modules/webgl/webgl2_rendering_context_base.cc
+@@ -1099,6 +1099,13 @@
+   }
+   if (!ValidateSize("renderbufferStorage", width, height))
+     return;
++  if (width > max_renderbuffer_size_ || height > max_renderbuffer_size_) {
++    // Local Device Studio: ANGLE checks only the host's limits; enforce the reported ones,
++    // which --lds-webgl-caps may lower (here and in the texture calls below).
++    SynthesizeGLError(GL_INVALID_VALUE, function_name,
++                      "width or height > MAX_RENDERBUFFER_SIZE");
++    return;
++  }
+   if (samples < 0) {
+     SynthesizeGLError(GL_INVALID_VALUE, function_name, "samples < 0");
+     return;
+@@ -1876,6 +1883,11 @@
+     return;
+   }
+ 
++  if (!ValidateTexFuncDimensions(
++          "texStorage2D", kTexImage,
++          target == GL_TEXTURE_CUBE_MAP ? GL_TEXTURE_CUBE_MAP_POSITIVE_X : target,
++          0, width, height, 1))
++    return;
+   ContextGL()->TexStorage2DEXT(target, levels, internalformat, width, height);
+ }
+ 
+@@ -1904,6 +1916,9 @@
+     return;
+   }
+ 
++  if (!ValidateTexFuncDimensions("texStorage3D", kTexImage, target, 0, width,
++                                 height, depth))
++    return;
+   ContextGL()->TexStorage3D(target, levels, internalformat, width, height,
+                             depth);
+ }
+@@ -2473,6 +2488,10 @@
+                       "src_length_override exceeds the supported range");
+     return;
+   }
++  if (!ValidateTexFuncLevel("compressedTexImage2D", target, level) ||
++      !ValidateTexFuncDimensions("compressedTexImage2D", kTexImage, target,
++                                 level, width, height, 1))
++    return;
+   ContextGL()->CompressedTexImage2D(
+       target, level, internalformat, width, height, border, src_length_override,
+       data->ByteSpanMaybeShared().subspan(src_offset).data());
+@@ -2493,6 +2512,10 @@
+                       "no bound PIXEL_UNPACK_BUFFER");
+     return;
+   }
++  if (!ValidateTexFuncLevel("compressedTexImage2D", target, level) ||
++      !ValidateTexFuncDimensions("compressedTexImage2D", kTexImage, target,
++                                 level, width, height, 1))
++    return;
+   ContextGL()->CompressedTexImage2D(target, level, internalformat, width,
+                                     height, border, image_size,
+                                     reinterpret_cast<uint8_t*>(offset));
+@@ -2631,6 +2654,10 @@
+                       "src_length_override exceeds the supported range");
+     return;
+   }
++  if (!ValidateTexFuncLevel("compressedTexImage3D", target, level) ||
++      !ValidateTexFuncDimensions("compressedTexImage3D", kTexImage, target,
++                                 level, width, height, depth))
++    return;
+   ContextGL()->CompressedTexImage3D(
+       target, level, internalformat, width, height, depth, border,
+       src_length_override,
+@@ -2655,6 +2682,10 @@
+   }
+   if (!ValidateTexture3DBinding("compressedTexImage3D", target, true))
+     return;
++  if (!ValidateTexFuncLevel("compressedTexImage3D", target, level) ||
++      !ValidateTexFuncDimensions("compressedTexImage3D", kTexImage, target,
++                                 level, width, height, depth))
++    return;
+   ContextGL()->CompressedTexImage3D(target, level, internalformat, width,
+                                     height, depth, border, image_size,
+                                     reinterpret_cast<uint8_t*>(offset));
+--- a/gpu/command_buffer/service/gles2_cmd_decoder_passthrough.cc
++++ b/gpu/command_buffer/service/gles2_cmd_decoder_passthrough.cc
+@@ -42,6 +42,7 @@
+ #include "gpu/config/gpu_crash_keys.h"
+ #include "gpu/config/gpu_finch_features.h"
+ #include "gpu/config/gpu_switches.h"
++#include "gpu/config/lds_webgl_caps.h"
+ #include "third_party/perfetto/include/perfetto/tracing/track.h"
+ #include "ui/gl/gl_implementation.h"
+ #include "ui/gl/gl_utils.h"
+@@ -1570,6 +1571,9 @@
+         std::min(caps.max_texture_size,
+                  feature_info_->workarounds().webgl_or_caps_max_texture_size);
+   }
++  if (feature_info_->IsWebGLContext()) {  // Local Device Studio, as in GetGLCapabilities()
++    LdsClampWebGLLimit("MAX_TEXTURE_SIZE", &caps.max_texture_size);
++  }
+   caps.render_buffer_format_bgra8888 =
+       feature_info_->feature_flags().ext_render_buffer_format_bgra8888;
+   caps.msaa_is_slow = MSAAIsSlow(feature_info_->workarounds());
+@@ -1605,6 +1609,21 @@
+   }
+   caps.sync_query = feature_info_->feature_flags().chromium_sync_query;
+ 
++  // Local Device Studio: --lds-webgl-caps limits, WebGL contexts only. Blink validates
++  // against these cached values, so the lowered limit is enforced.
++  if (feature_info_->IsWebGLContext()) {
++    for (auto [name, field] : std::initializer_list<std::pair<const char*, int*>>{
++             {"MAX_TEXTURE_SIZE", &caps.max_texture_size},
++             {"MAX_CUBE_MAP_TEXTURE_SIZE", &caps.max_cube_map_texture_size},
++             {"MAX_RENDERBUFFER_SIZE", &caps.max_renderbuffer_size},
++             {"MAX_VIEWPORT_DIMS", &caps.max_viewport_width},
++             {"MAX_VIEWPORT_DIMS", &caps.max_viewport_height},
++             {"MAX_3D_TEXTURE_SIZE", &caps.max_3d_texture_size},
++             {"MAX_ARRAY_TEXTURE_LAYERS", &caps.max_array_texture_layers}}) {
++      LdsClampWebGLLimit(name, field);
++    }
++  }
++
+   return caps;
+ }
+ 
+--- a/content/browser/renderer_host/render_process_host_impl.cc
++++ b/content/browser/renderer_host/render_process_host_impl.cc
+@@ -3961,6 +3961,9 @@
+       switches::kEnableVtune,
+       switches::kEnableWebGLDeveloperExtensions,
+       switches::kEnableWebGLDraftExtensions,
++      // Local Device Studio: WebGL switches Blink checks for every canvas type.
++      switches::kDisableWebGL,
++      switches::kDisableWebGL2,
+       switches::kEnableWebGPUDeveloperFeatures,
+       switches::kFileUrlPathAlias,
+       switches::kForceDeviceScaleFactor,
+--- /dev/null
++++ b/gpu/config/lds_webgl_caps.h
+@@ -0,0 +1,94 @@
++// Local Device Studio (see native/chromium in LDS): WebGL capabilities of a weaker device.
++// --lds-webgl-caps=<base64 JSON>, all keys optional (null = absent):
++//   {"webgl2": false, "ext1": [WebGL1 extensions], "ext2": [WebGL2 extensions],
++//    "limits": {"MAX_TEXTURE_SIZE": 4096, ...}}
++// It only removes or lowers what the host has; it never substitutes GPU strings or adds noise.
++
++#ifndef GPU_CONFIG_LDS_WEBGL_CAPS_H_
++#define GPU_CONFIG_LDS_WEBGL_CAPS_H_
++
++#include <algorithm>
++#include <functional>
++#include <optional>
++#include <string>
++#include <string_view>
++
++#include "base/base64.h"
++#include "base/command_line.h"
++#include "base/containers/flat_map.h"
++#include "base/json/json_reader.h"
++#include "base/logging.h"
++#include "base/no_destructor.h"
++#include "base/values.h"
++
++namespace gpu {
++
++// A value of the switch as a JSON object; nullopt when it is malformed. The renderer, the GPU
++// process and the browser's check at startup (content/app/lds_switches.h) all use this one parser.
++inline std::optional<base::DictValue> LdsParseWebGLCaps(std::string_view value) {
++  std::string json;
++  std::optional<base::DictValue> caps;
++  if (base::Base64Decode(value, &json)) {
++    caps = base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC);
++  }
++  auto has = [&](const char* key, auto valid) {
++    const base::Value* v = caps->Find(key);
++    return !v || v->is_none() || valid(*v);  // null counts as absent
++  };
++  auto strings = [](const base::Value& v) {
++    return v.is_list() && std::ranges::all_of(v.GetList(), &base::Value::is_string);
++  };
++  if (!caps || !has("webgl2", std::mem_fn(&base::Value::is_bool)) || !has("ext1", strings) ||
++      !has("ext2", strings) || !has("limits", [](const base::Value& v) {
++        return v.is_dict() && std::all_of(v.GetDict().begin(), v.GetDict().end(),
++                                          [](const auto& kv) { return kv.second.is_int(); });
++      })) {
++    return std::nullopt;
++  }
++  return caps;
++}
++
++// The switch as a JSON object; nullopt when it is absent or malformed (logged), so a bad
++// switch never applies in part.
++inline std::optional<base::DictValue> LdsWebGLCapsSwitch() {
++  if (!base::CommandLine::InitializedForCurrentProcess() ||
++      !base::CommandLine::ForCurrentProcess()->HasSwitch("lds-webgl-caps")) {
++    return std::nullopt;
++  }
++  std::optional<base::DictValue> caps = LdsParseWebGLCaps(
++      base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII("lds-webgl-caps"));
++  LOG_IF(ERROR, !caps) << "--lds-webgl-caps ignored: not base64 JSON of the expected shape";
++  return caps;
++}
++
++// Lowers *value to the switch's limit `name` (a GL enum name). Only limits that Blink then
++// enforces with the lowered value are supported; a value below the WebGL1/ES2 minimum (ES3 for
++// the WebGL2-only ones) is ignored.
++inline void LdsClampWebGLLimit(std::string_view name, int* value) {
++  static const base::NoDestructor<base::flat_map<std::string, int, std::less<>>> limits([] {
++    // Size limits only: shader-visible ones (vertex attribs, texture units, draw buffers, and
++    // color attachments, which WebGL reports MAX_DRAW_BUFFERS with) keep the host's values in
++    // the shader compiler and in GLSL constants such as gl_MaxDrawBuffers.
++    static constexpr std::pair<const char*, int> kMinimums[] = {
++        {"MAX_TEXTURE_SIZE", 64},      {"MAX_CUBE_MAP_TEXTURE_SIZE", 16},
++        {"MAX_RENDERBUFFER_SIZE", 1},  {"MAX_VIEWPORT_DIMS", 1},
++        {"MAX_3D_TEXTURE_SIZE", 256},  {"MAX_ARRAY_TEXTURE_LAYERS", 256}};
++    base::flat_map<std::string, int, std::less<>> out;
++    std::optional<base::DictValue> caps = LdsWebGLCapsSwitch();
++    const base::DictValue* requested = caps ? caps->FindDict("limits") : nullptr;
++    for (const auto& [limit, minimum] : kMinimums) {
++      std::optional<int> v = requested ? requested->FindInt(limit) : std::nullopt;
++      if (v && *v >= minimum) {
++        out[limit] = *v;
++      }
++    }
++    return out;
++  }());
++  if (auto it = limits->find(name); it != limits->end()) {
++    *value = std::min(*value, it->second);
++  }
++}
++
++}  // namespace gpu
++
++#endif  // GPU_CONFIG_LDS_WEBGL_CAPS_H_

@@ -1,0 +1,411 @@
+LDS-Features: default_nan
+--- a/content/app/lds_switches_p.inc
++++ b/content/app/lds_switches_p.inc
+@@ -82,6 +82,8 @@
+     {.name = "lds-font-platform", .problem = FontPlatform},
+     // patch 0034 (audio_arch): WebAudio as Chrome on an arm64 device or a fixed x86-64 level computes it
+     {.name = "lds-audio-arch", .problem = AudioArch},
++    // patch 0036 (default_nan): float typed arrays and DataViews store ARM's default NaN
++    {.name = "lds-arm-default-nan", .problem = NoValue},
+ };
+ 
+ }  // namespace content::lds
+--- a/content/renderer/render_process_impl.cc
++++ b/content/renderer/render_process_impl.cc
+@@ -179,6 +179,13 @@
+ 
+   }
+ 
++  // Local Device Studio (patch 0036, --lds-arm-default-nan): float typed arrays and DataViews
++  // store the default NaN of an ARM CPU (sign bit clear), whatever the overrides above
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch("lds-arm-default-nan")) {
++    constexpr char kLdsArmDefaultNaN[] = "--lds-arm-default-nan";
++    v8::V8::SetFlagsFromString(kLdsArmDefaultNaN, sizeof(kLdsArmDefaultNaN) - 1);
++  }
++
+   bool enable_shared_array_buffer_unconditionally =
+       base::FeatureList::IsEnabled(features::kSharedArrayBuffer);
+ 
+--- a/v8/src/flags/flag-definitions.h
++++ b/v8/src/flags/flag-definitions.h
+@@ -388,6 +388,11 @@
+ DEFINE_BOOL(builtin_subclassing, true,
+             "subclassing support in built-in methods")
+ 
++// Local Device Studio (patch 0036, --lds-arm-default-nan): the default NaN of an ARM CPU
++DEFINE_BOOL(lds_arm_default_nan, false,
++            "float typed array and DataView stores write ARM's default NaN "
++            "(sign bit clear) where x86 arithmetic made its own (sign bit set)")
++
+ // If the following flag is set to `true`, the SharedArrayBuffer constructor is
+ // enabled per context depending on the callback set via
+ // `SetSharedArrayBufferConstructorEnabledCallback`. If no callback is set, the
+--- a/v8/src/codegen/external-reference.h
++++ b/v8/src/codegen/external-reference.h
+@@ -93,6 +93,7 @@
+   V(address_of_log10_offset_table, "log10_offset_table")                       \
+   V(address_of_min_int, "LDoubleConstant::min_int")                            \
+   V(address_of_js_pr_3883_flag, "v8_flags.js_pr_3883")                         \
++  V(address_of_lds_arm_default_nan_flag, "v8_flags.lds_arm_default_nan")     \
+   V(address_of_mock_arraybuffer_allocator_flag,                                \
+     "v8_flags.mock_arraybuffer_allocator")                                     \
+   V(address_of_one_half, "LDoubleConstant::one_half")                          \
+--- a/v8/src/codegen/external-reference.cc
++++ b/v8/src/codegen/external-reference.cc
+@@ -822,6 +822,10 @@
+   return ExternalReference(&v8_flags.js_pr_3883);
+ }
+ 
++ExternalReference ExternalReference::address_of_lds_arm_default_nan_flag() {
++  return ExternalReference(&v8_flags.lds_arm_default_nan);
++}
++
+ ExternalReference ExternalReference::address_of_runtime_stats_flag() {
+   return ExternalReference(&TracingFlags::runtime_stats);
+ }
+--- a/v8/src/codegen/code-stub-assembler.h
++++ b/v8/src/codegen/code-stub-assembler.h
+@@ -819,6 +819,12 @@
+   TNode<Float16RawBitsT> TruncateFloat32ToFloat16(TNode<Float32T> value);
+   TNode<Float16RawBitsT> TruncateFloat64ToFloat16(TNode<Float64T> value);
+ 
++  // Local Device Studio (patch 0036, --lds-arm-default-nan): the value a float typed array or
++  // DataView store writes, ARM's default NaN (sign bit clear) for x86's (sign bit set)
++  TNode<Float16RawBitsT> LdsArmDefaultNaN16(TNode<Float16RawBitsT> value);
++  TNode<Float32T> LdsArmDefaultNaN32(TNode<Float32T> value);
++  TNode<Float64T> LdsArmDefaultNaN64(TNode<Float64T> value);
++
+   TNode<Int32T> TruncateWordToInt32(TNode<WordT> value);
+   TNode<Int32T> TruncateIntPtrToInt32(TNode<IntPtrT> value);
+   TNode<Word32T> TruncateWord64ToWord32(TNode<Word64T> value);
+--- a/v8/src/codegen/code-stub-assembler.cc
++++ b/v8/src/codegen/code-stub-assembler.cc
+@@ -7662,6 +7662,38 @@
+   return result.value();
+ }
+ 
++// Branch-free: the sign bit flips for exactly x86's default NaN while the flag is on; the flag is
++// read at run time, since the builtins are compiled before it is set.
++TNode<Float16RawBitsT> CodeStubAssembler::LdsArmDefaultNaN16(
++    TNode<Float16RawBitsT> value) {
++  TNode<Word32T> bits = ReinterpretCast<Word32T>(value);
++  TNode<Word32T> x86 = Word32And(
++      LoadRuntimeFlag(ExternalReference::address_of_lds_arm_default_nan_flag()),
++      Word32Equal(Word32And(bits, Int32Constant(0xFFFF)),
++                  Int32Constant(0xFE00)));
++  return ReinterpretCast<Float16RawBitsT>(
++      Word32Xor(bits, Word32Shl(x86, Int32Constant(15))));
++}
++
++TNode<Float32T> CodeStubAssembler::LdsArmDefaultNaN32(TNode<Float32T> value) {
++  TNode<Word32T> bits = BitcastFloat32ToInt32(value);
++  TNode<Word32T> x86 = Word32And(
++      LoadRuntimeFlag(ExternalReference::address_of_lds_arm_default_nan_flag()),
++      Word32Equal(bits, Uint32Constant(0xFFC00000)));
++  return BitcastInt32ToFloat32(
++      Word32Xor(bits, Word32Shl(x86, Int32Constant(31))));
++}
++
++TNode<Float64T> CodeStubAssembler::LdsArmDefaultNaN64(TNode<Float64T> value) {
++  TNode<Uint32T> high = Float64ExtractHighWord32(value);
++  TNode<Word32T> x86 = Word32And(
++      LoadRuntimeFlag(ExternalReference::address_of_lds_arm_default_nan_flag()),
++      Word32And(Word32Equal(high, Uint32Constant(0xFFF80000)),
++                Word32Equal(Float64ExtractLowWord32(value), Int32Constant(0))));
++  return Float64InsertHighWord32(
++      value, Word32Xor(high, Word32Shl(x86, Int32Constant(31))));
++}
++
+ TNode<Float16RawBitsT> CodeStubAssembler::TruncateFloat64ToFloat16(
+     TNode<Float64T> value) {
+   TVARIABLE(Float16RawBitsT, float16_out);
+@@ -14450,6 +14482,14 @@
+       ElementOffsetFromIndex(index, kind, 0), kind);
+   // TODO(cbruni): Add OOB check once typed.
+   MachineRepresentation rep = ElementsKindToMachineRepresentation(kind);
++  // Local Device Studio (patch 0036, --lds-arm-default-nan)
++  if constexpr (std::is_same_v<TValue, Float16RawBitsT>) {
++    value = LdsArmDefaultNaN16(value);
++  } else if constexpr (std::is_same_v<TValue, Float32T>) {
++    value = LdsArmDefaultNaN32(value);
++  } else if constexpr (std::is_same_v<TValue, Float64T>) {
++    value = LdsArmDefaultNaN64(value);
++  }
+   StoreNoWriteBarrier(rep, elements, offset, value);
+ }
+ 
+--- a/v8/src/builtins/base.tq
++++ b/v8/src/builtins/base.tq
+@@ -1410,6 +1410,10 @@
+ extern macro TruncateFloat64ToFloat16(float64): float16_raw_bits;
+ extern macro TruncateFloat32ToFloat16(float32): float16_raw_bits;
+ extern macro TruncateFloat64ToFloat32(float64): float32;
++// Local Device Studio (patch 0036, --lds-arm-default-nan): ARM's default NaN at a float store
++extern macro LdsArmDefaultNaN16(float16_raw_bits): float16_raw_bits;
++extern macro LdsArmDefaultNaN32(float32): float32;
++extern macro LdsArmDefaultNaN64(float64): float64;
+ extern macro TruncateHeapNumberValueToWord32(HeapNumber): int32;
+ extern macro LoadJSArrayElementsMap(
+     constexpr ElementsKind, NativeContext): Map;
+--- a/v8/src/builtins/data-view.tq
++++ b/v8/src/builtins/data-view.tq
+@@ -820,7 +820,7 @@
+             littleEndian);
+       } else if constexpr (kind == ElementsKind::FLOAT16_ELEMENTS) {
+         const floatValue: float16_raw_bits =
+-            TruncateFloat64ToFloat16(doubleValue);
++            LdsArmDefaultNaN16(TruncateFloat64ToFloat16(doubleValue));
+         StoreDataView16(
+             buffer, bufferIndex, BitcastFloat16ToUint32(floatValue),
+             littleEndian);
+@@ -831,13 +831,15 @@
+             buffer, bufferIndex, TruncateFloat64ToWord32(doubleValue),
+             littleEndian);
+       } else if constexpr (kind == ElementsKind::FLOAT32_ELEMENTS) {
+-        const floatValue: float32 = TruncateFloat64ToFloat32(doubleValue);
++        const floatValue: float32 =
++            LdsArmDefaultNaN32(TruncateFloat64ToFloat32(doubleValue));
+         StoreDataView32(
+             buffer, bufferIndex, BitcastFloat32ToInt32(floatValue),
+             littleEndian);
+       } else if constexpr (kind == ElementsKind::FLOAT64_ELEMENTS) {
+-        const lowWord: uint32 = Float64ExtractLowWord32(doubleValue);
+-        const highWord: uint32 = Float64ExtractHighWord32(doubleValue);
++        const storedValue: float64 = LdsArmDefaultNaN64(doubleValue);
++        const lowWord: uint32 = Float64ExtractLowWord32(storedValue);
++        const highWord: uint32 = Float64ExtractHighWord32(storedValue);
+         StoreDataView64(buffer, bufferIndex, lowWord, highWord, littleEndian);
+       }
+     }
+--- a/v8/src/objects/elements.cc
++++ b/v8/src/objects/elements.cc
+@@ -4724,16 +4724,36 @@
+   return isolate->factory()->NewNumberFromUint(value);
+ }
+ 
++// Local Device Studio (patch 0036, --lds-arm-default-nan): a float typed array store writes
++// ARM's default NaN (sign bit clear) for x86's (sign bit set), as the builtins and JIT code do.
++uint16_t LdsArmDefaultNaN(uint16_t v) {
++  return V8_UNLIKELY(v8_flags.lds_arm_default_nan) && v == 0xFE00
++             ? uint16_t{0x7E00}
++             : v;
++}
++float LdsArmDefaultNaN(float v) {
++  return V8_UNLIKELY(v8_flags.lds_arm_default_nan) &&
++                 base::bit_cast<uint32_t>(v) == 0xFFC00000u
++             ? base::bit_cast<float>(0x7FC00000u)
++             : v;
++}
++double LdsArmDefaultNaN(double v) {
++  return V8_UNLIKELY(v8_flags.lds_arm_default_nan) &&
++                 base::bit_cast<uint64_t>(v) == 0xFFF8000000000000u
++             ? base::bit_cast<double>(uint64_t{0x7FF8000000000000u})
++             : v;
++}
++
+ // static
+ template <>
+ uint16_t TypedElementsAccessor<FLOAT16_ELEMENTS>::FromScalar(double value) {
+-  return DoubleToFloat16(value);
++  return LdsArmDefaultNaN(DoubleToFloat16(value));
+ }
+ 
+ // static
+ template <>
+ float TypedElementsAccessor<FLOAT32_ELEMENTS>::FromScalar(double value) {
+-  return DoubleToFloat32(value);
++  return LdsArmDefaultNaN(DoubleToFloat32(value));
+ }
+ 
+ // static
+@@ -4765,7 +4785,7 @@
+ // static
+ template <>
+ double TypedElementsAccessor<FLOAT64_ELEMENTS>::FromScalar(double value) {
+-  return value;
++  return LdsArmDefaultNaN(value);
+ }
+ 
+ // static
+@@ -4944,7 +4964,7 @@
+ template <>
+ uint16_t TypedElementsAccessor<RAB_GSAB_FLOAT16_ELEMENTS>::FromScalar(
+     double value) {
+-  return DoubleToFloat16(value);
++  return LdsArmDefaultNaN(DoubleToFloat16(value));
+ }
+ 
+ // static
+@@ -4972,7 +4992,7 @@
+ template <>
+ float TypedElementsAccessor<RAB_GSAB_FLOAT32_ELEMENTS>::FromScalar(
+     double value) {
+-  return DoubleToFloat32(value);
++  return LdsArmDefaultNaN(DoubleToFloat32(value));
+ }
+ 
+ // static
+@@ -4986,7 +5006,7 @@
+ template <>
+ double TypedElementsAccessor<RAB_GSAB_FLOAT64_ELEMENTS>::FromScalar(
+     double value) {
+-  return value;
++  return LdsArmDefaultNaN(value);
+ }
+ 
+ // static
+--- a/v8/src/maglev/x64/maglev-assembler-x64-inl.h
++++ b/v8/src/maglev/x64/maglev-assembler-x64-inl.h
+@@ -774,12 +774,49 @@
+   movl(dst, src);
+ }
+ 
++// Local Device Studio (patch 0036, --lds-arm-default-nan): a float typed array or DataView store
++// writes ARM's default NaN (sign bit clear) for x86's (sign bit set); `bits` holds the value.
++inline void LdsArmDefaultNaN32(MaglevAssembler* masm, Register bits) {
++  Label keep;
++  masm->cmpl(bits, Immediate(static_cast<int32_t>(0xFFC00000)));
++  masm->j(not_equal, &keep, Label::kNear);
++  masm->movl(bits, Immediate(0x7FC00000));
++  masm->bind(&keep);
++}
++inline void LdsArmDefaultNaN64(MaglevAssembler* masm, Register bits) {
++  Label keep;
++  masm->rolq(bits, Immediate(13));  // 0xFFF8000000000000 is 0x1FFF now
++  masm->cmpq(bits, Immediate(0x1FFF));
++  masm->j(not_equal, &keep, Label::kNear);
++  masm->movl(bits, Immediate(0x0FFF));  // 0x7FF8000000000000, rotated alike
++  masm->bind(&keep);
++  masm->rorq(bits, Immediate(13));
++}
++// A float64 typed array element (StoreFloat64 also spills and fills HeapNumbers: unchanged).
++inline void LdsStoreTypedFloat64(MaglevAssembler* masm, MemOperand dst,
++                                 DoubleRegister src) {
++  if (!v8_flags.lds_arm_default_nan) {
++    masm->Movsd(dst, src);
++    return;
++  }
++  masm->Movq(kScratchRegister, src);
++  LdsArmDefaultNaN64(masm, kScratchRegister);
++  masm->movq(dst, kScratchRegister);
++}
++
+ inline void MaglevAssembler::LoadFloat32(DoubleRegister dst, MemOperand src) {
+   Movss(dst, src);
+   Cvtss2sd(dst, dst);
+ }
++// Only float32 typed array and DataView elements are stored with it.
+ inline void MaglevAssembler::StoreFloat32(MemOperand dst, DoubleRegister src) {
+   Cvtsd2ss(kScratchDoubleReg, src);
++  if (v8_flags.lds_arm_default_nan) {
++    Movd(kScratchRegister, kScratchDoubleReg);
++    LdsArmDefaultNaN32(this, kScratchRegister);
++    movl(dst, kScratchRegister);
++    return;
++  }
+   Movss(dst, kScratchDoubleReg);
+ }
+ inline void MaglevAssembler::LoadFloat64(DoubleRegister dst, MemOperand src) {
+@@ -810,6 +847,7 @@
+     Register base, Register index, DoubleRegister src) {
+   Cvtsd2ss(kScratchDoubleReg, src);
+   Movd(kScratchRegister, kScratchDoubleReg);
++  if (v8_flags.lds_arm_default_nan) LdsArmDefaultNaN32(this, kScratchRegister);
+   bswapl(kScratchRegister);
+   movl(Operand(base, index, times_1, 0), kScratchRegister);
+ }
+@@ -828,11 +866,12 @@
+ inline void MaglevAssembler::StoreUnalignedFloat64(Register base,
+                                                    Register index,
+                                                    DoubleRegister src) {
+-  StoreFloat64(Operand(base, index, times_1, 0), src);
++  LdsStoreTypedFloat64(this, Operand(base, index, times_1, 0), src);
+ }
+ inline void MaglevAssembler::ReverseByteOrderAndStoreUnalignedFloat64(
+     Register base, Register index, DoubleRegister src) {
+   Movq(kScratchRegister, src);
++  if (v8_flags.lds_arm_default_nan) LdsArmDefaultNaN64(this, kScratchRegister);
+   bswapq(kScratchRegister);
+   movq(Operand(base, index, times_1, 0), kScratchRegister);
+ }
+--- a/v8/src/maglev/maglev-ir.cc
++++ b/v8/src/maglev/maglev-ir.cc
+@@ -8368,7 +8368,11 @@
+         __ StoreFloat32(operand, value);
+         break;
+       case FLOAT64_ELEMENTS:
++#if V8_TARGET_ARCH_X64
++        LdsStoreTypedFloat64(masm, operand, value);  // patch 0036
++#else
+         __ StoreFloat64(operand, value);
++#endif
+         break;
+       default:
+         UNREACHABLE();
+--- a/v8/src/compiler/turboshaft/dataview-lowering-reducer.h
++++ b/v8/src/compiler/turboshaft/dataview-lowering-reducer.h
+@@ -11,6 +11,38 @@
+ 
+ #include "src/compiler/turboshaft/define-assembler-macros.inc"
+ 
++// Local Device Studio (patch 0036, --lds-arm-default-nan): the value a float typed array or
++// DataView store writes, ARM's default NaN (sign bit clear) for x86's (sign bit set); JIT code
++// reads the flag when it is compiled. Branch-free: the sign bit flips for exactly that NaN.
++template <typename Assembler>
++OpIndex LdsArmDefaultNaN(Assembler& a, ExternalArrayType type, OpIndex value) {
++  if (!v8_flags.lds_arm_default_nan) return value;
++  switch (type) {
++    case kExternalFloat16Array: {  // raw bits in a Word32
++      V<Word32> bits = V<Word32>::Cast(value);
++      V<Word32> x86 = a.Word32Equal(a.Word32BitwiseAnd(bits, 0xFFFF), 0xFE00);
++      return a.Word32BitwiseXor(bits, a.Word32ShiftLeft(x86, 15));
++    }
++    case kExternalFloat32Array: {
++      V<Word32> bits = a.BitcastFloat32ToWord32(V<Float32>::Cast(value));
++      V<Word32> x86 = a.Word32Equal(bits, 0xFFC00000);
++      return a.BitcastWord32ToFloat32(
++          a.Word32BitwiseXor(bits, a.Word32ShiftLeft(x86, 31)));
++    }
++    case kExternalFloat64Array: {
++      V<Float64> f = V<Float64>::Cast(value);
++      V<Word32> high = a.Float64ExtractHighWord32(f);
++      V<Word32> low = a.Float64ExtractLowWord32(f);
++      V<Word32> x86 = a.Word32BitwiseAnd(a.Word32Equal(high, 0xFFF80000),
++                                         a.Word32Equal(low, 0));
++      return a.BitcastWord32PairToFloat64(
++          a.Word32BitwiseXor(high, a.Word32ShiftLeft(x86, 31)), low);
++    }
++    default:
++      return value;
++  }
++}
++
+ template <typename Next>
+ class DataViewLoweringReducer : public Next {
+  public:
+@@ -99,6 +131,7 @@
+                                        ExternalArrayType element_type) {
+     const MachineType machine_type =
+         AccessBuilder::ForTypedArrayElement(element_type, true).machine_type;
++    value = LdsArmDefaultNaN(Asm(), element_type, value);  // patch 0036
+ 
+     Variable value_to_store = Asm().NewLoopInvariantVariable(
+         RegisterRepresentationForArrayType(element_type));
+--- a/v8/src/compiler/turboshaft/machine-lowering-reducer-inl.h
++++ b/v8/src/compiler/turboshaft/machine-lowering-reducer-inl.h
+@@ -21,6 +21,7 @@
+ #include "src/compiler/simplified-operator.h"
+ #include "src/compiler/turboshaft/assembler.h"
+ #include "src/compiler/turboshaft/copying-phase.h"
++#include "src/compiler/turboshaft/dataview-lowering-reducer.h"
+ #include "src/compiler/turboshaft/index.h"
+ #include "src/compiler/turboshaft/operations.h"
+ #include "src/compiler/turboshaft/opmasks.h"
+@@ -3285,6 +3286,7 @@
+                                     V<Any> value,
+                                     ExternalArrayType array_type) {
+     V<WordPtr> data_ptr = BuildTypedArrayDataPointer(base, external);
++    value = V<Any>::Cast(LdsArmDefaultNaN(Asm(), array_type, value));  // 0036
+ 
+     // Perform the actual typed element access.
+     __ StoreArrayBufferElement(

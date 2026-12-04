@@ -1,0 +1,55 @@
+macOS: next hop cocoa
+--- a/Source/WebKit/NetworkProcess/cocoa/NetworkSessionCocoa.mm
++++ b/Source/WebKit/NetworkProcess/cocoa/NetworkSessionCocoa.mm
+@@ -129,6 +129,30 @@
+ 
+ constexpr unsigned maxNumberOfIsolatedSessions { 10 };
+ 
++// LDS device-lab (mac 0026): native/webkit 0010 on Cocoa. Behind the LDS TLS proxy (LDS_NEXT_HOP_HEADER set, any
++// non-empty value) the hop that counts is the proxy's to the origin (h3, h2 or http/1.1), which it names in
++// X-LDS-Next-Hop: that is the response's nextHopProtocol, and the header is removed from the response's own message
++// before WebKit reads it, so it never reaches the page, its caches or its fetch() headers. Otherwise stock.
++static bool ldsNextHopHeader()
++{
++    static const bool enabled = [] {
++        const char* value = getenv("LDS_NEXT_HOP_HEADER");
++        return value && *value;
++    }();
++    return enabled;
++}
++
++static String ldsTakeNextHop(NSURLResponse *response)
++{
++    RetainPtr message = response ? CFURLResponseGetHTTPResponse(response._CFURLResponse) : nullptr;
++    if (!message)
++        return { };
++    RetainPtr value = adoptCF(CFHTTPMessageCopyHeaderFieldValue(message.get(), CFSTR("X-LDS-Next-Hop")));
++    CFHTTPMessageSetHeaderFieldValue(message.get(), CFSTR("X-LDS-Next-Hop"), nullptr);
++    String hop = value ? String(value.get()) : String();
++    return hop == "h3"_s || hop == "h2"_s || hop == "http/1.1"_s || hop == "http/1.0"_s ? hop : String();
++}
++
+ static NSURLSessionResponseDisposition toNSURLSessionResponseDisposition(WebCore::PolicyAction disposition)
+ {
+     switch (disposition) {
+@@ -784,7 +808,8 @@
+         networkLoadMetrics.responseEnd = dateToMonotonicTime(retainPtr(m.get().responseEndDate).get());
+         networkLoadMetrics.markComplete();
+         networkLoadMetrics.redirectCount = metrics.redirectCount;
+-        networkLoadMetrics.protocol = String(m.get().networkProtocolName);
++        if (!ldsNextHopHeader() || networkLoadMetrics.protocol.isEmpty()) // mac 0026: the proxy's hop, taken at the response
++            networkLoadMetrics.protocol = String(m.get().networkProtocolName);
+         networkLoadMetrics.cellular = m.get().cellular;
+         networkLoadMetrics.expensive = m.get().expensive;
+         networkLoadMetrics.constrained = m.get().constrained;
+@@ -892,6 +917,10 @@
+             WebCore::adjustMIMETypeIfNecessary(response._CFURLResponse, isMainResourceLoad ? WebCore::IsMainResourceLoad::Yes : WebCore::IsMainResourceLoad::No, isNoSniff ? WebCore::IsNoSniffSet::Yes : WebCore::IsNoSniffSet::No);
+         }
+ 
++        if (ldsNextHopHeader()) { // mac 0026: before WebKit reads the headers
++            if (auto hop = ldsTakeNextHop(response); !hop.isEmpty())
++                networkDataTask->networkLoadMetrics().protocol = WTF::move(hop);
++        }
+         WebCore::ResourceResponse resourceResponse(response);
+         if (!resourceResponse.url().hasSpecialScheme())
+             privateRelayed = PrivateRelayed::No;

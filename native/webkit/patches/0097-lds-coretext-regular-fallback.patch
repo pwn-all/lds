@@ -1,0 +1,32 @@
+Subject: [PATCH] LDS: coretext regular fallback
+
+--- a/Source/WebCore/platform/graphics/skia/FontCacheSkia.cpp
++++ b/Source/WebCore/platform/graphics/skia/FontCacheSkia.cpp
+@@ -221,7 +221,9 @@
+     auto primaryFamily = LDSCoreText::familyName(*face);
+     bool han = uscript_getScript(character, &status) == USCRIPT_HAN;
+     // CoreText's fallback face has the primary face's weight (Futura's default face, Medium: Helvetica Bold and PingFang
+-    // Medium after it), the family's face nearest by CoreText's weight trait (fontconfig's nearest is its Regular)
++    // Medium after it), the family's face nearest by CoreText's weight trait. LDS (0097): a regular primary's (trait 0)
++    // too: fontconfig's face for 400 is by OS/2 class, Hiragino Sans W4, CoreText's W3 (OS/2 300, trait 0: あ after
++    // Helvetica 13/0.640625 at 16 px in Safari 27.2, W4's 13.078125/0.703125)
+     double primaryTrait = LDSCoreText::weightTrait(*face);
+     // and its slant (Snell Roundhand's Georgian in Helvetica-Oblique)
+     bool slanted = LDSCoreText::slanted(*face);
+@@ -229,12 +231,10 @@
+         FontDescription weighted(description);
+ #if !OS(ANDROID) && (!PLATFORM(WIN) || USE(SKIA_FONTCONFIG))
+         std::optional<LDSCoreText::Face> chosen;
+-        if (primaryTrait || slanted) {
+-            if ((chosen = LDSCoreText::faceByTrait(family, primaryTrait, slanted))) {
+-                weighted.setWeight(FontSelectionValue(chosen->weight));
+-                if (chosen->italic)
+-                    weighted.setIsItalic(true);
+-            }
++        if ((chosen = LDSCoreText::faceByTrait(family, primaryTrait, slanted))) {
++            weighted.setWeight(FontSelectionValue(chosen->weight));
++            if (chosen->italic)
++                weighted.setIsItalic(true);
+         }
+ #endif
+         RefPtr font = cache.fontForFamily(weighted, String::fromLatin1(std::string(family).c_str()));

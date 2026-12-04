@@ -1,0 +1,88 @@
+[build-system]
+requires = ["hatchling>=1.27"]  # 1.27: PEP 639 license expression and license-files
+build-backend = "hatchling.build"
+
+[project]
+name = "local-device-studio"
+version = "0.1.0"
+description = "Local multi-profile browser and Android device studio for QA"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
+requires-python = ">=3.12"
+dependencies = [
+  "fastapi>=0.115",
+  "uvicorn>=0.32",
+  "pydantic>=2.10",
+  "sqlalchemy[asyncio]>=2.0.36",
+  "aiosqlite>=0.20",
+  "alembic>=1.14",
+  "psutil>=6.1",
+  "structlog>=24.4",
+  "cryptography>=44",
+  "httpx>=0.28",
+  "websockets>=14",
+  "asyncssh>=2.19",
+  "pyyaml>=6.0.2",
+  "python-multipart>=0.0.18",
+  "maxminddb>=2.6",  # local GeoIP (MaxMind/DB-IP .mmdb) for network checks
+  "h2>=4.1",  # HTTP/2: the networks' DoH resolvers (some refuse HTTP/1.1) and the TLS proxy's face to WebKit
+  "tzdata; sys_platform == 'win32'",  # zoneinfo's IANA database: Windows has none
+  "pyobjc-framework-WebKit>=11; sys_platform == 'darwin'",  # the Cocoa WebKit runner (lds.runtime.webkit.runner_mac)
+]
+
+[project.optional-dependencies]
+keyring = ["keyring>=25"]
+tls = ["curl_cffi>=0.17"]  # TLS-rewriting proxy (JA3/JA4), backend/lds/runtime/tls_proxy
+dev = ["pytest>=8.3", "pytest-asyncio>=0.25", "ruff>=0.8", "mypy>=1.13", "types-PyYAML", "types-psutil", "playwright==1.56.0", "mmdb-writer>=0.2", "aioquic>=1.2", "mcp==2.3.0"]
+wasm = ["wasmtime==50.0.1"]  # WASM flow steps (backend/lds/automation/wasm.py)
+media = ["imageio-ffmpeg>=0.6"]  # a static ffmpeg for Linux, Windows and macOS where none is installed (lds.media)
+
+[project.scripts]
+lds = "lds.cli.main:main"
+lds-runtime = "lds.runtime.host:main"
+lds-helper = "lds.helper.server:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["backend/lds"]
+# The built web UI is git-ignored but belongs in the wheel.
+artifacts = ["backend/lds/web/dist"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"backend/migrations" = "lds/migrations"
+"config/templates" = "lds/data/templates"
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+src = ["backend", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S", "ASYNC", "RUF", "SIM", "PTH", "BLE"]
+ignore = ["S101", "S603", "S607", "S311", "RUF001", "RUF002", "RUF003", "PTH123", "ASYNC109", "ASYNC110", "ASYNC240"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S", "ASYNC", "BLE", "SIM115", "PTH", "E501", "SIM105"]
+
+[tool.mypy]
+python_version = "3.12"
+mypy_path = "backend"
+packages = ["lds"]
+strict = true
+ignore_missing_imports = true
+warn_unused_ignores = false
+plugins = ["pydantic.mypy"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+pythonpath = ["backend", "."]
+markers = [
+  "chromium: needs a Chromium build",
+  "root: needs root (netns, nftables, v4l2loopback)",
+  "requires_kvm: needs /dev/kvm and Android emulator",
+  "slow: long running",
+  "desktop: opens browser windows on this user's desktop session (LDS_TEST_DESKTOP=1 only)",
+  "external_proxy: needs a real residential proxy test account in the environment; skips without it",
+]

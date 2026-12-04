@@ -1,0 +1,74 @@
+LDS-Features: coretext_emoji_large
+--- a/third_party/blink/renderer/platform/fonts/shaping/harfbuzz_face.cc
++++ b/third_party/blink/renderer/platform/fonts/shaping/harfbuzz_face.cc
+@@ -322,6 +322,13 @@
+   if (std::abs(static_cast<float>(advance) / (1 << 16) - size) > size / 64) {
+     return advance;
+   }
++  // patch 0121: beyond Skia's 256 px (LdsSkiaCanonicalSize) CoreText's 64 px advance, 64, scaled
++  // by size / 64, as SkFont's canonical strike measures it: linear (Chrome 158 on macOS 27.2: 300.5
++  // at 300.5 px; a 200 px SVG emoji probe at scale(1.000999) on a 2x screen, 400.3996 px, was 400
++  // here, 400.3996 there)
++  if (LdsSkiaCanonicalSize(data.font_)) {
++    return SkiaScalarToHarfBuzzPosition(64 * (size / 64));
++  }
+   return SkiaScalarToHarfBuzzPosition(
+       std::floor(std::max(size, std::min(1.25f * size, size / 2 + 12)) + 0.5f));
+ }
+--- a/third_party/blink/renderer/platform/fonts/skia/skia_text_metrics.cc
++++ b/third_party/blink/renderer/platform/fonts/skia/skia_text_metrics.cc
+@@ -46,6 +46,30 @@
+ // by 1/8 em and below 24 px scales it by W / s about its left edge and the lowered em square's
+ // middle, W = max(s, min(1.25 s, s / 2 + 12)) (CoreText's unrounded advance); from 24 px on the box
+ // is (s + 0.0001) / s as large. CoreText on macOS 27.2, 1 to 160 px, images and outlines alike.
++bool LdsSkiaCanonicalSize(const SkFont& font) {
++  // SkFontPriv::MakeTextMatrix(font): {size * scaleX, skewX * size; 0, size}
++  const float size = font.getSize(), scale_x = size * font.getScaleX(), skew_x = font.getSkewX() * size;
++  constexpr float kMaxSizeSquared = 256 * 256;
++  return scale_x * scale_x > kMaxSizeSquared || skew_x * skew_x + size * size > kMaxSizeSquared;
++}
++
++static SkRect LdsMacEmojiBounds(const SkFont& font, Glyph glyph);
++
++// Local Device Studio (patch 0121): beyond Skia's 256 px the box of the canonical 64 px strike,
++// scaled by size / 64 (SkFont::getWidthsBounds' scale_pos): Chrome 158 on macOS 27.2 measured 😃 at
++// 300.5 px as 64 px's box (ascent 58, descent 9, left -1, right 66) times 4.6953125, at 256 px its own.
++static SkRect LdsMacEmojiBoundsAnySize(const SkFont& font, Glyph glyph) {
++  if (!LdsSkiaCanonicalSize(font)) {
++    return LdsMacEmojiBounds(font, glyph);
++  }
++  SkFont canonical(font);
++  constexpr float kCanonical = 64;  // SkFontPriv::kCanonicalTextSizeForPaths
++  canonical.setSize(kCanonical);
++  const float scale = font.getSize() / kCanonical;
++  const SkRect r = LdsMacEmojiBounds(canonical, glyph);
++  return {r.fLeft * scale, r.fTop * scale, r.fRight * scale, r.fBottom * scale};
++}
++
+ static SkRect LdsMacEmojiBounds(const SkFont& font, Glyph glyph) {
+   constexpr float kEm = 200;  // below Skia's 256 px, where its strikes give paths, not boxes
+   SkFont em(font);
+@@ -172,7 +196,7 @@
+     return false;
+   }
+   if (LdsIsAppleColorEmoji(font.getTypeface())) {
+-    *bounds = LdsMacEmojiBounds(font, glyph);
++    *bounds = LdsMacEmojiBoundsAnySize(font, glyph);
+   } else if (LdsCoreTextOutlineBounds(font, glyph, bounds)) {
+     // patch 0119's
+   } else if (const auto path = font.getPath(glyph)) {
+--- a/third_party/blink/renderer/platform/fonts/skia/skia_text_metrics.h
++++ b/third_party/blink/renderer/platform/fonts/skia/skia_text_metrics.h
+@@ -64,6 +64,12 @@
+ // shaping/harfbuzz_face.cc, the bounds here); kept for the last typeface asked about on a thread.
+ bool LdsIsAppleColorEmoji(const SkTypeface*);
+ 
++// Local Device Studio (patch 0121, feature coretext_emoji_large): whether Skia measures the font's
++// glyphs at its canonical 64 px and scales the result by size / 64, as it does for a text matrix
++// (size, skew) beyond 256 px (SkStrikeSpec::MakeCanonicalized, ShouldDrawAsPath): above that Chrome
++// on macOS has CoreText's 64 px advance and box of an Apple Color Emoji glyph, scaled.
++bool LdsSkiaCanonicalSize(const SkFont&);
++
+ ALWAYS_INLINE hb_position_t SkiaScalarToHarfBuzzPosition(SkScalar value) {
+   // We treat HarfBuzz hb_position_t as 16.16 fixed-point.
+   constexpr int kHbPosition1 = 1 << 16;

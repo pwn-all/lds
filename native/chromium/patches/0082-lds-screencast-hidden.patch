@@ -1,0 +1,48 @@
+LDS-Features: screencast_hidden
+--- a/content/browser/devtools/protocol/page_handler.cc
++++ b/content/browser/devtools/protocol/page_handler.cc
+@@ -1682,6 +1682,16 @@
+     video_consumer_->SetMinAndMaxFrameSize(snapshot_size, snapshot_size);
+   }
+ 
++  // Local Device Studio: while the screencast runs, a hidden page (its window minimized, its tab behind another)
++  // goes on painting, as for Page.captureScreenshot's capture: Chrome's own hidden-but-painting state, so the page
++  // still sees what Chrome shows a hidden page (document.visibilityState "hidden", visibilitychange) and only its
++  // frames go on, for the live view of an agent's session.
++  if (auto* wc = WebContentsImpl::FromRenderFrameHostImpl(host_);
++      wc && !wc->IsBeingDestroyed()) {
++    screencast_capture_ = wc->IncrementCapturerCount(
++        gfx::Size(), /*stay_hidden=*/true, /*stay_awake=*/false,
++        /*is_activity=*/false);
++  }
+   video_consumer_->StartCapture();
+ 
+   return Response::Success();
+@@ -1754,6 +1764,7 @@
+ 
+ Response PageHandler::StopScreencast() {
+   screencast_encoder_.Reset();
++  screencast_capture_.RunAndReset();  // Local Device Studio
+   last_frame_metadata_.reset();
+   last_frame_ = SkBitmap();
+   if (video_consumer_) {
+--- a/content/browser/devtools/protocol/page_handler.h
++++ b/content/browser/devtools/protocol/page_handler.h
+@@ -13,6 +13,7 @@
+ #include <variant>
+ #include <vector>
+ 
++#include "base/functional/callback_helpers.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/weak_ptr.h"
+ #include "base/scoped_observation.h"
+@@ -280,6 +281,9 @@
+   bool bypass_csp_ = false;
+ 
+   BitmapEncoder screencast_encoder_;
++  // Local Device Studio: the screencast's hidden capture (StartScreencast); declared before |observation_|, so it
++  // ends after the observation does and no visibility change reaches a handler being destroyed.
++  base::ScopedClosureRunner screencast_capture_;
+   int screencast_max_width_ = -1;
+   int screencast_max_height_ = -1;
+   int capture_every_nth_frame_ = 1;

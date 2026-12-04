@@ -1,0 +1,105 @@
+LDS-Features: fontconfig_stable_sort
+--- a/third_party/fontconfig/src/src/fcmatch.c
++++ b/third_party/fontconfig/src/src/fcmatch.c
+@@ -1059,6 +1059,7 @@
+ typedef struct _FcSortNode {
+     FcPattern *pattern;
+     double     score[PRI_END];
++    int        order; /* LDS (patch 0112): its place before this sort, which ties keep */
+ } FcSortNode;
+ 
+ static int
+@@ -1074,8 +1075,12 @@
+     i = PRI_END;
+     while (i-- && (ad = *as++) == (bd = *bs++))
+ 	;
+-    return ad < bd ? -1 : ad > bd ? 1
+-                                  : 0;
++    if (ad != bd)
++	return ad < bd ? -1 : 1;
++    /* Local Device Studio (patch 0112): equal scores keep their order, as glibc's stable qsort keeps
++     * it on Linux; Windows' and macOS' qsort are not stable, so a fallback among tied fonts (an
++     * Arabic letter after system-ui: Arial, Times New Roman and Tahoma, all 5.01) differed by host */
++    return a->order < b->order ? -1 : a->order > b->order;
+ }
+ 
+ static FcBool
+@@ -1244,6 +1249,7 @@
+ 		}
+ 		printf ("\n");
+ 	    }
++	    newp->order = newp - nodes; /* LDS (patch 0112): the font set's order */
+ 	    *nodep = newp;
+ 	    newp++;
+ 	    nodep++;
+@@ -1299,6 +1305,8 @@
+     /*
+      * Re-sort once the language issues have been settled
+      */
++    for (f = 0; f < nnodes; f++)
++	nodeps[f]->order = f; /* LDS (patch 0112): ties keep the first sort's order */
+     qsort (nodeps, nnodes, sizeof (FcSortNode *),
+            FcSortCompare);
+ 
+--- a/lds/p_font_matching_unittest.cc
++++ b/lds/p_font_matching_unittest.cc
+@@ -8,6 +8,7 @@
+ #include <unistd.h>
+ 
+ #include <string>
++#include <vector>
+ 
+ #include "testing/gtest/include/gtest/gtest.h"
+ #include "third_party/skia/include/core/SkFontStyle.h"
+@@ -58,4 +59,51 @@
+   EXPECT_EQ(Match(fci, "Arial"), "Liberation Sans");
+ }
+ 
++// Patch 0112: fonts of equal scores come out of FcFontSort in the order glibc's stable qsort gives on
++// Linux, on every C library (gfx::GetFallbackFontForChar takes the first with the character): the
++// font set's order in the first sort, the first sort's in the second, where only the first font of
++// each requested language keeps its language score (zh-cn's B; C1-C4 tie with A1-A4 then, after them
++// in the first sort)
++TEST(LdsFontMatching, EqualScoresKeepTheStableSortsOrder) {
++  static constexpr const char* kFonts[][2] = {
++      {"A1", "he"}, {"A2", "he"}, {"A3", "he"}, {"A4", "he"},       {"B", "zh-cn"},
++      {"C1", "zh-cn"}, {"C2", "zh-cn"}, {"C3", "zh-cn"}, {"C4", "zh-cn"}};
++  FcConfig* config = FcConfigCreate();
++  FcFontSet* fonts = FcFontSetCreate();
++  for (const auto& [family, lang] : kFonts) {
++    FcPattern* font = FcPatternCreate();
++    FcPatternAddString(font, FC_FAMILY, reinterpret_cast<const FcChar8*>(family));
++    FcLangSet* langs = FcLangSetCreate();
++    FcLangSetAdd(langs, reinterpret_cast<const FcChar8*>(lang));
++    FcPatternAddLangSet(font, FC_LANG, langs);
++    FcLangSetDestroy(langs);
++    ASSERT_TRUE(FcFontSetAdd(fonts, font));
++  }
++  auto sorted = [&](const char* lang) {
++    FcPattern* request = FcPatternCreate();
++    FcPatternAddString(request, FC_FAMILY, reinterpret_cast<const FcChar8*>("Z"));  // none's
++    if (lang) {
++      FcPatternAddString(request, FC_LANG, reinterpret_cast<const FcChar8*>(lang));
++    }
++    FcResult result;
++    FcFontSet* set = FcFontSetSort(config, &fonts, 1, request, FcFalse, nullptr, &result);
++    std::vector<std::string> order;
++    for (int i = 0; set && i < set->nfont; ++i) {
++      FcChar8* family = nullptr;
++      FcPatternGetString(set->fonts[i], FC_FAMILY, 0, &family);
++      order.emplace_back(family ? reinterpret_cast<const char*>(family) : "");
++    }
++    if (set) {
++      FcFontSetDestroy(set);
++    }
++    FcPatternDestroy(request);
++    return order;
++  };
++  using Order = std::vector<std::string>;
++  EXPECT_EQ(sorted(nullptr), (Order{"A1", "A2", "A3", "A4", "B", "C1", "C2", "C3", "C4"}));
++  EXPECT_EQ(sorted("zh-cn"), (Order{"B", "C1", "C2", "C3", "C4", "A1", "A2", "A3", "A4"}));
++  FcFontSetDestroy(fonts);
++  FcConfigDestroy(config);
++}
++
+ }  // namespace

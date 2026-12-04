@@ -1,0 +1,96 @@
+macOS: font allowlist
+--- a/Source/WebKit/WebProcess/cocoa/WebProcessCocoa.mm
++++ b/Source/WebKit/WebProcess/cocoa/WebProcessCocoa.mm
+@@ -75,6 +75,8 @@
+ #import <WebCore/DisplayRefreshMonitorManager.h>
+ #import <WebCore/FontCache.h>
+ #import <WebCore/FontCacheCoreText.h>
++#import <wtf/JSONValues.h>
++#import <wtf/text/Base64.h>
+ #import <WebCore/FontCascade.h>
+ #import <WebCore/HistoryController.h>
+ #import <WebCore/HistoryItem.h>
+@@ -386,6 +388,39 @@
+     PAL::softLinkVideoToolboxVTRestrictVideoDecoders(flags, allowedCodecTypeList.span().data(), allowedCodecTypeList.size());
+ }
+ 
++#if PLATFORM(MAC)
++// LDS device-lab: the profile's font set, from LDS_FONT_FAMILIES (the base64 of a JSON array of family names, at most
++// 4096): the only families a page finds by name, through FontCache's allowlist (the one WebKitTestRunner fills),
++// never this Mac's other fonts; system-ui and -apple-system stay the system font, as WebKit allows them. GTK closes
++// the set with the session's fontconfig instead. An empty array allows no family by name (an empty allowlist would
++// allow every one). Unset, empty or malformed: the UI process's list (stock; logged when malformed).
++static std::optional<Vector<String>> ldsFontFamilies()
++{
++    const char* value = getenv("LDS_FONT_FAMILIES");
++    if (!value || !*value)
++        return std::nullopt;
++    auto json = base64Decode(StringView::fromLatin1(value));
++    RefPtr parsed = json ? JSON::Value::parseJSON(String::fromUTF8(json->span())) : nullptr;
++    RefPtr array = parsed ? parsed->asArray() : nullptr;
++    if (!array || array->length() > 4096) {
++        WTFLogAlways("LDS_FONT_FAMILIES is not the base64 of a JSON array of at most 4096 family names: stock fonts");
++        return std::nullopt;
++    }
++    Vector<String> families;
++    for (auto& item : *array) {
++        auto name = item->asString();
++        if (name.isEmpty()) {
++            WTFLogAlways("LDS_FONT_FAMILIES has an entry that is not a family name: stock fonts");
++            return std::nullopt;
++        }
++        families.append(WTF::move(name));
++    }
++    if (families.isEmpty())
++        families.append(".LDS no font by name"_s);
++    return families;
++}
++#endif
++
+ void WebProcess::platformInitializeWebProcess(WebProcessCreationParameters& parameters)
+ {
+ #if ENABLE(WEBASSEMBLY_DEBUGGER) && ENABLE(REMOTE_INSPECTOR)
+@@ -486,7 +521,7 @@
+     [NSURLCache setSharedURLCache:urlCache.get()];
+ 
+ #if PLATFORM(MAC)
+-    WebCore::FontCache::setFontAllowlist(parameters.fontAllowList);
++    WebCore::FontCache::setFontAllowlist(ldsFontFamilies().value_or(parameters.fontAllowList));
+ #endif
+ 
+     WebCore::registerMemoryReleaseNotifyCallbacks();
+--- a/Source/WebCore/platform/graphics/cocoa/FontCacheCoreText.cpp
++++ b/Source/WebCore/platform/graphics/cocoa/FontCacheCoreText.cpp
+@@ -494,9 +494,22 @@
+     return FontCacheAllowlist::singleton().allows(family);
+ }
+ 
++// LDS device-lab (mac 0012): with LDS's closed font set the allowlist names families, and CoreText finds a face by its
++// PostScript or full name too ("Arial Bold", as Safari does): such a name is a face of an allowed family when CoreText's
++// match is one; any other name stays a miss, never this Mac's other fonts.
++static bool ldsAllowlistedFace(FontDatabase& fontDatabase, const AtomString& name)
++{
++    const auto& face = fontDatabase.fontForPostScriptName(name);
++    if (!face.fontDescriptor)
++        return false;
++    auto familyName = adoptCF(static_cast<CFStringRef>(CTFontDescriptorCopyAttribute(face.fontDescriptor.get(), kCTFontFamilyNameAttribute)));
++    return familyName && isAllowlistedFamily(AtomString { String { familyName.get() } });
++}
++
+ static FontLookup platformFontLookupWithFamily(FontDatabase& fontDatabase, const AtomString& family, FontSelectionRequest request, OptionSet<FontLookupOptions> options)
+ {
+-    if (!isAllowlistedFamily(family))
++    bool allowlisted = isAllowlistedFamily(family);
++    if (!allowlisted && !ldsAllowlistedFace(fontDatabase, family))
+         return { nullptr };
+ 
+     if (isDotPrefixedForbiddenFont(family)) {
+@@ -505,7 +518,7 @@
+     }
+ 
+     const auto& familyFonts = fontDatabase.collectionForFamily(family.string());
+-    if (familyFonts.isEmpty()) {
++    if (!allowlisted || familyFonts.isEmpty()) { // LDS (mac 0012): a name outside the set is only a face's
+         // The CSS spec states that font-family only accepts a name of an actual font family. However, in WebKit, we claim to also
+         // support supplying a PostScript name instead. However, this creates problems when the other properties (font-weight,
+         // font-style) disagree with the traits of the PostScript-named font. The solution we have come up with is, when the default

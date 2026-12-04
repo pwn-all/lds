@@ -1,0 +1,417 @@
+LDS-Features: child_switches switch_validation switches_file
+--- a/content/app/content_main_runner_impl.cc
++++ b/content/app/content_main_runner_impl.cc
+@@ -5,6 +5,7 @@
+ #include "content/app/content_main_runner_impl.h"
+ 
+ #include <stddef.h>
++#include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+ 
+@@ -65,6 +66,7 @@
+ #include "components/tracing/common/tracing_switches.h"
+ #include "components/variations/net/variations_command_line.h"
+ #include "components/variations/variations_ids_provider.h"
++#include "content/app/lds_switches.h"  // Local Device Studio
+ #include "content/app/mojo_ipc_support.h"
+ #include "content/browser/browser_main.h"
+ #include "content/browser/browser_process_io_thread.h"
+@@ -613,6 +615,9 @@
+   if (!ZygoteMain(std::move(zygote_fork_delegates))) {
+     return 1;
+   }
++  // Local Device Studio: the new command line of the fork, after its title, gets the switches of
++  // --lds-switches-file too (content/app/lds_switches.h).
++  LdsApplyFileSwitches(*base::CommandLine::ForCurrentProcess());
+ 
+   // Zygote::HandleForkRequest may have reallocated the command
+   // line so update it here with the new version.
+@@ -863,6 +868,16 @@
+   std::string process_type =
+       command_line.GetSwitchValueASCII(switches::kProcessType);
+ 
++  // Local Device Studio: the switches of --lds-switches-file (content/app/lds_switches.h), while
++  // the process is single-threaded and after its title is set (content_main.cc).
++  if (process_type.empty()) {
++    if (std::optional<std::string> error = LdsExportSwitchesFile(command_line)) {
++      fprintf(stderr, "%s\n", error->c_str());
++      return kLdsBadSwitchExitCode;
++    }
++  }
++  LdsApplyFileSwitches(*base::CommandLine::ForCurrentProcess());
++
+ #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+   // Must run while the process is still single-threaded, i.e. before the
+   // thread pool (and, in Chrome, the stack sampling profiler) is created below.
+@@ -1025,6 +1040,15 @@
+     return TerminateForFatalInitializationError();
+ #endif  // BUILDFLAG(IS_ANDROID) && (ICU_UTIL_DATA_IMPL == ICU_UTIL_DATA_FILE)
+ 
++  // Local Device Studio: no browser, zygote or child starts with an unknown or malformed
++  // --lds-* switch (content/app/lds_switches.h); the time zone check needs ICU.
++  if (process_type.empty()) {
++    if (std::optional<std::string> error = LdsSwitchError(command_line)) {
++      fprintf(stderr, "%s\n", error->c_str());
++      return kLdsBadSwitchExitCode;
++    }
++  }
++
+ #if defined(V8_USE_EXTERNAL_STARTUP_DATA)
+   if (delegate_->ShouldLoadV8Snapshot(process_type)) {
+     LoadV8SnapshotFile(command_line);
+--- /dev/null
++++ b/content/app/lds_switches.h
+@@ -0,0 +1,323 @@
++// Local Device Studio (see native/chromium in LDS): the --lds-* switches this build knows,
++// checked once in the browser process before anything else starts (feature switch_validation).
++// An unknown --lds-* name or a malformed value stops the browser with exit code 64 (EX_USAGE)
++// and one line on stderr that names the switch, never its value (some carry a seed or captured
++// strings), instead of running with the stock value. child_process_launcher.cc copies the
++// checked switches to every child process, so the readers in the other patches see only values
++// that passed here. A new switch gets a row in LdsSwitchProblem.
++//
++// --lds-switches-file=<path> (feature switches_file) carries the switches whose values must not
++// show in /proc/<pid>/cmdline, which every local user can read: a JSON object
++// {"lds-farbling-seed": "...", ...} of kLdsFileSwitches names and string values, in a regular file
++// of this user that nobody else may read or write (mode 0600). The browser reads it while it is
++// still single-threaded, adds its switches to its own command line in memory only, and hands
++// them to every later process through the environment (kLdsSwitchesEnv), which only this user can
++// read, in parts (Windows keeps a variable within 32767 characters); each process adds them to its
++// own command line after its process title is set. They are never copied onto a child's command
++// line (child_process_launcher.cc).
++
++#ifndef CONTENT_APP_LDS_SWITCHES_H_
++#define CONTENT_APP_LDS_SWITCHES_H_
++
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <cmath>
++#include <memory>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "base/base64.h"
++#include "base/command_line.h"
++#include "base/environment.h"
++#include "base/files/file_util.h"
++#include "base/files/scoped_file.h"
++#include "base/i18n/tag_converters.h"
++#include "base/json/json_reader.h"
++#include "base/no_destructor.h"
++#include "base/posix/eintr_wrapper.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_split.h"
++#include "base/values.h"
++#include "gpu/config/lds_webgl_caps.h"
++#include "gpu/config/lds_webgl_identity.h"
++#include "third_party/icu/source/i18n/unicode/timezone.h"
++
++namespace content {
++
++inline constexpr int kLdsBadSwitchExitCode = 64;  // EX_USAGE
++
++namespace lds {
++
++inline bool Printable(std::string_view s, size_t min, size_t max) {
++  return s.size() >= min && s.size() <= max &&
++         std::ranges::all_of(s, [](char c) { return c >= 0x20 && c < 0x7f; });
++}
++
++inline bool Int(std::string_view s, int min, int max) {
++  int n = 0;
++  return base::StringToInt(s, &n) && n >= min && n <= max;
++}
++
++// WxH, each side 1..16384, as the readers of --lds-screen and --lds-viewport parse it.
++inline bool Size(std::string_view s) {
++  const size_t x = s.find('x');
++  return x != std::string_view::npos && Int(s.substr(0, x), 1, 16384) &&
++         Int(s.substr(x + 1), 1, 16384);
++}
++
++// --lds-ua-metadata: base64 of a JSON object whose known keys (components/embedder_support/
++// user_agent_utils.cc) have their types; strings are printable ASCII, as the Sec-CH-UA-*
++// structured headers carry them. Other keys and nulls are ignored there and here.
++inline bool UaMetadata(std::string_view v) {
++  std::string json;
++  std::optional<base::DictValue> dict;
++  if (base::Base64Decode(v, &json)) {
++    dict = base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC);
++  }
++  if (!dict) {
++    return false;
++  }
++  auto text = [](const base::Value* s) {
++    return s && s->is_string() && Printable(s->GetString(), 0, 256);
++  };
++  for (const auto [key, value] : *dict) {
++    if (value.is_none()) {
++      continue;
++    }
++    if (key == "brands" || key == "fullVersionList") {
++      if (!value.is_list() || !std::ranges::all_of(value.GetList(), [&](const base::Value& b) {
++            return b.is_dict() && text(b.GetDict().Find("brand")) &&
++                   text(b.GetDict().Find("version"));
++          })) {
++        return false;
++      }
++    } else if (key == "mobile" || key == "wow64") {
++      if (!value.is_bool()) {
++        return false;
++      }
++    } else if (key == "platform" || key == "platformVersion" || key == "architecture" ||
++               key == "model" || key == "bitness" || key == "fullVersion") {
++      if (!text(&value)) {
++        return false;
++      }
++    }
++  }
++  return true;
++}
++
++// LAT,LON,ACCURACY (degrees, metres), the range services/device's ValidateGeoposition accepts.
++inline bool Geolocation(std::string_view v) {
++  std::vector<double> d;
++  for (std::string_view s :
++       base::SplitStringPiece(v, ",", base::TRIM_WHITESPACE, base::SPLIT_WANT_ALL)) {
++    double x = 0;
++    if (!base::StringToDouble(s, &x) || !std::isfinite(x)) {
++      return false;
++    }
++    d.push_back(x);
++  }
++  return d.size() == 3 && std::abs(d[0]) <= 90 && std::abs(d[1]) <= 180 && d[2] >= 0;
++}
++
++// What is wrong with --name=value, or nullptr when the switch is known and its value well-formed.
++inline const char* LdsSwitchProblem(std::string_view name, std::string_view v) {
++  static constexpr std::string_view kFlags[] = {
++      "lds-keep-visible", "lds-keep-focused",          "lds-battery-fixed", "lds-webrtc-off",
++      "lds-mobile",       "lds-strip-tracking-params", "lds-webgpu-masked", "lds-proxy-locked",
++      "lds-ipv4-only",    "lds-quic-relay"};
++  if (std::ranges::contains(kFlags, name)) {
++    return v.empty() ? nullptr : "takes no value";
++  }
++  if (name == "lds-switches-file") {
++    return nullptr;  // read and checked before (LdsExportSwitchesFile)
++  }
++  if (name == "lds-max-fps") {
++    return Int(v, 1, 1000) ? nullptr : "not an integer 1..1000";
++  }
++  if (name == "lds-ua-metadata") {
++    return UaMetadata(v) ? nullptr : "not base64 JSON of the documented shape";
++  }
++  if (name == "lds-platform" || name == "lds-vendor") {
++    return Printable(v, 1, 256) ? nullptr : "not 1..256 printable ASCII characters";
++  }
++  if (name == "lds-locale") {
++    return base::i18n::GetLanguageTagFromString(v) ? nullptr : "not a BCP 47 language tag";
++  }
++  if (name == "lds-timezone") {
++    if (!Printable(v, 1, 256)) {
++      return "not an IANA time zone this build knows";
++    }
++    std::unique_ptr<icu::TimeZone> tz(icu::TimeZone::createTimeZone(
++        icu::UnicodeString(v.data(), static_cast<int32_t>(v.size()), US_INV)));
++    return tz && *tz != icu::TimeZone::getUnknown() ? nullptr
++                                                    : "not an IANA time zone this build knows";
++  }
++  if (name == "lds-hardware-concurrency") {
++    return Int(v, 1, 1024) ? nullptr : "not an integer 1..1024";
++  }
++  if (name == "lds-device-memory") {
++    double gb = 0;
++    return base::StringToDouble(v, &gb) && gb > 0 && gb <= 1024 ? nullptr
++                                                               : "not a number of GiB in (0, 1024]";
++  }
++  if (name == "lds-color-depth") {
++    int bits = 0;  // three components: (color) reports a third of it
++    return base::StringToInt(v, &bits) && bits >= 3 && bits <= 48 && bits % 3 == 0
++               ? nullptr
++               : "not a multiple of 3 in 3..48";
++  }
++  if (name == "lds-udp-relay") {
++    return Int(v, 1, 65535) ? nullptr : "not a port 1..65535";
++  }
++  if (name == "lds-webgl-caps") {
++    return gpu::LdsParseWebGLCaps(v) ? nullptr : "not base64 JSON of the documented shape";
++  }
++  if (name == "lds-webgl-identity") {
++    return gpu::LdsParseWebGLIdentity(v).active ? nullptr
++                                                : "not base64 JSON of the documented shape";
++  }
++  if (name == "lds-farbling-seed") {
++    return v.size() == 32 && std::ranges::all_of(v, [](char c) {
++             return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
++           })
++               ? nullptr
++               : "not 32 lowercase hex characters";
++  }
++  if (name == "lds-screen" || name == "lds-viewport") {
++    return Size(v) ? nullptr : "not WxH with sides 1..16384";
++  }
++  if (name == "lds-color-scheme") {
++    return v == "light" || v == "dark" ? nullptr : "not light or dark";
++  }
++  if (name == "lds-forced-colors") {
++    return v == "active" || v == "none" ? nullptr : "not active or none";
++  }
++  if (name == "lds-geolocation") {
++    return Geolocation(v) ? nullptr : "not LAT,LON,ACCURACY in range";
++  }
++  return "unknown to this build";
++}
++
++}  // namespace lds
++
++// The first unknown or malformed --lds-* switch of `cl` as a message, or nullopt.
++inline std::optional<std::string> LdsSwitchError(const base::CommandLine& cl) {
++  for (const auto& [name, value] : cl.GetSwitches()) {
++    if (!name.starts_with("lds-")) {
++      continue;
++    }
++    if (const char* problem = lds::LdsSwitchProblem(name, value)) {
++      return base::StrCat({"LDS: --", name, " ", problem, "; the browser does not start"});
++    }
++  }
++  if (cl.HasSwitch("lds-quic-relay") && !cl.HasSwitch("lds-udp-relay")) {
++    return "LDS: --lds-quic-relay needs --lds-udp-relay; the browser does not start";
++  }
++  return std::nullopt;
++}
++
++inline constexpr char kLdsSwitchesEnv[] = "LDS_CHROMIUM_SWITCHES";
++// The file's text in parts of at most kLdsSwitchesPart bytes, cut between UTF-8 characters:
++// LDS_CHROMIUM_SWITCHES, then _1 to _3. One variable holds at most 32767 characters on Windows
++// (its sandbox passes these four on, win-0014); four parts hold the file's 100 KiB.
++inline constexpr size_t kLdsSwitchesPart = 32000;
++inline constexpr int kLdsSwitchesParts = 4;
++static_assert(kLdsSwitchesParts * (kLdsSwitchesPart - 3) >= 100 * 1024);
++inline std::string LdsSwitchesVar(int part) {
++  return part ? base::StrCat({kLdsSwitchesEnv, "_", base::NumberToString(part)}) : kLdsSwitchesEnv;
++}
++inline constexpr std::string_view kLdsFileSwitches[] = {
++    "lds-farbling-seed", "lds-webgl-identity", "lds-ua-metadata", "lds-webgl-caps",
++    "lds-geolocation"};
++
++// Browser process, still single-threaded: puts the switches of --lds-switches-file into the
++// environment of every later process. A message when the file cannot be used, or nullopt.
++inline std::optional<std::string> LdsExportSwitchesFile(const base::CommandLine& cl) {
++  std::unique_ptr<base::Environment> env = base::Environment::Create();
++  for (int part = 0; part < kLdsSwitchesParts; ++part) {
++    env->UnSetVar(LdsSwitchesVar(part));  // only this browser's own file counts
++  }
++  if (!cl.HasSwitch("lds-switches-file")) {
++    return std::nullopt;
++  }
++  auto fail = [](std::string_view problem) {
++    return base::StrCat({"LDS: --lds-switches-file ", problem, "; the browser does not start"});
++  };
++  base::ScopedFD fd(HANDLE_EINTR(open(cl.GetSwitchValuePath("lds-switches-file").value().c_str(),
++                                      O_RDONLY | O_NOFOLLOW | O_CLOEXEC)));
++  struct stat st;
++  if (!fd.is_valid() || fstat(fd.get(), &st) != 0) {
++    return fail("cannot be opened");
++  }
++  // The size limit keeps each part below the kernel's 128 KiB for one environment string.
++  if (!S_ISREG(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 077) ||
++      st.st_size > 100 * 1024) {
++    return fail("is not a file of this user with mode 0600 and at most 100 KiB");
++  }
++  std::string json(static_cast<size_t>(st.st_size), '\0');
++  std::optional<base::DictValue> dict;
++  if (base::ReadFromFD(fd.get(), json)) {
++    dict = base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC);
++  }
++  if (!dict) {
++    return fail("is not a JSON object");
++  }
++  for (const auto [name, value] : *dict) {
++    if (!std::ranges::contains(kLdsFileSwitches, name) || !value.is_string()) {
++      return fail(base::StrCat({"has ", name, ", which is not a switch it carries as a string"}));
++    }
++    if (cl.HasSwitch(name)) {
++      return fail(base::StrCat({"has ", name, ", which the command line has too"}));
++    }
++  }
++  std::string_view rest = json;
++  for (int part = 0; !rest.empty(); ++part) {
++    size_t n = std::min(rest.size(), kLdsSwitchesPart);
++    while (n < rest.size() && (static_cast<unsigned char>(rest[n]) & 0xC0) == 0x80) {
++      --n;  // not inside a character: Windows keeps the variables in UTF-16
++    }
++    env->SetVar(LdsSwitchesVar(part), std::string(rest.substr(0, n)));
++    rest.remove_prefix(n);
++  }
++  return std::nullopt;
++}
++
++// The parts the browser exported, joined: the switches file's text ("" without one).
++inline std::string LdsSwitchesFromEnv() {
++  std::unique_ptr<base::Environment> env = base::Environment::Create();
++  std::string json;
++  for (int part = 0; part < kLdsSwitchesParts; ++part) {
++    json += env->GetVar(LdsSwitchesVar(part)).value_or("");
++  }
++  return json;
++}
++
++// The switches of --lds-switches-file as the browser exported them (empty without one).
++inline const base::DictValue& LdsFileSwitches() {
++  static const base::NoDestructor<base::DictValue> switches([] {
++    std::optional<base::DictValue> dict =
++        base::JSONReader::ReadDict(LdsSwitchesFromEnv(), base::JSON_PARSE_RFC);
++    return dict ? std::move(*dict) : base::DictValue();
++  }());
++  return *switches;
++}
++
++// Adds them to this process's own command line, in memory: call it after the process title
++// (/proc/<pid>/cmdline) is set, so that it does not show them.
++inline void LdsApplyFileSwitches(base::CommandLine& cl) {
++  for (const auto [name, value] : LdsFileSwitches()) {
++    if (value.is_string() && !cl.HasSwitch(name)) {
++      cl.AppendSwitchASCII(name, value.GetString());
++    }
++  }
++}
++
++}  // namespace content
++
++#endif  // CONTENT_APP_LDS_SWITCHES_H_
+--- a/content/browser/child_process_launcher.cc
++++ b/content/browser/child_process_launcher.cc
+@@ -21,6 +21,7 @@
+ #include "base/types/expected.h"
+ #include "base/types/optional_util.h"
+ #include "build/build_config.h"
++#include "content/app/lds_switches.h"  // Local Device Studio
+ #include "content/browser/sandboxed_process_launcher_delegate.h"
+ #include "content/common/features.h"
+ #include "content/public/browser/browser_thread.h"
+@@ -136,6 +137,18 @@
+   should_launch_elevated_ = delegate->ShouldLaunchElevated();
+ #endif
+ 
++  // Local Device Studio (native/chromium in LDS): every --lds-* switch of the browser, checked
++  // at startup (content/app/lds_switches.h), reaches every child process from here: renderers
++  // (through the zygote too), GPU and utility processes such as the network service. Not the
++  // ones of --lds-switches-file: they reach the children through the environment.
++  for (const auto& [name, value] :
++       base::CommandLine::ForCurrentProcess()->GetSwitches()) {
++    if (name.starts_with("lds-") && name != "lds-switches-file" &&
++        !LdsFileSwitches().contains(name) && !command_line->HasSwitch(name)) {
++      command_line->AppendSwitchNative(name, value);
++    }
++  }
++
+   helper_ = base::MakeRefCounted<ChildProcessLauncherHelper>(
+       child_process_id, std::move(command_line), std::move(delegate),
+       weak_factory_.GetWeakPtr(), terminate_child_on_shutdown_,

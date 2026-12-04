@@ -1,0 +1,67 @@
+LDS-Features: widevine_switch
+--- a/content/app/lds_switches_p.inc
++++ b/content/app/lds_switches_p.inc
+@@ -6,6 +6,8 @@
+ 
+ inline constexpr SwitchRow kSwitchesP[] = {
+     {},  // no switch (an array may not be empty); rows below
++    // patch 0030 (widevine_switch): Google's Widevine CDM, its component and its hint file
++    {.name = "lds-widevine", .problem = NoValue},
+ };
+ 
+ }  // namespace content::lds
+--- a/chrome/browser/component_updater/registration.cc
++++ b/chrome/browser/component_updater/registration.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "chrome/browser/component_updater/registration.h"
+ 
++#include "base/command_line.h"
+ #include "base/feature_list.h"
+ #include "base/files/file_path.h"
+ #include "base/files/file_util.h"
+@@ -150,7 +151,12 @@
+ #endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
+ 
+ #if BUILDFLAG(ENABLE_WIDEVINE_CDM_COMPONENT)
+-  RegisterWidevineCdmComponent(cus);
++  // Local Device Studio (native/chromium, patch 0030): the Widevine CDM is a component only with
++  // --lds-widevine. Without it no update check names it and nothing downloads it, while every other
++  // component keeps updating (--disable-component-update would stop them all).
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch("lds-widevine")) {
++    RegisterWidevineCdmComponent(cus);
++  }
+ #endif  // BUILDFLAG(ENABLE_WIDEVINE_CDM_COMPONENT)
+ 
+   RegisterSubresourceFilterComponent(cus);
+--- a/chrome/common/media/cdm_registration.cc
++++ b/chrome/common/media/cdm_registration.cc
+@@ -171,6 +171,14 @@
+       kWidevineCdmType, base::FilePath());
+ 
+ #elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++  // Local Device Studio (native/chromium, patch 0030): no Widevine CDM, bundled or hinted, without
++  // --lds-widevine: a CDM the component updater left in the profile (its hint file) is neither
++  // registered in the browser nor loaded by the zygote, which gets the switch from
++  // ChromeContentBrowserClient::AppendExtraCommandLineSwitches.
++  if (!base::CommandLine::ForCurrentProcess()->HasSwitch("lds-widevine")) {
++    return;
++  }
++
+   // The Widevine CDM on Linux/ChromeOS needs to be registered (and loaded)
+   // before the zygote is locked down. The CDM can be found from the version
+   // bundled with Chrome (if BUNDLE_WIDEVINE_CDM = true) and/or the version
+--- a/chrome/browser/chrome_content_browser_client.cc
++++ b/chrome/browser/chrome_content_browser_client.cc
+@@ -3293,6 +3293,11 @@
+ #endif
+     MaybeAppendSecureOriginsAllowlistSwitch(command_line);
+   } else if (process_type == switches::kZygoteProcess) {
++    // Local Device Studio (native/chromium, patch 0030): the zygote loads the Widevine CDM before its
++    // sandbox (PreloadLibraryCdms) only with --lds-widevine; it is not a child of
++    // ChildProcessLauncher, whose hook (patch 0014) hands every --lds-* switch to the others.
++    static const char* const kLdsZygoteSwitchNames[] = {"lds-widevine"};
++    command_line->CopySwitchesFrom(browser_command_line, kLdsZygoteSwitchNames);
+ #if BUILDFLAG(IS_CHROMEOS)
+     // This is called before feature flags are parsed, so pass them in their raw
+     // form.

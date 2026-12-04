@@ -1,0 +1,208 @@
+LDS-Features: variations_client
+--- /dev/null
++++ b/components/variations/lds_variations_client.h
+@@ -0,0 +1,77 @@
++// Copyright 2026 Local Device Studio. Use of this source code is governed by a BSD-style license.
++//
++// Patch 0073 (feature variations_client): --lds-variations-client=<base64 of a JSON object>, the
++// device's own values of the client state Google's variations studies are filtered by, where this
++// build's would be this host's. With the stock --fake-variations-platform and
++// --fake-variations-channel, and the seed of the device's platform (--variations-test-seed-path),
++// a Chrome identity then joins the studies, and sends the X-Client-Data, Google Chrome on that
++// device would. Keys, each optional:
++//   "form_factor"     "desktop", "phone" or "tablet" (this build: desktop)
++//   "cpu"             "x86_64", "arm64", "x86" or "arm" (this build: its own)
++//   "os_version"      a dotted version, as base::SysInfo gives it on the device ("10.0.26100",
++//                     "15.5.0")
++//   "hardware_class"  Android's and ChromeOS's model name ("Pixel 9a"), up to 64 printable ASCII
++// Header-only: the startup check (content/app/lds_switches_c.inc) and the field trial creator
++// (components/variations/service/variations_field_trial_creator.cc) parse it alike; the creator
++// maps the names to the Study enums.
++
++#ifndef COMPONENTS_VARIATIONS_LDS_VARIATIONS_CLIENT_H_
++#define COMPONENTS_VARIATIONS_LDS_VARIATIONS_CLIENT_H_
++
++#include <algorithm>
++#include <optional>
++#include <string>
++#include <string_view>
++
++#include "base/base64.h"
++#include "base/json/json_reader.h"
++#include "base/values.h"
++#include "base/version.h"
++
++namespace variations::lds {
++
++inline constexpr char kLdsVariationsClient[] = "lds-variations-client";
++
++struct VariationsClient {
++  std::string form_factor;
++  std::string cpu;
++  std::string os_version;
++  std::string hardware_class;
++};
++
++// The switch's value; nullopt when it is not base64 of a JSON object of these keys with valid
++// values (an unknown key too).
++inline std::optional<VariationsClient> ParseVariationsClient(std::string_view value) {
++  std::string json;
++  if (value.empty() || !base::Base64Decode(value, &json)) {
++    return std::nullopt;
++  }
++  std::optional<base::DictValue> dict = base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC);
++  if (!dict) {
++    return std::nullopt;
++  }
++  VariationsClient out;
++  for (const auto [key, v] : *dict) {
++    if (!v.is_string()) {
++      return std::nullopt;
++    }
++    const std::string& s = v.GetString();
++    if (key == "form_factor" && (s == "desktop" || s == "phone" || s == "tablet")) {
++      out.form_factor = s;
++    } else if (key == "cpu" && (s == "x86_64" || s == "arm64" || s == "x86" || s == "arm")) {
++      out.cpu = s;
++    } else if (key == "os_version" && base::Version(s).IsValid()) {
++      out.os_version = s;
++    } else if (key == "hardware_class" && !s.empty() && s.size() <= 64 &&
++               std::ranges::all_of(s, [](char c) { return c >= 0x20 && c < 0x7f; })) {
++      out.hardware_class = s;
++    } else {
++      return std::nullopt;
++    }
++  }
++  return out;
++}
++
++}  // namespace variations::lds
++
++#endif  // COMPONENTS_VARIATIONS_LDS_VARIATIONS_CLIENT_H_
+--- a/components/variations/service/variations_field_trial_creator.cc
++++ b/components/variations/service/variations_field_trial_creator.cc
+@@ -45,6 +45,7 @@
+ #include "components/prefs/scoped_user_pref_update.h"
+ #include "components/variations/active_field_trials.h"
+ #include "components/variations/entropy_provider.h"
++#include "components/variations/lds_variations_client.h"
+ #include "components/variations/field_trial_config/field_trial_util.h"
+ #include "components/variations/platform_field_trials.h"
+ #include "components/variations/pref_names.h"
+@@ -438,6 +439,35 @@
+   state->hardware_class = ClientFilterableState::GetHardwareClass();
+   state->hardware_manufacturer =
+       ClientFilterableState::GetHardwareManufacturer();
++  // Local Device Studio (patch 0073): the device's form factor, CPU, OS version and model from
++  // --lds-variations-client (components/variations/lds_variations_client.h), where this build's
++  // would be this host's.
++  if (auto lds = lds::ParseVariationsClient(
++          base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
++              lds::kLdsVariationsClient))) {
++    if (lds->form_factor == "desktop") {
++      state->form_factor = Study::DESKTOP;
++    } else if (lds->form_factor == "phone") {
++      state->form_factor = Study::PHONE;
++    } else if (lds->form_factor == "tablet") {
++      state->form_factor = Study::TABLET;
++    }
++    if (lds->cpu == "x86_64") {
++      state->cpu_architecture = Study::X86_64;
++    } else if (lds->cpu == "arm64") {
++      state->cpu_architecture = Study::ARM64;
++    } else if (lds->cpu == "x86") {
++      state->cpu_architecture = Study::X86_32;
++    } else if (lds->cpu == "arm") {
++      state->cpu_architecture = Study::ARM32;
++    }
++    if (!lds->os_version.empty()) {
++      state->os_version = base::Version(lds->os_version);
++    }
++    if (!lds->hardware_class.empty()) {
++      state->hardware_class = lds->hardware_class;
++    }
++  }
+ #if BUILDFLAG(IS_ANDROID)
+   // This is set on Android only currently, because the IsLowEndDevice() API
+   // on other platforms has no intrinsic meaning outside of a field trial that
+--- a/content/app/lds_switches_c.inc
++++ b/content/app/lds_switches_c.inc
+@@ -12,6 +12,7 @@
+ #include "media/audio/lds_audio_devices.h"  // patch 0066
+ #include "content/common/lds_cpu_throttling.h"  // patch 0070
+ #include "gpu/config/lds_swiftshader.h"  // patch 0072
++#include "components/variations/lds_variations_client.h"  // patch 0073
+ #include "content/browser/speech/lds_speech.h"  // patch 0047
+ #include "content/browser/webauth/lds_webauthn.h"  // patch 0048
+ #include "media/base/lds_media.h"  // patch 0049
+@@ -288,6 +289,13 @@
+      .problem = [](std::string_view v) -> const char* {
+        return gpu::LdsSwiftShaderThreads(v) ? nullptr : "not a whole number 1..16";
+      }},
++    // patch 0073 (variations_client): the device's client state for Google's variations studies
++    {.name = "lds-variations-client",
++     .problem = [](std::string_view v) -> const char* {
++       return variations::lds::ParseVariationsClient(v)
++                  ? nullptr
++                  : "not base64 JSON of form_factor, cpu, os_version, hardware_class";
++     }},
+     // patch 0071 (raster_vendor): a CPU vendor's x86 reciprocal estimates in Skia's raster pipeline
+     // and Opus's encoder (third_party/lds_x86_estimates)
+     {.name = "lds-raster-vendor",
+--- /dev/null
++++ b/lds/variations_client_unittest.cc
+@@ -0,0 +1,44 @@
++// Local Device Studio (see native/chromium in LDS): --lds-variations-client (patch 0073), checked at
++// startup as the field trial creator reads it.
++
++#include <string>
++
++#include "base/base64.h"
++#include "components/variations/lds_variations_client.h"
++#include "content/app/lds_switches.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace {
++
++std::string B64(const std::string& json) {
++  return base::Base64Encode(json);
++}
++
++TEST(LdsVariationsClient, ParsesTheDevicesValues) {
++  auto c = variations::lds::ParseVariationsClient(
++      B64(R"({"form_factor":"phone","cpu":"arm64","os_version":"15.0.0","hardware_class":"Pixel 9a"})"));
++  ASSERT_TRUE(c);
++  EXPECT_EQ(c->form_factor, "phone");
++  EXPECT_EQ(c->cpu, "arm64");
++  EXPECT_EQ(c->os_version, "15.0.0");
++  EXPECT_EQ(c->hardware_class, "Pixel 9a");
++  auto some = variations::lds::ParseVariationsClient(B64(R"({"os_version":"10.0.26100"})"));
++  ASSERT_TRUE(some);
++  EXPECT_EQ(some->form_factor, "");
++  EXPECT_EQ(content::lds::LdsSwitchProblem("lds-variations-client", B64("{}")), nullptr);
++}
++
++TEST(LdsVariationsClient, RefusesWhatTheCreatorCouldNotMap) {
++  for (const char* json : {R"({"form_factor":"watch"})", R"({"cpu":"riscv"})", R"({"os_version":"x"})",
++                           R"({"hardware_class":""})", R"({"model":"Pixel"})", R"({"cpu":64})", "[]",
++                           "not json"}) {
++    EXPECT_FALSE(variations::lds::ParseVariationsClient(B64(json))) << json;
++    EXPECT_STREQ(content::lds::LdsSwitchProblem("lds-variations-client", B64(json)),
++                 "not base64 JSON of form_factor, cpu, os_version, hardware_class")
++        << json;
++  }
++  EXPECT_FALSE(variations::lds::ParseVariationsClient(""));
++  EXPECT_FALSE(variations::lds::ParseVariationsClient("%%%"));
++}
++
++}  // namespace
+--- a/lds/tests_c.gni
++++ b/lds/tests_c.gni
+@@ -19,6 +19,7 @@
+   "file_cameras_unittest.cc",
+   "audio_devices_unittest.cc",
+   "raster_vendor_unittest.cc",
++  "variations_client_unittest.cc",
+ ]
+ lds_tests_c_deps = [
+   "//third_party/lds_x86_estimates",

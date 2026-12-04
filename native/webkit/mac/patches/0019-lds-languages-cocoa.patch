@@ -1,0 +1,118 @@
+macOS: languages cocoa
+--- a/Source/WTF/wtf/cf/LanguageCF.cpp
++++ b/Source/WTF/wtf/cf/LanguageCF.cpp
+@@ -85,8 +85,19 @@
+ #endif
+ }
+ 
++#if PLATFORM(COCOA)
++bool ldsLanguagesOverridden(); // LanguageCocoa.mm
++#endif
++
+ Vector<String> platformUserPreferredLanguages(ShouldMinimizeLanguages shouldMinimizeLanguages)
+ {
++#if PLATFORM(COCOA)
++    // LDS device-lab (native/webkit/mac 0019): an embedder's override languages (LDS: the profile's) are the page's as
++    // given, as Safari on iOS reports the device's ("cs-CZ"), never minimized nor mapped through CFBundle's
++    // localization codes ("ru-RU" became "ru"). Without an override: stock.
++    if (ldsLanguagesOverridden())
++        shouldMinimizeLanguages = ShouldMinimizeLanguages::No;
++#endif
+     auto platformLanguages = adoptCF(CFLocaleCopyPreferredLanguages());
+ 
+     LOG_WITH_STREAM(Language, stream << "CFLocaleCopyPreferredLanguages() returned: "_s << reinterpret_cast<id>(const_cast<CFMutableArrayRef>(platformLanguages.get())));
+--- a/Source/WTF/wtf/cocoa/LanguageCocoa.mm
++++ b/Source/WTF/wtf/cocoa/LanguageCocoa.mm
+@@ -26,6 +26,8 @@
+ #import "config.h"
+ #import <wtf/Language.h>
+ 
++#import <atomic>
++
+ #import <wtf/Logging.h>
+ #import <wtf/NeverDestroyed.h>
+ #import <wtf/RetainPtr.h>
+@@ -85,9 +87,18 @@
+ ALLOW_NEW_API_WITHOUT_GUARDS_END
+ }
+ 
++// LDS device-lab (native/webkit/mac 0019): whether an override is in effect (LanguageCF.cpp keeps its tags as given).
++static std::atomic<bool> ldsOverridden;
++
++bool ldsLanguagesOverridden()
++{
++    return ldsOverridden;
++}
++
+ void overrideUserPreferredLanguages(const Vector<String>& override)
+ {
+     LOG_WITH_STREAM(Language, stream << "Languages are being overridden to: " << override);
++    ldsOverridden = !override.isEmpty();
+     NSDictionary *existingArguments = [[NSUserDefaults standardUserDefaults] volatileDomainForName:NSArgumentDomain];
+     auto newArguments = adoptNS([existingArguments mutableCopy]);
+     [newArguments setValue:createNSArray(override).get() forKey:@"AppleLanguages"];
+--- a/Source/WebKit/NetworkProcess/cocoa/NetworkDataTaskCocoa.h
++++ b/Source/WebKit/NetworkProcess/cocoa/NetworkDataTaskCocoa.h
+@@ -129,5 +129,7 @@
+ void setPCMDataCarriedOnRequest(WebCore::PrivateClickMeasurement::PcmDataCarried, NSMutableURLRequest *);
+ 
+ void enableAdvancedPrivacyProtections(NSMutableURLRequest *, OptionSet<WebCore::AdvancedPrivacyProtections>);
++// LDS device-lab (native/webkit/mac 0019): the device's Accept-Language (LDS_ACCEPT_LANGUAGE) where the request has none.
++void setLDSAcceptLanguage(NSMutableURLRequest *);
+ 
+ } // namespace WebKit
+--- a/Source/WebKit/NetworkProcess/cocoa/NetworkDataTaskCocoa.mm
++++ b/Source/WebKit/NetworkProcess/cocoa/NetworkDataTaskCocoa.mm
+@@ -50,6 +50,7 @@
+ #import <wtf/BlockPtr.h>
+ #import <wtf/FileSystem.h>
+ #import <wtf/MainThread.h>
++#import <wtf/NeverDestroyed.h>
+ #import <wtf/ProcessPrivilege.h>
+ #import <wtf/SystemTracing.h>
+ #import <wtf/WeakObjCPtr.h>
+@@ -96,6 +97,26 @@
+ #endif
+ }
+ 
++// LDS device-lab (native/webkit/mac 0019, 0035's Accept-Language counterpart): CFNetwork writes this process's own
++// header (for the override languages "ru-RU", "en": "ru"); with LDS_ACCEPT_LANGUAGE (printable ASCII, at most 256
++// characters) every request without one carries the device's, Safari's form. Unset or invalid: CFNetwork's (stock).
++void setLDSAcceptLanguage(NSMutableURLRequest *request)
++{
++    static NeverDestroyed<RetainPtr<NSString>> header = []() -> RetainPtr<NSString> {
++        const char* value = getenv("LDS_ACCEPT_LANGUAGE");
++        size_t length = value ? strlen(value) : 0;
++        if (!length || length > 256)
++            return nil;
++        for (size_t i = 0; i < length; ++i) {
++            if (value[i] < 0x20 || value[i] > 0x7e)
++                return nil;
++        }
++        return @(value);
++    }();
++    if (header.get() && ![request valueForHTTPHeaderField:@"Accept-Language"])
++        [request setValue:header.get().get() forHTTPHeaderField:@"Accept-Language"];
++}
++
+ void setPCMDataCarriedOnRequest(WebCore::PrivateClickMeasurement::PcmDataCarried pcmDataCarried, NSMutableURLRequest *request)
+ {
+ #if ENABLE(TRACKER_DISPOSITION)
+@@ -247,6 +268,7 @@
+         configureForAdvancedPrivacyProtections(m_sessionWrapper->session.get());
+ 
+     enableAdvancedPrivacyProtections(mutableRequest.get(), advancedPrivacyProtections);
++    setLDSAcceptLanguage(mutableRequest.get());
+ #endif
+ 
+ #if HAVE(STRICT_FAIL_CLOSED)
+--- a/Source/WebKit/NetworkProcess/cocoa/NetworkSessionCocoa.mm
++++ b/Source/WebKit/NetworkProcess/cocoa/NetworkSessionCocoa.mm
+@@ -1702,6 +1702,7 @@
+ #endif
+ 
+     enableAdvancedPrivacyProtections(ensureMutableRequest().get(), advancedPrivacyProtections);
++    setLDSAcceptLanguage(ensureMutableRequest().get());
+ 
+     Ref sessionSet = sessionSetForPage(webPageProxyID);
+     RetainPtr task = [sessionSet->sessionWithCredentialStorage->session webSocketTaskWithRequest:nsRequest.get()];

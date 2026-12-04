@@ -1,0 +1,113 @@
+LDS-Features: max_fps
+--- a/components/viz/common/frame_sinks/delay_based_time_source.cc
++++ b/components/viz/common/frame_sinks/delay_based_time_source.cc
+@@ -10,8 +10,10 @@
+ #include <string>
+ 
+ #include "base/check_op.h"
++#include "base/command_line.h"
+ #include "base/functional/bind.h"
+ #include "base/location.h"
++#include "base/strings/string_number_conversions.h"
+ #include "base/task/single_thread_task_runner.h"
+ #include "base/time/time.h"
+ #include "base/trace_event/trace_event.h"
+@@ -21,6 +23,30 @@
+ 
+ namespace viz {
+ 
++namespace {
++
++// Local Device Studio: --lds-max-fps=N (feature max_fps) lowers the frame rate (begin frames,
++// so requestAnimationFrame) to at most N per second; a host rate already lower stays.
++base::TimeDelta LdsMinInterval(base::TimeDelta interval) {
++  static const base::TimeDelta min = [] {
++    int fps = 0;
++    return base::CommandLine::InitializedForCurrentProcess() &&
++                   base::StringToInt(base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
++                                         "lds-max-fps"),
++                                     &fps) &&
++                   fps > 0
++               ? base::Seconds(1) / fps
++               : base::TimeDelta();
++  }();
++  return std::max(interval, min);
++}
++
++}  // namespace
++
++bool LdsFrameIntervalSet() {
++  return LdsMinInterval(base::TimeDelta()).is_positive();
++}
++
+ // The following methods correspond to the DelayBasedTimeSource that uses
+ // the base::TimeTicks::Now as the timebase.
+ DelayBasedTimeSource::DelayBasedTimeSource(
+@@ -28,7 +54,7 @@
+     : client_(nullptr),
+       active_(false),
+       timebase_(base::TimeTicks()),
+-      interval_(BeginFrameArgs::DefaultInterval()),
++      interval_(LdsMinInterval(BeginFrameArgs::DefaultInterval())),
+       last_tick_time_(base::TimeTicks() - interval_),
+       task_runner_(task_runner),
+       tick_closure_(base::BindRepeating(&DelayBasedTimeSource::OnTimerTick,
+@@ -88,7 +114,7 @@
+ 
+ void DelayBasedTimeSource::SetTimebaseAndInterval(base::TimeTicks timebase,
+                                                   base::TimeDelta interval) {
+-  interval_ = interval;
++  interval_ = LdsMinInterval(interval);
+   timebase_ = timebase;
+ }
+ 
+--- a/components/viz/common/frame_sinks/delay_based_time_source.h
++++ b/components/viz/common/frame_sinks/delay_based_time_source.h
+@@ -22,6 +22,13 @@
+ }  // namespace base
+ 
+ namespace viz {
++
++// Local Device Studio (patch 0016): whether a switch sets the frame interval (--lds-max-fps, patch
++// 0049's --lds-frame-rate). DelayBasedTimeSource applies it; the display's own vsync sources
++// (Windows' DirectComposition, macOS' display link) never read it, so a frame sink takes the
++// synthetic source then.
++VIZ_COMMON_EXPORT bool LdsFrameIntervalSet();
++
+ class VIZ_COMMON_EXPORT DelayBasedTimeSourceClient {
+  public:
+   virtual void OnTimerTick() = 0;
+--- a/components/viz/service/frame_sinks/root_compositor_frame_sink_impl.cc
++++ b/components/viz/service/frame_sinks/root_compositor_frame_sink_impl.cc
+@@ -209,8 +209,10 @@
+     } else {
+ #if BUILDFLAG(IS_WIN)
+       // ExternalBeginFrameSourceWin also uses the D3D11 device used by dcomp.
++      // Local Device Studio (patch 0016): not with a frame interval LDS sets.
+       if (output_surface->capabilities().dc_support_level !=
+-          OutputSurface::DCSupportLevel::kNone) {
++              OutputSurface::DCSupportLevel::kNone &&
++          !LdsFrameIntervalSet()) {
+         // Vsync updates are required to update the FrameIntervalDecider with
+         // supported refresh rates.
+         wants_vsync_updates = true;
+@@ -222,11 +224,14 @@
+       // ExternalBeginFrameSourceMac is utilized for both CVDisplayLink
+       // instances (originating in the GPU process) and CADisplayLink instances
+       // (originating in the Browser process).
+-      external_begin_frame_source =
+-          std::make_unique<ExternalBeginFrameSourceMac>(
+-              restart_id, params->renderer_settings.display_id,
+-              params->refresh_rate, output_surface.get());
+-      created_external_begin_frame_source_mac = true;
++      // Local Device Studio (patch 0016): not with a frame interval LDS sets.
++      if (!LdsFrameIntervalSet()) {
++        external_begin_frame_source =
++            std::make_unique<ExternalBeginFrameSourceMac>(
++                restart_id, params->renderer_settings.display_id,
++                params->refresh_rate, output_surface.get());
++        created_external_begin_frame_source_mac = true;
++      }
+ #endif
+       if (!external_begin_frame_source && !synthetic_begin_frame_source) {
+         auto time_source = std::make_unique<DelayBasedTimeSource>(

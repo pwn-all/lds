@@ -1,0 +1,629 @@
+LDS-Features: cpu_throttling
+--- a/content/app/content_main_runner_impl.cc
++++ b/content/app/content_main_runner_impl.cc
+@@ -67,6 +67,7 @@
+ #include "components/tracing/common/tracing_switches.h"
+ #include "components/variations/net/variations_command_line.h"
+ #include "components/variations/variations_ids_provider.h"
++#include "content/common/lds_cpu_throttling.h"  // patch 0070
+ #include "content/app/lds_switches.h"  // Local Device Studio
+ #include "content/app/mojo_ipc_support.h"
+ #include "content/browser/browser_main.h"
+@@ -953,6 +954,9 @@
+   g_fds->Set(kPseudonymizationSaltDescriptor,
+              kPseudonymizationSaltDescriptor +
+                  base::GlobalDescriptors::kBaseDescriptor);
++  g_fds->Set(kLdsCpuThrottlingDescriptor,  // patch 0070
++             kLdsCpuThrottlingDescriptor +
++                 base::GlobalDescriptors::kBaseDescriptor);
+ #endif  // !BUILDFLAG(IS_ANDROID)
+ 
+ #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_OPENBSD)
+--- a/content/app/lds_switches_c.inc
++++ b/content/app/lds_switches_c.inc
+@@ -10,6 +10,7 @@
+ #include "media/capture/video/linux/lds_camera_facing.h"  // patch 0046
+ #include "media/capture/video/lds_file_cameras.h"  // patch 0065
+ #include "media/audio/lds_audio_devices.h"  // patch 0066
++#include "content/common/lds_cpu_throttling.h"  // patch 0070
+ #include "content/browser/speech/lds_speech.h"  // patch 0047
+ #include "content/browser/webauth/lds_webauthn.h"  // patch 0048
+ #include "media/base/lds_media.h"  // patch 0049
+@@ -270,6 +271,17 @@
+                   : "not base64 JSON {inputs: [{name, file | live}], outputs: [name], sample_rate, "
+                     "channels, default_named, output?: {sample_rate, channels}}";
+      }, .in_file = true},
++    // patch 0070 (cpu_throttling): the profile's CPU slowdown of a renderer's main thread and
++    // workers, a rate 1..20 or the absolute path of a file that holds it (content/common/
++    // lds_cpu_throttling.h); the handle is the browser process's, on a renderer's command line
++    {.name = "lds-cpu-throttling",
++     .problem = [](std::string_view v) -> const char* {
++       return LdsParseCpuThrottling(v) ? nullptr : "not a rate 1..20 or an absolute path";
++     }},
++    {.name = "lds-cpu-throttling-handle",
++     .problem = [](std::string_view v) -> const char* {
++       return v.empty() ? "empty" : nullptr;
++     }},
+ };
+ 
+ }  // namespace content::lds
+--- a/content/browser/child_process_launcher_helper.cc
++++ b/content/browser/child_process_launcher_helper.cc
+@@ -4,12 +4,17 @@
+ 
+ #include "content/browser/child_process_launcher_helper.h"
+ 
++#include <atomic>
+ #include <optional>
++#include <string>
+ 
+ #include "base/base_switches.h"
+ #include "base/command_line.h"
++#include "base/files/file_path.h"
++#include "base/files/file_util.h"
+ #include "base/functional/bind.h"
+ #include "base/logging.h"
++#include "base/memory/read_only_shared_memory_region.h"
+ #include "base/memory/shared_memory_switch.h"
+ #include "base/metrics/histogram_macros.h"
+ #include "base/metrics/histogram_shared_memory.h"
+@@ -21,12 +26,15 @@
+ #include "base/task/single_thread_task_runner.h"
+ #include "base/task/single_thread_task_runner_thread_mode.h"
+ #include "base/task/task_traits.h"
++#include "base/task/thread_pool.h"
++#include "base/time/time.h"
+ #include "build/build_config.h"
+ #include "components/tracing/common/tracing_switches.h"
+ #include "components/variations/active_field_trials.h"
+ #include "content/browser/child_process_launcher.h"
+ #include "content/browser/sandboxed_process_launcher_delegate.h"
+ #include "content/common/pseudonymization_salt.h"
++#include "content/common/lds_cpu_throttling.h"  // patch 0070
+ #include "content/public/browser/browser_thread.h"
+ #include "content/public/browser/child_process_launcher_utils.h"
+ #include "content/public/browser/tracing_support.h"
+@@ -177,6 +185,68 @@
+   TransferSharedMemorySwitchDescriptor(shared_memory_switch, files_to_register);
+ }
+ 
++// Patch 0070 (cpu_throttling): the profile's CPU rate in 4 bytes of shared memory, which every
++// renderer maps read-only (content/common/lds_cpu_throttling.h); with a file in
++// --lds-cpu-throttling, the file is read again every 250 ms, so LDS changes the rate live.
++void LdsReadCpuThrottlingFile(const base::FilePath& file,
++                              std::atomic<uint32_t>* rate) {
++  std::string text;
++  if (base::ReadFileToStringWithMaxSize(file, &text, 64)) {
++    if (std::optional<uint32_t> percent = LdsCpuThrottlingPercent(text)) {
++      rate->store(*percent, std::memory_order_relaxed);
++    }
++  }
++  base::ThreadPool::PostDelayedTask(
++      FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE},
++      base::BindOnce(&LdsReadCpuThrottlingFile, file, rate),
++      base::Milliseconds(250));
++}
++
++const base::ReadOnlySharedMemoryRegion* LdsCpuThrottlingRegion() {
++  static base::NoDestructor<std::optional<base::MappedReadOnlyRegion>> mapped(
++      []() -> std::optional<base::MappedReadOnlyRegion> {
++        const base::CommandLine& cl = *base::CommandLine::ForCurrentProcess();
++        const std::optional<LdsCpuThrottlingValue> value =
++            cl.HasSwitch(kLdsCpuThrottling)
++                ? LdsParseCpuThrottling(cl.GetSwitchValueASCII(kLdsCpuThrottling))
++                : std::nullopt;
++        if (!value) {
++          return std::nullopt;
++        }
++        base::MappedReadOnlyRegion region =
++            base::ReadOnlySharedMemoryRegion::Create(sizeof(uint32_t));
++        if (!region.IsValid()) {
++          return std::nullopt;
++        }
++        auto* rate = reinterpret_cast<std::atomic<uint32_t>*>(region.mapping.data());
++        rate->store(value->percent.value_or(100), std::memory_order_relaxed);
++        if (!value->percent) {
++          LdsReadCpuThrottlingFile(base::FilePath::FromUTF8Unsafe(value->file), rate);
++        }
++        return region;
++      }());
++  return mapped->has_value() ? &(*mapped)->region : nullptr;
++}
++
++void PassLdsCpuThrottlingHandle(
++    base::CommandLine& command_line,
++    base::LaunchOptions* launch_options,
++    [[maybe_unused]] FileMappedForLaunch* files_to_register) {
++  if (command_line.GetSwitchValueASCII(switches::kProcessType) !=
++      switches::kRendererProcess) {
++    return;
++  }
++  const base::ReadOnlySharedMemoryRegion* region = LdsCpuThrottlingRegion();
++  if (!region) {
++    return;
++  }
++  base::shared_memory::SharedMemorySwitch shared_memory_switch(
++      kLdsCpuThrottlingHandle, 'ldst', kLdsCpuThrottlingDescriptor);
++  shared_memory_switch.AddToLaunchParameters(*region, &command_line,
++                                             launch_options);
++  TransferSharedMemorySwitchDescriptor(shared_memory_switch, files_to_register);
++}
++
+ }  // namespace
+ 
+ ChildProcessLauncherHelper::Process::Process() = default;
+@@ -343,6 +413,8 @@
+       *command_line(), options_ptr, files_to_register.get());
+   PassPseudonymizationSaltSharedMemoryHandle(*command_line(), options_ptr,
+                                              files_to_register.get());
++  PassLdsCpuThrottlingHandle(*command_line(), options_ptr,
++                             files_to_register.get());  // patch 0070
+ 
+   auto track = GetChildProcessTracingTrack(child_process_id());
+   command_line_->AppendSwitchASCII(switches::kTraceProcessTrackUuid,
+--- /dev/null
++++ b/content/common/lds_cpu_throttling.h
+@@ -0,0 +1,63 @@
++// Copyright 2026 Local Device Studio. Use of this source code is governed by a BSD-style license.
++//
++// Patch 0070 (feature cpu_throttling): --lds-cpu-throttling=RATE or =/abs/path, the profile's CPU
++// slowdown without DevTools. RATE is 1..20 (1: none); a path names a file that holds the rate as
++// text, read again every 250 ms, so LDS changes it live (a calibration) by rewriting the file. The
++// browser process keeps the rate in 4 bytes of shared memory and hands the read-only region to
++// every renderer at launch (as the field trials' and the salt's, base/memory/shared_memory_switch.h:
++// Linux, macOS, Windows); each renderer slows its main thread and its dedicated, shared and service
++// workers by it alike (third_party/blink/renderer/platform/scheduler/common/lds_cpu_throttler.h).
++
++#ifndef CONTENT_COMMON_LDS_CPU_THROTTLING_H_
++#define CONTENT_COMMON_LDS_CPU_THROTTLING_H_
++
++#include <cstdint>
++#include <optional>
++#include <string>
++#include <string_view>
++
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
++#include "content/public/common/content_descriptors.h"
++
++namespace content {
++
++inline constexpr char kLdsCpuThrottling[] = "lds-cpu-throttling";
++// Set by the browser process on a renderer's command line: the region's handle (the same literal is
++// in lds_cpu_throttler.h, which Blink cannot take from content).
++inline constexpr char kLdsCpuThrottlingHandle[] = "lds-cpu-throttling-handle";
++// The descriptor key of the region on Linux (after the content embedder-independent keys, below the
++// dynamic range 100..199 of content_descriptors.h).
++inline constexpr int kLdsCpuThrottlingDescriptor = kPseudonymizationSaltDescriptor + 1;
++static_assert(kLdsCpuThrottlingDescriptor < kContentDynamicDescriptorStart);
++
++// A rate as the region holds it, in hundredths (100 = no slowdown), or nullopt: not 1..20.
++inline std::optional<uint32_t> LdsCpuThrottlingPercent(std::string_view text) {
++  double rate = 0;
++  if (!base::StringToDouble(base::TrimWhitespaceASCII(text, base::TRIM_ALL), &rate) ||
++      !(rate >= 1 && rate <= 20)) {
++    return std::nullopt;
++  }
++  return static_cast<uint32_t>(rate * 100 + 0.5);
++}
++
++// The value of --lds-cpu-throttling: a rate, or an absolute path (a file LDS rewrites).
++struct LdsCpuThrottlingValue {
++  std::optional<uint32_t> percent;  // a fixed rate
++  std::string file;                 // else the file that holds it
++};
++
++inline std::optional<LdsCpuThrottlingValue> LdsParseCpuThrottling(std::string_view v) {
++  if (std::optional<uint32_t> percent = LdsCpuThrottlingPercent(v)) {
++    return LdsCpuThrottlingValue{percent, std::string()};
++  }
++  const bool absolute = v.starts_with('/') || (v.size() > 2 && v[1] == ':' && (v[2] == '\\' || v[2] == '/'));
++  if (!absolute || v.size() > 4096) {
++    return std::nullopt;
++  }
++  return LdsCpuThrottlingValue{std::nullopt, std::string(v)};
++}
++
++}  // namespace content
++
++#endif  // CONTENT_COMMON_LDS_CPU_THROTTLING_H_
+--- /dev/null
++++ b/lds/cpu_throttling_unittest.cc
+@@ -0,0 +1,37 @@
++// Local Device Studio (see native/chromium in LDS), chain C: patch 0070's --lds-cpu-throttling
++// (content/common/lds_cpu_throttling.h) and its rows in the startup check.
++
++#include "content/app/lds_switches.h"
++#include "content/common/lds_cpu_throttling.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace content {
++namespace {
++
++TEST(LdsCpuThrottlingTest, ARateOrTheFileThatHoldsIt) {
++  EXPECT_EQ(LdsParseCpuThrottling("3")->percent, 300u);
++  EXPECT_EQ(LdsParseCpuThrottling("2.16")->percent, 216u);
++  EXPECT_EQ(LdsParseCpuThrottling("1")->percent, 100u);  // no slowdown
++  EXPECT_EQ(LdsParseCpuThrottling("20")->percent, 2000u);
++  const std::optional<LdsCpuThrottlingValue> file = LdsParseCpuThrottling("/run/lds/p/cpu-rate");
++  ASSERT_TRUE(file);
++  EXPECT_FALSE(file->percent);
++  EXPECT_EQ(file->file, "/run/lds/p/cpu-rate");
++  EXPECT_TRUE(LdsParseCpuThrottling("C:\\lds\\cpu-rate"));  // Windows
++  for (std::string_view bad : {"0.5", "21", "", "x", "rate", "relative/path", "nan", "inf"}) {
++    EXPECT_FALSE(LdsParseCpuThrottling(bad)) << bad;
++    EXPECT_NE(lds::LdsSwitchProblem("lds-cpu-throttling", bad), nullptr) << bad;
++  }
++  EXPECT_EQ(lds::LdsSwitchProblem("lds-cpu-throttling", "2.5"), nullptr);
++  EXPECT_EQ(lds::LdsSwitchProblem("lds-cpu-throttling-handle", "8,0,4"), nullptr);
++}
++
++TEST(LdsCpuThrottlingTest, TheFilesTextAsLdsWritesIt) {
++  EXPECT_EQ(LdsCpuThrottlingPercent("3\n"), 300u);
++  EXPECT_EQ(LdsCpuThrottlingPercent(" 6.19 "), 619u);
++  EXPECT_FALSE(LdsCpuThrottlingPercent(""));  // a file being rewritten: the rate stays
++  EXPECT_FALSE(LdsCpuThrottlingPercent("40"));
++}
++
++}  // namespace
++}  // namespace content
+--- a/lds/tests_c.gni
++++ b/lds/tests_c.gni
+@@ -13,6 +13,7 @@
+   "platform_media_unittest.cc",
+   "video_devices_unittest.cc",
+   "mac_wheel_unittest.cc",
++  "cpu_throttling_unittest.cc",
+   "font_fallback_unittest.cc",
+   "barcode_decoder_unittest.cc",
+   "file_cameras_unittest.cc",
+--- a/third_party/blink/renderer/core/workers/worker_thread.cc
++++ b/third_party/blink/renderer/core/workers/worker_thread.cc
+@@ -32,6 +32,7 @@
+ #include <thread>
+ #include <utility>
+ 
++#include "third_party/blink/renderer/platform/scheduler/common/lds_cpu_throttler.h"  // patch 0070
+ #include "base/memory/raw_ptr.h"
+ #include "base/metrics/histogram_functions.h"
+ #include "base/synchronization/lock.h"
+@@ -567,6 +568,12 @@
+     std::unique_ptr<WorkerDevToolsParams> devtools_params) {
+   DCHECK(IsCurrentThread());
+   DCHECK(!worker_scheduler_);
++  // patch 0070: a page's workers at the profile's rate too, as on a slower device
++  if (GetThreadType() == ThreadType::kDedicatedWorkerThread ||
++      GetThreadType() == ThreadType::kSharedWorkerThread ||
++      GetThreadType() == ThreadType::kServiceWorkerThread) {
++    scheduler::lds::ThrottleCurrentThread();
++  }
+ 
+   // TODO(hajimehoshi, nhiroki): scheduler::NonMainThreadImpl and scheduler::
+   // WorkerThreadScheduler are not in scheduler/public, then using them is a
+@@ -770,6 +777,7 @@
+ 
+ void WorkerThread::PrepareForShutdownOnWorkerThread() {
+   DCHECK(IsCurrentThread());
++  scheduler::lds::UnthrottleCurrentThread();  // patch 0070: no signal to a thread that ends
+   {
+     base::AutoLock locker(lock_);
+     if (thread_state_ == ThreadState::kReadyToShutdown)
+--- /dev/null
++++ b/third_party/blink/renderer/platform/scheduler/common/lds_cpu_throttler.h
+@@ -0,0 +1,295 @@
++// Copyright 2026 Local Device Studio. Use of this source code is governed by a BSD-style license.
++//
++// Patch 0070 (feature cpu_throttling): a renderer's JavaScript threads (its main thread and its
++// dedicated, shared and service workers) slowed alike by the profile's rate, which the browser
++// process keeps in a shared memory region (content/common/lds_cpu_throttling.h) and LDS may change
++// live. Unlike DevTools' CPU throttling (thread_cpu_throttler.cc: the main thread only, a busy wait
++// in its signal handler) a worker runs as slowly as the page, and a pause is a sleep, so a slowed
++// thread costs this machine no CPU. A thread pays for the CPU time it used: after every 200 us of
++// it, it sleeps (rate - 1) times as long (an idle thread does not pause); a sleep's overshoot is
++// taken from the next one. POSIX (Linux, macOS): a throttling thread signals each registered thread
++// every 200 us and the thread sleeps in the handler. Windows: the throttling thread suspends them
++// all for the pause after each 200 us slice (wall time; Windows has no fine per-thread CPU clock).
++// shortcut: realtime audio, compositor, raster and V8's background threads keep this machine's
++// speed (a page measures its JavaScript threads); throttle them too if a page is ever seen timing
++// them.
++
++#ifndef THIRD_PARTY_BLINK_RENDERER_PLATFORM_SCHEDULER_COMMON_LDS_CPU_THROTTLER_H_
++#define THIRD_PARTY_BLINK_RENDERER_PLATFORM_SCHEDULER_COMMON_LDS_CPU_THROTTLER_H_
++
++#include <algorithm>
++#include <atomic>
++#include <cerrno>
++#include <cstdint>
++#include <vector>
++
++#include "base/command_line.h"
++#include "base/memory/read_only_shared_memory_region.h"
++#include "base/memory/shared_memory_switch.h"
++#include "base/no_destructor.h"
++#include "base/synchronization/lock.h"
++#include "base/threading/platform_thread.h"
++#include "build/build_config.h"
++#include "third_party/blink/renderer/platform/allow_discouraged_type.h"
++
++#if BUILDFLAG(IS_POSIX)
++#include <pthread.h>
++#include <signal.h>
++#include <time.h>
++#elif BUILDFLAG(IS_WIN)
++#include <windows.h>
++#endif
++
++namespace blink::scheduler::lds {
++
++// content::kLdsCpuThrottlingHandle (Blink does not include content)
++inline constexpr char kCpuThrottlingHandle[] = "lds-cpu-throttling-handle";
++inline constexpr int64_t kSliceNs = 200'000;
++// While the renderer is idle, the throttling thread looks every 4 ms at most, not every 200 us: an idle page costs
++// this machine next to nothing. A thread that starts working pays its debt at the next signal.
++inline constexpr int64_t kIdleNs = 4'000'000;
++inline constexpr int64_t kWindowNs = 2'000'000;
++// A slice pays for all the CPU time since the last signal, and a sleep's overshoot is carried, each up to 250 ms:
++// where this machine delays the signals or the sleeps (macOS coalesces a background renderer's timers: a hidden
++// tab got a signal every ~80 ms, owed at most 10 ms each, and ran at nearly full speed), the rate holds on average.
++inline constexpr int64_t kMaxOwedNs = 250'000'000;
++
++// The live rate in hundredths (100: none), or nullptr in a renderer without the region.
++inline const std::atomic<uint32_t>* CpuRate() {
++  static const std::atomic<uint32_t>* const rate = []() -> const std::atomic<uint32_t>* {
++    const base::CommandLine& cl = *base::CommandLine::ForCurrentProcess();
++    if (!cl.HasSwitch(kCpuThrottlingHandle)) {
++      return nullptr;
++    }
++    auto region = base::shared_memory::ReadOnlySharedMemoryRegionFrom(
++        cl.GetSwitchValueASCII(kCpuThrottlingHandle));
++    if (!region.has_value()) {
++      return nullptr;
++    }
++    static base::NoDestructor<base::ReadOnlySharedMemoryMapping> mapping(region->Map());
++    if (!mapping->IsValid() || mapping->size() < sizeof(uint32_t)) {
++      return nullptr;
++    }
++    return reinterpret_cast<const std::atomic<uint32_t>*>(mapping->data());
++  }();
++  return rate;
++}
++
++struct ThrottledThread {
++  base::PlatformThreadId id;
++#if BUILDFLAG(IS_POSIX)
++  pthread_t thread;
++#elif BUILDFLAG(IS_WIN)
++  HANDLE thread;
++#endif
++};
++
++struct Registry {
++  base::Lock lock;
++  // read by the throttling thread, which is no Blink thread (no Oilpan, no WTF allocator)
++  std::vector<ThrottledThread> threads ALLOW_DISCOURAGED_TYPE("shared with a non-Blink thread");
++};
++
++inline Registry& Threads() {
++  static base::NoDestructor<Registry> registry;
++  return *registry;
++}
++
++// Bumped each time throttling starts again: a thread's count of CPU time starts anew then, not from
++// before the pause in throttling.
++inline std::atomic<uint32_t> g_epoch{1};
++// The CPU time the throttled threads worked (not paused, not handling the signal), which tells the throttling thread
++// busy from idle; the process's CPU would count the throttling's own cost and never look idle at a high rate.
++inline std::atomic<int64_t> g_work_ns{0};
++
++#if BUILDFLAG(IS_POSIX)
++inline int64_t NowNs(clockid_t clock) {
++  timespec t;
++  clock_gettime(clock, &t);
++  return int64_t{t.tv_sec} * 1'000'000'000 + t.tv_nsec;
++}
++
++// Per thread, zero-initialized (no constructor: safe to touch in a signal handler).
++inline thread_local int64_t tls_cpu_at_resume = 0;
++inline thread_local int64_t tls_debt_ns = 0;
++inline thread_local uint32_t tls_epoch = 0;
++inline thread_local int64_t tls_cpu_reported = 0;
++
++inline void OnSignal(int) {
++  const int saved_errno = errno;
++  const std::atomic<uint32_t>* rate = CpuRate();
++  const uint32_t percent = rate ? rate->load(std::memory_order_relaxed) : 100;
++  const int64_t cpu = NowNs(CLOCK_THREAD_CPUTIME_ID);
++  const uint32_t epoch = g_epoch.load(std::memory_order_relaxed);
++  if (tls_epoch != epoch || percent <= 100) {
++    tls_epoch = epoch;
++    tls_cpu_at_resume = tls_cpu_reported = cpu;
++    tls_debt_ns = 0;
++    errno = saved_errno;
++    return;
++  }
++  g_work_ns.fetch_add(cpu - tls_cpu_reported, std::memory_order_relaxed);
++  tls_cpu_reported = cpu;
++  if (const int64_t ran = std::min<int64_t>(cpu - tls_cpu_at_resume, kMaxOwedNs);
++             ran >= kSliceNs) {
++    // the pause this slice of CPU time owes, less what the last sleep overslept
++    const int64_t want = ran * (percent - 100) / 100 + tls_debt_ns;
++    if (want > 0) {
++      const int64_t start = NowNs(CLOCK_MONOTONIC);
++      timespec t{static_cast<time_t>(want / 1'000'000'000), static_cast<long>(want % 1'000'000'000)};
++      while (nanosleep(&t, &t) == -1 && errno == EINTR) {
++      }
++      tls_debt_ns = std::clamp<int64_t>(want - (NowNs(CLOCK_MONOTONIC) - start), -kMaxOwedNs, 0);
++    } else {
++      tls_debt_ns = want;
++    }
++    tls_cpu_at_resume = tls_cpu_reported = NowNs(CLOCK_THREAD_CPUTIME_ID);
++  }
++  errno = saved_errno;
++}
++#endif
++
++// The throttled threads' work so far: POSIX, their handlers' count; Windows, the process's cycles less the
++// throttling thread's own (cycles, close to ns on a GHz CPU, enough to tell idle).
++inline int64_t WorkNs() {
++#if BUILDFLAG(IS_POSIX)
++  return g_work_ns.load(std::memory_order_relaxed);
++#elif BUILDFLAG(IS_WIN)
++  ULONG64 process = 0, self = 0;
++  ::QueryProcessCycleTime(::GetCurrentProcess(), &process);
++  ::QueryThreadCycleTime(::GetCurrentThread(), &self);
++  return static_cast<int64_t>(process - self);
++#endif
++}
++
++class ThrottlingThread final : public base::PlatformThread::Delegate {
++ public:
++  void ThreadMain() override {
++    base::PlatformThread::SetName("LdsCpuThrottling");
++    const std::atomic<uint32_t>* rate = CpuRate();
++    bool on = false;
++    int64_t interval = kSliceNs;
++    int64_t cpu_before = WorkNs(), wall_before = base::TimeTicks::Now().since_origin().InNanoseconds();
++    while (true) {
++      const uint32_t percent = rate->load(std::memory_order_relaxed);
++      if (percent <= 100) {
++        on = false;
++        base::PlatformThread::Sleep(base::Milliseconds(20));  // no slowdown now: look again soon
++        continue;
++      }
++      if (!on) {
++        on = true;
++        g_epoch.fetch_add(1, std::memory_order_relaxed);
++      }
++      // busy when the threads worked half of what one fully busy thread works at this rate (1/rate of a core), judged
++      // over three slices and their pauses at least: a shorter window may fall inside a pause and look idle
++      const int64_t cpu = WorkNs(), wall = base::TimeTicks::Now().since_origin().InNanoseconds();
++      if (wall - wall_before >= std::max<int64_t>(kWindowNs, 3 * kSliceNs * percent / 100)) {
++        const bool busy = (cpu - cpu_before) * percent / 50 > wall - wall_before;
++        interval = busy ? kSliceNs : std::min(interval * 2, kIdleNs);
++        cpu_before = cpu;
++        wall_before = wall;
++      }
++#if BUILDFLAG(IS_POSIX)
++      {
++        base::AutoLock hold(Threads().lock);
++        for (const ThrottledThread& t : Threads().threads) {
++          pthread_kill(t.thread, SIGUSR2);
++        }
++      }
++      base::PlatformThread::Sleep(base::Nanoseconds(interval));
++#elif BUILDFLAG(IS_WIN)
++      // a slice of wall time runs, then (rate - 1) slices paused; idle, it only looks again later
++      base::PlatformThread::Sleep(base::Nanoseconds(interval));
++      if (interval > kSliceNs) {
++        continue;
++      }
++      const base::TimeTicks pause_end =
++          base::TimeTicks::Now() + base::Nanoseconds(kSliceNs * (percent - 100) / 100);
++      base::AutoLock hold(Threads().lock);
++      for (const ThrottledThread& t : Threads().threads) {
++        ::SuspendThread(t.thread);
++      }
++      while (base::TimeTicks::Now() < pause_end) {
++        base::PlatformThread::Sleep(base::Microseconds(50));
++      }
++      for (const ThrottledThread& t : Threads().threads) {
++        ::ResumeThread(t.thread);
++      }
++#endif
++    }
++  }
++};
++
++inline bool Start() {
++  static const bool started = []() {
++    if (!CpuRate()) {
++      return false;
++    }
++#if BUILDFLAG(IS_POSIX)
++    struct sigaction sa = {};
++    sa.sa_handler = &OnSignal;
++    sigemptyset(&sa.sa_mask);
++    sigaddset(&sa.sa_mask, SIGPROF);  // as DevTools' throttler: no V8 profiler sample in the handler
++    sa.sa_flags = SA_RESTART;
++    if (sigaction(SIGUSR2, &sa, nullptr) != 0) {
++      return false;
++    }
++#endif
++    static base::NoDestructor<ThrottlingThread> delegate;
++    return base::PlatformThread::CreateNonJoinable(0, delegate.get());
++  }();
++  return started;
++}
++
++inline void Register() {
++  ThrottledThread t{base::PlatformThread::CurrentId(),
++#if BUILDFLAG(IS_POSIX)
++                    pthread_self()};
++#elif BUILDFLAG(IS_WIN)
++                    ::OpenThread(THREAD_SUSPEND_RESUME, FALSE, ::GetCurrentThreadId())};
++#endif
++  base::AutoLock hold(Threads().lock);
++  Threads().threads.push_back(t);
++}
++
++// The renderer's main thread, before the sandbox: listed only, as the Linux sandbox starts in a
++// single-threaded process; StartThrottling runs from its message loop, after the sandbox.
++inline void RegisterMainThread() {
++  if (CpuRate()) {
++    Register();
++  }
++}
++
++inline void StartThrottling() {
++  Start();
++}
++
++// A worker's thread (the sandbox is on by then) runs as slowly as the profile's rate says, until
++// UnthrottleCurrentThread (its shutdown); nothing in a renderer without the region.
++inline void ThrottleCurrentThread() {
++  if (Start()) {
++    Register();
++  }
++}
++
++inline void UnthrottleCurrentThread() {
++  if (!CpuRate()) {
++    return;
++  }
++  const base::PlatformThreadId id = base::PlatformThread::CurrentId();
++  base::AutoLock hold(Threads().lock);
++  std::erase_if(Threads().threads, [id](const ThrottledThread& t) {
++    if (t.id != id) {
++      return false;
++    }
++#if BUILDFLAG(IS_WIN)
++    ::CloseHandle(t.thread);
++#endif
++    return true;
++  });
++}
++
++}  // namespace blink::scheduler::lds
++
++#endif  // THIRD_PARTY_BLINK_RENDERER_PLATFORM_SCHEDULER_COMMON_LDS_CPU_THROTTLER_H_
+--- a/third_party/blink/renderer/platform/scheduler/main_thread/main_thread_scheduler_impl.cc
++++ b/third_party/blink/renderer/platform/scheduler/main_thread/main_thread_scheduler_impl.cc
+@@ -10,6 +10,7 @@
+ #include <type_traits>
+ #include <utility>
+ 
++#include "third_party/blink/renderer/platform/scheduler/common/lds_cpu_throttler.h"  // patch 0070
+ #include "base/check_op.h"
+ #include "base/feature_list.h"
+ #include "base/functional/bind.h"
+@@ -255,6 +256,10 @@
+     : MainThreadSchedulerImpl(sequence_manager.get()) {
+   owned_sequence_manager_ = std::move(sequence_manager);
+   MaybeSetBusyLoop();
++  // patch 0070: the renderer's main thread at the profile's rate; its throttling thread starts from the
++  // message loop, once the sandbox (which wants a single-threaded process) is on
++  lds::RegisterMainThread();
++  DefaultTaskRunner()->PostTask(FROM_HERE, base::BindOnce(&lds::StartThrottling));
+ }
+ 
+ MainThreadSchedulerImpl::MainThreadSchedulerImpl(

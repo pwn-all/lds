@@ -1,0 +1,32 @@
+Subject: [PATCH] LDS: webgl samples
+
+--- a/Source/ThirdParty/ANGLE/src/libANGLE/Context.cpp
++++ b/Source/ThirdParty/ANGLE/src/libANGLE/Context.cpp
+@@ -5043,6 +5043,27 @@
+         textureCaps->insert(sizedInternalFormat, formatCaps);
+     }
+ 
++    // Local Device Studio (native/webkit 0102): with the device's limits (0018's LDS_WEBGL_LIMITS) no format lists a
++    // sample count above MAX_SAMPLES, as on every device (an M4 Mac 4 and [4, 2], an iPhone 17e 8 and [8, 4, 2]):
++    // SwiftShader's 16 or an M5's 8 stayed in getInternalformatParameter(SAMPLES) after MAX_SAMPLES was lowered.
++    // renderbufferStorageMultisample rounds up to and validates against the lowered counts. Unset: stock.
++    if (mWebGLContext && !LdsItems("LDS_WEBGL_LIMITS", ",").empty())
++    {
++        SupportedSampleSet upToMax;
++        for (GLuint n = 1; n <= static_cast<GLuint>(std::max(caps->maxSamples, 0)) &&
++                           n <= IMPLEMENTATION_MAX_SAMPLES;
++             n *= 2)
++        {
++            upToMax.insert(n);
++        }
++        for (GLenum sizedInternalFormat : GetAllSizedInternalFormats())
++        {
++            TextureCaps formatCaps  = textureCaps->get(sizedInternalFormat);
++            formatCaps.sampleCounts = formatCaps.sampleCounts & upToMax;
++            textureCaps->insert(sizedInternalFormat, formatCaps);
++        }
++    }
++
+     // If program binary is disabled, blank out the memory cache pointer.
+     if (!mSupportedExtensions.getProgramBinaryOES)
+     {

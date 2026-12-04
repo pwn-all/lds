@@ -1,0 +1,61 @@
+Subject: [PATCH] LDS: apple dsp
+
+LDS-Features: audio_dsp_apple
+--- a/Source/WebCore/platform/audio/gstreamer/FFTFrameGStreamer.cpp
++++ b/Source/WebCore/platform/audio/gstreamer/FFTFrameGStreamer.cpp
+@@ -25,6 +25,7 @@
+ #include "FFTFrame.h"
+ 
+ #include "VectorMath.h"
++#include <cstring>
+ 
+ namespace {
+ 
+@@ -37,6 +38,20 @@
+     return fftSize / 2 + 1;
+ }
+ 
++// LDS device-lab: LDS_AUDIO_DSP=apple keeps the spectrum in vDSP's packed layout, as FFTFrameCocoa does (the Nyquist
++// bin's real part in imagData[0], where the DC bin's always-zero imaginary part would be; nothing at fftSize / 2). The
++// shared FFT code (FFTFrame::multiply, interpolateFrame, the convolver and HRTF kernels) is written for that layout,
++// so it then runs as on Safari: the convolver multiplies the Nyquist bins instead of keeping the first frame's. The
++// transform itself stays GStreamer's. Unset or any other value: stock (unpacked).
++bool ldsApplePacking()
++{
++    static const bool apple = [] {
++        const char* value = g_getenv("LDS_AUDIO_DSP");
++        return value && !strcmp(value, "apple");
++    }();
++    return apple;
++}
++
+ } // anonymous namespace
+ 
+ namespace WebCore {
+@@ -97,6 +112,12 @@
+         imagData[i] = m_complexData[i].i;
+         realData[i] = m_complexData[i].r;
+     }
++    if (ldsApplePacking() && m_FFTSize) {
++        unsigned halfSize = m_FFTSize / 2;
++        imagData[0] = realData[halfSize];
++        realData[halfSize] = 0;
++        imagData[halfSize] = 0;
++    }
+ }
+ 
+ void FFTFrame::doInverseFFT(std::span<float> data)
+@@ -108,6 +129,13 @@
+         m_complexData[i].i = imagData[i];
+         m_complexData[i].r = realData[i];
+     }
++    if (ldsApplePacking() && m_FFTSize) {
++        // vDSP's packed layout: imagData[0] holds the Nyquist bin; the DC and Nyquist bins have no imaginary part
++        unsigned halfSize = m_FFTSize / 2;
++        m_complexData[halfSize].r = imagData[0];
++        m_complexData[halfSize].i = 0;
++        m_complexData[0].i = 0;
++    }
+ 
+     gst_fft_f32_inverse_fft(m_inverseFft.get(), m_complexData.mutableSpan().data(), data.data());
+ 

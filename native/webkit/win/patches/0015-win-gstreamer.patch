@@ -1,0 +1,648 @@
+Windows: gstreamer
+diff --git a/Source/WTF/wtf/Platform.h b/Source/WTF/wtf/Platform.h
+index 6706f0982..d2d6d9777 100644
+--- a/Source/WTF/wtf/Platform.h
++++ b/Source/WTF/wtf/Platform.h
+@@ -148,7 +148,7 @@
+ #endif
+ 
+ /* FIXME: This does not belong in Platform.h and should instead be included in another mechanism (prefix header, config.h, etc) */
+-#if USE(GLIB)
++#if USE(GLIB) || USE(GSTREAMER) // LDS (win 0015): GStreamer's media code on Windows
+ #include <wtf/glib/GTypedefs.h>
+ #endif
+ 
+diff --git a/Source/WTF/wtf/PlatformWin.cmake b/Source/WTF/wtf/PlatformWin.cmake
+index bc9cd6453..84e203a99 100644
+--- a/Source/WTF/wtf/PlatformWin.cmake
++++ b/Source/WTF/wtf/PlatformWin.cmake
+@@ -42,3 +42,28 @@ list(APPEND WTF_LIBRARIES
+     synchronization
+     winmm
+ )
++
++# Local Device Studio (native/webkit/win 0015): the GLib helpers the GStreamer media code uses
++if (USE_GSTREAMER)
++    list(APPEND WTF_SOURCES
++        glib/GMallocString.cpp
++        glib/GRefPtr.cpp
++        glib/GSpanExtras.cpp
++    )
++    list(APPEND WTF_PUBLIC_HEADERS
++        glib/GMallocString.h
++        glib/GRefPtr.h
++        glib/GSpanExtras.h
++        glib/GThreadSafeWeakPtr.h
++        glib/GTypedefs.h
++        glib/GUniquePtr.h
++        glib/GWeakPtr.h
++        glib/RunLoopSourcePriority.h
++        glib/WTFGType.h
++    )
++    list(APPEND WTF_LIBRARIES
++        GLib::GLib
++        GLib::Object
++        GLib::Gio
++    )
++endif ()
+diff --git a/Source/WTF/wtf/glib/GRefPtr.cpp b/Source/WTF/wtf/glib/GRefPtr.cpp
+index f009addfb..0e3310780 100644
+--- a/Source/WTF/wtf/glib/GRefPtr.cpp
++++ b/Source/WTF/wtf/glib/GRefPtr.cpp
+@@ -19,7 +19,7 @@
+ #include "config.h"
+ #include <wtf/glib/GRefPtr.h>
+ 
+-#if USE(GLIB)
++#if USE(GLIB) || USE(GSTREAMER) // LDS (win 0015): GStreamer's media code on Windows
+ #include <gio/gio.h>
+ 
+ namespace WTF {
+diff --git a/Source/WTF/wtf/glib/GRefPtr.h b/Source/WTF/wtf/glib/GRefPtr.h
+index 56612d080..6a08d6a00 100644
+--- a/Source/WTF/wtf/glib/GRefPtr.h
++++ b/Source/WTF/wtf/glib/GRefPtr.h
+@@ -23,7 +23,7 @@
+ 
+ #pragma once
+ 
+-#if USE(GLIB)
++#if USE(GLIB) || USE(GSTREAMER) // LDS (win 0015): GStreamer's media code on Windows
+ 
+ #include <algorithm>
+ #include <glib-object.h>
+diff --git a/Source/WTF/wtf/glib/GThreadSafeWeakPtr.h b/Source/WTF/wtf/glib/GThreadSafeWeakPtr.h
+index 06d30538e..d4b4021cf 100644
+--- a/Source/WTF/wtf/glib/GThreadSafeWeakPtr.h
++++ b/Source/WTF/wtf/glib/GThreadSafeWeakPtr.h
+@@ -20,7 +20,7 @@
+ 
+ #pragma once
+ 
+-#if USE(GLIB)
++#if USE(GLIB) || USE(GSTREAMER) // LDS (win 0015): GStreamer's media code on Windows
+ 
+ #include "GRefPtr.h"
+ 
+diff --git a/Source/WTF/wtf/glib/GUniquePtr.h b/Source/WTF/wtf/glib/GUniquePtr.h
+index e40410969..2ff6011a2 100644
+--- a/Source/WTF/wtf/glib/GUniquePtr.h
++++ b/Source/WTF/wtf/glib/GUniquePtr.h
+@@ -20,7 +20,7 @@
+ 
+ #pragma once
+ 
+-#if USE(GLIB)
++#if USE(GLIB) || USE(GSTREAMER) // LDS (win 0015): GStreamer's media code on Windows
+ 
+ #include <gio/gio.h>
+ #include <utility>
+diff --git a/Source/WTF/wtf/glib/GWeakPtr.h b/Source/WTF/wtf/glib/GWeakPtr.h
+index 5e6a56e01..1ac8a85aa 100644
+--- a/Source/WTF/wtf/glib/GWeakPtr.h
++++ b/Source/WTF/wtf/glib/GWeakPtr.h
+@@ -20,7 +20,7 @@
+ 
+ #pragma once
+ 
+-#if USE(GLIB)
++#if USE(GLIB) || USE(GSTREAMER) // LDS (win 0015): GStreamer's media code on Windows
+ 
+ #include <glib-object.h>
+ #include <wtf/Noncopyable.h>
+diff --git a/Source/WTF/wtf/glib/RunLoopSourcePriority.h b/Source/WTF/wtf/glib/RunLoopSourcePriority.h
+index 768b21d34..276cca748 100644
+--- a/Source/WTF/wtf/glib/RunLoopSourcePriority.h
++++ b/Source/WTF/wtf/glib/RunLoopSourcePriority.h
+@@ -19,7 +19,7 @@
+ 
+ #pragma once
+ 
+-#if USE(GLIB)
++#if USE(GLIB) || USE(GSTREAMER) // LDS (win 0015): GStreamer's media code on Windows
+ 
+ namespace WTF {
+ 
+diff --git a/Source/WebCore/Modules/mediasource/MediaSource.cpp b/Source/WebCore/Modules/mediasource/MediaSource.cpp
+index 22aa9d4a4..8f3a81ef6 100644
+--- a/Source/WebCore/Modules/mediasource/MediaSource.cpp
++++ b/Source/WebCore/Modules/mediasource/MediaSource.cpp
+@@ -32,6 +32,11 @@
+ #include "config.h"
+ #include "MediaSource.h"
+ 
++#if OS(WINDOWS) // LDS (win 0015): the Windows SDK names POSIX's ssize_t SSIZE_T
++#include <BaseTsd.h>
++typedef SSIZE_T ssize_t;
++#endif
++
+ #if ENABLE(MEDIA_SOURCE)
+ 
+ #include "AudioTrack.h"
+diff --git a/Source/WebCore/dom/Document.h b/Source/WebCore/dom/Document.h
+index 0f48839e1..66cbcb201 100644
+--- a/Source/WebCore/dom/Document.h
++++ b/Source/WebCore/dom/Document.h
+@@ -1841,7 +1841,7 @@ public:
+ 
+     ConstantPropertyMap& constantProperties() const;
+ 
+-    void orientationChanged(IntDegrees orientation);
++    WEBCORE_EXPORT void orientationChanged(IntDegrees orientation); // LDS (win 0015): WebKit2.dll calls it
+     OrientationNotifier& orientationNotifier();
+ 
+     WEBCORE_EXPORT const AtomString& NODELETE bgColor() const;
+diff --git a/Source/WebCore/platform/GStreamer.cmake b/Source/WebCore/platform/GStreamer.cmake
+index 8084b5e5b..2859bbeac 100644
+--- a/Source/WebCore/platform/GStreamer.cmake
++++ b/Source/WebCore/platform/GStreamer.cmake
+@@ -1,9 +1,11 @@
+ include(CheckCXXSymbolExists)
+ 
+ if (ENABLE_VIDEO OR ENABLE_WEB_AUDIO)
+-    list(APPEND WebCore_LIBRARIES
+-        GLib::GioUnix
+-    )
++    if (WIN32) # LDS (win 0015): no GioUnix on Windows
++        list(APPEND WebCore_LIBRARIES GLib::Gio)
++    else ()
++        list(APPEND WebCore_LIBRARIES GLib::GioUnix)
++    endif ()
+ 
+     list(APPEND WebCore_PRIVATE_INCLUDE_DIRECTORIES
+         "${WEBCORE_DIR}/Modules/mediastream/gstreamer"
+diff --git a/Source/WebCore/platform/PlatformSpeechSynthesizer.h b/Source/WebCore/platform/PlatformSpeechSynthesizer.h
+index 2bde9b6b0..ff4880b5a 100644
+--- a/Source/WebCore/platform/PlatformSpeechSynthesizer.h
++++ b/Source/WebCore/platform/PlatformSpeechSynthesizer.h
+@@ -74,11 +74,11 @@ protected:
+ class WEBCORE_EXPORT PlatformSpeechSynthesizer : public RefCountedAndCanMakeWeakPtr<PlatformSpeechSynthesizer> {
+     WTF_MAKE_TZONE_ALLOCATED_EXPORT(PlatformSpeechSynthesizer, WEBCORE_EXPORT);
+ public:
+-    WEBCORE_EXPORT static Ref<PlatformSpeechSynthesizer> create(PlatformSpeechSynthesizerClient&);
++    static Ref<PlatformSpeechSynthesizer> create(PlatformSpeechSynthesizerClient&);
+ 
+     // FIXME: We have multiple virtual functions just so we can support a mock for testing.
+     // Seems wasteful. Would be nice to find a better way.
+-    WEBCORE_EXPORT virtual ~PlatformSpeechSynthesizer();
++    virtual ~PlatformSpeechSynthesizer();
+ 
+     const Vector<Ref<PlatformSpeechSynthesisVoice>>& voiceList() const;
+     virtual void speak(RefPtr<PlatformSpeechSynthesisUtterance>&&);
+diff --git a/Source/WebCore/platform/SharedBuffer.cpp b/Source/WebCore/platform/SharedBuffer.cpp
+index a75d34002..49607ee2b 100644
+--- a/Source/WebCore/platform/SharedBuffer.cpp
++++ b/Source/WebCore/platform/SharedBuffer.cpp
+@@ -42,7 +42,7 @@
+ #include <wtf/cf/VectorCF.h>
+ #endif
+ 
+-#if USE(GLIB)
++#if USE(GLIB) || USE(GSTREAMER) // LDS (win 0015)
+ #include <wtf/glib/GSpanExtras.h>
+ #endif
+ 
+@@ -541,7 +541,7 @@ Ref<DataSegment> DataSegment::create(RetainPtr<CFDataRef>&& data)
+ }
+ #endif
+ 
+-#if USE(GLIB)
++#if USE(GLIB) || USE(GSTREAMER) // LDS (win 0015)
+ Ref<DataSegment> DataSegment::create(GRefPtr<GBytes>&& data)
+ {
+     return adoptRef(*new DataSegment(WTF::move(data)));
+@@ -579,7 +579,7 @@ std::span<const uint8_t> DataSegment::span() const LIFETIME_BOUND
+ #if USE(CF)
+         [](const RetainPtr<CFDataRef>& data) { return WTF::span(data.get()); },
+ #endif
+-#if USE(GLIB)
++#if USE(GLIB) || USE(GSTREAMER) // LDS (win 0015)
+         [](const GRefPtr<GBytes>& data) -> std::span<const uint8_t> { return WTF::span(data); },
+ #endif
+ #if USE(GSTREAMER)
+diff --git a/Source/WebCore/platform/SharedBuffer.h b/Source/WebCore/platform/SharedBuffer.h
+index 2f2e72c96..8972cf9a5 100644
+--- a/Source/WebCore/platform/SharedBuffer.h
++++ b/Source/WebCore/platform/SharedBuffer.h
+@@ -40,7 +40,7 @@
+ #include <wtf/RetainPtr.h>
+ #endif
+ 
+-#if USE(GLIB)
++#if USE(GLIB) || USE(GSTREAMER) // LDS (win 0015)
+ #include <wtf/glib/GRefPtr.h>
+ typedef struct _GBytes GBytes;
+ #endif
+@@ -85,7 +85,7 @@ public:
+ #if USE(CF)
+     WEBCORE_EXPORT static Ref<DataSegment> create(RetainPtr<CFDataRef>&&);
+ #endif
+-#if USE(GLIB)
++#if USE(GLIB) || USE(GSTREAMER) // LDS (win 0015)
+     WEBCORE_EXPORT static Ref<DataSegment> create(GRefPtr<GBytes>&&);
+ #endif
+ #if USE(GSTREAMER)
+@@ -119,7 +119,7 @@ private:
+     explicit DataSegment(RetainPtr<CFDataRef>&& data)
+         : m_immutableData(WTF::move(data)) { }
+ #endif
+-#if USE(GLIB)
++#if USE(GLIB) || USE(GSTREAMER) // LDS (win 0015)
+     explicit DataSegment(GRefPtr<GBytes>&& data)
+         : m_immutableData(WTF::move(data)) { }
+ #endif
+@@ -140,7 +140,7 @@ private:
+ #if USE(CF)
+         RetainPtr<CFDataRef>,
+ #endif
+-#if USE(GLIB)
++#if USE(GLIB) || USE(GSTREAMER) // LDS (win 0015)
+         GRefPtr<GBytes>,
+ #endif
+ #if USE(GSTREAMER)
+@@ -267,7 +267,7 @@ public:
+ #if USE(CF)
+     WEBCORE_EXPORT static Ref<SharedBuffer> create(CFDataRef);
+ #endif
+-#if USE(GLIB)
++#if USE(GLIB) || USE(GSTREAMER) // LDS (win 0015)
+     WEBCORE_EXPORT static Ref<SharedBuffer> create(GBytes*);
+ #endif
+ #if USE(GSTREAMER)
+@@ -290,7 +290,7 @@ public:
+ #if USE(CF)
+     WEBCORE_EXPORT RetainPtr<CFDataRef> createCFData() const;
+ #endif
+-#if USE(GLIB)
++#if USE(GLIB) || USE(GSTREAMER) // LDS (win 0015)
+     WEBCORE_EXPORT GRefPtr<GBytes> createGBytes() const;
+ #endif
+ #if USE(SKIA)
+@@ -317,7 +317,7 @@ private:
+ #if USE(CF)
+     WEBCORE_EXPORT explicit SharedBuffer(CFDataRef);
+ #endif
+-#if USE(GLIB)
++#if USE(GLIB) || USE(GSTREAMER) // LDS (win 0015)
+     WEBCORE_EXPORT explicit SharedBuffer(GBytes*);
+ #endif
+ #if USE(GSTREAMER)
+diff --git a/Source/WebCore/platform/audio/win/AudioBusWin.cpp b/Source/WebCore/platform/audio/win/AudioBusWin.cpp
+new file mode 100644
+index 000000000..8006a5ea8
+--- /dev/null
++++ b/Source/WebCore/platform/audio/win/AudioBusWin.cpp
+@@ -0,0 +1,36 @@
++/*
++ * Copyright (C) 2026 Local Device Studio. Redistribution and use as WebKit's BSD-style license (Source/WebCore/LICENSE-APPLE).
++ */
++
++#include "config.h"
++#include "AudioBus.h"
++
++#if ENABLE(WEB_AUDIO)
++
++#include "AudioFileReader.h"
++#include "WebCoreInstanceHandle.h"
++#include <wtf/FileSystem.h>
++#include <wtf/text/MakeString.h>
++#include <wtf/text/win/WCharStringExtras.h>
++
++namespace WebCore {
++
++// Local Device Studio (native/webkit/win 0015): Web Audio's resources (the HRTF database, Composite.wav) beside
++// WebCore.dll in audio-resources\, where GTK has them as GResources (audio/<name>).
++RefPtr<AudioBus> AudioBus::loadPlatformResource(const char* name, float sampleRate)
++{
++    wchar_t module[MAX_PATH];
++    auto length = GetModuleFileNameW(instanceHandle(), module, MAX_PATH);
++    auto directory = FileSystem::parentPath(String(std::span<const char16_t>(ucharFrom(module), length)));
++    auto path = FileSystem::pathByAppendingComponent(FileSystem::pathByAppendingComponent(directory, "audio-resources"_s),
++        makeString(String::fromLatin1(name), ".wav"_s));
++    auto data = FileSystem::readEntireFile(path);
++    ASSERT(data);
++    if (!data)
++        return nullptr;
++    return createBusFromInMemoryAudioFile(data->span(), false, sampleRate);
++}
++
++} // namespace WebCore
++
++#endif // ENABLE(WEB_AUDIO)
+diff --git a/Source/WebCore/platform/graphics/MediaSourcePrivate.h b/Source/WebCore/platform/graphics/MediaSourcePrivate.h
+index 642d7160b..b13766b14 100644
+--- a/Source/WebCore/platform/graphics/MediaSourcePrivate.h
++++ b/Source/WebCore/platform/graphics/MediaSourcePrivate.h
+@@ -107,7 +107,7 @@ public:
+     // MediaSource readyState is "ended". Used by both MediaSource (main) on
+     // readyState/dirty triggers and MediaSourcePrivate (dispatcher) when track
+     // ranges change so a single algorithm produces the value.
+-    WEBCORE_EXPORT static PlatformTimeRanges computeBufferedRanges(const Vector<PlatformTimeRanges>& activeRanges, bool ended);
++    static PlatformTimeRanges computeBufferedRanges(const Vector<PlatformTimeRanges>& activeRanges, bool ended);
+ 
+     MediaPlayer::ReadyState NODELETE mediaPlayerReadyState() const;
+     void setMediaPlayerReadyState(MediaPlayer::ReadyState);
+diff --git a/Source/WebCore/platform/graphics/gstreamer/GStreamerCommon.h b/Source/WebCore/platform/graphics/gstreamer/GStreamerCommon.h
+index 7cd67284e..53b5c87f8 100644
+--- a/Source/WebCore/platform/graphics/gstreamer/GStreamerCommon.h
++++ b/Source/WebCore/platform/graphics/gstreamer/GStreamerCommon.h
+@@ -35,6 +35,12 @@
+ #include <wtf/ThreadSafeWeakPtr.h>
+ #include <wtf/text/CStringView.h>
+ 
++#if OS(WINDOWS)
++// LDS (native/webkit/win 0015): POSIX's fnmatch(pattern, string, 0) as GLib's pattern match: the '*' and '?' of the
++// element-factory and codec patterns here (0: a match)
++inline int fnmatch(const char* pattern, const char* string, int) { return g_pattern_match_simple(pattern, string) ? 0 : 1; }
++#endif
++
+ #if USE(GSTREAMER_GL)
+ #include <WebCore/GraphicsTypesGL.h>
+ #endif
+diff --git a/Source/WebCore/platform/graphics/gstreamer/GStreamerVideoFrameConverter.cpp b/Source/WebCore/platform/graphics/gstreamer/GStreamerVideoFrameConverter.cpp
+index 6bd9a7c16..e2390be1d 100644
+--- a/Source/WebCore/platform/graphics/gstreamer/GStreamerVideoFrameConverter.cpp
++++ b/Source/WebCore/platform/graphics/gstreamer/GStreamerVideoFrameConverter.cpp
+@@ -194,7 +194,9 @@ void GStreamerVideoFrameConverter::scheduleReleaseUnusedPipelinesTimer()
+     RunLoop::mainSingleton().dispatch([this] {
+         if (!m_releaseUnusedPipelinesTimer) {
+             m_releaseUnusedPipelinesTimer = makeUnique<RunLoop::Timer>(RunLoop::mainSingleton(), "GStreamerVideoFrameConverter::ReleaseUnusedPipelinesTimer"_s, this, &GStreamerVideoFrameConverter::releaseUnusedPipelinesTimerFired);
++#if USE(GLIB_EVENT_LOOP) // LDS (win 0015): Windows' run loop has no source priorities
+             m_releaseUnusedPipelinesTimer->setPriority(RunLoopSourcePriority::ReleaseUnusedResourcesTimer);
++#endif
+         }
+         m_releaseUnusedPipelinesTimer->startRepeating(s_releaseUnusedPipelinesTimerInterval);
+     });
+diff --git a/Source/WebCore/platform/graphics/gstreamer/mse/AppendPipeline.cpp b/Source/WebCore/platform/graphics/gstreamer/mse/AppendPipeline.cpp
+index a9f98288a..03f531d80 100644
+--- a/Source/WebCore/platform/graphics/gstreamer/mse/AppendPipeline.cpp
++++ b/Source/WebCore/platform/graphics/gstreamer/mse/AppendPipeline.cpp
+@@ -258,7 +258,6 @@ void AppendPipeline::configureOptionalDemuxerFromAnyThread()
+ AppendPipeline::AppendPipeline(SourceBufferPrivateGStreamer& sourceBufferPrivate, MediaPlayerPrivateGStreamerMSE& playerPrivate)
+     : m_sourceBufferPrivate(sourceBufferPrivate)
+     , m_playerPrivate(&playerPrivate)
+-    , m_wasBusAlreadyNotifiedOfAvailableSamples(false)
+ {
+     ASSERT(isMainThread());
+     std::call_once(s_staticInitializationFlag, AppendPipeline::staticInitialization);
+diff --git a/Source/WebCore/platform/graphics/texmap/GraphicsContextGLTextureMapperANGLE.h b/Source/WebCore/platform/graphics/texmap/GraphicsContextGLTextureMapperANGLE.h
+index 24fdaf7f6..be105a736 100644
+--- a/Source/WebCore/platform/graphics/texmap/GraphicsContextGLTextureMapperANGLE.h
++++ b/Source/WebCore/platform/graphics/texmap/GraphicsContextGLTextureMapperANGLE.h
+@@ -50,7 +50,7 @@ public:
+     bool copyTextureFromVideoFrame(VideoFrame&, PlatformGLObject texture, GCGLenum target, GCGLint level, GCGLenum internalFormat, GCGLenum format, GCGLenum type, bool premultiplyAlpha, bool flipY) final;
+ #endif
+ #if ENABLE(MEDIA_STREAM) || ENABLE(WEB_CODECS)
+-    RefPtr<VideoFrame> surfaceBufferToVideoFrame(SurfaceBuffer) final;
++    WEBCORE_EXPORT RefPtr<VideoFrame> surfaceBufferToVideoFrame(SurfaceBuffer) final; // LDS (win 0015): WebKit2.dll calls it
+ #endif
+     RefPtr<PixelBuffer> readCompositedResults() final;
+ 
+diff --git a/Source/WebCore/platform/mediastream/RealtimeMediaSource.h b/Source/WebCore/platform/mediastream/RealtimeMediaSource.h
+index acdbc537a..b03dd756c 100644
+--- a/Source/WebCore/platform/mediastream/RealtimeMediaSource.h
++++ b/Source/WebCore/platform/mediastream/RealtimeMediaSource.h
+@@ -176,15 +176,15 @@ public:
+ 
+     double fitnessScore() const { return m_fitnessScore; }
+ 
+-    WEBCORE_EXPORT void addObserver(RealtimeMediaSourceObserver&);
+-    WEBCORE_EXPORT void removeObserver(RealtimeMediaSourceObserver&);
++    void addObserver(RealtimeMediaSourceObserver&);
++    void removeObserver(RealtimeMediaSourceObserver&);
+ 
+-    WEBCORE_EXPORT void addAudioSampleObserver(AudioSampleObserver&);
+-    WEBCORE_EXPORT void removeAudioSampleObserver(AudioSampleObserver&);
++    void addAudioSampleObserver(AudioSampleObserver&);
++    void removeAudioSampleObserver(AudioSampleObserver&);
+ 
+-    WEBCORE_EXPORT void addVideoFrameObserver(VideoFrameObserver&);
+-    WEBCORE_EXPORT void addVideoFrameObserver(VideoFrameObserver&, IntSize, double);
+-    WEBCORE_EXPORT void removeVideoFrameObserver(VideoFrameObserver&);
++    void addVideoFrameObserver(VideoFrameObserver&);
++    void addVideoFrameObserver(VideoFrameObserver&, IntSize, double);
++    void removeVideoFrameObserver(VideoFrameObserver&);
+ 
+     virtual const IntSize size() const;
+     void setSize(const IntSize&);
+@@ -253,7 +253,7 @@ public:
+ 
+         bool hasConstraints() const { return !!width || !!height || !!frameRate || !!zoom; }
+     };
+-    WEBCORE_EXPORT VideoPresetConstraints extractVideoPresetConstraints(const MediaConstraints&);
++    VideoPresetConstraints extractVideoPresetConstraints(const MediaConstraints&);
+ 
+     std::optional<MediaConstraintType> hasAnyInvalidConstraint(const MediaConstraints&);
+     bool supportsConstraint(MediaConstraintType);
+@@ -261,8 +261,8 @@ public:
+     virtual bool isMockSource() const { return false; }
+     virtual bool isCaptureSource() const { return false; }
+     virtual CaptureDevice::DeviceType deviceType() const { return CaptureDevice::DeviceType::Unknown; }
+-    WEBCORE_EXPORT virtual VideoFrameRotation videoFrameRotation() const;
+-    WEBCORE_EXPORT virtual IntSize computeResizedVideoFrameSize(IntSize desiredSize, IntSize actualSize);
++    virtual VideoFrameRotation videoFrameRotation() const;
++    virtual IntSize computeResizedVideoFrameSize(IntSize desiredSize, IntSize actualSize);
+ 
+     virtual void monitorOrientation(OrientationNotifier&) { }
+ 
+diff --git a/Source/WebCore/platform/mediastream/RealtimeMediaSourceCenter.h b/Source/WebCore/platform/mediastream/RealtimeMediaSourceCenter.h
+index 7b0b5ffd4..8d6ad291f 100644
+--- a/Source/WebCore/platform/mediastream/RealtimeMediaSourceCenter.h
++++ b/Source/WebCore/platform/mediastream/RealtimeMediaSourceCenter.h
+@@ -69,42 +69,42 @@ class WEBCORE_EXPORT RealtimeMediaSourceCenter : public ThreadSafeRefCountedAndC
+ public:
+     ~RealtimeMediaSourceCenter();
+ 
+-    WEBCORE_EXPORT static RealtimeMediaSourceCenter& singleton();
++    static RealtimeMediaSourceCenter& singleton();
+ 
+     struct ValidDevices {
+         Vector<CaptureDevice> audioDevices;
+         Vector<CaptureDevice> videoDevices;
+     };
+     using ValidateHandler = CompletionHandler<void(Expected<ValidDevices, MediaConstraintType>&&)>;
+-    WEBCORE_EXPORT void validateRequestConstraints(ValidateHandler&&, const MediaStreamRequest&, MediaDeviceHashSalts&&);
++    void validateRequestConstraints(ValidateHandler&&, const MediaStreamRequest&, MediaDeviceHashSalts&&);
+ 
+     using NewMediaStreamHandler = Function<void(Expected<Ref<MediaStreamPrivate>, CaptureSourceError>&&)>;
+     void createMediaStream(Ref<const Logger>&&, NewMediaStreamHandler&&, MediaDeviceHashSalts&&, CaptureDevice&& audioDevice, CaptureDevice&& videoDevice, const MediaStreamRequest&);
+ 
+-    WEBCORE_EXPORT void getMediaStreamDevices(CompletionHandler<void(Vector<CaptureDevice>&&)>&&);
+-    WEBCORE_EXPORT std::optional<RealtimeMediaSourceCapabilities> getCapabilities(const CaptureDevice&);
++    void getMediaStreamDevices(CompletionHandler<void(Vector<CaptureDevice>&&)>&&);
++    std::optional<RealtimeMediaSourceCapabilities> getCapabilities(const CaptureDevice&);
+ 
+-    WEBCORE_EXPORT AudioCaptureFactory& audioCaptureFactory();
+-    WEBCORE_EXPORT void NODELETE setAudioCaptureFactory(AudioCaptureFactory&);
+-    WEBCORE_EXPORT void NODELETE unsetAudioCaptureFactory(AudioCaptureFactory&);
++    AudioCaptureFactory& audioCaptureFactory();
++    void NODELETE setAudioCaptureFactory(AudioCaptureFactory&);
++    void NODELETE unsetAudioCaptureFactory(AudioCaptureFactory&);
+ 
+-    WEBCORE_EXPORT VideoCaptureFactory& NODELETE videoCaptureFactory();
+-    WEBCORE_EXPORT void NODELETE setVideoCaptureFactory(VideoCaptureFactory&);
+-    WEBCORE_EXPORT void NODELETE unsetVideoCaptureFactory(VideoCaptureFactory&);
++    VideoCaptureFactory& NODELETE videoCaptureFactory();
++    void NODELETE setVideoCaptureFactory(VideoCaptureFactory&);
++    void NODELETE unsetVideoCaptureFactory(VideoCaptureFactory&);
+ 
+-    WEBCORE_EXPORT DisplayCaptureFactory& NODELETE displayCaptureFactory();
+-    WEBCORE_EXPORT void NODELETE setDisplayCaptureFactory(DisplayCaptureFactory&);
+-    WEBCORE_EXPORT void NODELETE unsetDisplayCaptureFactory(DisplayCaptureFactory&);
++    DisplayCaptureFactory& NODELETE displayCaptureFactory();
++    void NODELETE setDisplayCaptureFactory(DisplayCaptureFactory&);
++    void NODELETE unsetDisplayCaptureFactory(DisplayCaptureFactory&);
+ 
+-    WEBCORE_EXPORT static String hashStringWithSalt(const String& id, const String& hashSalt);
++    static String hashStringWithSalt(const String& id, const String& hashSalt);
+ 
+-    WEBCORE_EXPORT void addDevicesChangedObserver(RealtimeMediaSourceCenterObserver&);
+-    WEBCORE_EXPORT void removeDevicesChangedObserver(RealtimeMediaSourceCenterObserver&);
++    void addDevicesChangedObserver(RealtimeMediaSourceCenterObserver&);
++    void removeDevicesChangedObserver(RealtimeMediaSourceCenterObserver&);
+ 
+     void captureDevicesChanged();
+     void captureDeviceWillBeRemoved(const String& persistentId);
+ 
+-    WEBCORE_EXPORT static bool shouldInterruptAudioOnPageVisibilityChange();
++    static bool shouldInterruptAudioOnPageVisibilityChange();
+ 
+ #if ENABLE(APP_PRIVACY_REPORT)
+     void setIdentity(OSObjectPtr<tcc_identity_t>&& identity) { m_identity = WTF::move(identity); }
+diff --git a/Source/WebCore/platform/mediastream/gstreamer/DesktopPortal.cpp b/Source/WebCore/platform/mediastream/gstreamer/DesktopPortal.cpp
+index 0ef20c19c..04892a3ec 100644
+--- a/Source/WebCore/platform/mediastream/gstreamer/DesktopPortal.cpp
++++ b/Source/WebCore/platform/mediastream/gstreamer/DesktopPortal.cpp
+@@ -23,10 +23,12 @@
+ #if ENABLE(MEDIA_STREAM) && USE(GSTREAMER)
+ 
+ #include "GRefPtrGStreamer.h"
++#if !OS(WINDOWS) // LDS (win 0015): the portals' file descriptors are Unix's
+ #include <gio/gunixfdlist.h>
++#include <unistd.h>
++#endif
+ #include <gst/video/video-format.h>
+ #include <optional>
+-#include <unistd.h>
+ #include <wtf/Scope.h>
+ #include <wtf/UUID.h>
+ #include <wtf/WeakRandomNumber.h>
+@@ -43,6 +45,10 @@ static const Seconds s_dbusCallTimeout = 10_ms;
+ 
+ static GRefPtr<GDBusProxy> createDBusProxy(ASCIILiteral interfaceName)
+ {
++#if OS(WINDOWS) // LDS (win 0015): no desktop portals, and no D-Bus session bus to autolaunch
++    UNUSED_PARAM(interfaceName);
++    return nullptr;
++#endif
+     GUniqueOutPtr<GError> error;
+     GRefPtr proxy = adoptGRef(g_dbus_proxy_new_for_bus_sync(G_BUS_TYPE_SESSION,
+         static_cast<GDBusProxyFlags>(G_DBUS_PROXY_FLAGS_DO_NOT_CONNECT_SIGNALS | G_DBUS_PROXY_FLAGS_DO_NOT_LOAD_PROPERTIES), nullptr,
+@@ -172,6 +178,9 @@ void DesktopPortalCamera::accessCamera(Function<void(std::optional<int>)>&& call
+ 
+ std::optional<int> DesktopPortalCamera::openCameraPipewireRemote()
+ {
++#if OS(WINDOWS)
++    return { };
++#else
+     GRefPtr<GUnixFDList> fdList;
+     int fd = -1;
+     GVariantBuilder options;
+@@ -192,6 +201,7 @@ std::optional<int> DesktopPortalCamera::openCameraPipewireRemote()
+         return { };
+     }
+     return fd;
++#endif
+ }
+ 
+ std::optional<DesktopPortalScreenCast::ScreencastSession> DesktopPortalScreenCast::createScreencastSession()
+@@ -273,6 +283,9 @@ GRefPtr<GVariant> DesktopPortalScreenCast::ScreencastSession::start()
+ 
+ std::optional<PipeWireNodeData> DesktopPortalScreenCast::ScreencastSession::openPipewireRemote()
+ {
++#if OS(WINDOWS)
++    return { };
++#else
+     GRefPtr<GUnixFDList> fdList;
+     GVariantBuilder options;
+     g_variant_builder_init(&options, G_VARIANT_TYPE_VARDICT);
+@@ -304,6 +317,7 @@ std::optional<PipeWireNodeData> DesktopPortalScreenCast::ScreencastSession::open
+     gst_caps_set_simple(nodeData.caps.get(), "format", G_TYPE_STRING, "DMA_DRM", "drm-format", G_TYPE_STRING, drmFormat.utf8(), nullptr);
+ #endif
+     return nodeData;
++#endif
+ }
+ 
+ } // namespace WebCore
+diff --git a/Source/WebKit/UIProcess/UserMediaPermissionRequestManagerProxy.cpp b/Source/WebKit/UIProcess/UserMediaPermissionRequestManagerProxy.cpp
+index c9c17f1ea..ba886304e 100644
+--- a/Source/WebKit/UIProcess/UserMediaPermissionRequestManagerProxy.cpp
++++ b/Source/WebKit/UIProcess/UserMediaPermissionRequestManagerProxy.cpp
+@@ -709,7 +709,7 @@ void UserMediaPermissionRequestManagerProxy::processUserMediaPermissionRequest()
+     });
+ }
+ 
+-#if !USE(GLIB)
++#if !USE(GLIB) && !USE(GSTREAMER) // LDS (win 0015): GStreamer's capture runs in the web process, as GTK's
+ void UserMediaPermissionRequestManagerProxy::validateUserMediaRequestConstraints(WebCore::RealtimeMediaSourceCenter::ValidateHandler&& validateHandler, MediaDeviceHashSalts&& deviceIDHashSalts)
+ {
+     RealtimeMediaSourceCenter::singleton().validateRequestConstraints(WTF::move(validateHandler), m_currentUserMediaRequest->userRequest(), WTF::move(deviceIDHashSalts));
+@@ -962,7 +962,7 @@ bool UserMediaPermissionRequestManagerProxy::wasGrantedVideoAccess(FrameIdentifi
+     return m_grantedVideoFrames.contains(frameID);
+ }
+ 
+-#if !USE(GLIB)
++#if !USE(GLIB) && !USE(GSTREAMER) // LDS (win 0015): GStreamer's capture runs in the web process, as GTK's
+ void UserMediaPermissionRequestManagerProxy::platformGetMediaStreamDevices(bool revealIdsAndLabels, CompletionHandler<void(Vector<CaptureDeviceWithCapabilities>&&)>&& completionHandler)
+ {
+     RealtimeMediaSourceCenter::singleton().getMediaStreamDevices([revealIdsAndLabels, completionHandler = WTF::move(completionHandler)](auto&& devices) mutable {
+diff --git a/Source/WebKit/WebProcess/glib/UserMediaCaptureManager.cpp b/Source/WebKit/WebProcess/glib/UserMediaCaptureManager.cpp
+index 93230db6a..a865c5ac0 100644
+--- a/Source/WebKit/WebProcess/glib/UserMediaCaptureManager.cpp
++++ b/Source/WebKit/WebProcess/glib/UserMediaCaptureManager.cpp
+@@ -26,7 +26,7 @@
+ #include "config.h"
+ #include "UserMediaCaptureManager.h"
+ 
+-#if USE(GLIB) && ENABLE(MEDIA_STREAM)
++#if (USE(GLIB) || USE(GSTREAMER)) && ENABLE(MEDIA_STREAM) // LDS (win 0015)
+ 
+ #include "UserMediaCaptureManagerMessages.h"
+ #include "WebProcess.h"
+diff --git a/Source/WebKit/WebProcess/glib/UserMediaCaptureManager.h b/Source/WebKit/WebProcess/glib/UserMediaCaptureManager.h
+index c7e53bf36..9178e3e9d 100644
+--- a/Source/WebKit/WebProcess/glib/UserMediaCaptureManager.h
++++ b/Source/WebKit/WebProcess/glib/UserMediaCaptureManager.h
+@@ -25,7 +25,7 @@
+ 
+ #pragma once
+ 
+-#if USE(GLIB) && ENABLE(MEDIA_STREAM)
++#if (USE(GLIB) || USE(GSTREAMER)) && ENABLE(MEDIA_STREAM) // LDS (win 0015)
+ 
+ #include "MessageReceiver.h"
+ #include "WebProcessSupplement.h"
+diff --git a/Source/WebKit/WebProcess/win/WebProcessWin.cpp b/Source/WebKit/WebProcess/win/WebProcessWin.cpp
+index 84fb7a19c..1fea92121 100644
+--- a/Source/WebKit/WebProcess/win/WebProcessWin.cpp
++++ b/Source/WebKit/WebProcess/win/WebProcessWin.cpp
+@@ -26,12 +26,19 @@
+ #include "config.h"
+ #include "WebProcess.h"
+ 
++#if ENABLE(MEDIA_STREAM) && USE(GSTREAMER)
++#include "UserMediaCaptureManager.h"
++#endif
++
+ #include <WebCore/SharedBuffer.h>
+ 
+ namespace WebKit {
+ 
+ void WebProcess::platformInitializeWebProcess(WebProcessCreationParameters&)
+ {
++#if ENABLE(MEDIA_STREAM) && USE(GSTREAMER)
++    addSupplementWithoutRefCountedCheck<UserMediaCaptureManager>(); // LDS (win 0015): GTK's capture, in this process
++#endif
+ }
+ 
+ void WebProcess::platformInitializeProcess(const AuxiliaryProcessInitializationParameters&)

@@ -1,0 +1,109 @@
+Subject: [PATCH] LDS: fingerprinting protections
+
+LDS-Features: fingerprinting_protections
+--- a/Source/WebCore/html/CanvasBase.h
++++ b/Source/WebCore/html/CanvasBase.h
+@@ -102,6 +102,9 @@
+ 
+     // !rect means caller knows the full canvas is invalidated previously.
+     void didDraw(const std::optional<FloatRect>& rect) { return didDraw(rect, ShouldApplyPostProcessingToDirtyRect::Yes); }
++    // Local Device Studio (0087): the area Safari's canvas (Cocoa) marks for its noise, on ports whose dirty rects differ
++    void ldsMarkNoiseDirty(const std::optional<FloatRect>&);
++    bool ldsInjectsNoise() const { return shouldInjectNoiseBeforeReadback(); }
+     virtual void didDraw(const std::optional<FloatRect>&, ShouldApplyPostProcessingToDirtyRect);
+ 
+     virtual Image* copiedImage() const = 0;
+--- a/Source/WebCore/html/CanvasBase.cpp
++++ b/Source/WebCore/html/CanvasBase.cpp
+@@ -270,6 +270,16 @@
+     return true;
+ }
+ 
++void CanvasBase::ldsMarkNoiseDirty(const std::optional<FloatRect>& rect)
++{
++    if (!shouldInjectNoiseBeforeReadback())
++        return;
++    IntRect dirtyRect { { }, size() };
++    if (rect)
++        dirtyRect.intersect(enclosingIntRect(*rect));
++    m_canvasNoiseInjection.updateDirtyRect(dirtyRect);
++}
++
+ bool CanvasBase::shouldInjectNoiseBeforeReadback() const
+ {
+     // Note, every early-return resulting from this check potentially leaks this state. This is a risk that we're accepting right now.
+--- a/Source/WebCore/html/canvas/CanvasRenderingContext2DBase.h
++++ b/Source/WebCore/html/canvas/CanvasRenderingContext2DBase.h
+@@ -533,6 +533,9 @@
+     mutable RefPtr<ImageBuffer> m_buffer;
+     Vector<State, 1> m_stateStack; // References go m_stateStack -> targetSwitcher -> m_buffer, so destroy state stack first.
+     FloatRect m_dirtyRect;
++#if USE(COORDINATED_GRAPHICS)
++    FloatRect m_ldsSafariDirtyRect; // Local Device Studio (0087): Cocoa's accumulated rect, for the noise only
++#endif
+     unsigned m_unrealizedSaveCount { 0 };
+     bool m_usesCSSCompatibilityParseMode;
+     mutable Variant<CachedContentsTransparent, CachedContentsUnknown, CachedContentsImageData> m_cachedContents;
+--- a/Source/WebCore/html/canvas/CanvasRenderingContext2DBase.cpp
++++ b/Source/WebCore/html/canvas/CanvasRenderingContext2DBase.cpp
+@@ -2432,6 +2432,22 @@
+         dirtyRect.unite(shadowRect);
+     }
+ 
++#if USE(COORDINATED_GRAPHICS)
++    // Local Device Studio (0087): with WebKit's canvas noise (Safari's fingerprinting protection) the noise covers what
++    // Safari's canvas (Cocoa, below) marks: every draw's rect, inflated by 1 and accumulated, and the whole canvas once
++    // a draw falls inside the accumulated rect; the tiles keep this port's own rect
++    if (shouldApplyPostProcessing == ShouldApplyPostProcessingToDirtyRect::Yes && canvasBase().ldsInjectsNoise()) {
++        if (m_ldsSafariDirtyRect.contains(dirtyRect))
++            protect(canvasBase())->ldsMarkNoiseDirty(std::nullopt);
++        else {
++            auto safariRect = dirtyRect;
++            if (context->shouldAntialias())
++                safariRect.inflate(1);
++            m_ldsSafariDirtyRect.unite(safariRect);
++            protect(canvasBase())->ldsMarkNoiseDirty(m_ldsSafariDirtyRect);
++        }
++    }
++#endif
+ #if !USE(COORDINATED_GRAPHICS)
+     // FIXME: This does not apply the clip because we have no way of reading the clip out of the GraphicsContext.
+     if (m_dirtyRect.contains(dirtyRect))
+@@ -2478,6 +2494,9 @@
+ void CanvasRenderingContext2DBase::clearAccumulatedDirtyRect()
+ {
+     m_dirtyRect = { };
++#if USE(COORDINATED_GRAPHICS)
++    m_ldsSafariDirtyRect = { };
++#endif
+ }
+ 
+ bool CanvasRenderingContext2DBase::isEntireBackingStoreDirty() const
+--- a/Source/WebKit/UIProcess/WebPageProxy.cpp
++++ b/Source/WebKit/UIProcess/WebPageProxy.cpp
+@@ -10174,8 +10174,25 @@
+ #endif
+ }
+ 
++// LDS device-lab: LDS_FINGERPRINTING_PROTECTIONS=1 is Safari's "Use advanced tracking and fingerprinting protection"
++// (on for all browsing by default since Safari 26): every main-frame navigation gets AdvancedPrivacyProtections::
++// FingerprintingProtections, as Safari's own policy decision gives it, so WebKit's own protection runs: the screen is
++// the viewport (Screen, LocalFrame::screenSize, outer and screenX/Y), canvas and WebGL readouts and audio get its noise
++// (CanvasNoiseInjection, AudioUtilities::applyNoise; a random salt per page and site), in the page and its workers.
++static bool ldsFingerprintingProtections()
++{
++    static const bool on = [] {
++        const char* value = getenv("LDS_FINGERPRINTING_PROTECTIONS");
++        return value && !strcmp(value, "1");
++    }();
++    return on;
++}
++
+ void WebPageProxy::adjustAdvancedPrivacyProtectionsIfNeeded(API::WebsitePolicies& policies)
+ {
++    if (ldsFingerprintingProtections())
++        policies.setAdvancedPrivacyProtections(policies.advancedPrivacyProtections() | AdvancedPrivacyProtections::FingerprintingProtections);
++
+     if (!protect(websiteDataStore())->trackingPreventionEnabled())
+         return;
+ 

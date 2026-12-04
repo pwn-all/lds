@@ -1,0 +1,109 @@
+Subject: [PATCH] LDS: media types
+
+--- a/Source/WebCore/platform/graphics/gstreamer/GStreamerRegistryScanner.cpp
++++ b/Source/WebCore/platform/graphics/gstreamer/GStreamerRegistryScanner.cpp
+@@ -139,6 +139,64 @@
+ // AAC supports up to 96 channels.
+ #define MEDIA_MAX_AAC_CHANNELS 96
+ 
++// LDS device-lab: the media types the captured device's browser answers, LDS_MEDIA_TYPES (decoding: canPlayType,
++// MediaSource.isTypeSupported, MediaCapabilities.decodingInfo, WebCodecs decoders) and LDS_MEDIA_ENCODE_TYPES
++// (encoding: MediaRecorder.isTypeSupported, MediaCapabilities.encodingInfo, WebCodecs encoders). Each is a
++// space-separated list of "<container>" or "<container>:<codec>" items (case-insensitive), e.g.
++// "video/mp4:avc1 video/mp4:mp4a audio/mpeg": a type is allowed when its container is listed and each of its codecs
++// starts with a codec listed for that container (the whole codec or up to a '.'); a type without codecs needs its
++// container only. Everything else answers "not supported", and an allowed type still needs this host's GStreamer
++// elements: LDS never claims a type the engine cannot play. Unset or empty: stock.
++struct LDSMediaTypes {
++    Vector<std::pair<String, String>> items; // (container, codec or empty)
++};
++
++static const LDSMediaTypes* ldsMediaTypes(GStreamerRegistryScanner::Configuration configuration)
++{
++    auto parse = [](const char* name) -> std::optional<LDSMediaTypes> {
++        const char* value = getenv(name);
++        if (!value || !*value)
++            return std::nullopt;
++        LDSMediaTypes types;
++        for (auto item : StringView::fromLatin1(value).split(' ')) {
++            auto colon = item.find(':');
++            auto container = (colon == notFound ? item : item.left(colon)).convertToASCIILowercase();
++            auto codec = colon == notFound ? String() : item.substring(colon + 1).convertToASCIILowercase();
++            if (!container.isEmpty())
++                types.items.append({ WTF::move(container), WTF::move(codec) });
++        }
++        return types;
++    };
++    static NeverDestroyed<std::optional<LDSMediaTypes>> decoding = parse("LDS_MEDIA_TYPES");
++    static NeverDestroyed<std::optional<LDSMediaTypes>> encoding = parse("LDS_MEDIA_ENCODE_TYPES");
++    auto& types = configuration == GStreamerRegistryScanner::Configuration::Decoding ? decoding.get() : encoding.get();
++    return types ? &*types : nullptr;
++}
++
++static bool ldsCodecMatches(const String& listed, const String& codec)
++{
++    return codec == listed || (codec.startsWith(listed) && codec.length() > listed.length() && codec[listed.length()] == '.');
++}
++
++// The container is listed, and each codec matches a codec listed for it (a codec named like a MIME type, video/avc,
++// is matched by its subtype); `container` empty: a codec alone (WebCodecs), allowed when any container lists it.
++static bool ldsAllows(const LDSMediaTypes& types, const String& container, const Vector<String>& codecs)
++{
++    auto lowerContainer = container.convertToASCIILowercase();
++    if (!lowerContainer.isEmpty() && std::ranges::none_of(types.items, [&](auto& item) { return item.first == lowerContainer; }))
++        return false;
++    for (auto& codec : codecs) {
++        size_t slash = codec.find('/');
++        auto name = (slash == notFound ? codec : codec.substring(slash + 1)).convertToASCIILowercase();
++        bool listed = std::ranges::any_of(types.items, [&](auto& item) {
++            return !item.second.isEmpty() && (lowerContainer.isEmpty() || item.first == lowerContainer) && ldsCodecMatches(item.second, name);
++        });
++        if (!listed)
++            return false;
++    }
++    return true;
++}
++
+ static bool singletonInitialized = false;
+ 
+ bool GStreamerRegistryScanner::singletonWasInitialized()
+@@ -835,6 +893,11 @@
+ 
+ GStreamerRegistryScanner::CodecLookupResult GStreamerRegistryScanner::isCodecSupported(Configuration configuration, const String& codec, bool shouldCheckForHardwareUse, CaseSensitiveCodecName caseSensitive) const
+ {
++    // LDS device-lab: a codec string (WebCodecs; not a caps name such as video/x-h264, which the media pipelines ask
++    // about) the device's browser does not answer is not supported.
++    if (auto* lds = ldsMediaTypes(configuration); lds && codec.find('/') == notFound && !ldsAllows(*lds, { }, { codec }))
++        return { false, nullptr };
++
+     // If the codec is named like a mimetype (eg: video/avc) remove the "video/" part.
+     size_t slashIndex = codec.find('/');
+     String subType = slashIndex != notFound ? codec.substring(slashIndex + 1) : codec;
+@@ -886,6 +949,9 @@
+ 
+     using SupportsType = MediaPlayerEnums::SupportsType;
+ 
++    if (auto* lds = ldsMediaTypes(configuration); lds && !ldsAllows(*lds, contentType.containerType(), contentType.codecs()))
++        return SupportsType::IsNotSupported;
++
+     const auto containerType = contentType.containerType().convertToASCIILowercase();
+     if (!isContainerTypeSupported(configuration, containerType))
+         return SupportsType::IsNotSupported;
+@@ -1157,6 +1223,8 @@
+ #endif
+ 
+         auto contentType = ContentType(videoConfiguration.contentType);
++        if (auto* lds = ldsMediaTypes(configuration); lds && !ldsAllows(*lds, contentType.containerType(), contentType.codecs()))
++            return { false, false, nullptr };
+         if (!isContainerTypeSupported(configuration, contentType.containerType()))
+             return { false, false, nullptr };
+ 
+@@ -1173,6 +1241,8 @@
+             audioConfiguration.bitrate.value_or(0), audioConfiguration.samplerate.value_or(0));
+ #endif
+         auto contentType = ContentType(audioConfiguration.contentType);
++        if (auto* lds = ldsMediaTypes(configuration); lds && !ldsAllows(*lds, contentType.containerType(), contentType.codecs()))
++            return { false, false, nullptr };
+         if (!isContainerTypeSupported(configuration, contentType.containerType()))
+             return { false, false, nullptr };
+ 

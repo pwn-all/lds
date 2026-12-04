@@ -1,0 +1,178 @@
+macOS: apple pay cocoa
+--- a/Source/WebCore/Modules/applepay/ApplePaySession.cpp
++++ b/Source/WebCore/Modules/applepay/ApplePaySession.cpp
+@@ -50,6 +50,7 @@
+ #include "DocumentPage.h"
+ #include "EventNames.h"
+ #include "EventTargetInlines.h"
++#include "JSApplePaySession.h"
+ #include "JSDOMConvertBoolean.h"
+ #include "JSDOMPromiseDeferred.h"
+ #include "LinkIconCollector.h"
+@@ -583,6 +584,18 @@
+     return { };
+ }
+ 
++// LDS device-lab (mac 0034): Safari 18's applePayCapabilities() with 0043's answers: Apple Pay supported and the
++// person's cards not disclosed, or no Apple Pay (canMakePayments()'s answer, after its checks)
++ExceptionOr<void> ApplePaySession::applePayCapabilities(Document& document, const String&, Ref<DeferredPromise>&& promise)
++{
++    auto canMakePayments = ApplePaySession::canMakePayments(document);
++    if (canMakePayments.hasException())
++        return canMakePayments.releaseException();
++
++    promise->resolve<IDLDictionary<PaymentCredentialStatusResponse>>({ canMakePayments.returnValue() ? "paymentCredentialStatusUnknown"_s : "applePayUnsupported"_s });
++    return { };
++}
++
+ ExceptionOr<void> ApplePaySession::openPaymentSetup(Document& document, const String& merchantIdentifier, Ref<DeferredPromise>&& passedPromise)
+ {
+     auto canCall = canCreateSession(document);
+--- a/Source/WebCore/Modules/applepay/ApplePaySession.h
++++ b/Source/WebCore/Modules/applepay/ApplePaySession.h
+@@ -83,6 +83,11 @@
+     static ExceptionOr<bool> canMakePayments(Document&);
+     static ExceptionOr<void> canMakePaymentsWithActiveCard(Document&, const String& merchantIdentifier, Ref<DeferredPromise>&&);
+     static ExceptionOr<void> openPaymentSetup(Document&, const String& merchantIdentifier, Ref<DeferredPromise>&&);
++    // LDS device-lab (mac 0034): Safari 18's applePayCapabilities(), as 0043's
++    struct PaymentCredentialStatusResponse {
++        String paymentCredentialStatus;
++    };
++    static ExceptionOr<void> applePayCapabilities(Document&, const String& merchantIdentifier, Ref<DeferredPromise>&&);
+ 
+     ExceptionOr<void> begin(Document&);
+     ExceptionOr<void> abort();
+--- a/Source/WebCore/Modules/applepay/ApplePaySession.idl
++++ b/Source/WebCore/Modules/applepay/ApplePaySession.idl
+@@ -44,6 +44,8 @@
+     [CallWith=CurrentDocument] static boolean canMakePayments();
+     [CallWith=CurrentDocument] static Promise<boolean> canMakePaymentsWithActiveCard(DOMString merchantIdentifier);
+     [CallWith=CurrentDocument] static Promise<boolean> openPaymentSetup(DOMString merchantIdentifier);
++    // LDS device-lab (mac 0034): Safari 18's applePayCapabilities(), as 0043's
++    [CallWith=CurrentDocument] static Promise<ApplePayPaymentCredentialStatusResponse> applePayCapabilities(DOMString merchantIdentifier);
+ 
+     [CallWith=CurrentDocument] undefined begin();
+     undefined abort();
+@@ -67,3 +69,11 @@
+     [Conditional=APPLE_PAY_COUPON_CODE] attribute EventHandler oncouponcodechanged;
+     attribute EventHandler oncancel;
+ };
++
++// LDS device-lab (mac 0034): applePayCapabilities()'s answer (Apple's PaymentCredentialStatusResponse), as 0043's
++[
++    Conditional=APPLE_PAY,
++    JSGenerateToJSObject
++] dictionary ApplePayPaymentCredentialStatusResponse {
++    required DOMString paymentCredentialStatus;
++};
+--- a/Source/WebKit/WebProcess/ApplePay/WebPaymentCoordinator.cpp
++++ b/Source/WebKit/WebProcess/ApplePay/WebPaymentCoordinator.cpp
+@@ -50,6 +50,23 @@
+ 
+ WTF_MAKE_TZONE_ALLOCATED_IMPL(WebPaymentCoordinator);
+ 
++// LDS device-lab (mac 0034): 0043's answers on Cocoa (LDS_APPLE_PAY=can-pay or cannot-pay, the device's
++// ApplePaySession.canMakePayments()), never this Mac's PassKit or Wallet: canMakePaymentsWithActiveCard() gives the same
++// answer (Safari's when it does not disclose the cards), no card is set up, and a payment sheet is dismissed as it would
++// show (a cancel event; PaymentRequest.show() rejects): nothing reaches the UI process. Unset: stock.
++static std::optional<bool> ldsApplePay()
++{
++    static const std::optional<bool> canPay = []() -> std::optional<bool> {
++        const char* value = getenv("LDS_APPLE_PAY");
++        if (value && !strcmp(value, "can-pay"))
++            return true;
++        if (value && !strcmp(value, "cannot-pay"))
++            return false;
++        return std::nullopt;
++    }();
++    return canPay;
++}
++
+ Ref<WebPaymentCoordinator> WebPaymentCoordinator::create(WebPage& webPage)
+ {
+     return adoptRef(*new WebPaymentCoordinator(webPage));
+@@ -86,6 +103,8 @@
+ 
+ bool WebPaymentCoordinator::canMakePayments()
+ {
++    if (auto answer = ldsApplePay())
++        return *answer;
+     auto now = MonotonicTime::now();
+     if (now - m_timestampOfLastCanMakePaymentsRequest > 1_min || !m_lastCanMakePaymentsResult) {
+         auto sendResult = sendSync(Messages::WebPaymentCoordinatorProxy::CanMakePayments());
+@@ -101,16 +120,26 @@
+ 
+ void WebPaymentCoordinator::canMakePaymentsWithActiveCard(const String& merchantIdentifier, const String& domainName, CompletionHandler<void(bool)>&& completionHandler)
+ {
++    if (auto answer = ldsApplePay())
++        return completionHandler(*answer);
+     sendWithAsyncReply(Messages::WebPaymentCoordinatorProxy::CanMakePaymentsWithActiveCard(merchantIdentifier, domainName), WTF::move(completionHandler));
+ }
+ 
+ void WebPaymentCoordinator::openPaymentSetup(const String& merchantIdentifier, const String& domainName, CompletionHandler<void(bool)>&& completionHandler)
+ {
++    if (ldsApplePay())
++        return completionHandler(false);
+     sendWithAsyncReply(Messages::WebPaymentCoordinatorProxy::OpenPaymentSetup(merchantIdentifier, domainName), WTF::move(completionHandler));
+ }
+ 
+ bool WebPaymentCoordinator::showPaymentUI(const URL& originatingURL, const Vector<URL>& linkIconURLs, const WebCore::ApplePaySessionPaymentRequest& paymentRequest)
+ {
++    if (ldsApplePay()) { // the sheet shows and the person dismisses it
++        RunLoop::mainSingleton().dispatch([protectedThis = Ref { *this }] {
++            protectedThis->didCancelPaymentSession({ });
++        });
++        return true;
++    }
+     RefPtr webPage = m_webPage.get();
+     if (!webPage)
+         return false;
+@@ -156,11 +185,15 @@
+ 
+ void WebPaymentCoordinator::abortPaymentSession()
+ {
++    if (ldsApplePay())
++        return;
+     send(Messages::WebPaymentCoordinatorProxy::AbortPaymentSession());
+ }
+ 
+ void WebPaymentCoordinator::cancelPaymentSession()
+ {
++    if (ldsApplePay())
++        return;
+     send(Messages::WebPaymentCoordinatorProxy::CancelPaymentSession());
+ }
+ 
+@@ -224,6 +257,8 @@
+ 
+ void WebPaymentCoordinator::getSetupFeatures(const WebCore::ApplePaySetupConfiguration& configuration, const URL& url, CompletionHandler<void(Vector<Ref<WebCore::ApplePaySetupFeature>>&&)>&& completionHandler)
+ {
++    if (ldsApplePay())
++        return completionHandler({ });
+     RefPtr webPage = m_webPage.get();
+     if (!webPage)
+         return completionHandler({ });
+@@ -232,6 +267,8 @@
+ 
+ void WebPaymentCoordinator::beginApplePaySetup(const WebCore::ApplePaySetupConfiguration& configuration, const URL& url, Vector<Ref<WebCore::ApplePaySetupFeature>>&& features, CompletionHandler<void(bool)>&& completionHandler)
+ {
++    if (ldsApplePay())
++        return completionHandler(false);
+     RefPtr webPage = m_webPage.get();
+     if (!webPage)
+         return completionHandler(false);
+--- a/Source/WebKit/WebProcess/WebPage/WebPage.cpp
++++ b/Source/WebKit/WebProcess/WebPage/WebPage.cpp
+@@ -5440,7 +5440,11 @@
+     m_selectionFlippingEnabled = store.getBoolValueForKey(WebPreferencesKey::selectionFlippingEnabledKey());
+ #endif
+ #if ENABLE(PAYMENT_REQUEST) && ENABLE(APPLE_PAY)
+-    settings.setPaymentRequestEnabled(store.getBoolValueForKey(WebPreferencesKey::applePayEnabledKey()));
++    // LDS device-lab (mac 0034): LDS_APPLE_PAY (0043) is Safari's Apple Pay switch on Cocoa too, PaymentRequest following
++    // it as Safari's; the answers are the device's (WebPaymentCoordinator)
++    if (DeprecatedGlobalSettings::ldsApplePayEnabled())
++        settings.setApplePayEnabled(true);
++    settings.setPaymentRequestEnabled(settings.applePayEnabled());
+ #elif ENABLE(PAYMENT_REQUEST)
+     // LDS device-lab: Safari's PaymentRequest follows its Apple Pay switch; here LDS_APPLE_PAY (native/webkit 0043)
+     settings.setPaymentRequestEnabled(DeprecatedGlobalSettings::ldsApplePayEnabled());

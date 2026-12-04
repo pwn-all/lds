@@ -1,0 +1,238 @@
+Subject: [PATCH] LDS: speech voices
+
+--- a/Source/WebCore/platform/gstreamer/PlatformSpeechSynthesizerGStreamer.cpp
++++ b/Source/WebCore/platform/gstreamer/PlatformSpeechSynthesizerGStreamer.cpp
+@@ -34,12 +34,71 @@
+ #include "PlatformSpeechSynthesisVoice.h"
+ #include "WebKitAudioSinkGStreamer.h"
+ #include "WebKitFliteSourceGStreamer.h"
++#include <algorithm>
++#include <wtf/JSONValues.h>
+ #include <wtf/MediaTime.h>
++#include <wtf/NeverDestroyed.h>
++#include <wtf/RunLoop.h>
+ #include <wtf/TZoneMallocInlines.h>
++#include <wtf/text/Base64.h>
+ #include <wtf/text/MakeString.h>
+ 
+ namespace WebCore {
+ 
++// LDS device-lab (LDS_SPEECH_VOICES, native/webkit 0041): speechSynthesis.getVoices() is the
++// device's list as its Safari reports it, from the base64 of a JSON array [{"name", "lang", "local", "default"[,
++// "uri"]}, ...] (local: localService; uri: voiceURI, the name without it), in the device's order; at most 512 voices,
++// names of 1..256 bytes, languages of 0..35 ASCII characters. Nothing is spoken (Flite is never loaded): speak() gives
++// start, a word boundary at every word and end at a speaking pace (about 14 characters a second at rate 1), silently,
++// as LDS Chromium patch 0047. Unset or empty: Flite's voices, spoken. A value it does not accept: no voices.
++struct LdsVoice {
++    String uri;
++    String name;
++    String lang;
++    bool local { true };
++    bool isDefault { false };
++};
++
++static std::optional<Vector<LdsVoice>> ldsParseSpeechVoices(const char* value)
++{
++    auto json = base64Decode(StringView::fromLatin1(value));
++    RefPtr parsed = json ? JSON::Value::parseJSON(String::fromUTF8(json->span())) : nullptr;
++    RefPtr list = parsed ? parsed->asArray() : nullptr;
++    if (!list || list->length() > 512)
++        return std::nullopt;
++    Vector<LdsVoice> voices;
++    for (auto& item : *list) {
++        RefPtr voice = item->asObject();
++        if (!voice)
++            return std::nullopt;
++        auto name = voice->getString("name"_s);
++        auto lang = voice->getString("lang"_s);
++        auto local = voice->getBoolean("local"_s);
++        auto isDefault = voice->getBoolean("default"_s);
++        auto uri = voice->getString("uri"_s);
++        if (name.isEmpty() || name.utf8().length() > 256 || lang.isNull() || lang.length() > 35 || !lang.containsOnlyASCII()
++            || !local || !isDefault || voice->size() != (uri.isNull() ? 4u : 5u) || (!uri.isNull() && uri.isEmpty()))
++            return std::nullopt;
++        voices.append({ uri.isNull() ? name : uri, name, lang, *local, *isDefault });
++    }
++    return voices;
++}
++
++// The device's voices: unset without the parameter (Flite's).
++static const std::optional<Vector<LdsVoice>>& ldsSpeechVoices()
++{
++    static NeverDestroyed<std::optional<Vector<LdsVoice>>> voices = []() -> std::optional<Vector<LdsVoice>> {
++        const char* value = getenv("LDS_SPEECH_VOICES");
++        if (!value || !*value)
++            return std::nullopt;
++        auto parsed = ldsParseSpeechVoices(value);
++        if (!parsed)
++            WTFLogAlways("LDS_SPEECH_VOICES is not base64 JSON [{name, lang, local, default[, uri]}] of the documented shape: no voices");
++        return parsed ? WTF::move(*parsed) : Vector<LdsVoice> { };
++    }();
++    return voices.get();
++}
++
+ class GstSpeechSynthesisWrapper {
+     WTF_MAKE_TZONE_ALLOCATED_INLINE(GstSpeechSynthesisWrapper);
+     WTF_MAKE_NONCOPYABLE(GstSpeechSynthesisWrapper);
+@@ -56,6 +115,17 @@
+ private:
+     bool handleMessage(GstMessage*);
+ 
++    // LDS device-lab (LDS_SPEECH_VOICES, patch 0041): the device's voices, spoken silently.
++    std::tuple<bool, unsigned, unsigned> ldsNextWord() const;
++    void ldsScheduleNextEvent();
++    void ldsEvent();
++    bool m_lds { false };
++    bool m_ldsPaused { false };
++    unsigned m_ldsNext { 0 }; // where the next word may start
++    unsigned m_ldsLast { 0 }; // the character of the last event: the time spoken so far
++    double m_ldsCharSeconds { 0 };
++    RunLoop::Timer m_ldsTimer { RunLoop::mainSingleton(), "LdsSpeechSynthesis"_s, [this] { ldsEvent(); } };
++
+     RefPtr<PlatformSpeechSynthesisUtterance> m_utterance;
+     const PlatformSpeechSynthesizer& m_platformSynthesizer;
+     GRefPtr<GstElement> m_pipeline;
+@@ -67,6 +137,10 @@
+ GstSpeechSynthesisWrapper::GstSpeechSynthesisWrapper(const PlatformSpeechSynthesizer& synthesizer)
+     : m_platformSynthesizer(synthesizer)
+ {
++    if (ldsSpeechVoices()) {
++        m_lds = true; // no pipeline: nothing is spoken
++        return;
++    }
+     ensureGStreamerInitialized();
+     registerWebKitGStreamerElements();
+ 
+@@ -125,6 +199,8 @@
+ 
+ GstSpeechSynthesisWrapper::~GstSpeechSynthesisWrapper()
+ {
++    if (m_lds)
++        return;
+     unregisterPipeline(m_pipeline);
+     disconnectSimpleBusMessageCallback(m_pipeline.get());
+     gst_element_set_state(m_pipeline.get(), GST_STATE_NULL);
+@@ -135,6 +211,14 @@
+     if (!m_utterance)
+         return;
+ 
++    if (m_lds) { // as Flite's: the platform reports every pause and resume of an utterance
++        m_ldsTimer.stop();
++        m_ldsPaused = true;
++        if (RefPtr client = m_platformSynthesizer.client())
++            client->didPauseSpeaking(*m_utterance);
++        return;
++    }
++
+     webkitGstSetElementStateSynchronously(m_pipeline.get(), GST_STATE_PAUSED, [this](GstMessage* message) -> bool {
+         return handleMessage(message);
+     });
+@@ -147,6 +231,15 @@
+     if (!m_utterance)
+         return;
+ 
++    if (m_lds) {
++        bool wasPaused = std::exchange(m_ldsPaused, false);
++        if (RefPtr client = m_platformSynthesizer.client())
++            client->didResumeSpeaking(*m_utterance);
++        if (wasPaused && m_utterance)
++            ldsScheduleNextEvent();
++        return;
++    }
++
+     webkitGstSetElementStateSynchronously(m_pipeline.get(), GST_STATE_PLAYING, [this](GstMessage* message) -> bool {
+         return handleMessage(message);
+     });
+@@ -162,6 +255,17 @@
+         return;
+ 
+     m_utterance = WTF::move(utterance);
++    if (m_lds) {
++        // about 14 characters a second at the normal rate; the utterance's rate is 0.1..10, 1 by default
++        float rate = m_utterance->rate();
++        m_ldsCharSeconds = 1.0 / (14.0 * (rate > 0 ? std::clamp(rate, 0.1f, 10.0f) : 1.0f));
++        m_ldsNext = m_ldsLast = 0;
++        m_ldsPaused = false;
++        if (RefPtr client = m_platformSynthesizer.client())
++            client->didStartSpeaking(*m_utterance);
++        ldsScheduleNextEvent();
++        return;
++    }
+     webKitFliteSrcSetUtterance(WEBKIT_FLITE_SRC(m_src.get()), m_utterance->voice(), m_utterance->text());
+ 
+     // The pitch element does not handle the rate bigger than 1.0. We control
+@@ -187,6 +291,14 @@
+     if (!m_utterance)
+         return;
+ 
++    if (m_lds) { // as Flite's: the platform reports the utterance finished
++        m_ldsTimer.stop();
++        RefPtr utterance = std::exchange(m_utterance, nullptr);
++        if (RefPtr client = m_platformSynthesizer.client())
++            client->didFinishSpeaking(*utterance);
++        return;
++    }
++
+     webkitGstSetElementStateSynchronously(m_pipeline.get(), GST_STATE_READY, [this](GstMessage* message) -> bool {
+         return handleMessage(message);
+     });
+@@ -200,6 +312,47 @@
+     m_utterance = nullptr;
+ }
+ 
++// The next word's start and end, or the end of the text (true).
++std::tuple<bool, unsigned, unsigned> GstSpeechSynthesisWrapper::ldsNextWord() const
++{
++    auto space = [](char16_t c) { return c == ' ' || (c >= '\t' && c <= '\r'); };
++    const String& text = m_utterance->text();
++    unsigned start = m_ldsNext;
++    while (start < text.length() && space(text[start]))
++        ++start;
++    unsigned stop = start;
++    while (stop < text.length() && !space(text[stop]))
++        ++stop;
++    return { start >= text.length(), std::min(start, text.length()), stop };
++}
++
++// The next word's boundary or the end, at the time its first character is reached.
++void GstSpeechSynthesisWrapper::ldsScheduleNextEvent()
++{
++    unsigned at = std::get<1>(ldsNextWord());
++    m_ldsTimer.startOneShot(Seconds((at - m_ldsLast) * m_ldsCharSeconds));
++}
++
++void GstSpeechSynthesisWrapper::ldsEvent()
++{
++    if (!m_utterance)
++        return;
++    auto [end, at, stop] = ldsNextWord();
++    m_ldsLast = at;
++    RefPtr client = m_platformSynthesizer.client();
++    if (end) {
++        RefPtr utterance = std::exchange(m_utterance, nullptr);
++        if (client)
++            client->didFinishSpeaking(*utterance);
++        return;
++    }
++    if (client)
++        client->boundaryEventOccurred(*m_utterance, SpeechBoundary::SpeechWordBoundary, at, stop - at);
++    m_ldsNext = stop;
++    if (m_utterance)
++        ldsScheduleNextEvent();
++}
++
+ bool GstSpeechSynthesisWrapper::handleMessage(GstMessage* message)
+ {
+     switch (GST_MESSAGE_TYPE(message)) {
+@@ -227,6 +380,11 @@
+ 
+ void PlatformSpeechSynthesizer::initializeVoiceList()
+ {
++    if (auto& voices = ldsSpeechVoices()) { // LDS device-lab (LDS_SPEECH_VOICES, patch 0041): in the device's order
++        for (auto& voice : *voices)
++            m_voiceList.append(PlatformSpeechSynthesisVoice::create(voice.uri, voice.name, voice.lang, voice.local, voice.isDefault));
++        return;
++    }
+     Vector<Ref<PlatformSpeechSynthesisVoice>>& voiceList = ensureFliteVoicesInitialized();
+     for (auto& voice : voiceList)
+         m_voiceList.append(PlatformSpeechSynthesisVoice::create(voice->voiceURI(), voice->name(), voice->lang(), voice->localService(), voice->isDefault()));

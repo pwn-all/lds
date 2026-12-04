@@ -1,0 +1,256 @@
+LDS-Features: timezone_live
+--- a/content/app/content_main_runner_impl.cc
++++ b/content/app/content_main_runner_impl.cc
+@@ -1071,6 +1071,13 @@
+       fprintf(stderr, "%s\n", error->c_str());
+       return kLdsBadSwitchExitCode;
+     }
++    // Patch 0091 (timezone_live): the browser's ICU zone is the profile's from the start (a zone
++    // the check knows), never this host's: the device service's monitor sends it to the
++    // renderers, and a renderer starts with it (child_process_launcher.cc).
++    if (command_line.HasSwitch("lds-timezone")) {
++      icu::TimeZone::adoptDefault(icu::TimeZone::createTimeZone(
++          icu::UnicodeString::fromUTF8(command_line.GetSwitchValueASCII("lds-timezone"))));
++    }
+   }
+ 
+ #if defined(V8_USE_EXTERNAL_STARTUP_DATA)
+--- a/content/app/lds_switches_c.inc
++++ b/content/app/lds_switches_c.inc
+@@ -20,6 +20,7 @@
+ #include "services/shape_detection/lds_barcode_formats.h"  // patch 0049
+ #include "third_party/blink/public/common/lds_system_colors.h"  // patch 0049
+ #include "third_party/blink/public/common/lds_font_fallback.h"  // patch 0053
++#include "base/files/file_path.h"  // patch 0091
+ 
+ namespace content::lds {
+ 
+@@ -324,6 +325,12 @@
+                   ? nullptr
+                   : "not base64 JSON {send: [[name, fmtp], ...], receive: [[name, fmtp], ...]}";
+      }, .in_file = true},
++    // patch 0091 (timezone_live): the file the browser reads the profile's zone from every second
++    // (services/device/time_zone_monitor); only with the starting zone
++    {.name = "lds-timezone-file",
++     .problem = [](std::string_view v) -> const char* {
++       return base::FilePath::FromUTF8Unsafe(v).IsAbsolute() ? nullptr : "not an absolute path";
++     }, .needs = "lds-timezone"},
+ };
+ 
+ }  // namespace content::lds
+--- a/content/browser/child_process_launcher.cc
++++ b/content/browser/child_process_launcher.cc
+@@ -141,6 +141,16 @@
+   // at startup (content/app/lds_switches.h), reaches every child process from here: renderers
+   // (through the zygote too), GPU and utility processes such as the network service. Not the
+   // ones of --lds-switches-file: they reach the children through the environment.
++  // Patch 0091 (timezone_live): a renderer started after the profile's zone changed starts with
++  // the zone of now, the browser's ICU default (the device service's monitor adopts each one).
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch("lds-timezone-file") &&
++      !command_line->HasSwitch("lds-timezone")) {
++    std::unique_ptr<icu::TimeZone> zone(icu::TimeZone::createDefault());
++    icu::UnicodeString id;
++    std::string utf8;
++    zone->getID(id).toUTF8String(utf8);
++    command_line->AppendSwitchASCII("lds-timezone", utf8);
++  }
+   for (const auto& [name, value] :
+        base::CommandLine::ForCurrentProcess()->GetSwitches()) {
+     if (name.starts_with("lds-") && name != "lds-switches-file" &&
+--- a/services/device/device_service.cc
++++ b/services/device/device_service.cc
+@@ -320,8 +320,10 @@
+     return;
+   }
+ 
+-  if (!time_zone_monitor_)
++  if (!time_zone_monitor_) {
+     time_zone_monitor_ = TimeZoneMonitor::Create(file_task_runner_);
++    time_zone_monitor_->LdsFollowProfileZone(file_task_runner_);  // patch 0091
++  }
+   time_zone_monitor_->Bind(std::move(receiver));
+ }
+ 
+--- a/services/device/time_zone_monitor/time_zone_monitor.cc
++++ b/services/device/time_zone_monitor/time_zone_monitor.cc
+@@ -4,8 +4,14 @@
+ 
+ #include "services/device/time_zone_monitor/time_zone_monitor.h"
+ 
++#include "base/command_line.h"
++#include "base/files/file_util.h"
++#include "base/functional/bind.h"
+ #include "base/logging.h"
+ #include "base/memory/ptr_util.h"
++#include "base/strings/string_util.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/time/time.h"
+ #include "base/trace_event/trace_event.h"
+ #include "third_party/icu/source/common/unicode/unistr.h"
+ #include "third_party/icu/source/i18n/unicode/timezone.h"
+@@ -39,6 +45,10 @@
+   DCHECK(thread_checker_.CalledOnValidThread());
+   TRACE_EVENT0("device", "TimeZoneMonitor::UpdateIcuAndNotifyClients");
+ 
++  if (lds_zone_) {
++    return;  // patch 0091: this host's zone never reaches the profile's pages
++  }
++
+   // Do not notify clients if the timezone didn't change.
+   if (*timezone_ == *new_zone) {
+     return;
+@@ -66,6 +76,60 @@
+   return zone_id_str;
+ }
+ 
++void TimeZoneMonitor::LdsFollowProfileZone(
++    scoped_refptr<base::SequencedTaskRunner> file_task_runner) {
++  DCHECK(thread_checker_.CalledOnValidThread());
++  const base::CommandLine& cl = *base::CommandLine::ForCurrentProcess();
++  if (lds_zone_ || !cl.HasSwitch("lds-timezone")) {
++    return;
++  }
++  lds_zone_ = true;
++  LdsApplyZone(cl.GetSwitchValueASCII("lds-timezone"));
++  if (cl.HasSwitch("lds-timezone-file")) {
++    lds_zone_file_ = cl.GetSwitchValuePath("lds-timezone-file");
++    lds_file_task_runner_ = std::move(file_task_runner);
++    LdsReadZoneFile();
++  }
++}
++
++void TimeZoneMonitor::LdsReadZoneFile() {
++  lds_file_task_runner_->PostTaskAndReplyWithResult(
++      FROM_HERE,
++      base::BindOnce(
++          [](const base::FilePath& file) {
++            std::string text;
++            base::ReadFileToStringWithMaxSize(file, &text, 128);
++            return std::string(base::TrimWhitespaceASCII(text, base::TRIM_ALL));
++          },
++          lds_zone_file_),
++      base::BindOnce(
++          [](base::WeakPtr<TimeZoneMonitor> self, std::string zone_id) {
++            if (!self) {
++              return;
++            }
++            if (!zone_id.empty()) {
++              self->LdsApplyZone(zone_id);
++            }
++            base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++                FROM_HERE, base::BindOnce(&TimeZoneMonitor::LdsReadZoneFile, self),
++                base::Seconds(1));
++          },
++          lds_weak_factory_.GetWeakPtr()));
++}
++
++void TimeZoneMonitor::LdsApplyZone(const std::string& zone_id) {
++  DCHECK(thread_checker_.CalledOnValidThread());
++  std::unique_ptr<icu::TimeZone> zone(
++      icu::TimeZone::createTimeZone(icu::UnicodeString::fromUTF8(zone_id)));
++  if (*zone == icu::TimeZone::getUnknown() || *zone == *timezone_) {
++    return;
++  }
++  timezone_ = base::WrapUnique(zone->clone());
++  const std::string id = GetTimeZoneId(*zone);
++  icu::TimeZone::adoptDefault(zone.release());
++  NotifyClients(id);
++}
++
+ void TimeZoneMonitor::AddClient(
+     mojo::PendingRemote<device::mojom::TimeZoneMonitorClient> client) {
+   DCHECK(thread_checker_.CalledOnValidThread());
+--- a/services/device/time_zone_monitor/time_zone_monitor.h
++++ b/services/device/time_zone_monitor/time_zone_monitor.h
+@@ -9,6 +9,9 @@
+ #include <string>
+ #include <string_view>
+ 
++#include "base/files/file_path.h"
++#include "base/memory/scoped_refptr.h"
++#include "base/memory/weak_ptr.h"
+ #include "base/threading/thread_checker.h"
+ #include "mojo/public/cpp/bindings/pending_receiver.h"
+ #include "mojo/public/cpp/bindings/pending_remote.h"
+@@ -61,6 +64,13 @@
+ 
+   void Bind(mojo::PendingReceiver<device::mojom::TimeZoneMonitor> receiver);
+ 
++  // Local Device Studio (patch 0091, feature timezone_live): under --lds-timezone the clients
++  // (every renderer's TimeZoneController) get the profile's zone only, never this host's: the
++  // platform monitors' changes are dropped. With --lds-timezone-file the zone in that file, read
++  // every second on |file_task_runner|, becomes the profile's when it changes (the zone of a new
++  // exit IP the LDS backend found mid-session); a zone ICU does not know is ignored.
++  void LdsFollowProfileZone(scoped_refptr<base::SequencedTaskRunner> file_task_runner);
++
+  protected:
+   TimeZoneMonitor();
+ 
+@@ -89,6 +99,14 @@
+ 
+   mojo::ReceiverSet<device::mojom::TimeZoneMonitor> receivers_;
+   mojo::RemoteSet<device::mojom::TimeZoneMonitorClient> clients_;
++
++  // Patch 0091: the profile's zone, from --lds-timezone and --lds-timezone-file.
++  void LdsReadZoneFile();
++  void LdsApplyZone(const std::string& zone_id);
++  bool lds_zone_ = false;
++  base::FilePath lds_zone_file_;
++  scoped_refptr<base::SequencedTaskRunner> lds_file_task_runner_;
++  base::WeakPtrFactory<TimeZoneMonitor> lds_weak_factory_{this};
+ };
+ 
+ }  // namespace device
+--- a/third_party/blink/renderer/core/dom/document.cc
++++ b/third_party/blink/renderer/core/dom/document.cc
+@@ -427,6 +427,7 @@
+ #include "third_party/blink/renderer/platform/wtf/text/string_buffer.h"
+ #include "third_party/blink/renderer/platform/wtf/text/text_encoding_registry.h"
+ #include "third_party/blink/renderer/platform/wtf/text/utf16.h"
++#include "third_party/icu/source/i18n/unicode/timezone.h"  // Local Device Studio
+ #include "third_party/perfetto/include/perfetto/tracing/track_event_args.h"
+ 
+ namespace blink {
+@@ -7170,7 +7171,19 @@
+ String Document::lastModified() const {
+   base::Time time = lastModifiedTime().value_or(base::Time::Now());
+   base::Time::Exploded exploded;
+-  time.LocalExplode(&exploded);
++  // Local Device Studio (patch 0091, timezone_live): the local time of ICU's default zone, the
++  // profile's (--lds-timezone, 0002's override, which TimeZoneController moves to a new exit's
++  // zone), as Intl and Date show it. LocalExplode takes the TZ the browser started with (Linux:
++  // the sandbox's localtime IPC; macOS: the renderer's inherited TZ) or this host's (Windows).
++  std::unique_ptr<icu::TimeZone> zone(icu::TimeZone::createDefault());
++  int32_t raw_offset = 0, dst_offset = 0;
++  UErrorCode status = U_ZERO_ERROR;
++  zone->getOffset(time.InMillisecondsFSinceUnixEpoch(), false, raw_offset, dst_offset, status);
++  if (U_SUCCESS(status)) {
++    (time + base::Milliseconds(raw_offset + dst_offset)).UTCExplode(&exploded);
++  } else {
++    time.LocalExplode(&exploded);
++  }
+   return String(base::StringPrintf(
+       "%02d/%02d/%04d %02d:%02d:%02d", exploded.month, exploded.day_of_month,
+       exploded.year, exploded.hour, exploded.minute, exploded.second));
+--- a/third_party/blink/renderer/core/timezone/timezone_controller.cc
++++ b/third_party/blink/renderer/core/timezone/timezone_controller.cc
+@@ -270,6 +270,19 @@
+   // override is removed.
+   instance().host_timezone_id_ = timezone_id;
+ 
++  // Local Device Studio (patch 0091, feature timezone_live): under --lds-timezone the browser's
++  // monitor sends the profile's zone only (services/device/time_zone_monitor), so the profile's
++  // override follows it: a new exit's zone reaches the page, its workers and V8 at once.
++  static const bool lds_follows =
++      base::CommandLine::ForCurrentProcess()->HasSwitch("lds-timezone");
++  if (lds_follows && HasTimeZoneOverride()) {
++    if (!CanonicalEquals(instance().override_timezone_id_, timezone_id) &&
++        SetIcuTimeZoneAndNotifyV8(timezone_id)) {
++      instance().override_timezone_id_ = timezone_id;
++    }
++    return;
++  }
++
+   if (!HasTimeZoneOverride())
+     SetIcuTimeZoneAndNotifyV8(timezone_id);
+ }

@@ -1,0 +1,230 @@
+LDS-Features: webauthn_answers
+--- a/content/browser/webauth/authenticator_common_impl.cc
++++ b/content/browser/webauth/authenticator_common_impl.cc
+@@ -54,6 +54,7 @@
+ #include "content/browser/webauth/authenticator_impl.h"
+ #include "content/browser/webauth/authenticator_request_outcome_enums.h"
+ #include "content/browser/webauth/client_data_json.h"
++#include "content/browser/webauth/lds_webauthn.h"
+ #include "content/browser/webauth/virtual_authenticator.h"
+ #include "content/browser/webauth/virtual_authenticator_manager_impl.h"
+ #include "content/browser/webauth/virtual_fido_discovery_factory.h"
+@@ -2194,6 +2195,15 @@
+ void AuthenticatorCommonImpl::GetClientCapabilities(
+     url::Origin caller_origin,
+     blink::mojom::Authenticator::GetClientCapabilitiesCallback callback) {
++  // Local Device Studio (--lds-webauthn, patch 0048): exactly the device's capabilities.
++  if (LdsWebAuthn() && LdsWebAuthn()->capabilities) {
++    std::vector<blink::mojom::WebAuthnClientCapabilityPtr> device;
++    for (const auto& [name, supported] : *LdsWebAuthn()->capabilities) {
++      device.push_back(MakeCapability(name, supported));
++    }
++    std::move(callback).Run(std::move(device));
++    return;
++  }
+   // IsPPAA is computed based on the results of IsUVPAA and HybridTransport.
+   auto completion_callback =
+       base::BindOnce(&InsertIsPPAACapability).Then(std::move(callback));
+@@ -2246,6 +2256,10 @@
+ 
+ void AuthenticatorCommonImpl::IsHybridTransportSupported(
+     base::OnceCallback<void(bool)> callback) {
++  if (LdsWebAuthn()) {  // the device's Bluetooth LE radio, not this machine's (patch 0048)
++    std::move(callback).Run(LdsWebAuthn()->hybrid);
++    return;
++  }
+   if (!device::BluetoothAdapterFactory::Get()->IsLowEnergySupported()) {
+     std::move(callback).Run(false);
+     return;
+@@ -2299,6 +2313,10 @@
+     std::move(callback).Run(*is_uvpaa_override);
+     return;
+   }
++  if (LdsWebAuthn()) {  // the device's screen lock, Touch ID or Windows Hello (patch 0048)
++    std::move(callback).Run(LdsWebAuthn()->uvpaa);
++    return;
++  }
+ 
+   // Record IsUVPAA result in a UMA metric, but only if they're not the
+   // WebAuthenticationDelegate override value, so that results from the testing
+@@ -2354,6 +2372,10 @@
+     std::move(callback).Run(false);
+     return;
+   }
++  if (LdsWebAuthn()) {  // the device's browser's answer (patch 0048)
++    std::move(callback).Run(LdsWebAuthn()->conditional);
++    return;
++  }
+   // Desktop Chrome can always show GPM passkeys through conditional mediation.
+   std::move(callback).Run(true);
+ }
+--- /dev/null
++++ b/content/browser/webauth/lds_webauthn.h
+@@ -0,0 +1,87 @@
++// Local Device Studio (see native/chromium in LDS), patch 0048 (feature webauthn_answers):
++// --lds-webauthn=<base64 of JSON {"uvpaa": bool, "conditional": bool, "hybrid": bool,
++// "capabilities": {"<name>": bool, ...}}>, what WebAuthn answers about the profile's device
++// without a person, in place of this machine's: isUserVerifyingPlatformAuthenticatorAvailable()
++// (a phone's screen lock, Touch ID, Windows Hello), isConditionalMediationAvailable(), whether a
++// phone can sign in over hybrid (caBLE: a Bluetooth LE radio) and, when given, exactly the
++// device's PublicKeyCredential.getClientCapabilities() (the "extension:*" entries stay Blink's,
++// which every platform has alike); without "capabilities" Chromium computes them from the three
++// answers. At most 32 capabilities, names of 1..64 printable ASCII characters. create() and get()
++// still go through Chromium's own dialog. Header-only: the startup check
++// (content/app/lds_switches_c.inc) refuses what LdsParseWebAuthn does not accept.
++
++#ifndef CONTENT_BROWSER_WEBAUTH_LDS_WEBAUTHN_H_
++#define CONTENT_BROWSER_WEBAUTH_LDS_WEBAUTHN_H_
++
++#include <algorithm>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++#include "base/base64.h"
++#include "base/command_line.h"
++#include "base/json/json_reader.h"
++#include "base/no_destructor.h"
++#include "base/values.h"
++
++namespace content {
++
++struct LdsWebAuthnAnswers {
++  bool uvpaa = false;
++  bool conditional = false;
++  bool hybrid = false;
++  std::optional<std::vector<std::pair<std::string, bool>>> capabilities;  // Blink sorts them
++};
++
++inline std::optional<LdsWebAuthnAnswers> LdsParseWebAuthn(std::string_view v) {
++  std::string json;
++  std::optional<base::DictValue> dict;
++  if (base::Base64Decode(v, &json)) {
++    dict = base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC);
++  }
++  if (!dict) {
++    return std::nullopt;
++  }
++  LdsWebAuthnAnswers a;
++  const std::optional<bool> uvpaa = dict->FindBool("uvpaa"),
++                             conditional = dict->FindBool("conditional"),
++                             hybrid = dict->FindBool("hybrid");
++  const base::DictValue* caps = dict->FindDict("capabilities");
++  if (!uvpaa || !conditional || !hybrid ||
++      dict->size() != (dict->contains("capabilities") ? 4u : 3u) ||
++      (dict->contains("capabilities") && (!caps || caps->size() > 32))) {
++    return std::nullopt;
++  }
++  a.uvpaa = *uvpaa;
++  a.conditional = *conditional;
++  a.hybrid = *hybrid;
++  if (caps) {
++    a.capabilities.emplace();
++    for (const auto [name, supported] : *caps) {
++      if (name.empty() || name.size() > 64 || !supported.is_bool() ||
++          !std::ranges::all_of(name, [](char c) { return c > 0x20 && c < 0x7f; })) {
++        return std::nullopt;
++      }
++      a.capabilities->emplace_back(name, supported.GetBool());
++    }
++  }
++  return a;
++}
++
++// The browser's answers: unset without the switch (this machine's own).
++inline const std::optional<LdsWebAuthnAnswers>& LdsWebAuthn() {
++  static const base::NoDestructor<std::optional<LdsWebAuthnAnswers>> answers(
++      []() -> std::optional<LdsWebAuthnAnswers> {
++        const base::CommandLine& cl = *base::CommandLine::ForCurrentProcess();
++        return cl.HasSwitch("lds-webauthn")  // checked at startup (lds_switches_c.inc)
++                   ? LdsParseWebAuthn(cl.GetSwitchValueASCII("lds-webauthn"))
++                   : std::nullopt;
++      }());
++  return *answers;
++}
++
++}  // namespace content
++
++#endif  // CONTENT_BROWSER_WEBAUTH_LDS_WEBAUTHN_H_
+--- /dev/null
++++ b/lds/webauthn_unittest.cc
+@@ -0,0 +1,43 @@
++// Local Device Studio (see native/chromium in LDS), chain C: patch 0048's parser of
++// --lds-webauthn (content/browser/webauth/lds_webauthn.h) and its row in the startup check.
++
++#include "base/base64.h"
++#include "content/app/lds_switches.h"
++#include "content/browser/webauth/lds_webauthn.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace content {
++namespace {
++
++TEST(LdsWebAuthnTest, TheAnswersAndOptionallyTheCapabilities) {
++  const std::string three =
++      base::Base64Encode(R"({"uvpaa": true, "conditional": true, "hybrid": false})");
++  const auto a = LdsParseWebAuthn(three);
++  ASSERT_TRUE(a);
++  EXPECT_TRUE(a->uvpaa && a->conditional);
++  EXPECT_FALSE(a->hybrid);
++  EXPECT_FALSE(a->capabilities);
++  const std::string all = base::Base64Encode(
++      R"({"uvpaa": true, "conditional": false, "hybrid": true,)"
++      R"( "capabilities": {"userVerifyingPlatformAuthenticator": true, "hybridTransport": true}})");
++  const auto b = LdsParseWebAuthn(all);
++  ASSERT_TRUE(b && b->capabilities);
++  EXPECT_EQ(b->capabilities->size(), 2u);
++  EXPECT_EQ(lds::LdsSwitchProblem("lds-webauthn", three), nullptr);
++  EXPECT_EQ(lds::LdsSwitchProblem("lds-webauthn", all), nullptr);
++  for (const std::string& v :
++       {std::string(), base::Base64Encode("{}"),
++        base::Base64Encode(R"({"uvpaa": true, "conditional": true})"),
++        base::Base64Encode(R"({"uvpaa": 1, "conditional": true, "hybrid": true})"),
++        base::Base64Encode(R"({"uvpaa": true, "conditional": true, "hybrid": true, "x": 1})"),
++        base::Base64Encode(
++            R"({"uvpaa": true, "conditional": true, "hybrid": true, "capabilities": {"a": 1}})"),
++        base::Base64Encode(
++            R"({"uvpaa": true, "conditional": true, "hybrid": true, "capabilities": []})")}) {
++    EXPECT_FALSE(LdsParseWebAuthn(v)) << v;
++    EXPECT_NE(lds::LdsSwitchProblem("lds-webauthn", v), nullptr) << v;
++  }
++}
++
++}  // namespace
++}  // namespace content
+--- a/content/app/lds_switches_c.inc
++++ b/content/app/lds_switches_c.inc
+@@ -9,6 +9,7 @@
+ #include "services/device/battery/lds_battery.h"  // patch 0045
+ #include "media/capture/video/linux/lds_camera_facing.h"  // patch 0046
+ #include "content/browser/speech/lds_speech.h"  // patch 0047
++#include "content/browser/webauth/lds_webauthn.h"  // patch 0048
+ 
+ namespace content::lds {
+ 
+@@ -136,6 +137,14 @@
+      .problem = [](std::string_view v) -> const char* {
+        return v == "no-speech" ? nullptr : "not no-speech";
+      }},
++    // patch 0048 (webauthn_answers): WebAuthn's answers without a person, base64 JSON
++    // (content/browser/webauth/lds_webauthn.h)
++    {.name = "lds-webauthn",
++     .problem = [](std::string_view v) -> const char* {
++       return LdsParseWebAuthn(v) ? nullptr
++                                  : "not base64 JSON {uvpaa, conditional, hybrid[, capabilities]} "
++                                    "of the documented shape";
++     }, .in_file = true},
+ };
+ 
+ }  // namespace content::lds
+--- a/lds/tests_c.gni
++++ b/lds/tests_c.gni
+@@ -9,5 +9,6 @@
+   "battery_connection_unittest.cc",
+   "camera_facing_unittest.cc",
+   "speech_unittest.cc",
++  "webauthn_unittest.cc",
+ ]
+ lds_tests_c_deps = []

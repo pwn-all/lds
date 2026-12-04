@@ -1,0 +1,303 @@
+Subject: [PATCH] LDS: navigator audio session
+
+--- a/Source/WebCore/Modules/audiosession/DOMAudioSession.cpp
++++ b/Source/WebCore/Modules/audiosession/DOMAudioSession.cpp
+@@ -26,9 +26,6 @@
+ #include "config.h"
+ #include "DOMAudioSession.h"
+ 
+-#if ENABLE(DOM_AUDIO_SESSION)
+-
+-#include "AudioSession.h"
+ #include "ContextDestructionObserverInlines.h"
+ #include "DocumentPage.h"
+ #include "Event.h"
+@@ -37,13 +34,18 @@
+ #include "EventTargetInlines.h"
+ #include "ExceptionOr.h"
+ #include "PermissionsPolicy.h"
+-#include "PlatformMediaSessionManager.h"
+ #include <wtf/TZoneMallocInlines.h>
+ 
++#if ENABLE(DOM_AUDIO_SESSION)
++#include "AudioSession.h"
++#include "PlatformMediaSessionManager.h"
++#endif
++
+ namespace WebCore {
+ 
+ WTF_MAKE_TZONE_ALLOCATED_IMPL(DOMAudioSession);
+ 
++#if ENABLE(DOM_AUDIO_SESSION)
+ static inline AudioSessionCategory fromDOMAudioSessionType(DOMAudioSession::Type type)
+ {
+     switch (type) {
+@@ -65,6 +67,7 @@
+     ASSERT_NOT_REACHED();
+     return AudioSessionCategory::None;
+ }
++#endif
+ 
+ Ref<DOMAudioSession> DOMAudioSession::create(ScriptExecutionContext* context)
+ {
+@@ -76,12 +79,16 @@
+ DOMAudioSession::DOMAudioSession(ScriptExecutionContext* context)
+     : ActiveDOMObject(context)
+ {
++#if ENABLE(DOM_AUDIO_SESSION)
+     AudioSession::addInterruptionObserver(*this);
++#endif
+ }
+ 
+ DOMAudioSession::~DOMAudioSession()
+ {
++#if ENABLE(DOM_AUDIO_SESSION)
+     AudioSession::removeInterruptionObserver(*this);
++#endif
+ }
+ 
+ ExceptionOr<void> DOMAudioSession::setType(Type type)
+@@ -97,6 +104,7 @@
+     if (!PermissionsPolicy::isFeatureEnabled(PermissionsPolicy::Feature::Microphone, *document, PermissionsPolicy::ShouldReportViolation::No))
+         return { };
+ 
++#if ENABLE(DOM_AUDIO_SESSION)
+     page->setAudioSessionType(type);
+ 
+     auto categoryOverride = fromDOMAudioSessionType(type);
+@@ -106,6 +114,9 @@
+         if (RefPtr manager = page->mediaSessionManagerIfExists())
+             manager->updateAudioSessionCategoryIfNecessary();
+     }
++#else
++    m_type = type;
++#endif
+ 
+     return { };
+ }
+@@ -119,12 +130,17 @@
+     if (!document)
+         return DOMAudioSession::Type::Auto;
+ 
++#if ENABLE(DOM_AUDIO_SESSION)
+     if (auto* page = document->page())
+         return page->audioSessionType();
+ 
+     return DOMAudioSession::Type::Auto;
++#else
++    return m_type;
++#endif
+ }
+ 
++#if ENABLE(DOM_AUDIO_SESSION)
+ static DOMAudioSession::State computeAudioSessionState()
+ {
+     if (AudioSession::singleton().isInterrupted())
+@@ -146,6 +162,7 @@
+         m_state = computeAudioSessionState();
+     return *m_state;
+ }
++#endif
+ 
+ enum EventTargetInterfaceType DOMAudioSession::eventTargetInterface() const
+ {
+@@ -166,6 +183,7 @@
+     return hasEventListeners(eventNames().statechangeEvent);
+ }
+ 
++#if ENABLE(DOM_AUDIO_SESSION)
+ void DOMAudioSession::beginAudioSessionInterruption()
+ {
+     scheduleStateChangeEvent();
+@@ -205,7 +223,6 @@
+         session.dispatchEvent(Event::create(eventNames().statechangeEvent, Event::CanBubble::No, Event::IsCancelable::No));
+     });
+ }
++#endif
+ 
+ } // namespace WebCore
+-
+-#endif // ENABLE(DOM_AUDIO_SESSION)
+--- a/Source/WebCore/Modules/audiosession/DOMAudioSession.h
++++ b/Source/WebCore/Modules/audiosession/DOMAudioSession.h
+@@ -25,10 +25,10 @@
+ 
+ #pragma once
+ 
+-#if ENABLE(DOM_AUDIO_SESSION)
+-
+ #include <WebCore/ActiveDOMObject.h>
++#if ENABLE(DOM_AUDIO_SESSION)
+ #include <WebCore/AudioSession.h>
++#endif
+ #include <WebCore/ContextDestructionObserver.h>
+ #include <WebCore/EventTarget.h>
+ #include <WebCore/EventTargetInterfaces.h>
+@@ -39,10 +39,18 @@
+ 
+ template<typename> class ExceptionOr;
+ 
++#if ENABLE(DOM_AUDIO_SESSION)
+ enum class DOMAudioSessionType : uint8_t { Auto, Playback, Transient, TransientSolo, Ambient, PlayAndRecord };
+ enum class DOMAudioSessionState : uint8_t { Inactive, Active, Interrupted };
++#endif
+ 
+-class DOMAudioSession final : public RefCounted<DOMAudioSession>, public ActiveDOMObject, public EventTarget, public AudioSessionInterruptionObserver {
++// LDS device-lab: on ports without a platform audio session (WebKitGTK) the object only keeps the page's type; the
++// state API stays Apple-only (DOMAudioSession.idl), as it is off by default in Safari too.
++class DOMAudioSession final : public RefCounted<DOMAudioSession>, public ActiveDOMObject, public EventTarget
++#if ENABLE(DOM_AUDIO_SESSION)
++    , public AudioSessionInterruptionObserver
++#endif
++{
+     WTF_MAKE_TZONE_ALLOCATED(DOMAudioSession);
+ public:
+     USING_CAN_MAKE_WEAKPTR(EventTarget);
+@@ -53,12 +61,20 @@
+     static Ref<DOMAudioSession> create(ScriptExecutionContext*);
+     ~DOMAudioSession();
+ 
++#if ENABLE(DOM_AUDIO_SESSION)
+     using Type = DOMAudioSessionType;
+     using State = DOMAudioSessionState;
++#else
++    // Nested: without the Cocoa feature, the generated DocumentSyncData.h declares WebCore::DOMAudioSessionType itself.
++    enum class Type : uint8_t { Auto, Playback, Transient, TransientSolo, Ambient, PlayAndRecord };
++    enum class State : uint8_t { Inactive, Active, Interrupted };
++#endif
+ 
+     ExceptionOr<void> setType(Type);
+     Type type() const;
++#if ENABLE(DOM_AUDIO_SESSION)
+     State state() const;
++#endif
+ 
+ private:
+     explicit DOMAudioSession(ScriptExecutionContext*);
+@@ -73,6 +89,7 @@
+     void NODELETE stop() final;
+     bool virtualHasPendingActivity() const final;
+ 
++#if ENABLE(DOM_AUDIO_SESSION)
+     // InterruptionObserver
+     void beginAudioSessionInterruption() final;
+     void endAudioSessionInterruption(AudioSession::MayResume) final;
+@@ -82,10 +99,11 @@
+ 
+     bool m_hasScheduleStateChangeEvent { false };
+     mutable std::optional<State> m_state;
++#else
++    Type m_type { Type::Auto };
++#endif
+ };
+ 
+ } // namespace WebCore
+ 
+ SPECIALIZE_TYPE_TRAITS_EVENTTARGET(DOMAudioSession)
+-
+-#endif // ENABLE(DOM_AUDIO_SESSION)
+--- a/Source/WebCore/Modules/audiosession/DOMAudioSession.idl
++++ b/Source/WebCore/Modules/audiosession/DOMAudioSession.idl
+@@ -41,16 +41,15 @@
+ };
+ 
+ // https://w3c.github.io/audio-session/#audiosession
++// LDS device-lab: compiled on WebKitGTK too and exposed only while LDS_NAVIGATOR_AUDIO_SESSION is set.
+ [
+     ActiveDOMObject,
+-    Conditional=DOM_AUDIO_SESSION,
+-    EnabledBySetting=DOMAudioSessionEnabled,
+-    DisabledByQuirk=shouldDisableDOMAudioSession,
++    EnabledByDeprecatedGlobalSetting=LdsAudioSessionEnabled,
+     Exposed=Window,
+     InterfaceName=AudioSession,
+ ] interface DOMAudioSession : EventTarget {
+     attribute DOMAudioSessionType type;
+ 
+-    [EnabledBySetting=DOMAudioSessionFullEnabled] readonly attribute DOMAudioSessionState state;
+-    [EnabledBySetting=DOMAudioSessionFullEnabled] attribute EventHandler onstatechange;
++    [Conditional=DOM_AUDIO_SESSION, EnabledBySetting=DOMAudioSessionFullEnabled] readonly attribute DOMAudioSessionState state;
++    [Conditional=DOM_AUDIO_SESSION, EnabledBySetting=DOMAudioSessionFullEnabled] attribute EventHandler onstatechange;
+ };
+--- a/Source/WebCore/Modules/audiosession/Navigator+AudioSession.idl
++++ b/Source/WebCore/Modules/audiosession/Navigator+AudioSession.idl
+@@ -24,9 +24,8 @@
+  */
+ 
+ [
+-    Conditional=DOM_AUDIO_SESSION,
+     ImplementedBy=NavigatorAudioSession
+ ] partial interface Navigator {
+-    [EnabledBySetting=DOMAudioSessionEnabled, DisabledByQuirk=shouldDisableDOMAudioSession] readonly attribute DOMAudioSession audioSession;
++    [EnabledByDeprecatedGlobalSetting=LdsAudioSessionEnabled] readonly attribute DOMAudioSession audioSession;
+ };
+ 
+--- a/Source/WebCore/Modules/audiosession/NavigatorAudioSession.cpp
++++ b/Source/WebCore/Modules/audiosession/NavigatorAudioSession.cpp
+@@ -26,8 +26,6 @@
+ #include "config.h"
+ #include "NavigatorAudioSession.h"
+ 
+-#if ENABLE(DOM_AUDIO_SESSION)
+-
+ #include "ContextDestructionObserverInlines.h"
+ #include "DOMAudioSession.h"
+ #include "Navigator.h"
+@@ -61,5 +59,3 @@
+ }
+ 
+ } // namespace WebCore
+-
+-#endif // ENABLE(DOM_AUDIO_SESSION)
+--- a/Source/WebCore/Modules/audiosession/NavigatorAudioSession.h
++++ b/Source/WebCore/Modules/audiosession/NavigatorAudioSession.h
+@@ -25,8 +25,6 @@
+ 
+ #pragma once
+ 
+-#if ENABLE(DOM_AUDIO_SESSION)
+-
+ #include "Supplementable.h"
+ #include <wtf/Forward.h>
+ #include <wtf/TZoneMalloc.h>
+@@ -57,5 +55,3 @@
+ SPECIALIZE_TYPE_TRAITS_BEGIN(WebCore::NavigatorAudioSession)
+     static bool isType(const WebCore::SupplementBase& supplement) { return supplement.isNavigatorAudioSession(); }
+ SPECIALIZE_TYPE_TRAITS_END()
+-
+-#endif // ENABLE(DOM_AUDIO_SESSION)
+--- a/Source/WebCore/dom/EventTargetFactory.in
++++ b/Source/WebCore/dom/EventTargetFactory.in
+@@ -14,7 +14,7 @@
+ CloseWatcher
+ CookieStore
+ DedicatedWorkerGlobalScope
+-DOMAudioSession conditional=DOM_AUDIO_SESSION
++DOMAudioSession
+ DOMWindow
+ EventSource
+ FileReader
+--- a/Source/WebCore/page/DeprecatedGlobalSettings.cpp
++++ b/Source/WebCore/page/DeprecatedGlobalSettings.cpp
+@@ -147,6 +147,11 @@
+     return value && (!strcmp(value, "true") || !strcmp(value, "1"));
+ }
+ 
++bool DeprecatedGlobalSettings::ldsAudioSessionEnabled()
++{
++    return ldsEnvironment("LDS_NAVIGATOR_AUDIO_SESSION");
++}
++
+ #if ENABLE(WEB_PUSH_NOTIFICATIONS)
+ 
+ bool DeprecatedGlobalSettings::builtInNotificationsEnabled()
+--- a/Source/WebCore/page/DeprecatedGlobalSettings.h
++++ b/Source/WebCore/page/DeprecatedGlobalSettings.h
+@@ -120,6 +120,7 @@
+     // LDS device-lab: Apple-only navigator surface, from the web process environment. Unset: absent, as in stock WebKitGTK.
+     static bool ldsNavigatorStandaloneEnabled(); // LDS_NAVIGATOR_STANDALONE is set
+     static bool ldsNavigatorStandalone(); // its value: "true" or "1"
++    static bool ldsAudioSessionEnabled(); // LDS_NAVIGATOR_AUDIO_SESSION is set: navigator.audioSession and AudioSession exist
+ 
+ #if ENABLE(MODEL_ELEMENT)
+     static void setModelDocumentEnabled(bool isEnabled) { singleton().m_modelDocumentEnabled = isEnabled; }

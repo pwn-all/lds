@@ -1,0 +1,110 @@
+LDS-Features: coretext_han_language
+--- a/third_party/blink/renderer/platform/fonts/linux/font_cache_linux.cc
++++ b/third_party/blink/renderer/platform/fonts/linux/font_cache_linux.cc
+@@ -62,7 +62,10 @@
+       "ITF Devanagari", "Kokonor", "Luminari", "Marker Felt", "Mshtakan", "Noteworthy",
+       "PT Serif", "PT Serif Caption", "Palatino", "Party LET", "Plantagenet Cherokee",
+       "Raanana", "Rockwell", "STIX Two Math", "STIX Two Text", "Savoye LET", "SignPainter",
+-      "Snell Roundhand", "Times", "Times New Roman", "Trattatello", "Zapfino"};
++      "Snell Roundhand", "Times", "Times New Roman", "Trattatello", "Zapfino",
++      // patch 0132: the serif standard fonts of ja and ko, a content language's serif primary
++      // (Chrome 158 on macOS 27.2: Ext B's U+20021 after them in Songti SC)
++      "AppleMyungjo", "Hiragino Mincho ProN"};
+   for (const char* f : kFamilies) {
+     if (family == f) {
+       return true;
+@@ -424,46 +427,67 @@
+       const char* const pingfang_tc[] = {"PingFang TC", "Songti TC"};
+       const char* const japanese[] = {"Hiragino Kaku Gothic ProN"};
+       const char* const korean[] = {"Apple SD Gothic Neo"};
+-      base::span<const char* const> families =
++      // patch 0132: the list without a language, which Chrome on macOS falls to where the language's
++      // family lacks the character: its CoreText fallback takes no language (Chrome 158 on macOS 27.2
++      // in ja and ko draws Ext B's U+2003E after system-ui in .PingFang UI SC, as in en; LDS drew
++      // Songti SC; in zh-Hant Ext A's U+37CA in .PingFang UI SC, where LDS drew Songti TC)
++      const base::span<const char* const> neutral =
++          LdsSongtiCascade(primary)  ? base::span<const char* const>(songti)
++          : primary == "System Font" ? base::span<const char* const>(system)
++                                     : base::span<const char* const>(pingfang);
++      const base::span<const char* const> families =
+           han_script == USCRIPT_SIMPLIFIED_HAN        ? base::span<const char* const>(pingfang)
+           : han_script == USCRIPT_TRADITIONAL_HAN     ? base::span<const char* const>(pingfang_tc)
+           : han_script == USCRIPT_KATAKANA_OR_HIRAGANA ? base::span<const char* const>(japanese)
+           : han_script == USCRIPT_HANGUL              ? base::span<const char* const>(korean)
+-          : LdsSongtiCascade(primary)                 ? base::span<const char* const>(songti)
+-          : primary == "System Font"                  ? base::span<const char* const>(system)
+-                                                      : base::span<const char* const>(pingfang);
+-      // patch 0129 (feature coretext_pingfang_ui): after the system font .PingFang UI SC's face and
+-      // instance Chrome on macOS takes (lds::LdsPingFangUIFace), found by its PostScript name where
+-      // the user imported PingFangUI.ttc; else the stand-in below
+-      if (families.data() == system) {
+-        const base::AutoReset<bool> hidden_faces(&LdsCoreTextHiddenLookup(), true);
+-        const std::string name = lds::LdsPingFangUIFace(
+-            static_cast<int>(static_cast<float>(font_description.Weight())),
+-            font_description.EffectiveFontSize());
+-        const SimpleFontData* data = GetFontData(font_description, AtomicString::FromUtf8(name),
+-                                                 AlternateFontName::kLocalUniqueFace);
+-        if (data && own_family(data) == ".PingFang UI SC" && data->GlyphForCharacter(c)) {
+-          return data;
++                                                      : neutral;
++      auto from = [&](base::span<const char* const> list, bool language) -> const SimpleFontData* {
++        // patch 0129 (feature coretext_pingfang_ui): after the system font .PingFang UI SC's face and
++        // instance Chrome on macOS takes (lds::LdsPingFangUIFace), found by its PostScript name where
++        // the user imported PingFangUI.ttc; else the stand-in below
++        if (list.data() == system) {
++          const base::AutoReset<bool> hidden_faces(&LdsCoreTextHiddenLookup(), true);
++          const std::string name = lds::LdsPingFangUIFace(
++              static_cast<int>(static_cast<float>(font_description.Weight())),
++              font_description.EffectiveFontSize());
++          const SimpleFontData* data = GetFontData(font_description, AtomicString::FromUtf8(name),
++                                                   AlternateFontName::kLocalUniqueFace);
++          if (data && own_family(data) == ".PingFang UI SC" && data->GlyphForCharacter(c)) {
++            return data;
++          }
+         }
+-      }
+-      for (const char* family : families) {
+-        // patch 0120: CoreText's face of a list's own family; a stand-in (second) as fontconfig's
+-        if (font_data_to_substitute && family == families.front()) {
+-          if (const SimpleFontData* data = LdsCoreTextFallbackFace(
+-                  *this, font_description, family, *font_data_to_substitute, c)) {
++        for (const char* family : list) {
++          // patch 0120: CoreText's face of a list's own family; a stand-in (second) as fontconfig's
++          if (font_data_to_substitute && family == list.front()) {
++            if (const SimpleFontData* data = LdsCoreTextFallbackFace(
++                    *this, font_description, family, *font_data_to_substitute, c)) {
++              return data;
++            }
++            // patch 0132: a language's family the set has but without the character: no stand-in
++            const SimpleFontData* own = GetFontData(font_description, AtomicString::FromUtf8(family));
++            if (language && own && own_family(own) == family) {
++              return nullptr;
++            }
++            continue;
++          }
++          const SimpleFontData* data =
++              GetFontData(font_description, AtomicString::FromUtf8(family));
++          if (data && own_family(data) == family && data->GlyphForCharacter(c)) {
+             return data;
+           }
+-          continue;
+         }
+-        const SimpleFontData* data =
+-            GetFontData(font_description, AtomicString::FromUtf8(family));
+-        if (data && own_family(data) == family && data->GlyphForCharacter(c)) {
++        return nullptr;
++      };
++      if (const SimpleFontData* data = from(families, families.data() != neutral.data())) {
++        return data;
++      }
++      if (families.data() != neutral.data()) {
++        if (const SimpleFontData* data = from(neutral, false)) {
+           return data;
+         }
+       }
+     }
+   }
+-
+   // Local Device Studio (patch 0111, --lds-font-platform=mac): a character of another script in the
+   // face CoreText's CTFontCreateForString takes after the primary font, as Chrome on macOS asks it
+   // once the page's families and its standard font lack the character (mac/font_cache_mac.mm): the

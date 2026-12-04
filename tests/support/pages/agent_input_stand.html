@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent input stand</title>
+<style>
+  body { font: 16px sans-serif; margin: 20px; }
+  #products { font-size: 18px; padding: 8px 16px; margin-left: 300px; }
+  #submenu { border: 1px solid #888; padding: 8px; width: 160px; margin-left: 300px; }
+  .otp input { width: 2em; font-size: 20px; text-align: center; }
+  #tap { font-size: 18px; padding: 16px 32px; }
+  #tall { height: 3000px; }
+</style>
+</head>
+<body>
+<h1>Agent input stand</h1>
+<!-- a menu that opens after the pointer rests on its button for 80 ms (hover intent), as many site menus do -->
+<nav><button id="products">Products</button><div id="submenu" hidden><a href="#laptops">Laptops</a></div></nav>
+<p><label for="search">Search</label> <input id="search" autocomplete="off"></p>
+<!-- a one-time code: each box takes one digit and moves the focus on in a later task, as a React effect does -->
+<p class="otp">
+  <input maxlength="1" inputmode="numeric" autocomplete="off"><input maxlength="1" inputmode="numeric" autocomplete="off"><input maxlength="1" inputmode="numeric" autocomplete="off"><input maxlength="1" inputmode="numeric" autocomplete="off"><input maxlength="1" inputmode="numeric" autocomplete="off"><input maxlength="1" inputmode="numeric" autocomplete="off">
+</p>
+<button id="tap">Tap me</button>
+<div id="tall"></div>
+<script>
+  // Results go into the DOM (tests/support/pages/README.md): LDS reads them from its isolated world too.
+  const root = document.documentElement
+  const log = []
+  const searches = []
+  const save = () => {
+    root.dataset.events = JSON.stringify(log.slice(-1500))
+    root.dataset.searches = JSON.stringify(searches)
+    root.dataset.otp = JSON.stringify([...document.querySelectorAll('.otp input')].map((i) => i.value))
+  }
+  const note = (type, extra = {}) => { log.push({ type, t: performance.now(), ...extra }); save() }
+  for (const type of ['pointerdown', 'pointerup', 'mousedown', 'click', 'keydown', 'keyup', 'touchstart', 'touchend',
+                      'wheel', 'pointermove']) {
+    document.addEventListener(type, (e) => note(type, {
+      target: e.target.id || e.target.tagName, isTrusted: e.isTrusted, pointerType: e.pointerType ?? null,
+      key: e.key ?? null, code: e.code ?? null, keyCode: e.keyCode ?? null, deltaY: e.deltaY ?? null,
+    }), true)
+  }
+  let intent = 0
+  products.addEventListener('mouseenter', () => {
+    intent = setTimeout(() => { submenu.hidden = false; note('menu-open') }, 80)
+  })
+  products.addEventListener('mouseleave', () => clearTimeout(intent))
+  let debounce = 0
+  search.addEventListener('input', () => {
+    clearTimeout(debounce)
+    debounce = setTimeout(() => { searches.push(search.value); save() }, 100)
+  })
+  const boxes = [...document.querySelectorAll('.otp input')]
+  boxes.forEach((box, i) => box.addEventListener('input', () => {
+    save()
+    if (box.value && boxes[i + 1]) setTimeout(() => boxes[i + 1].focus(), 30)
+  }))
+  addEventListener('scroll', () => { root.dataset.scrollY = JSON.stringify(scrollY) })
+  save()
+</script>
+</body>
+</html>

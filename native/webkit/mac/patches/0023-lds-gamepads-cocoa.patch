@@ -1,0 +1,49 @@
+macOS: gamepads cocoa
+--- a/Source/WebKit/UIProcess/Gamepad/cocoa/UIGamepadProviderCocoa.mm
++++ b/Source/WebKit/UIProcess/Gamepad/cocoa/UIGamepadProviderCocoa.mm
+@@ -47,11 +47,27 @@
+     useGameControllerFramework = true;
+ }
+ 
++// LDS device-lab: LDS_GAMEPADS=none (the UI process's environment): the Gamepad API without this Mac's controllers. The
++// shared provider stays GamepadProvider's default, WebCore's EmptyGamepadProvider, which lists none, and HID and
++// GameController.framework are never asked, so navigator.getGamepads() is empty as on a device with no pad paired.
++// Otherwise stock.
++static bool ldsNoGamepads()
++{
++    static const bool none = [] {
++        const char* value = getenv("LDS_GAMEPADS");
++        return value && !strcmp(value, "none");
++    }();
++    return none;
++}
++
+ void UIGamepadProvider::platformSetDefaultGamepadProvider()
+ {
+     if (GamepadProvider::singleton().isMockGamepadProvider())
+         return;
+ 
++    if (ldsNoGamepads())
++        return;
++
+ #if PLATFORM(IOS_FAMILY)
+     GamepadProvider::setSharedProvider(GameControllerGamepadProvider::singleton());
+ #else
+@@ -70,7 +86,7 @@
+ void UIGamepadProvider::platformStopMonitoringInput()
+ {
+ #if PLATFORM(MAC)
+-    if (!useGameControllerFramework)
++    if (!useGameControllerFramework && !ldsNoGamepads())
+         HIDGamepadProvider::singleton().stopMonitoringInput();
+ #endif
+ }
+@@ -78,7 +94,7 @@
+ void UIGamepadProvider::platformStartMonitoringInput()
+ {
+ #if PLATFORM(MAC)
+-    if (!useGameControllerFramework)
++    if (!useGameControllerFramework && !ldsNoGamepads())
+         HIDGamepadProvider::singleton().startMonitoringInput();
+ #endif
+ }

@@ -1,0 +1,53 @@
+Subject: [PATCH] LDS: coretext system weight
+
+LDS-Features: coretext_system_wght
+--- a/Source/WebCore/platform/graphics/skia/FontCacheSkia.cpp
++++ b/Source/WebCore/platform/graphics/skia/FontCacheSkia.cpp
+@@ -140,7 +140,7 @@
+ // Emoji's second face. 0085: after the system font its own cascade, and after a list without the character CoreText's
+ // last fallback (LDSCoreText::tableFace: hidden faces among them). The stock fallback below for emoji after any other
+ // font (the lists end in Apple Color Emoji) and where no face of these has the character.
+-static sk_sp<SkTypeface> ldsWithTraitVariations(sk_sp<SkTypeface>&&, const FontDescription&, bool traits);
++static sk_sp<SkTypeface> ldsWithTraitVariations(sk_sp<SkTypeface>&&, const FontDescription&, bool traits, bool systemWeight = false);
+ static sk_sp<SkTypeface> ldsWithOpticalSize(sk_sp<SkTypeface>&&, float size, const FontDescription&);
+ 
+ // LDS (0094): a variable face at its fvar named instance `instance` (fontconfig's index >> 16, 1 on; 0: its default),
+@@ -435,7 +435,12 @@
+ // FontMetricsNormalization.h); the Skia port drew the face fontconfig matched at its own position (Skia, GX, at 400:
+ // wght 1, Safari's (400 + 109.3) / 523.7, 'Hamburgefonstiv' at 16 px 125.34 against 124.83). The system font keeps
+ // its own traits' position (`traits` false), as in Safari, and gets the page's settings.
+-static sk_sp<SkTypeface> ldsWithTraitVariations(sk_sp<SkTypeface>&& typeface, const FontDescription& description, bool traits)
++// LDS (0107): `systemWeight`: the system font's instance (Ultralight ... Black, by its traits) copied with wght at the
++// CSS weight, as Safari realizes it (UnrealizedCoreTextFont::realize, CTFontCreateCopyWithAttributes): Safari 27.2's 'Ab'
++// at 100 and 10 px 12.850896835327148, the Ultralight instance's 12.790043354034424 (system-ui at 9
++// weights x 12 sizes, 583 characters, against CoreText's three ways of making the font), and at the traits' width:
++// fontconfig's face of "System Font" at 200, 800 and 900 was a wider instance ('A' at 64 px 45.41, Safari's 39.23).
++static sk_sp<SkTypeface> ldsWithTraitVariations(sk_sp<SkTypeface>&& typeface, const FontDescription& description, bool traits, bool systemWeight)
+ {
+     int count = typeface->getVariationDesignParameters({ });
+     if (count <= 0)
+@@ -471,6 +476,9 @@
+             set(SkSetFourByteTag('i', 't', 'a', 'l'), 1);
+         else
+             set(SkSetFourByteTag('s', 'l', 'n', 't'), gx ? -slope / 300 : -slope);
++    } else if (systemWeight) {
++        set(SkSetFourByteTag('w', 'g', 'h', 't'), weight);
++        set(SkSetFourByteTag('w', 'd', 't', 'h'), width); // the traits' width (fontconfig's tie may be an Expanded instance)
+     }
+     for (auto& setting : description.variationSettings()) {
+         auto tag = setting.tag();
+@@ -908,8 +916,12 @@
+ #endif
+     if (LDSCoreText::enabled()) { // LDS (0084)
+         bool system = LDSCoreText::isSystemFont(*typeface);
+-        if (system || LDSCoreText::familyName(*typeface) == familyName.utf8().data())
+-            typeface = ldsWithTraitVariations(WTF::move(typeface), fontDescription, !system);
++        // LDS (0107): Safari's design generics (the session's fontconfig aliases them: ui-serif .New York) are made as
++        // the system font, wght at the CSS weight (New York at 500 to 900 between its instances, as Safari draws it)
++        bool design = equalLettersIgnoringASCIICase(family, "ui-serif"_s) || equalLettersIgnoringASCIICase(family, "ui-rounded"_s)
++            || equalLettersIgnoringASCIICase(family, "ui-monospace"_s);
++        if (system || design || LDSCoreText::familyName(*typeface) == familyName.utf8().data())
++            typeface = ldsWithTraitVariations(WTF::move(typeface), fontDescription, !system && !design, (system || design) && !namedSystemFont);
+     }
+ 
+     auto size = fontDescription.adjustedSizeForFontFace(fontCreationContext.sizeAdjust());

@@ -1,0 +1,48 @@
+Subject: [PATCH] LDS: mime case
+
+--- a/Source/WebCore/platform/graphics/gstreamer/GStreamerRegistryScanner.cpp
++++ b/Source/WebCore/platform/graphics/gstreamer/GStreamerRegistryScanner.cpp
+@@ -491,11 +491,14 @@
+ 
+ bool GStreamerRegistryScanner::isContainerTypeSupported(Configuration configuration, const String& containerType) const
+ {
++    // Local Device Studio (0054): a MIME type is case-insensitive (RFC 2045); the sets hold lowercase names, so
++    // canPlayType("application/x-mpegURL") answered "" where Safari answers "maybe".
++    auto lowerContainerType = containerType.convertToASCIILowercase();
+     switch (configuration) {
+     case Configuration::Decoding:
+-        return m_decoderMimeTypeSet.contains(containerType);
++        return m_decoderMimeTypeSet.contains(lowerContainerType);
+     case Configuration::Encoding:
+-        return m_encoderMimeTypeSet.contains(containerType);
++        return m_encoderMimeTypeSet.contains(lowerContainerType);
+     }
+     RELEASE_ASSERT_NOT_REACHED();
+ }
+@@ -705,7 +708,7 @@
+         { ElementFactories::Type::AudioDecoder, "audio/x-sbc"_s, { }, { } },
+         { ElementFactories::Type::AudioDecoder, "audio/x-sid"_s, { }, { } },
+         { ElementFactories::Type::AudioDecoder, "audio/x-alaw"_s, { }, { "alaw"_s } },
+-        { ElementFactories::Type::AudioDecoder, "audio/x-mulaw"_s, { }, { "ulaw"_s } },
++        { ElementFactories::Type::AudioDecoder, "audio/x-mulaw"_s, { "audio/x-mulaw"_s, "audio/basic"_s }, { "ulaw"_s } }, // LDS 0054
+         { ElementFactories::Type::AudioDecoder, "audio/x-speex"_s, { "audio/speex"_s, "audio/x-speex"_s }, { } },
+         { ElementFactories::Type::AudioDecoder, "audio/x-wavpack"_s, { "audio/x-wavpack"_s }, { } },
+         { ElementFactories::Type::VideoDecoder, "video/mpeg, mpegversion=(int){1,2}, systemstream=(boolean)false"_s, { "video/mpeg"_s }, { "mpeg"_s } },
+@@ -715,7 +718,7 @@
+         { ElementFactories::Type::VideoDecoder, "video/x-h263"_s, { }, { } },
+         { ElementFactories::Type::VideoDecoder, "video/x-msvideocodec"_s, { "video/x-msvideo"_s }, { } },
+         { ElementFactories::Type::Demuxer, "application/vnd.rn-realmedia"_s, { }, { } },
+-        { ElementFactories::Type::Demuxer, "application/x-3gp"_s, { }, { } },
++        { ElementFactories::Type::Demuxer, "application/x-3gp"_s, { "application/x-3gp"_s, "audio/3gpp"_s, "audio/3gpp2"_s, "video/3gpp2"_s }, { } }, // LDS 0054
+         { ElementFactories::Type::Demuxer, "application/x-pn-realaudio"_s, { }, { } },
+         { ElementFactories::Type::Demuxer, "audio/x-aiff"_s, { }, { } },
+         { ElementFactories::Type::Demuxer, "audio/x-wav"_s, { "audio/x-wav"_s, "audio/wav"_s, "audio/vnd.wave"_s }, { "1"_s } },
+@@ -726,7 +729,7 @@
+ 
+     if (auto hlsSupport = CStringView::unsafeFromUTF8(g_getenv("WEBKIT_GST_ENABLE_HLS_SUPPORT"))) {
+         if (hlsSupport == "1"_s)
+-            mapping.append({ ElementFactories::Type::Demuxer, "application/x-hls"_s, { "application/vnd.apple.mpegurl"_s, "application/x-mpegurl"_s }, { } });
++            mapping.append({ ElementFactories::Type::Demuxer, "application/x-hls"_s, { "application/vnd.apple.mpegurl"_s, "application/x-mpegurl"_s, "audio/x-mpegurl"_s, "audio/mpegurl"_s }, { } }); // LDS 0054
+     }
+ 
+     if (auto dashSupport = CStringView::unsafeFromUTF8(g_getenv("WEBKIT_GST_ENABLE_DASH_SUPPORT"))) {

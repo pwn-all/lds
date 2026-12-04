@@ -1,0 +1,106 @@
+LDS-Features: viewport_pixels
+--- a/content/app/lds_switches_c.inc
++++ b/content/app/lds_switches_c.inc
+@@ -374,6 +374,13 @@
+                                                                       : "not X,Y with each 0..400";
+      },
+      .needs = "lds-screen"},
++    // patch 0130 (viewport_pixels): a phone's view in device pixels, WxH
++    // (third_party/blink/renderer/core/frame/web_frame_widget_impl.cc)
++    {.name = "lds-viewport-px",
++     .problem = [](std::string_view v) -> const char* {
++       return Size(v) ? nullptr : "not WxH with sides 1..16384";
++     },
++     .needs = "lds-mobile"},
+ };
+ 
+ }  // namespace content::lds
+--- a/lds/screen_window_unittest.cc
++++ b/lds/screen_window_unittest.cc
+@@ -57,9 +57,14 @@
+   EXPECT_EQ(lds::LdsSwitchProblem("lds-virtual-keyboard", "280"), nullptr);
+   EXPECT_STREQ(lds::LdsSwitchProblem("lds-virtual-keyboard", "2001"), "not an integer 1..2000");
+   EXPECT_EQ(lds::LdsSwitchProblem("lds-orientation-lock", ""), nullptr);
+-  for (const char* name : {"lds-browser-controls", "lds-virtual-keyboard", "lds-orientation-lock"}) {
++  EXPECT_EQ(lds::LdsSwitchProblem("lds-viewport-px", "1080x1915"), nullptr);  // patch 0130
++  EXPECT_STREQ(lds::LdsSwitchProblem("lds-viewport-px", "411.43x729.52"), "not WxH with sides 1..16384");
++  for (const char* name : {"lds-browser-controls", "lds-virtual-keyboard", "lds-orientation-lock",
++                           "lds-viewport-px"}) {
+     base::CommandLine cl(base::CommandLine::NO_PROGRAM);
+-    cl.AppendSwitchASCII(name, std::string(name) == "lds-orientation-lock" ? "" : "56");
++    cl.AppendSwitchASCII(name, std::string(name) == "lds-orientation-lock" ? ""
++                               : std::string(name) == "lds-viewport-px"    ? "1080x1915"
++                                                                           : "56");
+     EXPECT_EQ(LdsSwitchError(cl),
+               std::string("LDS: --") + name + " needs --lds-mobile; the browser does not start");
+     cl.AppendSwitch("lds-mobile");
+--- a/third_party/blink/renderer/core/frame/web_frame_widget_impl.cc
++++ b/third_party/blink/renderer/core/frame/web_frame_widget_impl.cc
+@@ -499,6 +499,36 @@
+   return rect;
+ }
+ 
++// Local Device Studio (patch 0130, viewport_pixels): --lds-viewport-px=WxH, a phone's view in
++// device pixels (a Pixel 9a's 1080x1915 at 2.625: visualViewport 411.43x729.52). The emulation
++// sizes the widget in whole DIPs (--lds-viewport=411x729: 1079x1914 pixels); for the profile's
++// viewport, upright or turned, the device's pixels. Empty: whole DIPs, as before.
++gfx::Size LdsViewportPixels(const gfx::Size& dips) {
++  static const gfx::Size px = [] {
++    const base::CommandLine* cl = base::CommandLine::InitializedForCurrentProcess()
++                                      ? base::CommandLine::ForCurrentProcess()
++                                      : nullptr;
++    const std::string v = cl ? cl->GetSwitchValueASCII("lds-viewport-px") : std::string();
++    const size_t x = v.find('x');
++    int w = 0, h = 0;
++    if (x == std::string::npos || !base::StringToInt(v.substr(0, x), &w) ||
++        !base::StringToInt(v.substr(x + 1), &h) || w <= 0 || h <= 0 || w > 16384 ||
++        h > 16384) {
++      return gfx::Size();
++    }
++    return gfx::Size(w, h);
++  }();
++  const gfx::Size want = LdsMobileWindowRect().size();
++  if (px.IsEmpty() || want.IsEmpty()) {
++    return gfx::Size();
++  }
++  if (dips == want) {
++    return px;
++  }
++  return dips == gfx::Size(want.height(), want.width()) ? gfx::Size(px.height(), px.width())
++                                                        : gfx::Size();
++}
++
+ }  // namespace
+ 
+ // WebFrameWidget ------------------------------------------------------------
+@@ -5473,7 +5503,15 @@
+ 
+   UpdateScreenInfo(screen_infos);
+   widget_base_->SetVisibleViewportSize(visible_viewport_size);
+-  Resize(widget_base_->DIPsToCeiledBlinkSpace(widget_size_in_dips));
++  // Local Device Studio (patch 0130): the device's pixels for the profile's viewport, the
++  // keyboard's part (below) by the same difference.
++  const gfx::Size ceiled = widget_base_->DIPsToCeiledBlinkSpace(widget_size_in_dips);
++  const gfx::Size lds_px = ForMainFrame() ? LdsViewportPixels(widget_size_in_dips) : gfx::Size();
++  const gfx::Vector2d lds_more = lds_px.IsEmpty()
++                                     ? gfx::Vector2d()
++                                     : gfx::Vector2d(lds_px.width() - ceiled.width(),
++                                                     lds_px.height() - ceiled.height());
++  Resize(lds_px.IsEmpty() ? ceiled : lds_px);
+   // Local Device Studio (patch 0041): with --lds-mobile the emulator passes the part of the
+   // widget a phone's on-screen keyboard leaves visible (same width, in DIPs): the visual viewport
+   // (visualViewport.height) is that part, the layout viewport keeps the widget's size. The path
+@@ -5481,9 +5519,10 @@
+   if (ForMainFrame() && !LdsMobileWindowRect().IsEmpty() &&
+       visible_viewport_size.width() == widget_size_in_dips.width() &&
+       visible_viewport_size.height() <= widget_size_in_dips.height()) {
+-    View()->ResizeWithBrowserControls(
+-        View()->Size(), widget_base_->DIPsToCeiledBlinkSpace(visible_viewport_size),
+-        View()->GetBrowserControls().Params());
++    gfx::Size visible = widget_base_->DIPsToCeiledBlinkSpace(visible_viewport_size);
++    visible.Enlarge(lds_more.x(), lds_more.y());
++    View()->ResizeWithBrowserControls(View()->Size(), visible,
++                                      View()->GetBrowserControls().Params());
+   }
+ }
+ 

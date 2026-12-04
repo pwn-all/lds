@@ -1,0 +1,727 @@
+LDS-Features: font_platform system_fonts
+--- a/content/app/lds_switches_p.inc
++++ b/content/app/lds_switches_p.inc
+@@ -24,14 +24,45 @@
+   return SkOpts::LdsLibmSupported(v) ? nullptr : "needs a CPU with FMA";
+ }
+ 
++// patch 0033 (font_platform): the text rendering and metric rules of a device's OS
++inline const char* FontPlatform(std::string_view v) {
++  return v == "android" || v == "mac" || v == "win" ? nullptr : "not android, mac or win";
++}
++
+ inline constexpr SwitchRow kSwitchesP[] = {
+     {},  // no switch (an array may not be empty); rows below
+     // patch 0030 (widevine_switch): Google's Widevine CDM, its component and its hint file
+     {.name = "lds-widevine", .problem = NoValue},
++    // patch 0033 (system_fonts): font: caption, icon, menu, message-box, small-caption, status-bar
++    // as the device's OS gives them: keyword:family:px, comma-separated, each keyword once (a
++    // family of 1..64 bytes without a comma, colon or control character; 1..96 px)
++    {.name = "lds-system-fonts",
++     .problem = [](std::string_view v) -> const char* {
++       static constexpr std::string_view kKeywords[] = {
++           "caption", "icon", "menu", "message-box", "small-caption", "status-bar"};
++       std::vector<std::string_view> seen;
++       for (std::string_view item :
++            base::SplitStringPiece(v, ",", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL)) {
++         const std::vector<std::string_view> f =
++             base::SplitStringPiece(item, ":", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL);
++         double px = 0;
++         if (f.size() != 3 || !std::ranges::contains(kKeywords, f[0]) ||
++             std::ranges::contains(seen, f[0]) || f[1].empty() || f[1].size() > 64 ||
++             std::ranges::any_of(f[1], [](char c) { return static_cast<unsigned char>(c) < 0x20; }) ||
++             !base::StringToDouble(f[2], &px) || !(px >= 1 && px <= 96)) {
++           return "not keyword:family:px of caption, icon, menu, message-box, small-caption, "
++                  "status-bar (each once, 1..96 px)";
++         }
++         seen.push_back(f[0]);
++       }
++       return nullptr;
++     }},
+     // patch 0031 (raster_arch): Skia's CPU raster as on an arm64 device, or a fixed x86-64 level
+     {.name = "lds-raster-arch", .problem = RasterArch},
+     // patch 0032 (libm_bionic): the process's sin, cos and sincos as Android's bionic
+     {.name = "lds-libm", .problem = Libm},
++    // patch 0033 (font_platform): text as Chrome on Android, macOS or Windows renders and measures it
++    {.name = "lds-font-platform", .problem = FontPlatform},
+ };
+ 
+ }  // namespace content::lds
+--- a/skia/ext/legacy_display_globals.cc
++++ b/skia/ext/legacy_display_globals.cc
+@@ -30,6 +30,21 @@
+ void GetContrastAndGammaValuesFromCommandLine(float& out_contrast,
+                                               float& out_gamma) {
+   base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
++  // LDS patch 0033 (--lds-font-platform): the text contrast and gamma skia/BUILD.gn builds Chrome
++  // with on the device's OS (Android 0 and 1.4, macOS 0 and sRGB, Windows 1 and sRGB; gamma 0 is
++  // sRGB), in every process that draws text; --text-contrast and --text-gamma still win.
++  const std::string lds_platform =
++      command_line->GetSwitchValueASCII("lds-font-platform");
++  if (lds_platform == "android") {
++    out_contrast = 0.0f;
++    out_gamma = 1.4f;
++  } else if (lds_platform == "mac") {
++    out_contrast = 0.0f;
++    out_gamma = 0.0f;
++  } else if (lds_platform == "win") {
++    out_contrast = 1.0f;
++    out_gamma = 0.0f;
++  }
+   std::string contrast_string =
+       command_line->GetSwitchValueASCII(switches::kTextContrast);
+   double contrast_double;
+--- a/third_party/blink/renderer/platform/fonts/font_metrics.cc
++++ b/third_party/blink/renderer/platform/fonts/font_metrics.cc
+@@ -32,7 +32,9 @@
+ #include "base/compiler_specific.h"
+ #include "base/containers/span.h"
+ #include "build/build_config.h"
++#include "third_party/blink/renderer/platform/font_family_names.h"
+ #include "third_party/blink/renderer/platform/fonts/font_platform_data.h"
++#include "third_party/blink/renderer/platform/fonts/lds_font_platform.h"
+ #include "third_party/blink/renderer/platform/fonts/vdmx_parser.h"
+ #include "third_party/blink/renderer/platform/wtf/math_extras.h"
+ #include "third_party/skia/include/core/SkFont.h"
+@@ -126,9 +128,12 @@
+     // the descent part of the glyph may be truncated when displayed in a
+     // 'overflow: hidden' container.  To avoid that, borrow 1 unit from the
+     // ascent when possible.
++    // Not under LDS patch 0033's macOS or Windows rules, which do not borrow.
++    const LdsFontPlatform lds = GetLdsFontPlatform();
+     if (descent < metrics.fDescent &&
+         platform_data.GetFontRenderStyle().use_subpixel_positioning &&
+-        ascent >= 1) {
++        ascent >= 1 && lds != LdsFontPlatform::kMac &&
++        lds != LdsFontPlatform::kWin) {
+       ++descent;
+       --ascent;
+     }
+@@ -148,6 +153,16 @@
+       family_name == font_family_names::kHelvetica ||
+       family_name == font_family_names::kCourier)
+     ascent += floorf(((ascent + descent) * 0.15f) + 0.5f);
++#else
++  // LDS patch 0033 (--lds-font-platform=mac): the ascent rule of Chrome on macOS
++  if (GetLdsFontPlatform() == LdsFontPlatform::kMac) {
++    String family_name = platform_data.FontFamilyName();
++    if (family_name == font_family_names::kTimes ||
++        family_name == font_family_names::kHelvetica ||
++        family_name == font_family_names::kCourier) {
++      ascent += floorf(((ascent + descent) * 0.15f) + 0.5f);
++    }
++  }
+ #endif
+ }
+ 
+--- /dev/null
++++ b/third_party/blink/renderer/platform/fonts/lds_font_platform.h
+@@ -0,0 +1,73 @@
++// Local Device Studio (see native/chromium in LDS), patch 0033: --lds-font-platform names the OS
++// whose font metric rules Blink applies instead of the Linux build's own (Android shares them):
++// macOS's and Windows' ascent, descent, x-height and character widths (font_metrics.cc,
++// simple_font_data.cc). The startup check (content/app/lds_switches_p.inc) refused other values.
++// --lds-system-fonts (feature system_fonts) gives the CSS system font keywords (font: menu ...)
++// the device OS's family and size (core/layout/layout_theme_font_provider.cc).
++
++#ifndef THIRD_PARTY_BLINK_RENDERER_PLATFORM_FONTS_LDS_FONT_PLATFORM_H_
++#define THIRD_PARTY_BLINK_RENDERER_PLATFORM_FONTS_LDS_FONT_PLATFORM_H_
++
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "base/command_line.h"
++#include "base/no_destructor.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_split.h"
++
++namespace blink {
++
++enum class LdsFontPlatform { kOwn, kAndroid, kMac, kWin };
++
++inline LdsFontPlatform GetLdsFontPlatform() {
++  static const LdsFontPlatform platform = [] {
++    const std::string v =
++        base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
++            "lds-font-platform");
++    return v == "android" ? LdsFontPlatform::kAndroid
++           : v == "mac"   ? LdsFontPlatform::kMac
++           : v == "win"   ? LdsFontPlatform::kWin
++                          : LdsFontPlatform::kOwn;
++  }();
++  return platform;
++}
++
++struct LdsSystemFontEntry {
++  std::string keyword;
++  std::string family;
++  float px;
++};
++
++// --lds-system-fonts=keyword:family:px,... (the startup check refused a malformed value): the
++// family and size in CSS px the device's OS gives a CSS system font keyword; false when unset.
++inline bool LdsSystemFont(std::string_view keyword, std::string* family, float* px) {
++  static const base::NoDestructor<std::vector<LdsSystemFontEntry>> fonts([] {
++    std::vector<LdsSystemFontEntry> out;
++    const std::string v =
++        base::CommandLine::ForCurrentProcess()->GetSwitchValueUTF8("lds-system-fonts");
++    for (std::string_view item :
++         base::SplitStringPiece(v, ",", base::KEEP_WHITESPACE, base::SPLIT_WANT_NONEMPTY)) {
++      const std::vector<std::string_view> f =
++          base::SplitStringPiece(item, ":", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL);
++      double size = 0;
++      if (f.size() == 3 && base::StringToDouble(f[2], &size)) {
++        out.push_back({std::string(f[0]), std::string(f[1]), static_cast<float>(size)});
++      }
++    }
++    return out;
++  }());
++  for (const LdsSystemFontEntry& e : *fonts) {
++    if (e.keyword == keyword) {
++      *family = e.family;
++      *px = e.px;
++      return true;
++    }
++  }
++  return false;
++}
++
++}  // namespace blink
++
++#endif  // THIRD_PARTY_BLINK_RENDERER_PLATFORM_FONTS_LDS_FONT_PLATFORM_H_
+--- a/third_party/blink/renderer/platform/fonts/simple_font_data.cc
++++ b/third_party/blink/renderer/platform/fonts/simple_font_data.cc
+@@ -42,6 +42,7 @@
+ #include "skia/ext/font_utils.h"
+ #include "third_party/blink/renderer/platform/font_family_names.h"
+ #include "third_party/blink/renderer/platform/fonts/font_description.h"
++#include "third_party/blink/renderer/platform/fonts/lds_font_platform.h"
+ #include "third_party/blink/renderer/platform/fonts/opentype/open_type_baseline_metrics.h"
+ #include "third_party/blink/renderer/platform/fonts/opentype/open_type_vertical_data.h"
+ #include "third_party/blink/renderer/platform/fonts/shaping/harfbuzz_face.h"
+@@ -126,6 +127,9 @@
+   SkFontMetrics metrics;
+ 
+   font_.getMetrics(&metrics);
++#if !BUILDFLAG(IS_APPLE)
++  const LdsFontPlatform lds = GetLdsFontPlatform();
++#endif
+ 
+   float ascent;
+   float descent;
+@@ -159,6 +163,14 @@
+       // SkGlyph bounds, y down, based on rendering at (0,0).
+       x_height = -glyph_bounds.y();
+     }
++#else
++    // LDS patch 0033 (--lds-font-platform=mac): the x-height Chrome on macOS measures
++    if (lds == LdsFontPlatform::kMac) {
++      const Glyph x_glyph = GlyphForCharacter('x');
++      if (x_glyph) {
++        x_height = -gfx::RectF(BoundsForGlyph(x_glyph)).y();
++      }
++    }
+ #endif
+     font_metrics_.SetXHeight(x_height);
+   } else {
+@@ -198,11 +210,20 @@
+   // Better would be to rely on either fMaxCharWidth or fAveCharWidth.
+   // skbug.com/3087
+   max_char_width_ = SkScalarRoundToInt(metrics.fXMax - metrics.fXMin);
++  // LDS patch 0033 (--lds-font-platform): the rules of Chrome on Windows and macOS, above
++  if (lds == LdsFontPlatform::kWin) {
++    max_char_width_ = SkScalarRoundToInt(metrics.fMaxCharWidth);
++    if (max_char_width_ < 1) {
++      max_char_width_ = ascent * 2;
++    }
++  } else if (lds == LdsFontPlatform::kMac) {
++    max_char_width_ = std::max(avg_char_width_, font_metrics_.FloatAscent());
++  }
+ 
+ #endif
+ 
+ #if !BUILDFLAG(IS_APPLE)
+-  if (metrics.fAvgCharWidth) {
++  if (metrics.fAvgCharWidth && lds != LdsFontPlatform::kMac) {
+     avg_char_width_ = metrics.fAvgCharWidth;
+   } else {
+ #endif
+--- a/ui/gfx/font_render_params_linux.cc
++++ b/ui/gfx/font_render_params_linux.cc
+@@ -9,6 +9,7 @@
+ #include <stdint.h>
+ 
+ #include <memory>
++#include <optional>
+ 
+ #include "base/command_line.h"
+ #include "base/containers/hashing_lru_cache.h"
+@@ -123,6 +124,36 @@
+       base::JoinString(query.families, ",").c_str(), query.device_scale_factor);
+ }
+ 
++// LDS patch 0033 (--lds-font-platform): the parameters Chrome renders text with on the device's
++// OS, for every font, size and scale, whatever this host's fontconfig or desktop says. Android:
++// font_render_params_skia.cc's LoadDefaults(); macOS and Windows: CoreText and DirectWrite outlines,
++// unhinted at fractional positions (linear advances), ClearType's RGB subpixels on Windows.
++std::optional<FontRenderParams> LdsPlatformParams() {
++  const std::string platform =
++      base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
++          "lds-font-platform");
++  if (platform.empty()) {
++    return std::nullopt;
++  }
++  FontRenderParams params;
++  params.antialiasing = true;
++  params.subpixel_positioning = true;
++  params.subpixel_rendering = FontRenderParams::SUBPIXEL_RENDERING_NONE;
++  if (platform == "android") {
++    params.autohinter = true;
++    params.use_bitmaps = true;
++    params.hinting = FontRenderParams::HINTING_SLIGHT;
++  } else {
++    params.autohinter = false;
++    params.use_bitmaps = false;
++    params.hinting = FontRenderParams::HINTING_NONE;
++    if (platform == "win") {
++      params.subpixel_rendering = FontRenderParams::SUBPIXEL_RENDERING_RGB;
++    }
++  }
++  return params;
++}
++
+ }  // namespace
+ 
+ bool QueryFontconfig(const FontRenderParamsQuery& query,
+@@ -235,6 +266,17 @@
+   if (family_out)
+     family_out->clear();
+ 
++  if (std::optional<FontRenderParams> lds = LdsPlatformParams()) {
++    QueryFontconfig(actual_query, nullptr, family_out);  // only the family
++    if (family_out && family_out->empty() && !actual_query.families.empty()) {
++      *family_out = actual_query.families[0];
++    }
++    base::AutoLock lock(synchronized_cache.lock);
++    synchronized_cache.cache.Put(
++        query_key, QueryResult(*lds, family_out ? *family_out : std::string()));
++    return *lds;
++  }
++
+   // Start with the delegate's settings, but let Fontconfig have the final say.
+   FontRenderParams params;
+ #if BUILDFLAG(IS_LINUX)
+--- a/third_party/blink/renderer/core/layout/layout_theme_font_provider.cc
++++ b/third_party/blink/renderer/core/layout/layout_theme_font_provider.cc
+@@ -25,9 +25,14 @@
+ 
+ #include "third_party/blink/renderer/core/layout/layout_theme_font_provider.h"
+ 
++#include <array>
++#include <string>
++
++#include "base/no_destructor.h"
+ #include "third_party/blink/renderer/core/css/font_size_functions.h"
+ #include "third_party/blink/renderer/core/dom/document.h"
+ #include "third_party/blink/renderer/core/frame/settings.h"
++#include "third_party/blink/renderer/platform/fonts/lds_font_platform.h"  // Local Device Studio
+ #include "third_party/blink/renderer/platform/wtf/std_lib_extras.h"
+ #include "third_party/blink/renderer/platform/wtf/text/wtf_string.h"
+ 
+@@ -62,4 +67,62 @@
+   return FontSizeFunctions::FontSizeForKeyword(document, keyword, is_monospace);
+ }
+ 
++// Local Device Studio (patch 0033): --lds-system-fonts' name of a CSS system font keyword.
++static const char* LdsSystemFontKeyword(CSSValueID system_font_id) {
++  switch (system_font_id) {
++    case CSSValueID::kCaption:
++      return "caption";
++    case CSSValueID::kIcon:
++      return "icon";
++    case CSSValueID::kMenu:
++      return "menu";
++    case CSSValueID::kMessageBox:
++      return "message-box";
++    case CSSValueID::kSmallCaption:
++      return "small-caption";
++    case CSSValueID::kStatusBar:
++      return "status-bar";
++    default:
++      return nullptr;
++  }
++}
++
++// static
++const AtomicString* LayoutThemeFontProvider::LdsSystemFontFamily(
++    CSSValueID system_font_id) {
++  static constexpr CSSValueID kIds[] = {
++      CSSValueID::kCaption,      CSSValueID::kIcon,      CSSValueID::kMenu,
++      CSSValueID::kMessageBox,   CSSValueID::kSmallCaption, CSSValueID::kStatusBar};
++  // one AtomicString per keyword, made once (as DefaultGUIFont's)
++  static const base::NoDestructor<std::array<std::optional<AtomicString>, 6>> families([] {
++    std::array<std::optional<AtomicString>, 6> out;
++    for (size_t i = 0; i < out.size(); ++i) {
++      std::string family;
++      float px = 0;
++      if (LdsSystemFont(LdsSystemFontKeyword(kIds[i]), &family, &px)) {
++        out[i] = AtomicString::FromUtf8(family);
++      }
++    }
++    return out;
++  }());
++  for (size_t i = 0; i < std::size(kIds); ++i) {
++    if (kIds[i] == system_font_id && (*families)[i]) {
++      return &*(*families)[i];
++    }
++  }
++  return nullptr;
++}
++
++// static
++std::optional<float> LayoutThemeFontProvider::LdsSystemFontSize(
++    CSSValueID system_font_id) {
++  const char* keyword = LdsSystemFontKeyword(system_font_id);
++  std::string family;
++  float px = 0;
++  if (!keyword || !LdsSystemFont(keyword, &family, &px)) {
++    return std::nullopt;
++  }
++  return px;
++}
++
+ }  // namespace blink
+--- a/third_party/blink/renderer/core/layout/layout_theme_font_provider.h
++++ b/third_party/blink/renderer/core/layout/layout_theme_font_provider.h
+@@ -26,6 +26,8 @@
+ #ifndef THIRD_PARTY_BLINK_RENDERER_CORE_LAYOUT_LAYOUT_THEME_FONT_PROVIDER_H_
+ #define THIRD_PARTY_BLINK_RENDERER_CORE_LAYOUT_LAYOUT_THEME_FONT_PROVIDER_H_
+ 
++#include <optional>
++
+ #include "third_party/blink/renderer/core/core_export.h"
+ #include "third_party/blink/renderer/core/css_value_keywords.h"
+ #include "third_party/blink/renderer/platform/fonts/font_selection_types.h"
+@@ -47,6 +49,10 @@
+  protected:
+   static const AtomicString& DefaultGUIFont();
+   static float DefaultFontSize(const Document*);
++  // Local Device Studio (patch 0033, --lds-system-fonts): the family and size in CSS px the
++  // device's OS gives a CSS system font keyword (font: menu ...); nullptr / nullopt without one.
++  static const AtomicString* LdsSystemFontFamily(CSSValueID system_font_id);
++  static std::optional<float> LdsSystemFontSize(CSSValueID system_font_id);
+ };
+ 
+ }  // namespace blink
+--- a/third_party/blink/renderer/core/layout/layout_theme_font_provider_default.cc
++++ b/third_party/blink/renderer/core/layout/layout_theme_font_provider_default.cc
+@@ -36,12 +36,20 @@
+ // static
+ const AtomicString& LayoutThemeFontProvider::SystemFontFamily(
+     CSSValueID system_font_id) {
++  // Local Device Studio (patch 0033): the device OS's (--lds-system-fonts)
++  if (const AtomicString* lds = LdsSystemFontFamily(system_font_id)) {
++    return *lds;
++  }
+   return DefaultGUIFont();
+ }
+ 
+ // static
+ float LayoutThemeFontProvider::SystemFontSize(CSSValueID system_font_id,
+                                               const Document* document) {
++  // Local Device Studio (patch 0033): the device OS's (--lds-system-fonts)
++  if (const std::optional<float> lds = LdsSystemFontSize(system_font_id)) {
++    return *lds;
++  }
+   switch (system_font_id) {
+     case CSSValueID::kWebkitMiniControl:
+     case CSSValueID::kWebkitSmallControl:
+--- a/third_party/blink/renderer/platform/fonts/shaping/harfbuzz_face.cc
++++ b/third_party/blink/renderer/platform/fonts/shaping/harfbuzz_face.cc
+@@ -36,6 +36,8 @@
+ #include <hb-ot.h>
+ // clang-format on
+ 
++#include <algorithm>  // Local Device Studio
++#include <cmath>      // Local Device Studio
+ #include <memory>
+ 
+ #include "base/containers/span.h"
+@@ -45,6 +47,7 @@
+ #include "third_party/blink/renderer/platform/fonts/font_cache.h"
+ #include "third_party/blink/renderer/platform/fonts/font_global_context.h"
+ #include "third_party/blink/renderer/platform/fonts/font_platform_data.h"
++#include "third_party/blink/renderer/platform/fonts/lds_font_platform.h"  // Local Device Studio
+ #include "third_party/blink/renderer/platform/fonts/opentype/color_table_lookup.h"
+ #include "third_party/blink/renderer/platform/fonts/shaping/harfbuzz_face_from_typeface.h"
+ #include "third_party/blink/renderer/platform/fonts/shaping/harfbuzz_font_cache.h"
+@@ -303,6 +306,26 @@
+   return done;
+ }
+ 
++// Local Device Studio (patch 0033, --lds-font-platform=mac): CoreText's advance of an
++// Apple Color Emoji glyph one em wide, which CoreText widens below 24 px, in whole pixels:
++// round(max(size, min(1.25 size, size / 2 + 12))), 20 px at 16, 22 at 20, the em from 24 on
++// (Chrome 158 on macOS 27.2 and a MacBook Air's Chrome 157, 0.5 to 100 px). FreeType gives the
++// em, so a page measured an emoji 4 px narrower at 16 px than the device does. Other glyphs
++// (variation selectors, joiners: no em) keep theirs.
++static hb_position_t LdsMacEmojiAdvance(const HarfBuzzFontData& data,
++                                        hb_position_t advance) {
++  if (GetLdsFontPlatform() != LdsFontPlatform::kMac ||
++      !LdsIsAppleColorEmoji(data.font_.getTypeface())) {
++    return advance;
++  }
++  const float size = data.font_.getSize();
++  if (std::abs(static_cast<float>(advance) / (1 << 16) - size) > size / 64) {
++    return advance;
++  }
++  return SkiaScalarToHarfBuzzPosition(
++      std::floor(std::max(size, std::min(1.25f * size, size / 2 + 12)) + 0.5f));
++}
++
+ static hb_position_t HarfBuzzGetGlyphHorizontalAdvance(hb_font_t* hb_font,
+                                                        void* font_data,
+                                                        hb_codepoint_t glyph,
+@@ -313,7 +336,7 @@
+   SkFontGetGlyphWidthForHarfBuzz(hb_font_data->EnsureStrikeRef(),
+                                  hb_font_data->font_.isSubpixel(), glyph,
+                                  &advance);
+-  return advance;
++  return LdsMacEmojiAdvance(*hb_font_data, advance);  // Local Device Studio
+ }
+ 
+ static void HarfBuzzGetGlyphHorizontalAdvances(
+@@ -332,6 +355,16 @@
+   SkFontGetGlyphWidthForHarfBuzz(
+       hb_font_data->EnsureStrikeRef(), hb_font_data->font_.isSubpixel(), count,
+       first_glyph, glyph_stride / 4, first_advance, advance_stride / 4);
++  // Local Device Studio (patch 0033): CoreText's Apple Color Emoji advances, above
++  if (GetLdsFontPlatform() == LdsFontPlatform::kMac) {
++    for (unsigned i = 0; i < count; ++i) {
++      UNSAFE_BUFFERS({
++        hb_position_t* advance = reinterpret_cast<hb_position_t*>(
++            reinterpret_cast<char*>(first_advance) + i * advance_stride);
++        *advance = LdsMacEmojiAdvance(*hb_font_data, *advance);
++      });
++    }
++  }
+ }
+ 
+ static hb_bool_t HarfBuzzGetGlyphVerticalOrigin(hb_font_t* hb_font,
+@@ -480,6 +513,27 @@
+   return harfbuzz_font_data_->font_.isSubpixel();
+ }
+ 
++// Local Device Studio (patch 0033, --lds-font-platform=mac): HarfBuzz's own advances (the
++// parent hb-ot font's) where Chrome on macOS takes them (a font with 'trak' and no 'sbix', IS_APPLE
++// below) and where they are CoreText's (a font without 'fvar': its design advances, which
++// FreeType's 16.16 scale misses by up to 2/65536 px at 16 px, a 1000-unit font's em 16.00003 px).
++[[maybe_unused]] static bool LdsMacHarfBuzzAdvances(SkTypeface* typeface) {
++  if (GetLdsFontPlatform() != LdsFontPlatform::kMac || !typeface) {
++    return false;
++  }
++  bool has_trak = false;
++  bool has_sbix = false;
++  bool has_fvar = false;
++  Vector<SkFontTableTag> tags(typeface->countTables());
++  typeface->readTableTags(tags);
++  for (SkFontTableTag tag : tags) {
++    has_trak |= tag == SkSetFourByteTag('t', 'r', 'a', 'k');
++    has_sbix |= tag == SkSetFourByteTag('s', 'b', 'i', 'x');
++    has_fvar |= tag == SkSetFourByteTag('f', 'v', 'a', 'r');
++  }
++  return !has_sbix && (has_trak || !has_fvar);
++}
++
+ // `HarfBuzzSkiaFontFuncs` is shared hb_font_funcs_t`s among threads for
+ // calculating horizontal advances functions.
+ class HarfBuzzSkiaFontFuncs final {
+@@ -523,10 +577,12 @@
+ #else
+   ~HarfBuzzSkiaFontFuncs() {
+     hb_font_funcs_destroy(hb_font_funcs_skia_advances_);
++    hb_font_funcs_destroy(lds_hb_font_funcs_harfbuzz_advances_);
+   }
+ 
+-  hb_font_funcs_t* GetFunctions(SkTypeface*) {
+-    return hb_font_funcs_skia_advances_;
++  hb_font_funcs_t* GetFunctions(SkTypeface* typeface) {
++    return LdsMacHarfBuzzAdvances(typeface) ? lds_hb_font_funcs_harfbuzz_advances_
++                                            : hb_font_funcs_skia_advances_;
+   }
+ #endif
+ 
+@@ -541,6 +597,8 @@
+     kSkiaHorizontalAdvances,
+ #if BUILDFLAG(IS_APPLE)
+     kHarfBuzzHorizontalAdvances,
++#else
++    kLdsHarfBuzzHorizontalAdvances,  // Local Device Studio (patch 0033)
+ #endif
+   };
+ 
+@@ -584,6 +642,12 @@
+                 UnprotectedInReleaseForPerformance | DanglingUntriaged>
+       hb_font_funcs_harfbuzz_advances_ =
+           CreateFontFunctions(kHarfBuzzHorizontalAdvances);
++#else
++  // Local Device Studio (patch 0033): no advance functions, so the parent hb-ot font's
++  const raw_ptr<hb_font_funcs_t,
++                UnprotectedInReleaseForPerformance | DanglingUntriaged>
++      lds_hb_font_funcs_harfbuzz_advances_ =
++          CreateFontFunctions(kLdsHarfBuzzHorizontalAdvances);
+ #endif
+ };
+ 
+--- a/third_party/blink/renderer/platform/fonts/skia/skia_text_metrics.cc
++++ b/third_party/blink/renderer/platform/fonts/skia/skia_text_metrics.cc
+@@ -12,8 +12,92 @@
+ #include "third_party/skia/include/core/SkPath.h"
+ #include "third_party/skia/include/core/SkStrikeRef.h"
+ 
++#include <algorithm>  // Local Device Studio
++#include "third_party/blink/renderer/platform/fonts/lds_font_platform.h"  // Local Device Studio
++#include "third_party/skia/include/core/SkString.h"                    // Local Device Studio
++#include "third_party/skia/include/core/SkTypeface.h"                  // Local Device Studio
++
+ namespace blink {
+ 
++bool LdsIsAppleColorEmoji(const SkTypeface* typeface) {
++  constinit thread_local SkTypefaceID last_id = 0;
++  constinit thread_local bool last_emoji = false;
++  if (!typeface) {
++    return false;
++  }
++  if (typeface->uniqueID() != last_id) {
++    SkString family;
++    typeface->getFamilyName(&family);
++    last_id = typeface->uniqueID();
++    last_emoji = family.equals("Apple Color Emoji");
++  }
++  return last_emoji;
++}
++
++// Local Device Studio (patch 0033, --lds-font-platform=mac): an Apple Color Emoji glyph's
++// box as Skia's CoreText scaler gives it (SkScalerContext_Mac::generateMetrics: CoreText's
++// CTFontGetBoundingRectsForGlyphs rounded out, then outset by a pixel; Skia asks CoreText for no
++// path of a color font). CoreText lowers the glyph's box (an image's em square, an outline's box)
++// by 1/8 em and below 24 px scales it by W / s about its left edge and the lowered em square's
++// middle, W = max(s, min(1.25 s, s / 2 + 12)) (CoreText's unrounded advance); from 24 px on the box
++// is (s + 0.0001) / s as large. CoreText on macOS 27.2, 1 to 160 px, images and outlines alike.
++static SkRect LdsMacEmojiBounds(const SkFont& font, Glyph glyph) {
++  constexpr float kEm = 200;  // below Skia's 256 px, where its strikes give paths, not boxes
++  SkFont em(font);
++  em.setSize(kEm);
++  SkRect e = em.getBounds(glyph, nullptr);
++  if (e.isEmpty() || !(font.getSize() > 0)) {
++    return SkRect::MakeEmpty();
++  }
++  if (e != SkRect::MakeLTRB(0, -kEm, kEm, 0)) {  // not an image (each is an em square): an outline
++    if (const auto path = em.getPath(glyph)) {
++      e = path->getBounds();
++    }
++  }
++  const double s = font.getSize();
++  const double x0 = e.left() / kEm, y0 = -e.bottom() / kEm;  // CoreText's y up
++  const double w0 = e.width() / kEm, h0 = e.height() / kEm;
++  const double wide = std::max(s, std::min(1.25 * s, s / 2 + 12));
++  double x, y, w, h;
++  if (wide > s) {
++    const double k = wide / s;
++    x = k * x0 * s;
++    y = 3 * s / 8 + k * ((y0 - 0.125) * s - 3 * s / 8);
++    w = k * w0 * s;
++    h = k * h0 * s;
++  } else {
++    const double t = s + 0.0001;
++    x = x0 * t;
++    y = y0 * t - s / 8;
++    w = w0 * t;
++    h = h0 * t;
++  }
++  const float fx = x, fy = y, fw = w, fh = h;
++  SkIRect box = SkRect::MakeXYWH(fx, -fy - fh, fw, fh).roundOut();
++  box.outset(1, 1);
++  return SkRect::Make(box);
++}
++
++// Local Device Studio (patch 0033, --lds-font-platform=mac): a glyph's bounds as Blink on
++// macOS takes them (IS_APPLE below): its outline's (fractional; FreeType's boxes are whole pixels),
++// an Apple Color Emoji glyph's CoreText box; false with another platform's rules.
++static bool LdsMacGlyphBounds(const SkFont& font, Glyph glyph, SkRect* bounds) {
++  if (GetLdsFontPlatform() != LdsFontPlatform::kMac) {
++    return false;
++  }
++  if (LdsIsAppleColorEmoji(font.getTypeface())) {
++    *bounds = LdsMacEmojiBounds(font, glyph);
++  } else if (const auto path = font.getPath(glyph)) {
++    *bounds = path->getBounds();
++  } else {
++    *bounds = font.getBounds(glyph, nullptr);
++  }
++  if (!font.isSubpixel()) {
++    bounds->set(bounds->roundOut());
++  }
++  return true;
++}
++
+ void SkFontGetGlyphWidthForHarfBuzz(const SkStrikeRef& strike_ref,
+                                     bool subpixel,
+                                     hb_codepoint_t codepoint,
+@@ -120,7 +204,9 @@
+     sk_bounds = font.getBounds(glyph, nullptr);
+   }
+ #else
+-  sk_bounds = font.getBounds(glyph, nullptr);
++  if (!LdsMacGlyphBounds(font, glyph, &sk_bounds)) {  // Local Device Studio
++    sk_bounds = font.getBounds(glyph, nullptr);
++  }
+ #endif
+   if (!font.isSubpixel()) {
+     // Use roundOut() rather than round() to avoid rendering glyphs
+@@ -163,6 +249,9 @@
+   // on Mac, https://bugs.chromium.org/p/skia/issues/detail?id=5328
+   GetPathBoundsForGlyph(font, glyph, bounds);
+ #else
++  if (LdsMacGlyphBounds(font, glyph, bounds)) {  // Local Device Studio
++    return;
++  }
+   *bounds = font.getBounds(glyph, nullptr);
+ 
+   if (!font.isSubpixel()) {
+@@ -200,6 +289,12 @@
+     SkFontGetBoundsForGlyph(font, glyphs[i], &bounds[i]);
+   }
+ #else
++  if (GetLdsFontPlatform() == LdsFontPlatform::kMac) {  // Local Device Studio: as IS_APPLE's
++    for (wtf_size_t i = 0; i < glyphs.size(); ++i) {
++      SkFontGetBoundsForGlyph(font, glyphs[i], &bounds[i]);
++    }
++    return;
++  }
+   static_assert(sizeof(Glyph) == 2, "Skia expects 2 bytes glyph id.");
+   font.getBounds(glyphs, {bounds.data(), glyphs.size()}, nullptr);
+ 
+--- a/third_party/blink/renderer/platform/fonts/skia/skia_text_metrics.h
++++ b/third_party/blink/renderer/platform/fonts/skia/skia_text_metrics.h
+@@ -17,6 +17,7 @@
+ 
+ class SkFont;
+ class SkStrikeRef;
++class SkTypeface;
+ 
+ namespace blink {
+ 
+@@ -58,6 +59,11 @@
+                               base::span<SkRect>);
+ float SkFontGetWidthForGlyph(const SkFont&, Glyph);
+ 
++// Local Device Studio (patch 0033, --lds-font-platform=mac): whether the typeface is Apple
++// Color Emoji, whose glyphs CoreText measures by rules of its own (the advances of
++// shaping/harfbuzz_face.cc, the bounds here); kept for the last typeface asked about on a thread.
++bool LdsIsAppleColorEmoji(const SkTypeface*);
++
+ ALWAYS_INLINE hb_position_t SkiaScalarToHarfBuzzPosition(SkScalar value) {
+   // We treat HarfBuzz hb_position_t as 16.16 fixed-point.
+   constexpr int kHbPosition1 = 1 << 16;

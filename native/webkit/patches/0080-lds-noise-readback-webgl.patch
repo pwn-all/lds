@@ -1,0 +1,71 @@
+Subject: [PATCH] LDS: noise readback webgl
+
+LDS-Features: noise_readback_webgl
+--- a/Source/WebCore/platform/graphics/LDSNoise.h
++++ b/Source/WebCore/platform/graphics/LDSNoise.h
+@@ -791,6 +791,17 @@
+ 
+ #undef LDS_INLINE
+ 
++inline bool ldsNoiseReadback();
++
++// Patch 0080 (noise_readback_webgl, as LDS Chromium patch 0101): the pixel rule of a canvas of `kind` (WebGL or
++// Canvas2D). With LDS_NOISE_READBACK a WebGL canvas takes the 2D rule too: getImageData() of a 2D canvas it is drawn
++// into reads its pixels with the 2D rule, and its readPixels and exports now read them alike (the rule is idempotent
++// and decides only from the pixels). Without it the WebGL rule, as before; the surface stays the canvas's own.
++inline LDSNoiseRule ldsNoisePixelRule(LDSNoiseRule kind)
++{
++    return kind == LDSNoiseRule::WebGL && !ldsNoiseReadback() ? LDSNoiseRule::WebGL : LDSNoiseRule::Canvas2D;
++}
++
+ // What an export (toDataURL, toBlob, convertToBlob) of `source` encodes in the "profile" mode: an
+ // unaccelerated copy with the pixel rule applied to its premultiplied pixels, which the encoder
+ // then reads as it reads `source` (opaque pixels, the only ones the rule reads or changes, are the
+@@ -809,7 +820,7 @@
+     if (!pixels || !copy)
+         return nullptr;
+     uint8_t* data = pixels->bytes().data();
+-    ldsNoiseRows(rule, data, data, size_t { 4 } * rect.width(), rect.width(), rect.height(), /* bgra */ true, 0, rect.height());
++    ldsNoiseRows(ldsNoisePixelRule(rule), data, data, size_t { 4 } * rect.width(), rect.width(), rect.height(), /* bgra */ true, 0, rect.height()); // 0080
+     copy->putPixelBuffer(*pixels, rect, { }, AlphaPremultiplication::Premultiplied);
+     return copy;
+ }
+@@ -854,7 +865,7 @@
+         return nullptr;
+     uint8_t* data = pixels->bytes().data();
+     const size_t stride = size_t { 4 } * rect.width();
+-    ldsNoiseRows(rule, data, data, stride, rect.width(), rect.height(), /* bgra */ false, 0, rect.height());
++    ldsNoiseRows(ldsNoisePixelRule(rule), data, data, stride, rect.width(), rect.height(), /* bgra */ false, 0, rect.height()); // 0080
+     ldsNoiseTranslucentRows(*key, data, stride, rect.width(), rect.height(), /* bgra */ false, 0, rect.height());
+     return pixels;
+ }
+--- a/Source/WebCore/html/canvas/WebGLRenderingContextBase.cpp
++++ b/Source/WebCore/html/canvas/WebGLRenderingContextBase.cpp
+@@ -3079,12 +3079,13 @@
+         && !getFramebufferBinding(isWebGL2() ? GraphicsContextGL::READ_FRAMEBUFFER : GraphicsContextGL::FRAMEBUFFER) && fromX < toX && fromY < toY
+         && (!isWebGL2() || graphicsContextGL()->getInteger(GraphicsContextGL::READ_BUFFER) != GraphicsContextGL::NONE);
+     const bool shared = pixels.isShared();
++    const LDSNoiseRule rule = ldsNoisePixelRule(LDSNoiseRule::WebGL); // patch 0080
+     if (!noise || (!shared && !x && !y && width == size.width() && height == size.height())) {
+         graphicsContextGL()->readPixels(rect, format, type, data, m_packParameters.alignment, m_packParameters.rowLength, packReverseRowOrder);
+         // shortcut: a read that fails without losing the context (out of memory) gets the rule on the
+         // page's own bytes; check the read's result if that ever matters.
+         if (noise)
+-            ldsNoiseRows(LDSNoiseRule::WebGL, data.data(), data.data(), packSizes->alignedRowBytes, width, height, /* bgra */ false, 0, height);
++            ldsNoiseRows(rule, data.data(), data.data(), packSizes->alignedRowBytes, width, height, /* bgra */ false, 0, height);
+         return;
+     }
+     // Columns fromX..toX - 1 of rows fromY..toY - 1 go to the page, read with 1 more pixel on every
+@@ -3106,10 +3107,10 @@
+         graphicsContextGL()->readPixels({ areaX, areaY, areaWidth, areaHeight }, GraphicsContextGL::RGBA, GraphicsContextGL::UNSIGNED_BYTE, std::span { area.data(), stride * areaHeight }, 4, 0, false);
+         uint8_t* out = inside + static_cast<size_t>(stripY - fromY) * rowBytes;
+         if (!shared)
+-            ldsNoiseRect(LDSNoiseRule::WebGL, area.data(), stride, areaWidth, areaHeight, /* bgra */ false, fromX - areaX, toX - areaX, stripY - areaY, endY - areaY, out, rowBytes);
++            ldsNoiseRect(rule, area.data(), stride, areaWidth, areaHeight, /* bgra */ false, fromX - areaX, toX - areaX, stripY - areaY, endY - areaY, out, rowBytes);
+         else {
+             uint8_t* rows = area.data() + static_cast<size_t>(stripY - areaY) * stride + size_t { 4 } * (fromX - areaX);
+-            ldsNoiseRect(LDSNoiseRule::WebGL, area.data(), stride, areaWidth, areaHeight, /* bgra */ false, fromX - areaX, toX - areaX, stripY - areaY, endY - areaY, rows, stride); // in place
++            ldsNoiseRect(rule, area.data(), stride, areaWidth, areaHeight, /* bgra */ false, fromX - areaX, toX - areaX, stripY - areaY, endY - areaY, rows, stride); // in place
+             for (int row = 0; row < endY - stripY; ++row)
+                 memcpy(out + row * rowBytes, rows + row * stride, run);
+         }

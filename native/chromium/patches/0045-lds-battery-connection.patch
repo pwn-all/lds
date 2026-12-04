@@ -1,0 +1,409 @@
+LDS-Features: battery_status connection
+--- /dev/null
++++ b/content/renderer/lds_connection.h
+@@ -0,0 +1,57 @@
++// Local Device Studio (see native/chromium in LDS), patch 0045 (feature connection):
++// --lds-connection=TYPE,DOWNLINK_MAX, the link navigator.connection reports (type and
++// downlinkMax, which Blink exposes where NetInfoDownlinkMax is on: Android, ChromeOS) in place of
++// this machine's. TYPE is wifi, cellular, ethernet, bluetooth or unknown; DOWNLINK_MAX the link's
++// top speed in Mbit/s (0..1000000) or inf (Chrome on Android on Wi-Fi: the subtype is unknown).
++// effectiveType, rtt and downlink stay the network quality estimator's measurements of the real
++// route. Header-only: the startup check (content/app/lds_switches_c.inc) refuses what
++// LdsParseConnection does not accept.
++
++#ifndef CONTENT_RENDERER_LDS_CONNECTION_H_
++#define CONTENT_RENDERER_LDS_CONNECTION_H_
++
++#include <limits>
++#include <optional>
++#include <string_view>
++#include <vector>
++
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_split.h"
++
++namespace content {
++
++struct LdsConnection {
++  // net::NetworkChangeNotifier::ConnectionType values (render_thread_impl.cc asserts them)
++  static constexpr int kUnknown = 0, kEthernet = 1, kWifi = 2, k4G = 5, kBluetooth = 7;
++  int type = kUnknown;
++  double max_bandwidth_mbps = std::numeric_limits<double>::infinity();
++};
++
++inline std::optional<LdsConnection> LdsParseConnection(std::string_view v) {
++  const std::vector<std::string_view> p =
++      base::SplitStringPiece(v, ",", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL);
++  if (p.size() != 2) {
++    return std::nullopt;
++  }
++  LdsConnection c;
++  if (p[0] == "wifi") {
++    c.type = LdsConnection::kWifi;
++  } else if (p[0] == "cellular") {
++    c.type = LdsConnection::k4G;  // Blink reports every cellular generation as "cellular"
++  } else if (p[0] == "ethernet") {
++    c.type = LdsConnection::kEthernet;
++  } else if (p[0] == "bluetooth") {
++    c.type = LdsConnection::kBluetooth;
++  } else if (p[0] != "unknown") {
++    return std::nullopt;
++  }
++  if (p[1] != "inf" && (!base::StringToDouble(p[1], &c.max_bandwidth_mbps) ||
++                        !(c.max_bandwidth_mbps >= 0 && c.max_bandwidth_mbps <= 1000000))) {
++    return std::nullopt;
++  }
++  return c;
++}
++
++}  // namespace content
++
++#endif  // CONTENT_RENDERER_LDS_CONNECTION_H_
+--- a/content/renderer/render_thread_impl.cc
++++ b/content/renderer/render_thread_impl.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "content/renderer/render_thread_impl.h"
+ 
++#include "content/renderer/lds_connection.h"
++
+ #include <algorithm>
+ #include <atomic>
+ #include <limits>
+@@ -1443,6 +1445,23 @@
+     net::NetworkChangeNotifier::ConnectionType type,
+     double max_bandwidth_mbps) {
+   bool online_status = type != net::NetworkChangeNotifier::CONNECTION_NONE;
++  // Local Device Studio (--lds-connection, patch 0045): navigator.connection.type and downlinkMax
++  // are the profile's device's link, not this machine's; offline stays offline.
++  static_assert(LdsConnection::kWifi == net::NetworkChangeNotifier::CONNECTION_WIFI &&
++                LdsConnection::k4G == net::NetworkChangeNotifier::CONNECTION_4G &&
++                LdsConnection::kEthernet == net::NetworkChangeNotifier::CONNECTION_ETHERNET &&
++                LdsConnection::kBluetooth == net::NetworkChangeNotifier::CONNECTION_BLUETOOTH &&
++                LdsConnection::kUnknown == net::NetworkChangeNotifier::CONNECTION_UNKNOWN);
++  static const std::optional<LdsConnection> lds = [] {
++    const base::CommandLine& cl = *base::CommandLine::ForCurrentProcess();
++    return cl.HasSwitch("lds-connection")  // checked at startup (lds_switches_c.inc)
++               ? LdsParseConnection(cl.GetSwitchValueASCII("lds-connection"))
++               : std::nullopt;
++  }();
++  if (lds && online_status) {
++    type = static_cast<net::NetworkChangeNotifier::ConnectionType>(lds->type);
++    max_bandwidth_mbps = lds->max_bandwidth_mbps;
++  }
+   WebNetworkStateNotifier::SetOnLine(online_status);
+   WebNetworkStateNotifier::SetWebConnection(
+       NetConnectionTypeToWebConnectionType(type), max_bandwidth_mbps);
+--- /dev/null
++++ b/lds/battery_connection_unittest.cc
+@@ -0,0 +1,77 @@
++// Local Device Studio (see native/chromium in LDS), chain C: patch 0045's parsers and battery
++// model (services/device/battery/lds_battery.h, content/renderer/lds_connection.h) and their rows
++// in the startup check.
++
++#include <cmath>
++#include <limits>
++
++#include "content/app/lds_switches.h"
++#include "content/renderer/lds_connection.h"
++#include "services/device/battery/lds_battery.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace device {
++namespace {
++
++constexpr double kInf = std::numeric_limits<double>::infinity();
++
++TEST(LdsBatteryTest, APhoneDischargesInPercentSteps) {
++  const LdsBattery b = *LdsParseBattery("0.62,0,0.1,1");  // 62 %, 10 % an hour
++  LdsBatteryState s = LdsBatteryAt(b, 0);
++  EXPECT_FALSE(s.charging);
++  EXPECT_EQ(s.level, 0.62);
++  EXPECT_EQ(s.charging_time, kInf);
++  EXPECT_EQ(s.discharging_time, std::floor(0.62 / 0.1 * 3600));
++  s = LdsBatteryAt(b, 0.5);  // half an hour later: 57 %
++  EXPECT_DOUBLE_EQ(s.level, 0.57);
++  // the next update comes when the reported percent changes: 61.5 % is a 0.05 h away from 62 %
++  EXPECT_NEAR(*LdsBatteryNextChange(b, 0), 0.05, 1e-5);
++  EXPECT_EQ(LdsBatteryAt(b, 0.06).level, 0.61);
++  // it stops at the floor, and then nothing changes any more
++  EXPECT_EQ(LdsBatteryAt(b, 100).level, kLdsBatteryFloor);
++  EXPECT_FALSE(LdsBatteryNextChange(b, 100));
++  // without the battery's current (TIMES 0) the times stay Infinity, as Chrome on Android shows
++  const LdsBattery android = *LdsParseBattery("0.3,0,0.08,0");
++  EXPECT_EQ(LdsBatteryAt(android, 1).discharging_time, kInf);
++  EXPECT_EQ(LdsBatteryAt(android, 1).level, 0.22);
++}
++
++TEST(LdsBatteryTest, ChargingEndsFullAndAStaticLevelStays) {
++  const LdsBattery b = *LdsParseBattery("0.9,1,0.5,1");
++  EXPECT_EQ(LdsBatteryAt(b, 0).charging_time, std::ceil(0.1 / 0.5 * 3600));
++  EXPECT_EQ(LdsBatteryAt(b, 0).discharging_time, kInf);
++  const LdsBatteryState full = LdsBatteryAt(b, 1);
++  EXPECT_TRUE(full.charging);
++  EXPECT_EQ(full.level, 1);
++  EXPECT_EQ(full.charging_time, 0);
++  EXPECT_FALSE(LdsBatteryNextChange(b, 1));
++  const LdsBattery desk = *LdsParseBattery("1,1,0,0");  // a desktop: what Chromium reports
++  EXPECT_EQ(LdsBatteryAt(desk, 5).level, 1);
++  EXPECT_EQ(LdsBatteryAt(desk, 5).charging_time, 0);
++  EXPECT_FALSE(LdsBatteryNextChange(desk, 0));
++  EXPECT_EQ(content::lds::LdsSwitchProblem("lds-battery", "0.5,0,0.1,1"), nullptr);
++  for (const char* v : {"", "1,1,0", "0,0,0.1,1", "1.1,1,0,0", "0.5,2,0.1,1", "0.5,0,3,1",
++                        "0.5,0,0.1,yes", "0.5,0,-1,0"}) {
++    EXPECT_FALSE(LdsParseBattery(v)) << v;
++    EXPECT_NE(content::lds::LdsSwitchProblem("lds-battery", v), nullptr) << v;
++  }
++}
++
++TEST(LdsConnectionTest, TheLinkIsATypeAndItsTopSpeed) {
++  const auto wifi = content::LdsParseConnection("wifi,inf");
++  ASSERT_TRUE(wifi);
++  EXPECT_EQ(wifi->type, content::LdsConnection::kWifi);
++  EXPECT_EQ(wifi->max_bandwidth_mbps, kInf);
++  const auto lte = content::LdsParseConnection("cellular,100");
++  ASSERT_TRUE(lte);
++  EXPECT_EQ(lte->type, content::LdsConnection::k4G);
++  EXPECT_EQ(lte->max_bandwidth_mbps, 100);
++  EXPECT_EQ(content::lds::LdsSwitchProblem("lds-connection", "ethernet,1000"), nullptr);
++  for (const char* v : {"", "wifi", "wifi,", "wimax,inf", "wifi,-1", "wifi,Infinity", "x,1"}) {
++    EXPECT_FALSE(content::LdsParseConnection(v)) << v;
++    EXPECT_NE(content::lds::LdsSwitchProblem("lds-connection", v), nullptr) << v;
++  }
++}
++
++}  // namespace
++}  // namespace device
+--- a/services/device/battery/battery_status_manager_linux.cc
++++ b/services/device/battery/battery_status_manager_linux.cc
+@@ -13,9 +13,13 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "base/command_line.h"
+ #include "base/functional/bind.h"
+ #include "base/functional/callback_helpers.h"
+ #include "base/memory/raw_ptr.h"
++#include "base/process/process.h"
++#include "base/time/time.h"
++#include "base/timer/timer.h"
+ #include "base/task/single_thread_task_runner.h"
+ #include "base/values.h"
+ #include "base/version.h"
+@@ -27,9 +31,58 @@
+ #include "dbus/property.h"
+ #include "dbus/values_util.h"
+ #include "services/device/battery/battery_status_manager_linux-inl.h"
++#include "services/device/battery/lds_battery.h"
+ 
+ namespace device {
+ 
++namespace {
++
++// Local Device Studio (--lds-battery, patch 0045): the profile's device's battery
++// (services/device/battery/lds_battery.h), counted from the browser's start, with an update at
++// every percent the level moves, as the OS sends one.
++class LdsBatteryStatusManager : public BatteryStatusManager {
++ public:
++  LdsBatteryStatusManager(const BatteryStatusService::BatteryUpdateCallback& callback,
++                          const LdsBattery& battery)
++      : callback_(callback), battery_(battery) {}
++
++  bool StartListeningBatteryChange() override {
++    Update();
++    return true;
++  }
++  void StopListeningBatteryChange() override { timer_.Stop(); }
++
++ private:
++  static base::Time Start() {
++    static const base::Time start = [] {
++      const base::Time created = base::Process::Current().CreationTime();
++      return created.is_null() ? base::Time::Now() : created;
++    }();
++    return start;
++  }
++
++  void Update() {
++    const double hours = (base::Time::Now() - Start()).InSecondsF() / 3600;
++    const LdsBatteryState s = LdsBatteryAt(battery_, hours);
++    mojom::BatteryStatus status;
++    status.charging = s.charging;
++    status.charging_time = s.charging_time;
++    status.discharging_time = s.discharging_time;
++    status.level = s.level;
++    callback_.Run(status);
++    if (const std::optional<double> next = LdsBatteryNextChange(battery_, hours)) {
++      timer_.Start(FROM_HERE, base::Seconds(*next * 3600),
++                   base::BindOnce(&LdsBatteryStatusManager::Update, base::Unretained(this)));
++    }
++  }
++
++  const BatteryStatusService::BatteryUpdateCallback callback_;
++  const LdsBattery battery_;
++  base::OneShotTimer timer_;
++};
++
++}  // namespace
++
+ class BatteryStatusManagerLinux::BatteryProperties : public dbus::PropertySet {
+  public:
+   using PropertiesChangedCallback =
+@@ -220,6 +273,13 @@
+ // static
+ std::unique_ptr<BatteryStatusManager> BatteryStatusManager::Create(
+     const BatteryStatusService::BatteryUpdateCallback& callback) {
++  const base::CommandLine& command_line = *base::CommandLine::ForCurrentProcess();
++  if (command_line.HasSwitch("lds-battery")) {  // checked at startup (lds_switches_c.inc)
++    if (const std::optional<LdsBattery> lds =
++            LdsParseBattery(command_line.GetSwitchValueASCII("lds-battery"))) {
++      return std::make_unique<LdsBatteryStatusManager>(callback, *lds);
++    }
++  }
+   return std::make_unique<BatteryStatusManagerLinux>(callback);
+ }
+ 
+--- /dev/null
++++ b/services/device/battery/lds_battery.h
+@@ -0,0 +1,98 @@
++// Local Device Studio (see native/chromium in LDS), patch 0045 (feature battery_status):
++// --lds-battery=LEVEL,CHARGING,RATE,TIMES, the battery of a profile's device in place of this
++// machine's (UPower is never asked). LEVEL in [0.01, 1] when the browser started; CHARGING 0 or 1;
++// RATE in [0, 2], how much of a full charge it gains (charging) or loses per hour, 0 for a level
++// that stays; TIMES 1 when chargingTime/dischargingTime are estimated from the rate (a laptop,
++// many phones), 0 when they stay Infinity until the battery is full (Chrome on Android without
++// the battery's current). The level moves in whole percent steps, as the OS reports it: full
++// while charging, it stays at 1 (chargingTime 0); discharging, it stops at kLdsBatteryFloor.
++// Header-only: the startup check (content/app/lds_switches_c.inc) refuses what LdsParseBattery
++// does not accept, and lds_unittests checks the model.
++
++#ifndef SERVICES_DEVICE_BATTERY_LDS_BATTERY_H_
++#define SERVICES_DEVICE_BATTERY_LDS_BATTERY_H_
++
++#include <algorithm>
++#include <cmath>
++#include <limits>
++#include <optional>
++#include <string_view>
++#include <vector>
++
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_split.h"
++
++namespace device {
++
++inline constexpr double kLdsBatteryFloor = 0.05;
++
++struct LdsBattery {
++  double level = 1;
++  bool charging = true;
++  double rate = 0;
++  bool times = false;
++};
++
++// What getBattery() resolves with: Blink's BatteryManager fields, times in seconds.
++struct LdsBatteryState {
++  bool charging = true;
++  double charging_time = 0;
++  double discharging_time = std::numeric_limits<double>::infinity();
++  double level = 1;
++};
++
++inline std::optional<LdsBattery> LdsParseBattery(std::string_view v) {
++  const std::vector<std::string_view> p =
++      base::SplitStringPiece(v, ",", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL);
++  LdsBattery b;
++  if (p.size() != 4 || !base::StringToDouble(p[0], &b.level) ||
++      !base::StringToDouble(p[2], &b.rate) || !(b.level >= 0.01 && b.level <= 1) ||
++      !(b.rate >= 0 && b.rate <= 2) || (p[1] != "0" && p[1] != "1") ||
++      (p[3] != "0" && p[3] != "1")) {
++    return std::nullopt;
++  }
++  b.charging = p[1] == "1";
++  b.times = p[3] == "1";
++  return b;
++}
++
++// The exact level `hours` after the start, before it is rounded to a percent.
++inline double LdsBatteryLevel(const LdsBattery& b, double hours) {
++  const double l = b.level + (b.charging ? 1 : -1) * b.rate * std::max(hours, 0.0);
++  return b.charging ? std::min(l, 1.0) : std::max(l, std::min(b.level, kLdsBatteryFloor));
++}
++
++inline LdsBatteryState LdsBatteryAt(const LdsBattery& b, double hours) {
++  constexpr double kInf = std::numeric_limits<double>::infinity();
++  const double exact = LdsBatteryLevel(b, hours);
++  LdsBatteryState s;
++  s.charging = b.charging;
++  s.level = std::clamp(std::round(exact * 100) / 100, 0.01, 1.0);
++  const bool full = b.charging && s.level >= 1;
++  s.charging_time = full ? 0 : !b.charging || !b.times || b.rate == 0
++                                   ? kInf
++                                   : std::ceil((1 - exact) / b.rate * 3600);
++  s.discharging_time = b.charging || !b.times || b.rate == 0 || exact <= kLdsBatteryFloor
++                           ? kInf
++                           : std::floor(exact / b.rate * 3600);
++  return s;
++}
++
++// Hours from `hours` until the reported level changes by a percent, or nullopt when it stays.
++inline std::optional<double> LdsBatteryNextChange(const LdsBattery& b, double hours) {
++  if (b.rate == 0) {
++    return std::nullopt;
++  }
++  const double exact = LdsBatteryLevel(b, hours);
++  const double percent = std::round(exact * 100);
++  if (b.charging ? exact >= 1 : exact <= std::min(b.level, kLdsBatteryFloor)) {
++    return std::nullopt;
++  }
++  // the level where round() gives the next percent, a little past it
++  const double edge = (b.charging ? percent + 0.5 : percent - 0.5) / 100;
++  return std::max(std::abs(edge - exact) / b.rate, 0.0) + 1e-6;
++}
++
++}  // namespace device
++
++#endif  // SERVICES_DEVICE_BATTERY_LDS_BATTERY_H_
+--- a/content/app/lds_switches_c.inc
++++ b/content/app/lds_switches_c.inc
+@@ -5,6 +5,8 @@
+ #include "base/strings/string_util.h"                          // patch 0041
+ #include "content/browser/renderer_host/lds_keyboard_layout.h"  // patch 0043
+ #include "services/device/generic_sensor/lds_sensors.h"  // patch 0044
++#include "content/renderer/lds_connection.h"  // patch 0045
++#include "services/device/battery/lds_battery.h"  // patch 0045
+ 
+ namespace content::lds {
+ 
+@@ -95,6 +97,22 @@
+                   : "not none or TYPES,BETA,GAMMA,ALPHA,SEED (types of a, g, m with a; beta in "
+                     "[-180, 180), gamma in [-90, 90), alpha in [0, 360); 16 hex digits)";
+      }},
++    // patch 0045 (battery_status): the device's battery, LEVEL,CHARGING,RATE,TIMES
++    // (services/device/battery/lds_battery.h)
++    {.name = "lds-battery",
++     .problem = [](std::string_view v) -> const char* {
++       return device::LdsParseBattery(v)
++                  ? nullptr
++                  : "not LEVEL,CHARGING,RATE,TIMES (level 0.01..1, rate 0..2, flags 0 or 1)";
++     }},
++    // patch 0045 (connection): navigator.connection's type and downlinkMax, TYPE,DOWNLINK_MAX
++    // (content/renderer/lds_connection.h)
++    {.name = "lds-connection",
++     .problem = [](std::string_view v) -> const char* {
++       return LdsParseConnection(v) ? nullptr
++                                    : "not TYPE,DOWNLINK_MAX (wifi, cellular, ethernet, bluetooth "
++                                      "or unknown; Mbit/s 0..1000000 or inf)";
++     }},
+ };
+ 
+ }  // namespace content::lds
+--- a/lds/tests_c.gni
++++ b/lds/tests_c.gni
+@@ -6,5 +6,6 @@
+   "keyboard_unittest.cc",
+   "touch_input_unittest.cc",
+   "sensors_unittest.cc",
++  "battery_connection_unittest.cc",
+ ]
+ lds_tests_c_deps = []

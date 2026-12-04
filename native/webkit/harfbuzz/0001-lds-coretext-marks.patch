@@ -1,0 +1,345 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 895e266..1a980ea 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -624,6 +624,10 @@ target_include_directories(harfbuzz PUBLIC
+                            "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>"
+                            "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/harfbuzz>")
+ set_target_properties(harfbuzz PROPERTIES VISIBILITY_INLINES_HIDDEN ${HB_VISIBILITY_INLINES_HIDDEN})
++# LDS: the soname meson gives it (libharfbuzz.so.0), so the library stands in for the host's
++if (BUILD_SHARED_LIBS AND UNIX AND NOT APPLE)
++  set_target_properties(harfbuzz PROPERTIES SOVERSION 0)
++endif ()
+ if (HB_HAVE_FREETYPE AND TARGET freetype)
+   target_link_libraries(harfbuzz freetype)
+ endif ()
+diff --git a/src/hb-aat-layout-common.hh b/src/hb-aat-layout-common.hh
+index 8974515..d05975d 100644
+--- a/src/hb-aat-layout-common.hh
++++ b/src/hb-aat-layout-common.hh
+@@ -1349,12 +1349,20 @@ struct StateTableDriver
+       buffer->clear_output ();
+ 
+     int state = StateTableT::STATE_START_OF_TEXT;
++    /* LDS: CoreText's machines never see a deleted glyph (a ligature's other components, a dropped CGJ): Mishafi's
++     * fatha after the ligature of beh and lam, Diwan Thuluth's kasra after reh */
++    const bool lds_skip_deleted = _hb_lds_coretext ();
+     // If there's only one range, we already checked the flag.
+     auto *last_range = ac->range_flags && (ac->range_flags->length > 1) ? &(*ac->range_flags)[0] : nullptr;
+     const bool start_state_safe_to_break_eot =
+       !c->table->is_actionable (machine.get_entry (StateTableT::STATE_START_OF_TEXT, CLASS_END_OF_TEXT));
+     for (buffer->idx = 0; buffer->successful;)
+     {
++      if (unlikely (lds_skip_deleted) && buffer->idx < buffer->len && buffer->cur().codepoint == DELETED_GLYPH)
++      {
++	(void) buffer->next_glyph ();
++	continue;
++      }
+       unsigned int klass = likely (buffer->idx < buffer->len) ?
+ 			   machine.get_class (buffer->cur().codepoint, num_glyphs, ac->machine_class_cache) :
+ 			   (unsigned) CLASS_END_OF_TEXT;
+@@ -1423,6 +1431,8 @@ struct StateTableDriver
+ 	  if (buffer->idx == buffer->len || !buffer->successful)
+ 	    break;
+ 
++	  if (unlikely (lds_skip_deleted) && buffer->cur().codepoint == DELETED_GLYPH)
++	    continue;
+ 	  goto resume;
+ 	}
+       }
+diff --git a/src/hb-aat-layout-kerx-table.hh b/src/hb-aat-layout-kerx-table.hh
+index d8e8523..812655a 100644
+--- a/src/hb-aat-layout-kerx-table.hh
++++ b/src/hb-aat-layout-kerx-table.hh
+@@ -129,7 +129,8 @@ struct KerxSubTableFormat0
+       return_trace (false);
+ 
+     accelerator_t accel (*this, c);
+-    hb_kern_machine_t<accelerator_t> machine (accel, header.coverage & header.CrossStream);
++    hb_kern_machine_t<accelerator_t> machine (accel, header.coverage & header.CrossStream,
++						 !(_hb_lds_coretext () && c->plan->apply_morx));
+     machine.kern (c->font, c->buffer, c->plan->kern_mask);
+ 
+     return_trace (true);
+@@ -516,7 +517,8 @@ struct KerxSubTableFormat2
+       return_trace (false);
+ 
+     accelerator_t accel (*this, c);
+-    hb_kern_machine_t<accelerator_t> machine (accel, header.coverage & header.CrossStream);
++    hb_kern_machine_t<accelerator_t> machine (accel, header.coverage & header.CrossStream,
++						 !(_hb_lds_coretext () && c->plan->apply_morx));
+     machine.kern (c->font, c->buffer, c->plan->kern_mask);
+ 
+     return_trace (true);
+@@ -844,7 +846,8 @@ struct KerxSubTableFormat6
+       return_trace (false);
+ 
+     accelerator_t accel (*this, c);
+-    hb_kern_machine_t<accelerator_t> machine (accel, header.coverage & header.CrossStream);
++    hb_kern_machine_t<accelerator_t> machine (accel, header.coverage & header.CrossStream,
++						 !(_hb_lds_coretext () && c->plan->apply_morx));
+     machine.kern (c->font, c->buffer, c->plan->kern_mask);
+ 
+     return_trace (true);
+diff --git a/src/hb-aat-layout-morx-table.hh b/src/hb-aat-layout-morx-table.hh
+index 40c9d71..38c3616 100644
+--- a/src/hb-aat-layout-morx-table.hh
++++ b/src/hb-aat-layout-morx-table.hh
+@@ -1225,6 +1225,43 @@ struct Chain
+     return flags;
+   }
+ 
++  /* LDS: CoreText's ranges for a buffer whose Arabic marks normalization reordered: such a cluster goes without the
++   * optional ligature selectors (feature type 1, the off settings 3-21: Waseem's common lam-lam-heh, Geeza Pro's
++   * diphthong one); the required ones and a font's own selectors stay (Al Bayan's lam-lam-heh, Geeza Pro's
++   * shadda-fatha at 50). A glyph of a range without a subtable's flags restarts its machine (the driver's rule). */
++  void lds_ranges (const hb_sorted_vector_t<hb_aat_map_t::range_flags_t> &in,
++		   const hb_vector_t<hb_pair_t<unsigned, unsigned>> &spans, /* sorted */
++		   hb_sorted_vector_t<hb_aat_map_t::range_flags_t> &out) const
++  {
++    hb_mask_t disable = ~0u, enable = 0;
++    for (unsigned i = 0; i < featureCount; i++)
++    {
++      const Feature &feature = featureZ[i];
++      unsigned setting = feature.featureSetting;
++      if (feature.featureType == HB_AAT_LAYOUT_FEATURE_TYPE_LIGATURES && (setting & 1) && setting >= 3 && setting <= 21)
++      {
++	disable &= feature.disableFlags;
++	enable |= feature.enableFlags;
++      }
++    }
++    for (const auto &r : in)
++    {
++      unsigned first = r.cluster_first;
++      bool done = false;
++      for (const auto &span : spans)
++      {
++	if (span.second < first || span.first > r.cluster_last) continue;
++	unsigned lo = span.first < first ? first : span.first;
++	unsigned hi = span.second > r.cluster_last ? r.cluster_last : span.second;
++	if (lo > first) out.push (hb_aat_map_t::range_flags_t {r.flags, first, lo - 1});
++	out.push (hb_aat_map_t::range_flags_t {(r.flags & disable) | enable, lo, hi});
++	if (hi == r.cluster_last) { done = true; break; }
++	first = hi + 1;
++      }
++      if (!done) out.push (hb_aat_map_t::range_flags_t {r.flags, first, r.cluster_last});
++    }
++  }
++
+   void apply (hb_aat_apply_context_t *c,
+ 	      const hb_aat_layout_chain_accelerator_t *accel) const
+   {
+@@ -1521,10 +1558,19 @@ struct mortmorx
+     c->set_lookup_index (0);
+     const Chain<Types> *chain = &firstChain;
+     unsigned int count = chainCount;
++    if (unlikely (c->buffer->lds_reordered.length))
++      c->buffer->lds_reordered.qsort ([] (const hb_pair_t<unsigned, unsigned> &a, const hb_pair_t<unsigned, unsigned> &b)
++				      { return a < b ? -1 : b < a ? 1 : 0; });
+     for (unsigned int i = 0; i < count; i++)
+     {
+       auto *chain_accel = accel.get_accel (i, *chain, c->face->get_num_glyphs ());
+       c->range_flags = &map.chain_flags[i];
++      hb_sorted_vector_t<hb_aat_map_t::range_flags_t> lds_ranges;
++      if (unlikely (c->buffer->lds_reordered.length) && _hb_lds_coretext ())
++      {
++	chain->lds_ranges (map.chain_flags[i], c->buffer->lds_reordered, lds_ranges);
++	c->range_flags = &lds_ranges;
++      }
+       chain->apply (c, chain_accel);
+       if (unlikely (!c->buffer->successful)) return;
+       chain = &StructAfter<Chain<Types>> (*chain);
+diff --git a/src/hb-buffer.hh b/src/hb-buffer.hh
+index 1c07a7f..f32d373 100644
+--- a/src/hb-buffer.hh
++++ b/src/hb-buffer.hh
+@@ -67,6 +67,16 @@ HB_MARK_AS_FLAG_T (hb_buffer_scratch_flags_t);
+  * hb_buffer_t
+  */
+ 
++/* LDS: a Safari identity's text by CoreText's rules (the engine's LDS_CORETEXT=mac, LDS WebKit 0084 on): Arabic marks
++ * reordered as CoreText (UAX #53 under morx too), no optional ligature through a reordered cluster, morx state machines
++ * that never see a deleted glyph, CGJ dropped before morx. Off: HarfBuzz's own behaviour. */
++static inline bool
++_hb_lds_coretext ()
++{
++  static const bool on = [] { const char *v = getenv ("LDS_CORETEXT"); return v && !strcmp (v, "mac"); } ();
++  return on;
++}
++
+ struct hb_buffer_t
+ {
+   hb_object_header_t header;
+@@ -122,6 +132,9 @@ struct hb_buffer_t
+   hb_buffer_scratch_flags_t scratch_flags; /* Have space-fallback, etc. */
+   unsigned int max_len; /* Maximum allowed len. */
+   int max_ops; /* Maximum allowed operations. */
++  /* LDS (LDS_CORETEXT=mac): the cluster spans whose Arabic marks normalization reordered, as CoreText's shaping
++   * treats them (no optional ligatures through them); set by _hb_ot_shape_normalize, read by morx. */
++  hb_vector_t<hb_pair_t<unsigned, unsigned>> lds_reordered;
+   /* The bits here reflect current allocations of the bytes in glyph_info_t's var1 and var2. */
+ 
+ 
+diff --git a/src/hb-kern.hh b/src/hb-kern.hh
+index 78bd3c2..e89d2b9 100644
+--- a/src/hb-kern.hh
++++ b/src/hb-kern.hh
+@@ -39,9 +39,11 @@ template <typename Driver>
+ struct hb_kern_machine_t
+ {
+   hb_kern_machine_t (const Driver &driver_,
+-		     bool crossStream_ = false) :
++		     bool crossStream_ = false,
++		     bool ignoreMarks_ = true) :
+ 		       driver (driver_),
+-		       crossStream (crossStream_) {}
++		       crossStream (crossStream_),
++		       ignoreMarks (ignoreMarks_) {}
+ 
+   void kern (hb_font_t   *font,
+ 	     hb_buffer_t *buffer,
+@@ -85,6 +87,12 @@ struct hb_kern_machine_t
+ 	  continue;
+ 	}
+ 	j = skippy_iter.idx;
++	/* LDS: a mark between, no pair (Baghdad's qaf and reh around a damma) */
++	if (!ignoreMarks && j > i + 1 && _hb_glyph_info_is_mark (&info[i + 1]))
++	{
++	  idx = j;
++	  continue;
++	}
+       }
+ 
+       hb_position_t kern = driver.get_kerning (info[i].codepoint,
+@@ -159,6 +167,7 @@ struct hb_kern_machine_t
+ 
+   const Driver &driver;
+   bool crossStream;
++  bool ignoreMarks; /* LDS: an AAT font's pairs in CoreText take a mark between as the pair's second glyph */
+ };
+ 
+ 
+diff --git a/src/hb-ot-shape-normalize.cc b/src/hb-ot-shape-normalize.cc
+index 4db626c..8461ade 100644
+--- a/src/hb-ot-shape-normalize.cc
++++ b/src/hb-ot-shape-normalize.cc
+@@ -374,6 +374,10 @@ _hb_ot_shape_normalize (const hb_ot_shape_plan_t *plan,
+ 
+   /* Second round, reorder (inplace) */
+ 
++  /* LDS: CoreText reorders an Arabic mark sequence as the Arabic shaper does (UAX #53), in an AAT font too, and shapes
++   * a cluster it reordered without optional ligatures through it (21 fonts, 12 683 strings). */
++  const bool lds_arabic = _hb_lds_coretext () && buffer->props.script == HB_SCRIPT_ARABIC;
++  buffer->lds_reordered.resize (0);
+   if (!all_simple && buffer->message(font, "start reorder"))
+   {
+     count = buffer->len;
+@@ -394,10 +398,34 @@ _hb_ot_shape_normalize (const hb_ot_shape_plan_t *plan,
+ 	continue;
+       }
+ 
++      hb_codepoint_t lds_before[HB_OT_SHAPE_MAX_COMBINING_MARKS];
++      if (lds_arabic)
++	for (unsigned k = i; k < end; k++) lds_before[k - i] = info[k].codepoint;
++
+       buffer->sort (i, end, compare_combining_class);
+ 
+       if (plan->shaper->reorder_marks)
+ 	plan->shaper->reorder_marks (plan, buffer, i, end);
++      else if (lds_arabic && plan->apply_morx)
++	_hb_ot_shaper_arabic.reorder_marks (plan, buffer, i, end);
++
++      if (lds_arabic)
++      {
++	bool changed = false;
++	for (unsigned k = i; k < end; k++) changed |= lds_before[k - i] != info[k].codepoint;
++	if (changed)
++	{
++	  /* the cluster: its base and the marks */
++	  unsigned first = i ? i - 1 : i, lo = info[first].cluster, hi = lo;
++	  for (unsigned k = first; k < end; k++)
++	  {
++	    lo = hb_min (lo, info[k].cluster);
++	    hi = hb_max (hi, info[k].cluster);
++	    info[k].mask &= ~plan->lds_lig_mask;
++	  }
++	  buffer->lds_reordered.push (hb_pair (lo, hi));
++	}
++      }
+ 
+       i = end;
+     }
+@@ -478,6 +506,16 @@ _hb_ot_shape_normalize (const hb_ot_shape_plan_t *plan,
+     buffer->sync ();
+     (void) buffer->message (font, "end compose");
+   }
++
++  /* LDS: CoreText drops a CGJ before morx: the marks around it meet (Geeza Pro's shadda-fatha), a deleted glyph */
++  if (_hb_lds_coretext () && plan->apply_morx && (buffer->scratch_flags & HB_BUFFER_SCRATCH_FLAG_HAS_CGJ))
++    for (unsigned int i = 0; i < buffer->len; i++)
++      if (buffer->info[i].codepoint == 0x034Fu/*CGJ*/)
++      {
++	buffer->info[i].normalizer_glyph_index() = 0xFFFFu; /* AAT::DELETED_GLYPH */
++	_hb_glyph_info_set_aat_deleted (&buffer->info[i]);
++	buffer->scratch_flags |= HB_BUFFER_SCRATCH_FLAG_SHAPER0; /* HB_BUFFER_SCRATCH_FLAG_AAT_HAS_DELETED */
++      }
+ }
+ 
+ 
+diff --git a/src/hb-ot-shape.cc b/src/hb-ot-shape.cc
+index b54de8c..bb3bfc9 100644
+--- a/src/hb-ot-shape.cc
++++ b/src/hb-ot-shape.cc
+@@ -122,6 +122,11 @@ hb_ot_shape_planner_t::compile (hb_ot_shape_plan_t           &plan,
+ #endif
+ 
+   plan.rtlm_mask = plan.map.get_1_mask (HB_TAG ('r','t','l','m'));
++  plan.lds_lig_mask = plan.map.get_mask (HB_TAG ('l','i','g','a')) | plan.map.get_mask (HB_TAG ('c','l','i','g')) |
++		      plan.map.get_mask (HB_TAG ('d','l','i','g')) | plan.map.get_mask (HB_TAG ('h','l','i','g'));
++  /* never the shared global bit (out of bits: the features stay global) */
++  if (!(_hb_lds_coretext () && props.script == HB_SCRIPT_ARABIC) || (plan.lds_lig_mask & 0x80000000u))
++    plan.lds_lig_mask = 0;
+   plan.has_vert = !!plan.map.get_1_mask (HB_TAG ('v','e','r','t'));
+ 
+   hb_tag_t kern_tag = HB_DIRECTION_IS_HORIZONTAL (props.direction) ?
+@@ -209,6 +214,12 @@ hb_ot_shape_planner_t::compile (hb_ot_shape_plan_t           &plan,
+   if (plan.apply_morx)
+     plan.adjust_mark_positioning_when_zeroing = false;
+ 
++  /* LDS: CoreText keeps an Arabic morx font's mark advances (hmtx) and places its marks by the font's own tables only:
++   * no zeroing and no fallback positioning (Mishafi Gold's superscript alef 280 units); Latin marks it zeroes and
++   * places as HarfBuzz does (Times' acute) */
++  if (plan.apply_morx && _hb_lds_coretext () && props.script == HB_SCRIPT_ARABIC)
++    plan.zero_marks = plan.fallback_mark_positioning = false;
++
+   /* According to Ned, trak is applied by default for "modern fonts", as detected by presence of STAT table. */
+ #ifndef HB_NO_STYLE
+   plan.apply_trak = hb_aat_layout_has_tracking (face) && face->table.STAT->has_data ();
+@@ -397,6 +408,15 @@ hb_ot_shape_collect_features (hb_ot_shape_planner_t *planner,
+ 		      feature->value);
+   }
+ 
++  /* LDS: the optional ligatures get bits of their own (a ranged feature's way), so a cluster whose Arabic marks were
++   * reordered can go without them, as in CoreText (Arial's lam-lam-heh 'liga'; its lam-alef 'rlig' stays) */
++  if (_hb_lds_coretext () && planner->props.script == HB_SCRIPT_ARABIC)
++  {
++    map->is_simple = false;
++    for (hb_tag_t tag : {HB_TAG ('l','i','g','a'), HB_TAG ('c','l','i','g'), HB_TAG ('d','l','i','g'), HB_TAG ('h','l','i','g')})
++      map->add_feature (tag, F_NONE, 1);
++  }
++
+   if (planner->shaper->override_features)
+     planner->shaper->override_features (planner);
+ }
+diff --git a/src/hb-ot-shape.hh b/src/hb-ot-shape.hh
+index 0f783c4..16a0571 100644
+--- a/src/hb-ot-shape.hh
++++ b/src/hb-ot-shape.hh
+@@ -121,6 +121,7 @@ struct hb_ot_shape_plan_t
+   static constexpr hb_mask_t dnom_mask = 0;
+ #endif
+   hb_mask_t rtlm_mask;
++  hb_mask_t lds_lig_mask; /* LDS: the optional ligatures, off in a cluster whose Arabic marks were reordered */
+ #ifndef HB_NO_OT_KERN
+   hb_mask_t kern_mask;
+ #else

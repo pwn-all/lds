@@ -1,0 +1,192 @@
+LDS-Features: gpu_power_preference
+--- a/gpu/config/lds_webgl_identity.h
++++ b/gpu/config/lds_webgl_identity.h
+@@ -10,9 +10,13 @@
+ //    "debug_shaders": true,  WEBGL_debug_shaders stays offered with an "unmasked_renderer" (for
+ //                     strings of the host's own GPU class, whose translated shaders name the
+ //                     host's backend as the renderer string does)
+-//    "performance_caveat": false}  the reported GPU is hardware: a context asked with
++//    "performance_caveat": false,  the reported GPU is hardware: a context asked with
+ //                     failIfMajorPerformanceCaveat is created on a software renderer too
+ //                     (gles2_command_buffer_stub.cc); true or absent: stock
++//    "power": {"low-power": {...}, "high-performance": {...}}}  the GPU a WebGL context of that
++//                     powerPreference and a WebGPU adapter requested with it report, each
++//                     {"unmasked_vendor", "unmasked_renderer", "webgpu": {...}} (all optional: the
++//                     default's where absent), as on a Mac with two GPUs (patch 0126)
+ // Each string is 1..256 printable characters and "masked"/"debug_shaders"/"performance_caveat"
+ // booleans; anything else ignores the whole switch.
+ 
+@@ -33,6 +37,13 @@
+ 
+ namespace gpu {
+ 
++// The strings of one GPU: the default's, or "power"'s for one powerPreference.
++struct LdsGpuStrings {
++  std::optional<std::string> unmasked_vendor, unmasked_renderer;
++  std::optional<std::string> webgpu_vendor, webgpu_architecture, webgpu_device,
++      webgpu_description;
++};
++
+ struct LdsWebGLIdentity {
+   bool active = false;  // the switch is present and valid
+   bool masked = false;
+@@ -41,8 +52,32 @@
+   std::optional<std::string> vendor, renderer, unmasked_vendor, unmasked_renderer;
+   std::optional<std::string> webgpu_vendor, webgpu_architecture, webgpu_device,
+       webgpu_description;
++  LdsGpuStrings low_power, high_performance;  // "power" (patch 0126)
+ };
+ 
++// The strings a WebGL context or WebGPU adapter of `preference` ("low-power", "high-performance",
++// anything else: the default) reports: "power"'s, the default's where it has none (patch 0126).
++inline LdsGpuStrings LdsGpuStringsFor(const LdsWebGLIdentity& id, std::string_view preference) {
++  LdsGpuStrings out{id.unmasked_vendor,     id.unmasked_renderer, id.webgpu_vendor,
++                    id.webgpu_architecture, id.webgpu_device,     id.webgpu_description};
++  const LdsGpuStrings* own = preference == "low-power"          ? &id.low_power
++                             : preference == "high-performance" ? &id.high_performance
++                                                                : nullptr;
++  if (own) {
++    for (auto [from, to] : {std::pair(&own->unmasked_vendor, &out.unmasked_vendor),
++                            std::pair(&own->unmasked_renderer, &out.unmasked_renderer),
++                            std::pair(&own->webgpu_vendor, &out.webgpu_vendor),
++                            std::pair(&own->webgpu_architecture, &out.webgpu_architecture),
++                            std::pair(&own->webgpu_device, &out.webgpu_device),
++                            std::pair(&own->webgpu_description, &out.webgpu_description)}) {
++      if (*from) {
++        *to = *from;
++      }
++    }
++  }
++  return out;
++}
++
+ // A value of the switch; `active` is false when it is malformed. The renderer, the GPU process
+ // and the browser's check at startup (content/app/lds_switches.h) all use this one parser.
+ inline LdsWebGLIdentity LdsParseWebGLIdentity(std::string_view value) {
+@@ -95,6 +130,26 @@
+          take(w, "device", &id.webgpu_device) &&
+          take(w, "description", &id.webgpu_description);
+   }
++  // "power" (patch 0126): an object of objects of the same strings; other preferences ignored.
++  const base::Value* power = dict && ok ? dict->Find("power") : nullptr;
++  ok = ok && (!power || power->is_none() || power->is_dict());
++  for (auto [key, out] : {std::pair("low-power", &id.low_power),
++                          std::pair("high-performance", &id.high_performance)}) {
++    const base::Value* one = ok && power && power->is_dict() ? power->GetDict().Find(key) : nullptr;
++    if (!one || one->is_none()) {
++      continue;
++    }
++    const base::Value* w = one->is_dict() ? one->GetDict().Find("webgpu") : nullptr;
++    ok = one->is_dict() && take(one->GetDict(), "unmasked_vendor", &out->unmasked_vendor) &&
++         take(one->GetDict(), "unmasked_renderer", &out->unmasked_renderer) &&
++         (!w || w->is_none() || w->is_dict());
++    if (ok && w && w->is_dict()) {
++      ok = take(w->GetDict(), "vendor", &out->webgpu_vendor) &&
++           take(w->GetDict(), "architecture", &out->webgpu_architecture) &&
++           take(w->GetDict(), "device", &out->webgpu_device) &&
++           take(w->GetDict(), "description", &out->webgpu_description);
++    }
++  }
+   if (!ok) {
+     return LdsWebGLIdentity();
+   }
+--- a/lds/g_unittest.cc
++++ b/lds/g_unittest.cc
+@@ -7,6 +7,7 @@
+ #include "content/app/lds_switches.h"
+ #include "gpu/config/lds_swiftshader.h"
+ #include "gpu/config/lds_webgl_caps.h"
++#include "gpu/config/lds_webgl_identity.h"
+ #include "gpu/config/lds_webgpu.h"
+ #include "testing/gtest/include/gtest/gtest.h"
+ 
+@@ -172,5 +173,33 @@
+                "not base64 JSON of the documented shape");
+ }
+ 
++// Patch 0126: --lds-webgl-identity's "power" gives a Mac's second GPU per powerPreference; the
++// default's strings fill what it leaves out, and a malformed entry ignores the whole switch.
++TEST(LdsChainGTest, WebGLIdentityPerPowerPreference) {
++  const gpu::LdsWebGLIdentity id = gpu::LdsParseWebGLIdentity(base::Base64Encode(
++      R"j({"unmasked_vendor": "Google Inc. (Intel Inc.)", "unmasked_renderer": "ANGLE (Intel)",
++           "webgpu": {"vendor": "intel", "architecture": "gen-9"},
++           "power": {"high-performance": {"unmasked_renderer": "ANGLE (AMD)",
++                                          "webgpu": {"vendor": "amd", "architecture": "gcn-5"}},
++                     "low-power": null, "other": 1}})j"));
++  ASSERT_TRUE(id.active);
++  const gpu::LdsGpuStrings high = gpu::LdsGpuStringsFor(id, "high-performance");
++  EXPECT_EQ(high.unmasked_renderer, "ANGLE (AMD)");
++  EXPECT_EQ(high.unmasked_vendor, "Google Inc. (Intel Inc.)");
++  EXPECT_EQ(high.webgpu_vendor, "amd");
++  EXPECT_EQ(high.webgpu_architecture, "gcn-5");
++  EXPECT_FALSE(high.webgpu_device);
++  for (const char* other : {"low-power", "default", ""}) {
++    const gpu::LdsGpuStrings s = gpu::LdsGpuStringsFor(id, other);
++    EXPECT_EQ(s.unmasked_renderer, "ANGLE (Intel)");
++    EXPECT_EQ(s.webgpu_vendor, "intel");
++  }
++  for (const char* bad : {R"({"power": []})", R"({"power": {"low-power": "x"}})",
++                          R"({"power": {"high-performance": {"unmasked_renderer": 1}}})",
++                          R"({"power": {"low-power": {"webgpu": {"vendor": ""}}}})"}) {
++    EXPECT_FALSE(gpu::LdsParseWebGLIdentity(base::Base64Encode(bad)).active) << bad;
++  }
++}
++
+ }  // namespace
+ }  // namespace content
+--- a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
++++ b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
+@@ -706,6 +706,15 @@
+   builder.Append(info_string);
+ }
+ 
++// Local Device Studio: the GPU strings a context of this powerPreference reports (patch 0126).
++static gpu::LdsGpuStrings LdsGpuStringsOf(const CanvasContextCreationAttributesCore& attrs) {
++  using Power = CanvasContextCreationAttributesCore::PowerPreference;
++  return gpu::LdsGpuStringsFor(gpu::GetLdsWebGLIdentity(),
++                               attrs.power_preference == Power::kHighPerformance ? "high-performance"
++                               : attrs.power_preference == Power::kLowPower      ? "low-power"
++                                                                                 : "default");
++}
++
+ static String ExtractWebGLContextCreationError(
+     const Platform::WebGLContextInfo& host_info) {
+   // Local Device Studio: with --lds-webgl-identity, or when it is "masked" or the
+@@ -4381,7 +4390,7 @@
+         // Local Device Studio: the GPU process is asked even for a reported string, so the call
+         // takes as long as Chrome's own (a page can count these calls per millisecond).
+         String gpu_renderer(ContextGL()->GetString(GL_RENDERER));
+-        const auto& lds = gpu::GetLdsWebGLIdentity().unmasked_renderer;
++        const auto lds = LdsGpuStringsOf(CreationAttributes()).unmasked_renderer;
+         return WebGLAny(script_state, lds ? String::FromUtf8(*lds) : gpu_renderer);
+       }
+       SynthesizeGLError(
+@@ -4393,7 +4402,7 @@
+         // Local Device Studio: the GPU process is asked even for a reported string, so the call
+         // takes as long as Chrome's own (a page can count these calls per millisecond).
+         String gpu_vendor(ContextGL()->GetString(GL_VENDOR));
+-        const auto& lds = gpu::GetLdsWebGLIdentity().unmasked_vendor;
++        const auto lds = LdsGpuStringsOf(CreationAttributes()).unmasked_vendor;
+         return WebGLAny(script_state, lds ? String::FromUtf8(*lds) : gpu_vendor);
+       }
+       SynthesizeGLError(
+--- a/third_party/blink/renderer/modules/webgpu/gpu_adapter.cc
++++ b/third_party/blink/renderer/modules/webgpu/gpu_adapter.cc
+@@ -116,10 +116,13 @@
+   static const bool lds_webgpu_masked =
+       base::CommandLine::InitializedForCurrentProcess() &&
+       base::CommandLine::ForCurrentProcess()->HasSwitch("lds-webgpu-masked");
+-  for (auto [value, field] : {std::pair(&lds.webgpu_vendor, &vendor_),
+-                              std::pair(&lds.webgpu_architecture, &architecture_),
+-                              std::pair(&lds.webgpu_device, &device_),
+-                              std::pair(&lds.webgpu_description, &description_)}) {
++  // The GPU of the requested powerPreference (patch 0126), as Dawn sorts a Mac's two.
++  const gpu::LdsGpuStrings own = gpu::LdsGpuStringsFor(
++      lds, options->hasPowerPreference() ? options->powerPreference().AsCStr() : "default");
++  for (auto [value, field] : {std::pair(&own.webgpu_vendor, &vendor_),
++                              std::pair(&own.webgpu_architecture, &architecture_),
++                              std::pair(&own.webgpu_device, &device_),
++                              std::pair(&own.webgpu_description, &description_)}) {
+     if (lds.masked) {
+       if (lds_webgpu_masked) {
+         *field = g_empty_string;

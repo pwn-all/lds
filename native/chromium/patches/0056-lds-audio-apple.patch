@@ -1,0 +1,1466 @@
+LDS-Features: audio_arch_apple libm_cr
+--- a/content/app/lds_switches_p.inc
++++ b/content/app/lds_switches_p.inc
+@@ -17,10 +17,11 @@
+ }
+ 
+ // patch 0032 (libm_bionic): bionic's sin, cos and sincos; glibc's sinf, cosf and sincosf equal
+-// bionic's only through their FMA variants, so the CPU must have FMA
++// bionic's only through their FMA variants, so the CPU must have FMA. patch 0056 (libm_cr):
++// CORE-MATH's correctly rounded log10f, log2f, powf and exp2f, on any CPU
+ inline const char* Libm(std::string_view v) {
+-  if (v != "bionic") {
+-    return "not bionic";
++  if (v != "bionic" && v != "cr") {
++    return "not bionic or cr";
+   }
+   return SkOpts::LdsLibmSupported(v) ? nullptr : "needs a CPU with FMA";
+ }
+@@ -31,9 +32,10 @@
+ }
+ 
+ // patch 0034 (audio_arch): WebAudio's code paths of a device class; arm64's run on any x86-64 CPU
+-// (the AArch64 model), x64-avx and x64-sse41 need their instructions (vector_math, RustFFT)
++// (the AArch64 model), x64-avx and x64-sse41 need their instructions (vector_math, RustFFT);
++// patch 0056 (audio_arch_apple): arm64-apple, arm64's with the Mac's Biquad
+ inline const char* AudioArch(std::string_view v) {
+-  if (v == "arm64") {
++  if (v == "arm64" || v == "arm64-apple") {
+     return nullptr;
+   }
+   const base::CPU cpu;
+@@ -43,7 +45,7 @@
+   if (v == "x64-sse41") {
+     return cpu.has_sse41() ? nullptr : "this CPU lacks SSE4.1";
+   }
+-  return "not arm64, x64-avx or x64-sse41";
++  return "not arm64, arm64-apple, x64-avx or x64-sse41";
+ }
+ 
+ inline constexpr SwitchRow kSwitchesP[] = {
+--- a/lds/p_audio_arch_unittest.cc
++++ b/lds/p_audio_arch_unittest.cc
+@@ -11,8 +11,11 @@
+ 
+ TEST(LdsAudioArch, StartupCheck) {
+   EXPECT_EQ(lds::LdsSwitchProblem("lds-audio-arch", "arm64"), nullptr);
+-  for (const char* v : {"", "arm64-bionic", "x64", "ARM64"}) {
+-    EXPECT_STREQ(lds::LdsSwitchProblem("lds-audio-arch", v), "not arm64, x64-avx or x64-sse41") << v;
++  EXPECT_EQ(lds::LdsSwitchProblem("lds-audio-arch", "arm64-apple"), nullptr);  // patch 0056
++  for (const char* v : {"", "arm64-bionic", "x64", "ARM64", "apple"}) {
++    EXPECT_STREQ(lds::LdsSwitchProblem("lds-audio-arch", v),
++                 "not arm64, arm64-apple, x64-avx or x64-sse41")
++        << v;
+   }
+   const base::CPU cpu;
+   EXPECT_EQ(lds::LdsSwitchProblem("lds-audio-arch", "x64-avx") == nullptr, cpu.has_avx() && cpu.has_fma3());
+--- a/lds/p_libm_unittest.cc
++++ b/lds/p_libm_unittest.cc
+@@ -1,12 +1,13 @@
+-// Local Device Studio (see native/chromium in LDS): --lds-libm=bionic (patch 0032). sin, cos and
+-// sincos after LdsSetLibm("bionic") against bionic's results for inputs where glibc's differ in
+-// the last bit (bionic's FreeBSD code built for AArch64 and run on qemu-aarch64). The selection is
+-// global to the process, so it runs in a child (EXPECT_EXIT).
++// Local Device Studio (see native/chromium in LDS): --lds-libm=bionic (patch 0032) and cr (patch
++// 0056, at the end). sin, cos and sincos after LdsSetLibm("bionic") against bionic's results for
++// inputs where glibc's differ in the last bit (bionic's FreeBSD code built for AArch64 and run on
++// qemu-aarch64). The selection is global to the process, so it runs in a child (EXPECT_EXIT).
+ 
+ #include <cmath>
+ #include <cstdint>
+ #include <cstdlib>
+ #include <cstring>
++#include <string_view>
+ 
+ #include "testing/gtest/include/gtest/gtest.h"
+ #include "third_party/skia/src/opts/lds_a64/SkLdsRasterArch.h"
+@@ -31,9 +32,55 @@
+     {0x3fe7c58c538ecae0, 0x3fe5a5130a19261f, 0x3fe5a5130a192620, 0x3fe791af7282acbd},
+ };
+ 
+-TEST(LdsLibm, OnlyBionic) {
++TEST(LdsLibm, OnlyBionicOrCr) {
+   EXPECT_FALSE(SkOpts::LdsLibmSupported("glibc"));
+   EXPECT_FALSE(SkOpts::LdsSetLibm("musl"));
++  EXPECT_TRUE(SkOpts::LdsLibmSupported("cr"));  // patch 0056: any x86-64 CPU
++}
++
++// Patch 0056: --lds-libm=cr, CORE-MATH's log2f, powf, exp2f and log10f: x, y (powf) and the
++// correctly rounded result (exact arithmetic), for inputs where this host's glibc 2.43 is 1 ulp off
++// (log10f: where bionic is; glibc 2.43's log10f is correctly rounded).
++struct CrAnswer {
++  const char* fn;
++  uint32_t x, y, cr;
++};
++constexpr CrAnswer kCrAnswers[] = {
++    {"log2f", 0x3f8b0494, 0, 0x3df3f8af},
++    {"log2f", 0x40302b1b, 0, 0x3fbafbdd},
++    {"powf", 0x41200000, 0xbbcfd36f, 0x3f7c49e1},  // 10^y: DecibelsToLinear
++    {"powf", 0x41200000, 0xbec3e419, 0x3ed429d0},
++    {"exp2f", 0xbcde4e88, 0, 0x3f7b3aca},
++    {"exp2f", 0xbdb0e47c, 0, 0x3f711f8a},
++    {"log10f", 0x42498437, 0, 0x3fd9e359},
++};
++
++float F(uint32_t u) {
++  float f;
++  std::memcpy(&f, &u, 4);
++  return f;
++}
++uint32_t U32(float f) {
++  uint32_t u;
++  std::memcpy(&u, &f, 4);
++  return u;
++}
++
++TEST(LdsLibm, CrLog2fPowfExp2fLog10f) {
++  auto child = [] {
++    int bad = !SkOpts::LdsSetLibm("cr");
++    for (const CrAnswer& a : kCrAnswers) {
++      const std::string_view fn = a.fn;
++      volatile float x = F(a.x), y = F(a.y);
++      const float r = fn == "log2f"   ? log2f(x)
++                      : fn == "powf"  ? powf(x, y)
++                      : fn == "exp2f" ? exp2f(x)
++                                      : log10f(x);
++      bad += U32(r) != a.cr;
++    }
++    std::_Exit(bad ? 1 : 0);
++  };
++  EXPECT_EXIT(child(), ::testing::ExitedWithCode(0), "");
+ }
+ 
+ TEST(LdsLibm, BionicSinCosSincos) {
+--- a/skia/BUILD.gn
++++ b/skia/BUILD.gn
+@@ -1126,10 +1126,29 @@
+       "-fno-builtin",
+       "-Wno-everything",  # the FreeBSD sources as bionic has them
+     ]
+-    deps = [ ":skia_lds_libm_aor" ]  # patch 0035
++    deps = [
++      ":skia_lds_libm_aor",  # patch 0035
++      ":skia_lds_libm_cr",  # patch 0056
++    ]
+     visibility = [ ":skia_opts" ]
+   }
+ 
++  # Local Device Studio (native/chromium, patch 0056): --lds-libm=cr. CORE-MATH's correctly rounded
++  # log10f, log2f, powf and exp2f (src/opts/lds_a64/libm/core-math, unchanged; MIT licence, commit
++  # a3fe413fd752, as native/webkit/build.sh pins it), with Chromium's flags: no FP contraction, and
++  # __builtin_fma a call to the C library's fma() where the CPU has no FMA, so any x86-64 CPU runs
++  # them. Only --lds-libm=cr runs them.
++  source_set("skia_lds_libm_cr") {
++    sources = [
++      "//third_party/skia/src/opts/lds_a64/libm/core-math/exp2f.c",
++      "//third_party/skia/src/opts/lds_a64/libm/core-math/log10f.c",
++      "//third_party/skia/src/opts/lds_a64/libm/core-math/log2f.c",
++      "//third_party/skia/src/opts/lds_a64/libm/core-math/powf.c",
++    ]
++    cflags_c = [ "-Wno-everything" ]  # CORE-MATH's sources as they are
++    visibility = [ ":skia_lds_libm" ]
++  }
++
+   # Local Device Studio (native/chromium, patch 0035): arm-optimized-routines' exp, exp2, log,
+   # log2, pow and their float versions (src/opts/lds_a64/libm/aor, unchanged), compiled as bionic
+   # compiles them for arm64 (external/arm-optimized-routines/Android.bp: -O2 -ffp-contract=fast,
+--- a/third_party/blink/renderer/platform/audio/biquad.cc
++++ b/third_party/blink/renderer/platform/audio/biquad.cc
+@@ -40,6 +40,7 @@
+ #include "build/build_config.h"
+ #include "third_party/blink/renderer/platform/audio/audio_utilities.h"
+ #include "third_party/blink/renderer/platform/audio/denormal_disabler.h"
++#include "third_party/blink/renderer/platform/audio/lds_audio_arch.h"
+ #include "third_party/blink/renderer/platform/wtf/math_extras.h"
+ #include "third_party/fdlibm/ieee754.h"
+ #if BUILDFLAG(IS_MAC)
+@@ -48,8 +49,18 @@
+ 
+ namespace blink {
+ 
+-#if BUILDFLAG(IS_MAC)
++#if BUILDFLAG(IS_MAC) || defined(ARCH_CPU_X86_64)
+ constexpr size_t kBiquadBufferSize = 1024;
++
++// Local Device Studio (patch 0056): whether a filter without automation runs the
++// Mac's vDSP_deq22D path: always on a Mac, on x86-64 with --lds-audio-arch=arm64-apple.
++static bool UsesDeq22D() {
++#if BUILDFLAG(IS_MAC)
++  return true;
++#else
++  return LdsAudioApple();
++#endif
++}
+ #endif
+ 
+ // Compute 10^x = exp(x*log(10))
+@@ -58,10 +69,12 @@
+ }
+ 
+ Biquad::Biquad(unsigned render_quantum_frames) {
+-#if BUILDFLAG(IS_MAC)
++#if BUILDFLAG(IS_MAC) || defined(ARCH_CPU_X86_64)
++  if (UsesDeq22D()) {
+   // Allocate two samples more for filter history
+   input_buffer_.Allocate(kBiquadBufferSize + 2);
+   output_buffer_.Allocate(kBiquadBufferSize + 2);
++  }
+ #endif
+ 
+   // Allocate enough space for the a-rate filter coefficients to handle a
+@@ -124,7 +137,8 @@
+     // path.  The structure of the state variable in these cases aren't well
+     // documented so it's not clear how to update them anyway.
+   } else {
+-#if BUILDFLAG(IS_MAC)
++#if BUILDFLAG(IS_MAC) || defined(ARCH_CPU_X86_64)
++    if (UsesDeq22D()) {
+     // Set up filter state.  This is needed in case we're switching from
+     // filtering with variable coefficients (i.e., with automations) to
+     // fixed coefficients (without automations).
+@@ -147,8 +161,10 @@
+     x2_ = input_buffer_[0];
+     y1_ = output_buffer_[1];
+     y2_ = output_buffer_[0];
+-
+-#else
++    return;
++    }
++#endif
++#if !BUILDFLAG(IS_MAC)
+     // Create local copies of member variables
+     double x1 = x1_;
+     double x2 = x2_;
+@@ -185,7 +201,7 @@
+   }
+ }
+ 
+-#if BUILDFLAG(IS_MAC)
++#if BUILDFLAG(IS_MAC) || defined(ARCH_CPU_X86_64)
+ 
+ // Here we have optimized version using Accelerate.framework
+ 
+@@ -228,8 +244,21 @@
+                               base::span<const double, 5> coefficients,
+                               uint32_t frames_to_process) {
+   // Use double-precision for filter stability
++#if BUILDFLAG(IS_MAC)
+   vDSP_deq22D(source.data(), 1, coefficients.data(), dest.data(), 1,
+               frames_to_process);
++#else
++  // Local Device Studio (patch 0056): vDSP_deq22D as Apple documents it, in double precision,
++  //   C[n] = A[n]*B[0] + A[n-1]*B[1] + A[n-2]*B[2] - C[n-1]*B[3] - C[n-2]*B[4], n = 2..N+1,
++  // left to right with each operation rounded (Chromium's -ffp-contract=off). Accelerate's own
++  // order and FMA use are not published; they move the double by a few ulps, which the float
++  // ProcessFast keeps of it shows with a chance of about 2^-28 per sample and ulp.
++  for (size_t n = 2; n < frames_to_process + 2u; ++n) {
++    dest[n] = source[n] * coefficients[0] + source[n - 1] * coefficients[1] +
++              source[n - 2] * coefficients[2] - dest[n - 1] * coefficients[3] -
++              dest[n - 2] * coefficients[4];
++  }
++#endif
+ 
+   // Save history.  Note that `source` and `dest` reference `input_buffer_` and
+   // `output_buffer_` respectively.  These buffers are allocated (in the
+@@ -241,17 +270,18 @@
+   dest[1] = dest[frames_to_process + 1];
+ }
+ 
+-#endif  // BUILDFLAG(IS_MAC)
++#endif  // BUILDFLAG(IS_MAC) || defined(ARCH_CPU_X86_64)
+ 
+ void Biquad::Reset() {
+-#if BUILDFLAG(IS_MAC)
++#if BUILDFLAG(IS_MAC) || defined(ARCH_CPU_X86_64)
++  if (UsesDeq22D()) {
+   // Two extra samples for filter history
+   input_buffer_[0] = 0;
+   input_buffer_[1] = 0;
+ 
+   output_buffer_[0] = 0;
+   output_buffer_[1] = 0;
+-
++  }
+ #endif
+   x1_ = x2_ = y1_ = y2_ = 0;
+ }
+--- a/third_party/blink/renderer/platform/audio/biquad.h
++++ b/third_party/blink/renderer/platform/audio/biquad.h
+@@ -108,7 +108,9 @@
+   AudioDoubleArray a1_;
+   AudioDoubleArray a2_;
+ 
+-#if BUILDFLAG(IS_MAC)
++  // Local Device Studio (patch 0056): x86-64 has the Mac's vDSP_deq22D path too, as a model, for
++  // --lds-audio-arch=arm64-apple (biquad.cc).
++#if BUILDFLAG(IS_MAC) || defined(ARCH_CPU_X86_64)
+   void ProcessFast(base::span<const float> source, base::span<float> dest);
+   void ProcessSliceFast(base::span<double> source,
+                         base::span<double> dest,
+--- a/third_party/blink/renderer/platform/audio/lds_audio_arch.h
++++ b/third_party/blink/renderer/platform/audio/lds_audio_arch.h
+@@ -5,7 +5,12 @@
+ //              AArch64 model (cpu/lds_a64/arm_neon.h), and RustFFT's NEON planner (its neon/
+ //              code on rustfft's own model), as Chrome on an arm64 device computes them;
+ //   x64-avx    the x86-64 code paths with AVX: vector_math's AVX kernels and RustFFT's AVX planner;
+-//   x64-sse41  the same without AVX: vector_math's SSE kernels and RustFFT's SSE4.1 planner.
++//   x64-sse41  the same without AVX: vector_math's SSE kernels and RustFFT's SSE4.1 planner;
++//   arm64-apple (patch 0056) arm64's paths, which Chrome on an Apple Silicon Mac runs
++//              too (CPU_ARM_NEON, RustFFT's NEON planner), with the Mac's own Biquad: a filter
++//              without automation runs vDSP_deq22D (biquad.cc, LdsAudioApple below). vector_math is
++//              vDSP there: its element-wise functions equal NEON's bit for bit; Conv, Vsvesq, Zvmul
++//              and Vsma sum or fuse in an order Apple does not publish and stay NEON's.
+ // The startup check (content/app/lds_switches_p.inc) refused other values and the ones this CPU
+ // cannot run.
+ 
+@@ -28,7 +33,7 @@
+     const std::string v =
+         base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
+             "lds-audio-arch");
+-    return v == "arm64"       ? LdsAudioArch::kArm64
++    return v == "arm64" || v == "arm64-apple" ? LdsAudioArch::kArm64
+            : v == "x64-avx"   ? LdsAudioArch::kX64Avx
+            : v == "x64-sse41" ? LdsAudioArch::kX64Sse41
+                               : LdsAudioArch::kOwn;
+@@ -43,6 +48,18 @@
+ #else
+   return false;
+ #endif
++}
++
++// Local Device Studio (patch 0056): --lds-audio-arch=arm64-apple, the Mac's Biquad on top of arm64.
++inline bool LdsAudioApple() {
++#if defined(ARCH_CPU_X86_64)
++  static const bool apple =
++      base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
++          "lds-audio-arch") == "arm64-apple";
++  return apple;
++#else
++  return false;
++#endif
+ }
+ 
+ }  // namespace blink
+--- a/third_party/skia/src/opts/lds_a64/SkLdsLibm.cpp
++++ b/third_party/skia/src/opts/lds_a64/SkLdsLibm.cpp
+@@ -28,6 +28,8 @@
+ namespace {
+ std::atomic<bool> gBionic{false};
+ bool Bionic() { return gBionic.load(std::memory_order_relaxed); }
++std::atomic<bool> gCr{false};  // patch 0056: --lds-libm=cr
++bool Cr() { return gCr.load(std::memory_order_relaxed); }
+ 
+ using Unary = double (*)(double);
+ using SinCos = void (*)(double, double*, double*);
+@@ -50,6 +52,9 @@
+ 
+ namespace SkOpts {
+ bool LdsLibmSupported(std::string_view libm) {
++    if (libm == "cr") {
++        return true;  // patch 0056: plain C with fma() calls, any x86-64 CPU
++    }
+     SkCpu::CacheRuntimeFeatures();
+     return libm == "bionic" && SkCpu::Supports(SkX64::FMA);
+ }
+@@ -58,7 +63,7 @@
+     if (!LdsLibmSupported(libm)) {
+         return false;
+     }
+-    gBionic.store(true, std::memory_order_relaxed);
++    (libm == "cr" ? gCr : gBionic).store(true, std::memory_order_relaxed);
+     return true;
+ }
+ }  // namespace SkOpts
+@@ -116,20 +121,49 @@
+     extern "C" __attribute__((visibility("hidden"))) T name(T x, T y) noexcept {    \
+         return Bionic() ? bionic(x, y) : Glibc<T (*)(T, T)>(gLds_##name, #name)(x, y); \
+     }
++// Local Device Studio (patch 0056): --lds-libm=cr, a Mac identity's stand-in for
++// Apple's libm, not reproduced: CORE-MATH's correctly rounded log10f, log2f, powf and exp2f
++// (libm/core-math, unchanged), the float functions whose last bit reaches WebAudio's output
++// (decibels, PeriodicWave's table choice, detune; clang turns the Mac's powf(10, x) into Apple's
++// __exp10f, whose correctly rounded value is powf's). Apple's are correctly rounded but for 511
++// (log10f), 604 (log2f) and about 2 million (exp10f, exp2f) of the 2^32 inputs (Gladman et al.,
++// "Accuracy of Mathematical Functions", 2026); glibc 2.43's log2f misses about 1 in 1000 between 1
++// and 2048. The rest stays glibc's: WebAudio's double sin, exp, exp2 and pow end in floats or
++// integers, which a double's last bit moves about once in 2^28 calls.
++extern "C" {
++float cr_exp2f(float);
++float cr_log10f(float);
++float cr_log2f(float);
++float cr_powf(float, float);
++}
++#define LDS_LIBM1_CR(T, name, bionic, cr)                                                     \
++    static std::atomic<void*> gLds_##name;                                                   \
++    extern "C" __attribute__((visibility("hidden"))) T name(T x) noexcept {                  \
++        return Bionic() ? bionic(x) : Cr() ? cr(x) : Glibc<T (*)(T)>(gLds_##name, #name)(x); \
++    }
++#define LDS_LIBM2_CR(T, name, bionic, cr)                                              \
++    static std::atomic<void*> gLds_##name;                                            \
++    extern "C" __attribute__((visibility("hidden"))) T name(T x, T y) noexcept {      \
++        return Bionic() ? bionic(x, y)                                                \
++               : Cr()   ? cr(x, y)                                                    \
++                        : Glibc<T (*)(T, T)>(gLds_##name, #name)(x, y);               \
++    }
+ LDS_LIBM1(double, exp, lds_aor_exp)
+ LDS_LIBM1(double, exp2, lds_aor_exp2)
+ LDS_LIBM1(double, log, lds_aor_log)
+ LDS_LIBM1(double, log2, lds_aor_log2)
+ LDS_LIBM2(double, pow, lds_aor_pow)
+ LDS_LIBM1(float, expf, lds_aor_expf)
+-LDS_LIBM1(float, exp2f, lds_aor_exp2f)
++LDS_LIBM1_CR(float, exp2f, lds_aor_exp2f, cr_exp2f)
+ LDS_LIBM1(float, logf, lds_aor_logf)
+-LDS_LIBM1(float, log2f, lds_aor_log2f)
+-LDS_LIBM2(float, powf, lds_aor_powf)
++LDS_LIBM1_CR(float, log2f, lds_aor_log2f, cr_log2f)
++LDS_LIBM2_CR(float, powf, lds_aor_powf, cr_powf)
+ LDS_LIBM1(double, atan, lds_bsd_atan)
+ LDS_LIBM2(double, atan2, lds_bsd_atan2)
+ LDS_LIBM2(double, hypot, lds_bsd_hypot)
+-LDS_LIBM1(float, log10f, lds_bsd_log10f)
++LDS_LIBM1_CR(float, log10f, lds_bsd_log10f, cr_log10f)
+ LDS_LIBM1(float, acosf, lds_bsd_acosf)
+ #undef LDS_LIBM1
+ #undef LDS_LIBM2
++#undef LDS_LIBM1_CR
++#undef LDS_LIBM2_CR
+--- a/third_party/skia/src/opts/lds_a64/SkLdsRasterArch.h
++++ b/third_party/skia/src/opts/lds_a64/SkLdsRasterArch.h
+@@ -15,8 +15,9 @@
+ // Whether this CPU runs the code paths of `arch` (the browser's startup check, before Skia starts).
+ bool LdsRasterArchSupported(std::string_view arch);
+ 
+-// Makes the process's sin, cos and sincos those of `libm` ("bionic": Android's). Call it at
+-// startup. false (nothing changed): `libm` is unknown, or this CPU lacks what it needs (FMA).
++// Makes the process's sin, cos and sincos those of `libm` ("bionic": Android's; "cr", patch 0056:
++// CORE-MATH's log10f, log2f, powf and exp2f). Call it at startup. false (nothing changed): `libm`
++// is unknown, or this CPU lacks what it needs (FMA).
+ bool LdsSetLibm(std::string_view libm);
+ 
+ // Whether LdsSetLibm(libm) would succeed on this CPU.
+--- /dev/null
++++ b/third_party/skia/src/opts/lds_a64/libm/core-math/LICENSE
+@@ -0,0 +1,20 @@
++The CORE-MATH code is distributed under the following license
++(MIT license, https://spdx.org/licenses/MIT).
++
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files (the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++SOFTWARE.
+--- /dev/null
++++ b/third_party/skia/src/opts/lds_a64/libm/core-math/exp2f.c
+@@ -0,0 +1,138 @@
++/* Correctly-rounded 2^x function for binary32 value.
++
++Copyright (c) 2023-2025 Alexei Sibidanov.
++
++This file is part of the CORE-MATH project
++(https://core-math.gitlabpages.inria.fr/).
++
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files (the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++SOFTWARE.
++*/
++
++#include <stdint.h>
++#ifdef CORE_MATH_SUPPORT_ERRNO
++#include <errno.h>
++#endif
++
++// Warning: clang also defines __GNUC__
++#if defined(__GNUC__) && !defined(__clang__)
++#pragma GCC diagnostic ignored "-Wunknown-pragmas"
++#endif
++
++#pragma STDC FENV_ACCESS ON
++
++typedef union {float f; uint32_t u;} b32u32_u;
++typedef union {double f; uint64_t u;} b64u64_u;
++
++// deal with x=nan, x < -149 and x >= 128
++static float as_special(float x){
++  b32u32_u t = {.f = x};
++  uint32_t ux = t.u<<1;
++  if(ux >= 0xffu<<24) { // x is inf or nan
++    if(ux > 0xffu<<24) return x + x; // x = nan
++    static const float ir[] = {__builtin_inff(), 0.0f};
++    return ir[t.u>>31]; // x = +-inf
++  }
++  if(t.u>=0xc3150000u){ // x < -149
++    double z = x, y = 0x1p-149 + (z + 149)*0x1p-150;
++    y = __builtin_fmax(y, 0x1p-151);
++    float r = y;
++#ifdef CORE_MATH_SUPPORT_ERRNO
++    errno = ERANGE; // underflow
++#endif
++    return r;
++  }
++  // now x >= 128
++  float r = 0x1p127f * 0x1p127f;
++#ifdef CORE_MATH_SUPPORT_ERRNO
++  errno = ERANGE; // overflow
++#endif
++  return r;
++}
++
++float cr_exp2f(float x){
++  static const b64u64_u tb[] =
++    {{0x1.0000000000000p+0}, {0x1.02c9a3e778061p+0}, {0x1.059b0d3158574p+0}, {0x1.0874518759bc8p+0},
++     {0x1.0b5586cf9890fp+0}, {0x1.0e3ec32d3d1a2p+0}, {0x1.11301d0125b51p+0}, {0x1.1429aaea92de0p+0},
++     {0x1.172b83c7d517bp+0}, {0x1.1a35beb6fcb75p+0}, {0x1.1d4873168b9aap+0}, {0x1.2063b88628cd6p+0},
++     {0x1.2387a6e756238p+0}, {0x1.26b4565e27cddp+0}, {0x1.29e9df51fdee1p+0}, {0x1.2d285a6e4030bp+0},
++     {0x1.306fe0a31b715p+0}, {0x1.33c08b26416ffp+0}, {0x1.371a7373aa9cbp+0}, {0x1.3a7db34e59ff7p+0},
++     {0x1.3dea64c123422p+0}, {0x1.4160a21f72e2ap+0}, {0x1.44e086061892dp+0}, {0x1.486a2b5c13cd0p+0},
++     {0x1.4bfdad5362a27p+0}, {0x1.4f9b2769d2ca7p+0}, {0x1.5342b569d4f82p+0}, {0x1.56f4736b527dap+0},
++     {0x1.5ab07dd485429p+0}, {0x1.5e76f15ad2148p+0}, {0x1.6247eb03a5585p+0}, {0x1.6623882552225p+0},
++     {0x1.6a09e667f3bcdp+0}, {0x1.6dfb23c651a2fp+0}, {0x1.71f75e8ec5f74p+0}, {0x1.75feb564267c9p+0},
++     {0x1.7a11473eb0187p+0}, {0x1.7e2f336cf4e62p+0}, {0x1.82589994cce13p+0}, {0x1.868d99b4492edp+0},
++     {0x1.8ace5422aa0dbp+0}, {0x1.8f1ae99157736p+0}, {0x1.93737b0cdc5e5p+0}, {0x1.97d829fde4e50p+0},
++     {0x1.9c49182a3f090p+0}, {0x1.a0c667b5de565p+0}, {0x1.a5503b23e255dp+0}, {0x1.a9e6b5579fdbfp+0},
++     {0x1.ae89f995ad3adp+0}, {0x1.b33a2b84f15fbp+0}, {0x1.b7f76f2fb5e47p+0}, {0x1.bcc1e904bc1d2p+0},
++     {0x1.c199bdd85529cp+0}, {0x1.c67f12e57d14bp+0}, {0x1.cb720dcef9069p+0}, {0x1.d072d4a07897cp+0},
++     {0x1.d5818dcfba487p+0}, {0x1.da9e603db3285p+0}, {0x1.dfc97337b9b5fp+0}, {0x1.e502ee78b3ff6p+0},
++     {0x1.ea4afa2a490dap+0}, {0x1.efa1bee615a27p+0}, {0x1.f50765b6e4540p+0}, {0x1.fa7c1819e90d8p+0}};
++
++  b32u32_u t = {.f = x};
++  if(__builtin_expect((t.u&0xffff)==0, 0)){ // x maybe integer
++    int k = ((t.u>>23)&0xff)-127; // 2^k <= |x| < 2^(k+1)
++    if(__builtin_expect(k>=0 && k<9 && (t.u<<(9+k)) == 0, 0)){
++      // x integer, with 1 <= |x| < 2^9
++      int msk = (int)t.u>>31;
++      int m = ((t.u&0x7fffff)|(1<<23))>>(23-k);
++      m = (m^msk) - msk + 127;
++      if(m>0 && m<255){
++	t.u = m<<23;
++	return t.f;
++      } else if(m<=0 && m>-23){
++        /* If f(x) underflows but is exact, no underflow exception should be
++           raised (cf IEEE 754-2019). */
++	t.u = 1<<(22+m);
++        return t.f;
++      }
++    }
++  }
++  uint32_t ux = t.u<<1;
++  if (__builtin_expect(ux>=0x86000000u || ux<0x65000000u, 0)){
++    // |x| >= 128 or x=nan or |x| < 0x1p-26
++    if(__builtin_expect(ux<0x65000000u, 1)) return 1.0f + x; // |x| < 0x1p-26
++    // if x < -149 or 128 <= x we call as_special()
++    if(!(t.u>=0xc3000000u && t.u<0xc3150000u)) return as_special(x);
++  }
++  double offd = 0x1.8p46, xd = x, h = xd - ((xd + offd) - offd), h2 = h*h;
++  b32u32_u u = {.f = x + 0x1.8p17f};
++  b64u64_u sv = tb[u.u&0x3f];
++  sv.u += (uint64_t)(u.u>>6)<<52;
++  static const double b[] = {1, 0x1.62e42fef4c4e7p-1, 0x1.ebfd1b232f475p-3, 0x1.c6b19384ecd93p-5};
++  double r = sv.f*((b[0] + h*b[1]) + h2*(b[2] + h*b[3])), eps = 0x1.3d8p-33;
++  float ub = r, lb = r - r*eps;
++  if(__builtin_expect(ub != lb, 1)){
++    if(__builtin_expect(ux<=0x79e7526eu, 0)){
++      if(t.u == 0x3b429d37u) return 0x1.00870ap+0f - 0x1p-25f;
++      if(t.u == 0xbcf3a937u) return 0x1.f58d62p-1f - 0x1p-26f;
++      if(t.u == 0xb8d3d026u) return 0x1.fff6d2p-1f + 0x1p-26f;
++    }
++    static const double c[] =
++      {0x1.62e42fefa39efp-1, 0x1.ebfbdff82c58fp-3, 0x1.c6b08d702e0edp-5, 0x1.3b2ab6fb92e5ep-7,
++       0x1.5d886e6d54203p-10, 0x1.430976b8ce6efp-13};
++    r = sv.f + (sv.f*h)*((c[0] + h*c[1]) + h2*((c[2] + h*c[3]) + h2*(c[4] + h*c[5])));
++    ub = r;
++  }
++#ifdef CORE_MATH_SUPPORT_ERRNO
++  // for x < -126, exp2(x) underflows, whatever the rounding mode
++  if (x < -126.0f)
++    errno = ERANGE; // underflow
++#endif
++  return ub;
++}
+--- /dev/null
++++ b/third_party/skia/src/opts/lds_a64/libm/core-math/log10f.c
+@@ -0,0 +1,150 @@
++/* Correctly-rounded radix-10 logarithm function for binary32 value.
++
++Copyright (c) 2022-2026 Alexei Sibidanov <sibid@uvic.ca>.
++
++This file is part of the CORE-MATH project
++(https://core-math.gitlabpages.inria.fr/).
++
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files (the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++SOFTWARE.
++*/
++
++#include <stdint.h>
++#ifdef CORE_MATH_SUPPORT_ERRNO
++#include <errno.h>
++#endif
++#include <fenv.h> // for feraiseexcept, FE_DIVBYZERO, FE_INVALID
++
++// Warning: clang also defines __GNUC__
++#if defined(__GNUC__) && !defined(__clang__)
++#pragma GCC diagnostic ignored "-Wunknown-pragmas"
++#endif
++
++#pragma STDC FENV_ACCESS ON
++
++typedef union {float f; uint32_t u;} b32u32_u;
++typedef union {double f; uint64_t u;} b64u64_u;
++
++static __attribute__((noinline)) float as_special(float x){
++  b32u32_u t = {.f = x};
++  uint32_t ux = t.u, ax = ux<<1;
++  if(ax == 0u){ // x = +/-0.0
++#ifdef CORE_MATH_SUPPORT_ERRNO
++    errno = ERANGE;
++#endif
++    feraiseexcept(FE_DIVBYZERO);
++    t.u = 0x1ffu<<23;
++    return t.f;
++  }
++  if(ux == 0x7f800000u) return x; // x=+inf
++  if(ax > 0xff000000u) return x + x; // x=nan
++#ifdef CORE_MATH_SUPPORT_ERRNO
++  errno = EDOM;
++#endif
++  feraiseexcept(FE_INVALID);
++  t.u = 0x1ff8u<<19;
++  return t.f; // x<0
++}
++
++float cr_log10f(float x){
++  // reciprocal of 1+i/64 (i=0..64) rounded to 29 bits
++  static const double tr[] = {
++    0x1p+0, 0x1.f81f82p-1, 0x1.f07c1fp-1, 0x1.e9131acp-1,
++    0x1.e1e1e1ep-1, 0x1.dae6077p-1, 0x1.d41d41dp-1, 0x1.cd85689p-1,
++    0x1.c71c71cp-1, 0x1.c0e0704p-1, 0x1.bacf915p-1, 0x1.b4e81b5p-1,
++    0x1.af286bdp-1, 0x1.a98ef6p-1, 0x1.a41a41ap-1, 0x1.9ec8e95p-1,
++    0x1.999999ap-1, 0x1.948b0fdp-1, 0x1.8f9c19p-1, 0x1.8acb90fp-1,
++    0x1.8618618p-1, 0x1.8181818p-1, 0x1.7d05f41p-1, 0x1.78a4c81p-1,
++    0x1.745d174p-1, 0x1.702e05cp-1, 0x1.6c16c17p-1, 0x1.6816817p-1,
++    0x1.642c859p-1, 0x1.605816p-1, 0x1.5c9882cp-1, 0x1.58ed231p-1,
++    0x1.5555555p-1, 0x1.51d07ebp-1, 0x1.4e5e0a7p-1, 0x1.4afd6ap-1,
++    0x1.47ae148p-1, 0x1.446f865p-1, 0x1.4141414p-1, 0x1.3e22cbdp-1,
++    0x1.3b13b14p-1, 0x1.3813814p-1, 0x1.3521cfbp-1, 0x1.323e34ap-1,
++    0x1.2f684bep-1, 0x1.2c9fb4ep-1, 0x1.29e412ap-1, 0x1.27350b9p-1,
++    0x1.2492492p-1, 0x1.21fb781p-1, 0x1.1f7047ep-1, 0x1.1cf06aep-1,
++    0x1.1a7b961p-1, 0x1.1811812p-1, 0x1.15b1e5fp-1, 0x1.135c811p-1,
++    0x1.1111111p-1, 0x1.0ecf56cp-1, 0x1.0c9715p-1, 0x1.0a6810ap-1,
++    0x1.0842108p-1, 0x1.0624dd3p-1, 0x1.041041p-1, 0x1.0204081p-1,
++    0.5};
++  // logarithms of the reciprocals with offset
++  static const double tl[] = {
++    -0x1.2p-46, 0x1.b947689310dfap-8, 0x1.b5e909c96d11bp-7, 0x1.45f4f59ed1e08p-6,
++    0x1.af5f92cbd8bc1p-6, 0x1.0ba01a606dcdep-5, 0x1.3ed119b9a29cdp-5, 0x1.714834298ed14p-5,
++    0x1.a30a9d983564cp-5, 0x1.d41d512670665p-5, 0x1.02428c0f65442p-4, 0x1.1a23444eecb67p-4,
++    0x1.31b30543f4bddp-4, 0x1.48f3ed39bfc2dp-4, 0x1.5fe8049a0e34bp-4, 0x1.769140a6a9f3p-4,
++    0x1.8cf1836c98bdbp-4, 0x1.a30a9d55540cap-4, 0x1.b8de4d1ee8167p-4, 0x1.ce6e4202ca20fp-4,
++    0x1.e3bc1accacd3p-4, 0x1.f8c9683b5aafdp-4, 0x1.06cbd68ca9a03p-3, 0x1.11142f19df6c5p-3,
++    0x1.1b3e71fa7a913p-3, 0x1.254b4d37a4677p-3, 0x1.2f3b6912cbe9cp-3, 0x1.390f68311581ap-3,
++    0x1.42c7e7fffc53dp-3, 0x1.4c65808c78cd1p-3, 0x1.55e8c50751beap-3, 0x1.5f52445dec36cp-3,
++    0x1.68a288c3f1195p-3, 0x1.71da17bdf0cadp-3, 0x1.7af973608af6ep-3, 0x1.84011952a250ep-3,
++    0x1.8cf1837a7e9f4p-3, 0x1.95cb2891e436ap-3, 0x1.9e8e7b0f86974p-3, 0x1.a73beaa5db121p-3,
++    0x1.afd3e39455867p-3, 0x1.b856cf060d985p-3, 0x1.c0c5134de1f9p-3, 0x1.c91f1371bc934p-3,
++    0x1.d1652ffcd3ee8p-3, 0x1.d997c6f635e09p-3, 0x1.e1b733ab90edp-3, 0x1.e9c3ceadac7ebp-3,
++    0x1.f1bdeec43a29ap-3, 0x1.f9a5e7a5fa392p-3, 0x1.00be05ac02ef5p-2, 0x1.04a054d81a29ep-2,
++    0x1.087a0835957c5p-2, 0x1.0c4b4570994e1p-2, 0x1.101431aa1fe1bp-2, 0x1.13d4f08b98da2p-2,
++    0x1.178da53edb85cp-2, 0x1.1b3e71e9f9d22p-2, 0x1.1ee777defdeb7p-2, 0x1.2288d7b48e205p-2,
++    0x1.2622b0f52e469p-2, 0x1.29b522a4c62dep-2, 0x1.2d404b0e30f4ap-2, 0x1.30c4478f3fbafp-2,
++    0x1.34413509f78dfp-2};
++  // 10^n
++  static const union{float f; uint32_t u;} st[] = {
++    {0x1.2a05f2p+33}, {0x1.4p+3}, {0x1.9p+6}, {0}, {0x1.f4p+9}, {0}, {0x1.388p+13}, {0x1.86ap+16},
++    {0}, {0x1.e848p+19}, {0}, {0x1.312dp+23}, {0x1.7d784p+26}, {0}, {0x1.dcd65p+29}, {0x1p+0}};
++  static const double b[] = {
++    0x1.bcb7b15d35067p-2, -0x1.bcbb1cd29cbafp-3, 0x1.2870e2624ce4ep-3};
++  static const double c[] =
++    {0x1.bcb7b1526e50ep-2, -0x1.bcb7b1526e53dp-3, 0x1.287a7636f3fa2p-3, -0x1.bcb7b146a14b3p-4,
++     0x1.63c627d5219cbp-4, -0x1.2880736c8762dp-4, 0x1.fc1ecf913961ap-5};
++  // ln(2)/ln(10)
++  const double ln10 = 0x1.34413509f79ffp-2, ln10h = 0x1.34413509f7ap-2, ln10l = -0x1.0cee0ed4ca7e9p-54;
++  b32u32_u t = {.f = x};
++  uint32_t ux = t.u;
++  if(__builtin_expect(ux >= 0x7f800000u, 0)) return as_special(x); // <=-0, nan, inf
++  if(__builtin_expect(ux == st[(ux>>24)&0xf].u, 0)) { // x = 10^n
++    unsigned je = ((int)ux>>23) - 126;
++    je = (je*0x4d104d4)>>28;
++    return je;
++  }
++  if(__builtin_expect(ux <  0x00800000u, 0)){
++    if(__builtin_expect(ux == 0u, 0)) return as_special(x); // x=+0
++    // subnormal
++    int n = __builtin_clz(ux) - 8;
++    ux <<= n;
++    ux -= n<<23;
++  }
++  int e = ((int)ux>>23)-127;
++  int64_t m = ux&((1<<23)-1), j = (m + (1<<(23-7)))>>(23-6);
++  b64u64_u tz = {.u = (m<<(52-23))|(0x3ffull<<52)};
++  double z = tz.f*tr[j] - 1, z2 = z*z;
++  double r = ((e*ln10 + tl[j]) + z*b[0]) + z2*(b[1] + z*b[2]);
++  float ub = r, lb = r + 0x1.af23fp-34;
++  if(__builtin_expect(ub != lb, 0)){
++    double f = z*((c[0] + z*c[1]) + z2*((c[2] + z*c[3]) + z2*(c[4] + z*c[5] + z2*c[6])));
++    f += ln10l*e;
++    f += tl[j]-tl[0];
++    double el = e*ln10h;
++    r = el + f;
++    ub = r;
++    tz.f = r;
++    if(__builtin_expect(!((tz.u)&((1<<28)-1)), 0) ){
++      double dr = (el - r) + f;
++      r += dr*32;
++      ub = r;
++    }
++  }
++  return ub;
++}
+--- /dev/null
++++ b/third_party/skia/src/opts/lds_a64/libm/core-math/log2f.c
+@@ -0,0 +1,126 @@
++/* Correctly-rounded binary logarithm function for binary32 value.
++
++Copyright (c) 2022-2026 Alexei Sibidanov <sibid@uvic.ca>
++
++This file is part of the CORE-MATH project
++(https://core-math.gitlabpages.inria.fr/).
++
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files (the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++SOFTWARE.
++*/
++
++#include <stdint.h>
++#ifdef CORE_MATH_SUPPORT_ERRNO
++#include <errno.h>
++#endif
++
++// Warning: clang also defines __GNUC__
++#if defined(__GNUC__) && !defined(__clang__)
++#pragma GCC diagnostic ignored "-Wunknown-pragmas"
++#endif
++
++#pragma STDC FENV_ACCESS ON
++
++typedef union {float f; uint32_t u;} b32u32_u;
++typedef union {double f; uint64_t u;} b64u64_u;
++
++static __attribute__((noinline)) float as_special(float x){
++  b32u32_u t = {.f = x};
++  uint32_t ux = t.u, ax = ux<<1;
++  if(ax == 0u){ // +/-0.0
++#ifdef CORE_MATH_SUPPORT_ERRNO
++    errno = ERANGE;
++#endif
++    return -1.0f/0.0f; // to raise FE_DIVBYZERO
++  }
++  if(ux == 0x7f800000u) return x; // +inf
++  if(ax > 0xff000000u) return x + x; // nan
++#ifdef CORE_MATH_SUPPORT_ERRNO
++  errno = EDOM;
++#endif
++  return 0.0f/0.0f; // to raise FE_INVALID and return nan
++}
++
++float cr_log2f(float x) {
++  static const double ix[] = {
++    0x1p+0, 0x1.f81f82p-1, 0x1.f07c1fp-1, 0x1.e9131acp-1,
++    0x1.e1e1e1ep-1, 0x1.dae6077p-1, 0x1.d41d41dp-1, 0x1.cd85689p-1,
++    0x1.c71c71cp-1, 0x1.c0e0704p-1, 0x1.bacf915p-1, 0x1.b4e81b5p-1,
++    0x1.af286bdp-1, 0x1.a98ef6p-1, 0x1.a41a41ap-1, 0x1.9ec8e95p-1,
++    0x1.999999ap-1, 0x1.948b0fdp-1, 0x1.8f9c19p-1, 0x1.8acb90fp-1,
++    0x1.8618618p-1, 0x1.8181818p-1, 0x1.7d05f41p-1, 0x1.78a4c81p-1,
++    0x1.745d174p-1, 0x1.702e05cp-1, 0x1.6c16c17p-1, 0x1.6816817p-1,
++    0x1.642c859p-1, 0x1.605816p-1, 0x1.5c9882cp-1, 0x1.58ed231p-1,
++    0x1.5555555p-1, 0x1.51d07ebp-1, 0x1.4e5e0a7p-1, 0x1.4afd6ap-1,
++    0x1.47ae148p-1, 0x1.446f865p-1, 0x1.4141414p-1, 0x1.3e22cbdp-1,
++    0x1.3b13b14p-1, 0x1.3813814p-1, 0x1.3521cfbp-1, 0x1.323e34ap-1,
++    0x1.2f684bep-1, 0x1.2c9fb4ep-1, 0x1.29e412ap-1, 0x1.27350b9p-1,
++    0x1.2492492p-1, 0x1.21fb781p-1, 0x1.1f7047ep-1, 0x1.1cf06aep-1,
++    0x1.1a7b961p-1, 0x1.1811812p-1, 0x1.15b1e5fp-1, 0x1.135c811p-1,
++    0x1.1111111p-1, 0x1.0ecf56cp-1, 0x1.0c9715p-1, 0x1.0a6810ap-1,
++    0x1.0842108p-1, 0x1.0624dd3p-1, 0x1.041041p-1, 0x1.0204081p-1, 0.5};
++
++  static const double lix[] = {
++    0x0p+0, -0x1.6e7966ead8ac5p-6, -0x1.6bad38119a13ap-5, -0x1.0eb389ee9f56p-4,
++    -0x1.663f6fc3a678dp-4, -0x1.bc8423d408321p-4, -0x1.08c588e79f8e9p-3, -0x1.32ae9e28fc362p-3,
++    -0x1.5c01a3cde7f74p-3, -0x1.84c2bccf005a9p-3, -0x1.acf5e2c156d8fp-3, -0x1.d49ee4b90c47cp-3,
++    -0x1.fbc16b67c143bp-3, -0x1.11307dc445fecp-2, -0x1.24407abf4dc03p-2, -0x1.37124cede831fp-2,
++    -0x1.49a784a5bc715p-2, -0x1.5c01a3965cc38p-2, -0x1.6e221cc2bb868p-2, -0x1.800a564aa10b6p-2,
++    -0x1.91bba8a906b7fp-2, -0x1.a33760adbb56ep-2, -0x1.b47ebf91d417cp-2, -0x1.c592faf028f8ep-2,
++    -0x1.d6753e1a43e85p-2, -0x1.e726aa2157f61p-2, -0x1.f7a8567cd1cbdp-2, -0x1.03fda8a93ea1cp-1,
++    -0x1.0c10500ed4feep-1, -0x1.140c9fb5a8f7fp-1, -0x1.1bf311daefb44p-1, -0x1.23c41d317edc1p-1,
++    -0x1.2b80347f8250cp-1, -0x1.3327c6a752222p-1, -0x1.3abb3fb080128p-1, -0x1.423b07f5114e5p-1,
++    -0x1.49a784b14715p-1, -0x1.5101187e9b871p-1, -0x1.5848226c6c7c3p-1, -0x1.5f7cff3de8f2ap-1,
++    -0x1.66a008d8ede91p-1, -0x1.6db19694a04aap-1, -0x1.74b1fd6b5e715p-1, -0x1.7ba18f99ce2a5p-1,
++    -0x1.82809d4d79ba9p-1, -0x1.894f749cf5047p-1, -0x1.900e615bac2f7p-1, -0x1.96bdad16f516p-1,
++    -0x1.9d5d9fe08baefp-1, -0x1.a3ee7f3e4a7ebp-1, -0x1.aa708f4de7fep-1, -0x1.b0e4125ca68fep-1,
++    -0x1.b74948f9a72bp-1, -0x1.bda071b77c9e2p-1, -0x1.c3e9ca4193f99p-1, -0x1.ca258dd397814p-1,
++    -0x1.d053f6d543325p-1, -0x1.d6753dfedaa39p-1, -0x1.dc899aa874b31p-1, -0x1.e29142f2e8b3dp-1,
++    -0x1.e88c6b41b14aep-1, -0x1.ee7b4718b4414p-1, -0x1.f45e08c87b09p-1, -0x1.fa34e117d8785p-1,
++    -0x1p+0
++  };
++  static const double b[] = {
++    0x1.7154765bab2b5p+0, -0x1.71574d6939f6cp-1, 0x1.ec60b584ca47fp-2};
++  static const double c[] = {
++    0x1.71547652b8314p+0, -0x1.71547652b7f67p-1, 0x1.ec709db872c63p-2,
++    -0x1.715476b064cdfp-2, 0x1.277c72c15441fp-2, -0x1.ec4ff35b64c31p-3};
++
++  b32u32_u t = {.f = x};
++  uint32_t ux = t.u;
++  if(__builtin_expect(ux >= 0x7f800000u, 0)) return as_special(x); // <=-0, nan, inf
++  if(__builtin_expect(ux<(1u<<23), 0)){ // subnormal
++    if(__builtin_expect(ux == 0u, 0)) return as_special(x); // +0
++    int n = __builtin_clz(ux) - 8;
++    ux <<= n;
++    ux -= n<<23;
++  }
++  int e = ((int32_t)ux>>23) - 0x7f;
++  uint32_t m = ux&(~0u>>9);
++  if(__builtin_expect(!m, 0)) return e;
++  int32_t j = (m + (1<<(23-7)))>>(23-6);
++  b64u64_u xd = {.u = (uint64_t)m<<(52-23) | 0x3ffull<<52};
++  double z = xd.f*ix[j] - 1.0, z2 = z*z, el = e - lix[j];
++  double f = (el + z*b[0]) + z2*(b[1] + z*b[2]);
++  float lb = f , ub = f + 0x1.661p-32;
++  if(__builtin_expect(lb==ub, 1)) return lb;
++  double c0 = c[0] + z*c[1];
++  double c2 = c[2] + z*c[3];
++  double c4 = c[4] + z*c[5];
++  c0 += z2*(c2 + z2*c4);
++  return el + z*c0;
++}
+--- /dev/null
++++ b/third_party/skia/src/opts/lds_a64/libm/core-math/powf.c
+@@ -0,0 +1,576 @@
++/* Correctly-rounded power function for binary32 values.
++
++Copyright (c) 2022-2025 Alexei Sibidanov and Paul Zimmermann
++
++This file is part of the CORE-MATH project
++(https://core-math.gitlabpages.inria.fr/).
++
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files (the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++SOFTWARE.
++*/
++
++#include <stdint.h>
++#ifdef CORE_MATH_SUPPORT_ERRNO
++#include <errno.h>
++#endif
++#include <fenv.h> // for fegetround, FE_TONEAREST, FE_UPWARD
++#ifdef __x86_64__
++#include <x86intrin.h>
++#define FLAG_T uint32_t
++#else
++#define FLAG_T fexcept_t
++#endif
++
++// Warning: clang also defines __GNUC__
++#if defined(__GNUC__) && !defined(__clang__)
++#pragma GCC diagnostic ignored "-Wunknown-pragmas"
++#endif
++
++#pragma STDC FENV_ACCESS ON
++
++typedef union {float f; uint32_t u;} b32u32_u;
++typedef union {double f; uint64_t u;} b64u64_u;
++
++/* __builtin_roundeven was introduced in gcc 10:
++   https://gcc.gnu.org/gcc-10/changes.html,
++   and in clang 17 */
++#if ((defined(__GNUC__) && __GNUC__ >= 10) || (defined(__clang__) && __clang_major__ >= 17)) && !defined(_MSC_VER) && (defined(__aarch64__) || defined(__x86_64__) || defined(__i386__))
++# define roundeven_finite(x) __builtin_roundeven (x)
++#else
++/* round x to nearest integer, breaking ties to even */
++static double
++roundeven_finite (double x)
++{
++  double ix;
++# if (defined(__GNUC__) || defined(__clang__)) && (defined(__AVX__) || defined(__SSE4_1__) || (__ARM_ARCH >= 8))
++#  if defined __AVX__
++   __asm__("vroundsd $0x8,%1,%1,%0":"=x"(ix):"x"(x));
++#  elif __ARM_ARCH >= 8
++   __asm__ ("frintn %d0, %d1":"=w"(ix):"w"(x));
++#  else /* __SSE4_1__ */
++   __asm__("roundsd $0x8,%1,%0":"=x"(ix):"x"(x));
++#  endif
++# else
++  ix = __builtin_round (x); /* nearest, away from 0 */
++  if (__builtin_fabs (ix - x) == 0.5)
++  {
++    /* if ix is odd, we should return ix-1 if x>0, and ix+1 if x<0 */
++    union { double f; uint64_t n; } u, v;
++    u.f = ix;
++    v.f = ix - __builtin_copysign (1.0, x);
++    /* Warning: v.n is 0 when x=0.5; while u.n cannot be zero since ix
++       is rounded away from zero. */
++    if (v.n == 0 || __builtin_ctzll (v.n) > __builtin_ctzll (u.n))
++      ix = v.f;
++  }
++# endif
++  return ix;
++}
++#endif
++
++static inline int is_signalingf(float x) {
++  b32u32_u u = {.f = x};
++  /* To keep the following comparison simple, toggle the quiet/signaling bit,
++   so that it is set for sNaNs.  This is inverse to IEEE 754-2008 (as well as
++   common practice for IEEE 754-1985).  */
++  u.u ^= 0x00400000;
++  /* We have to compare for greater (instead of greater or equal), because x's
++     significand being all-zero designates infinity not NaN.  */
++  return (u.u & 0x7fffffff) > 0x7fc00000;
++}
++
++#ifdef CORE_MATH_SUPPORT_ERRNO
++// assume x is not NaN
++static inline int is_inf (float x) {
++  b32u32_u u = {.f = x};
++  return (u.u << 1) >= 0xff000000ull;
++}
++#endif
++
++static inline double muldd(double xh, double xl, double ch, double cl, double *l){
++  double ahlh = ch*xl, alhh = cl*xh, ahhh = ch*xh, ahhl = __builtin_fma(ch, xh, -ahhh);
++  ahhl += alhh + ahlh;
++  ch = ahhh + ahhl;
++  *l = (ahhh - ch) + ahhl;
++  return ch;
++}
++
++static inline double mulddd(double xh, double xl, double ch, double *l){
++  double ahlh = ch*xl, ahhh = ch*xh, ahhl = __builtin_fma(ch, xh, -ahhh);
++  ahhl += ahlh;
++  ch = ahhh + ahhl;
++  *l = (ahhh - ch) + ahhl;
++  return ch;
++}
++
++static __attribute__((noinline)) double polydd(double xh, double xl, int n, const double c[][2], double *l){
++  int i = n-1;
++  double ch = c[i][0], cl = c[i][1];
++  while(--i>=0){
++    ch = muldd(xh,xl,ch,cl,&cl);
++    double th = ch + c[i][0], tl = (c[i][0] - th) + ch;
++    ch = th;
++    cl += tl + c[i][1];
++  }
++  *l = cl;
++  return ch;
++}
++
++static float as_powf_accurate2(float, float, int, FLAG_T);
++
++static inline int isint(float y0){
++  b32u32_u wy = {.f = y0};
++  int ey = ((wy.u>>23) & 0xff) - 127, s = ey + 9;
++  if(ey>=0){
++    if(s>=32) return 1;
++    return !(wy.u<<s);
++  }
++  if(!(wy.u<<1)) return 1;
++  return 0;
++}
++
++static inline int isodd(float y0){
++  b32u32_u wy = {.f = y0};
++  int ey = ((wy.u>>23) & 0xff) - 127, s = ey + 9, odd = 0;
++  if(ey>=0){
++    if(s<32 && !(wy.u<<s)) odd = (wy.u>>(32-s))&1;
++    if(s==32) odd = wy.u&1;
++  }
++  return odd;
++}
++
++static FLAG_T
++get_flag (void)
++{
++#if defined(__x86_64__)
++  return _mm_getcsr ();
++#else
++  fexcept_t flag;
++  fegetexceptflag (&flag, FE_INEXACT);
++  return flag;
++#endif
++}
++
++static void
++set_flag (FLAG_T flag)
++{
++#if defined(__x86_64__)
++  _mm_setcsr (flag);
++#else
++  fesetexceptflag (&flag, FE_INEXACT);
++#endif
++}
++
++// return non-zero if x^y is exact (and exactly representable as a float)
++static int
++is_exact (float x, float y)
++{
++  /* All cases such that x^y might be exact are:
++     (a) |x| = 1
++     (b) y integer, 0 <= y <= 15
++         (where 15 is the largest integer k such that 3^k fits in 24 bits)
++     (c) y<0: x=1 or (x=2^e and |y|=n*2^-k with 2^k dividing e)
++     (d) y>0: y=n*2^f with -4 <= f <= -1 and 1 <= n <= 15
++     In cases (b)-(d), the low 16 bits of the encoding of y are zero,
++     thus we use that for an early exit test.
++     (For case (c), x=0x1p+1 and y=-0x1.2ap+7, only 16 low bits of the
++     encoding of y are zero.) */
++
++  b32u32_u v = {.f = x}, w = {.f = y};
++  if (__builtin_expect ((v.u << 1) != 0x7f000000 && // |x| <> 1
++                        (w.u << (32 - 16)) != 0, 1))
++    return 0;
++
++  if (__builtin_expect ((v.u << 1) == 0x7f000000, 0)) // |x| = 1
++    return 1;
++
++  // xmax[y] for 1<=y<=15 is the largest odd m such that m^y fits in 24 bits
++  static const uint32_t xmax[] = { 0, 0xffffff, 4095, 255, 63, 27, 15, 9,
++                                   7, 5, 5, 3, 3, 3, 3, 3};
++  if (y >= 0 && isint (y)) {
++    /* let x = m*2^e with m an odd integer, x^y is exact when
++       - y = 0 or y = 1
++       - m = 1 or -1 and -149 <= e*y < 128
++       - if |x| is not a power of 2, 2 <= y <= 15 and
++         m^y should fit in 24 bits
++    */
++    uint32_t m = v.u & 0x7fffff; // low 23 bits of significand
++    int32_t e = ((v.u << 1) >> 24) - 0x96;
++    if (e >= -149)
++      m |= 0x800000;
++    else // subnormal numbers
++      e++;
++    int t = __builtin_ctz (m);
++    m = m >> t;
++    e += t;
++    /* For normal numbers, we have x = m*2^e. */
++    if (y == 0 || y == 1)
++      return 1;
++    if (m == 1)
++      return -149 <= y * e && y * e < 128;
++    // now for y < 0 or 15 < y it cannot be exact
++    if (y < 0 || 15 < y)
++      return 0;
++    // now 2 <= y <= 15
++    int y_int = (int) y;
++    if (m > xmax[y_int])
++      return 0;
++    // |x^y| = m^y * 2^(e*y)
++    uint64_t my = m * m;
++    for (int i = 2; i < y_int; i++)
++      my = my * m;
++    // my = m^y
++    t = 32 - __builtin_clz (m);
++    // 2^(t-1) <= m^y < 2^t thus 2^(e*y + t - 1) <= |x^y| < 2^(e*y + t)
++    int32_t ez = e * y_int + t;
++    if (ez <= -149 || 128 < ez)
++      return 0;
++    // since m is odd, x^y is an odd multiple of 2^(e*y)
++    return e * y_int >= -149;
++  }
++
++  uint32_t n = w.u & 0x7fffff;
++  int32_t f = ((w.u << 1) >> 24) - 0x96;
++  if (f >= -149)
++    n |= 0x800000;
++  else // subnormal numbers
++    f++;
++  int t = __builtin_ctz (n);
++  n = n >> t;
++  f += t;
++  // |y| = n*2^f with n odd
++
++  uint32_t m = v.u & 0x7fffff;
++  int32_t e = ((v.u << 1) >> 24) - 0x96;
++  if (e >= -149)
++    m |= 0x800000;
++  else // subnormal numbers
++    e++;
++  t = __builtin_ctz (m);
++  m = m >> t;
++  e += t;
++  // |x| = m*2^e with m odd
++
++  /* if y < 0, the only cases where x^y might be exact are:
++   * if y = -n*2^f with f >= 0
++   * if y = -n*2^f with f < 0, if x = 2^e with 2^(-f) dividing e
++   */
++  if (y < 0)
++  {
++    int32_t ez;
++    if (m != 1) return 0;
++    // now x = 2^e
++    if (f >= 0)
++      ez = ((e >= 0) ? -(e << f) : (-e << f)) * n;
++    else {
++      // y = -n*2^f thus k = -f
++      // now e <> 0
++      t = __builtin_ctz (e);
++      if (-f > t) return 0; // 2^k does not divide e
++      ez = (-e >> (-f)) * n;
++    }
++    return -149 <= ez && ez < 128;
++  }
++
++  /* now y > 0, y is not a integer, y = n*2^f with n odd and f < 0.
++     Since x^(n*2^f) = (x^(2^f))^n, and n is odd, necessarily
++     x is an exact (2^k)th power with k=-f.
++     This implies x is a square. Since x = m*2^e with m odd,
++     necessarily m is a square, and e is even. */
++  while (f++) {
++    // try to extract a square from m*2^e
++    if (e&1) return 0;
++    e = e / 2;
++    float dm = (float) m;
++    float s = __builtin_roundf (__builtin_sqrtf (dm));
++    if (s * s != dm)
++      return 0;
++    /* The above call of sqrtf() might set the inexact flag, but in case
++       it happens, m is not a square, thus x^y cannot be exact. */
++    m = (uint32_t) s;
++  }
++
++  // Now |x^y| = (m*2^e)^n with m, n odd integers
++  // now for 15 < n it cannot be exact, unless m=1
++  if (m > 1)
++  {
++    if (15 < n)
++      return 0;
++    // now n <= 15
++    if (m > xmax[n])
++      return 0;
++  }
++  // |x^y| = m^n * 2^(e*n) with m odd
++  uint32_t my = m, n0 = n;
++  while (n0-- > 1)
++    my = my * m;
++  // |x^y| = my * 2^(e*n)
++  t = 32 - __builtin_clz (my); // number of significant bits of m^n
++  /* x^y is an odd multiple of 2^(e*n) thus we should have e*n >= -149,
++     we also have 2^(t-1) <= m^n thus 2^(e*n+t-1) <= |x^y| < 2^(e*n+t)
++     and we need e*n+t <= 128 */
++  return -149 <= e * (int) n && e * (int) n + t <= 128;
++}
++
++float cr_powf(float x0, float y0){
++  volatile FLAG_T flag = get_flag ();
++  static const double ix[] = {
++    0x1p+0, 0x1.f07c1f07cp-1, 0x1.e1e1e1e1ep-1, 0x1.d41d41d42p-1,
++    0x1.c71c71c72p-1, 0x1.bacf914c2p-1, 0x1.af286bca2p-1, 0x1.a41a41a42p-1,
++    0x1.99999999ap-1, 0x1.8f9c18f9cp-1, 0x1.861861862p-1, 0x1.7d05f417dp-1,
++    0x1.745d1745dp-1, 0x1.6c16c16c1p-1, 0x1.642c8590bp-1, 0x1.5c9882b93p-1,
++    0x1.555555555p-1, 0x1.4e5e0a72fp-1, 0x1.47ae147aep-1, 0x1.414141414p-1,
++    0x1.3b13b13b1p-1, 0x1.3521cfb2bp-1, 0x1.2f684bda1p-1, 0x1.29e4129e4p-1,
++    0x1.249249249p-1, 0x1.1f7047dc1p-1, 0x1.1a7b9611ap-1, 0x1.15b1e5f75p-1,
++    0x1.111111111p-1, 0x1.0c9714fbdp-1, 0x1.084210842p-1, 0x1.041041041p-1, 0x1p-1
++  };
++  
++  static const double lix[][2] = {
++    {0x0p+0, 0x0p+0}, {-0x1.6cp-5, 0x1.4b229b87f3f89p-15},
++    {-0x1.66p-4, -0x1.fb7d654235799p-15}, {-0x1.08p-3, -0x1.8b119b2c9c87bp-12},
++    {-0x1.5cp-3, -0x1.a39fa6533294dp-19}, {-0x1.acp-3, -0x1.ebc5b663dd4b8p-12},
++    {-0x1.fcp-3, 0x1.f4a37fe0fa46fp-14}, {-0x1.24p-2, -0x1.01eac33103e6bp-12},
++    {-0x1.4ap-2, 0x1.61ed0d15725ep-12}, {-0x1.6ep-2, -0x1.10e6ceb499ba9p-13},
++    {-0x1.92p-2, 0x1.115db8ada837dp-12}, {-0x1.b4p-2, -0x1.fafdce266d7aep-12},
++    {-0x1.d6p-2, -0x1.d4f80cd19906fp-12}, {-0x1.f8p-2, 0x1.5ea5ccd0a7396p-12},
++    {0x1.e8p-2, -0x1.0500d67fe62ebp-13}, {0x1.c8p-2, 0x1.9dc2d41aa4626p-14},
++    {0x1.a8p-2, 0x1.ff2e2ff321344p-11}, {0x1.8ap-2, 0x1.130157f4c3a3ep-11},
++    {0x1.6cp-2, 0x1.61ed0cad929ccp-11}, {0x1.5p-2, -0x1.2089a632d7949p-11},
++    {0x1.32p-2, 0x1.7fdc6dfb2d21ap-11}, {0x1.16p-2, 0x1.380a6c36088f3p-11},
++    {0x1.f6p-3, -0x1.3ab7dc7ba81acp-18}, {0x1.cp-3, -0x1.cc2c0061ef1a2p-14},
++    {0x1.8ap-3, 0x1.130157c97bbep-12}, {0x1.56p-3, 0x1.ee14ff34c4128p-14},
++    {0x1.22p-3, 0x1.b5b854c4fde69p-12}, {0x1.ep-4, 0x1.635d1df7cb0b5p-13},
++    {0x1.7ep-4, -0x1.3f6d2636c101ep-13}, {0x1.1cp-4, -0x1.33567f1b193a4p-14},
++    {0x1.78p-5, -0x1.8d66c5313a71dp-14}, {0x1.74p-6, 0x1.f7430ee200ep-17}, {0x0p+0, 0x0p+0}
++  };
++  double x = x0, y = y0;
++  b64u64_u tx = {.f = x}, ty = {.f = y};
++  int xsgn = 0;
++  if(__builtin_expect (tx.u<<1 == (uint64_t)0x3ff<<53, 0)){ // |x|=1
++    if(tx.u>>63){ // x=-1
++      if((ty.u<<1) > (uint64_t)0x7ff<<53) return y0 + y0; // y=nan
++      if(isint(y0)) return (isodd(y0)) ? x0 : -x0;
++#ifdef CORE_MATH_SUPPORT_ERRNO
++      errno = EDOM;
++#endif
++      return (x - x) / (x - x);  // NaN /  (-1)^y for non-integer y, should raise 'Invalid operation' exception.
++    }
++    return is_signalingf (y0) ? x0 + y0 : x0; // 1^y = 1 except for y = sNaN
++  }
++  if(__builtin_expect (ty.u<<1 == 0, 0))
++    return is_signalingf (x0) ? x0 + y0 : 1.0f; // x^0 = 1 except for x = sNaN
++  if(__builtin_expect (ty.u == (0x3ffull<<52), 0))
++    return is_signalingf (x0) ? x0 + y0 : x0; // x^1 = x except for x = sNaN
++  if(__builtin_expect ((ty.u<<1) >= (uint64_t)0x7ff<<53, 0)){ // y=Inf/NaN
++    // the case |x|=1 was already checked above
++    if((tx.u<<1) > (uint64_t)0x7ff<<53) return x0 + y0; // x=NaN
++    if((ty.u<<1) == (uint64_t)0x7ff<<53){
++      if(((tx.u<<1) < ((uint64_t)0x3ff<<53)) ^ (ty.u>>63)){
++	return 0;
++      } else {
++	return __builtin_inff();
++      }
++    }
++    return x0 + y0;
++  }
++  if(__builtin_expect (tx.u >= (uint64_t)0x7ff<<52, 0)){ // x is Inf, NaN or less than 0
++    if((tx.u<<1) == (uint64_t)0x7ff<<53){ // x is +Inf or -Inf
++      if(!isodd(y0)) x0 = __builtin_fabsf(x0);
++      if(ty.u>>63)return 1/x0; else return x0;
++    }
++    if((tx.u<<1) > (uint64_t)0x7ff<<53) return x0 + x0; // x is NaN
++    if(__builtin_expect(tx.u > (uint64_t)0x7ff<<52, 0)){ // x <= 0
++      xsgn = 1;
++      if(!isint(y0) && x != 0) {
++#ifdef CORE_MATH_SUPPORT_ERRNO
++        errno = EDOM;
++#endif
++	return (x - x) / (x - x);  // NaN, should raise 'Invalid operation' exception.
++      }
++    }
++  }
++  if(__builtin_expect (!(tx.u<<1), 0)){ // x=+0 or -0
++    if(ty.u>>63){ // y < 0
++#ifdef CORE_MATH_SUPPORT_ERRNO
++      errno = ERANGE;
++#endif
++      if(isodd(y0)) {
++	return 1.0f/__builtin_copysignf(0.0f,x0);
++      }  else {
++	return 1.0f/0.0f;
++      }
++    } else { // y > 0
++      if(isodd(y0))
++	return __builtin_copysignf(1.0f,x0)*0.0f;
++      else
++	return 0.0f;
++    }
++  }
++  uint64_t m = tx.u & ~(uint64_t)0>>12;
++  int e = ((tx.u>>52)&0x7ff) - 0x3ff;
++  int j = (m + ((int64_t)1<<(52-6)))>>(52-5), k = j>13;
++  e += k;
++  b64u64_u xd = {.u = m | (uint64_t)0x3ff<<52};
++  double z = __builtin_fma(xd.f, ix[j], -1.0);
++  static const double c[] =
++    {0x1.71547652b82fep+0, -0x1.71547652b82fep-1, 0x1.ec709dc3a2d0bp-2, -0x1.71547652bc4a9p-2,
++     0x1.2776c441b72ep-2, -0x1.ec709bdf453ecp-3, 0x1.a6406efd4b877p-3, -0x1.717d824a520f7p-3};
++  double z2 = z*z, z4 = z2*z2;
++  double c6 = c[6] + z*c[7];
++  double c4 = c[4] + z*c[5];
++  double c2 = c[2] + z*c[3];
++  double c0 = c[0] + z*c[1];
++  c0 += z2*c2;
++  c4 += z2*c6;
++  c0 += z4*c4;
++  double l = z*c0 - lix[j][1];
++  y *= 16;
++  double zt = (e - lix[j][0])*y;
++  z = l*y + zt;
++  if(__builtin_expect(z>2048, 0)){
++#ifdef CORE_MATH_SUPPORT_ERRNO
++    errno = ERANGE; // overflow
++#endif
++    if(isodd(y0))
++      return __builtin_copysignf(0x1p127f, x0)*0x1p127f;
++    else {
++      return 0x1p127f*0x1p127f;
++    }
++  }
++  if(__builtin_expect(z<-2400, 0)){
++#ifdef CORE_MATH_SUPPORT_ERRNO
++    errno = ERANGE; // underflow
++#endif
++    if(isodd(y0))
++      return __builtin_copysignf(0x1p-126f, x0)*0x1p-126f;
++    else
++      /* Warning: the expression 0x1p-126f*0x1p-126f should be evaluated
++         at run time, with the current rounding mode, and not constant folded
++         at compile time. See the comment about -frounding-math in README. */
++      return 0x1p-126f*0x1p-126f;
++  }
++  if(__builtin_fabs(z)<0x1p-26) return 1.0 + z;
++  double ia = __builtin_floor(z), h = __builtin_fma(l, y, zt - ia);
++  static const double ce[] =
++    {0x1.62e42fefa398bp-5, 0x1.ebfbdff84555ap-11, 0x1.c6b08d4ad86d3p-17,
++     0x1.3b2ad1b1716a2p-23, 0x1.5d7472718ce9dp-30, 0x1.4a1d7f457ac56p-37};
++  static const double tb[] =
++    {0x1p+0, 0x1.0b5586cf9890fp+0, 0x1.172b83c7d517bp+0, 0x1.2387a6e756238p+0,
++     0x1.306fe0a31b715p+0, 0x1.3dea64c123422p+0, 0x1.4bfdad5362a27p+0, 0x1.5ab07dd485429p+0,
++     0x1.6a09e667f3bcdp+0, 0x1.7a11473eb0187p+0, 0x1.8ace5422aa0dbp+0, 0x1.9c49182a3f09p+0,
++     0x1.ae89f995ad3adp+0, 0x1.c199bdd85529cp+0, 0x1.d5818dcfba487p+0, 0x1.ea4afa2a490dap+0};
++  int64_t il = ia, jl = il&0xf, el = il - jl;
++  el >>= 4;
++  double s = tb[jl];
++  b64u64_u su = {.u = (el + (uint64_t)0x3ff)<<52};
++  s *= su.f;
++  double h2 = h*h;
++  c0 = ce[0] + h*ce[1];
++  c2 = ce[2] + h*ce[3];
++  c4 = ce[4] + h*ce[5];
++  c0 += h2*(c2 + h2*c4);
++  double w = s*h;
++  b64u64_u rr = {.f = s + w*c0};
++  // with off=467, fails for x,y=0x1.fd12b4p-1,-0x1.d0b058p+13 and RNDZ
++  uint64_t off = 468;
++  if(((rr.u+off)&0xfffffff) <= 2*off)
++    return as_powf_accurate2 (x0, y0, is_exact (x0, y0), flag);
++  if(__builtin_expect(xsgn && isodd(y0), 0)) rr.f = -rr.f;
++  float res = rr.f;
++#ifdef CORE_MATH_SUPPORT_ERRNO
++  /* It is not enough to check if res is infinite, since for rounding towards
++     zero, we have overflow for x^y >= 2^128, but res = MAX_FLT.
++     It is also not enough to check if rr >= 2^128, since for rounding upwards,
++     we have overflow for MAX_DBL < rr < 2^128. */
++  // For RNDN, we have underflow when |x^y| < 2^-126*(1-2^-25)
++  // FOR RNDZ/RNDD, we have underflow when |x^y| < 2^-126
++  // For RNDU, we have underflow when |x^y| < 2^-126*(1-2^-24)
++  double thres = (fegetround () == FE_TONEAREST) ? 0x1.ffffffp-127
++    : (fegetround () == FE_UPWARD) ? 0x1.fffffep-127
++    : 0x1p-126;
++  if (is_inf (res) || __builtin_fabs (rr.f) >= 0x1p128 ||
++      __builtin_fabs (rr.f) < thres) {
++    errno = ERANGE; // overflow or underflow
++  }
++#endif
++  return res;
++}
++
++// when is_exact is non-zero, flag is the original inexact flag
++static float as_powf_accurate2(float x0, float y0, int is_exact, FLAG_T flag){
++  static const double o[] = {1, 2};
++  static const double ch[][2] =
++    {{0x1.71547652b82fep+1, 0x1.777d0ffda2b89p-55}, {0x1.ec709dc3a03fdp-1, 0x1.d27f04ff73b3ap-55},
++     {0x1.2776c50ef9bfep-1, 0x1.e4b514251d0ecp-55}, {0x1.a61762a7aded9p-2, 0x1.de632dc7f6998p-57},
++     {0x1.484b13d7c02aep-2, 0x1.a320ec342ddb3p-56}, {0x1.0c9a84993fd48p-2, -0x1.e6425ce9a74a4p-57},
++     {0x1.c68f568d8beafp-3, -0x1.03a175487feabp-57}, {0x1.89f3b14657dfbp-3, 0x1.f04a3acf0bcf7p-57},
++     {0x1.5b9ad2f2d12ap-3, -0x1.68fdff6815a6fp-58}, {0x1.3702165b88acbp-3, 0x1.45b052ace6c8ep-60},
++     {0x1.1998f60f2f005p-3, -0x1.79a94f62fb524p-57}, {0x1.f9bc428e30809p-4, -0x1.51f063387e47p-59},
++     {0x1.1ac0ab871296ap-3, 0x1.2ba6a2e1a625bp-57}
++    };
++  static const double ce[][2] =
++    {{0x1p+0, 0x1.f7d70599926c4p-98}, {0x1.62e42fefa39efp-1, 0x1.abc9e3b39856bp-56},
++     {0x1.ebfbdff82c58fp-3, -0x1.5e43a540c283dp-57}, {0x1.c6b08d704a0cp-5, -0x1.d3316277451e6p-59},
++     {0x1.3b2ab6fba4e77p-7, 0x1.4e66003ba7f85p-62}, {0x1.5d87fe78a6731p-10, 0x1.07183d46a9697p-66},
++     {0x1.430912f86c787p-13, 0x1.bc81afca4c93p-67}, {0x1.ffcbfc588b0c7p-17, -0x1.e63f6f0116f4cp-71},
++     {0x1.62c0223a5c826p-20, -0x1.30542d98ea4a5p-74}, {0x1.b5253d395e7c6p-24, -0x1.9285a132ce05ep-80},
++     {0x1.e4cf5158b7b01p-28, -0x1.9ac1facae1b88p-83}, {0x1.e8cac7351a7a8p-32, -0x1.4fb82adebd76bp-91},
++     {0x1.c3bd65182746dp-36, 0x1.84ad0689d30ep-91}, {0x1.8161931d765c3p-40, -0x1.254c6535279cep-95},
++     {0x1.314943a26c9e2p-44, -0x1.f4f2fdc14fb82p-98}, {0x1.c36e53b459602p-49, 0x1.f0d06a5a63c41p-103},
++     {0x1.397637b3876a4p-53, -0x1.5632c551ae458p-107}, {0x1.98fbfefdddb51p-58, -0x1.fd134923d52b4p-115}};
++  double x = x0, y = y0;
++  b64u64_u t = {.f = x};
++  int e = ((t.u>>52)&0x7ff) - 0x3ff, xsgn = t.u>>63;
++  t.u &= ~(uint64_t)0>>12;
++  int k = t.u > 0x6a09e667f3bcdull;
++  e += k;
++  t.u |= (int64_t)0x3ff<<52;
++  x = t.f;
++  double xm = x-o[k], xp = x+o[k], zh = xm/xp, zl = __builtin_fma(zh,-xp,xm)/xp;
++  double z2l, z2h = muldd(zh, zl, zh, zl, &z2l);
++  z2h = polydd(z2h,z2l, 13, ch, &z2l);
++  zh = muldd(zh,zl, z2h,z2l, &zl);
++  zh = mulddd(zh,zl, y, &zl);
++  double ey = e*y, eh = ey + zh, el = ((ey - eh) + zh) + zl, ee = roundeven_finite(eh);
++  eh -= ee;
++  eh = polydd(eh, el, 18, ce, &el);
++  b64u64_u r = {.u = ((uint64_t)0x3ff+(int64_t)ee)<<52};
++  b64u64_u ll = {.f = el}, lh = {.f = eh};
++  if((!is_exact && (lh.u&0xfffffff) == 0) || (is_exact && ((lh.u+1)&0xfffffff) <= 2)){
++    if(__builtin_fabs(ll.f)>0x1p-91){
++      if(el<0){
++	lh.u--;
++	eh = lh.f;
++      } else {
++	lh.u++;
++	eh = lh.f;
++      }
++    }
++  }
++  eh *= r.f;
++  if(xsgn && isodd(y0)) eh = -eh;
++  float res = eh;
++  if (is_exact)
++    set_flag (flag);
++#ifdef CORE_MATH_SUPPORT_ERRNO
++  if ((__builtin_fabsf (res) < 0x1p-126f && !is_exact) ||
++      __builtin_fabs (eh) >= 0x1p128)
++    errno = ERANGE;
++#endif
++  return res;
++}

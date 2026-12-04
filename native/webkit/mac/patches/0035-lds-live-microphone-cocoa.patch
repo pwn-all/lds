@@ -1,0 +1,85 @@
+macOS: live microphone cocoa
+--- a/Source/WebCore/platform/mediastream/cocoa/MockAudioCaptureUnit.mm
++++ b/Source/WebCore/platform/mediastream/cocoa/MockAudioCaptureUnit.mm
+@@ -34,6 +34,7 @@
+ #import "CAAudioStreamDescription.h"
+ #import "CoreAudioCaptureSource.h"
+ #import "CoreAudioCaptureUnit.h"
++#import "Logging.h"
+ #import "MediaConstraints.h"
+ #import "MediaSampleAVFObjC.h"
+ #import "MockRealtimeMediaSourceCenter.h"
+@@ -150,6 +151,11 @@
+     Vector<float> m_bipBopBuffer;
+     bool m_ldsMicrophone { false }; // LDS (mac 0029): the device's sound (its file, or silence) in m_bipBopBuffer
+     String m_ldsPersistentID;
++    // LDS (mac 0035): 0063's live microphone, its ring opened as it renders (it may not be there yet)
++    std::optional<LDSAudioRing> m_ldsRing;
++    String m_ldsRingPath;
++    unsigned m_ldsRingTries { 0 };
++    Vector<float> m_ldsRingSamples;
+     bool m_hasAudioUnit { false };
+     const Ref<MockAudioCaptureInternalUnitState> m_internalState;
+     bool m_enableEchoCancellation { true };
+@@ -169,12 +175,16 @@
+ 
+ static void mockAudioUnit(CoreAudioCaptureUnit& unit)
+ {
+-    unit.setSampleRateRange({ 44100, 96000 });
++    // LDS device-lab (mac 0035): an LDS microphone as an iPhone's or a Mac's (the captures' settings and capabilities):
++    // 48 kHz from 8 to 96 kHz (the GTK mock's and LDS's ring's rate), not the mock's 44.1 kHz from 44.1
++    const char* list = getenv("LDS_CAPTURE_LIST");
++    bool lds = list && *list;
++    unit.setSampleRateRange({ lds ? 8000 : 44100, 96000 });
+     unit.setInternalUnitCreationCallback([](bool enableEchoCancellation) {
+         UniqueRef<CoreAudioCaptureUnit::InternalUnit> result = makeUniqueRef<MockAudioCaptureInternalUnit>(enableEchoCancellation);
+         return result;
+     });
+-    unit.setInternalUnitGetSampleRateCallback([] { return 44100; });
++    unit.setInternalUnitGetSampleRateCallback([lds] { return lds ? 48000 : 44100; });
+ }
+ 
+ static void unmockAudioUnit(CoreAudioCaptureUnit& unit)
+@@ -235,8 +245,10 @@
+     // file or silence, never the mock's tone and hum
+     const char* list = getenv("LDS_CAPTURE_LIST");
+     m_ldsMicrophone = list && *list;
+-    if (m_ldsMicrophone)
++    if (m_ldsMicrophone) {
+         m_ldsPersistentID = CoreAudioCaptureUnit::defaultSingleton().persistentIDForTesting().isolatedCopy();
++        m_ldsRingPath = MockRealtimeMediaSourceCenter::ldsMicrophoneRing(m_ldsPersistentID).isolatedCopy();
++    }
+ }
+ 
+ MockAudioCaptureInternalUnit::~MockAudioCaptureInternalUnit()
+@@ -324,6 +336,8 @@
+     m_formatDescription = adoptCF(formatDescription);
+ 
+     if (m_ldsMicrophone) { // mac 0029: one channel's samples, looped and copied to every channel
++        m_ldsRing = std::nullopt; // mac 0035: opened again at the new rate
++        m_ldsRingTries = 0;
+         m_bipBopBuffer = MockRealtimeMediaSourceCenter::ldsMicrophoneSamples(m_ldsPersistentID, rate).value_or(Vector<float>(FillWith { }, static_cast<size_t>(rate), 0.f));
+         return;
+     }
+@@ -393,10 +407,20 @@
+         uint32_t bipBopStart = m_samplesRendered % m_bipBopBuffer.size();
+         uint32_t bipBopRemain = m_bipBopBuffer.size() - bipBopStart;
+         uint32_t bipBopCount = std::min(frameCount, bipBopRemain);
++        // LDS device-lab (mac 0035): 0063's live microphone on Cocoa: its ring's sound (silence while nothing arrives)
++        // on every channel, as 0063's GStreamer source plays it
++        if (!m_ldsRing && !m_ldsRingPath.isNull() && !(m_ldsRingTries++ % 100)) {
++            if ((m_ldsRing = LDSAudioRing::open(m_ldsRingPath, sampleRate())))
++                RELEASE_LOG(WebRTC, "LDS_CAPTURE_LIST: the microphone plays its live ring (mac 0035)");
++        }
++        if (m_ldsRing) {
++            m_ldsRingSamples.resize(bipBopCount);
++            m_ldsRing->read(m_ldsRingSamples.mutableSpan());
++        }
+         for (auto& audioBuffer : m_audioBufferList->buffers()) {
+             audioBuffer.mDataByteSize = frameCount * m_streamFormat.mBytesPerFrame;
+             auto audioBufferSpan = mutableSpan<float>(audioBuffer);
+-            memcpySpan(audioBufferSpan, m_bipBopBuffer.subspan(bipBopStart, bipBopCount));
++            memcpySpan(audioBufferSpan, m_ldsRing ? m_ldsRingSamples.span() : m_bipBopBuffer.subspan(bipBopStart, bipBopCount));
+             if (!m_ldsMicrophone)
+                 addHum(HumVolume, HumFrequency, sampleRate(), m_samplesRendered, mutableSpan<float>(audioBuffer).first(bipBopCount));
+         }

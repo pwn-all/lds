@@ -1,0 +1,175 @@
+macOS: webauthn cocoa
+--- a/Source/WebCore/Modules/webauthn/AuthenticatorCoordinator.cpp
++++ b/Source/WebCore/Modules/webauthn/AuthenticatorCoordinator.cpp
+@@ -62,8 +62,10 @@
+ #include "WebAuthenticationConstants.h"
+ #include "WebAuthenticationUtils.h"
+ #include <pal/crypto/CryptoDigest.h>
++#include <wtf/JSONValues.h>
+ #include <wtf/NeverDestroyed.h>
+ #include <wtf/TZoneMallocInlines.h>
++#include <wtf/text/Base64.h>
+ 
+ namespace WebCore {
+ 
+@@ -124,6 +126,62 @@
+     return std::pair { WebAuthn::Scope::CrossOrigin, crossOriginParent };
+ }
+ 
++// LDS device-lab (mac 0028): 0042's answers on Cocoa, whose own WebAuthn asks this Mac (its Touch ID, keychain and
++// passkeys, through the UI process's authenticators). With LDS_WEBAUTHN (the base64 of JSON {"uvpaa": bool,
++// "conditional": bool, "hybrid": bool[, "capabilities": {"<name>": bool, ...}]}, 0042's document) the page gets the
++// device's answers and no request ever reaches the client: a request is refused as when the person cancels Safari's
++// sheet, a conditional get() waits as Safari's passkey autofill until its signal aborts. Unset: stock.
++struct LdsWebAuthnAnswers {
++    bool uvpaa { false };
++    bool conditional { false };
++    std::optional<Vector<KeyValuePair<String, bool>>> capabilities;
++};
++
++static std::optional<LdsWebAuthnAnswers> ldsParseWebAuthn(const char* value)
++{
++    auto json = base64Decode(StringView::fromLatin1(value));
++    RefPtr parsed = json ? JSON::Value::parseJSON(String::fromUTF8(json->span())) : nullptr;
++    RefPtr answers = parsed ? parsed->asObject() : nullptr;
++    if (!answers)
++        return std::nullopt;
++    auto uvpaa = answers->getBoolean("uvpaa"_s);
++    auto conditional = answers->getBoolean("conditional"_s);
++    auto hybrid = answers->getBoolean("hybrid"_s);
++    RefPtr capabilities = answers->getValue("capabilities"_s);
++    RefPtr capabilityObject = capabilities ? capabilities->asObject() : nullptr;
++    if (!uvpaa || !conditional || !hybrid || answers->size() != (capabilities ? 4u : 3u)
++        || (capabilities && (!capabilityObject || capabilityObject->size() > 32)))
++        return std::nullopt;
++    LdsWebAuthnAnswers result { *uvpaa, *conditional, std::nullopt };
++    if (capabilityObject) {
++        result.capabilities.emplace();
++        for (auto& name : capabilityObject->keys()) { // in the device's order
++            auto supported = capabilityObject->getBoolean(name);
++            if (!supported || name.isEmpty() || name.length() > 64 || !name.containsOnlyASCII()
++                || name.find([](char16_t c) { return c <= 0x20 || c >= 0x7f; }) != notFound)
++                return std::nullopt;
++            result.capabilities->append({ name, *supported });
++        }
++    }
++    return result;
++}
++
++static const std::optional<LdsWebAuthnAnswers>& ldsWebAuthn()
++{
++    static NeverDestroyed<std::optional<LdsWebAuthnAnswers>> answers = []() -> std::optional<LdsWebAuthnAnswers> {
++        const char* value = getenv("LDS_WEBAUTHN");
++        if (!value || !*value)
++            return std::nullopt;
++        auto parsed = ldsParseWebAuthn(value);
++        if (parsed)
++            return parsed;
++        // set but malformed: no authenticator, never this Mac's
++        WTFLogAlways("LDS_WEBAUTHN is not base64 JSON {uvpaa, conditional, hybrid[, capabilities]} of the documented shape: none");
++        return LdsWebAuthnAnswers { };
++    }();
++    return answers.get();
++}
++
+ } // namespace AuthenticatorCoordinatorInternal
+ 
+ WTF_MAKE_TZONE_ALLOCATED_IMPL(AuthenticatorCoordinator);
+@@ -231,6 +289,10 @@
+     }
+ 
+     // Step 4, 18-22.
++    if (ldsWebAuthn()) { // mac 0028: never this Mac's authenticators
++        promise.reject(Exception { ExceptionCode::NotAllowedError, "This request has been cancelled by the user."_s });
++        return;
++    }
+     if (!m_client) {
+         promise.reject(Exception { ExceptionCode::UnknownError, "Unknown internal error."_s });
+         return;
+@@ -350,6 +412,19 @@
+     }
+ 
+     // Step 4, 14-19.
++    if (ldsWebAuthn()) { // mac 0028: never this Mac's authenticators
++        if (requestOptions.mediation != MediationRequirement::Conditional) {
++            promise.reject(Exception { ExceptionCode::NotAllowedError, "This request has been cancelled by the user."_s });
++            return;
++        }
++        // passkey autofill: pending, as Safari's, until the page aborts it (with the signal's reason)
++        if (RefPtr signal = requestOptions.signal) {
++            signal->addAlgorithm([promise = WTF::move(promise)](JSC::JSValue reason) mutable {
++                promise.rejectType<IDLAny>(reason);
++            });
++        }
++        return;
++    }
+     if (!m_client) {
+         promise.reject(Exception { ExceptionCode::UnknownError, "Unknown internal error."_s });
+         return;
+@@ -411,6 +486,10 @@
+         return;
+     }
+ 
++    if (auto& answers = AuthenticatorCoordinatorInternal::ldsWebAuthn()) { // mac 0028: the device's answer
++        promise.resolve(answers->uvpaa);
++        return;
++    }
+     // FIXME(182767): We should consider more on the assessment of the return value. Right now, we return true/false
+     // immediately according to platform specific procedures.
+     auto completionHandler = [promise = WTF::move(promise)] (bool result) mutable {
+@@ -424,6 +503,10 @@
+ 
+ void AuthenticatorCoordinator::isConditionalMediationAvailable(const Document& document, DOMPromiseDeferred<IDLBoolean>&& promise) const
+ {
++    if (auto& answers = AuthenticatorCoordinatorInternal::ldsWebAuthn()) { // mac 0028: the device's answer
++        promise.resolve(answers->conditional);
++        return;
++    }
+     if (!m_client) {
+         promise.reject(Exception { ExceptionCode::UnknownError, "Unknown internal error."_s });
+         return;
+@@ -438,6 +521,11 @@
+ 
+ void AuthenticatorCoordinator::getClientCapabilities(const Document& document, DOMPromiseDeferred<PublicKeyCredentialClientCapabilities>&& promise) const
+ {
++    // mac 0028: the device's; without captured ones WebKit's own answer when AuthenticationServices gives none
++    if (auto& answers = AuthenticatorCoordinatorInternal::ldsWebAuthn()) {
++        promise.resolve(answers->capabilities.value_or(Vector<KeyValuePair<String, bool>> { { "relatedOrigins"_s, true } }));
++        return;
++    }
+     if (!m_client)  {
+         promise.reject(Exception { ExceptionCode::UnknownError, "Unknown internal error."_s });
+         return;
+@@ -462,6 +550,10 @@
+         return;
+     }
+ 
++    if (AuthenticatorCoordinatorInternal::ldsWebAuthn()) { // mac 0028: no state of this Mac's to signal to
++        promise.resolve();
++        return;
++    }
+     auto completionHandler = [promise = WTF::move(promise)] (std::optional<WebCore::ExceptionData> error) mutable {
+         if (error) {
+             promise.reject(error->toException());
+@@ -484,6 +576,10 @@
+         return;
+     }
+ 
++    if (AuthenticatorCoordinatorInternal::ldsWebAuthn()) { // mac 0028: no state of this Mac's to signal to
++        promise.resolve();
++        return;
++    }
+     auto completionHandler = [promise = WTF::move(promise)] (std::optional<WebCore::ExceptionData> error) mutable {
+         if (error) {
+             promise.reject(error->toException());
+@@ -506,6 +602,10 @@
+         return;
+     }
+ 
++    if (AuthenticatorCoordinatorInternal::ldsWebAuthn()) { // mac 0028: no state of this Mac's to signal to
++        promise.resolve();
++        return;
++    }
+     auto completionHandler = [promise = WTF::move(promise)] (std::optional<WebCore::ExceptionData> error) mutable {
+         if (error) {
+             promise.reject(error->toException());

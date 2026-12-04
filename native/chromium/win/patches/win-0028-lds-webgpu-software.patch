@@ -1,0 +1,77 @@
+LDS-Features:
+Windows: webgpu software
+--- a/gpu/command_buffer/service/webgpu_decoder_impl.cc
++++ b/gpu/command_buffer/service/webgpu_decoder_impl.cc
+@@ -1787,28 +1787,33 @@
+   // On Windows, query the LUID of ANGLE's adapter.
+   Microsoft::WRL::ComPtr<ID3D11Device> d3d11_device =
+       gl::QueryD3D11DeviceObjectFromANGLE();
+-  if (!d3d11_device) {
++  // Local Device Studio (win layer of patch 0028): with --lds-webgpu-software ANGLE runs on
++  // SwiftShader (--use-angle=swiftshader), which has no D3D11 device, and Dawn's adapter is
++  // SwiftShader's Vulkan one, which no LUID selects.
++  dawn::native::d3d::RequestAdapterOptionsLUID adapter_options_luid = {};
++  if (!d3d11_device && !LdsWebGPUSoftware()) {
+     LOG(ERROR) << "Failed to query ID3D11Device from ANGLE.";
+     return nullptr;
+   }
+ 
+-  Microsoft::WRL::ComPtr<IDXGIDevice> dxgi_device;
+-  HRESULT hr = d3d11_device.As(&dxgi_device);
+-  CHECK_EQ(hr, S_OK);
+-  Microsoft::WRL::ComPtr<IDXGIAdapter> dxgi_adapter;
+-  hr = dxgi_device->GetAdapter(&dxgi_adapter);
+-  CHECK_EQ(hr, S_OK);
++  if (d3d11_device) {
++    Microsoft::WRL::ComPtr<IDXGIDevice> dxgi_device;
++    HRESULT hr = d3d11_device.As(&dxgi_device);
++    CHECK_EQ(hr, S_OK);
++    Microsoft::WRL::ComPtr<IDXGIAdapter> dxgi_adapter;
++    hr = dxgi_device->GetAdapter(&dxgi_adapter);
++    CHECK_EQ(hr, S_OK);
+ 
+-  DXGI_ADAPTER_DESC adapter_desc;
+-  if (!SUCCEEDED(dxgi_adapter->GetDesc(&adapter_desc))) {
+-    LOG(ERROR) << "Failed to get DXGI_ADAPTER_DESC from ANGLE.";
+-    return nullptr;
+-  }
++    DXGI_ADAPTER_DESC adapter_desc;
++    if (!SUCCEEDED(dxgi_adapter->GetDesc(&adapter_desc))) {
++      LOG(ERROR) << "Failed to get DXGI_ADAPTER_DESC from ANGLE.";
++      return nullptr;
++    }
+ 
+-  // Chain the LUID from ANGLE.
+-  dawn::native::d3d::RequestAdapterOptionsLUID adapter_options_luid = {};
+-  adapter_options_luid.adapterLUID = adapter_desc.AdapterLuid;
+-  ChainStruct(adapter_options, &adapter_options_luid);
++    // Chain the LUID from ANGLE.
++    adapter_options_luid.adapterLUID = adapter_desc.AdapterLuid;
++    ChainStruct(adapter_options, &adapter_options_luid);
++  }
+ #endif
+ 
+ #if BUILDFLAG(USE_DAWN) && BUILDFLAG(DAWN_ENABLE_BACKEND_OPENGLES)
+--- a/third_party/dawn/src/dawn/native/Limits.cpp
++++ b/third_party/dawn/src/dawn/native/Limits.cpp
+@@ -35,6 +35,7 @@
+ 
+ #include "src/dawn/common/Constants.h"
+ #include "src/dawn/common/Math.h"
++#include "src/dawn/common/SystemUtils.h"
+ #include "src/dawn/native/Instance.h"
+ #include "src/utils/assert.h"
+ #include "src/utils/log.h"
+@@ -287,8 +288,10 @@
+ // and nothing goes below what WebGPU guarantees. GPUAdapter.limits reports the result and
+ // requestDevice validates required limits against it (AdapterBase::GetLimits).
+ void ApplyLdsLimits(CombinedLimits* limits) {
+-    const char* env = std::getenv("LDS_DAWN_LIMITS");
+-    std::string_view rest = env ? env : "";
++    // Win layer: the process's environment, not the C runtime's copy std::getenv reads, which on
++    // Windows the GPU process's SetEnvironmentVariable does not change.
++    const std::string env = GetEnvironmentVar("LDS_DAWN_LIMITS").first;
++    std::string_view rest = env;
+     while (!rest.empty()) {
+         const size_t comma = rest.find(',');
+         const std::string_view item = rest.substr(0, comma);

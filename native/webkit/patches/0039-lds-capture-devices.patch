@@ -1,0 +1,66 @@
+Subject: [PATCH] LDS: capture devices
+
+--- a/Source/WebCore/platform/mock/MockRealtimeMediaSourceCenter.cpp
++++ b/Source/WebCore/platform/mock/MockRealtimeMediaSourceCenter.cpp
+@@ -40,6 +40,8 @@
+ #include "RealtimeMediaSourceSettings.h"
+ #include <math.h>
+ #include <wtf/NeverDestroyed.h>
++#include <algorithm>
++#include <wtf/text/MakeString.h>
+ #include <wtf/text/StringView.h>
+ 
+ #if PLATFORM(COCOA)
+@@ -61,7 +63,7 @@
+ 
+ namespace WebCore {
+ 
+-static inline Vector<MockMediaDevice> defaultDevices()
++static inline Vector<MockMediaDevice> stockDefaultDevices()
+ {
+     return Vector<MockMediaDevice> {
+         MockMediaDevice { "239c24b0-2b15-11e3-8224-0800200c9a66"_s, "Mock audio device 1"_s, { }, true, MockMicrophoneProperties { 44100 , { }, 1 } },
+@@ -115,6 +117,43 @@
+     };
+ }
+ 
++// LDS device-lab: the captured device's cameras and microphones, from LDS_CAPTURE_DEVICES ("<kind>:<label>[:<facing>]"
++// items separated by ';', kind camera or microphone, facing user or environment): WebKit's mock capture devices (the
++// stock MockCaptureDevicesEnabled preference) with these labels and facing modes, the first of each kind the default.
++// A page sees the device's kinds and counts (one of each kind until capture is granted, as in Safari) and, once
++// granted, its labels; the frames are the mock source's test pattern and tone: this host has no camera.
++static Vector<MockMediaDevice> ldsCaptureDevices(StringView value)
++{
++    auto stock = stockDefaultDevices();
++    auto camera = std::ranges::find_if(stock, [](auto& device) { return device.isCamera(); });
++    Vector<MockMediaDevice> result;
++    bool firstCamera = true;
++    bool firstMicrophone = true;
++    uint32_t index = 0;
++    for (auto item : value.split(';')) {
++        Vector<StringView> parts;
++        for (auto part : item.split(':'))
++            parts.append(part);
++        if (parts.size() < 2 || parts[1].isEmpty())
++            continue;
++        auto persistentId = makeString("lds-capture-device-"_s, ++index);
++        if (parts[0] == "camera"_s && camera != stock.end()) {
++            auto properties = std::get<MockCameraProperties>(camera->properties);
++            properties.facingMode = parts.size() > 2 && parts[2] == "environment"_s ? VideoFacingMode::Environment : VideoFacingMode::User;
++            result.append(MockMediaDevice { WTF::move(persistentId), parts[1].toString(), { }, std::exchange(firstCamera, false), WTF::move(properties) });
++        } else if (parts[0] == "microphone"_s)
++            result.append(MockMediaDevice { WTF::move(persistentId), parts[1].toString(), { }, std::exchange(firstMicrophone, false), MockMicrophoneProperties { 48000, { }, index } });
++    }
++    return result;
++}
++
++static inline Vector<MockMediaDevice> defaultDevices()
++{
++    if (const char* value = getenv("LDS_CAPTURE_DEVICES"); value && *value)
++        return ldsCaptureDevices(StringView::fromLatin1(value));
++    return stockDefaultDevices();
++}
++
+ class MockRealtimeVideoSourceFactory : public VideoCaptureFactory {
+ public:
+     CaptureSourceOrError createVideoCaptureSource(const CaptureDevice& device, MediaDeviceHashSalts&& hashSalts, const MediaConstraints* constraints, std::optional<PageIdentifier> pageIdentifier) final

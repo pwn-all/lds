@@ -1,0 +1,640 @@
+LDS-Features: webgl_caps_angle webgl_caps_ext_params webgl_caps_samples_max webgl_caps_samples_one webgl_caps_pls_reported
+--- a/content/app/content_main_runner_impl.cc
++++ b/content/app/content_main_runner_impl.cc
+@@ -626,6 +626,11 @@
+ 
+   std::string process_type =
+       command_line->GetSwitchValueASCII(switches::kProcessType);
++  // Local Device Studio: a GPU process forked by the unsandboxed zygote, as Initialize() does for
++  // one started on its own: LDS_ANGLE_CAPS before any other thread (gpu/config/lds_webgl_caps.h).
++  if (process_type == switches::kGpuProcess) {
++    gpu::LdsExportAngleCaps();
++  }
+   CreateChildThreadPool(process_type);
+ 
+   // Re-randomize our stack canary, so processes don't share a single
+@@ -877,6 +882,12 @@
+     }
+   }
+   LdsApplyFileSwitches(*base::CommandLine::ForCurrentProcess());
++  // Local Device Studio: ANGLE takes the WebGL limits, precision and sample counts of
++  // --lds-webgl-caps from LDS_ANGLE_CAPS (gpu/config/lds_webgl_caps.h), set while single-threaded
++  // (RunZygote() for a GPU process the zygote forks).
++  if (process_type == switches::kGpuProcess) {
++    gpu::LdsExportAngleCaps();
++  }
+ 
+ #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+   // Must run while the process is still single-threaded, i.e. before the
+--- a/gpu/command_buffer/service/gles2_cmd_decoder_passthrough.cc
++++ b/gpu/command_buffer/service/gles2_cmd_decoder_passthrough.cc
+@@ -42,7 +42,6 @@
+ #include "gpu/config/gpu_crash_keys.h"
+ #include "gpu/config/gpu_finch_features.h"
+ #include "gpu/config/gpu_switches.h"
+-#include "gpu/config/lds_webgl_caps.h"
+ #include "third_party/perfetto/include/perfetto/tracing/track.h"
+ #include "ui/gl/gl_implementation.h"
+ #include "ui/gl/gl_utils.h"
+@@ -1571,9 +1570,6 @@
+         std::min(caps.max_texture_size,
+                  feature_info_->workarounds().webgl_or_caps_max_texture_size);
+   }
+-  if (feature_info_->IsWebGLContext()) {  // Local Device Studio, as in GetGLCapabilities()
+-    LdsClampWebGLLimit("MAX_TEXTURE_SIZE", &caps.max_texture_size);
+-  }
+   caps.render_buffer_format_bgra8888 =
+       feature_info_->feature_flags().ext_render_buffer_format_bgra8888;
+   caps.msaa_is_slow = MSAAIsSlow(feature_info_->workarounds());
+@@ -1609,21 +1605,6 @@
+   }
+   caps.sync_query = feature_info_->feature_flags().chromium_sync_query;
+ 
+-  // Local Device Studio: --lds-webgl-caps limits, WebGL contexts only. Blink validates
+-  // against these cached values, so the lowered limit is enforced.
+-  if (feature_info_->IsWebGLContext()) {
+-    for (auto [name, field] : std::initializer_list<std::pair<const char*, int*>>{
+-             {"MAX_TEXTURE_SIZE", &caps.max_texture_size},
+-             {"MAX_CUBE_MAP_TEXTURE_SIZE", &caps.max_cube_map_texture_size},
+-             {"MAX_RENDERBUFFER_SIZE", &caps.max_renderbuffer_size},
+-             {"MAX_VIEWPORT_DIMS", &caps.max_viewport_width},
+-             {"MAX_VIEWPORT_DIMS", &caps.max_viewport_height},
+-             {"MAX_3D_TEXTURE_SIZE", &caps.max_3d_texture_size},
+-             {"MAX_ARRAY_TEXTURE_LAYERS", &caps.max_array_texture_layers}}) {
+-      LdsClampWebGLLimit(name, field);
+-    }
+-  }
+-
+   return caps;
+ }
+ 
+--- a/gpu/config/lds_webgl_caps.h
++++ b/gpu/config/lds_webgl_caps.h
+@@ -1,28 +1,55 @@
+-// Local Device Studio (see native/chromium in LDS): WebGL capabilities of a weaker device.
++// Local Device Studio (see native/chromium in LDS): WebGL capabilities of the profile's device.
+ // --lds-webgl-caps=<base64 JSON>, all keys optional (null = absent):
+ //   {"webgl2": false, "ext1": [WebGL1 extensions], "ext2": [WebGL2 extensions],
+-//    "limits": {"MAX_TEXTURE_SIZE": 4096, ...}}
+-// It only removes or lowers what the host has; it never substitutes GPU strings or adds noise.
++//    "limits": {"MAX_TEXTURE_SIZE": 4096, "MAX_VERTEX_ATTRIBS": 16, ...},
++//    "precision": {"FRAGMENT_SHADER.MEDIUM_FLOAT": [15, 15, 10], ...},
++//    "samples": {"32856": [4], ...}}  (GLenum of a renderbuffer format -> its sample counts)
++// Blink applies webgl2 and the extension allow-lists; ANGLE applies limits, precision and samples
++// to WebGL contexts at the end of Context::initCaps (patch 0020), through LDS_ANGLE_CAPS, which
++// the GPU process sets from this switch (LdsAngleCaps). It only removes or lowers what the host
++// has; it never substitutes GPU strings or adds noise.
+ 
+ #ifndef GPU_CONFIG_LDS_WEBGL_CAPS_H_
+ #define GPU_CONFIG_LDS_WEBGL_CAPS_H_
+ 
+ #include <algorithm>
++#include <cmath>
+ #include <functional>
++#include <memory>
+ #include <optional>
+ #include <string>
+ #include <string_view>
+ 
+ #include "base/base64.h"
+ #include "base/command_line.h"
+-#include "base/containers/flat_map.h"
++#include "base/environment.h"
+ #include "base/json/json_reader.h"
+ #include "base/logging.h"
+-#include "base/no_destructor.h"
++#include "base/strings/string_number_conversions.h"
+ #include "base/values.h"
+ 
+ namespace gpu {
+ 
++// A JSON number that is an integer (JSON's large ones, such as MAX_ELEMENT_INDEX 4294967294, are
++// doubles in base::Value).
++inline std::optional<int64_t> LdsInteger(const base::Value& v) {
++  if (v.is_int()) {
++    return v.GetInt();
++  }
++  if (v.is_double() && std::trunc(v.GetDouble()) == v.GetDouble() &&
++      std::abs(v.GetDouble()) < 9.0e15) {
++    return static_cast<int64_t>(v.GetDouble());
++  }
++  return std::nullopt;
++}
++
++// A name LDS_ANGLE_CAPS can carry: capital letters, digits, '_' and '.'.
++inline bool LdsCapName(std::string_view name) {
++  return !name.empty() && name.size() <= 64 && std::ranges::all_of(name, [](char c) {
++    return (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.';
++  });
++}
++
+ // A value of the switch as a JSON object; nullopt when it is malformed. The renderer, the GPU
+ // process and the browser's check at startup (content/app/lds_switches.h) all use this one parser.
+ inline std::optional<base::DictValue> LdsParseWebGLCaps(std::string_view value) {
+@@ -38,11 +65,26 @@
+   auto strings = [](const base::Value& v) {
+     return v.is_list() && std::ranges::all_of(v.GetList(), &base::Value::is_string);
+   };
++  auto integers = [](size_t min, size_t max) {
++    return [=](const base::Value& v) {
++      return v.is_list() && v.GetList().size() >= min && v.GetList().size() <= max &&
++             std::ranges::all_of(v.GetList(),
++                                 [](const base::Value& i) { return LdsInteger(i).has_value(); });
++    };
++  };
++  // A dict of names LDS_ANGLE_CAPS can carry, each with a value `valid` accepts.
++  auto dict = [](auto valid) {
++    return [=](const base::Value& v) {
++      return v.is_dict() && std::ranges::all_of(v.GetDict(), [&](const auto& kv) {
++               return LdsCapName(kv.first) && valid(kv.second);
++             });
++    };
++  };
+   if (!caps || !has("webgl2", std::mem_fn(&base::Value::is_bool)) || !has("ext1", strings) ||
+-      !has("ext2", strings) || !has("limits", [](const base::Value& v) {
+-        return v.is_dict() && std::all_of(v.GetDict().begin(), v.GetDict().end(),
+-                                          [](const auto& kv) { return kv.second.is_int(); });
+-      })) {
++      !has("ext2", strings) ||
++      !has("limits", dict([](const base::Value& v) { return LdsInteger(v).has_value(); })) ||
++      !has("precision", dict(integers(3, 3))) ||
++      !has("samples", dict(integers(0, 32)))) {  // keys: decimal GLenums
+     return std::nullopt;
+   }
+   return caps;
+@@ -61,31 +103,42 @@
+   return caps;
+ }
+ 
+-// Lowers *value to the switch's limit `name` (a GL enum name). Only limits that Blink then
+-// enforces with the lowered value are supported; a value below the WebGL1/ES2 minimum (ES3 for
+-// the WebGL2-only ones) is ignored.
+-inline void LdsClampWebGLLimit(std::string_view name, int* value) {
+-  static const base::NoDestructor<base::flat_map<std::string, int, std::less<>>> limits([] {
+-    // Size limits only: shader-visible ones (vertex attribs, texture units, draw buffers, and
+-    // color attachments, which WebGL reports MAX_DRAW_BUFFERS with) keep the host's values in
+-    // the shader compiler and in GLSL constants such as gl_MaxDrawBuffers.
+-    static constexpr std::pair<const char*, int> kMinimums[] = {
+-        {"MAX_TEXTURE_SIZE", 64},      {"MAX_CUBE_MAP_TEXTURE_SIZE", 16},
+-        {"MAX_RENDERBUFFER_SIZE", 1},  {"MAX_VIEWPORT_DIMS", 1},
+-        {"MAX_3D_TEXTURE_SIZE", 256},  {"MAX_ARRAY_TEXTURE_LAYERS", 256}};
+-    base::flat_map<std::string, int, std::less<>> out;
+-    std::optional<base::DictValue> caps = LdsWebGLCapsSwitch();
+-    const base::DictValue* requested = caps ? caps->FindDict("limits") : nullptr;
+-    for (const auto& [limit, minimum] : kMinimums) {
+-      std::optional<int> v = requested ? requested->FindInt(limit) : std::nullopt;
+-      if (v && *v >= minimum) {
+-        out[limit] = *v;
++// LDS_ANGLE_CAPS for ANGLE, which has no JSON parser: space-separated NAME=v[,v...] tokens of the
++// limits (MAX_TEXTURE_SIZE=4096), the precision (FRAGMENT_SHADER.MEDIUM_FLOAT=15,15,10) and the
++// sample counts (SAMPLES.32856=4,2) of a parsed switch. ANGLE checks each value against the
++// native one and the OpenGL ES minimum (third_party/angle/src/libANGLE/Context.cpp).
++inline std::string LdsAngleCaps(const base::DictValue& caps) {
++  std::string out;
++  for (const char* key : {"limits", "precision", "samples"}) {
++    const base::DictValue* d = caps.FindDict(key);
++    if (!d) {
++      continue;
++    }
++    for (const auto [name, v] : *d) {
++      out += out.empty() ? "" : " ";
++      out += (std::string_view(key) == "samples" ? "SAMPLES." : "") + name + "=";
++      if (!v.is_list()) {
++        out += base::NumberToString(*LdsInteger(v));
++        continue;
++      }
++      for (size_t i = 0; i < v.GetList().size(); ++i) {
++        out += (i ? "," : "") + base::NumberToString(*LdsInteger(v.GetList()[i]));
+       }
+     }
+-    return out;
+-  }());
+-  if (auto it = limits->find(name); it != limits->end()) {
+-    *value = std::min(*value, it->second);
++  }
++  return out;
++}
++
++// GPU process, still single-threaded (content/app/content_main_runner_impl.cc): LDS_ANGLE_CAPS
++// from the switch, or unset, so that no value from the browser's own environment reaches ANGLE.
++inline void LdsExportAngleCaps() {
++  std::unique_ptr<base::Environment> env = base::Environment::Create();
++  const std::optional<base::DictValue> caps = LdsWebGLCapsSwitch();
++  const std::string value = caps ? LdsAngleCaps(*caps) : "";
++  if (value.empty()) {
++    env->UnSetVar("LDS_ANGLE_CAPS");
++  } else {
++    env->SetVar("LDS_ANGLE_CAPS", value);
+   }
+ }
+ 
+--- /dev/null
++++ b/lds/g_unittest.cc
+@@ -0,0 +1,48 @@
++// Local Device Studio (see native/chromium in LDS), chain G (WebGL and WebGPU, patches 0020-0029):
++// the parsers of its switches and their rows in the startup check (content/app/lds_switches_g.inc).
++
++#include <string>
++
++#include "base/base64.h"
++#include "content/app/lds_switches.h"
++#include "gpu/config/lds_webgl_caps.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace content {
++namespace {
++
++std::string Angle(std::string_view json) {
++  const std::optional<base::DictValue> caps = gpu::LdsParseWebGLCaps(base::Base64Encode(json));
++  return caps ? gpu::LdsAngleCaps(*caps) : "MALFORMED";
++}
++
++// Patch 0020: --lds-webgl-caps with the device's limits, precision and sample counts, and the
++// LDS_ANGLE_CAPS the GPU process gives ANGLE (gpu/config/lds_webgl_caps.h).
++TEST(LdsChainGTest, WebGLCapsForAngle) {
++  EXPECT_EQ(Angle(R"({"ext1": ["OES_texture_float"]})"), "");
++  EXPECT_EQ(Angle(R"({"limits": {"MAX_TEXTURE_SIZE": 4096, "MAX_ELEMENT_INDEX": 4294967294,
++                                 "MIN_PROGRAM_TEXEL_OFFSET": -8},
++                      "precision": {"FRAGMENT_SHADER.MEDIUM_FLOAT": [15, 15, 10]},
++                      "samples": {"32856": [8, 4], "36194": []}})"),
++            "MAX_ELEMENT_INDEX=4294967294 MAX_TEXTURE_SIZE=4096 MIN_PROGRAM_TEXEL_OFFSET=-8 "
++            "FRAGMENT_SHADER.MEDIUM_FLOAT=15,15,10 SAMPLES.32856=8,4 SAMPLES.36194=");
++  EXPECT_EQ(Angle(R"({"limits": null, "precision": null, "samples": null})"), "");
++  for (const char* bad : {
++           R"({"limits": {"MAX_TEXTURE_SIZE": 4096.5}})",
++           R"({"limits": {"MAX_TEXTURE_SIZE": "4096"}})",
++           R"({"limits": {"max texture size": 1}})",  // LDS_ANGLE_CAPS could not carry it
++           R"({"limits": {"MAX_TEXTURE_SIZE=1 X": 1}})",
++           R"({"precision": {"VERTEX_SHADER.HIGH_FLOAT": [127, 127]}})",
++           R"({"precision": {"VERTEX_SHADER.HIGH_FLOAT": 23}})",
++           R"({"samples": {"32856": [4.5]}})",
++           R"({"samples": {"32856": 4}})",
++       }) {
++    EXPECT_EQ(Angle(bad), "MALFORMED") << bad;
++    EXPECT_STREQ(lds::LdsSwitchProblem("lds-webgl-caps", base::Base64Encode(bad)),
++                 "not base64 JSON of the documented shape")
++        << bad;
++  }
++}
++
++}  // namespace
++}  // namespace content
+--- a/lds/tests_g.gni
++++ b/lds/tests_g.gni
+@@ -1,4 +1,4 @@
+ # Local Device Studio, chain G (WebGL and WebGPU, patches 0020-0029): its sources and deps of
+ # lds_unittests (lds/BUILD.gn, patch 0019). Only this chain's patches change this file.
+-lds_tests_g_sources = []
++lds_tests_g_sources = [ "g_unittest.cc" ]
+ lds_tests_g_deps = []
+--- a/third_party/angle/src/libANGLE/Context.cpp
++++ b/third_party/angle/src/libANGLE/Context.cpp
+@@ -18,8 +18,15 @@
+ #include <stdio.h>
+ #include <string.h>
+ 
++#include <array>
++#include <cstdlib>
+ #include <iterator>
++#include <limits>
++#include <map>
++#include <optional>
+ #include <sstream>
++#include <string>
++#include <type_traits>
+ #include <vector>
+ 
+ #include "common/PackedEnums.h"
+@@ -2119,6 +2126,11 @@
+     }
+ }
+ 
++namespace
++{
++GLint LdsReportedPlanes(const Caps &caps);  // Local Device Studio (patch 0020), below LdsApplyCaps
++}  // namespace
++
+ void Context::getIntegervImpl(GLenum pname, GLint *params) const
+ {
+     // Queries about context capabilities and maximums are answered by Context.
+@@ -2656,7 +2668,8 @@
+             *params = mState.getCaps().maxPixelLocalStoragePlanes;
+             break;
+         case GL_MAX_COMBINED_DRAW_BUFFERS_AND_PIXEL_LOCAL_STORAGE_PLANES_ANGLE:
+-            *params = mState.getCaps().maxCombinedDrawBuffersAndPixelLocalStoragePlanes;
++            *params = mWebGLContext ? LdsReportedPlanes(mState.getCaps())
++                                    : mState.getCaps().maxCombinedDrawBuffersAndPixelLocalStoragePlanes;
+             break;
+ 
+         case GL_QUERY_COUNTER_BITS_EXT:
+@@ -4317,6 +4330,296 @@
+     return supportedExtensions;
+ }
+ 
++namespace
++{
++// Local Device Studio (native/chromium in LDS, patch 0020): the WebGL capabilities of the profile's
++// device. The GPU process sets LDS_ANGLE_CAPS from --lds-webgl-caps (gpu/config/lds_webgl_caps.h):
++// space-separated NAME=v[,v...] tokens. Read once per process; a malformed token is ignored.
++using LdsCaps = std::map<std::string, std::vector<GLint64>>;
++const LdsCaps &GetLdsCaps()
++{
++    static const LdsCaps *caps = [] {
++        auto *out = new LdsCaps;
++        std::istringstream tokens(angle::GetEnvironmentVar("LDS_ANGLE_CAPS"));
++        for (std::string token; tokens >> token;)
++        {
++            const size_t eq = token.find('=');
++            std::vector<GLint64> values;
++            std::istringstream list(token.substr(eq == std::string::npos ? token.size() : eq + 1));
++            bool ok = eq != std::string::npos && eq > 0;
++            for (std::string item; ok && std::getline(list, item, ',');)
++            {
++                char *end       = nullptr;
++                const GLint64 v = std::strtoll(item.c_str(), &end, 10);
++                ok              = !item.empty() && *end == '\0';
++                values.push_back(v);
++            }
++            if (ok)
++            {
++                (*out)[token.substr(0, eq)] = std::move(values);
++            }
++        }
++        return out;
++    }();
++    return *caps;
++}
++
++// Lowers the WebGL context's caps to the device's: a value above the native one, below what
++// OpenGL ES requires of the context's version (kNone: no such limit there) or malformed is
++// ignored, so this never adds a capability or breaks the ES contract. MAX_COMBINED_*_COMPONENTS
++// and MAX_ELEMENTS_* are only reported (ANGLE enforces the per-stage limits, and the latter are
++// hints): they take the device's value, also when it is higher. Sample counts apply to ES 3 only.
++void LdsApplyCaps(Caps *caps, TextureCapsMap *textureCaps, const Version &version)
++{
++    const LdsCaps &want = GetLdsCaps();
++    if (want.empty())
++    {
++        return;
++    }
++    const bool es3              = version >= ES_3_0;
++    constexpr GLint64 kNone     = std::numeric_limits<GLint64>::max();
++    auto value = [&](const char *name) -> std::optional<GLint64> {
++        auto it = want.find(name);
++        return it != want.end() && it->second.size() == 1 ? std::optional(it->second[0])
++                                                          : std::nullopt;
++    };
++    auto lower = [&](const char *name, GLint64 es2Min, GLint64 es3Min, auto &...fields) {
++        const std::optional<GLint64> v = value(name);
++        if (v && *v >= (es3 ? es3Min : es2Min))
++        {
++            ((fields = static_cast<std::remove_reference_t<decltype(fields)>>(
++                  std::min<GLint64>(*v, fields))),
++             ...);
++        }
++    };
++    auto report = [&](const char *name, GLint64 es3Min, auto &field) {
++        const std::optional<GLint64> v = value(name);
++        if (es3 && v && *v >= es3Min && *v <= std::numeric_limits<GLint>::max())
++        {
++            field = static_cast<std::remove_reference_t<decltype(field)>>(*v);
++        }
++    };
++    // OpenGL ES 2.0 (WebGL 1) and 3.0 (WebGL 2) minimums: ES 2.0 table 6.18-6.20, ES 3.0 6.27-6.35;
++    // the sizes of WebGL 1 at least what Chromium's GPU process requires of a context
++    // (gpu/command_buffer/service/context_group.cc), or no context is created at all.
++    lower("MAX_TEXTURE_SIZE", 2048, 2048, caps->max2DTextureSize);
++    lower("MAX_CUBE_MAP_TEXTURE_SIZE", 256, 2048, caps->maxCubeMapTextureSize);
++    lower("MAX_RENDERBUFFER_SIZE", 512, 2048, caps->maxRenderbufferSize);
++    lower("MAX_VIEWPORT_DIMS", 1, 2048, caps->maxViewportWidth, caps->maxViewportHeight);
++    lower("MAX_3D_TEXTURE_SIZE", kNone, 256, caps->max3DTextureSize);
++    lower("MAX_ARRAY_TEXTURE_LAYERS", kNone, 256, caps->maxArrayTextureLayers);
++    lower("MAX_VERTEX_ATTRIBS", 8, 16, caps->maxVertexAttributes, caps->maxVertexAttribBindings);
++    lower("MAX_VERTEX_UNIFORM_VECTORS", 128, 256, caps->maxVertexUniformVectors);
++    lower("MAX_FRAGMENT_UNIFORM_VECTORS", 16, 224, caps->maxFragmentUniformVectors);
++    lower("MAX_VARYING_VECTORS", 8, 15, caps->maxVaryingVectors);
++    lower("MAX_COMBINED_TEXTURE_IMAGE_UNITS", 8, 32, caps->maxCombinedTextureImageUnits);
++    lower("MAX_VERTEX_TEXTURE_IMAGE_UNITS", 0, 16,
++          caps->maxShaderTextureImageUnits[ShaderType::Vertex]);
++    lower("MAX_TEXTURE_IMAGE_UNITS", 8, 16, caps->maxShaderTextureImageUnits[ShaderType::Fragment]);
++    // WebGL 1 has them through WEBGL_draw_buffers, which requires 4
++    lower("MAX_DRAW_BUFFERS", 4, 4, caps->maxDrawBuffers);
++    lower("MAX_COLOR_ATTACHMENTS", 4, 4, caps->maxColorAttachments);
++    caps->maxDrawBuffers = caps->maxColorAttachments =
++        std::min(caps->maxDrawBuffers, caps->maxColorAttachments);  // one limit in ANGLE
++    lower("MAX_SAMPLES", kNone, 4, caps->maxSamples);
++    lower("MAX_ELEMENT_INDEX", kNone, (1 << 24) - 1, caps->maxElementIndex);
++    lower("MAX_UNIFORM_BUFFER_BINDINGS", kNone, 24, caps->maxUniformBufferBindings);
++    lower("MAX_UNIFORM_BLOCK_SIZE", kNone, 16384, caps->maxUniformBlockSize);
++    lower("MAX_VERTEX_UNIFORM_COMPONENTS", kNone, 1024,
++          caps->maxShaderUniformComponents[ShaderType::Vertex]);
++    lower("MAX_FRAGMENT_UNIFORM_COMPONENTS", kNone, 896,
++          caps->maxShaderUniformComponents[ShaderType::Fragment]);
++    lower("MAX_VERTEX_UNIFORM_BLOCKS", kNone, 12, caps->maxShaderUniformBlocks[ShaderType::Vertex]);
++    lower("MAX_FRAGMENT_UNIFORM_BLOCKS", kNone, 12,
++          caps->maxShaderUniformBlocks[ShaderType::Fragment]);
++    lower("MAX_COMBINED_UNIFORM_BLOCKS", kNone, 24, caps->maxCombinedUniformBlocks);
++    lower("MAX_VERTEX_OUTPUT_COMPONENTS", kNone, 64, caps->maxVertexOutputComponents);
++    lower("MAX_FRAGMENT_INPUT_COMPONENTS", kNone, 60, caps->maxFragmentInputComponents);
++    lower("MAX_VARYING_COMPONENTS", kNone, 60, caps->maxVaryingComponents);
++    lower("MAX_TRANSFORM_FEEDBACK_INTERLEAVED_COMPONENTS", kNone, 64,
++          caps->maxTransformFeedbackInterleavedComponents);
++    lower("MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS", kNone, 4,
++          caps->maxTransformFeedbackSeparateAttributes);
++    lower("MAX_TRANSFORM_FEEDBACK_SEPARATE_COMPONENTS", kNone, 4,
++          caps->maxTransformFeedbackSeparateComponents);
++    lower("MAX_PROGRAM_TEXEL_OFFSET", kNone, 7, caps->maxProgramTexelOffset);
++    if (const std::optional<GLint64> v = value("MIN_PROGRAM_TEXEL_OFFSET");
++        es3 && v && *v <= -8 && *v > caps->minProgramTexelOffset)
++    {
++        caps->minProgramTexelOffset = static_cast<GLint>(*v);  // lowered in magnitude
++    }
++    report("MAX_COMBINED_VERTEX_UNIFORM_COMPONENTS", 1024 + 12 * 16384 / 4,
++           caps->maxCombinedShaderUniformComponents[ShaderType::Vertex]);
++    report("MAX_COMBINED_FRAGMENT_UNIFORM_COMPONENTS", 896 + 12 * 16384 / 4,
++           caps->maxCombinedShaderUniformComponents[ShaderType::Fragment]);
++    report("MAX_ELEMENTS_VERTICES", 1, caps->maxElementsVertices);
++    report("MAX_ELEMENTS_INDICES", 1, caps->maxElementsIndices);
++    // The values extensions and the core add (the capture's webgl.extension_parameters), each at
++    // least its spec's minimum: ALIASED_*_RANGE and the float ones only below the native value, so
++    // a fractional native maximum (a phone's line width 4095.9375) is never truncated.
++    auto lowerf = [&](const char *name, GLint64 minimum, GLfloat &field) {
++        const std::optional<GLint64> v = value(name);
++        if (v && *v >= minimum && static_cast<GLfloat>(*v) < field)
++        {
++            field = static_cast<GLfloat>(*v);
++        }
++    };
++    lowerf("ALIASED_POINT_SIZE_RANGE", 1, caps->maxAliasedPointSize);
++    lowerf("ALIASED_LINE_WIDTH_RANGE", 1, caps->maxAliasedLineWidth);
++    lowerf("MAX_TEXTURE_MAX_ANISOTROPY_EXT", 2, caps->maxTextureAnisotropy);
++    lowerf("MAX_TEXTURE_LOD_BIAS", 2, caps->maxLODBias);
++    lower("SUBPIXEL_BITS", 4, 4, caps->subPixelBits);
++    lower("MAX_VIEWS_OVR", kNone, 2, caps->maxViews);  // OVR_multiview2 and WEBGL_clip_cull_distance:
++    lower("MAX_CLIP_DISTANCES_WEBGL", kNone, 8, caps->maxClipDistances);  // WebGL 2 only
++    lower("MAX_CULL_DISTANCES_WEBGL", kNone, 0, caps->maxCullDistances);  // 0: no cull distances
++    lower("MAX_COMBINED_CLIP_AND_CULL_DISTANCES_WEBGL", kNone, caps->maxCullDistances ? 8 : 0,
++          caps->maxCombinedClipAndCullDistances);  // 0 with no cull distances: ANGLE on Metal's
++
++    // getShaderPrecisionFormat: [rangeMin, rangeMax, precision], each at least the GLSL ES 1.00
++    // section 4.5.2 / 3.00 section 4.5.2 minimum and at most the native value.
++    struct Precision
++    {
++        const char *name;
++        TypePrecision *vertex, *fragment;
++        std::array<GLint64, 3> es2Min, es3Min;
++    };
++    const Precision precisions[] = {
++        {"HIGH_FLOAT", &caps->vertexHighpFloat, &caps->fragmentHighpFloat, {62, 62, 16},
++         {126, 126, 23}},
++        {"MEDIUM_FLOAT", &caps->vertexMediumpFloat, &caps->fragmentMediumpFloat, {14, 14, 10},
++         {14, 14, 10}},
++        {"LOW_FLOAT", &caps->vertexLowpFloat, &caps->fragmentLowpFloat, {1, 1, 8}, {1, 1, 8}},
++        {"HIGH_INT", &caps->vertexHighpInt, &caps->fragmentHighpInt, {16, 16, 0}, {31, 30, 0}},
++        {"MEDIUM_INT", &caps->vertexMediumpInt, &caps->fragmentMediumpInt, {10, 10, 0},
++         {15, 14, 0}},
++        {"LOW_INT", &caps->vertexLowpInt, &caps->fragmentLowpInt, {8, 8, 0}, {8, 7, 0}},
++    };
++    for (const char *shader : {"VERTEX_SHADER.", "FRAGMENT_SHADER."})
++    {
++        for (const Precision &p : precisions)
++        {
++            TypePrecision *field = shader[0] == 'F' ? p.fragment : p.vertex;
++            auto it              = want.find(std::string(shader) + p.name);
++            if (it == want.end() || it->second.size() != 3)
++            {
++                continue;
++            }
++            const std::array<GLint64, 3> v = {it->second[0], it->second[1], it->second[2]};
++            const std::array<GLint64, 3> native = {field->range[0], field->range[1],
++                                                   field->precision};
++            bool ok = true;
++            for (size_t i = 0; i < 3; ++i)
++            {
++                ok = ok && v[i] >= (es3 ? p.es3Min : p.es2Min)[i] && v[i] <= native[i];
++            }
++            if (ok)
++            {
++                field->range     = {static_cast<GLint>(v[0]), static_cast<GLint>(v[1])};
++                field->precision = static_cast<GLint>(v[2]);
++            }
++        }
++    }
++
++    // getInternalformatParameter(RENDERBUFFER, format, SAMPLES): the device's counts the host also
++    // has; a required format keeps at least 4 (ES 3.0 section 4.4.2.2), then MAX_SAMPLES follows.
++    if (!es3)
++    {
++        return;  // WebGL 1 has no multisampled renderbuffers; its antialiasing keeps the host's
++    }
++    for (const auto &[name, counts] : want)
++    {
++        if (name.rfind("SAMPLES.", 0) != 0)
++        {
++            continue;
++        }
++        char *end           = nullptr;
++        const GLenum format = static_cast<GLenum>(std::strtoul(name.c_str() + 8, &end, 10));
++        const InternalFormat &info = GetSizedInternalFormatInfo(format);
++        if (*end != '\0' || !info.sized)
++        {
++            continue;
++        }
++        SupportedSampleSet device;
++        for (GLint64 n : counts)
++        {
++            if (n > 0 && n <= IMPLEMENTATION_MAX_SAMPLES && (n & (n - 1)) == 0)
++            {
++                device.insert(static_cast<GLuint>(n));
++            }
++        }
++        TextureCaps formatCaps = textureCaps->get(format);
++        SupportedSampleSet lowered = formatCaps.sampleCounts & device;
++        // A device's count 1 (Direct3D 11 lists it; ANGLE's Vulkan backend never does): a format
++        // that multisamples renders single-sampled too, so it is listed as on that device and a
++        // 1-sample renderbuffer is single-sampled, as there (feature webgl_caps_samples_one).
++        if (device.getNearestSamples(1) == 1 && formatCaps.sampleCounts.size() > 0)
++        {
++            lowered.insert(1);
++        }
++        if (!info.isInt() && info.isRequiredRenderbufferFormat(version) &&
++            lowered.getMaxSamples() < 4)
++        {
++            continue;
++        }
++        formatCaps.sampleCounts = lowered;
++        textureCaps->insert(format, formatCaps);
++        if (!info.isInt() && info.isRequiredRenderbufferFormat(version))
++        {
++            caps->maxSamples = std::min<GLint>(caps->maxSamples, lowered.getMaxSamples());
++        }
++    }
++    // With the device's MAX_SAMPLES or sample counts, no format lists a count above MAX_SAMPLES, as
++    // on every device: a MAX_SAMPLES without per-format counts (an older capture) lowers them too,
++    // so SAMPLES and what a multisampled renderbuffer rasterizes never exceed it.
++    bool samplesNamed = value("MAX_SAMPLES").has_value();
++    for (const auto &entry : want)
++    {
++        samplesNamed = samplesNamed || entry.first.rfind("SAMPLES.", 0) == 0;
++    }
++    if (!samplesNamed)
++    {
++        return;
++    }
++    SupportedSampleSet upTo;
++    for (GLuint n = 1; n <= static_cast<GLuint>(std::max(caps->maxSamples, 0)) &&
++                       n <= IMPLEMENTATION_MAX_SAMPLES;
++         n *= 2)
++    {
++        upTo.insert(n);
++    }
++    for (GLenum format : GetAllSizedInternalFormats())
++    {
++        TextureCaps formatCaps = textureCaps->get(format);
++        if (formatCaps.sampleCounts.getMaxSamples() > static_cast<GLuint>(caps->maxSamples))
++        {
++            formatCaps.sampleCounts = formatCaps.sampleCounts & upTo;
++            textureCaps->insert(format, formatCaps);
++        }
++    }
++}
++
++// The combined draw buffers and pixel local storage planes a WebGL context reports (feature
++// webgl_caps_pls_reported): the device's, reported only. ANGLE keeps binding the planes it has
++// (to the last of the backend's draw buffers on Vulkan's framebuffer fetch, SwiftShader's 8 in
++// all), so validation may refuse what the device allows; a value below the planes or above what
++// any backend combines (8 planes and 8 draw buffers) is ignored.
++GLint LdsReportedPlanes(const Caps &caps)
++{
++    const GLint native  = static_cast<GLint>(caps.maxCombinedDrawBuffersAndPixelLocalStoragePlanes);
++    const LdsCaps &want = GetLdsCaps();
++    const auto it = want.find("MAX_COMBINED_DRAW_BUFFERS_AND_PIXEL_LOCAL_STORAGE_PLANES_WEBGL");
++    if (native == 0 || it == want.end() || it->second.size() != 1)
++    {
++        return native;  // no pixel local storage, or no device value
++    }
++    const GLint64 v       = it->second[0];
++    const GLint64 highest = IMPLEMENTATION_MAX_PIXEL_LOCAL_STORAGE_PLANES + IMPLEMENTATION_MAX_DRAW_BUFFERS;
++    return v >= static_cast<GLint64>(caps.maxPixelLocalStoragePlanes) && v <= highest
++               ? static_cast<GLint>(v)
++               : native;
++}
++}  // namespace
++
+ void Context::initCaps()
+ {
+     Caps *caps = mState.getMutableCaps();
+@@ -4869,6 +5172,13 @@
+         textureCaps->insert(sizedInternalFormat, formatCaps);
+     }
+ 
++    // Local Device Studio: the device's limits, precision and sample counts (LdsApplyCaps), here at
++    // the end of initCaps and again whenever an extension makes updateCaps() rebuild the texture caps.
++    if (mWebGLContext)
++    {
++        LdsApplyCaps(caps, textureCaps, getClientVersion());
++    }
++
+     // If program binary is disabled, blank out the memory cache pointer.
+     if (!mSupportedExtensions.getProgramBinaryOES)
+     {

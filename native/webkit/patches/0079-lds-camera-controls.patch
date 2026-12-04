@@ -1,0 +1,283 @@
+Subject: [PATCH] LDS: camera controls
+
+LDS-Features: camera_controls
+--- a/Source/WebCore/platform/mock/MockRealtimeMediaSourceCenter.cpp
++++ b/Source/WebCore/platform/mock/MockRealtimeMediaSourceCenter.cpp
+@@ -47,6 +47,8 @@
+ #include <wtf/text/Base64.h>
+ #include <algorithm>
+ #include <bit>
++#include <cmath> // LDS 0079
++#include <limits>
+ #include <wtf/text/MakeString.h>
+ #include <wtf/text/StringView.h>
+ 
+@@ -162,9 +164,151 @@
+     Vector<MockMediaDevice> devices;
+     HashMap<String, String> files; // persistent ID -> MJPEG file
+     HashSet<String> rotated; // 0062: persistent IDs of cameras mounted as a phone's
++    HashMap<String, LDSCameraControls> controls; // 0079: persistent ID -> the device camera's controls
+     HashMap<String, String> rings; // 0063: persistent ID -> a live microphone's ring file
+ };
+ 
++static std::optional<MeteringMode> ldsMeteringMode(const String& mode)
++{
++    if (mode == "none"_s)
++        return MeteringMode::None;
++    if (mode == "manual"_s)
++        return MeteringMode::Manual;
++    if (mode == "single-shot"_s)
++        return MeteringMode::SingleShot;
++    if (mode == "continuous"_s)
++        return MeteringMode::Continuous;
++    return std::nullopt;
++}
++
++// LDS (0079): a camera's "controls", the device camera's own getCapabilities() and getSettings() by their Web names,
++// in its properties (zoom range, white balance modes, torch, facing) and LDSCameraControls; nullopt when malformed.
++// capabilities: zoom {min, max}, focusDistance {min[, max]}, whiteBalanceMode [modes], torch, backgroundBlur and
++// powerEfficient [booleans], facingMode [...] (none or empty: the camera does not say which way it looks, as a
++// Mac's); settings: whiteBalanceMode, zoom, torch. Each key optional; a key it does not list is not offered.
++static std::optional<LDSCameraControls> ldsCameraControls(const JSON::Object& controls, MockCameraProperties& properties)
++{
++    RefPtr capabilities = controls.getObject("capabilities"_s);
++    RefPtr settings = controls.getObject("settings"_s);
++    if (controls.size() != static_cast<unsigned>(!!capabilities + !!settings))
++        return std::nullopt;
++    auto empty = JSON::Object::create();
++    Ref caps = capabilities ? capabilities.releaseNonNull() : empty;
++    Ref now = settings ? settings.releaseNonNull() : empty.copyRef();
++    auto range = [](RefPtr<JSON::Object> object) -> std::optional<std::pair<double, std::optional<double>>> {
++        auto min = object ? object->getDouble("min"_s) : std::nullopt;
++        auto max = object ? object->getDouble("max"_s) : std::nullopt;
++        if (!min || !std::isfinite(*min) || *min < 0 || (max && (!std::isfinite(*max) || *max < *min)) || object->size() != 1u + !!max)
++            return std::nullopt;
++        return std::pair { *min, max };
++    };
++    auto booleans = [](RefPtr<JSON::Array> list) -> std::optional<std::pair<bool, bool>> { // has false, has true
++        if (!list || !list->length() || list->length() > 2)
++            return std::nullopt;
++        std::pair<bool, bool> out { false, false };
++        for (auto& value : *list) {
++            auto flag = value->asBoolean();
++            if (!flag)
++                return std::nullopt;
++            (*flag ? out.second : out.first) = true;
++        }
++        return out;
++    };
++    LDSCameraControls out;
++    unsigned seen = 0;
++    if (auto zoom = caps->getValue("zoom"_s)) {
++        ++seen;
++        auto bounds = range(zoom->asObject());
++        if (!bounds || !bounds->second || bounds->first <= 0 || *bounds->second > 100)
++            return std::nullopt;
++        for (auto& preset : properties.presets) {
++            preset.minZoom = bounds->first;
++            preset.maxZoom = *bounds->second;
++        }
++    } else {
++        for (auto& preset : properties.presets)
++            preset.minZoom = preset.maxZoom = 1; // no zoom
++    }
++    if (auto focus = caps->getValue("focusDistance"_s)) {
++        ++seen;
++        auto bounds = range(focus->asObject());
++        if (!bounds)
++            return std::nullopt;
++        out.focusDistance = std::pair { bounds->first, bounds->second.value_or(std::numeric_limits<double>::max()) };
++    }
++    properties.whiteBalanceMode = { };
++    if (auto modes = caps->getValue("whiteBalanceMode"_s)) {
++        ++seen;
++        RefPtr list = modes->asArray();
++        if (!list || list->length() > 4)
++            return std::nullopt;
++        for (auto& value : *list) {
++            auto mode = ldsMeteringMode(value->asString());
++            if (!mode)
++                return std::nullopt;
++            properties.whiteBalanceMode.append(*mode);
++        }
++    }
++    properties.hasTorch = false;
++    if (auto torch = caps->getValue("torch"_s)) {
++        ++seen;
++        auto flag = torch->asBoolean();
++        if (!flag)
++            return std::nullopt;
++        properties.hasTorch = *flag;
++    }
++    if (auto blur = caps->getValue("backgroundBlur"_s)) {
++        ++seen;
++        auto flags = booleans(blur->asArray());
++        if (!flags)
++            return std::nullopt;
++        using BackgroundBlur = RealtimeMediaSourceCapabilities::BackgroundBlur;
++        out.backgroundBlur = flags->first && flags->second ? BackgroundBlur::OnOff : flags->second ? BackgroundBlur::On : BackgroundBlur::Off;
++        properties.hasBackgroundBlur = *out.backgroundBlur == BackgroundBlur::On;
++    }
++    if (auto efficient = caps->getValue("powerEfficient"_s)) {
++        ++seen;
++        auto flags = booleans(efficient->asArray());
++        if (!flags || !flags->first) // WebKit lists false first, then true when the camera has efficient modes
++            return std::nullopt;
++        out.powerEfficient = flags->second;
++    }
++    if (auto facing = caps->getValue("facingMode"_s)) {
++        ++seen;
++        RefPtr list = facing->asArray();
++        if (!list || list->length() > 4)
++            return std::nullopt;
++        if (!list->length())
++            properties.facingMode = VideoFacingMode::Unknown;
++    } else
++        properties.facingMode = VideoFacingMode::Unknown;
++    if (seen != caps->size())
++        return std::nullopt;
++    seen = 0;
++    if (auto mode = now->getValue("whiteBalanceMode"_s)) {
++        ++seen;
++        out.whiteBalanceMode = ldsMeteringMode(mode->asString());
++        if (!out.whiteBalanceMode || !properties.whiteBalanceMode.contains(*out.whiteBalanceMode))
++            return std::nullopt;
++    }
++    if (auto zoom = now->getValue("zoom"_s)) {
++        ++seen;
++        out.zoom = zoom->asDouble();
++        if (!out.zoom || !std::isfinite(*out.zoom) || properties.presets.isEmpty() || *out.zoom < properties.presets[0].minZoom || *out.zoom > properties.presets[0].maxZoom)
++            return std::nullopt;
++    }
++    if (auto torch = now->getValue("torch"_s)) {
++        ++seen;
++        auto flag = torch->asBoolean();
++        if (!flag || (*flag && !properties.hasTorch))
++            return std::nullopt;
++        out.torch = *flag;
++    }
++    if (seen != now->size())
++        return std::nullopt;
++    return out;
++}
++
+ static const std::optional<LDSCaptureList>& ldsCaptureList()
+ {
+     static NeverDestroyed<std::optional<LDSCaptureList>> list = [] () -> std::optional<LDSCaptureList> {
+@@ -236,6 +380,14 @@
+                 properties.hasTorch = object->getBoolean("torch"_s).value_or(properties.hasTorch);
+                 if (object->getBoolean("rotated"_s).value_or(false))
+                     result.rotated.add(persistentId);
++                // 0079: the device camera's controls, which replace 0062's zoom, white balance and torch
++                if (auto value = object->getValue("controls"_s)) {
++                    RefPtr controls = value->asObject();
++                    auto parsed = controls ? ldsCameraControls(*controls, properties) : std::nullopt;
++                    if (!parsed)
++                        return std::nullopt;
++                    result.controls.add(persistentId, WTF::move(*parsed));
++                }
+                 result.devices.append(MockMediaDevice { WTF::move(persistentId), WTF::move(label), { }, std::exchange(firstCamera, false), WTF::move(properties) });
+             } else if (kind == "microphone"_s) {
+                 if (auto file = object->getString("file"_s); !file.isEmpty())
+@@ -276,6 +428,15 @@
+     return list && list->rotated.contains(persistentID);
+ }
+ 
++std::optional<LDSCameraControls> MockRealtimeMediaSourceCenter::ldsCaptureControls(const String& persistentID)
++{
++    auto& list = ldsCaptureList();
++    if (!list)
++        return std::nullopt;
++    auto it = list->controls.find(persistentID);
++    return it != list->controls.end() ? std::optional { it->value } : std::nullopt;
++}
++
+ // LDS (0058): a WAV file's samples (RIFF: PCM 16-bit or IEEE float 32-bit, any channels and rate) as mono floats at
+ // `rate` (channels averaged, linear resampling), at most a minute; empty when the file is not such a WAV.
+ static Vector<float> ldsDecodeWAV(std::span<const uint8_t> data, double rate)
+--- a/Source/WebCore/platform/mock/MockRealtimeMediaSourceCenter.h
++++ b/Source/WebCore/platform/mock/MockRealtimeMediaSourceCenter.h
+@@ -105,6 +105,7 @@
+     // LDS (0056): the MJPEG file an LDS camera plays (LDS_CAPTURE_LIST), or a null string
+     static String ldsCaptureFile(const String& persistentID);
+     static bool ldsCaptureRotated(const String& persistentID); // 0062
++    static std::optional<LDSCameraControls> ldsCaptureControls(const String& persistentID); // 0079
+     // LDS (0058): an LDS microphone's mono samples at `sampleRate`, its WAV file's or a second of silence; nullopt
+     // for another device (the stock tone)
+     static std::optional<Vector<float>> ldsMicrophoneSamples(const String& persistentID, double sampleRate);
+--- a/Source/WebCore/platform/mock/MockRealtimeVideoSource.cpp
++++ b/Source/WebCore/platform/mock/MockRealtimeVideoSource.cpp
+@@ -174,6 +174,14 @@
+     m_fillColor = properties.fillColor;
+     m_ldsFile = MockRealtimeMediaSourceCenter::ldsCaptureFile(persistentID());
+     m_ldsRotated = MockRealtimeMediaSourceCenter::ldsCaptureRotated(persistentID());
++    // 0079: the device camera's white balance, zoom and torch when its track opens
++    m_ldsControls = MockRealtimeMediaSourceCenter::ldsCaptureControls(persistentID());
++    if (m_ldsControls && m_ldsControls->whiteBalanceMode)
++        setWhiteBalanceMode(*m_ldsControls->whiteBalanceMode);
++    if (m_ldsControls && m_ldsControls->zoom)
++        setZoom(*m_ldsControls->zoom);
++    if (m_ldsControls && m_ldsControls->torch)
++        setTorch(true);
+ }
+ 
+ // LDS (0062): a camera mounted as a phone's turns the device's orientation a quarter clockwise more, as an iPhone held
+@@ -347,6 +355,18 @@
+         capabilities.setPowerEfficient(canBePowerEfficient());
+         supportedConstraints.setSupportsPowerEfficient(true);
+ 
++        if (m_ldsControls) { // 0079: what the device's camera lists, nothing more
++            supportedConstraints.setSupportsFocusDistance(!!m_ldsControls->focusDistance);
++            if (m_ldsControls->focusDistance)
++                capabilities.setFocusDistance({ m_ldsControls->focusDistance->first, m_ldsControls->focusDistance->second });
++            supportedConstraints.setSupportsBackgroundBlur(!!m_ldsControls->backgroundBlur);
++            if (m_ldsControls->backgroundBlur)
++                capabilities.setBackgroundBlur(*m_ldsControls->backgroundBlur);
++            // which of its modes are the efficient ones is not known: the list is the device's, the modes stay
++            supportedConstraints.setSupportsPowerEfficient(!!m_ldsControls->powerEfficient);
++            capabilities.setPowerEfficient(m_ldsControls->powerEfficient.value_or(false));
++        }
++
+         capabilities.setSupportedConstraints(supportedConstraints);
+     } else if (mockDisplay()) {
+         capabilities.setWidth({ 72, std::get<MockDisplayProperties>(m_device.properties).defaultSize.width() });
+@@ -486,6 +506,10 @@
+ 
+         supportedConstraints.setSupportsBackgroundBlur(true);
+         settings.setBackgroundBlur(std::get<MockCameraProperties>(m_device.properties).hasBackgroundBlur);
++        if (m_ldsControls) { // 0079: only what the device's camera lists
++            supportedConstraints.setSupportsPowerEfficient(!!m_ldsControls->powerEfficient);
++            supportedConstraints.setSupportsBackgroundBlur(!!m_ldsControls->backgroundBlur);
++        }
+     } else {
+         supportedConstraints.setSupportsDisplaySurface(true);
+         supportedConstraints.setSupportsLogicalSurface(true);
+--- a/Source/WebCore/platform/mock/MockRealtimeVideoSource.h
++++ b/Source/WebCore/platform/mock/MockRealtimeVideoSource.h
+@@ -46,6 +46,18 @@
+ 
+ class LDSVideoRing;
+ 
++// LDS (0079): a camera's controls as the device's own camera listed them (LDS_CAPTURE_LIST "controls"): its focus
++// distance range, background blur and power efficiency (unset: not listed, so not offered), and its white balance,
++// zoom and torch when the track opens. Its zoom range, white balance modes, torch and facing go to its properties.
++struct LDSCameraControls {
++    std::optional<std::pair<double, double>> focusDistance; // min, max (the double's maximum: no upper bound)
++    std::optional<RealtimeMediaSourceCapabilities::BackgroundBlur> backgroundBlur;
++    std::optional<bool> powerEfficient; // false: [false]; true: [false, true]
++    std::optional<MeteringMode> whiteBalanceMode;
++    std::optional<double> zoom;
++    bool torch { false };
++};
++
+ class FloatRect;
+ class GraphicsContext;
+ class NativeImage;
+@@ -177,6 +189,7 @@
+     // LDS (0056): the MJPEG file the device's camera plays, its frames (offset, size) and the last decoded one
+     String m_ldsFile;
+     bool m_ldsRotated { false }; // 0062: mounted as a phone's camera, a quarter turn from the device
++    std::optional<LDSCameraControls> m_ldsControls; // 0079
+     RefPtr<SharedBuffer> m_ldsData WTF_GUARDED_BY_LOCK(m_imageBufferLock);
+     Vector<std::pair<size_t, size_t>> m_ldsFrames WTF_GUARDED_BY_LOCK(m_imageBufferLock);
+     size_t m_ldsFrame WTF_GUARDED_BY_LOCK(m_imageBufferLock) { 0 };

@@ -1,0 +1,430 @@
+macOS: iphone surface cocoa
+--- a/Source/WTF/wtf/PlatformEnableCocoa.h
++++ b/Source/WTF/wtf/PlatformEnableCocoa.h
+@@ -704,7 +704,9 @@
+ #endif
+ 
+ // ORIENTATION_EVENTS should never get enabled on Desktop, only Mobile.
+-#if !defined(ENABLE_ORIENTATION_EVENTS) && PLATFORM(IOS_FAMILY)
++// LDS device-lab: also on macOS, where native/webkit 0008's LdsOrientationEvents switch (off unless LDS shows an
++// iPhone) gates window.orientation and onorientationchange at run time, as in the LDS WebKitGTK.
++#if !defined(ENABLE_ORIENTATION_EVENTS) && (PLATFORM(IOS_FAMILY) || PLATFORM(MAC))
+ #define ENABLE_ORIENTATION_EVENTS 1
+ #endif
+ 
+@@ -913,7 +915,10 @@
+ #define ENABLE_TIMER_DRIVEN_DISPLAY_REFRESH_FOR_TESTING 1
+ #endif
+ 
+-#if !defined(ENABLE_TOUCH_EVENTS) && PLATFORM(IOS_FAMILY) && USE(APPLE_INTERNAL_SDK)
++// LDS device-lab: on macOS too, the ports' shared Touch Events implementation (GTK's and WPE's, not iOS's internal one):
++// an iPhone's TouchEvent, Touch, TouchList and ontouch* (exactly with LDS_MAX_TOUCH_POINTS above 0, mac 0022), and the
++// touches the runner gives the view (-[WKWebView _ldsTouchEvent:x:y:identifier:]). Without the parameter: absent.
++#if !defined(ENABLE_TOUCH_EVENTS) && ((PLATFORM(IOS_FAMILY) && USE(APPLE_INTERNAL_SDK)) || PLATFORM(MAC))
+ #define ENABLE_TOUCH_EVENTS 1
+ #endif
+ 
+@@ -1032,11 +1037,13 @@
+ #define ENABLE_WEBPROCESS_CACHE 1
+ #endif
+ 
+-#if !defined(ENABLE_WEBKIT_OVERFLOW_SCROLLING_CSS_PROPERTY) && PLATFORM(IOS_FAMILY)
++// LDS device-lab: Safari on iOS's -webkit-overflow-scrolling and -webkit-touch-callout on macOS too, each behind its
++// setting (LegacyOverflowScrollingTouch, 0008's LdsWebkitTouchCallout: off unless LDS shows an iPhone).
++#if !defined(ENABLE_WEBKIT_OVERFLOW_SCROLLING_CSS_PROPERTY) && (PLATFORM(IOS_FAMILY) || PLATFORM(MAC))
+ #define ENABLE_WEBKIT_OVERFLOW_SCROLLING_CSS_PROPERTY 1
+ #endif
+ 
+-#if !defined(ENABLE_WEBKIT_TOUCH_CALLOUT_CSS_PROPERTY) && PLATFORM(IOS_FAMILY)
++#if !defined(ENABLE_WEBKIT_TOUCH_CALLOUT_CSS_PROPERTY) && (PLATFORM(IOS_FAMILY) || PLATFORM(MAC))
+ #define ENABLE_WEBKIT_TOUCH_CALLOUT_CSS_PROPERTY 1
+ #endif
+ 
+--- a/Source/WebCore/Sources.txt
++++ b/Source/WebCore/Sources.txt
+@@ -5136,6 +5136,9 @@
+ JSTimeRanges.cpp
+ JSTimelineRangeOffset.cpp
+ JSToggleEvent.cpp
++JSTouch.cpp // Local Device Studio (mac 0022: Touch Events on macOS)
++JSTouchEvent.cpp // Local Device Studio (mac 0022: Touch Events on macOS)
++JSTouchList.cpp // Local Device Studio (mac 0022: Touch Events on macOS)
+ JSTrackEvent.cpp
+ JSTransferFunction.cpp
+ JSTransformStream.cpp
+--- a/Source/WebCore/SourcesCocoa.txt
++++ b/Source/WebCore/SourcesCocoa.txt
+@@ -178,6 +178,9 @@
+ crypto/CommonCryptoUtilities.cpp
+ dom/DataTransferMac.mm @nonARC
+ dom/GestureEvent.cpp // Local Device Studio (mac layer of 0013)
++dom/Touch.cpp // Local Device Studio (mac 0022: Touch Events on macOS)
++dom/TouchEvent.cpp // Local Device Studio (mac 0022: Touch Events on macOS)
++dom/TouchList.cpp // Local Device Studio (mac 0022: Touch Events on macOS)
+ dom/ios/MouseEventIOS.cpp
+ dom/ios/PointerEventIOS.cpp
+ dom/ios/TouchEvents.cpp
+--- a/Source/WebCore/WebCore.xcodeproj/project.pbxproj
++++ b/Source/WebCore/WebCore.xcodeproj/project.pbxproj
+@@ -3808,6 +3808,8 @@
+ 		935C476809AC4D4300A6AAB4 /* PlatformKeyboardEvent.h in Headers */ = {isa = PBXBuildFile; fileRef = 935C476609AC4D4300A6AAB4 /* PlatformKeyboardEvent.h */; settings = {ATTRIBUTES = (Private, ); }; };
+ 		935C476909AC4D4300A6AAB4 /* PlatformMouseEvent.h in Headers */ = {isa = PBXBuildFile; fileRef = 935C476709AC4D4300A6AAB4 /* PlatformMouseEvent.h */; settings = {ATTRIBUTES = (Private, ); }; };
+ 		935C476B09AC4D4F00A6AAB4 /* PlatformWheelEvent.h in Headers */ = {isa = PBXBuildFile; fileRef = 935C476A09AC4D4F00A6AAB4 /* PlatformWheelEvent.h */; settings = {ATTRIBUTES = (Private, ); }; };
++		4C0D5A0E2E00000000000004 /* PlatformTouchPoint.h in Headers */ = {isa = PBXBuildFile; fileRef = 4C0D5A0E2E00000000000003 /* PlatformTouchPoint.h */; settings = {ATTRIBUTES = (Private, ); }; };
++		4C0D5A0E2E00000000000002 /* PlatformTouchEvent.h in Headers */ = {isa = PBXBuildFile; fileRef = 4C0D5A0E2E00000000000001 /* PlatformTouchEvent.h */; settings = {ATTRIBUTES = (Private, ); }; };
+ 		935C477009AC4D7300A6AAB4 /* KeyEventMac.mm in Sources */ = {isa = PBXBuildFile; fileRef = 935C476E09AC4D7300A6AAB4 /* KeyEventMac.mm */; };
+ 		935C477509AC4D8E00A6AAB4 /* GapRects.h in Headers */ = {isa = PBXBuildFile; fileRef = 935C477409AC4D8D00A6AAB4 /* GapRects.h */; settings = {ATTRIBUTES = (Private, ); }; };
+ 		935F45430F7C3B5F00D7C1FB /* JSLazyEventListener.h in Headers */ = {isa = PBXBuildFile; fileRef = 935F45410F7C3B5F00D7C1FB /* JSLazyEventListener.h */; };
+@@ -16311,6 +16313,8 @@
+ 		935C476609AC4D4300A6AAB4 /* PlatformKeyboardEvent.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = PlatformKeyboardEvent.h; sourceTree = "<group>"; };
+ 		935C476709AC4D4300A6AAB4 /* PlatformMouseEvent.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = PlatformMouseEvent.h; sourceTree = "<group>"; };
+ 		935C476A09AC4D4F00A6AAB4 /* PlatformWheelEvent.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = PlatformWheelEvent.h; sourceTree = "<group>"; };
++		4C0D5A0E2E00000000000003 /* PlatformTouchPoint.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = PlatformTouchPoint.h; sourceTree = "<group>"; };
++		4C0D5A0E2E00000000000001 /* PlatformTouchEvent.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = PlatformTouchEvent.h; sourceTree = "<group>"; };
+ 		935C476E09AC4D7300A6AAB4 /* KeyEventMac.mm */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.objcpp; path = KeyEventMac.mm; sourceTree = "<group>"; };
+ 		935C477409AC4D8D00A6AAB4 /* GapRects.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = GapRects.h; sourceTree = "<group>"; };
+ 		935F45400F7C3B5F00D7C1FB /* JSLazyEventListener.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; path = JSLazyEventListener.cpp; sourceTree = "<group>"; };
+@@ -39630,6 +39634,8 @@
+ 				FE3DC9932D0C063C0021B6FC /* PlatformTZoneImpls.cpp */,
+ 				0FD7C21D23CE41E30096D102 /* PlatformWheelEvent.cpp */,
+ 				935C476A09AC4D4F00A6AAB4 /* PlatformWheelEvent.h */,
++				4C0D5A0E2E00000000000003 /* PlatformTouchPoint.h */,
++				4C0D5A0E2E00000000000001 /* PlatformTouchEvent.h */,
+ 				F491A66A2A9FEFA300F96146 /* PlatformWheelEvent.serialization.in */,
+ 				BCBB8AB513F1AFB000734DF0 /* PODInterval.h */,
+ 				BCBB8AB613F1AFB000734DF0 /* PODIntervalTree.h */,
+@@ -47895,6 +47901,8 @@
+ 				CD1F9B042700323D00617EB6 /* PlatformVideoTransferCharacteristics.h in Headers */,
+ 				95BA4FAD26D981AA002A0E62 /* PlatformViewController.h in Headers */,
+ 				935C476B09AC4D4F00A6AAB4 /* PlatformWheelEvent.h in Headers */,
++				4C0D5A0E2E00000000000004 /* PlatformTouchPoint.h in Headers */,
++				4C0D5A0E2E00000000000002 /* PlatformTouchEvent.h in Headers */,
+ 				F491A66B2A9FEFA300F96146 /* PlatformWheelEvent.serialization.in in Headers */,
+ 				E1EE8B722412B2A800E794D6 /* PlatformXR.h in Headers */,
+ 				3A3A05812B04973800017309 /* PlatformXRPose.h in Headers */,
+--- a/Source/WebCore/page/DeprecatedGlobalSettings.cpp
++++ b/Source/WebCore/page/DeprecatedGlobalSettings.cpp
+@@ -30,6 +30,7 @@
+ #include "MediaPlayer.h"
+ #include "MediaStrategy.h"
+ #include "PlatformMediaSessionManager.h"
++#include "PlatformScreen.h"
+ #include "PlatformStrategies.h"
+ #include <wtf/NeverDestroyed.h>
+ 
+@@ -204,6 +205,13 @@
+ {
+     static const bool enabled = [] {
+         const char* value = ldsEnvironment("LDS_TOUCH_EVENTS");
++#if PLATFORM(MAC)
++        // mac 0022: Touch Events are compiled in on macOS for a touch device's surface only (Safari on macOS has none):
++        // with LDS_TOUCH_EVENTS=touch, or without the parameter on a touch screen (0007's LDS_MAX_TOUCH_POINTS)
++        if (value && (!strcmp(value, "touch") || !strcmp(value, "none")))
++            return !strcmp(value, "touch");
++        return screenHasTouchDevice();
++#endif
+         return !value || strcmp(value, "none");
+     }();
+     return enabled;
+--- a/Source/WebCore/platform/PlatformScreen.h
++++ b/Source/WebCore/platform/PlatformScreen.h
+@@ -170,7 +170,7 @@
+ #endif
+ 
+ #if ENABLE(TOUCH_EVENTS)
+-#if PLATFORM(GTK)
++#if PLATFORM(GTK) || PLATFORM(MAC)
+ WEBCORE_EXPORT bool screenHasTouchDevice();
+ #else
+ constexpr bool screenHasTouchDevice() { return true; }
+--- a/Source/WebCore/platform/mac/PlatformScreenMac.mm
++++ b/Source/WebCore/platform/mac/PlatformScreenMac.mm
+@@ -153,6 +153,21 @@
+     return numbers;
+ }
+ 
++#if ENABLE(TOUCH_EVENTS)
++// LDS device-lab (mac 0022): a Mac has no touch screen; a touch device's exactly when LDS_MAX_TOUCH_POINTS (0007's,
++// 0-10) is above 0. This is the default of the TouchEventDOMAttributesEnabled setting (ontouch*) and, on macOS, of the
++// Touch Events interfaces (DeprecatedGlobalSettings::ldsTouchEventsEnabled): an iPhone's, never on a Mac's page.
++bool screenHasTouchDevice()
++{
++    static const bool touch = [] {
++        const char* value = getenv("LDS_MAX_TOUCH_POINTS");
++        auto points = value ? parseInteger<int>(StringView::fromLatin1(value)) : std::nullopt;
++        return points && *points > 0 && *points <= 10;
++    }();
++    return touch;
++}
++#endif
++
+ static std::optional<ScreenData> ldsScreenData()
+ {
+     auto size = ldsIntegers("LDS_SCREEN_SIZE", 2);
+--- a/Source/WebKit/Shared/NativeWebTouchEvent.h
++++ b/Source/WebKit/Shared/NativeWebTouchEvent.h
+@@ -80,6 +80,13 @@
+ #endif
+ #elif PLATFORM(WIN)
+     NativeWebTouchEvent();
++#elif PLATFORM(MAC)
++    // LDS device-lab (mac 0022): macOS has no touch screen; the touches the LDS runner gives the view
++    // (-[WKWebView _ldsTouchEvent:x:y:identifier:])
++    NativeWebTouchEvent(WebEventType type, OptionSet<WebEventModifier> modifiers, Vector<WebPlatformTouchPoint>&& touchPoints)
++        : WebTouchEvent({ type, modifiers, MonotonicTime::now() }, WTF::move(touchPoints), { }, { })
++    {
++    }
+ #endif
+ 
+ private:
+--- a/Source/WebKit/UIProcess/API/C/WKPage.cpp
++++ b/Source/WebKit/UIProcess/API/C/WKPage.cpp
+@@ -3627,7 +3627,7 @@
+ }
+ #endif
+ 
+-#if ENABLE(TOUCH_EVENTS) && !ENABLE(IOS_TOUCH_EVENTS)
++#if ENABLE(TOUCH_EVENTS) && !ENABLE(IOS_TOUCH_EVENTS) && !PLATFORM(COCOA) // LDS (mac 0022): declared off Apple's only
+ void WKPageDoAfterProcessingAllPendingWheelEvents(WKPageRef page, void* context, WKPageDoAfterProcessingAllPendingWheelEventsFunction completionHandler)
+ {
+     protect(toImpl(page))->doAfterProcessingAllPendingWheelEvents([context, completionHandler] {
+--- a/Source/WebKit/UIProcess/API/mac/WKWebViewMac.mm
++++ b/Source/WebKit/UIProcess/API/mac/WKWebViewMac.mm
+@@ -35,6 +35,7 @@
+ 
+ #import "AppKitSPI.h"
+ #import "CompletionHandlerCallChecker.h"
++#import "NativeWebTouchEvent.h"
+ #import "PDFPluginIdentifier.h"
+ #import "WKAPICast.h"
+ #import "WKIntelligenceTextEffectCoordinator.h"
+@@ -1662,6 +1663,24 @@
+     return toAPI(_page.get());
+ }
+ 
++#if ENABLE(TOUCH_EVENTS)
++// LDS device-lab (mac 0022): a touch of an iPhone session's live view (the LDS runner's): phase 0 starts, 1 moves, 2
++// ends and 3 cancels the touch `identifier` at (x, y), the view's points from its top left. The page gets it as WebKit's
++// other ports deliver a touch screen's: Touch Events and touch pointer events, an unhandled tap's mouse events and click.
++- (void)_ldsTouchEvent:(NSInteger)phase x:(double)x y:(double)y identifier:(NSInteger)identifier
++{
++    using State = WebKit::WebPlatformTouchPoint::State;
++    static constexpr std::array types { WebKit::WebEventType::TouchStart, WebKit::WebEventType::TouchMove,
++        WebKit::WebEventType::TouchEnd, WebKit::WebEventType::TouchCancel };
++    static constexpr std::array states { State::Pressed, State::Moved, State::Released, State::Cancelled };
++    if (!_page || phase < 0 || phase > 3 || identifier < 0)
++        return;
++    WebCore::DoublePoint point { x, y };
++    Vector<WebKit::WebPlatformTouchPoint> points { WebKit::WebPlatformTouchPoint(static_cast<uint32_t>(identifier), states[phase], point, point) };
++    _page->handleTouchEvent(nullptr, WebKit::NativeWebTouchEvent(types[phase], { }, WTF::move(points)));
++}
++#endif
++
+ - (BOOL)_hasActiveVideoForControlsManager
+ {
+     return _page && _page->hasActiveVideoForControlsManager();
+--- a/Source/WebKit/UIProcess/WebPageProxy.cpp
++++ b/Source/WebKit/UIProcess/WebPageProxy.cpp
+@@ -5194,7 +5194,7 @@
+ 
+ void WebPageProxy::updateTouchEventTracking(const WebTouchEvent& touchStartEvent)
+ {
+-#if PLATFORM(COCOA)
++#if PLATFORM(IOS_FAMILY) // LDS (mac 0022): macOS's touches are the shared implementation's, every one tracked as GTK's
+     for (auto& touchPoint : touchStartEvent.touchPoints()) {
+         auto location = touchPoint.locationInRootView();
+         auto update = [this, location](TrackingType& trackingType, EventTrackingRegions::EventType eventType) {
+@@ -5245,7 +5245,7 @@
+     internals().touchEventTracking.touchStartTracking = TrackingType::Synchronous;
+     internals().touchEventTracking.touchMoveTracking = TrackingType::Synchronous;
+     internals().touchEventTracking.touchEndTracking = TrackingType::Synchronous;
+-#endif // PLATFORM(COCOA)
++#endif // PLATFORM(IOS_FAMILY)
+ }
+ 
+ TrackingType WebPageProxy::touchEventTrackingType(const WebTouchEvent& touchStartEvent) const
+--- a/Source/WebKit/UIProcess/mac/PageClientImplMac.h
++++ b/Source/WebKit/UIProcess/mac/PageClientImplMac.h
+@@ -149,6 +149,10 @@
+     CGRect boundsOfLayerInLayerBackedWindowCoordinates(CALayer *) const override;
+ 
+     void doneWithKeyEvent(const NativeWebKeyboardEvent&, bool wasEventHandled) override;
++#if ENABLE(TOUCH_EVENTS)
++    // LDS device-lab (mac 0022): the runner's touches; an unhandled tap's mouse events come from the web process
++    void doneWithTouchEvent(const WebTouchEvent&, bool) final { }
++#endif
+ 
+ #if ENABLE(IMAGE_ANALYSIS)
+     void requestTextRecognition(const URL& imageURL, WebCore::ShareableBitmap::Handle&& imageData, const String& sourceLanguageIdentifier, const String& targetLanguageIdentifier, CompletionHandler<void(WebCore::TextRecognitionResult&&)>&&) override;
+--- a/Source/WebKit/WebProcess/WebPage/WebPage.cpp
++++ b/Source/WebKit/WebProcess/WebPage/WebPage.cpp
+@@ -3292,7 +3292,16 @@
+ #if PLATFORM(IOS_FAMILY)
+     if (m_viewportConfiguration.setViewportArguments(viewportArguments))
+         viewportConfigurationChanged();
+-#elif PLATFORM(GTK) || PLATFORM(WPE)
++#elif PLATFORM(GTK) || PLATFORM(WPE) || PLATFORM(MAC)
++#if PLATFORM(MAC)
++    // LDS device-lab: 0015's phone viewport and safe area on Cocoa, where macOS has no viewport configuration of its
++    // own: GTK's fixed layout below (the layout width the viewport meta asks for, 980 CSS pixels without one, the view
++    // scaled to the device width). Without LDS_MOBILE_VIEWPORT or LDS_SAFE_AREA_INSETS: stock (the meta is ignored).
++    if (!ldsMobileViewport() && !ldsSafeAreaInsets()) {
++        UNUSED_PARAM(viewportArguments);
++        return;
++    }
++#endif
+     if (auto insets = ldsSafeAreaInsets())
+         m_page->setUnobscuredSafeAreaInsets(viewportArguments.viewportFit == ViewportFit::Cover ? insets->second : insets->first);
+ 
+@@ -4455,6 +4464,45 @@
+         m_potentialTapSecurityOrigin = targetDocument->securityOrigin();
+ }
+ #elif ENABLE(TOUCH_EVENTS)
++#if PLATFORM(MAC)
++// LDS device-lab (mac 0022): after a one-finger touch that ended near where it began and that no listener cancelled,
++// a tap's compatibility mouse events and click, as Safari on iOS dispatches them (SyntheticClickType::OneFingerTap:
++// no mouse-type pointer events, as 0015's taps on GTK). macOS has no gesture recognizer of its own to make them.
++// shortcut: one touch tracked per web process, not per page; the LDS runner shows one view a process.
++static void ldsSyntheticTap(LocalFrame& frame, const WebTouchEvent& event, bool handled)
++{
++    static std::optional<DoublePoint> start;
++    if (event.touchPoints().size() != 1) {
++        start = std::nullopt;
++        return;
++    }
++    auto position = event.touchPoints()[0].position();
++    bool near = start && std::abs(position.x() - start->x()) <= 10 && std::abs(position.y() - start->y()) <= 10;
++    switch (event.type()) {
++    case WebEventType::TouchStart:
++        start = handled ? std::nullopt : std::optional { position };
++        return;
++    case WebEventType::TouchMove:
++        if (handled || !near)
++            start = std::nullopt;
++        return;
++    case WebEventType::TouchEnd:
++        if (!handled && near) {
++            auto& eventHandler = frame.eventHandler();
++            auto mouse = [&](PlatformEvent::Type type, int clicks) {
++                return PlatformMouseEvent { position, position, MouseButton::Left, type, clicks, { }, MonotonicTime::now(), ForceAtClick, SyntheticClickType::OneFingerTap, MouseEventInputSource::UserDriven };
++            };
++            eventHandler.handleMousePressEvent(mouse(PlatformEvent::Type::MousePressed, 1));
++            eventHandler.handleMouseReleaseEvent(mouse(PlatformEvent::Type::MouseReleased, 1));
++        }
++        start = std::nullopt;
++        return;
++    default:
++        start = std::nullopt;
++    }
++}
++#endif
++
+ void WebPage::touchEvent(const WebTouchEvent& touchEvent, CompletionHandler<void(std::optional<WebEventType>, bool)>&& completionHandler)
+ {
+     RefPtr localMainFrame = this->localMainFrame();
+@@ -4464,6 +4512,9 @@
+     CurrentEvent currentEvent(touchEvent);
+ 
+     bool handled = handleTouchEvent(localMainFrame->frameID(), touchEvent, m_page.get()).value_or(false);
++#if PLATFORM(MAC)
++    ldsSyntheticTap(*localMainFrame, touchEvent, handled);
++#endif
+ 
+     completionHandler(touchEvent.type(), handled);
+ }
+--- a/Source/WebKit/WebProcess/WebPage/mac/WebPageMac.mm
++++ b/Source/WebKit/WebProcess/WebPage/mac/WebPageMac.mm
+@@ -761,24 +761,54 @@
+     return String();
+ }
+ 
++// LDS device-lab: 0007's pointer and hover on Cocoa, where WebPageGLib.cpp is not built: the captured device's pointer
++// (LDS_POINTER: coarse or fine) and hover (LDS_HOVER: none or hover), as its only pointing device, for the pointer,
++// any-pointer, hover and any-hover media features (an iPhone's coarse pointer without hover, never this Mac's mouse).
++// Otherwise stock (a fine pointer that hovers).
++static std::optional<PointerCharacteristics> ldsPointer()
++{
++    static const std::optional<PointerCharacteristics> pointer = []() -> std::optional<PointerCharacteristics> {
++        const char* value = getenv("LDS_POINTER");
++        if (value && !strcmp(value, "coarse"))
++            return PointerCharacteristics::Coarse;
++        if (value && !strcmp(value, "fine"))
++            return PointerCharacteristics::Fine;
++        return std::nullopt;
++    }();
++    return pointer;
++}
++
++static std::optional<bool> ldsHover()
++{
++    static const std::optional<bool> hover = []() -> std::optional<bool> {
++        const char* value = getenv("LDS_HOVER");
++        if (value && !strcmp(value, "hover"))
++            return true;
++        if (value && !strcmp(value, "none"))
++            return false;
++        return std::nullopt;
++    }();
++    return hover;
++}
++
+ bool WebPage::hoverSupportedByPrimaryPointingDevice() const
+ {
+-    return true;
++    return ldsHover().value_or(true);
+ }
+ 
+ bool WebPage::hoverSupportedByAnyAvailablePointingDevice() const
+ {
+-    return true;
++    return ldsHover().value_or(true);
+ }
+ 
+ std::optional<PointerCharacteristics> WebPage::pointerCharacteristicsOfPrimaryPointingDevice() const
+ {
+-    return PointerCharacteristics::Fine;
++    return ldsPointer().value_or(PointerCharacteristics::Fine);
+ }
+ 
+ OptionSet<PointerCharacteristics> WebPage::pointerCharacteristicsOfAllAvailablePointingDevices() const
+ {
+-    return PointerCharacteristics::Fine;
++    return ldsPointer().value_or(PointerCharacteristics::Fine);
+ }
+ 
+ void WebPage::performImmediateActionHitTestAtLocation(WebCore::FrameIdentifier frameID, WebCore::FloatPoint locationInViewCoordinates)
+--- a/Source/WebKitLegacy/mac/WebCoreSupport/WebChromeClient.h
++++ b/Source/WebKitLegacy/mac/WebCoreSupport/WebChromeClient.h
+@@ -124,6 +124,10 @@
+     void exceededDatabaseQuota(WebCore::LocalFrame&, const String& databaseName, WebCore::DatabaseDetails) final;
+ 
+     void runOpenPanel(WebCore::LocalFrame&, WebCore::FileChooser&) override;
++#if ENABLE(ORIENTATION_EVENTS) && !PLATFORM(IOS_FAMILY)
++    // LDS device-lab (mac 0022): ORIENTATION_EVENTS on macOS; a Mac's view is never rotated (iOS's client overrides it)
++    WebCore::IntDegrees deviceOrientation() const override { return 0; }
++#endif
+     void showShareSheet(WebCore::ShareDataWithParsedURL&&, CompletionHandler<void(bool)>&&) override;
+ 
+     void loadIconForFiles(const Vector<String>&, WebCore::FileIconLoader&) final;
+--- a/Source/WebKitLegacy/mac/WebView/WebHTMLView.mm
++++ b/Source/WebKitLegacy/mac/WebView/WebHTMLView.mm
+@@ -4206,7 +4206,7 @@
+     _private->handlingMouseDownEvent = NO;
+ }
+ 
+-#if ENABLE(TOUCH_EVENTS)
++#if ENABLE(TOUCH_EVENTS) && PLATFORM(IOS_FAMILY) // LDS (mac 0022): iOS's WebEvent; macOS's touches are WebKit's
+ 
+ - (void)touch:(WebEvent *)event
+ {
+--- a/Source/WebKitLegacy/mac/WebView/WebView.mm
++++ b/Source/WebKitLegacy/mac/WebView/WebView.mm
+@@ -3981,7 +3981,7 @@
+ }
+ #endif // PLATFORM(IOS_FAMILY)
+ 
+-#if ENABLE(TOUCH_EVENTS)
++#if ENABLE(TOUCH_EVENTS) && PLATFORM(IOS_FAMILY) // LDS (mac 0022): iOS's WebEvent; macOS's touches are WebKit's
+ 
+ - (NSArray *)_touchEventRegions
+ {

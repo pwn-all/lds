@@ -1,0 +1,284 @@
+LDS-Features: file_cameras
+--- a/content/app/lds_switches_c.inc
++++ b/content/app/lds_switches_c.inc
+@@ -8,6 +8,7 @@
+ #include "content/renderer/lds_connection.h"  // patch 0045
+ #include "services/device/battery/lds_battery.h"  // patch 0045
+ #include "media/capture/video/linux/lds_camera_facing.h"  // patch 0046
++#include "media/capture/video/lds_file_cameras.h"  // patch 0065
+ #include "content/browser/speech/lds_speech.h"  // patch 0047
+ #include "content/browser/webauth/lds_webauthn.h"  // patch 0048
+ #include "media/base/lds_media.h"  // patch 0049
+@@ -250,6 +251,14 @@
+     // patch 0063 (automation_stealth): the V8 inspector runs no page code to describe or preview a
+     // value (third_party/blink/renderer/core/inspector/thread_debugger_common_impl.cc); a flag
+     {.name = "lds-automation-stealth", .problem = NoValue},
++    // patch 0065 (file_cameras): the profile's cameras as MJPEG/Y4M files with the device's labels
++    // and facing, base64 JSON or empty (media/capture/video/lds_file_cameras.h)
++    {.name = "lds-file-cameras",
++     .problem = [](std::string_view v) -> const char* {
++       return media::LdsParseFileCameras(v)
++                  ? nullptr
++                  : "not empty or base64 JSON [{file, name, model?, facing?}, ...] of 0..16 cameras";
++     }, .in_file = true},
+ };
+ 
+ }  // namespace content::lds
+--- /dev/null
++++ b/lds/file_cameras_unittest.cc
+@@ -0,0 +1,57 @@
++// Local Device Studio (see native/chromium in LDS), chain C: patch 0065's parser of
++// --lds-file-cameras (media/capture/video/lds_file_cameras.h) and its row in the startup check.
++
++#include "base/base64.h"
++#include "content/app/lds_switches.h"
++#include "media/capture/video/lds_file_cameras.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace media {
++namespace {
++
++std::string B64(std::string_view json) {
++  return base::Base64Encode(json);
++}
++
++TEST(LdsFileCamerasTest, TheDevicesCamerasWithTheirLabels) {
++  const auto two = LdsParseFileCameras(B64(
++      R"([{"file": "/run/lds/cam0.mjpeg", "name": "Камера MacBook Air", "model": "0000:0001",)"
++      R"( "facing": "user"}, {"file": "C:\\lds\\back.Y4M", "name": "camera2 0, facing back",)"
++      R"( "facing": "environment"}])"));
++  ASSERT_TRUE(two);
++  ASSERT_EQ(two->size(), 2u);
++  EXPECT_EQ((*two)[0].file, "/run/lds/cam0.mjpeg");
++  EXPECT_EQ((*two)[0].name, "Камера MacBook Air");
++  EXPECT_EQ((*two)[0].model, "0000:0001");
++  EXPECT_EQ((*two)[0].facing, LdsFileCamera::Facing::kUser);
++  EXPECT_EQ((*two)[1].model, "");
++  EXPECT_EQ((*two)[1].facing, LdsFileCamera::Facing::kEnvironment);
++  for (std::string_view none : {"", "W10="}) {  // a profile without a camera: "" or []
++    const auto zero = LdsParseFileCameras(none);
++    ASSERT_TRUE(zero) << none;
++    EXPECT_TRUE(zero->empty());
++    EXPECT_EQ(content::lds::LdsSwitchProblem("lds-file-cameras", none), nullptr);
++  }
++}
++
++TEST(LdsFileCamerasTest, MalformedValuesStopTheStart) {
++  std::string seventeen = "[";
++  for (int i = 0; i < 17; ++i) {
++    seventeen += std::string(i ? "," : "") + R"({"file": "/c.mjpeg", "name": "c"})";
++  }
++  seventeen += "]";
++  for (std::string_view json : std::initializer_list<std::string_view>{
++           R"({"file": "/c.mjpeg", "name": "c"})", R"([{"file": "c.mjpeg", "name": "c"}])",
++           R"([{"file": "/c.mp4", "name": "c"}])", R"([{"file": "/c.mjpeg", "name": ""}])",
++           R"([{"file": "/c.mjpeg"}])", R"([{"file": "/c.mjpeg", "name": "c", "facing": "left"}])",
++           R"([{"file": "/c.mjpeg", "name": "c", "extra": 1}])", R"([{"file": 1, "name": "c"}])",
++           R"([1])", std::string_view(seventeen)}) {
++    const std::string v = B64(json);
++    EXPECT_FALSE(LdsParseFileCameras(v)) << json;
++    EXPECT_NE(content::lds::LdsSwitchProblem("lds-file-cameras", v), nullptr) << json;
++  }
++  EXPECT_FALSE(LdsParseFileCameras("not base64!"));
++}
++
++}  // namespace
++}  // namespace media
+--- a/lds/tests_c.gni
++++ b/lds/tests_c.gni
+@@ -15,5 +15,6 @@
+   "mac_wheel_unittest.cc",
+   "font_fallback_unittest.cc",
+   "barcode_decoder_unittest.cc",
++  "file_cameras_unittest.cc",
+ ]
+ lds_tests_c_deps = [ "//third_party/lds_zxing" ]
+--- a/media/capture/video/create_video_capture_device_factory.cc
++++ b/media/capture/video/create_video_capture_device_factory.cc
+@@ -14,7 +14,12 @@
+ #include "media/capture/video/fake_video_capture_device_factory.h"
+ 
+ #if !BUILDFLAG(IS_ANDROID)
++#include "base/files/file_path.h"
++#include "base/logging.h"
++#include "base/threading/scoped_blocking_call.h"
++#include "media/capture/video/file_video_capture_device.h"
+ #include "media/capture/video/file_video_capture_device_factory.h"
++#include "media/capture/video/lds_file_cameras.h"
+ #endif
+ 
+ #if BUILDFLAG(IS_LINUX)
+@@ -60,6 +65,65 @@
+   return result;
+ }
+ 
++#if !BUILDFLAG(IS_ANDROID)
++// Local Device Studio (--lds-file-cameras, patch 0065): the profile's cameras are files that
++// FileVideoCaptureDevice plays, with the device's labels and facing (lds_file_cameras.h), on every
++// desktop platform; this machine's own cameras are not listed.
++class LdsFileCamerasFactory final : public VideoCaptureDeviceFactory {
++ public:
++  explicit LdsFileCamerasFactory(std::vector<LdsFileCamera> cameras)
++      : cameras_(std::move(cameras)) {}
++
++  VideoCaptureErrorOrDevice CreateDevice(
++      const VideoCaptureDeviceDescriptor& descriptor) override {
++    base::ScopedBlockingCall blocking(FROM_HERE, base::BlockingType::MAY_BLOCK);
++    for (const LdsFileCamera& cam : cameras_) {
++      if (cam.file == descriptor.device_id) {
++        return VideoCaptureErrorOrDevice(
++            std::make_unique<FileVideoCaptureDevice>(base::FilePath::FromUTF8Unsafe(cam.file)));
++      }
++    }
++    return VideoCaptureErrorOrDevice(
++        VideoCaptureError::kVideoCaptureSystemDeviceIdNotFound);
++  }
++
++  void GetDevicesInfo(GetDevicesInfoCallback callback) override {
++    base::ScopedBlockingCall blocking(FROM_HERE, base::BlockingType::MAY_BLOCK);
++    std::vector<VideoCaptureDeviceInfo> out;
++    for (const LdsFileCamera& cam : cameras_) {
++      VideoCaptureFormat format;
++      if (!FileVideoCaptureDevice::GetVideoCaptureFormat(
++              base::FilePath::FromUTF8Unsafe(cam.file), &format)) {
++        LOG(ERROR) << "--lds-file-cameras: cannot read " << cam.file;
++        continue;
++      }
++      const VideoFacingMode facing =
++          cam.facing == LdsFileCamera::Facing::kUser          ? MEDIA_VIDEO_FACING_USER
++          : cam.facing == LdsFileCamera::Facing::kEnvironment ? MEDIA_VIDEO_FACING_ENVIRONMENT
++                                                              : MEDIA_VIDEO_FACING_NONE;
++      out.emplace_back(VideoCaptureDeviceDescriptor(
++          cam.name, cam.file, cam.model,
++#if BUILDFLAG(IS_WIN)
++          VideoCaptureApi::WIN_MEDIA_FOUNDATION,
++#elif BUILDFLAG(IS_MAC)
++          VideoCaptureApi::MACOSX_AVFOUNDATION,
++#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++          VideoCaptureApi::LINUX_V4L2_SINGLE_PLANE,
++#else
++          VideoCaptureApi::UNKNOWN,
++#endif
++          VideoCaptureControlSupport(),  // no pan, tilt or zoom: a laptop's or phone's camera
++          VideoCaptureTransportType::OTHER_TRANSPORT, facing));
++      out.back().supported_formats.push_back(format);
++    }
++    std::move(callback).Run(std::move(out));
++  }
++
++ private:
++  const std::vector<LdsFileCamera> cameras_;
++};
++#endif  // !BUILDFLAG(IS_ANDROID)
++
+ std::unique_ptr<VideoCaptureDeviceFactory>
+ CreatePlatformSpecificVideoCaptureDeviceFactory(
+     scoped_refptr<base::SingleThreadTaskRunner> ui_task_runner,
+@@ -104,12 +168,18 @@
+     gpu::GpuDriverBugWorkarounds* gpu_workarounds) {
+   if (ShouldUseFakeVideoCaptureDeviceFactory()) {
+     return CreateFakeVideoCaptureDeviceFactory();
+-  } else {
+-    // |ui_task_runner| is needed for the Linux ChromeOS factory to retrieve
+-    // screen rotations.
+-    return CreatePlatformSpecificVideoCaptureDeviceFactory(ui_task_runner,
+-                                                           gpu_workarounds);
+   }
++#if !BUILDFLAG(IS_ANDROID)
++  if (const base::CommandLine* cl = base::CommandLine::ForCurrentProcess();
++      cl->HasSwitch("lds-file-cameras")) {  // checked at startup (lds_switches_c.inc)
++    return std::make_unique<LdsFileCamerasFactory>(
++        LdsParseFileCameras(cl->GetSwitchValueASCII("lds-file-cameras")).value_or(std::vector<LdsFileCamera>()));
++  }
++#endif
++  // |ui_task_runner| is needed for the Linux ChromeOS factory to retrieve
++  // screen rotations.
++  return CreatePlatformSpecificVideoCaptureDeviceFactory(ui_task_runner,
++                                                         gpu_workarounds);
+ }
+ 
+ }  // namespace media
+--- /dev/null
++++ b/media/capture/video/lds_file_cameras.h
+@@ -0,0 +1,81 @@
++// Copyright 2026 Local Device Studio. Use of this source code is governed by a BSD-style license.
++//
++// Patch 0065 (feature file_cameras): --lds-file-cameras=BASE64(JSON), the profile's cameras as files
++// that FileVideoCaptureDevice plays in a loop (MJPEG or Y4M; a photo is a one-frame MJPEG), each
++// with the device's own label and facing:
++//   [{"file": "/abs/cam.mjpeg", "name": "FaceTime HD Camera", "model": "05ac:8514",
++//     "facing": "user"}, ...]
++// The page's label is the name, and " (model)" when there is a model (GetNameAndModel). The list
++// replaces the machine's cameras, so a profile never sees this machine's webcam; [] or an empty
++// value: a profile without a camera. Cross-platform (Linux, Windows, macOS): no V4L2, no root, and
++// the microphones stay the platform's (unlike --use-fake-device-for-media-stream).
++
++#ifndef MEDIA_CAPTURE_VIDEO_LDS_FILE_CAMERAS_H_
++#define MEDIA_CAPTURE_VIDEO_LDS_FILE_CAMERAS_H_
++
++#include <optional>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "base/base64.h"
++#include "base/json/json_reader.h"
++#include "base/strings/string_util.h"
++#include "base/values.h"
++
++namespace media {
++
++struct LdsFileCamera {
++  enum class Facing { kNone, kUser, kEnvironment };
++  std::string file;
++  std::string name;
++  std::string model;
++  Facing facing = Facing::kNone;
++};
++
++// The cameras of --lds-file-cameras, or nullopt when the value is malformed.
++inline std::optional<std::vector<LdsFileCamera>> LdsParseFileCameras(std::string_view v) {
++  std::vector<LdsFileCamera> out;
++  if (v.empty()) {
++    return out;
++  }
++  std::string json;
++  if (!base::Base64Decode(v, &json)) {
++    return std::nullopt;
++  }
++  std::optional<base::ListValue> list = base::JSONReader::ReadList(json, base::JSON_PARSE_RFC);
++  if (!list || list->size() > 16) {
++    return std::nullopt;
++  }
++  for (const base::Value& item : *list) {
++    const base::DictValue* d = item.GetIfDict();
++    const std::string* file = d ? d->FindString("file") : nullptr;
++    const std::string* name = d ? d->FindString("name") : nullptr;
++    const std::string* model = d ? d->FindString("model") : nullptr;
++    const std::string* facing = d ? d->FindString("facing") : nullptr;
++    if (!file || !name || d->size() != 2u + !!model + !!facing) {
++      return std::nullopt;
++    }
++    const std::string lower = base::ToLowerASCII(*file);
++    const bool absolute = file->starts_with('/') || (file->size() > 2 && (*file)[1] == ':');
++    if (!absolute || !(lower.ends_with(".mjpeg") || lower.ends_with(".y4m")) ||
++        file->size() > 4096 || name->empty() || name->size() > 127 ||
++        !base::IsStringUTF8(*name) || (model && (model->size() > 63 || !base::IsStringUTF8(*model)))) {
++      return std::nullopt;
++    }
++    LdsFileCamera cam{*file, *name, model ? *model : std::string()};
++    if (facing && *facing == "user") {
++      cam.facing = LdsFileCamera::Facing::kUser;
++    } else if (facing && *facing == "environment") {
++      cam.facing = LdsFileCamera::Facing::kEnvironment;
++    } else if (facing && !facing->empty()) {
++      return std::nullopt;
++    }
++    out.push_back(std::move(cam));
++  }
++  return out;
++}
++
++}  // namespace media
++
++#endif  // MEDIA_CAPTURE_VIDEO_LDS_FILE_CAMERAS_H_

@@ -1,0 +1,245 @@
+Subject: [PATCH] LDS: math library
+
+LDS-Features: math_library
+--- a/Source/JavaScriptCore/runtime/MathCommon.cpp
++++ b/Source/JavaScriptCore/runtime/MathCommon.cpp
+@@ -26,10 +26,52 @@
+ #include "config.h"
+ #include "MathCommon.h"
+ 
++#include "LDSMathLibrary.h"
++#include "Options.h"
+ #include "PureNaN.h"
++#include <wtf/ASCIICType.h>
++#include <wtf/DataLog.h>
+ 
+ namespace JSC {
+ 
++// LDS device-lab (JSC option ldsMathLibrary=<name>): Math's functions from lds-math/lib<name> (.so, .dylib, .dll) in the directory of
++// this library (the LDS WebKitGTK prefix: "cr" is CORE-MATH's correctly rounded cr_* functions, built by
++// native/webkit/build.sh), so Math.* answers as the device's math library rather than this host's glibc. A function the
++// library lacks stays the C library's. Unset or empty: stock. A name that is not [a-z0-9]+ or a library that does not
++// load stops the process: a value LDS asked for is never left to the host's libm in silence.
++struct LDSMathLibrary {
++#define LDS_MATH_FUNCTION(capitalizedName, lowerName) double (*lowerName)(double) { nullptr };
++    FOR_EACH_ARITH_UNARY_OP_STD(LDS_MATH_FUNCTION)
++#undef LDS_MATH_FUNCTION
++    double (*pow)(double, double) { nullptr };
++    double (*atan2)(double, double) { nullptr };
++};
++
++static LDSMathLibrary loadLDSMathLibrary()
++{
++    LDSMathLibrary library;
++    const char* name = Options::ldsMathLibrary();
++    if (!name || !*name)
++        return library;
++    for (const char* c = name; *c; ++c)
++        RELEASE_ASSERT_WITH_MESSAGE(isASCIILower(*c) || isASCIIDigit(*c), "ldsMathLibrary must be [a-z0-9]+");
++    void* handle = ldsMathLibraryOpen(name); // LDSMathLibrary.cpp: the platform's loader, next to this library
++    RELEASE_ASSERT(handle);
++#define LDS_MATH_SYMBOL(capitalizedName, lowerName) \
++    library.lowerName = reinterpret_cast<double (*)(double)>(ldsMathLibrarySymbol(handle, "cr_" #lowerName));
++    FOR_EACH_ARITH_UNARY_OP_STD(LDS_MATH_SYMBOL)
++#undef LDS_MATH_SYMBOL
++    library.pow = reinterpret_cast<double (*)(double, double)>(ldsMathLibrarySymbol(handle, "cr_pow"));
++    library.atan2 = reinterpret_cast<double (*)(double, double)>(ldsMathLibrarySymbol(handle, "cr_atan2"));
++    return library;
++}
++
++static const LDSMathLibrary& ldsMathLibrary()
++{
++    static const LDSMathLibrary library = loadLDSMathLibrary();
++    return library;
++}
++
+ #if OS(DARWIN) && CPU(ARM_THUMB2)
+ 
+ // The following code is taken from netlib.org:
+@@ -404,6 +446,8 @@
+ 
+ ALWAYS_INLINE double mathPowInternal(double x, double y)
+ {
++    if (auto* function = ldsMathLibrary().pow) [[unlikely]]
++        return function(x, y);
+     return pow(x, y);
+ }
+ 
+@@ -489,6 +533,8 @@
+ #define JSC_DEFINE_VIA_STD(capitalizedName, lowerName) \
+     JSC_DEFINE_NOEXCEPT_JIT_OPERATION(lowerName##Double, double, (double value)) \
+     { \
++        if (auto* function = ldsMathLibrary().lowerName) [[unlikely]] \
++            return function(value); \
+         return std::lowerName(value); \
+     } \
+     JSC_DEFINE_NOEXCEPT_JIT_OPERATION(lowerName##Float, float, (float value)) \
+@@ -498,6 +544,13 @@
+ FOR_EACH_ARITH_UNARY_OP_STD(JSC_DEFINE_VIA_STD)
+ #undef JSC_DEFINE_VIA_STD
+ 
++double atan2(double y, double x)
++{
++    if (auto* function = ldsMathLibrary().atan2) [[unlikely]]
++        return function(y, x);
++    return ::atan2(y, x); // not std::: WTF defines atan2(x, y) as wtf_atan2 on Windows (MathExtras.h)
++}
++
+ JSC_DEFINE_NOEXCEPT_JIT_OPERATION(truncDouble, double, (double value))
+ {
+     return std::trunc(value);
+@@ -533,6 +586,8 @@
+ 
+ JSC_DEFINE_NOEXCEPT_JIT_OPERATION(stdPowDouble, double, (double x, double y))
+ {
++    if (auto* function = ldsMathLibrary().pow) [[unlikely]] // FTL's Math.pow: the same value as operationMathPow
++        return function(x, y);
+     return std::pow(x, y);
+ }
+ JSC_DEFINE_NOEXCEPT_JIT_OPERATION(stdPowFloat, float, (float x, float y))
+--- a/Source/JavaScriptCore/runtime/MathCommon.h
++++ b/Source/JavaScriptCore/runtime/MathCommon.h
+@@ -272,12 +272,16 @@
+ #define FOR_EACH_ARITH_UNARY_OP(macro) \
+     FOR_EACH_ARITH_UNARY_OP_STD(macro) \
+ 
++// LDS device-lab: Math::sin(x) and the others are the JIT operations (sinDouble, ...), so the interpreter, the JITs and
++// DFG constant folding all take them from the LDS math library when the JSC option ldsMathLibrary names one.
+ #define JSC_DEFINE_VIA_STD(capitalizedName, lowerName) \
+-    using std::lowerName; \
+     JSC_DECLARE_NOEXCEPT_JIT_OPERATION(lowerName##Double, double, (double)); \
+-    JSC_DECLARE_NOEXCEPT_JIT_OPERATION(lowerName##Float, float, (float));
++    JSC_DECLARE_NOEXCEPT_JIT_OPERATION(lowerName##Float, float, (float)); \
++    inline double lowerName(double value) { return lowerName##Double(value); }
+ FOR_EACH_ARITH_UNARY_OP_STD(JSC_DEFINE_VIA_STD)
+ #undef JSC_DEFINE_VIA_STD
++// Math.atan2: the LDS math library's when ldsMathLibrary names one, else the C library's.
++double atan2(double, double);
+ 
+ template<typename FloatType>
+ ALWAYS_INLINE FloatType fMax(FloatType a, FloatType b)
+--- a/Source/JavaScriptCore/runtime/MathObject.cpp
++++ b/Source/JavaScriptCore/runtime/MathObject.cpp
+@@ -159,7 +159,7 @@
+     RETURN_IF_EXCEPTION(scope, encodedJSValue());
+     scope.release();
+     double arg1 = callFrame->argument(1).toNumber(globalObject);
+-    return JSValue::encode(jsDoubleNumber(atan2(arg0, arg1)));
++    return JSValue::encode(jsDoubleNumber(Math::atan2(arg0, arg1)));
+ }
+ 
+ JSC_DEFINE_HOST_FUNCTION(mathProtoFuncCeil, (JSGlobalObject* globalObject, CallFrame* callFrame))
+--- a/Source/JavaScriptCore/runtime/OptionsList.h
++++ b/Source/JavaScriptCore/runtime/OptionsList.h
+@@ -673,6 +673,7 @@
+     /* Not sourced from UnifiedWebPreferences.yaml: shares its semantics with the WebCore-bound TrustedTypes feature. */ \
+     v(Bool, useTrustedTypes, true, Normal, "Enable trusted types eval protection feature."_s) \
+     v(Bool, ldsCanonicalNaNStores, false, Normal, "LDS device-lab: a NaN stored into a float typed array or a DataView is the positive quiet NaN, ARM's default NaN (x86's has the sign bit set)"_s) \
++    v(OptionString, ldsMathLibrary, nullptr, Normal, "LDS device-lab: Math's functions from lds-math/lib<name> (.so, .dylib, .dll) next to this library (its cr_* functions), e.g. cr for CORE-MATH"_s) \
+ 
+ 
+ 
+--- a/Source/JavaScriptCore/Sources.txt
++++ b/Source/JavaScriptCore/Sources.txt
+@@ -1003,6 +1003,7 @@
+ runtime/MarkedVector.cpp
+ runtime/MatchResult.cpp
+ runtime/MathCommon.cpp
++runtime/LDSMathLibrary.cpp @no-unify // LDS: the platform's library loader (dlfcn.h, windows.h) apart from the bundles
+ runtime/MathObject.cpp
+ runtime/MegamorphicCache.cpp
+ runtime/MemoryMode.cpp
+--- /dev/null
++++ b/Source/JavaScriptCore/runtime/LDSMathLibrary.h
+@@ -0,0 +1,16 @@
++/*
++ * LDS device-lab (native/webkit 0028): the platform's loader of the ldsMathLibrary option's library, kept out of the
++ * unified sources (Sources.txt @no-unify) so that neither <dlfcn.h> nor <windows.h> reaches another file.
++ */
++
++#pragma once
++
++namespace JSC {
++
++// lds-math/lib<name>.so (Linux), .dylib (Darwin) or .dll (Windows) in the directory of the library this code is in:
++// its handle; logs why and returns null when it does not load. `name` is [a-z0-9]+ (MathCommon.cpp checks it).
++void* ldsMathLibraryOpen(const char* name);
++// The symbol's address in that library, null when it has none.
++void* ldsMathLibrarySymbol(void* handle, const char* symbol);
++
++} // namespace JSC
+--- /dev/null
++++ b/Source/JavaScriptCore/runtime/LDSMathLibrary.cpp
+@@ -0,0 +1,72 @@
++/*
++ * LDS device-lab (native/webkit 0028): see LDSMathLibrary.h.
++ */
++
++#include "config.h"
++#include "LDSMathLibrary.h"
++
++#include <iterator>
++#include <string>
++#include <wtf/DataLog.h>
++
++#if OS(WINDOWS)
++#include <windows.h>
++#else
++#include <dlfcn.h>
++#endif
++
++namespace JSC {
++
++void* ldsMathLibraryOpen(const char* name)
++{
++#if OS(WINDOWS)
++    HMODULE self = nullptr;
++    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
++        reinterpret_cast<LPCWSTR>(&ldsMathLibraryOpen), &self))
++        return nullptr;
++    wchar_t buffer[32768];
++    DWORD length = GetModuleFileNameW(self, buffer, std::size(buffer));
++    if (!length || length >= std::size(buffer))
++        return nullptr;
++    std::wstring path(buffer, length);
++    size_t slash = path.find_last_of(L"\\/");
++    path.resize(slash == std::wstring::npos ? 0 : slash + 1);
++    path += L"lds-math\\lib";
++    for (const char* c = name; *c; ++c)
++        path += static_cast<wchar_t>(*c);
++    path += L".dll";
++    HMODULE handle = LoadLibraryExW(path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
++    if (!handle)
++        dataLogLn("LDS: ldsMathLibrary: cannot load lds-math\\lib", name, ".dll: error ", static_cast<unsigned>(GetLastError()));
++    return reinterpret_cast<void*>(handle);
++#else
++    Dl_info info;
++    if (!dladdr(reinterpret_cast<void*>(&ldsMathLibraryOpen), &info) || !info.dli_fname)
++        return nullptr;
++    std::string path(info.dli_fname);
++    size_t slash = path.rfind('/');
++    path.resize(slash == std::string::npos ? 0 : slash + 1);
++    path += "lds-math/lib";
++    path += name;
++#if OS(DARWIN)
++    path += ".dylib";
++#else
++    path += ".so";
++#endif
++    void* handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
++    if (!handle)
++        dataLogLn("LDS: ldsMathLibrary: cannot load ", path.c_str(), ": ", dlerror());
++    return handle;
++#endif
++}
++
++void* ldsMathLibrarySymbol(void* handle, const char* symbol)
++{
++#if OS(WINDOWS)
++    return reinterpret_cast<void*>(GetProcAddress(reinterpret_cast<HMODULE>(handle), symbol));
++#else
++    return dlsym(handle, symbol);
++#endif
++}
++
++} // namespace JSC

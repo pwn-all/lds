@@ -1,0 +1,488 @@
+LDS-Features: swiftshader_shader_f16
+--- a/gpu/config/lds_swiftshader.h
++++ b/gpu/config/lds_swiftshader.h
+@@ -17,7 +17,9 @@
+ //           WEBGL_blend_func_extended, EXT_texture_norm16, EXT_render_snorm,
+ //           WEBGL_render_shared_exponent and WEBGL_provoking_vertex exist; --lds-webgl-caps
+ //           then keeps those the device has. With limits (patch 0025) it also has 2, 8 and 16
+-//           samples.
++//           samples. Patch 0054: shaderFloat16, shaderInt16 and 16-bit storage and uniform
++//           buffer access (binary16 results rounded from fp32), so Dawn offers WebGPU's
++//           shader-f16.
+ // The GPU process sets the variables while still single-threaded and unsets those the switch
+ // does not name, so no value from the browser's own environment reaches SwiftShader.
+ //
+--- a/third_party/swiftshader/src/Pipeline/SpirvShader.cpp
++++ b/third_party/swiftshader/src/Pipeline/SpirvShader.cpp
+@@ -33,6 +33,29 @@
+ 
+ namespace sw {
+ 
++// Local Device Studio (patch 0054): a scalar OpConstant's word as SwiftShader holds it in a 32-bit lane: a binary16
++// constant as the float it equals; a 16-bit integer's word is sign- or zero-extended already.
++static uint32_t LdsConstantWord(const Spirv::Type &type, uint32_t word)
++{
++	if(type.opcode() != spv::OpTypeFloat || !Spirv::Is16Bit(type))
++	{
++		return word;
++	}
++	uint32_t sign = (word & 0x8000u) << 16, e = (word >> 10) & 0x1Fu, m = word & 0x3FFu;
++	if(e == 0x1F)
++	{
++		return sign | 0x7F800000u | (m << 13);  // infinity, NaN
++	}
++	if(e != 0)
++	{
++		return sign | ((e + 112) << 23) | (m << 13);
++	}
++	float f = float(m) * 0x1p-24f;  // zero, subnormal: exact
++	uint32_t bits;
++	memcpy(&bits, &f, sizeof(bits));
++	return sign | bits;
++}
++
+ Spirv::Spirv(
+     VkShaderStageFlagBits pipelineStage,
+     const char *entryPointName,
+@@ -326,7 +349,7 @@
+ 
+ 		case spv::OpConstant:
+ 		case spv::OpSpecConstant:
+-			CreateConstant(insn).constantValue[0] = insn.word(3);
++			CreateConstant(insn).constantValue[0] = LdsConstantWord(getType(insn.word(1)), insn.word(3));
+ 			break;
+ 		case spv::OpConstantFalse:
+ 		case spv::OpSpecConstantFalse:
+@@ -442,6 +465,12 @@
+ 				case spv::CapabilitySampledImageArrayNonUniformIndexing: capabilities.SampledImageArrayNonUniformIndexing = true; break;
+ 				case spv::CapabilityStorageImageArrayNonUniformIndexing: capabilities.StorageImageArrayNonUniformIndexing = true; break;
+ 				case spv::CapabilityPhysicalStorageBufferAddresses: capabilities.PhysicalStorageBufferAddresses = true; break;
++				// Local Device Studio (patch 0054): 16-bit types, with LDS_SWIFTSHADER_EXT=1 (VkPhysicalDevice.cpp)
++				case spv::CapabilityFloat16:
++				case spv::CapabilityInt16:
++				case spv::CapabilityStorageBuffer16BitAccess:
++				case spv::CapabilityUniformAndStorageBuffer16BitAccess:
++					break;
+ 				default:
+ 					UNSUPPORTED("Unsupported capability %u", insn.word(1));
+ 				}
+@@ -536,15 +565,9 @@
+ 			break;
+ 
+ 		case spv::OpFConvert:
+-			UNSUPPORTED("SPIR-V Float16 or Float64 Capability (OpFConvert)");
+-			break;
+-
+ 		case spv::OpSConvert:
+-			UNSUPPORTED("SPIR-V Int16 or Int64 Capability (OpSConvert)");
+-			break;
+-
+ 		case spv::OpUConvert:
+-			UNSUPPORTED("SPIR-V Int16 or Int64 Capability (OpUConvert)");
++			DefineResult(insn);  // Local Device Studio (patch 0054): between 16- and 32-bit types
+ 			break;
+ 
+ 		case spv::OpLoad:
+@@ -1323,7 +1346,7 @@
+ 				// TODO: b/127950082: Check bounds.
+ 				ASSERT(d.HasMatrixStride);
+ 				d.InsideMatrix = true;
+-				auto columnStride = (d.HasRowMajor && d.RowMajor) ? static_cast<int32_t>(sizeof(float)) : d.MatrixStride;
++				auto columnStride = (d.HasRowMajor && d.RowMajor) ? shader.ScalarBytes(typeId) : d.MatrixStride;  // Local Device Studio (patch 0054)
+ 				auto &obj = shader.getObject(indexIds[i]);
+ 				if(obj.kind == Object::Kind::Constant)
+ 				{
+@@ -1338,7 +1361,7 @@
+ 			break;
+ 		case spv::OpTypeVector:
+ 			{
+-				auto elemStride = (d.InsideMatrix && d.HasRowMajor && d.RowMajor) ? d.MatrixStride : static_cast<int32_t>(sizeof(float));
++				auto elemStride = (d.InsideMatrix && d.HasRowMajor && d.RowMajor) ? d.MatrixStride : shader.ScalarBytes(typeId);  // Local Device Studio (patch 0054)
+ 				auto &obj = shader.getObject(indexIds[i]);
+ 				if(obj.kind == Object::Kind::Constant)
+ 				{
+@@ -1968,6 +1991,7 @@
+ 	{
+ 		EmitInstruction(insn);
+ 		LdsRelax(insn);
++		LdsWidth16(insn);
+ 
+ 		if(shader.IsTerminator(insn.opcode()))
+ 		{
+@@ -2066,6 +2090,187 @@
+ 	}
+ }
+ 
++// Local Device Studio (patch 0054): 16-bit floats and integers (shaderFloat16, shaderInt16 and 16-bit buffer access,
++// reported with LDS_SWIFTSHADER_EXT=1) live in 32-bit lanes as every scalar does: a binary16 value as the float it
++// equals, a 16-bit integer sign- or zero-extended by its type. Explicitly laid out memory holds them in 2 bytes.
++bool Spirv::Is16Bit(const Type &type)
++{
++	return (type.opcode() == spv::OpTypeFloat || type.opcode() == spv::OpTypeInt) && type.definition.word(2) == 16;
++}
++
++const Spirv::Type &Spirv::ScalarType(Type::ID id) const
++{
++	while(getType(id).opcode() == spv::OpTypeVector || getType(id).opcode() == spv::OpTypeMatrix)
++	{
++		id = getType(id).element;
++	}
++	return getType(id);
++}
++
++// The binary16 bits of each lane of x, a value binary16 holds exactly (as every binary16 value here is).
++static SIMD::UInt LdsHalfBits(RValue<SIMD::Float> x)
++{
++	SIMD::UInt u = As<SIMD::UInt>(x);
++	SIMD::UInt a = u & SIMD::UInt(0x7FFFFFFFu);
++	SIMD::UInt normal = (a - SIMD::UInt(112u << 23)) >> 13;
++	SIMD::UInt subnormal = As<SIMD::UInt>(SIMD::Int(As<SIMD::Float>(a) * SIMD::Float(0x1p24f)));  // below 1024
++	SIMD::UInt nan = CmpNLE(a, SIMD::UInt(0x7F800000u)) & (SIMD::UInt(0x200u) | ((a >> 13) & SIMD::UInt(0x3FFu)));
++	SIMD::UInt isNormal = CmpNLT(a, SIMD::UInt(0x38800000u));
++	SIMD::UInt isSpecial = CmpNLT(a, SIMD::UInt(0x7F800000u));
++	SIMD::UInt bits = (isSpecial & (SIMD::UInt(0x7C00u) | nan)) |
++	                  (~isSpecial & ((isNormal & normal) | (~isNormal & subnormal)));
++	return ((u >> 16) & SIMD::UInt(0x8000u)) | bits;
++}
++
++// A lane of `type` from 16 bits (each lane's low half, the high half zero), and back.
++static SIMD::Float LdsFrom16(const Spirv::Type &type, RValue<SIMD::UInt> bits)
++{
++	if(type.opcode() == spv::OpTypeFloat)
++	{
++		return As<SIMD::Float>(halfToFloatBits(bits));
++	}
++	return As<SIMD::Float>(type.definition.word(3) ? (As<SIMD::Int>(bits) << 16) >> 16 : As<SIMD::Int>(bits));
++}
++
++static SIMD::UInt LdsTo16(const Spirv::Type &type, RValue<SIMD::Float> value)
++{
++	if(type.opcode() == spv::OpTypeFloat)
++	{
++		return LdsHalfBits(value);
++	}
++	return As<SIMD::UInt>(value) & SIMD::UInt(0xFFFFu);
++}
++
++// Each binary16 result is rounded to the nearest binary16 value, ties to even (LdsRoundToHalf: 65520 and above to
++// infinity, subnormal halves kept), so +, -, *, / and sqrt give the correctly rounded binary16 result and the other
++// operations fp32's rounded once (a GPU's f16 unit rounds each step of a dot product or built-in). A 16-bit integer
++// result wraps. Loads, data movement and bitcasts give such values already.
++// shortcut: a shift or division whose signedness differs from the 16-bit type's sees the extended value; Tint emits no
++// 16-bit integer arithmetic, give those opcodes 16-bit operands when a producer of WebGPU's SPIR-V does.
++void SpirvEmitter::LdsWidth16(InsnIterator insn)
++{
++	if(!insn.hasResultAndType())
++	{
++		return;
++	}
++	auto it = intermediates.find(insn.resultId());
++	if(it == intermediates.end() || !Spirv::Is16Bit(shader.ScalarType(insn.resultTypeId())) ||
++	   insn.opcode() == spv::OpLoad || insn.opcode() == spv::OpBitcast || insn.opcode() == spv::OpPhi ||
++	   !LdsMovedOperands(insn).empty())
++	{
++		return;
++	}
++	const Type &type = shader.ScalarType(insn.resultTypeId());
++	Intermediate &dst = it->second;
++	for(uint32_t i = 0; i < dst.componentCount; i++)
++	{
++		dst.replace(i, type.opcode() == spv::OpTypeFloat ? LdsRoundToHalf(dst.Float(i))
++		                                                 : LdsFrom16(type, dst.UInt(i) & SIMD::UInt(0xFFFFu)));
++	}
++}
++
++// OpFConvert, OpSConvert and OpUConvert between 16- and 32-bit types: the value moves to the result's lane, a 16-bit
++// integer sign- or zero-extended by the opcode; LdsWidth16 then rounds or wraps a 16-bit result.
++void SpirvEmitter::EmitLdsConvert(InsnIterator insn)
++{
++	auto &type = shader.getType(insn.resultTypeId());
++	auto &dst = createIntermediate(insn.resultId(), type.componentCount);
++	auto src = Operand(shader, *this, insn.word(3));
++	bool from16 = Spirv::Is16Bit(shader.ScalarType(shader.getObject(insn.word(3)).typeId()));
++	for(uint32_t i = 0; i < type.componentCount; i++)
++	{
++		switch(insn.opcode())
++		{
++		case spv::OpSConvert:
++			dst.move(i, from16 ? (src.Int(i) << 16) >> 16 : src.Int(i));
++			break;
++		case spv::OpUConvert:
++			dst.move(i, from16 ? src.UInt(i) & SIMD::UInt(0xFFFFu) : src.UInt(i));
++			break;
++		default:  // OpFConvert
++			dst.move(i, src.Float(i));
++			break;
++		}
++	}
++}
++
++// OpBitcast where either side has 16-bit components (vec2<f16> and u32, vec4<f16> and vec2<u32>, f16 and i16): the
++// bits in SPIR-V's order, the lowest-numbered component in the low bits.
++bool SpirvEmitter::EmitLdsBitcast16(InsnIterator insn)
++{
++	const Type &dstType = shader.ScalarType(insn.resultTypeId());
++	const Type &srcType = shader.ScalarType(shader.getObject(insn.word(3)).typeId());
++	if(!Spirv::Is16Bit(dstType) && !Spirv::Is16Bit(srcType))
++	{
++		return false;
++	}
++	auto src = Operand(shader, *this, insn.word(3));
++	std::vector<SIMD::UInt> halves;  // the source's bits, 16 at a time, lowest first
++	for(uint32_t i = 0; i < src.componentCount; i++)
++	{
++		if(Spirv::Is16Bit(srcType))
++		{
++			halves.push_back(LdsTo16(srcType, src.Float(i)));
++		}
++		else
++		{
++			halves.push_back(src.UInt(i) & SIMD::UInt(0xFFFFu));
++			halves.push_back(src.UInt(i) >> 16);
++		}
++	}
++	auto &dst = createIntermediate(insn.resultId(), shader.getType(insn.resultTypeId()).componentCount);
++	uint32_t h = 0;
++	for(uint32_t i = 0; i < dst.componentCount; i++)
++	{
++		if(Spirv::Is16Bit(dstType))
++		{
++			dst.move(i, LdsFrom16(dstType, halves[h++]));
++		}
++		else
++		{
++			dst.move(i, halves[h] | (halves[h + 1] << 16));
++			h += 2;
++		}
++	}
++	ASSERT(h == halves.size());
++	return true;
++}
++
++// 16-bit scalars of explicitly laid out memory (storage, uniform and push-constant buffers), one lane at a time; out
++// of bounds as the 32-bit accesses: a robust load gives 0, a robust store is dropped.
++SIMD::Float SpirvEmitter::LdsLoad16(SIMD::Pointer p, const Type &type, OutOfBoundsBehavior robustness, SIMD::Int mask) const
++{
++	if(p.isBasePlusOffset && robustness != OutOfBoundsBehavior::UndefinedBehavior)
++	{
++		mask &= p.isInBounds(2, robustness);
++	}
++	SIMD::UInt bits = SIMD::UInt(0);
++	for(int i = 0; i < SIMD::Width; i++)
++	{
++		If(Extract(mask, i) != 0)
++		{
++			bits = Insert(bits, UInt(*Pointer<UShort>(p.getPointerForLane(i))), i);
++		}
++	}
++	return LdsFrom16(type, bits);
++}
++
++void SpirvEmitter::LdsStore16(SIMD::Pointer p, const Type &type, RValue<SIMD::Float> value, OutOfBoundsBehavior robustness, SIMD::Int mask) const
++{
++	if(p.isBasePlusOffset && robustness != OutOfBoundsBehavior::UndefinedBehavior)
++	{
++		mask &= p.isInBounds(2, robustness);
++	}
++	SIMD::UInt bits = LdsTo16(type, value);
++	for(int i = 0; i < SIMD::Width; i++)
++	{
++		If(Extract(mask, i) != 0)
++		{
++			*Pointer<UShort>(p.getPointerForLane(i)) = UShort(Extract(bits, i));
++		}
++	}
++}
++
+ void SpirvEmitter::EmitInstruction(InsnIterator insn)
+ {
+ 	auto opcode = insn.opcode();
+@@ -2411,6 +2616,11 @@
+ 		case spv::OpCopyMemory:
+ 			return EmitCopyMemory(insn);
+ 
++		case spv::OpFConvert:
++		case spv::OpSConvert:
++		case spv::OpUConvert:
++			return EmitLdsConvert(insn);
++
+ 		case spv::OpControlBarrier:
+ 			return EmitControlBarrier(insn);
+ 
+--- a/third_party/swiftshader/src/Pipeline/SpirvShader.hpp
++++ b/third_party/swiftshader/src/Pipeline/SpirvShader.hpp
+@@ -983,6 +983,12 @@
+ 	static bool StoresInHelperInvocationsHaveNoEffect(spv::StorageClass storageClass);
+ 	static bool IsExplicitLayout(spv::StorageClass storageClass);
+ 	static bool IsTerminator(spv::Op opcode);
++
++	// Local Device Studio (patch 0054): a 16-bit float or integer scalar (shaderFloat16, shaderInt16), held in a
++	// 32-bit lane like every scalar; the scalar of a vector or matrix type; its bytes in an explicit layout.
++	static bool Is16Bit(const Type &type);
++	const Type &ScalarType(Type::ID id) const;
++	int32_t ScalarBytes(Type::ID id) const { return Is16Bit(ScalarType(id)) ? 2 : 4; }
+ };
+ 
+ // The SpirvShader class holds a parsed SPIR-V shader but also the pipeline
+@@ -1545,6 +1551,14 @@
+ 	// Local Device Studio (patch 0024): with LDS_SWIFTSHADER_FP16=1, the instruction's float result
+ 	// rounded to binary16 when SPIR-V decorates it RelaxedPrecision.
+ 	void LdsRelax(InsnIterator insn);
++	// Local Device Studio (patch 0054): a binary16 result rounded to binary16, a 16-bit integer one wrapped;
++	// OpFConvert, OpSConvert, OpUConvert; OpBitcast to or from 16-bit types (false: neither); 16-bit loads and
++	// stores of explicitly laid out memory, a value in its 32-bit lane.
++	void LdsWidth16(InsnIterator insn);
++	void EmitLdsConvert(InsnIterator insn);
++	bool EmitLdsBitcast16(InsnIterator insn);
++	SIMD::Float LdsLoad16(SIMD::Pointer p, const Type &type, OutOfBoundsBehavior robustness, SIMD::Int mask) const;
++	void LdsStore16(SIMD::Pointer p, const Type &type, RValue<SIMD::Float> value, OutOfBoundsBehavior robustness, SIMD::Int mask) const;
+ 
+ 	// Helper for implementing OpStore, which doesn't take an InsnIterator so it
+ 	// can also store independent operands.
+--- a/third_party/swiftshader/src/Pipeline/SpirvShaderArithmetic.cpp
++++ b/third_party/swiftshader/src/Pipeline/SpirvShaderArithmetic.cpp
+@@ -188,6 +188,10 @@
+ 
+ 		return EmitBitcastPointer(insn.resultId(), src);
+ 	}
++	if(insn.opcode() == spv::OpBitcast && EmitLdsBitcast16(insn))
++	{
++		return;  // Local Device Studio (patch 0054): to or from 16-bit components
++	}
+ 
+ 	auto &dst = createIntermediate(insn.resultId(), type.componentCount);
+ 
+--- a/third_party/swiftshader/src/Pipeline/SpirvShaderControlFlow.cpp
++++ b/third_party/swiftshader/src/Pipeline/SpirvShaderControlFlow.cpp
+@@ -401,6 +401,10 @@
+ 		else
+ 		{
+ 			EmitInstruction(insn);
++			// Local Device Studio (patch 0054): a loop header's results rounded as EmitInstructions' (patch 0024's
++			// RelaxedPrecision rounding missed them too)
++			LdsRelax(insn);
++			LdsWidth16(insn);
+ 		}
+ 	}
+ 
+--- a/third_party/swiftshader/src/Pipeline/SpirvShaderMemory.cpp
++++ b/third_party/swiftshader/src/Pipeline/SpirvShaderMemory.cpp
+@@ -70,7 +70,14 @@
+ 		auto &dst = createIntermediate(resultId, resultTy.componentCount);
+ 		shader.VisitMemoryObject(pointerId, false, [&](const Spirv::MemoryElement &el) {
+ 			auto p = GetElementPointer(ptr, el.offset, pointerTy.storageClass);
+-			dst.move(el.index, p.Load<SIMD::Float>(robustness, activeLaneMask(), atomic, memoryOrder));
++			if(Spirv::IsExplicitLayout(pointerTy.storageClass) && Spirv::Is16Bit(el.type))  // Local Device Studio (patch 0054)
++			{
++				dst.move(el.index, LdsLoad16(p, el.type, robustness, activeLaneMask()));
++			}
++			else
++			{
++				dst.move(el.index, p.Load<SIMD::Float>(robustness, activeLaneMask(), atomic, memoryOrder));
++			}
+ 		});
+ 
+ 		SPIRV_SHADER_DBG("Load(atomic: {0}, order: {1}, ptr: {2}, val: {3}, mask: {4})", atomic, int(memoryOrder), ptr, dst, activeLaneMask());
+@@ -127,7 +134,14 @@
+ 	{
+ 		shader.VisitMemoryObject(pointerId, false, [&](const Spirv::MemoryElement &el) {
+ 			auto p = GetElementPointer(ptr, el.offset, pointerTy.storageClass);
+-			p.Store(value.Float(el.index), robustness, mask, atomic, memoryOrder);
++			if(Spirv::IsExplicitLayout(pointerTy.storageClass) && Spirv::Is16Bit(el.type))  // Local Device Studio (patch 0054)
++			{
++				LdsStore16(p, el.type, value.Float(el.index), robustness, mask);
++			}
++			else
++			{
++				p.Store(value.Float(el.index), robustness, mask, atomic, memoryOrder);
++			}
+ 		});
+ 	}
+ }
+@@ -272,6 +286,8 @@
+ 
+ 	std::unordered_map<uint32_t, uint32_t> srcOffsets;
+ 
++	// shortcut (Local Device Studio, patch 0054): 32-bit copies only, so no 16-bit buffer data; neither Tint nor
++	// spirv-opt emits OpCopyMemory, handle 16-bit elements here when a producer of Vulkan SPIR-V does.
+ 	shader.VisitMemoryObject(srcPtrId, false, [&](const Spirv::MemoryElement &el) { srcOffsets[el.index] = el.offset; });
+ 
+ 	shader.VisitMemoryObject(dstPtrId, false, [&](const Spirv::MemoryElement &el) {
+@@ -330,7 +346,7 @@
+ 		break;
+ 	case spv::OpTypeVector:
+ 		{
+-			auto elemStride = (d.InsideMatrix && d.HasRowMajor && d.RowMajor) ? d.MatrixStride : static_cast<int32_t>(sizeof(float));
++			auto elemStride = (d.InsideMatrix && d.HasRowMajor && d.RowMajor) ? d.MatrixStride : ScalarBytes(id);  // Local Device Studio (patch 0054)
+ 			for(auto i = 0u; i < type.definition.word(3); i++)
+ 			{
+ 				VisitMemoryObjectInner(type.definition.word(2), d, index, offset + elemStride * i, resultIsPointer, f);
+@@ -339,7 +355,7 @@
+ 		break;
+ 	case spv::OpTypeMatrix:
+ 		{
+-			auto columnStride = (d.HasRowMajor && d.RowMajor) ? static_cast<int32_t>(sizeof(float)) : d.MatrixStride;
++			auto columnStride = (d.HasRowMajor && d.RowMajor) ? ScalarBytes(id) : d.MatrixStride;  // Local Device Studio (patch 0054)
+ 			d.InsideMatrix = true;
+ 			for(auto i = 0u; i < type.definition.word(3); i++)
+ 			{
+--- a/third_party/swiftshader/src/Vulkan/VkPhysicalDevice.cpp
++++ b/third_party/swiftshader/src/Vulkan/VkPhysicalDevice.cpp
+@@ -81,7 +81,7 @@
+ 		VK_TRUE,   // shaderCullDistance
+ 		VK_FALSE,  // shaderFloat64
+ 		VK_FALSE,  // shaderInt64
+-		VK_FALSE,  // shaderInt16
++		LdsExt() ? VK_TRUE : VK_FALSE,  // shaderInt16 (Local Device Studio (patch 0054): in 32-bit lanes, wrapped)
+ 		VK_FALSE,  // shaderResourceResidency
+ 		VK_FALSE,  // shaderResourceMinLod
+ 		VK_FALSE,  // sparseBinding
+@@ -109,10 +109,12 @@
+ template<typename T>
+ static void getPhysicalDevice16BitStorageFeatures(T *features)
+ {
+-	features->storageBuffer16BitAccess = VK_FALSE;
++	// Local Device Studio (patch 0054): with LDS_SWIFTSHADER_EXT=1, 16-bit loads and stores of storage and uniform
++	// buffers (SpirvShaderMemory.cpp), which Dawn needs for WebGPU's shader-f16
++	features->storageBuffer16BitAccess = LdsExt() ? VK_TRUE : VK_FALSE;
+ 	features->storageInputOutput16 = VK_FALSE;
+ 	features->storagePushConstant16 = VK_FALSE;
+-	features->uniformAndStorageBuffer16BitAccess = VK_FALSE;
++	features->uniformAndStorageBuffer16BitAccess = LdsExt() ? VK_TRUE : VK_FALSE;
+ }
+ 
+ template<typename T>
+@@ -290,7 +292,8 @@
+ template<typename T>
+ static void getPhysicalDeviceShaderFloat16Int8Features(T *features)
+ {
+-	features->shaderFloat16 = VK_FALSE;
++	// Local Device Studio (patch 0054): binary16 arithmetic, each result rounded from fp32 (SpirvEmitter::LdsWidth16)
++	features->shaderFloat16 = LdsExt() ? VK_TRUE : VK_FALSE;
+ 	features->shaderInt8 = VK_FALSE;
+ }
+ 
+--- a/third_party/swiftshader/src/Vulkan/libVulkan.cpp
++++ b/third_party/swiftshader/src/Vulkan/libVulkan.cpp
+@@ -419,6 +419,8 @@
+ 	{ { VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME, VK_KHR_IMAGE_FORMAT_LIST_SPEC_VERSION } },
+ 	{ { VK_KHR_IMAGELESS_FRAMEBUFFER_EXTENSION_NAME, VK_KHR_IMAGELESS_FRAMEBUFFER_SPEC_VERSION } },
+ 	{ { VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME, VK_KHR_SHADER_FLOAT_CONTROLS_SPEC_VERSION } },
++	// Local Device Studio (patch 0054): shaderFloat16 with LDS_SWIFTSHADER_EXT=1 (VkPhysicalDevice.cpp)
++	{ { VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME, VK_KHR_SHADER_FLOAT16_INT8_SPEC_VERSION }, [] { return vk::LdsExt(); } },
+ 	{ { VK_KHR_SHADER_SUBGROUP_EXTENDED_TYPES_EXTENSION_NAME, VK_KHR_SHADER_SUBGROUP_EXTENDED_TYPES_SPEC_VERSION } },
+ 	{ { VK_KHR_SPIRV_1_4_EXTENSION_NAME, VK_KHR_SPIRV_1_4_SPEC_VERSION } },
+ 	{ { VK_KHR_UNIFORM_BUFFER_STANDARD_LAYOUT_EXTENSION_NAME, VK_KHR_UNIFORM_BUFFER_STANDARD_LAYOUT_SPEC_VERSION } },
+@@ -836,8 +838,10 @@
+ 			{
+ 				const VkPhysicalDevice16BitStorageFeatures *storage16BitFeatures = reinterpret_cast<const VkPhysicalDevice16BitStorageFeatures *>(extensionCreateInfo);
+ 
+-				if(storage16BitFeatures->storageBuffer16BitAccess != VK_FALSE ||
+-				   storage16BitFeatures->uniformAndStorageBuffer16BitAccess != VK_FALSE ||
++				// Local Device Studio (patch 0054): buffer access with LDS_SWIFTSHADER_EXT=1 (VkPhysicalDevice.cpp)
++				if(((storage16BitFeatures->storageBuffer16BitAccess != VK_FALSE ||
++				     storage16BitFeatures->uniformAndStorageBuffer16BitAccess != VK_FALSE) &&
++				    !vk::LdsExt()) ||
+ 				   storage16BitFeatures->storagePushConstant16 != VK_FALSE ||
+ 				   storage16BitFeatures->storageInputOutput16 != VK_FALSE)
+ 				{

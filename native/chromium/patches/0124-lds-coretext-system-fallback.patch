@@ -1,0 +1,503 @@
+LDS-Features: coretext_fallback_optical_size coretext_variable_advances
+--- /dev/null
++++ b/lds/coretext_advances_unittest.cc
+@@ -0,0 +1,113 @@
++// Local Device Studio (see native/chromium in LDS): patch 0124's CoreText advances of a variable font
++// (third_party/blink/public/common/lds_coretext_advances.h). The tables hold .SF Arabic's (macOS 27.2,
++// SFArabic.ttf: 2048 units, wght 1-400-1000, opsz 17-28-80) eight regions and the rows of the three
++// glyphs HarfBuzz shapes سلام into (uni0645, uni06440627.fina, uni0633.init), as glyphs 0, 1, 2. The
++// expected widths are Chrome 158's on macOS 27.2, canvas measureText of سلام in Npx
++// system-ui at weights 400, 700 (the Bold instance, wght 711.1111) and 300 (Light, 267): each advance
++// in 16.16 truncated, as Skia hands it to HarfBuzz, summed.
++
++#include "third_party/blink/public/common/lds_coretext_advances.h"
++
++#include <cstdint>
++#include <vector>
++
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace blink::lds {
++namespace {
++
++void Put(std::vector<uint8_t>& t, uint32_t v, int n) {
++  for (int i = n - 1; i >= 0; --i) {
++    t.push_back(static_cast<uint8_t>(v >> (8 * i)));
++  }
++}
++
++// HVAR 1.0 without mappings: an ItemVariationStore of one VarData, 16-bit deltas
++std::vector<uint8_t> Hvar() {
++  // (start, peak, end) of wght then opsz per region, in 2.14
++  const int kRegions[8][6] = {
++      {-16384, -16384, 0, 0, 0, 0}, {0, 16384, 16384, 0, 0, 0},
++      {0, 0, 0, -16384, -16384, 0}, {0, 0, 0, 0, 16384, 16384},
++      {-16384, -16384, 0, -16384, -16384, 0}, {-16384, -16384, 0, 0, 16384, 16384},
++      {0, 16384, 16384, -16384, -16384, 0}, {0, 16384, 16384, 0, 16384, 16384}};
++  const int kRows[3][8] = {{-135, 270, 0, -17, 26, 3, -53, 10},
++                           {-76, 209, 27, -35, 12, 15, -20, 2},
++                           {-144, 337, 0, -35, 32, 16, -74, -2}};
++  std::vector<uint8_t> t;
++  Put(t, 1, 2), Put(t, 0, 2), Put(t, 20, 4), Put(t, 0, 4), Put(t, 0, 4), Put(t, 0, 4);
++  // the store at 20: format, region list offset, one VarData at its offset
++  const uint32_t regions = 12, var_data = regions + 4 + 8 * 2 * 6;
++  Put(t, 1, 2), Put(t, regions, 4), Put(t, 1, 2), Put(t, var_data, 4);
++  Put(t, 2, 2), Put(t, 8, 2);
++  for (const auto& region : kRegions) {
++    for (int v : region) {
++      Put(t, static_cast<uint16_t>(v), 2);
++    }
++  }
++  Put(t, 3, 2), Put(t, 8, 2), Put(t, 8, 2);
++  for (int k = 0; k < 8; ++k) {
++    Put(t, k, 2);
++  }
++  for (const auto& row : kRows) {
++    for (int d : row) {
++      Put(t, static_cast<uint16_t>(d), 2);
++    }
++  }
++  return t;
++}
++
++std::vector<uint8_t> Hmtx() {
++  std::vector<uint8_t> t;
++  for (uint32_t advance : {1056u, 1176u, 1468u}) {
++    Put(t, advance, 2), Put(t, 0, 2);
++  }
++  return t;
++}
++
++double Width(float size, double wght) {
++  const std::vector<uint8_t> hvar = Hvar(), hmtx = Hmtx();
++  const std::vector<int> coords = {CoreTextNormalizedCoordinate(wght, 1, 400, 1000),
++                                   CoreTextNormalizedCoordinate(size, 17, 28, 80)};
++  int64_t sum = 0;
++  for (uint32_t glyph = 0; glyph < 3; ++glyph) {
++    const auto advance = CoreTextHmtxAdvance(hmtx.data(), hmtx.size(), 3, glyph);
++    const auto delta = CoreTextHvarDelta(hvar.data(), hvar.size(), glyph, coords.data(), coords.size());
++    EXPECT_TRUE(advance && delta);
++    sum += static_cast<int32_t>(CoreTextAdvancePx(*advance, *delta, size, 2048) * 65536);
++  }
++  return sum / 65536.0;
++}
++
++TEST(LdsCoreTextAdvancesTest, ChromeOnMacOS) {
++  struct Case {
++    float size;
++    double wght, chrome;
++  } kCases[] = {
++      {17, 400, 30.93701171875},     {20, 400, 36.324554443359375}, {24, 400, 43.47442626953125},
++      {28, 400, 50.5859375},         {32, 400, 57.70793151855469},  {48, 400, 85.93441772460938},
++      {20, 711.1111145019531, 39.91497802734375},  {48, 711.1111145019531, 95.89735412597656},
++      {13.5, 711.1111145019531, 26.8541259765625}, {24, 267, 42.18721008300781},
++      {96, 267, 164.3440399169922},
++  };
++  for (const Case& c : kCases) {
++    EXPECT_EQ(Width(c.size, c.wght), c.chrome) << c.size << " " << c.wght;
++  }
++}
++
++TEST(LdsCoreTextAdvancesTest, CoordinatesAndBounds) {
++  // 16.16 truncated, then (x + 2) >> 2: round() of -8/11 would be -11916
++  EXPECT_EQ(CoreTextNormalizedCoordinate(20, 17, 28, 80), -11915);
++  EXPECT_EQ(CoreTextNormalizedCoordinate(48, 17, 28, 80), 6302);
++  EXPECT_EQ(CoreTextNormalizedCoordinate(28, 17, 28, 80), 0);
++  EXPECT_EQ(CoreTextNormalizedCoordinate(9, 17, 28, 80), -16384);  // clamped to the axis
++  EXPECT_EQ(CoreTextNormalizedCoordinate(200, 17, 28, 80), 16384);
++  const std::vector<uint8_t> hvar = Hvar(), hmtx = Hmtx();
++  const int zero[2] = {0, 0};
++  EXPECT_FALSE(CoreTextHvarDelta(hvar.data(), hvar.size(), 3, zero, 2));      // no row for it
++  EXPECT_FALSE(CoreTextHvarDelta(hvar.data(), hvar.size() - 1, 2, zero, 2));  // a cut table
++  EXPECT_EQ(*CoreTextHmtxAdvance(hmtx.data(), hmtx.size(), 2, 5), 1176u);  // past the long metrics
++  EXPECT_FALSE(CoreTextHmtxAdvance(hmtx.data(), 4, 3, 2));
++}
++
++}  // namespace
++}  // namespace blink::lds
+--- a/lds/tests_c.gni
++++ b/lds/tests_c.gni
+@@ -39,3 +39,6 @@
+ 
+ # patch 0118: Apple's exp10f, log10f, exp2f and log2f for --lds-libm=cr
+ lds_tests_c_sources += [ "apple_libm_unittest.cc" ]
++
++# patch 0124: CoreText's advances of a variable font for --lds-font-platform=mac
++lds_tests_c_sources += [ "coretext_advances_unittest.cc" ]
+--- /dev/null
++++ b/third_party/blink/public/common/lds_coretext_advances.h
+@@ -0,0 +1,166 @@
++// Local Device Studio (see native/chromium in LDS), patch 0124 (feature coretext_variable_advances): a
++// variable font's glyph advance as CoreText gives it, for --lds-font-platform=mac. Chrome on macOS takes
++// Skia's advances, CoreText's, for a font without 'trak' (harfbuzz_face.cc GetFunctions): the hmtx advance
++// plus the glyph's HVAR delta, unrounded, at the coordinates CoreText normalizes: the axis value's offset
++// from the default in 16.16, truncated (FixedDiv), then 2.14 as (x + 2) >> 2; in px the sum times size /
++// upem in double, a float for Skia, truncated to 16.16 for HarfBuzz. Fontations and HarfBuzz round the
++// delta to a font unit and normalize in float: .SF Arabic's سلام after system-ui measured 36.328125 at
++// 20 px here, 36.324554443359375 in Chrome 158 on macOS 27.2 (at 17 and 28 px, opsz masters, the same).
++// A font with 'avar' is not modelled (its map's arithmetic is not measured): the caller keeps Skia's.
++// Header-only, no Blink or Skia types.
++
++#ifndef THIRD_PARTY_BLINK_PUBLIC_COMMON_LDS_CORETEXT_ADVANCES_H_
++#define THIRD_PARTY_BLINK_PUBLIC_COMMON_LDS_CORETEXT_ADVANCES_H_
++
++#include <stddef.h>
++#include <stdint.h>
++
++#include <algorithm>
++#include <optional>
++
++namespace blink::lds {
++
++// A coordinate in 2.14 from a value of an axis (min, default, max), as CoreText normalizes it.
++inline int CoreTextNormalizedCoordinate(double value, double min, double def, double max) {
++  value = std::clamp(value, min, max);
++  int32_t fixed = 0;  // 16.16, truncated toward zero
++  if (value < def && def > min) {
++    fixed = -static_cast<int32_t>((def - value) / (def - min) * 65536);
++  } else if (value > def && max > def) {
++    fixed = static_cast<int32_t>((value - def) / (max - def) * 65536);
++  }
++  return (fixed + 2) >> 2;  // an arithmetic shift: -47662 is -11915, not round()'s -11916
++}
++
++// Big-endian reads of a table; any read past its end clears ok.
++class CoreTextTable {
++ public:
++  CoreTextTable(const uint8_t* data, size_t size) : data_(data), size_(size) {}
++  uint32_t U(size_t at, size_t n) {
++    if (at > size_ || n > size_ - at) {
++      ok_ = false;
++      return 0;
++    }
++    uint32_t v = 0;
++    for (size_t i = 0; i < n; ++i) {
++      v = v << 8 | data_[at + i];
++    }
++    return v;
++  }
++  int32_t S(size_t at, size_t n) {
++    const uint32_t v = U(at, n);
++    const uint32_t sign = 1u << (8 * n - 1);
++    return n == 4 ? static_cast<int32_t>(v) : static_cast<int32_t>((v ^ sign) - sign);
++  }
++  bool ok() const { return ok_; }
++
++ private:
++  const uint8_t* data_;
++  size_t size_;
++  bool ok_ = true;
++};
++
++// The scalar of a VariationRegion at `at` (axis_count RegionAxisCoordinates) at 2.14 coordinates.
++inline double CoreTextRegionScalar(CoreTextTable& t,
++                                   size_t at,
++                                   uint32_t axis_count,
++                                   const int* coords,
++                                   size_t coord_count) {
++  double scalar = 1;
++  for (uint32_t i = 0; i < axis_count; ++i, at += 6) {
++    const int start = t.S(at, 2), peak = t.S(at + 2, 2), end = t.S(at + 4, 2);
++    if (peak == 0 || start > peak || peak > end || (start < 0 && end > 0)) {
++      continue;
++    }
++    const int c = i < coord_count ? coords[i] : 0;
++    if (c < start || c > end) {
++      return 0;
++    }
++    if (c != peak) {
++      scalar *= c < peak ? static_cast<double>(c - start) / (peak - start)
++                         : static_cast<double>(end - c) / (end - peak);
++    }
++  }
++  return scalar;
++}
++
++// The HVAR delta of `glyph`'s advance in font units, unrounded, at 2.14 coordinates (fvar's axis
++// order, coord_count of them); nullopt for a table this does not read (a malformed one included).
++inline std::optional<double> CoreTextHvarDelta(const uint8_t* hvar,
++                                               size_t size,
++                                               uint32_t glyph,
++                                               const int* coords,
++                                               size_t coord_count) {
++  CoreTextTable t(hvar, size);
++  if (t.U(0, 2) != 1) {
++    return std::nullopt;
++  }
++  const uint32_t store = t.U(4, 4), map = t.U(8, 4);
++  uint32_t outer = 0, inner = glyph;
++  if (map) {  // DeltaSetIndexMap, format 0 or 1
++    const uint32_t format = t.U(map, 1), entry_format = t.U(map + 1, 1);
++    const uint32_t count = format == 0 ? t.U(map + 2, 2) : t.U(map + 2, 4);
++    if (format > 1 || !count) {
++      return std::nullopt;
++    }
++    const uint32_t entry_size = ((entry_format >> 4) & 3) + 1, inner_bits = (entry_format & 0xF) + 1;
++    const uint32_t entry = t.U(map + (format == 0 ? 4 : 6) + size_t(entry_size) * std::min(glyph, count - 1),
++                               entry_size);
++    outer = entry >> inner_bits;
++    inner = entry & ((1u << inner_bits) - 1);
++  }
++  if (!store || t.U(store, 2) != 1) {  // ItemVariationStore format 1
++    return std::nullopt;
++  }
++  const size_t regions = store + size_t(t.U(store + 2, 4));
++  if (outer >= t.U(store + 6, 2)) {
++    return std::nullopt;
++  }
++  const size_t var_data = store + size_t(t.U(store + 8 + 4 * size_t(outer), 4));
++  const uint32_t item_count = t.U(var_data, 2), word_field = t.U(var_data + 2, 2);
++  const uint32_t region_count = t.U(var_data + 4, 2);
++  const uint32_t words = word_field & 0x7FFF, word_size = word_field & 0x8000 ? 4 : 2;
++  const uint32_t small_size = word_size / 2;
++  if (inner >= item_count || words > region_count) {
++    return std::nullopt;
++  }
++  const uint32_t axis_count = t.U(regions, 2), region_list_count = t.U(regions + 2, 2);
++  const size_t row = var_data + 6 + 2 * size_t(region_count) +
++                     size_t(inner) * (words * word_size + (region_count - words) * small_size);
++  double delta = 0;
++  for (uint32_t k = 0; k < region_count; ++k) {
++    const uint32_t region = t.U(var_data + 6 + 2 * size_t(k), 2);
++    if (region >= region_list_count) {
++      return std::nullopt;
++    }
++    const int32_t d = k < words ? t.S(row + size_t(k) * word_size, word_size)
++                                : t.S(row + size_t(words) * word_size + size_t(k - words) * small_size, small_size);
++    if (d) {
++      delta += d * CoreTextRegionScalar(t, regions + 4 + size_t(region) * axis_count * 6, axis_count, coords,
++                                        coord_count);
++    }
++  }
++  return t.ok() ? std::optional<double>(delta) : std::nullopt;
++}
++
++// `glyph`'s hmtx advance in font units (the last long metric for a glyph past number_of_hmetrics).
++inline std::optional<uint32_t> CoreTextHmtxAdvance(const uint8_t* hmtx,
++                                                   size_t size,
++                                                   uint32_t number_of_hmetrics,
++                                                   uint32_t glyph) {
++  if (!number_of_hmetrics) {
++    return std::nullopt;
++  }
++  CoreTextTable t(hmtx, size);
++  const uint32_t advance = t.U(4 * size_t(std::min(glyph, number_of_hmetrics - 1)), 2);
++  return t.ok() ? std::optional<uint32_t>(advance) : std::nullopt;
++}
++
++// The advance in px as Skia hands it on: (advance + delta) * size / upem in double, then a float.
++inline float CoreTextAdvancePx(uint32_t advance, double delta, float size, uint32_t upem) {
++  return static_cast<float>((advance + delta) * size / upem);
++}
++
++}  // namespace blink::lds
++
++#endif  // THIRD_PARTY_BLINK_PUBLIC_COMMON_LDS_CORETEXT_ADVANCES_H_
+--- a/third_party/blink/renderer/platform/fonts/linux/font_cache_linux.cc
++++ b/third_party/blink/renderer/platform/fonts/linux/font_cache_linux.cc
+@@ -145,6 +145,30 @@
+   return data ? with_character(data) : by_family();
+ }
+ 
++// Local Device Studio (patch 0124, feature coretext_fallback_optical_size, --lds-font-platform=mac):
++// Chrome on macOS makes a face after the system font for each request, at the optical size of the
++// text's specified size (GetAlternateFontPlatformData, FontPlatformDataFromCTFont: the system font's
++// CTFont gives the character fallback cache no key), while the platform data cache keys a face by
++// the zoomed size alone and keeps the first request's opsz: a canvas's 24px Arabic after a page's
++// 12px at 2x took .SF Arabic at opsz 12 (43.67578125 px; Chrome 158 on macOS 27.2 43.47442626953125,
++// opsz 24, as without the page's text), Armenian 70.921875 for 67.86328125. The lookup's description
++// carries the specified size as a variation tag no font has ('ldsS'): it keys the cache and nothing
++// else (the face is made as any other, 0064's and 0123's opsz included); the system font itself stays
++// shared by the zoomed size, as on the Mac (a canvas's 24px Latin after the page's 12px takes opsz 12).
++FontDescription LdsKeyedBySpecifiedSize(const FontDescription& description) {
++  scoped_refptr<FontVariationSettings> settings = FontVariationSettings::Create();
++  if (const FontVariationSettings* own = description.VariationSettings()) {
++    for (const FontVariationAxis& axis : *own) {
++      settings->Append(axis);
++    }
++  }
++  settings->Append(FontVariationAxis(SkSetFourByteTag('l', 'd', 's', 'S'),
++                                     description.AdjustedSpecifiedSize()));
++  FontDescription keyed(description);
++  keyed.SetVariationSettings(std::move(settings));
++  return keyed;
++}
++
+ // Local Device Studio (patch 0120): an emoji CoreText takes from Apple Color Emoji is, in Chrome on
+ // macOS, the monochrome face of Apple Symbols with Apple Color Emoji's own cascade list
+ // (GetSubstituteFont; macOS 27.2: that list is the sans list less Apple Color Emoji, its entries
+@@ -387,14 +411,16 @@
+                         : han_script == USCRIPT_HANGUL && (kana || script == USCRIPT_HANGUL)
+                             ? "Apple SD Gothic Neo"
+                             : nullptr;
++      // patch 0124: each specified size its own face, as Chrome on macOS makes one per request
++      const FontDescription keyed = LdsKeyedBySpecifiedSize(font_description);
+       if (own) {
+         if (const SimpleFontData* data = LdsCoreTextFallbackFace(
+-                *this, font_description, own, *font_data_to_substitute, c)) {
++                *this, keyed, own, *font_data_to_substitute, c)) {
+           return data;
+         }
+       }
+       if (const SimpleFontData* data = LdsCoreTextTableFallback(
+-              *this, font_description, *font_data_to_substitute, c, /*system=*/true)) {
++              *this, keyed, *font_data_to_substitute, c, /*system=*/true)) {
+         return data;
+       }
+     }
+--- a/third_party/blink/renderer/platform/fonts/shaping/harfbuzz_face.cc
++++ b/third_party/blink/renderer/platform/fonts/shaping/harfbuzz_face.cc
+@@ -44,6 +44,7 @@
+ #include "base/memory/ptr_util.h"
+ #include "base/memory/raw_ptr.h"
+ #include "build/build_config.h"
++#include "third_party/blink/public/common/lds_coretext_advances.h"  // Local Device Studio (patch 0124)
+ #include "third_party/blink/renderer/platform/fonts/font_cache.h"
+ #include "third_party/blink/renderer/platform/fonts/font_global_context.h"
+ #include "third_party/blink/renderer/platform/fonts/font_platform_data.h"
+@@ -333,6 +334,80 @@
+       std::floor(std::max(size, std::min(1.25f * size, size / 2 + 12)) + 0.5f));
+ }
+ 
++// Local Device Studio (patch 0124, feature coretext_variable_advances, --lds-font-platform=mac):
++// CoreText's advance of a variable font whose advances Chrome on macOS takes from Skia, CoreText's
++// (no 'trak', GetFunctions below): hmtx plus the glyph's HVAR delta unrounded, at the coordinates
++// CoreText normalizes (lds_coretext_advances.h); Fontations rounds the delta to a font unit. .SF
++// Arabic after system-ui (سلام at 20 px: 36.328125 here, 36.324554443359375 on macOS 27.2) and any
++// other such face off its default instance. A font with 'avar' keeps Skia's (its map's arithmetic is
++// not measured), as one without HVAR (gvar's phantom points) or with 'sbix'. False: Skia's stands.
++static bool LdsCoreTextVariableAdvance(HarfBuzzFontData& data,
++                                       hb_codepoint_t glyph,
++                                       hb_position_t* advance) {
++  if (GetLdsFontPlatform() != LdsFontPlatform::kMac || glyph == kUnmatchedVsGlyphId) {
++    return false;
++  }
++  if (!data.lds_coretext_checked_) {
++    data.lds_coretext_checked_ = true;
++    SkTypeface* typeface = data.font_.getTypeface();
++    const int count = typeface ? typeface->getVariationDesignParameters({}) : 0;
++    bool hvar = false, other = false;
++    if (count > 0) {
++      Vector<SkFontTableTag> tags(typeface->countTables());
++      typeface->readTableTags(tags);
++      for (SkFontTableTag tag : tags) {
++        hvar |= tag == SkSetFourByteTag('H', 'V', 'A', 'R');
++        other |= tag == SkSetFourByteTag('a', 'v', 'a', 'r') ||
++                 tag == SkSetFourByteTag('t', 'r', 'a', 'k') ||
++                 tag == SkSetFourByteTag('s', 'b', 'i', 'x');
++      }
++    }
++    Vector<SkFontParameters::Variation::Axis> axes(std::max(count, 0));
++    Vector<SkFontArguments::VariationPosition::Coordinate> position(std::max(count, 0));
++    uint8_t hhea[2] = {}, head[2] = {};
++    if (hvar && !other && typeface->getVariationDesignParameters(axes) == count &&
++        typeface->getVariationDesignPosition(position) == count &&
++        typeface->getTableData(SkSetFourByteTag('h', 'h', 'e', 'a'), 34, 2, hhea) == 2 &&
++        typeface->getTableData(SkSetFourByteTag('h', 'e', 'a', 'd'), 18, 2, head) == 2) {
++      HarfBuzzFontData::LdsCoreTextAdvances model;
++      model.hmtx = typeface->copyTableData(SkSetFourByteTag('h', 'm', 't', 'x'));
++      model.hvar = typeface->copyTableData(SkSetFourByteTag('H', 'V', 'A', 'R'));
++      model.number_of_hmetrics = hhea[0] << 8 | hhea[1];
++      model.upem = head[0] << 8 | head[1];
++      for (const auto& axis : axes) {
++        float value = axis.def;
++        for (const auto& coordinate : position) {
++          if (coordinate.axis == axis.tag) {
++            value = coordinate.value;
++          }
++        }
++        model.coords.push_back(lds::CoreTextNormalizedCoordinate(value, axis.min, axis.def, axis.max));
++      }
++      if (model.hmtx && model.hvar && model.upem) {
++        data.lds_coretext_advances_ = std::move(model);
++      }
++    }
++  }
++  const auto& model = data.lds_coretext_advances_;
++  if (!model) {
++    return false;
++  }
++  const std::optional<uint32_t> units = lds::CoreTextHmtxAdvance(
++      model->hmtx->bytes(), model->hmtx->size(), model->number_of_hmetrics, glyph);
++  const std::optional<double> delta =
++      lds::CoreTextHvarDelta(model->hvar->bytes(), model->hvar->size(), glyph, model->coords.data(),
++                             model->coords.size());
++  if (!units || !delta) {
++    return false;
++  }
++  float width = lds::CoreTextAdvancePx(*units, *delta, data.font_.getSize(), model->upem);
++  if (!data.font_.isSubpixel()) {
++    width = SkScalarRoundToInt(width);  // as SkFontGetGlyphWidthForHarfBuzz
++  }
++  *advance = SkiaScalarToHarfBuzzPosition(width);
++  return true;
++}
++
+ static hb_position_t HarfBuzzGetGlyphHorizontalAdvance(hb_font_t* hb_font,
+                                                        void* font_data,
+                                                        hb_codepoint_t glyph,
+@@ -340,6 +415,9 @@
+   HarfBuzzFontData* hb_font_data =
+       reinterpret_cast<HarfBuzzFontData*>(font_data);
+   hb_position_t advance = 0;
++  if (LdsCoreTextVariableAdvance(*hb_font_data, glyph, &advance)) {  // Local Device Studio (0124)
++    return advance;
++  }
+   SkFontGetGlyphWidthForHarfBuzz(hb_font_data->EnsureStrikeRef(),
+                                  hb_font_data->font_.isSubpixel(), glyph,
+                                  &advance);
+@@ -362,13 +440,18 @@
+   SkFontGetGlyphWidthForHarfBuzz(
+       hb_font_data->EnsureStrikeRef(), hb_font_data->font_.isSubpixel(), count,
+       first_glyph, glyph_stride / 4, first_advance, advance_stride / 4);
+-  // Local Device Studio (patch 0033): CoreText's Apple Color Emoji advances, above
++  // Local Device Studio (patch 0033): CoreText's Apple Color Emoji advances, above; patch 0124: a
++  // variable font's CoreText advances
+   if (GetLdsFontPlatform() == LdsFontPlatform::kMac) {
+     for (unsigned i = 0; i < count; ++i) {
+       UNSAFE_BUFFERS({
+         hb_position_t* advance = reinterpret_cast<hb_position_t*>(
+             reinterpret_cast<char*>(first_advance) + i * advance_stride);
+-        *advance = LdsMacEmojiAdvance(*hb_font_data, *advance);
++        const hb_codepoint_t glyph = *reinterpret_cast<const hb_codepoint_t*>(
++            reinterpret_cast<const char*>(first_glyph) + i * glyph_stride);
++        if (!LdsCoreTextVariableAdvance(*hb_font_data, glyph, advance)) {
++          *advance = LdsMacEmojiAdvance(*hb_font_data, *advance);
++        }
+       });
+     }
+   }
+--- a/third_party/blink/renderer/platform/fonts/shaping/harfbuzz_font_data.h
++++ b/third_party/blink/renderer/platform/fonts/shaping/harfbuzz_font_data.h
+@@ -7,12 +7,14 @@
+ 
+ #include <hb-cplusplus.hh>
+ #include <memory>
++#include <optional>  // Local Device Studio (patch 0124)
+ 
+ #include "base/check_op.h"
+ #include "third_party/blink/renderer/platform/fonts/font_platform_data.h"
+ #include "third_party/blink/renderer/platform/fonts/opentype/open_type_vertical_data.h"
+ #include "third_party/blink/renderer/platform/fonts/shaping/harfbuzz_face.h"
+ #include "third_party/blink/renderer/platform/fonts/shaping/variation_selector_mode.h"
++#include "third_party/skia/include/core/SkData.h"  // Local Device Studio (patch 0124)
+ #include "third_party/skia/include/core/SkFont.h"
+ #include "third_party/skia/include/core/SkStrikeRef.h"
+ 
+@@ -112,6 +114,16 @@
+ 
+   const hb::unique_ptr<hb_font_t> unscaled_font_;
+   SkFont font_;
++  // Local Device Studio (patch 0124, --lds-font-platform=mac): this typeface's tables for CoreText's
++  // advances of a variable font (lds_coretext_advances.h, harfbuzz_face.cc), read at its first
++  // advance; none where Skia's advances stand (no HVAR, an 'avar', 'trak' or 'sbix', no axes)
++  struct LdsCoreTextAdvances {
++    sk_sp<SkData> hmtx, hvar;
++    uint32_t number_of_hmetrics = 0, upem = 0;
++    Vector<int> coords;  // 2.14, fvar's order
++  };
++  std::optional<LdsCoreTextAdvances> lds_coretext_advances_;
++  bool lds_coretext_checked_ = false;
+   // Lazily-populated cached strike for the HarfBuzz advance callbacks; reset
+   // when `font_` changes. See `UpdateFallbackMetricsAndScale`.
+   SkStrikeRef strike_ref_;

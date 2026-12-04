@@ -1,0 +1,284 @@
+Subject: [PATCH] LDS: webgl caps
+
+--- a/Source/ThirdParty/ANGLE/src/libANGLE/Context.cpp
++++ b/Source/ThirdParty/ANGLE/src/libANGLE/Context.cpp
+@@ -16,6 +16,7 @@
+ 
+ #include <stdarg.h>
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <string.h>
+ 
+ #include <iterator>
+@@ -621,6 +622,176 @@
+     std::array<GLenum, IMPLEMENTATION_MAX_DRAW_BUFFERS> mOriginalDrawBufferState;
+     GLsizei mOriginalDrawBufferCount;
+ };
++
++// Local Device Studio (native/webkit 0018): a WebGL context's limits and shader precision are the captured
++// device's. LDS_WEBGL_LIMITS ("MAX_TEXTURE_SIZE=4096,MAX_VARYING_VECTORS=15,...") lowers a cap to the device's
++// value and never raises one; getParameter reports it, ANGLE validates against it and the shader compiler's
++// built-in constants (gl_MaxTextureImageUnits, ...: gl::Compiler reads these caps) follow it. A value below the
++// GL ES minimum is ignored, MIN_PROGRAM_TEXEL_OFFSET narrows towards 0 and MAX_ELEMENTS_VERTICES/INDICES, hints
++// only, take the device's value. LDS_WEBGL_PRECISION ("VERTEX_SHADER.LOW_FLOAT=127,127,23;...") is what
++// getShaderPrecisionFormat reports for each format it lists. Unset or empty: stock caps.
++template <typename T>
++void LdsLower(T &cap, int64_t value)
++{
++    if (value < static_cast<int64_t>(cap))
++    {
++        cap = static_cast<T>(value);
++    }
++}
++
++struct LdsLimit
++{
++    const char *name;
++    int64_t minimum;
++    void (*apply)(Caps *caps, int64_t value);
++};
++
++constexpr LdsLimit kLdsLimits[] = {
++    {"MAX_TEXTURE_SIZE", 64,
++     [](Caps *c, int64_t v) {
++         LdsLower(c->max2DTextureSize, v);
++         LdsLower(c->maxRectangleTextureSize, v);
++     }},
++    {"MAX_CUBE_MAP_TEXTURE_SIZE", 16, [](Caps *c, int64_t v) { LdsLower(c->maxCubeMapTextureSize, v); }},
++    {"MAX_RENDERBUFFER_SIZE", 1, [](Caps *c, int64_t v) { LdsLower(c->maxRenderbufferSize, v); }},
++    {"MAX_VIEWPORT_DIMS", 1,
++     [](Caps *c, int64_t v) {
++         LdsLower(c->maxViewportWidth, v);
++         LdsLower(c->maxViewportHeight, v);
++     }},
++    {"MAX_3D_TEXTURE_SIZE", 256, [](Caps *c, int64_t v) { LdsLower(c->max3DTextureSize, v); }},
++    {"MAX_ARRAY_TEXTURE_LAYERS", 256, [](Caps *c, int64_t v) { LdsLower(c->maxArrayTextureLayers, v); }},
++    {"MAX_VERTEX_ATTRIBS", 8, [](Caps *c, int64_t v) { LdsLower(c->maxVertexAttributes, v); }},
++    {"MAX_VERTEX_UNIFORM_VECTORS", 128, [](Caps *c, int64_t v) { LdsLower(c->maxVertexUniformVectors, v); }},
++    {"MAX_FRAGMENT_UNIFORM_VECTORS", 16,
++     [](Caps *c, int64_t v) { LdsLower(c->maxFragmentUniformVectors, v); }},
++    {"MAX_VARYING_VECTORS", 8, [](Caps *c, int64_t v) { LdsLower(c->maxVaryingVectors, v); }},
++    {"MAX_COMBINED_TEXTURE_IMAGE_UNITS", 8,
++     [](Caps *c, int64_t v) { LdsLower(c->maxCombinedTextureImageUnits, v); }},
++    {"MAX_TEXTURE_IMAGE_UNITS", 8,
++     [](Caps *c, int64_t v) { LdsLower(c->maxShaderTextureImageUnits[ShaderType::Fragment], v); }},
++    {"MAX_VERTEX_TEXTURE_IMAGE_UNITS", 0,
++     [](Caps *c, int64_t v) { LdsLower(c->maxShaderTextureImageUnits[ShaderType::Vertex], v); }},
++    {"MAX_DRAW_BUFFERS", 1, [](Caps *c, int64_t v) { LdsLower(c->maxDrawBuffers, v); }},
++    {"MAX_COLOR_ATTACHMENTS", 1, [](Caps *c, int64_t v) { LdsLower(c->maxColorAttachments, v); }},
++    {"MAX_SAMPLES", 4, [](Caps *c, int64_t v) { LdsLower(c->maxSamples, v); }},
++    {"MAX_ELEMENT_INDEX", (int64_t{1} << 24) - 1, [](Caps *c, int64_t v) { LdsLower(c->maxElementIndex, v); }},
++    {"MAX_ELEMENTS_VERTICES", 0,
++     [](Caps *c, int64_t v) { c->maxElementsVertices = static_cast<GLint>(std::min<int64_t>(v, INT32_MAX)); }},
++    {"MAX_ELEMENTS_INDICES", 0,
++     [](Caps *c, int64_t v) { c->maxElementsIndices = static_cast<GLint>(std::min<int64_t>(v, INT32_MAX)); }},
++    {"MAX_UNIFORM_BUFFER_BINDINGS", 24, [](Caps *c, int64_t v) { LdsLower(c->maxUniformBufferBindings, v); }},
++    {"MAX_UNIFORM_BLOCK_SIZE", 16384, [](Caps *c, int64_t v) { LdsLower(c->maxUniformBlockSize, v); }},
++    {"MAX_VERTEX_UNIFORM_COMPONENTS", 1024,
++     [](Caps *c, int64_t v) { LdsLower(c->maxShaderUniformComponents[ShaderType::Vertex], v); }},
++    {"MAX_FRAGMENT_UNIFORM_COMPONENTS", 896,
++     [](Caps *c, int64_t v) { LdsLower(c->maxShaderUniformComponents[ShaderType::Fragment], v); }},
++    {"MAX_VERTEX_UNIFORM_BLOCKS", 12,
++     [](Caps *c, int64_t v) { LdsLower(c->maxShaderUniformBlocks[ShaderType::Vertex], v); }},
++    {"MAX_FRAGMENT_UNIFORM_BLOCKS", 12,
++     [](Caps *c, int64_t v) { LdsLower(c->maxShaderUniformBlocks[ShaderType::Fragment], v); }},
++    {"MAX_COMBINED_UNIFORM_BLOCKS", 24, [](Caps *c, int64_t v) { LdsLower(c->maxCombinedUniformBlocks, v); }},
++    {"MAX_COMBINED_VERTEX_UNIFORM_COMPONENTS", 1024,
++     [](Caps *c, int64_t v) { LdsLower(c->maxCombinedShaderUniformComponents[ShaderType::Vertex], v); }},
++    {"MAX_COMBINED_FRAGMENT_UNIFORM_COMPONENTS", 896,
++     [](Caps *c, int64_t v) { LdsLower(c->maxCombinedShaderUniformComponents[ShaderType::Fragment], v); }},
++    {"MAX_VERTEX_OUTPUT_COMPONENTS", 64, [](Caps *c, int64_t v) { LdsLower(c->maxVertexOutputComponents, v); }},
++    {"MAX_FRAGMENT_INPUT_COMPONENTS", 60,
++     [](Caps *c, int64_t v) { LdsLower(c->maxFragmentInputComponents, v); }},
++    {"MAX_VARYING_COMPONENTS", 60, [](Caps *c, int64_t v) { LdsLower(c->maxVaryingComponents, v); }},
++    {"MAX_TRANSFORM_FEEDBACK_INTERLEAVED_COMPONENTS", 64,
++     [](Caps *c, int64_t v) { LdsLower(c->maxTransformFeedbackInterleavedComponents, v); }},
++    {"MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS", 4,
++     [](Caps *c, int64_t v) { LdsLower(c->maxTransformFeedbackSeparateAttributes, v); }},
++    {"MAX_TRANSFORM_FEEDBACK_SEPARATE_COMPONENTS", 4,
++     [](Caps *c, int64_t v) { LdsLower(c->maxTransformFeedbackSeparateComponents, v); }},
++    {"MAX_PROGRAM_TEXEL_OFFSET", 7, [](Caps *c, int64_t v) { LdsLower(c->maxProgramTexelOffset, v); }},
++    {"MIN_PROGRAM_TEXEL_OFFSET", INT64_MIN,
++     [](Caps *c, int64_t v) {
++         if (v <= -8 && v > c->minProgramTexelOffset)  // towards 0, never above the ES minimum's -8
++         {
++             c->minProgramTexelOffset = static_cast<GLint>(v);
++         }
++     }},
++};
++
++constexpr std::pair<const char *, TypePrecision Caps::*> kLdsPrecisions[] = {
++    {"VERTEX_SHADER.LOW_FLOAT", &Caps::vertexLowpFloat},
++    {"VERTEX_SHADER.MEDIUM_FLOAT", &Caps::vertexMediumpFloat},
++    {"VERTEX_SHADER.HIGH_FLOAT", &Caps::vertexHighpFloat},
++    {"VERTEX_SHADER.LOW_INT", &Caps::vertexLowpInt},
++    {"VERTEX_SHADER.MEDIUM_INT", &Caps::vertexMediumpInt},
++    {"VERTEX_SHADER.HIGH_INT", &Caps::vertexHighpInt},
++    {"FRAGMENT_SHADER.LOW_FLOAT", &Caps::fragmentLowpFloat},
++    {"FRAGMENT_SHADER.MEDIUM_FLOAT", &Caps::fragmentMediumpFloat},
++    {"FRAGMENT_SHADER.HIGH_FLOAT", &Caps::fragmentHighpFloat},
++    {"FRAGMENT_SHADER.LOW_INT", &Caps::fragmentLowpInt},
++    {"FRAGMENT_SHADER.MEDIUM_INT", &Caps::fragmentMediumpInt},
++    {"FRAGMENT_SHADER.HIGH_INT", &Caps::fragmentHighpInt},
++};
++
++// "NAME=value" items of an LDS parameter, separated by `separator`; value is the text after '='.
++std::vector<std::pair<std::string, std::string>> LdsItems(const char *variable, const char *separator)
++{
++    std::vector<std::pair<std::string, std::string>> items;
++    const char *text = getenv(variable);
++    for (const std::string &item : angle::SplitString(text ? text : "", separator, angle::TRIM_WHITESPACE,
++                                                      angle::SPLIT_WANT_NONEMPTY))
++    {
++        const size_t eq = item.find('=');
++        if (eq != std::string::npos)
++        {
++            items.emplace_back(item.substr(0, eq), item.substr(eq + 1));
++        }
++    }
++    return items;
++}
++
++bool LdsInteger(const std::string &text, int64_t *value)
++{
++    char *end         = nullptr;
++    const long long v = strtoll(text.c_str(), &end, 10);
++    if (text.empty() || end != text.c_str() + text.size())
++    {
++        return false;
++    }
++    *value = v;
++    return true;
++}
++
++void LdsApplyWebGLCaps(Caps *caps)
++{
++    for (const auto &[name, text] : LdsItems("LDS_WEBGL_LIMITS", ","))
++    {
++        int64_t value = 0;
++        for (const LdsLimit &limit : kLdsLimits)
++        {
++            if (name == limit.name && LdsInteger(text, &value) && value >= limit.minimum)
++            {
++                limit.apply(caps, value);
++            }
++        }
++    }
++    for (const auto &[name, text] : LdsItems("LDS_WEBGL_PRECISION", ";"))
++    {
++        std::vector<std::string> parts =
++            angle::SplitString(text, ",", angle::TRIM_WHITESPACE, angle::SPLIT_WANT_ALL);
++        int64_t v[3] = {};
++        if (parts.size() != 3 || !LdsInteger(parts[0], &v[0]) || !LdsInteger(parts[1], &v[1]) ||
++            !LdsInteger(parts[2], &v[2]) || std::min({v[0], v[1], v[2]}) < 0 || std::max({v[0], v[1], v[2]}) > 1024)
++        {
++            continue;
++        }
++        for (const auto &[format, member] : kLdsPrecisions)
++        {
++            if (name == format)
++            {
++                (caps->*member).range     = {static_cast<GLint>(v[0]), static_cast<GLint>(v[1])};
++                (caps->*member).precision = static_cast<GLint>(v[2]);
++            }
++        }
++    }
++}
+ }  // anonymous namespace
+ 
+ #if defined(ANGLE_PLATFORM_APPLE)
+@@ -4714,6 +4885,12 @@
+         getShareGroup()->getFrameCaptureShared()->determineMemoryProtectionSupport(this);
+     }
+ 
++    // Local Device Studio (native/webkit 0018): the device's limits and shader precision
++    if (mWebGLContext)
++    {
++        LdsApplyWebGLCaps(caps);
++    }
++
+     // Disable support for OES_get_program_binary
+     if (mDisplay->getFrontendFeatures().disableProgramBinary.enabled)
+     {
+--- a/Source/WebCore/html/canvas/WebGL2RenderingContext.cpp
++++ b/Source/WebCore/html/canvas/WebGL2RenderingContext.cpp
+@@ -2626,7 +2626,7 @@
+ 
+ #define ENABLE_IF_REQUESTED(type, variable, nameLiteral, canEnable) \
+     if (equalIgnoringASCIICase(name, nameLiteral)) { \
+-        if (!(canEnable)) \
++        if (!(canEnable) || !ldsExtensionAllowed(nameLiteral, true)) /* LDS: the device's allow-list */ \
+             return std::nullopt; \
+         if (!variable) { \
+             variable = adoptRef(new type(*this)); \
+@@ -2689,7 +2689,7 @@
+     const bool enableDraftExtensions = executionContext->settingsValues().webGLDraftExtensionsEnabled;
+ 
+ #define APPEND_IF_SUPPORTED(nameLiteral, condition) \
+-    if (condition) \
++    if ((condition) && ldsExtensionAllowed(nameLiteral ## _s, true)) /* LDS: the device's allow-list */ \
+         result.append(nameLiteral ## _s);
+ 
+     RefPtr context = m_context;
+--- a/Source/WebCore/html/canvas/WebGLRenderingContext.cpp
++++ b/Source/WebCore/html/canvas/WebGLRenderingContext.cpp
+@@ -150,7 +150,7 @@
+ 
+ #define ENABLE_IF_REQUESTED(type, variable, nameLiteral, canEnable) \
+     if (equalIgnoringASCIICase(name, nameLiteral ## _s)) { \
+-        if (!(canEnable)) \
++        if (!(canEnable) || !ldsExtensionAllowed(nameLiteral ## _s, false)) /* LDS: the device's allow-list */ \
+             return std::nullopt; \
+         if (!variable) { \
+             variable = adoptRef(new type(*this)); \
+@@ -214,7 +214,7 @@
+     [[maybe_unused]] const bool enableDraftExtensions = executionContext->settingsValues().webGLDraftExtensionsEnabled;
+ 
+ #define APPEND_IF_SUPPORTED(nameLiteral, condition) \
+-    if (condition) \
++    if ((condition) && ldsExtensionAllowed(nameLiteral ## _s, false)) /* LDS: the device's allow-list */ \
+         result.append(nameLiteral ## _s);
+ 
+     RefPtr graphicsContext = graphicsContextGL();
+--- a/Source/WebCore/html/canvas/WebGLRenderingContextBase.cpp
++++ b/Source/WebCore/html/canvas/WebGLRenderingContextBase.cpp
+@@ -453,11 +453,28 @@
+     return glAttributes;
+ }
+ 
++// Local Device Studio (native/webkit 0018): LDS_WEBGL_EXTENSIONS / LDS_WEBGL2_EXTENSIONS, comma-separated, are the
++// only WebGL 1 / WebGL 2 extensions a page can get or see listed: the captured device's (as LDS Chromium patch 0005).
++// Unset or empty: every extension WebKit supports.
++bool WebGLRenderingContextBase::ldsExtensionAllowed(StringView name, bool webGL2)
++{
++    const char* allowed = getenv(webGL2 ? "LDS_WEBGL2_EXTENSIONS" : "LDS_WEBGL_EXTENSIONS");
++    if (!allowed || !*allowed)
++        return true;
++    for (auto item : StringView::fromLatin1(allowed).split(','))
++        if (item == name)
++            return true;
++    return false;
++}
++
+ std::unique_ptr<WebGLRenderingContextBase> WebGLRenderingContextBase::create(CanvasBase& canvas, WebGLContextAttributes attributes, WebGLVersion type)
+ {
+     RefPtr scriptExecutionContext = canvas.scriptExecutionContext();
+     if (!scriptExecutionContext)
+         return nullptr;
++    // Local Device Studio (native/webkit 0018): a device without WebGL 2 (any canvas, any realm).
++    if (type == WebGLVersion::WebGL2 && ldsParameterSet("LDS_WEBGL2_DISABLED"))
++        return nullptr;
+ 
+     GraphicsClient* graphicsClient = scriptExecutionContext->graphicsClient();
+     auto* canvasElement = dynamicDowncast<HTMLCanvasElement>(canvas);
+--- a/Source/WebCore/html/canvas/WebGLRenderingContextBase.h
++++ b/Source/WebCore/html/canvas/WebGLRenderingContextBase.h
+@@ -503,6 +503,8 @@
+         const char* value = getenv(name);
+         return value && *value;
+     }
++    // LDS device-lab (native/webkit 0018): the extension is on the device's allow-list for its WebGL version.
++    static bool ldsExtensionAllowed(StringView name, bool webGL2);
+ 
+     friend class EXTDisjointTimerQuery;
+     friend class EXTDisjointTimerQueryWebGL2;

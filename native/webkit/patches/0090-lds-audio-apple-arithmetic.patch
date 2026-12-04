@@ -1,0 +1,1046 @@
+Subject: [PATCH] LDS: audio apple arithmetic
+
+LDS-Features: audio_arith_apple
+--- a/Source/WebCore/Modules/webaudio/OscillatorNode.cpp
++++ b/Source/WebCore/Modules/webaudio/OscillatorNode.cpp
+@@ -31,6 +31,9 @@
+ #include "AudioNodeOutput.h"
+ #include "AudioParam.h"
+ #include "AudioUtilities.h"
++#if !PLATFORM(COCOA)
++#include "LDSAppleLibm.h" // LDS (patch 0090)
++#endif
+ #include "ExceptionOr.h"
+ #include "PeriodicWave.h"
+ #include "VectorMath.h"
+@@ -49,7 +52,7 @@
+ // Convert the detune value (in cents) to a frequency scale multiplier: 2^(d/1200).
+ static inline float NODELETE detuneToFrequencyMultiplier(float detuneValue)
+ {
+-    return std::exp2(detuneValue / 1200);
++    return LDS_APPLE_LIBM(LDSAppleLibm::exp2f(detuneValue / 1200), std::exp2(detuneValue / 1200));
+ }
+ 
+ // Clamp the frequency value to lie within Nyquist frequency. For NaN, arbitrarily clamp to +Nyquist.
+@@ -157,7 +160,7 @@
+         // Convert from cents to rate scalar.
+         VectorMath::multiplyByScalar(detuneValues, 1.0 / 1200, detuneValues);
+         for (auto& detuneValue : detuneValues)
+-            detuneValue = std::exp2(detuneValue);
++            detuneValue = LDS_APPLE_LIBM(LDSAppleLibm::exp2f(detuneValue), std::exp2(detuneValue));
+ 
+         if (hasFrequencyChanges) {
+             // Multiply frequencies by detune scalings.
+@@ -178,7 +181,8 @@
+     return hasSampleAccurateValues;
+ }
+ 
+-static float NODELETE doInterpolation(double virtualReadIndex, float incr, unsigned readIndexMask, float tableInterpolationFactor, std::span<const float> lowerWaveData, std::span<const float> higherWaveData)
++// LDS (patch 0090): ALWAYS_INLINE here and in processARate/processKRate, so processFused has their a * b + c fused too
++static ALWAYS_INLINE float NODELETE doInterpolation(double virtualReadIndex, float incr, unsigned readIndexMask, float tableInterpolationFactor, std::span<const float> lowerWaveData, std::span<const float> higherWaveData)
+ {
+     ASSERT(incr >= 0);
+     ASSERT(std::isfinite(virtualReadIndex));
+@@ -272,7 +276,7 @@
+     return (1 - tableInterpolationFactor) * sampleHigher + tableInterpolationFactor * sampleLower;
+ }
+ 
+-double OscillatorNode::processARate(int n, std::span<float> destination, double virtualReadIndex, std::span<float> phaseIncrements)
++ALWAYS_INLINE double OscillatorNode::processARate(int n, std::span<float> destination, double virtualReadIndex, std::span<float> phaseIncrements)
+ {
+     float rateScale = m_periodicWave->rateScale();
+     float invRateScale = 1 / rateScale;
+@@ -303,7 +307,7 @@
+     return virtualReadIndex;
+ }
+ 
+-double OscillatorNode::processKRate(int n, std::span<float> destination, double virtualReadIndex)
++ALWAYS_INLINE double OscillatorNode::processKRate(int n, std::span<float> destination, double virtualReadIndex)
+ {
+     unsigned periodicWaveSize = m_periodicWave->periodicWaveSize();
+     double invPeriodicWaveSize = 1.0 / periodicWaveSize;
+@@ -340,6 +344,22 @@
+ 
+ void OscillatorNode::process(size_t framesToProcess)
+ {
++#if defined(LDS_AUDIO_FUSED)
++    if (AudioUtilities::ldsAppleFusedArithmetic())
++        return processFused(framesToProcess);
++#endif
++    processBody(framesToProcess);
++}
++
++#if defined(LDS_AUDIO_FUSED)
++LDS_AUDIO_FUSED_FUNCTION void OscillatorNode::processFused(size_t framesToProcess)
++{
++    processBody(framesToProcess);
++}
++#endif
++
++void OscillatorNode::processBody(size_t framesToProcess)
++{
+     CheckedPtr firstOutput = output(0);
+     auto& outputBus = firstOutput->bus();
+ 
+--- a/Source/WebCore/Modules/webaudio/OscillatorNode.h
++++ b/Source/WebCore/Modules/webaudio/OscillatorNode.h
+@@ -54,6 +54,10 @@
+     OscillatorNode(BaseAudioContext&, const OscillatorOptions& = { });
+ 
+     void process(size_t framesToProcess) final;
++    // process()'s body; LDS (patch 0090): processFused, the same body compiled with Apple Silicon's fused multiply-adds
++    // (AudioUtilities.h, LDS_AUDIO_FUSED_FUNCTION)
++    void processBody(size_t framesToProcess);
++    void processFused(size_t framesToProcess);
+ 
+     double tailTime() const final { return 0; }
+     double latencyTime() const final { return 0; }
+--- a/Source/WebCore/Modules/webaudio/PeriodicWave.cpp
++++ b/Source/WebCore/Modules/webaudio/PeriodicWave.cpp
+@@ -33,6 +33,10 @@
+ #include "PeriodicWave.h"
+ 
+ #include <JavaScriptCore/TypedArrays.h>
++#include "AudioUtilities.h"
++#if !PLATFORM(COCOA)
++#include "LDSAppleLibm.h" // LDS (patch 0090)
++#endif
+ #include "BaseAudioContext.h"
+ #include "ExceptionOr.h"
+ #include "FFTFrame.h"
+@@ -143,7 +147,7 @@
+ 
+     // Calculate the pitch range.
+     float ratio = fundamentalFrequency > 0 ? fundamentalFrequency / m_lowestFundamentalFrequency : 0.5;
+-    float centsAboveLowestFrequency = log2f(ratio) * 1200;
++    float centsAboveLowestFrequency = LDS_APPLE_LIBM(LDSAppleLibm::log2f(ratio), log2f(ratio)) * 1200;
+ 
+     // Add one to round-up to the next range just in time to truncate partials before aliasing occurs.
+     float pitchRange = 1 + centsAboveLowestFrequency / CentsPerRange;
+--- a/Source/WebCore/Modules/webaudio/RealtimeAnalyser.cpp
++++ b/Source/WebCore/Modules/webaudio/RealtimeAnalyser.cpp
+@@ -129,6 +129,22 @@
+ } // namespace
+ 
+ void RealtimeAnalyser::doFFTAnalysisIfNecessary()
++{
++#if defined(LDS_AUDIO_FUSED)
++    if (AudioUtilities::ldsAppleFusedArithmetic())
++        return doFFTAnalysisFused();
++#endif
++    doFFTAnalysisBody();
++}
++
++#if defined(LDS_AUDIO_FUSED)
++LDS_AUDIO_FUSED_FUNCTION void RealtimeAnalyser::doFFTAnalysisFused()
++{
++    doFFTAnalysisBody();
++}
++#endif
++
++void RealtimeAnalyser::doFFTAnalysisBody()
+ {    
+     ASSERT(isMainThread());
+ 
+--- a/Source/WebCore/Modules/webaudio/RealtimeAnalyser.h
++++ b/Source/WebCore/Modules/webaudio/RealtimeAnalyser.h
+@@ -90,6 +90,10 @@
+     size_t m_fftSize { DefaultFFTSize };
+     std::unique_ptr<FFTFrame> m_analysisFrame;
+     void doFFTAnalysisIfNecessary();
++    // doFFTAnalysisIfNecessary()'s body; LDS (patch 0090): the same compiled with Apple Silicon's fused multiply-adds
++    // (AudioUtilities.h, LDS_AUDIO_FUSED_FUNCTION)
++    void doFFTAnalysisBody();
++    void doFFTAnalysisFused();
+     
+     // doFFTAnalysisIfNecessary() stores the floating-point magnitude analysis data here.
+     AudioFloatArray m_magnitudeBuffer { DefaultFFTSize / 2 };
+--- a/Source/WebCore/platform/audio/AudioUtilities.cpp
++++ b/Source/WebCore/platform/audio/AudioUtilities.cpp
+@@ -27,7 +27,12 @@
+ #if ENABLE(WEB_AUDIO)
+ 
+ #include "AudioUtilities.h"
++#if !PLATFORM(COCOA)
++#include "LDSAppleLibm.h"
++#endif
++#include <cstdlib>
+ #include <random>
++#include <string_view>
+ #include <wtf/HashFunctions.h>
+ #include <wtf/MathExtras.h>
+ #include <wtf/WeakRandomNumber.h>
+@@ -41,6 +46,51 @@
+     return 1 - exp(-1 / (sampleRate * timeConstant));
+ }
+ 
++#if !PLATFORM(COCOA)
++bool ldsAppleArithmetic()
++{
++    static const bool apple = [] {
++        const char* value = std::getenv("LDS_AUDIO_DSP");
++        return value && std::string_view(value) == "apple";
++    }();
++    return apple;
++}
++
++#if defined(LDS_AUDIO_FUSED)
++// CPUID.1:ECX FMA, OSXSAVE and AVX, and XCR0's XMM and YMM state saved by the system
++static bool cpuFusesMultiplyAdd()
++{
++    unsigned eax, ebx, ecx, edx;
++    __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1), "c"(0));
++    constexpr unsigned required = (1u << 12) | (1u << 27) | (1u << 28);
++    if ((ecx & required) != required)
++        return false;
++    __asm__ volatile("xgetbv" : "=a"(eax), "=d"(edx) : "c"(0));
++    return (eax & 6) == 6;
++}
++#endif
++
++float ldsAppleLinearToDecibels(float linear)
++{
++    return 20 * LDSAppleLibm::log10f(linear);
++}
++
++float ldsAppleDecibelsToLinear(float decibels)
++{
++    return LDSAppleLibm::exp10f(0.05f * decibels);
++}
++
++bool ldsAppleFusedArithmetic()
++{
++#if defined(LDS_AUDIO_FUSED)
++    static const bool fused = ldsAppleArithmetic() && cpuFusesMultiplyAdd();
++    return fused;
++#else
++    return false; // arm64 fuses them as Apple's build does; elsewhere they stay unfused
++#endif
++}
++#endif
++
+ size_t timeToSampleFrame(double time, double sampleRate, SampleFrameRounding rounding)
+ {
+     // To compute the desired frame number, we pretend we're actually running the
+--- a/Source/WebCore/platform/audio/AudioUtilities.h
++++ b/Source/WebCore/platform/audio/AudioUtilities.h
+@@ -39,6 +39,32 @@
+ float linearToDecibels(float);
+ float decibelsToLinear(float);
+ 
++#if !PLATFORM(COCOA)
++// LDS device-lab (patch 0090): LDS_AUDIO_DSP=apple, an Apple device's WebAudio arithmetic on another platform. Safari
++// runs on Apple Silicon: Apple's float libm (LDSAppleLibm.h) in decibelsToLinear, linearToDecibels and the nodes' own
++// math, and WebCore compiled by clang for arm64, where every a * b + c it contracts in one expression (its default
++// -ffp-contract=on) is a fused multiply-add. ldsAppleFusedArithmetic: the same, and this CPU fuses them (x86-64 with
++// FMA; the functions marked LDS_AUDIO_FUSED_FUNCTION run then).
++bool ldsAppleArithmetic();
++bool ldsAppleFusedArithmetic();
++float ldsAppleLinearToDecibels(float); // 20 log10f, Apple's
++float ldsAppleDecibelsToLinear(float); // __exp10f(x / 20), as clang compiles powf(10, x / 20) on Darwin
++#endif
++
++#if !PLATFORM(COCOA)
++// `apple` with LDSAppleLibm's functions (the file includes LDSAppleLibm.h), `stock` as WebCore writes it
++#define LDS_APPLE_LIBM(apple, stock) (WebCore::AudioUtilities::ldsAppleArithmetic() ? (apple) : (stock))
++#else
++#define LDS_APPLE_LIBM(apple, stock) (stock)
++#endif
++
++#if !PLATFORM(COCOA) && CPU(X86_64) && COMPILER(CLANG)
++// A function, and all it calls within its translation unit, inlined and compiled with FMA: the llvm.fmuladd of each
++// contracted expression is then fused, as clang compiles the same source for arm64.
++#define LDS_AUDIO_FUSED 1
++#define LDS_AUDIO_FUSED_FUNCTION __attribute__((target("fma"), flatten))
++#endif
++
+ // timeConstant is the time it takes a first-order linear time-invariant system
+ // to reach the value 1 - 1/e (around 63.2%) given a step input response.
+ // discreteTimeConstantForSampleRate() will return the discrete time-constant for the specific sampleRate.
+@@ -57,11 +83,19 @@
+ inline float linearToDecibels(float linear)
+ {
+     ASSERT(linear >= 0);
++#if !PLATFORM(COCOA)
++    if (ldsAppleArithmetic())
++        return ldsAppleLinearToDecibels(linear);
++#endif
+     return 20 * log10f(linear);
+ }
+ 
+ inline float decibelsToLinear(float decibels)
+ {
++#if !PLATFORM(COCOA)
++    if (ldsAppleArithmetic())
++        return ldsAppleDecibelsToLinear(decibels);
++#endif
+     return powf(10, 0.05f * decibels);
+ }
+ 
+--- a/Source/WebCore/platform/audio/DynamicsCompressorKernel.cpp
++++ b/Source/WebCore/platform/audio/DynamicsCompressorKernel.cpp
+@@ -33,6 +33,9 @@
+ #include "DynamicsCompressorKernel.h"
+ 
+ #include "AudioUtilities.h"
++#if !PLATFORM(COCOA)
++#include "LDSAppleLibm.h" // LDS (patch 0090)
++#endif
+ #include <algorithm>
+ #include <numbers>
+ #include <wtf/MathExtras.h>
+@@ -93,11 +96,12 @@
+     if (x < m_linearThreshold)
+         return x;
+ 
+-    return m_linearThreshold + (1 - expf(-k * (x - m_linearThreshold))) / k;
++    return m_linearThreshold + (1 - LDS_APPLE_LIBM(LDSAppleLibm::expf(-k * (x - m_linearThreshold)), expf(-k * (x - m_linearThreshold)))) / k;
+ }
+ 
+ // Full compression curve with constant ratio after knee.
+-float DynamicsCompressorKernel::saturate(float x, float k)
++// LDS (patch 0090): ALWAYS_INLINE, so processFused has its a * b + c fused too
++ALWAYS_INLINE float DynamicsCompressorKernel::saturate(float x, float k)
+ {
+     float y;
+ 
+@@ -188,7 +192,23 @@
+     return m_K;
+ }
+ 
+-void DynamicsCompressorKernel::process(std::span<const std::span<const float>> sourceChannels,
++void DynamicsCompressorKernel::process(std::span<const std::span<const float>> sourceChannels, std::span<std::span<float>> destinationChannels, unsigned framesToProcess, float dbThreshold, float dbKnee, float ratio, float attackTime, float releaseTime, float preDelayTime, float dbPostGain, float effectBlend, float releaseZone1, float releaseZone2, float releaseZone3, float releaseZone4)
++{
++#if defined(LDS_AUDIO_FUSED)
++    if (AudioUtilities::ldsAppleFusedArithmetic())
++        return processFused(sourceChannels, destinationChannels, framesToProcess, dbThreshold, dbKnee, ratio, attackTime, releaseTime, preDelayTime, dbPostGain, effectBlend, releaseZone1, releaseZone2, releaseZone3, releaseZone4);
++#endif
++    processBody(sourceChannels, destinationChannels, framesToProcess, dbThreshold, dbKnee, ratio, attackTime, releaseTime, preDelayTime, dbPostGain, effectBlend, releaseZone1, releaseZone2, releaseZone3, releaseZone4);
++}
++
++#if defined(LDS_AUDIO_FUSED)
++LDS_AUDIO_FUSED_FUNCTION void DynamicsCompressorKernel::processFused(std::span<const std::span<const float>> sourceChannels, std::span<std::span<float>> destinationChannels, unsigned framesToProcess, float dbThreshold, float dbKnee, float ratio, float attackTime, float releaseTime, float preDelayTime, float dbPostGain, float effectBlend, float releaseZone1, float releaseZone2, float releaseZone3, float releaseZone4)
++{
++    processBody(sourceChannels, destinationChannels, framesToProcess, dbThreshold, dbKnee, ratio, attackTime, releaseTime, preDelayTime, dbPostGain, effectBlend, releaseZone1, releaseZone2, releaseZone3, releaseZone4);
++}
++#endif
++
++void DynamicsCompressorKernel::processBody(std::span<const std::span<const float>> sourceChannels,
+                                        std::span<std::span<float>> destinationChannels,
+                                        unsigned framesToProcess,
+                                        float dbThreshold,
+@@ -220,7 +240,7 @@
+     float fullRangeMakeupGain = 1 / fullRangeGain;
+ 
+     // Empirical/perceptual tuning.
+-    fullRangeMakeupGain = powf(fullRangeMakeupGain, 0.6f);
++    fullRangeMakeupGain = LDS_APPLE_LIBM(LDSAppleLibm::powf(fullRangeMakeupGain, 0.6f), powf(fullRangeMakeupGain, 0.6f));
+ 
+     float masterLinearGain = decibelsToLinear(dbPostGain) * fullRangeMakeupGain;
+ 
+@@ -279,7 +299,7 @@
+         float desiredGain = m_detectorAverage;
+ 
+         // Pre-warp so we get desiredGain after sin() warp below.
+-        float scaledDesiredGain = asinf(desiredGain) / (0.5f * std::numbers::pi_v<float>);
++        float scaledDesiredGain = LDS_APPLE_LIBM(LDSAppleLibm::asinf(desiredGain), asinf(desiredGain)) / (0.5f * std::numbers::pi_v<float>);
+ 
+         // ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+         // Deal with envelopes
+@@ -340,7 +360,7 @@
+             float effAttenDiffDb = std::max(0.5f, m_maxAttackCompressionDiffDb);
+ 
+             float x = 0.25f / effAttenDiffDb;
+-            envelopeRate = 1 - powf(x, 1 / attackFrames);
++            envelopeRate = 1 - LDS_APPLE_LIBM(LDSAppleLibm::powf(x, 1 / attackFrames), powf(x, 1 / attackFrames));
+         }
+ 
+         // ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+@@ -411,13 +431,13 @@
+                 }
+ 
+                 // Warp pre-compression gain to smooth out sharp exponential transition points.
+-                float postWarpCompressorGain = sinf(0.5f * std::numbers::pi_v<float> * compressorGain);
++                float postWarpCompressorGain = LDS_APPLE_LIBM(LDSAppleLibm::sinf(0.5f * std::numbers::pi_v<float> * compressorGain), sinf(0.5f * std::numbers::pi_v<float> * compressorGain));
+ 
+                 // Calculate total gain using master gain and effect blend.
+                 float totalGain = dryMix + wetMix * masterLinearGain * postWarpCompressorGain;
+ 
+                 // Calculate metering.
+-                float dbRealGain = 20 * log10(postWarpCompressorGain);
++                float dbRealGain = LDS_APPLE_LIBM(20 * LDSAppleLibm::log10f(postWarpCompressorGain), 20 * log10(postWarpCompressorGain)); // Darwin's log10(float) is log10f
+                 if (dbRealGain < m_meteringGain)
+                     m_meteringGain = dbRealGain;
+                 else
+--- a/Source/WebCore/platform/audio/DynamicsCompressorKernel.h
++++ b/Source/WebCore/platform/audio/DynamicsCompressorKernel.h
+@@ -96,6 +96,11 @@
+ 
+     float m_maxAttackCompressionDiffDb;
+ 
++    // process()'s body; LDS (patch 0090): processFused, the same body compiled with Apple Silicon's fused multiply-adds
++    // (AudioUtilities.h, LDS_AUDIO_FUSED_FUNCTION)
++    void processBody(std::span<const std::span<const float>>, std::span<std::span<float>>, unsigned, float, float, float, float, float, float, float, float, float, float, float, float);
++    void processFused(std::span<const std::span<const float>>, std::span<std::span<float>>, unsigned, float, float, float, float, float, float, float, float, float, float, float, float);
++
+     // Static compression curve.
+     float kneeCurve(float x, float k);
+     float saturate(float x, float k);
+--- /dev/null
++++ b/Source/WebCore/platform/audio/LDSAppleLibm.h
+@@ -0,0 +1,320 @@
++/*
++ * Local Device Studio (see native/webkit in LDS), patch 0090: Apple's float libm (macOS 27.2 on Apple
++ * Silicon) for an Apple identity's WebAudio on another platform (LDS_AUDIO_DSP=apple, AudioUtilities.h). Safari runs
++ * these for WebAudio: decibelsToLinear's powf(10, x), which clang turns into __exp10f on Darwin, linearToDecibels'
++ * log10f, the compressor's expf, powf, asinf and sinf, the oscillator's exp2f and log2f, and vDSP's twiddles cosf.
++ * Each is a double-precision kernel, every operation in one fixed order with its FMAs fused (std::fma), and
++ * returns Apple's value for every float (sinf and cosf below 120 in magnitude; above, where WebAudio never calls them,
++ * the C library's). None is correctly rounded: exp10f differs from it for 2043672 floats, expf for 2041856, powf for
++ * 0.6% of random pairs. The same kernels as LDS Chromium's patch 0118 (exp10f, exp2f, log10f, log2f).
++ */
++
++#pragma once
++
++#include "LDSAppleLibmTables.h"
++#include <algorithm>
++#include <array>
++#include <bit>
++#include <cfloat>
++#include <cmath>
++#include <cstdint>
++
++namespace WebCore::LDSAppleLibm {
++
++// The polynomial coefficients.
++// The tables and the other constants follow from first principles (LDSAppleLibmTables.h).
++// exp10f, exp2f, expf, powf: 2^(r/128) - 1 = r (p1 + p0 r), r in [-1/2, 1/2]
++inline constexpr double kExpP0 = 0x1.ebfbdff30d656p-17;
++inline constexpr double kExpP1 = 0x1.62e4453e10daep-8;
++// log10(1 + r) and log2(1 + r) = r (p3 + r (p2 + r (p1 + r p0))), |r| <= 1/128
++inline constexpr std::array<double, 4> kLog10Poly = { -0x1.bcbea4c258daap-4, 0x1.287d3dcaf476dp-3, -0x1.bcb7b14dcbd85p-3, 0x1.bcb7b151bc6b3p-2 };
++inline constexpr std::array<double, 4> kLog2Poly = { -0x1.715a3c1d1bbddp-2, 0x1.ec753bab7b7cep-2, -0x1.7154764eded82p-1, 0x1.7154765224725p+0 };
++// powf: 128 log2(1 + r) = r (p3 + r p2 + r^2 (p1 + r p0))
++inline constexpr std::array<double, 4> kPowfPoly = { -0x1.71559dca827ebp+5, 0x1.ec71c53b3b1e8p+5, -0x1.715476529654cp+6, 0x1.71547652aef42p+7 };
++// sinf, cosf: sin(r) = r + r^3 s2 + r^5 (s1 + r^2 s0), cos(r) = 1 + r^2 (c3 + r^2 c2 + r^4 (c1 + r^2 c0))
++inline constexpr std::array<double, 3> kSinPoly = { -0x1.9943e0fc4818fp-13, 0x1.11073afd145ebp-7, -0x1.555545268a02ap-3 };
++inline constexpr std::array<double, 4> kCosPoly = { 0x1.99169fc938f4ap-16, -0x1.6c07f16945df4p-10, 0x1.55553c7899699p-5, -0x1.ffffffcb82e97p-2 };
++// asinf: |x| in (1/2, 1): pi/2 - sqrt(1 - |x|) P(1 - |x|); below: x + x^3 Q(x^2), each a degree-5 fit
++inline constexpr std::array<double, 6> kAsinNearOne = { 0x1.ee93cb2957053p-10, 0x1.140186da8681p-9, 0x1.07e5fa0a35d8bp-7, 0x1.b21ec14e82132p-6, 0x1.e2b8cc3173f9ep-4, 0x1.6a09e64c7c6e1p+0 };
++inline constexpr std::array<double, 6> kAsinSmall = { 0x1.15e1a450e8b98p-5, 0x1.169f766637e01p-6, 0x1.fe10bae9583bap-6, 0x1.6d55e6da5eec2p-5, 0x1.3334481d0bc2fp-4, 0x1.555554d58f2f9p-3 };
++
++inline constexpr double kShift = 0x1.8p+52; // a double + this: round to an integer, to even, in the low bits
++inline constexpr float kPiOver2Float = 0x1.921fb4p+0f; // asinf(1): pi/2 truncated to float, not rounded up
++
++inline uint32_t bits(float f)
++{
++    return std::bit_cast<uint32_t>(f);
++}
++
++inline float floatFromBits(uint32_t u)
++{
++    return std::bit_cast<float>(u);
++}
++
++inline uint64_t bits(double d)
++{
++    return std::bit_cast<uint64_t>(d);
++}
++
++inline double doubleFromBits(uint64_t u)
++{
++    return std::bit_cast<double>(u);
++}
++
++// AArch64's default NaN: an invalid operation's result (x86-64's has the sign bit set)
++inline float defaultNaN()
++{
++    return floatFromBits(0x7fc00000u);
++}
++
++// x * 1 or x - x on a NaN, as the hardware quiets it (a compiler may fold the operation away)
++inline float quiet(float x)
++{
++    return floatFromBits(bits(x) | 0x400000u);
++}
++
++// 2^(k/128) (1 + r (p1 + p0 r)), the scale from kExpTable and k's integer part in the exponent, rounded once to float
++inline float expTail(int64_t k, double r, double p0 = kExpP0, double p1 = kExpP1)
++{
++    double s = doubleFromBits(kExpTable[k & 0x7f] + (static_cast<uint64_t>(k) << 45));
++    double p = std::fma(p0, r, p1) * r;
++    return static_cast<float>(std::fma(p, s, s));
++}
++
++// |x| >= the kernel's limit, an infinity or a NaN: x * FLT_MAX (+inf, or the NaN quieted), +0 for a negative x
++inline float expLarge(float x)
++{
++    if (std::isnan(x))
++        return quiet(x);
++    return x < 0 ? 0.0f : x * FLT_MAX;
++}
++
++// __exp10f: k the nearest integer (ties away) to 128 log2(10) x
++inline float exp10f(float x)
++{
++    if (((bits(x) >> 23) & 0xff) >= 0x85) // |x| >= 64
++        return expLarge(x);
++    double z = kExp10Scale * static_cast<double>(x);
++    double k = std::round(z);
++    return expTail(static_cast<int64_t>(k), z - k);
++}
++
++// exp2f: k = 128 x rounded to even through the shift; r = x - k/128, exp10f's coefficients times 128^2 and 128 (exact)
++inline float exp2f(float x)
++{
++    if (((bits(x) >> 23) & 0xff) >= 0x87) // |x| >= 256
++        return expLarge(x);
++    double d = static_cast<double>(x);
++    double shifted = d + kShift / 128;
++    return expTail(static_cast<int64_t>(bits(shifted)), d - (shifted - kShift / 128), kExpP0 * 128 * 128, kExpP1 * 128);
++}
++
++// expf: k = 128 x / ln(2) rounded to even through the shift, both fused
++inline float expf(float x)
++{
++    if (((bits(x) >> 23) & 0xff) >= 0x86) // |x| >= 128
++        return expLarge(x);
++    double d = static_cast<double>(x);
++    double z = std::fma(kExpScale, d, kShift);
++    double k = z - kShift;
++    return expTail(static_cast<int64_t>(bits(z)), std::fma(kExpScale, d, -k));
++}
++
++// log10f and log2f: k log(2) + log(c) + log(1 + r), r = m/c - 1 by the table's c for the mantissa m; log2f adds k last,
++// unfused. Not a positive normal float: a NaN as it is, a zero -inf, a negative x the default NaN, +inf itself, a
++// denormal normalized first.
++template<bool base2>
++inline float logKernel(float x, const std::array<std::array<double, 2>, 65>& table, const std::array<double, 4>& poly)
++{
++    uint32_t u = bits(x);
++    if (u - 0x800000u >= 0x7f000000u) {
++        if (std::isnan(x))
++            return x;
++        if (!x)
++            return -INFINITY;
++        if (x < 0)
++            return defaultNaN();
++        if (static_cast<int32_t>(u - 0x800000u) >= 0)
++            return x;
++        u = bits(floatFromBits(u | 0x3f800000u) - 1.0f) - 0x3f000000u;
++    }
++    int32_t k = static_cast<int32_t>(u + 0xc0c10000u) >> 23;
++    uint32_t mantissa = u & 0x7fffffu;
++    const auto& c = table[(mantissa + 0x10000u) >> 17];
++    double r = std::fma(static_cast<double>(floatFromBits(mantissa | 0x3f800000u)), c[0], -1.0);
++    double p = std::fma(r, poly[0], poly[1]);
++    p = std::fma(r, p, poly[2]);
++    p = std::fma(r, p, poly[3]);
++    if (base2)
++        return static_cast<float>(static_cast<double>(k) + std::fma(r, p, c[1]));
++    return static_cast<float>(std::fma(r, p, std::fma(static_cast<double>(k), kLog10Of2, c[1])));
++}
++
++inline float log10f(float x)
++{
++    return logKernel<false>(x, kLog10Table, kLog10Poly);
++}
++
++inline float log2f(float x)
++{
++    return logKernel<true>(x, kLog2Table, kLog2Poly);
++}
++
++// y's integer kind from its bits less the sign: 0 not an integer, 1 odd, 2 even (|y| >= 2^24: even)
++inline int integerKind(uint32_t absY)
++{
++    if (absY < 0x3f800000u)
++        return 0;
++    float y = floatFromBits(std::min(absY, 0x4b800000u));
++    if (std::trunc(y) != y)
++        return 0;
++    return (static_cast<int32_t>(y) & 1) ? 1 : 2;
++}
++
++// powf: 128 log2(x) from kPowfLogTable and a degree-4 fit, times y, clamped to +-2^15, then exp2's tail with k the
++// nearest integer (ties away). Special operands as C99's Annex F, through Apple's branches.
++inline float powf(float x, float y)
++{
++    if (x == 1.0f)
++        return x;
++    if (y == 1.0f)
++        return std::isnan(x) ? quiet(x) : x;
++    uint32_t ux = bits(x), uy = bits(y), sign = 0;
++    if ((uy & 0x7fffffffu) - 1 >= 0x7f7fffffu) { // y zero, infinite or NaN
++        if (std::isnan(y))
++            return quiet(y);
++        if (!y)
++            return 1.0f;
++        uint32_t absX = ux & 0x7fffffffu;
++        if (!absX)
++            return (uy >> 31) ? INFINITY : 0.0f;
++        if (absX > 0x7f800000u)
++            return quiet(x);
++        if (absX == 0x3f800000u)
++            return 1.0f;
++        bool belowOne = static_cast<int32_t>(absX - 0x3f800000u) < 0;
++        return belowOne != static_cast<bool>(uy >> 31) ? 0.0f : INFINITY;
++    }
++    if (ux - 0x800000u >= 0x7f000000u) { // x zero, negative, denormal, infinite or NaN
++        uint32_t absX = ux & 0x7fffffffu;
++        if (absX - 1 >= 0x7f7fffffu) { // zero, infinite or NaN
++            if (absX > 0x7f800000u)
++                return quiet(x);
++            float r = integerKind(uy & 0x7fffffffu) == 1 ? x : std::fabs(x);
++            return (uy >> 31) ? 1.0f / r : r;
++        }
++        if (ux >> 31) {
++            int kind = integerKind(uy & 0x7fffffffu);
++            if (!kind)
++                return defaultNaN();
++            sign = kind == 1 ? 0x80000000u : 0;
++            ux = absX;
++        }
++        if (ux < 0x800000u) // a denormal: its mantissa as a float less 126 in the exponent field
++            ux = bits(floatFromBits(ux | 0x3f800000u) - 1.0f) - 0x3f000000u;
++    }
++    uint32_t centred = ux - 0x3f338000u;
++    const auto& c = kPowfLogTable[(centred >> 16) & 0x7f];
++    uint32_t exponent = centred & 0xff800000u;
++    double m = static_cast<double>(floatFromBits(ux - exponent));
++    double r = std::fma(m, c[0], -1.0);
++    double logc = c[1] + static_cast<double>(static_cast<int32_t>(exponent) >> 16);
++    double r2 = r * r;
++    double p = std::fma(std::fma(r, kPowfPoly[0], kPowfPoly[1]), r2, std::fma(r, kPowfPoly[2], kPowfPoly[3]));
++    double z = static_cast<double>(y) * std::fma(p, r, logc);
++    z = std::max(std::min(z, 32768.0), -32768.0);
++    double k = std::round(z);
++    float result = expTail(static_cast<int64_t>(k), z - k);
++    return floatFromBits(bits(result) ^ sign);
++}
++
++inline double sinPoly(double r)
++{
++    double t = r * r;
++    return std::fma(t * (r * t), std::fma(t, kSinPoly[0], kSinPoly[1]), std::fma(r * t, kSinPoly[2], r));
++}
++
++inline double cosPoly(double r)
++{
++    double t = r * r;
++    return std::fma(t, std::fma(t * t, std::fma(t, kCosPoly[0], kCosPoly[1]), std::fma(t, kCosPoly[2], kCosPoly[3])), 1.0);
++}
++
++// The quadrant's polynomial on r = x - k pi/2, negated for k's bit 1
++inline float quadrant(int64_t k, double r)
++{
++    double v = (k & 1) ? cosPoly(r) : sinPoly(r);
++    return static_cast<float>((k & 2) ? -v : v);
++}
++
++// sinf: below pi/4 the polynomial on x itself (below 2^-12 x itself), else x less k pi/2 for k the nearest integer to
++// x 2/pi (to even), one fused step. 120 and above: Apple reduces by a table of 1/pi's bits; the C library's sinf there.
++inline float sinf(float x)
++{
++    uint32_t a = bits(x) & 0x7fffffffu;
++    if (a >= 0x42f00000u) // |x| >= 120, an infinity or a NaN
++        return a > 0x7f800000u ? quiet(x) : a == 0x7f800000u ? defaultNaN() : ::sinf(x);
++    if (a < 0x3f490fdbu) { // |x| < pi/4
++        if (a < 0x39800000u) // |x| < 2^-12
++            return std::fma(x, 0x1p26f, x) * 0x1p-26f;
++        return static_cast<float>(sinPoly(static_cast<double>(x)));
++    }
++    double d = static_cast<double>(x);
++    double k = std::nearbyint(d * kTwoOverPi);
++    return quadrant(static_cast<int64_t>(k), std::fma(-k, kPiOver2, d));
++}
++
++// cosf: |x| below pi/4 the polynomial on x (below 2^-12 one), up to 120 one fused step as sinf's in the next quadrant,
++// up to 2^26 two (pi/2 in two parts). Above: Apple's table of 1/pi's bits; the C library's cosf there.
++inline float cosf(float x)
++{
++    float a = std::fabs(x);
++    uint32_t u = bits(a);
++    if (u >= 0x42f00000u) {
++        if (u >= 0x4c800000u) // 2^26, an infinity or a NaN
++            return u > 0x7f800000u ? quiet(a) : u == 0x7f800000u ? defaultNaN() : ::cosf(x);
++        double d = static_cast<double>(a);
++        double k = std::nearbyint(d * kTwoOverPi);
++        double r = std::fma(-k, kPiOver2, d);
++        return quadrant(static_cast<int64_t>(k) + 1, std::fma(-k, kPiOver2Lo, r));
++    }
++    if (u < 0x3f490fdbu) {
++        if (u < 0x39800000u)
++            return (0x1p26f - a) * 0x1p-26f;
++        return static_cast<float>(cosPoly(static_cast<double>(a)));
++    }
++    double d = static_cast<double>(a);
++    double k = std::nearbyint(d * kTwoOverPi);
++    return quadrant(static_cast<int64_t>(k) + 1, std::fma(-k, kPiOver2, d));
++}
++
++// asinf: |x| in (1/2, 1) pi/2 - sqrt(t) P(t), t = 1 - |x| (exact in float), the sign put back; from 2^-27 to 1/2
++// x + x^3 Q(x^2); below x itself; +-1 kPiOver2Float; |x| > 1 the default NaN
++inline float asinf(float x)
++{
++    float a = std::fabs(x);
++    if (!(a < 1.0f)) {
++        if (a == 1.0f)
++            return std::copysign(kPiOver2Float, x);
++        return a > 1.0f ? defaultNaN() : quiet(x);
++    }
++    if (a > 0.5f) {
++        double t = static_cast<double>(1.0f - a);
++        double s = std::sqrt(t);
++        double t2 = t * t;
++        const auto& c = kAsinNearOne;
++        double p = std::fma(t2, std::fma(t2, std::fma(t, c[0], c[1]), std::fma(t, c[2], c[3])), std::fma(t, c[4], c[5]));
++        return std::copysign(static_cast<float>(std::fma(-p, s, kPiOver2)), x);
++    }
++    if (a >= 0x1p-27f) {
++        double d = static_cast<double>(x);
++        double t = d * d;
++        double t2 = t * t;
++        const auto& c = kAsinSmall;
++        double p = std::fma(t2, std::fma(t2, std::fma(t, c[0], c[1]), std::fma(t, c[2], c[3])), std::fma(t, c[4], c[5]));
++        return static_cast<float>(std::fma(d, t * p, d));
++    }
++    return std::fma(x, 0x1p27f, x) * 0x1p-27f;
++}
++
++} // namespace WebCore::LDSAppleLibm
+--- /dev/null
++++ b/Source/WebCore/platform/audio/LDSAppleLibmTables.h
+@@ -0,0 +1,332 @@
++// Generated by native/chromium/tools/apple_libm_tables.py --webkit: the tables and constants of WebKit patch
++// 0090's Apple float libm (LDSAppleLibm.h), which follow from first principles. Do not edit: run the
++// script.
++
++#pragma once
++
++#include <array>
++#include <cstdint>
++
++namespace WebCore::LDSAppleLibm {
++
++// 2^(i/128) rounded to the nearest double, less i << 45 in its bits, i = 0..127 (exp10f's and exp2f's)
++inline constexpr std::array<uint64_t, 128> kExpTable = {
++    0x3ff0000000000000ull, 0x3feff63da9fb3335ull, 0x3fefec9a3e778061ull,
++    0x3fefe315e86e7f85ull, 0x3fefd9b0d3158574ull, 0x3fefd06b29ddf6deull,
++    0x3fefc74518759bc8ull, 0x3fefbe3ecac6f383ull, 0x3fefb5586cf9890full,
++    0x3fefac922b7247f7ull, 0x3fefa3ec32d3d1a2ull, 0x3fef9b66affed31bull,
++    0x3fef9301d0125b51ull, 0x3fef8abdc06c31ccull, 0x3fef829aaea92de0ull,
++    0x3fef7a98c8a58e51ull, 0x3fef72b83c7d517bull, 0x3fef6af9388c8deaull,
++    0x3fef635beb6fcb75ull, 0x3fef5be084045cd4ull, 0x3fef54873168b9aaull,
++    0x3fef4d5022fcd91dull, 0x3fef463b88628cd6ull, 0x3fef3f49917ddc96ull,
++    0x3fef387a6e756238ull, 0x3fef31ce4fb2a63full, 0x3fef2b4565e27cddull,
++    0x3fef24dfe1f56381ull, 0x3fef1e9df51fdee1ull, 0x3fef187fd0dad990ull,
++    0x3fef1285a6e4030bull, 0x3fef0cafa93e2f56ull, 0x3fef06fe0a31b715ull,
++    0x3fef0170fc4cd831ull, 0x3feefc08b26416ffull, 0x3feef6c55f929ff1ull,
++    0x3feef1a7373aa9cbull, 0x3feeecae6d05d866ull, 0x3feee7db34e59ff7ull,
++    0x3feee32dc313a8e5ull, 0x3feedea64c123422ull, 0x3feeda4504ac801cull,
++    0x3feed60a21f72e2aull, 0x3feed1f5d950a897ull, 0x3feece086061892dull,
++    0x3feeca41ed1d0057ull, 0x3feec6a2b5c13cd0ull, 0x3feec32af0d7d3deull,
++    0x3feebfdad5362a27ull, 0x3feebcb299fddd0dull, 0x3feeb9b2769d2ca7ull,
++    0x3feeb6daa2cf6642ull, 0x3feeb42b569d4f82ull, 0x3feeb1a4ca5d920full,
++    0x3feeaf4736b527daull, 0x3feead12d497c7fdull, 0x3feeab07dd485429ull,
++    0x3feea9268a5946b7ull, 0x3feea76f15ad2148ull, 0x3feea5e1b976dc09ull,
++    0x3feea47eb03a5585ull, 0x3feea34634ccc320ull, 0x3feea23882552225ull,
++    0x3feea155d44ca973ull, 0x3feea09e667f3bcdull, 0x3feea012750bdabfull,
++    0x3fee9fb23c651a2full, 0x3fee9f7df9519484ull, 0x3fee9f75e8ec5f74ull,
++    0x3fee9f9a48a58174ull, 0x3fee9feb564267c9ull, 0x3feea0694fde5d3full,
++    0x3feea11473eb0187ull, 0x3feea1ed0130c132ull, 0x3feea2f336cf4e62ull,
++    0x3feea427543e1a12ull, 0x3feea589994cce13ull, 0x3feea71a4623c7adull,
++    0x3feea8d99b4492edull, 0x3feeaac7d98a6699ull, 0x3feeace5422aa0dbull,
++    0x3feeaf3216b5448cull, 0x3feeb1ae99157736ull, 0x3feeb45b0b91ffc6ull,
++    0x3feeb737b0cdc5e5ull, 0x3feeba44cbc8520full, 0x3feebd829fde4e50ull,
++    0x3feec0f170ca07baull, 0x3feec49182a3f090ull, 0x3feec86319e32323ull,
++    0x3feecc667b5de565ull, 0x3feed09bec4a2d33ull, 0x3feed503b23e255dull,
++    0x3feed99e1330b358ull, 0x3feede6b5579fdbfull, 0x3feee36bbfd3f37aull,
++    0x3feee89f995ad3adull, 0x3feeee07298db666ull, 0x3feef3a2b84f15fbull,
++    0x3feef9728de5593aull, 0x3feeff76f2fb5e47ull, 0x3fef05b030a1064aull,
++    0x3fef0c1e904bc1d2ull, 0x3fef12c25bd71e09ull, 0x3fef199bdd85529cull,
++    0x3fef20ab5fffd07aull, 0x3fef27f12e57d14bull, 0x3fef2f6d9406e7b5ull,
++    0x3fef3720dcef9069ull, 0x3fef3f0b555dc3faull, 0x3fef472d4a07897cull,
++    0x3fef4f87080d89f2ull, 0x3fef5818dcfba487ull, 0x3fef60e316c98398ull,
++    0x3fef69e603db3285ull, 0x3fef7321f301b460ull, 0x3fef7c97337b9b5full,
++    0x3fef864614f5a129ull, 0x3fef902ee78b3ff6ull, 0x3fef9a51fbc74c83ull,
++    0x3fefa4afa2a490daull, 0x3fefaf482d8e67f1ull, 0x3fefba1bee615a27ull,
++    0x3fefc52b376bba97ull, 0x3fefd0765b6e4540ull, 0x3fefdbfdad9cbe14ull,
++    0x3fefe7c1819e90d8ull, 0x3feff3c22b8f71f1ull,
++};
++inline constexpr double kExp10Scale = 0x1.a934f0979a371p+8;  // 128 log2(10)
++inline constexpr double kLog10Of2 = 0x1.34413509f79ffp-2;  // log10(2)
++// {1/c, log10(c)} and {1/c, log2(c)}: the mantissa's 65 subintervals; 1/c the double within 2^16 ulps of
++// 1/(1 + i/64) whose logarithm (less log(2) from i = 32 on) lies nearest a double, that logarithm rounded
++inline constexpr std::array<std::array<double, 2>, 65> kLog10Table = {{
++    {0x1p+0, 0x0p+0},
++    {0x1.f81f81f81a3e5p-1, 0x1.b9476a50f6475p-8},
++    {0x1.f07c1f07c3108p-1, 0x1.b5e908eaf3398p-7},
++    {0x1.e9131abf09b55p-1, 0x1.45f4f5acd2447p-6},
++    {0x1.e1e1e1e1e0ae1p-1, 0x1.af5f92b020224p-6},
++    {0x1.dae6076b8f76bp-1, 0x1.0ba01a81b0d1dp-5},
++    {0x1.d41d41d410288p-1, 0x1.3ed1199ac1d02p-5},
++    {0x1.cd8568902fb3fp-1, 0x1.714834281fa6cp-5},
++    {0x1.c71c71c70f481p-1, 0x1.a30a9d6105e4bp-5},
++    {0x1.c0e0703826caap-1, 0x1.d41d5164a5b23p-5},
++    {0x1.bacf914c177b9p-1, 0x1.02428c1f18d98p-4},
++    {0x1.b4e81b4e7b01fp-1, 0x1.1a2344551cc7ep-4},
++    {0x1.af286bca2397cp-1, 0x1.31b3055c23663p-4},
++    {0x1.a98ef60696bd7p-1, 0x1.48f3ed1e3553ap-4},
++    {0x1.a41a41a40b6e9p-1, 0x1.5fe80488ee159p-4},
++    {0x1.9ec8e95113011p-1, 0x1.769140a20ed4fp-4},
++    {0x1.9999999992278p-1, 0x1.8cf1838884d6ep-4},
++    {0x1.948b0fcd69907p-1, 0x1.a30a9d60b536dp-4},
++    {0x1.8f9c18f9b4e11p-1, 0x1.b8de4d3aec4d9p-4},
++    {0x1.8acb90f6c68a1p-1, 0x1.ce6e41e442e9ep-4},
++    {0x1.861861862484bp-1, 0x1.e3bc1ab0aa46fp-4},
++    {0x1.8181818173ae4p-1, 0x1.f8c96834a7e48p-4},
++    {0x1.7d05f417c0774p-1, 0x1.06cbd67a915cdp-3},
++    {0x1.78a4c81784397p-1, 0x1.11142f081f8dbp-3},
++    {0x1.745d1745de7bap-1, 0x1.1b3e71ec75d9p-3},
++    {0x1.702e05c0c18e3p-1, 0x1.254b4d35d0f5fp-3},
++    {0x1.6c16c16c06c9bp-1, 0x1.2f3b691c8102p-3},
++    {0x1.681681681a1f6p-1, 0x1.390f684497c9p-3},
++    {0x1.642c8590aa5efp-1, 0x1.42c7e7fe5304ep-3},
++    {0x1.605816057fe92p-1, 0x1.4c65807e96e6bp-3},
++    {0x1.5c9882b922e81p-1, 0x1.55e8c518d513p-3},
++    {0x1.58ed230825723p-1, 0x1.5f5244722cd0fp-3},
++    {0x1.555555555be48p-1, -0x1.ffbfc2bbe9af4p-4},
++    {0x1.51d07eae25fe5p-1, -0x1.ed50a4a23c997p-4},
++    {0x1.4e5e0a72ea8cap-1, -0x1.db11ed764c03p-4},
++    {0x1.4afd6a051e80fp-1, -0x1.c902a19e1cbfdp-4},
++    {0x1.47ae147ad26e5p-1, -0x1.b721cd16c4e1cp-4},
++    {0x1.446f8656250cap-1, -0x1.a56e8325c6c5p-4},
++    {0x1.4141414137fcep-1, -0x1.93e7de0f90978p-4},
++    {0x1.3e22cbce5a6b7p-1, -0x1.828cfed2f2cafp-4},
++    {0x1.3b13b13b04947p-1, -0x1.715d0ce3125d3p-4},
++    {0x1.3813813803a55p-1, -0x1.605735ee3df92p-4},
++    {0x1.3521cfb2b1096p-1, -0x1.4f7aad9b97441p-4},
++    {0x1.323e34a2baef3p-1, -0x1.3ec6ad5440f5ap-4},
++    {0x1.2f684bda0a126p-1, -0x1.2e3a740b43dffp-4},
++    {0x1.2c9fb4d8060d5p-1, -0x1.1dd5460c3fb8bp-4},
++    {0x1.29e4129e3187dp-1, -0x1.0d966cc5f2b5p-4},
++    {0x1.27350b881d871p-1, -0x1.fafa6d3a047d3p-5},
++    {0x1.249249249e9cfp-1, -0x1.db11ed7700a68p-5},
++    {0x1.21fb781227951p-1, -0x1.bb7209d242ce5p-5},
++    {0x1.1f7047dc1c36bp-1, -0x1.9c197abf7fb7ap-5},
++    {0x1.1cf06ada1ee29p-1, -0x1.7d070145824fep-5},
++    {0x1.1a7b96119974p-1, -0x1.5e3966b7356cbp-5},
++    {0x1.181181181a457p-1, -0x1.3faf7c669fbfp-5},
++    {0x1.15b1e5f74ca8fp-1, -0x1.21681b5c42118p-5},
++    {0x1.135c81135efedp-1, -0x1.0362241e83be8p-5},
++    {0x1.1111111104099p-1, -0x1.cb38fccc387a4p-6},
++    {0x1.0ecf56be75b6ep-1, -0x1.902c31d763f47p-6},
++    {0x1.0c9714fbdd2a2p-1, -0x1.559bd2420786bp-6},
++    {0x1.0a6810a68f2a2p-1, -0x1.1b85d605c7d78p-6},
++    {0x1.084210841501dp-1, -0x1.c3d08374fd2ep-7},
++    {0x1.0624dd2f253ep-1, -0x1.51824c77c8587p-7},
++    {0x1.04104104183eep-1, -0x1.c03a80b1c8a49p-8},
++    {0x1.0204081017ac2p-1, -0x1.be76bd7050239p-9},
++    {0x1p-1, 0x0p+0},
++}};
++inline constexpr std::array<std::array<double, 2>, 65> kLog2Table = {{
++    {0x1p+0, 0x0p+0},
++    {0x1.f81f81f8271f1p-1, 0x1.6e79685ac8265p-6},
++    {0x1.f07c1f07d1862p-1, 0x1.6bad37577cdd3p-5},
++    {0x1.e9131abf02f18p-1, 0x1.0eb389fa90e92p-4},
++    {0x1.e1e1e1e1ea60dp-1, 0x1.663f6fac29027p-4},
++    {0x1.dae6076b9258dp-1, 0x1.bc84240b2284bp-4},
++    {0x1.d41d41d412575p-1, 0x1.08c588cdec84ap-3},
++    {0x1.cd8568902a484p-1, 0x1.32ae9e27ed85bp-3},
++    {0x1.c71c71c70f96ep-1, 0x1.5c01a3a010dd7p-3},
++    {0x1.c0e070382101dp-1, 0x1.84c2bd02cfa24p-3},
++    {0x1.bacf914c254afp-1, 0x1.acf5e2db0e9dep-3},
++    {0x1.b4e81b4e7482ep-1, 0x1.d49ee4c37ed36p-3},
++    {0x1.af286bca1e09fp-1, 0x1.fbc16b9011514p-3},
++    {0x1.a98ef606a9dbfp-1, 0x1.11307dad24218p-2},
++    {0x1.a41a41a41297dp-1, 0x1.24407ab0fb668p-2},
++    {0x1.9ec8e95105ecap-1, 0x1.37124cea434fcp-2},
++    {0x1.999999998b16fp-1, 0x1.49a784bd060e8p-2},
++    {0x1.948b0fcd65c4ap-1, 0x1.5c01a39fddb95p-2},
++    {0x1.8f9c18f9c4c0fp-1, 0x1.6e221cd9c5005p-2},
++    {0x1.8acb90f6c0b26p-1, 0x1.800a56315c472p-2},
++    {0x1.861861860d371p-1, 0x1.91bba8921bb9cp-2},
++    {0x1.81818181771e6p-1, 0x1.a33760a81dd34p-2},
++    {0x1.7d05f417dd809p-1, 0x1.b47ebf7355417p-2},
++    {0x1.78a4c81793167p-1, 0x1.c592fad2733c7p-2},
++    {0x1.745d1745df36fp-1, 0x1.d6753e02f8097p-2},
++    {0x1.702e05c0a9328p-1, 0x1.e726aa1eb10edp-2},
++    {0x1.6c16c16c19bf9p-1, 0x1.f7a8568ca4484p-2},
++    {0x1.68168168170b4p-1, 0x1.03fda8b9787d3p-1},
++    {0x1.642c8590c06b4p-1, 0x1.0c10500d45f16p-1},
++    {0x1.6058160586486p-1, 0x1.140c9faa140b1p-1},
++    {0x1.5c9882b93331fp-1, 0x1.1bf311e95865bp-1},
++    {0x1.58ed23081846ap-1, 0x1.23c41d426caa7p-1},
++    {0x1.55555555565b2p-1, -0x1.a8ff97181512fp-2},
++    {0x1.51d07eae25f1ep-1, -0x1.99b072a9429c1p-2},
++    {0x1.4e5e0a72eb123p-1, -0x1.8a8980abe49adp-2},
++    {0x1.4afd6a052aff3p-1, -0x1.7b89f02cee5ecp-2},
++    {0x1.47ae147ae2fd2p-1, -0x1.6cb0f6866442dp-2},
++    {0x1.446f865628c84p-1, -0x1.5dfdcf1ed4d52p-2},
++    {0x1.414141413acbep-1, -0x1.4f6fbb2ccea65p-2},
++    {0x1.3e22cbce4861ep-1, -0x1.4106017c34a9bp-2},
++    {0x1.3b13b13b1ac72p-1, -0x1.32bfee37301f7p-2},
++    {0x1.381381380a51ep-1, -0x1.249cd2b1115bep-2},
++    {0x1.3521cfb2c1f3ap-1, -0x1.169c053670ce7p-2},
++    {0x1.323e34a2bfc5p-1, -0x1.08bce0d9a6a96p-2},
++    {0x1.2f684bda0ad76p-1, -0x1.f5fd8a9014cc3p-3},
++    {0x1.2c9fb4d803821p-1, -0x1.dac22d3daded7p-3},
++    {0x1.29e4129e3a3efp-1, -0x1.bfc67a7fbaaf8p-3},
++    {0x1.27350b88209acp-1, -0x1.a5094b55602c6p-3},
++    {0x1.249249249dbc3p-1, -0x1.8a8980ac6f736p-3},
++    {0x1.21fb781227c5ap-1, -0x1.7046031ccc0b5p-3},
++    {0x1.1f7047dc01f7dp-1, -0x1.563dc29f565bbp-3},
++    {0x1.1cf06ada36398p-1, -0x1.3c6fb65160ac7p-3},
++    {0x1.1a7b9611b19bcp-1, -0x1.22dadc2b1aabfp-3},
++    {0x1.181181180a9e7p-1, -0x1.097e38ce17c11p-3},
++    {0x1.15b1e5f74bdc8p-1, -0x1.e0b1ae8ea3d3ap-4},
++    {0x1.135c811359e8p-1, -0x1.aed391ab2eb45p-4},
++    {0x1.111111110e212p-1, -0x1.7d60496cbc247p-4},
++    {0x1.0ecf56be648dap-1, -0x1.4c560fe618ce8p-4},
++    {0x1.0c9714fbbf1a4p-1, -0x1.1bb32a5ec5767p-4},
++    {0x1.0a6810a681e3ap-1, -0x1.d6ebd1f224645p-5},
++    {0x1.0842108426a0dp-1, -0x1.77394c9e8fd24p-5},
++    {0x1.0624dd2f26f2dp-1, -0x1.184b8e4e82535p-5},
++    {0x1.0410410417bc2p-1, -0x1.743ee8649b454p-6},
++    {0x1.020408102648p-1, -0x1.72c7ba2547e55p-7},
++    {0x1p-1, 0x0p+0},
++}};
++inline constexpr double kExpScale = 0x1.71547652b82fep+7;  // 128/ln(2)
++inline constexpr double kTwoOverPi = 0x1.45f306dc9c883p-1;
++inline constexpr double kPiOver2 = 0x1.921fb54442d18p+0;
++inline constexpr double kPiOver2Lo = 0x1.1a62633145c07p-54;  // pi/2 - kPiOver2
++// {1/c, 128 log2(c)}: powf's 128 subintervals, c their centres (0.703125 + i/256, then 1 + (i - 76)/128)
++inline constexpr std::array<std::array<double, 2>, 128> kPowfLogTable = {{
++    {0x1.6c16c16c16c17p+0, -0x1.042bd4b9a7c99p+6},
++    {0x1.6a13cd153729p+0, -0x1.0014332be0033p+6},
++    {0x1.6816816816817p+0, -0x1.f804ae8d0cd02p+5},
++    {0x1.661ec6a5122f9p+0, -0x1.efec61b011f85p+5},
++    {0x1.642c8590b2164p+0, -0x1.e7df5fe538ab3p+5},
++    {0x1.623fa7701624p+0, -0x1.dfdd89d586e2bp+5},
++    {0x1.6058160581606p+0, -0x1.d7e6c0abc3579p+5},
++    {0x1.5e75bb8d015e7p+0, -0x1.cffae611ad12bp+5},
++    {0x1.5c9882b931057p+0, -0x1.c819dc2d45fe4p+5},
++    {0x1.5ac056b015acp+0, -0x1.c043859e2fdb3p+5},
++    {0x1.58ed2308158edp+0, -0x1.b877c57b1b07p+5},
++    {0x1.571ed3c506b3ap+0, -0x1.b0b67f4f4681p+5},
++    {0x1.5555555555555p+0, -0x1.a8ff971810a5ep+5},
++    {0x1.5390948f40febp+0, -0x1.a152f142981b4p+5},
++    {0x1.51d07eae2f815p+0, -0x1.99b072a96c6b2p+5},
++    {0x1.5015015015015p+0, -0x1.921800924dd3bp+5},
++    {0x1.4e5e0a72f0539p+0, -0x1.8a8980abfbd32p+5},
++    {0x1.4cab88725af6ep+0, -0x1.8304d90c11fd3p+5},
++    {0x1.4afd6a052bf5bp+0, -0x1.7b89f02cf2aadp+5},
++    {0x1.49539e3b2d067p+0, -0x1.7418acebbf18fp+5},
++    {0x1.47ae147ae147bp+0, -0x1.6cb0f6865c8eap+5},
++    {0x1.460cbc7f5cf9ap+0, -0x1.6552b49986277p+5},
++    {0x1.446f86562d9fbp+0, -0x1.5dfdcf1eeae0ep+5},
++    {0x1.42d6625d51f87p+0, -0x1.56b22e6b578e5p+5},
++    {0x1.4141414141414p+0, -0x1.4f6fbb2cec598p+5},
++    {0x1.3fb013fb013fbp+0, -0x1.48365e695d797p+5},
++    {0x1.3e22cbce4a902p+0, -0x1.4106017c3eca3p+5},
++    {0x1.3c995a47babe7p+0, -0x1.39de8e1559f6fp+5},
++    {0x1.3b13b13b13b14p+0, -0x1.32bfee370ee68p+5},
++    {0x1.3991c2c187f63p+0, -0x1.2baa0c34be1ecp+5},
++    {0x1.3813813813814p+0, -0x1.249cd2b13cd6cp+5},
++    {0x1.3698df3de0748p+0, -0x1.1d982c9d52708p+5},
++    {0x1.3521cfb2b78c1p+0, -0x1.169c05363f158p+5},
++    {0x1.33ae45b57bcb2p+0, -0x1.0fa848044b351p+5},
++    {0x1.323e34a2b10bfp+0, -0x1.08bce0d95fa38p+5},
++    {0x1.30d190130d19p+0, -0x1.01d9bbcfa61d4p+5},
++    {0x1.2f684bda12f68p+0, -0x1.f5fd8a9063e35p+4},
++    {0x1.2e025c04b8097p+0, -0x1.e857d3d361368p+4},
++    {0x1.2c9fb4d812cap+0, -0x1.dac22d3e441d3p+4},
++    {0x1.2b404ad012b4p+0, -0x1.cd3c712d31109p+4},
++    {0x1.29e4129e4129ep+0, -0x1.bfc67a7fff4ccp+4},
++    {0x1.288b01288b013p+0, -0x1.b2602497d5346p+4},
++    {0x1.27350b8812735p+0, -0x1.a5094b54d2828p+4},
++    {0x1.25e22708092f1p+0, -0x1.97c1cb13c7ec1p+4},
++    {0x1.2492492492492p+0, -0x1.8a8980abfbd32p+4},
++    {0x1.23456789abcdfp+0, -0x1.7d60496cfbb4cp+4},
++    {0x1.21fb78121fb78p+0, -0x1.7046031c79f85p+4},
++    {0x1.20b470c67c0d9p+0, -0x1.633a8bf437ce1p+4},
++    {0x1.1f7047dc11f7p+0, -0x1.563dc29ffacb2p+4},
++    {0x1.1e2ef3b3fb874p+0, -0x1.494f863b8df35p+4},
++    {0x1.1cf06ada2811dp+0, -0x1.3c6fb650cde51p+4},
++    {0x1.1bb4a4046ed29p+0, -0x1.2f9e32d5bfdd1p+4},
++    {0x1.1a7b9611a7b96p+0, -0x1.22dadc2ab3497p+4},
++    {0x1.19453808ca29cp+0, -0x1.162593186da7p+4},
++    {0x1.1811811811812p+0, -0x1.097e38ce60649p+4},
++    {0x1.16e0689427379p+0, -0x1.f9c95dc1d1165p+3},
++    {0x1.15b1e5f75270dp+0, -0x1.e0b1ae8f2fd56p+3},
++    {0x1.1485f0e0acd3bp+0, -0x1.c7b528b70f1c5p+3},
++    {0x1.135c81135c811p+0, -0x1.aed391ab6674ep+3},
++    {0x1.12358e75d3033p+0, -0x1.960caf9abb7cap+3},
++    {0x1.1111111111111p+0, -0x1.7d60496cfbb4cp+3},
++    {0x1.0fef010fef011p+0, -0x1.64ce26c067157p+3},
++    {0x1.0ecf56be69c9p+0, -0x1.4c560fe68af88p+3},
++    {0x1.0db20a88f4696p+0, -0x1.33f7cde14cf5ap+3},
++    {0x1.0c9714fbcda3bp+0, -0x1.1bb32a600549dp+3},
++    {0x1.0b7e6ec259dc8p+0, -0x1.0387efbca869ep+3},
++    {0x1.0a6810a6810a7p+0, -0x1.d6ebd1f1febfep+2},
++    {0x1.0953f39010954p+0, -0x1.a6f9c377dd31bp+2},
++    {0x1.0842108421084p+0, -0x1.77394c9d958d5p+2},
++    {0x1.073260a47f7c6p+0, -0x1.47aa07357704fp+2},
++    {0x1.0624dd2f1a9fcp+0, -0x1.184b8e4c56af8p+2},
++    {0x1.05197f7d73404p+0, -0x1.d23afc49139f9p+1},
++    {0x1.041041041041p+0, -0x1.743ee861f3556p+1},
++    {0x1.03091b51f5e1ap+0, -0x1.16a21e20a0a45p+1},
++    {0x1.0204081020408p+0, -0x1.72c7ba20f7327p+0},
++    {0x1.010101010101p+0, -0x1.720d9c06a835fp-1},
++    {0x1p+0, 0x0p+0},
++    {0x1.fc07f01fc07fp-1, 0x1.6fe50b6ef0851p+0},
++    {0x1.f81f81f81f82p-1, 0x1.6e79685c2d22ap+1},
++    {0x1.f44659e4a4271p-1, 0x1.11cd1d5133413p+2},
++    {0x1.f07c1f07c1f08p-1, 0x1.6bad3758efd87p+2},
++    {0x1.ecc07b301eccp-1, 0x1.c4dfab90aab5fp+2},
++    {0x1.e9131abf0b767p-1, 0x1.0eb389fa29f9bp+3},
++    {0x1.e573ac901e574p-1, 0x1.3aa2fdd27f1c3p+3},
++    {0x1.e1e1e1e1e1e1ep-1, 0x1.663f6fac91316p+3},
++    {0x1.de5d6e3f8868ap-1, 0x1.918a16e46335bp+3},
++    {0x1.dae6076b981dbp-1, 0x1.bc84240adabbap+3},
++    {0x1.d77b654b82c34p-1, 0x1.e72ec117fa5b2p+3},
++    {0x1.d41d41d41d41dp-1, 0x1.08c588cda79e4p+4},
++    {0x1.d0cb58f6ec074p-1, 0x1.1dcd197552b7bp+4},
++    {0x1.cd85689039b0bp-1, 0x1.32ae9e278ae1ap+4},
++    {0x1.ca4b3055ee191p-1, 0x1.476a9f983f74dp+4},
++    {0x1.c71c71c71c71cp-1, 0x1.5c01a39fbd688p+4},
++    {0x1.c3f8f01c3f8fp-1, 0x1.70742d4ef027fp+4},
++    {0x1.c0e070381c0ep-1, 0x1.84c2bd02f03b3p+4},
++    {0x1.bdd2b899406f7p-1, 0x1.98edd077e70dfp+4},
++    {0x1.bacf914c1badp-1, 0x1.acf5e2db4ec94p+4},
++    {0x1.b7d6c3dda338bp-1, 0x1.c0db6cdd94deep+4},
++    {0x1.b4e81b4e81b4fp-1, 0x1.d49ee4c32597p+4},
++    {0x1.b2036406c80d9p-1, 0x1.e840be74e6a4dp+4},
++    {0x1.af286bca1af28p-1, 0x1.fbc16b902680ap+4},
++    {0x1.ac5701ac5701bp-1, 0x1.0790adbb03009p+5},
++    {0x1.a98ef606a63bep-1, 0x1.11307dad30b76p+5},
++    {0x1.a6d01a6d01a6dp-1, 0x1.1ac05b291f07p+5},
++    {0x1.a41a41a41a41ap-1, 0x1.24407ab0e073ap+5},
++    {0x1.a16d3f97a4b02p-1, 0x1.2db10fc4d9aafp+5},
++    {0x1.9ec8e951033d9p-1, 0x1.37124cea4cdedp+5},
++    {0x1.9c2d14ee4a102p-1, 0x1.406463b1b0449p+5},
++    {0x1.999999999999ap-1, 0x1.49a784bcd1b8bp+5},
++    {0x1.970e4f80cb872p-1, 0x1.52dbdfc4c96b3p+5},
++    {0x1.948b0fcd6e9ep-1, 0x1.5c01a39fbd688p+5},
++    {0x1.920fb49d0e229p-1, 0x1.6518fe4677ba7p+5},
++    {0x1.8f9c18f9c18fap-1, 0x1.6e221cd9d0cdep+5},
++    {0x1.8d3018d3018d3p-1, 0x1.771d2ba7efb3cp+5},
++    {0x1.8acb90f6bf3aap-1, 0x1.800a563161c54p+5},
++    {0x1.886e5f0abb04ap-1, 0x1.88e9c72e0b226p+5},
++    {0x1.8618618618618p-1, 0x1.91bba891f1709p+5},
++    {0x1.83c977ab2beddp-1, 0x1.9a802391e232fp+5},
++    {0x1.8181818181818p-1, 0x1.a33760a7f6051p+5},
++    {0x1.7f405fd017f4p-1, 0x1.abe18797f1f49p+5},
++    {0x1.7d05f417d05f4p-1, 0x1.b47ebf73882a1p+5},
++    {0x1.7ad2208e0ecc3p-1, 0x1.bd0f2e9e79031p+5},
++    {0x1.78a4c8178a4c8p-1, 0x1.c592fad295b56p+5},
++    {0x1.767dce434a9b1p-1, 0x1.ce0a4923a587dp+5},
++    {0x1.745d1745d1746p-1, 0x1.d6753e032ea0fp+5},
++    {0x1.724287f46debcp-1, 0x1.ded3fd442364cp+5},
++    {0x1.702e05c0b817p-1, 0x1.e726aa1e754d2p+5},
++    {0x1.6e1f76b4337c7p-1, 0x1.ef6d67328e22p+5},
++}};
++
++} // namespace WebCore::LDSAppleLibm

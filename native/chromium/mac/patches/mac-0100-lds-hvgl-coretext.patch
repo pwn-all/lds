@@ -1,0 +1,102 @@
+LDS-Features: coretext_hvgl
+--- a/third_party/fontconfig/src/fc-fontations/mod.rs
++++ b/third_party/fontconfig/src/fc-fontations/mod.rs
+@@ -282,7 +282,9 @@
+     }
+ 
+     // Color and Outlines
+-    let has_outlines = has_glyf | has_cff;
++    // Local Device Studio (mac-0100): on macOS an hvgl face (PingFang since macOS 26) has outlines, which
++    // CoreText draws (content/child/font_data/font_data_manager.cc); elsewhere no stack reads them.
++    let has_outlines = has_glyf | has_cff | (cfg!(target_os = "macos") && has_one_of_tables(font, ["hvgl"]));
+ 
+     pattern.append_element(PatternElement::new(
+         FC_OUTLINE_OBJECT as i32,
+--- a/content/child/font_data/font_data_manager.cc
++++ b/content/child/font_data/font_data_manager.cc
+@@ -35,11 +35,54 @@
+ #endif
+ #include "third_party/skia/include/ports/SkTypeface_fontations.h"
+ #endif
++#if BUILDFLAG(IS_MAC)  // Local Device Studio (mac-0100)
++#include <CoreText/CoreText.h>
++
++#include "base/apple/scoped_cftyperef.h"
++#include "third_party/skia/include/core/SkString.h"
++#include "third_party/skia/include/ports/SkTypeface_mac.h"
++#endif
+ 
+ namespace font_data_service {
+ 
+ namespace {
+ 
++#if BUILDFLAG(IS_MAC)
++// Local Device Studio (mac-0100): a face whose outlines only CoreText reads (hvgl: PingFang since macOS
++// 26; Fontations and FreeType draw no glyph of it) is this Mac's CoreText face of that PostScript name,
++// at the Fontations face's variation coordinates, so its glyphs, advances and boxes are the device's.
++// nullptr for every other face, and where this Mac has no face of that name.
++sk_sp<SkTypeface> LdsCoreTextOnlyFace(const SkTypeface& face) {
++  auto has = [&face](char a, char b, char c, char d) {
++    return face.getTableSize(SkSetFourByteTag(a, b, c, d)) > 0;
++  };
++  SkString postscript_name;
++  if (!has('h', 'v', 'g', 'l') || has('g', 'l', 'y', 'f') || has('C', 'F', 'F', ' ') ||
++      has('C', 'F', 'F', '2') || !face.getPostScriptName(&postscript_name)) {
++    return nullptr;
++  }
++  base::apple::ScopedCFTypeRef<CFStringRef> name(CFStringCreateWithCString(
++      kCFAllocatorDefault, postscript_name.c_str(), kCFStringEncodingUTF8));
++  base::apple::ScopedCFTypeRef<CTFontRef> font(
++      name ? CTFontCreateWithName(name.get(), 0, nullptr) : nullptr);
++  base::apple::ScopedCFTypeRef<CFStringRef> found(
++      font ? CTFontCopyPostScriptName(font.get()) : nullptr);
++  if (!found || CFStringCompare(found.get(), name.get(), 0) != kCFCompareEqualTo) {
++    return nullptr;  // CoreText answers a missing name with another font
++  }
++  sk_sp<SkTypeface> typeface = SkMakeTypefaceFromCTFont(font.get());
++  const int axes = face.getVariationDesignPosition({});
++  if (typeface && axes > 0) {
++    std::vector<SkFontArguments::VariationPosition::Coordinate> coordinates(axes);
++    if (face.getVariationDesignPosition(coordinates) == axes) {
++      typeface = typeface->makeClone(SkFontArguments().setVariationDesignPosition(
++          {coordinates.data(), axes}));
++    }
++  }
++  return typeface;
++}
++#endif  // BUILDFLAG(IS_MAC)
++
+ constexpr size_t kTypefaceCacheSize = 128;
+ constexpr size_t kUnmatchedFamilyCacheSize = 64;
+ 
+@@ -296,7 +339,13 @@
+   }
+ #endif
+ 
+-  return SkTypeface_Make_Fontations(std::move(stream), args);
++  sk_sp<SkTypeface> typeface = SkTypeface_Make_Fontations(std::move(stream), args);
++#if BUILDFLAG(IS_MAC)
++  if (sk_sp<SkTypeface> coretext = typeface ? LdsCoreTextOnlyFace(*typeface) : nullptr) {
++    return coretext;  // Local Device Studio (mac-0100)
++  }
++#endif
++  return typeface;
+ #endif
+ }
+ 
+--- a/third_party/blink/renderer/platform/fonts/skia/sktypeface_factory.cc
++++ b/third_party/blink/renderer/platform/fonts/skia/sktypeface_factory.cc
+@@ -27,7 +27,13 @@
+   SkFontConfigInterface::FontIdentity font_identity;
+   font_identity.fID = config_id;
+   font_identity.fTTCIndex = ttc_index;
++#if BUILDFLAG(IS_MAC)
++  // Local Device Studio (mac-0100): the renderer's font manager (the font data service's), which makes
++  // a face whose outlines only CoreText reads CoreText's
++  return fci->makeTypeface(font_identity, skia::DefaultFontMgr());
++#else
+   return fci->makeTypeface(font_identity, SkFontMgr_New_Fontations_Empty());
++#endif
+ #else
+   NOTREACHED();
+ #endif

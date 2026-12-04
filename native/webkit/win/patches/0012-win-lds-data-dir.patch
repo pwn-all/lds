@@ -1,0 +1,32 @@
+Windows: lds data dir
+diff --git a/Source/WTF/wtf/win/FileSystemWin.cpp b/Source/WTF/wtf/win/FileSystemWin.cpp
+index 5c1332dbb..e6ce61699 100644
+--- a/Source/WTF/wtf/win/FileSystemWin.cpp
++++ b/Source/WTF/wtf/win/FileSystemWin.cpp
+@@ -102,6 +102,15 @@ CString fileSystemRepresentation(const String& path)
+ 
+ static String storageDirectory(DWORD pathIdentifier)
+ {
++    // LDS (native/webkit/win 0012): with LDS_WEBKIT_DATA_DIR (a directory) everything WebKit keeps in this user's
++    // profile (website data, the cookie jar, alternative services, search field history) is there instead: each run
++    // its own, as the GTK runner's own HOME. Unset or empty: stock.
++    if (auto* lds = _wgetenv(L"LDS_WEBKIT_DATA_DIR"); lds && *lds) {
++        String base(std::span<const char16_t>(ucharFrom(lds), wcslen(lds)));
++        String directory = pathByAppendingComponent(base, pathIdentifier == CSIDL_APPDATA ? "Roaming"_s : "Local"_s);
++        return makeAllDirectories(directory) ? directory : String();
++    }
++
+     Vector<char16_t> buffer(MAX_PATH);
+     if (FAILED(SHGetFolderPathW(nullptr, pathIdentifier | CSIDL_FLAG_CREATE, nullptr, 0, wcharFrom(buffer.mutableSpan().data()))))
+         return String();
+@@ -188,7 +197,9 @@ FileHandle openFile(const String& path, FileOpenMode mode, FileAccessPermission,
+     case FileOpenMode::Read:
+         desiredAccess = GENERIC_READ;
+         creationDisposition = OPEN_EXISTING;
+-        shareMode = FILE_SHARE_READ;
++        // LDS (native/webkit/win 0012): as a POSIX read, another process may write or delete the file meanwhile (the
++        // ring LDS writes while the engine maps it, 0063: FILE_SHARE_READ alone failed the open with a sharing violation)
++        shareMode = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+         break;
+     case FileOpenMode::Truncate:
+         desiredAccess = GENERIC_WRITE;

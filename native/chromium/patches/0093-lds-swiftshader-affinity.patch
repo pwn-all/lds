@@ -1,0 +1,45 @@
+LDS-Features: swiftshader_affinity
+--- a/third_party/swiftshader/third_party/marl/src/thread.cpp
++++ b/third_party/swiftshader/third_party/marl/src/thread.cpp
+@@ -104,6 +104,25 @@
+         }
+       }
+     }
++    // Local Device Studio (patch 0093): a process held to some CPUs (a job's
++    // JOB_OBJECT_LIMIT_AFFINITY, resource_limits.cpu_cores) keeps its workers
++    // on them: a thread whose group affinity has CPUs outside them is never
++    // created (ERROR_GEN_FAILURE), and the scheduler waits on it for ever. A
++    // process of several groups has no one mask: all of them, as before.
++    USHORT processGroup = 0;
++    USHORT processGroups = 1;
++    DWORD_PTR processMask = 0;
++    DWORD_PTR systemMask = 0;
++    if (GetProcessGroupAffinity(GetCurrentProcess(), &processGroups,
++                                &processGroup) &&
++        GetProcessAffinityMask(GetCurrentProcess(), &processMask,
++                               &systemMask) &&
++        processMask != 0) {
++      for (size_t groupIdx = 0; groupIdx < out.count; groupIdx++) {
++        out.groups[groupIdx].affinity &=
++            groupIdx == processGroup ? processMask : 0;
++      }
++    }
+     return out;
+   }();
+   return groups;
+@@ -159,8 +178,13 @@
+   cpu_set_t cpuset;
+   CPU_ZERO(&cpuset);
+   if (pthread_getaffinity_np(thread, sizeof(cpu_set_t), &cpuset) == 0) {
+-    int count = CPU_COUNT(&cpuset);
+-    for (int i = 0; i < count; i++) {
++    // Local Device Studio (patch 0093): the CPUs of the set, not the first
++    // CPU_COUNT of the machine's, which took the workers out of a process's
++    // affinity (resource_limits.cpu_cores) to CPUs 0..N-1
++    for (int i = 0; i < CPU_SETSIZE; i++) {
++      if (!CPU_ISSET(i, &cpuset)) {
++        continue;
++      }
+       Core core;
+       core.pthread.index = static_cast<uint16_t>(i);
+       affinity.cores.emplace_back(std::move(core));

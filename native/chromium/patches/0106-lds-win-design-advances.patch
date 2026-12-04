@@ -1,0 +1,81 @@
+LDS-Features: design_advances_win
+--- a/skia/ext/legacy_display_globals.cc
++++ b/skia/ext/legacy_display_globals.cc
+@@ -117,3 +117,12 @@
+       base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII("lds-font-platform");
+   return platform == "win" || platform == "mac";
+ }
++
++// Local Device Studio (patch 0106, third_party/skia/src/ports/SkLdsDesignAdvances.h): a Windows
++// identity's linear advances are DirectWrite's design advances scaled in float (--lds-font-platform)
++bool SkLdsDesignAdvances() {
++  if (!base::CommandLine::InitializedForCurrentProcess()) {
++    return false;
++  }
++  return base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII("lds-font-platform") == "win";
++}
+--- /dev/null
++++ b/third_party/skia/src/ports/SkLdsDesignAdvances.h
+@@ -0,0 +1,16 @@
++// Copyright 2026 Local Device Studio. Use of this source code is governed by a BSD-style license.
++//
++// Local Device Studio, patch 0106 (feature design_advances_win): with --lds-font-platform=win
++// (skia/ext/legacy_display_globals.cc) a linear advance is DirectWrite's, as Chrome on Windows
++// measures it (SkScalerContext_DW::getAdvance): the glyph's design advance in whole font units (a
++// variation's HVAR delta rounded to the nearest unit, as DirectWrite and skrifa both do) times the
++// size over the em, in float. Fontations scales by FreeType's 16.16 factor, which is
++// exact only for a power-of-two em: Sitka (2250 units), Ink Free and Sans Serif Collection (1000)
++// measured up to 0.001 px off Chrome on Windows over 14 probe characters at 32 px.
++
++#ifndef SkLdsDesignAdvances_DEFINED
++#define SkLdsDesignAdvances_DEFINED
++
++bool SkLdsDesignAdvances();
++
++#endif  // SkLdsDesignAdvances_DEFINED
+--- a/third_party/skia/src/ports/SkTypeface_fontations.cpp
++++ b/third_party/skia/src/ports/SkTypeface_fontations.cpp
+@@ -22,6 +22,7 @@
+ #include "src/core/SkScopeExit.h"
+ #include "src/ports/SkTypeface_fontations_priv.h"
+ #include "src/ports/SkLdsHintReliant.h"  // Local Device Studio (patch 0105)
++#include "src/ports/SkLdsDesignAdvances.h"  // Local Device Studio (patch 0106)
+ #include "src/ports/fontations/src/skpath_bridge.h"
+ 
+ #include <optional>
+@@ -376,6 +377,10 @@
+                 SkScalerContextRec::PreMatrixScale::kVertical, &fScale, &fRemainingMatrix);
+ 
+         fDoLinearMetrics = this->isLinearMetrics();
++        // Local Device Studio (patch 0106): a Windows identity's linear advances as DirectWrite's
++        fLdsDesignUpem = SkLdsDesignAdvances()
++                                 ? fontations_ffi::units_per_em_or_zero(fBridgeFontRef)
++                                 : 0;
+ 
+         // See below for the exception for SkFontHinting::kSlight.
+         bool forceAutoHinting = SkToBool(fRec.fFlags & kForceAutohinting_Flag);
+@@ -590,6 +595,16 @@
+         float x_advance = 0.0f;
+         x_advance = fontations_ffi::unhinted_advance_width_or_zero(
+                 fBridgeFontRef, fScale.y(), fBridgeNormalizedCoords, glyph.getGlyphID());
++        if (doLinearMetrics && fLdsDesignUpem > 0) {
++            // Local Device Studio (patch 0106): DirectWrite's size * design advance / em in float
++            // (SkScalerContext_DW::getAdvance); skrifa's advance at a size of one em is the design
++            // advance, its variation delta rounded to a whole unit, exactly
++            const float upem = fLdsDesignUpem;
++            x_advance = fScale.y() *
++                        fontations_ffi::unhinted_advance_width_or_zero(
++                                fBridgeFontRef, upem, fBridgeNormalizedCoords, glyph.getGlyphID()) /
++                        upem;
++        }
+         if (!doLinearMetrics) {
+             fontations_ffi::BridgeScalerMetrics scalerMetrics;
+             if (auto generatedPath = generatePathImpl(glyph.getGlyphID(),
+@@ -989,6 +1004,7 @@
+     const SkSpan<const SkColor> fPalette;
+     rust::Box<fontations_ffi::BridgeHintingInstance> fHintingInstance;
+     bool fDoLinearMetrics = false;
++    uint16_t fLdsDesignUpem = 0;  // Local Device Studio (patch 0106)
+     // Keeping the path extraction target buffers around significantly avoids
+     // allocation churn.
+     SkMutex fPathMutex;

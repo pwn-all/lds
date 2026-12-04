@@ -1,0 +1,590 @@
+LDS-Features: camera_photo
+--- a/chrome/browser/media/webrtc/chrome_camera_pan_tilt_zoom_permission_context_delegate.cc
++++ b/chrome/browser/media/webrtc/chrome_camera_pan_tilt_zoom_permission_context_delegate.cc
+@@ -8,6 +8,7 @@
+ #include "content/public/browser/browser_context.h"
+ #include "content/public/browser/render_frame_host.h"
+ #include "extensions/buildflags/buildflags.h"
++#include "third_party/blink/public/common/lds_api_platform.h"  // patch 0096
+ #include "url/origin.h"
+ 
+ #if BUILDFLAG(IS_ANDROID)
+@@ -36,6 +37,12 @@
+     GetPermissionStatusInternal(const GURL& requesting_origin,
+                                 const GURL& embedding_origin,
+                                 ContentSetting* content_setting_result) {
++  // Local Device Studio (patch 0096): a profile presenting Android grants it as Chrome on Android
++  // does (zoom in a camera track's capabilities); an LDS file camera has no pan or tilt either.
++  if (blink::lds::ApiPlatformIsAndroid()) {
++    *content_setting_result = CONTENT_SETTING_ALLOW;
++    return true;
++  }
+ #if BUILDFLAG(IS_ANDROID)
+   // The PTZ permission is automatically granted on Android. It is safe to do so
+   // because pan and tilt are not supported on Android.
+--- a/content/app/lds_switches_c.inc
++++ b/content/app/lds_switches_c.inc
+@@ -263,8 +263,8 @@
+      .problem = [](std::string_view v) -> const char* {
+        return media::LdsParseFileCameras(v)
+                   ? nullptr
+-                  : "not empty or base64 JSON [{file (.mjpeg, .y4m, .ring), name, model?, facing?}, ...] "
+-                    "of 0..16 cameras";
++                  : "not empty or base64 JSON [{file (.mjpeg, .y4m, .ring), name, model?, facing?, "
++                    "formats?, photo?}, ...] of 0..16 cameras";
+      }, .in_file = true},
+     // patch 0066 (audio_devices): the profile's microphones as WAV files and its speakers, by the
+     // device's labels, base64 JSON (media/audio/lds_audio_devices.h)
+--- a/lds/file_cameras_unittest.cc
++++ b/lds/file_cameras_unittest.cc
+@@ -131,5 +131,52 @@
+   EXPECT_FALSE(LdsVideoRing().Open(path));
+ }
+ 
++// Patch 0096: the Pixel 9a's back camera as its capture read it
++TEST(LdsFileCamerasTest, TheDevicesPhotoState) {
++  const auto back = LdsParseFileCameras(B64(
++      R"([{"file": "/c.mjpeg", "name": "camera 0, facing back", "facing": "environment", "photo": {)"
++      R"("capabilities": {"colorTemperature": {"max": 7000, "min": 2850, "step": 50},)"
++      R"( "exposureMode": ["continuous", "manual"], "focusDistance": {"max": 3.77, "min": 0.05,)"
++      R"( "step": 0.01}, "focusMode": ["manual", "single-shot", "continuous"], "iso": {"max": 7276,)"
++      R"( "min": 29, "step": 1}, "torch": true, "whiteBalanceMode": ["continuous", "manual"],)"
++      R"( "zoom": {"max": 8, "min": 1, "step": 0.1}},)"
++      R"( "settings": {"colorTemperature": 0, "exposureMode": "continuous", "focusMode": "continuous",)"
++      R"( "iso": 100, "torch": false, "whiteBalanceMode": "continuous", "zoom": 1},)"
++      R"( "photo": {"redEyeReduction": "controllable", "imageHeight": {"min": 1080, "max": 3000,)"
++      R"( "step": 1}, "imageWidth": {"min": 1920, "max": 4000, "step": 1},)"
++      R"( "fillLightMode": ["off", "auto", "flash"]}}}])"));
++  ASSERT_TRUE(back);
++  const std::optional<LdsFileCamera::Photo>& p = back->at(0).photo;
++  ASSERT_TRUE(p);
++  EXPECT_EQ(p->focus.supported, (std::vector<std::string>{"manual", "single-shot", "continuous"}));
++  EXPECT_EQ(p->focus.current, "continuous");
++  ASSERT_TRUE(p->iso);
++  EXPECT_EQ((std::tuple{p->iso->min, p->iso->max, p->iso->step, p->iso->current}),
++            (std::tuple{29.0, 7276.0, 1.0, 100.0}));
++  EXPECT_EQ(p->zoom->current, 1);
++  EXPECT_FALSE(p->exposure_time);
++  EXPECT_TRUE(p->supports_torch);
++  EXPECT_FALSE(p->torch);
++  EXPECT_EQ(p->red_eye_reduction, "controllable");
++  EXPECT_EQ((std::pair{p->image_width->min, p->image_height->max}), (std::pair{1920.0, 3000.0}));
++  EXPECT_EQ(p->fill_light_mode, (std::vector<std::string>{"off", "auto", "flash"}));
++  // a MacBook's: nothing but its red eye reduction, its photo the track's size
++  const auto mac = LdsParseFileCameras(B64(
++      R"([{"file": "/c.mjpeg", "name": "c", "photo": {"photo": {"redEyeReduction": "never"}}}])"));
++  ASSERT_TRUE(mac);
++  EXPECT_FALSE(mac->at(0).photo->image_width);
++  EXPECT_FALSE(LdsParseFileCameras(B64(R"([{"file": "/c.mjpeg", "name": "c"}])"))->at(0).photo);
++  for (std::string_view photo : std::initializer_list<std::string_view>{
++           R"({"extra": {}})", R"({"capabilities": {"iso": {"min": 2, "max": 1}}})",
++           R"({"capabilities": {"iso": {"min": 1}}})", R"({"capabilities": {"pan": {"min": 1, "max": 2}}})",
++           R"({"capabilities": {"focusMode": ["auto"]}})", R"({"settings": {"iso": 100}})",
++           R"({"capabilities": {"torch": 1}})", R"({"photo": {"redEyeReduction": "sometimes"}})",
++           R"({"photo": {"fillLightMode": ["torch"]}})", R"({"settings": {"exposureMode": 1}})"}) {
++    EXPECT_FALSE(LdsParseFileCameras(B64(
++        R"([{"file": "/c.mjpeg", "name": "c", "photo": )" + std::string(photo) + "}]")))
++        << photo;
++  }
++}
++
+ }  // namespace
+ }  // namespace media
+--- a/media/capture/video/create_video_capture_device_factory.cc
++++ b/media/capture/video/create_video_capture_device_factory.cc
+@@ -82,7 +82,7 @@
+       const LdsFileCamera& cam = cameras_[i];
+       if (DeviceId(i) == descriptor.device_id) {
+         return VideoCaptureErrorOrDevice(std::make_unique<FileVideoCaptureDevice>(
+-            base::FilePath::FromUTF8Unsafe(cam.file), Formats(cam)));
++            base::FilePath::FromUTF8Unsafe(cam.file), Formats(cam), cam.photo));
+       }
+     }
+     return VideoCaptureErrorOrDevice(
+@@ -104,6 +104,10 @@
+           cam.facing == LdsFileCamera::Facing::kUser          ? MEDIA_VIDEO_FACING_USER
+           : cam.facing == LdsFileCamera::Facing::kEnvironment ? MEDIA_VIDEO_FACING_ENVIRONMENT
+                                                               : MEDIA_VIDEO_FACING_NONE;
++      // Patch 0096: the device camera's zoom, as a phone's descriptor lists it (Blink exposes a
++      // camera's zoom only when its descriptor has it); never pan or tilt, which no such camera has
++      VideoCaptureControlSupport control;
++      control.zoom = cam.photo && cam.photo->zoom && cam.photo->zoom->max > cam.photo->zoom->min;
+       out.emplace_back(VideoCaptureDeviceDescriptor(
+           cam.name, DeviceId(i), cam.model,
+ #if BUILDFLAG(IS_WIN)
+@@ -115,7 +119,7 @@
+ #else
+           VideoCaptureApi::UNKNOWN,
+ #endif
+-          VideoCaptureControlSupport(),  // no pan, tilt or zoom: a laptop's or phone's camera
++          control,
+           VideoCaptureTransportType::OTHER_TRANSPORT, facing));
+       if (cam.formats.empty()) {
+         out.back().supported_formats.push_back(format);
+--- a/media/capture/video/file_video_capture_device.cc
++++ b/media/capture/video/file_video_capture_device.cc
+@@ -12,6 +12,7 @@
+ #include <memory>
+ #include <optional>
+ #include <string_view>
++#include <tuple>
+ #include <utility>
+ 
+ #include "base/compiler_specific.h"
+@@ -530,10 +531,13 @@
+ 
+ FileVideoCaptureDevice::FileVideoCaptureDevice(
+     const base::FilePath& file_path,
+-    std::vector<VideoCaptureFormat> formats)
++    std::vector<VideoCaptureFormat> formats,
++    std::optional<LdsFileCamera::Photo> photo)
+     : capture_thread_("CaptureThread"),
+       file_path_(file_path),
+-      lds_formats_(std::move(formats)) {}
++      lds_formats_(std::move(formats)),
++      lds_camera_(true),
++      lds_photo_(std::move(photo)) {}
+ 
+ FileVideoCaptureDevice::~FileVideoCaptureDevice() {
+   DCHECK(thread_checker_.CalledOnValidThread());
+@@ -584,6 +588,14 @@
+   int width = capture_format_.frame_size.width();
+   photo_capabilities->width = mojom::Range::New(width, width, width, 0);
+ 
++  if (lds_camera_) {  // LDS (patch 0096): the device camera's state, not the file's pan, tilt, zoom
++    if (lds_photo_) {
++      LdsFillPhotoState(*lds_photo_, *photo_capabilities);
++    }
++    std::move(callback).Run(std::move(photo_capabilities));
++    return;
++  }
++
+   if (zoom_max_levels_ > 0) {
+     photo_capabilities->pan = mojom::Range::New();
+     photo_capabilities->pan->current = pan_;
+@@ -623,6 +635,11 @@
+     SetPhotoOptionsCallback callback) {
+   DCHECK(capture_thread_.task_runner()->BelongsToCurrentThread());
+ 
++  if (lds_camera_) {  // LDS (patch 0096): within the device camera's state, which keeps the values
++    std::move(callback).Run(LdsSetPhotoOptions(*settings));
++    return;
++  }
++
+   if (settings->has_height &&
+       settings->height != capture_format_.frame_size.height()) {
+     return;
+@@ -663,6 +680,146 @@
+   std::move(callback).Run(true);
+ }
+ 
++namespace {
++
++// LDS (patch 0096): the Web names of --lds-file-cameras "photo" as ImageCapture's types
++mojom::MeteringMode LdsMetering(const std::string& mode) {
++  return mode == "manual"        ? mojom::MeteringMode::MANUAL
++         : mode == "single-shot" ? mojom::MeteringMode::SINGLE_SHOT
++         : mode == "continuous"  ? mojom::MeteringMode::CONTINUOUS
++                                 : mojom::MeteringMode::NONE;
++}
++
++mojom::FillLightMode LdsFillLight(const std::string& mode) {
++  return mode == "auto"    ? mojom::FillLightMode::AUTO
++         : mode == "flash" ? mojom::FillLightMode::FLASH
++                           : mojom::FillLightMode::OFF;
++}
++
++mojom::RangePtr LdsRange(const std::optional<LdsFileCamera::Photo::Range>& r) {
++  return r ? mojom::Range::New(r->max, r->min, r->current, r->step) : mojom::Range::New();
++}
++
++}  // namespace
++
++// static
++void FileVideoCaptureDevice::LdsFillPhotoState(const LdsFileCamera::Photo& p,
++                                               mojom::PhotoState& state) {
++  const std::pair<const LdsFileCamera::Photo::Modes*, std::vector<mojom::MeteringMode>*>
++      modes[] = {{&p.white_balance, &state.supported_white_balance_modes},
++                 {&p.exposure, &state.supported_exposure_modes},
++                 {&p.focus, &state.supported_focus_modes}};
++  for (const auto& [from, to] : modes) {
++    for (const std::string& m : from->supported) {
++      to->push_back(LdsMetering(m));
++    }
++  }
++  state.current_white_balance_mode = LdsMetering(p.white_balance.current);
++  state.current_exposure_mode = LdsMetering(p.exposure.current);
++  state.current_focus_mode = LdsMetering(p.focus.current);
++  state.exposure_compensation = LdsRange(p.exposure_compensation);
++  state.exposure_time = LdsRange(p.exposure_time);
++  state.color_temperature = LdsRange(p.color_temperature);
++  state.iso = LdsRange(p.iso);
++  state.brightness = LdsRange(p.brightness);
++  state.contrast = LdsRange(p.contrast);
++  state.saturation = LdsRange(p.saturation);
++  state.sharpness = LdsRange(p.sharpness);
++  state.focus_distance = LdsRange(p.focus_distance);
++  state.zoom = LdsRange(p.zoom);
++  state.supports_torch = p.supports_torch;
++  state.torch = p.torch;
++  state.red_eye_reduction = p.red_eye_reduction == "always" ? mojom::RedEyeReduction::ALWAYS
++                            : p.red_eye_reduction == "controllable"
++                                ? mojom::RedEyeReduction::CONTROLLABLE
++                                : mojom::RedEyeReduction::NEVER;
++  // a photo's size: the device's range around the track's current size, as Chrome on Android
++  // reports it; without one the track's size alone (Chrome on macOS and Windows)
++  if (p.image_width && p.image_height) {
++    state.width = mojom::Range::New(p.image_width->max, p.image_width->min,
++                                    state.width->current, p.image_width->step);
++    state.height = mojom::Range::New(p.image_height->max, p.image_height->min,
++                                     state.height->current, p.image_height->step);
++  }
++  for (const std::string& m : p.fill_light_mode) {
++    state.fill_light_mode.push_back(LdsFillLight(m));
++  }
++}
++
++bool FileVideoCaptureDevice::LdsSetPhotoOptions(const mojom::PhotoSettings& s) {
++  if (s.has_pan || s.has_tilt || !s.points_of_interest.empty() || s.has_background_blur_mode ||
++      s.has_face_framing_mode || s.eye_gaze_correction_mode.has_value() ||
++      s.background_segmentation_mask_state.has_value()) {
++    return false;  // a laptop's or a phone's camera has none of them
++  }
++  LdsFileCamera::Photo p = lds_photo_.value_or(LdsFileCamera::Photo());
++  const std::tuple<bool, double, std::optional<LdsFileCamera::Photo::Range>*> values[] = {
++      {s.has_exposure_compensation, s.exposure_compensation, &p.exposure_compensation},
++      {s.has_exposure_time, s.exposure_time, &p.exposure_time},
++      {s.has_color_temperature, s.color_temperature, &p.color_temperature},
++      {s.has_iso, s.iso, &p.iso},
++      {s.has_brightness, s.brightness, &p.brightness},
++      {s.has_contrast, s.contrast, &p.contrast},
++      {s.has_saturation, s.saturation, &p.saturation},
++      {s.has_sharpness, s.sharpness, &p.sharpness},
++      {s.has_focus_distance, s.focus_distance, &p.focus_distance},
++      {s.has_zoom, s.zoom, &p.zoom}};
++  for (const auto& [has, value, range] : values) {
++    if (!has) {
++      continue;
++    }
++    if (!range->has_value() || (*range)->max == (*range)->min || value < (*range)->min ||
++        value > (*range)->max) {
++      return false;
++    }
++    (*range)->current = value;
++  }
++  const std::tuple<bool, mojom::MeteringMode, LdsFileCamera::Photo::Modes*> modes[] = {
++      {s.has_white_balance_mode, s.white_balance_mode, &p.white_balance},
++      {s.has_exposure_mode, s.exposure_mode, &p.exposure},
++      {s.has_focus_mode, s.focus_mode, &p.focus}};
++  for (const auto& [has, mode, to] : modes) {
++    if (!has) {
++      continue;
++    }
++    const auto it = std::ranges::find_if(
++        to->supported, [&](const std::string& m) { return LdsMetering(m) == mode; });
++    if (it == to->supported.end()) {
++      return false;
++    }
++    to->current = *it;
++  }
++  if (s.has_torch && s.torch && !p.supports_torch) {
++    return false;
++  }
++  if (s.has_torch) {
++    p.torch = s.torch;
++  }
++  if (s.has_red_eye_reduction && p.red_eye_reduction != "controllable" &&
++      s.red_eye_reduction != (p.red_eye_reduction == "always")) {
++    return false;
++  }
++  if (s.has_fill_light_mode &&
++      !std::ranges::any_of(p.fill_light_mode, [&](const std::string& m) {
++        return LdsFillLight(m) == s.fill_light_mode;
++      })) {
++    return false;
++  }
++  // a photo's size within the device's range (the photo is the track's frame), else the track's
++  auto size_ok = [](bool has, double value,
++                    const std::optional<LdsFileCamera::Photo::Range>& range, int track) {
++    return !has || (range ? value >= range->min && value <= range->max : value == track);
++  };
++  if (!size_ok(s.has_width, s.width, p.image_width, capture_format_.frame_size.width()) ||
++      !size_ok(s.has_height, s.height, p.image_height, capture_format_.frame_size.height())) {
++    return false;
++  }
++  if (lds_photo_) {
++    lds_photo_ = std::move(p);
++  }
++  return true;
++}
++
+ void FileVideoCaptureDevice::TakePhoto(TakePhotoCallback callback) {
+   DCHECK(thread_checker_.CalledOnValidThread());
+   base::AutoLock lock(lock_);
+--- a/media/capture/video/file_video_capture_device.h
++++ b/media/capture/video/file_video_capture_device.h
+@@ -8,6 +8,7 @@
+ #include <stdint.h>
+ 
+ #include <memory>
++#include <optional>
+ #include <vector>
+ 
+ #include "base/containers/queue.h"
+@@ -16,6 +17,7 @@
+ #include "base/threading/thread.h"
+ #include "base/threading/thread_checker.h"
+ #include "base/time/time.h"
++#include "media/capture/video/lds_file_cameras.h"  // patch 0096
+ #include "media/capture/video/video_capture_device.h"
+ 
+ namespace media {
+@@ -48,8 +50,11 @@
+   // LDS (patch 0067, --lds-file-cameras "formats"): the device offers |formats| (a captured camera's modes)
+   // and gives each started one its size and rate: the file's frames centre-cropped to its aspect and
+   // scaled (as CropPTZRegion scales), at its frame rate. Empty: the file's own format, as above.
++  // LDS (patch 0096, "photo"): an LDS camera's ImageCapture state is |photo|, the device camera's,
++  // and never the file's pan, tilt and zoom; nullopt: none, its photo size the track's.
+   FileVideoCaptureDevice(const base::FilePath& file_path,
+-                         std::vector<VideoCaptureFormat> formats);
++                         std::vector<VideoCaptureFormat> formats,
++                         std::optional<LdsFileCamera::Photo> photo = std::nullopt);
+ 
+   FileVideoCaptureDevice(const FileVideoCaptureDevice&) = delete;
+   FileVideoCaptureDevice& operator=(const FileVideoCaptureDevice&) = delete;
+@@ -93,6 +98,10 @@
+   // StopAndDeAllocate() are called in the correct thread that owns the object.
+   base::ThreadChecker thread_checker_;
+ 
++  // LDS (patch 0096): an LDS camera's ImageCapture state, and a page's settings within it.
++  static void LdsFillPhotoState(const LdsFileCamera::Photo& photo, mojom::PhotoState& state);
++  bool LdsSetPhotoOptions(const mojom::PhotoSettings& settings);
++
+   // |capture_thread_| is used for internal operations via posting tasks to it.
+   // It is active between OnAllocateAndStart() and OnStopAndDeAllocate().
+   base::Thread capture_thread_;
+@@ -105,6 +114,10 @@
+   // (capture_format_ then has the started format's size and rate); empty: the file's format.
+   const std::vector<VideoCaptureFormat> lds_formats_;
+   gfx::Size lds_file_size_;
++  // LDS (patch 0096): a camera of --lds-file-cameras, and its device camera's ImageCapture state
++  // (current values as the page set them)
++  const bool lds_camera_ = false;
++  std::optional<LdsFileCamera::Photo> lds_photo_;
+ 
+   // The max zoom-able integer level that can be zoomed-in with respect to
+   // aspect ratio of original file.
+--- a/media/capture/video/lds_file_cameras.h
++++ b/media/capture/video/lds_file_cameras.h
+@@ -14,16 +14,29 @@
+ // the microphones stay the platform's (unlike --use-fake-device-for-media-stream).
+ // Patch 0069 (feature camera_live): a "file" ending in .ring is a live camera, the ring of JPEG
+ // frames LDS writes as a stream (OBS, a phone, an IP camera) arrives (LdsVideoRing below).
++// Patch 0096 (feature camera_photo): "photo": the device camera's ImageCapture state, by the Web
++// names its capture read: {"capabilities": {whiteBalanceMode, exposureMode, focusMode: [modes];
++// exposureCompensation, exposureTime, colorTemperature, iso, brightness, contrast, saturation,
++// sharpness, focusDistance, zoom: {min, max, step}; torch: bool}, "settings": {the same keys: the
++// current mode, value or torch}, "photo": {redEyeReduction, imageWidth, imageHeight: {min, max,
++// step}, fillLightMode: [modes]}} (every key optional). The track's getCapabilities() and
++// getSettings() and ImageCapture's getPhotoCapabilities() and getPhotoSettings() show them (zoom
++// with the pan-tilt-zoom permission, which Chrome on Android grants with the camera's); the
++// picture stays the file's. Without "photo" a file camera has none of them, and its photo size is
++// the track's (as Chrome on macOS and Windows reports a laptop camera's).
+ 
+ #ifndef MEDIA_CAPTURE_VIDEO_LDS_FILE_CAMERAS_H_
+ #define MEDIA_CAPTURE_VIDEO_LDS_FILE_CAMERAS_H_
+ 
++#include <algorithm>
+ #include <atomic>
++#include <cmath>
+ #include <cstdint>
+ #include <memory>
+ #include <optional>
+ #include <string>
+ #include <string_view>
++#include <utility>
+ #include <vector>
+ 
+ #include "base/base64.h"
+@@ -49,8 +62,161 @@
+   std::string model;
+   Facing facing = Facing::kNone;
+   std::vector<Format> formats;  // patch 0067; empty: the file's own format
++  // Patch 0096: the device camera's ImageCapture state ("photo"); absent: none
++  struct Photo {
++    struct Range {
++      double min = 0;
++      double max = 0;
++      double step = 0;
++      double current = 0;
++    };
++    struct Modes {
++      std::vector<std::string> supported;  // none, manual, single-shot, continuous
++      std::string current;
++    };
++    Modes white_balance, exposure, focus;
++    std::optional<Range> exposure_compensation, exposure_time, color_temperature, iso, brightness,
++        contrast, saturation, sharpness, focus_distance, zoom;
++    bool supports_torch = false;
++    bool torch = false;
++    std::string red_eye_reduction = "never";  // never, always, controllable
++    std::optional<Range> image_width, image_height;  // current: the track's; absent: its size
++    std::vector<std::string> fill_light_mode;         // off, auto, flash
++  };
++  std::optional<Photo> photo;
+ };
+ 
++// Patch 0096: "photo" of a camera of --lds-file-cameras, or nullopt when it is malformed.
++inline std::optional<LdsFileCamera::Photo> LdsParseCameraPhoto(const base::DictValue& d) {
++  using Photo = LdsFileCamera::Photo;
++  const base::DictValue* caps = d.FindDict("capabilities");
++  const base::DictValue* settings = d.FindDict("settings");
++  const base::DictValue* image = d.FindDict("photo");
++  const base::DictValue empty;
++  if (d.size() != size_t{!!caps} + !!settings + !!image) {
++    return std::nullopt;
++  }
++  caps = caps ? caps : &empty;
++  settings = settings ? settings : &empty;
++  image = image ? image : &empty;
++  auto finite = [](const base::Value* v) {
++    return v && (v->is_int() || v->is_double()) && std::isfinite(v->GetDouble());
++  };
++  auto range = [&](const base::DictValue* from, std::string_view key,
++                   std::optional<Photo::Range>* out, size_t* seen) {
++    const base::Value* v = from->Find(key);
++    if (!v) {
++      return true;
++    }
++    ++*seen;
++    const base::DictValue* r = v->GetIfDict();
++    const base::Value* min = r ? r->Find("min") : nullptr;
++    const base::Value* max = r ? r->Find("max") : nullptr;
++    const base::Value* step = r ? r->Find("step") : nullptr;
++    if (!finite(min) || !finite(max) || (step && !finite(step)) ||
++        r->size() != 2u + !!step || min->GetDouble() > max->GetDouble() ||
++        (step && step->GetDouble() < 0)) {
++      return false;
++    }
++    *out = Photo::Range{min->GetDouble(), max->GetDouble(), step ? step->GetDouble() : 0,
++                        min->GetDouble()};
++    return true;
++  };
++  static constexpr std::string_view kMetering[] = {"none", "manual", "single-shot", "continuous"};
++  static constexpr std::string_view kRedEye[] = {"never", "always", "controllable"};
++  static constexpr std::string_view kFillLight[] = {"off", "auto", "flash"};
++  auto one_of = [](const std::string& s, const auto& names) {
++    return std::ranges::find(names, s) != std::ranges::end(names);
++  };
++  auto modes = [&](const base::DictValue* from, std::string_view key, const auto& names,
++                   std::vector<std::string>* out, size_t* seen) {
++    const base::Value* v = from->Find(key);
++    if (!v) {
++      return true;
++    }
++    ++*seen;
++    const base::ListValue* list = v->GetIfList();
++    if (!list || list->size() > 4) {
++      return false;
++    }
++    for (const base::Value& m : *list) {
++      if (!m.is_string() || !one_of(m.GetString(), names)) {
++        return false;
++      }
++      out->push_back(m.GetString());
++    }
++    return true;
++  };
++  Photo p;
++  size_t in_caps = 0, in_settings = 0, in_image = 0;
++  const std::pair<std::string_view, Photo::Modes*> metering[] = {
++      {"whiteBalanceMode", &p.white_balance}, {"exposureMode", &p.exposure},
++      {"focusMode", &p.focus}};
++  for (const auto& [key, m] : metering) {
++    if (!modes(caps, key, kMetering, &m->supported, &in_caps)) {
++      return std::nullopt;
++    }
++    if (const base::Value* cur = settings->Find(key); cur) {
++      ++in_settings;
++      if (!cur->is_string() || !one_of(cur->GetString(), kMetering)) {
++        return std::nullopt;
++      }
++      m->current = cur->GetString();
++    }
++  }
++  const std::pair<std::string_view, std::optional<Photo::Range>*> ranges[] = {
++      {"exposureCompensation", &p.exposure_compensation},
++      {"exposureTime", &p.exposure_time},
++      {"colorTemperature", &p.color_temperature},
++      {"iso", &p.iso},
++      {"brightness", &p.brightness},
++      {"contrast", &p.contrast},
++      {"saturation", &p.saturation},
++      {"sharpness", &p.sharpness},
++      {"focusDistance", &p.focus_distance},
++      {"zoom", &p.zoom}};
++  for (const auto& [key, r] : ranges) {
++    if (!range(caps, key, r, &in_caps)) {
++      return std::nullopt;
++    }
++    if (const base::Value* cur = settings->Find(key); cur) {
++      ++in_settings;
++      if (!finite(cur) || !r->has_value()) {
++        return std::nullopt;
++      }
++      (*r)->current = cur->GetDouble();
++    }
++  }
++  if (const base::Value* torch = caps->Find("torch"); torch) {
++    ++in_caps;
++    if (!torch->is_bool()) {
++      return std::nullopt;
++    }
++    p.supports_torch = torch->GetBool();
++  }
++  if (const base::Value* torch = settings->Find("torch"); torch) {
++    ++in_settings;
++    if (!torch->is_bool()) {
++      return std::nullopt;
++    }
++    p.torch = torch->GetBool();
++  }
++  if (const std::string* red_eye = image->FindString("redEyeReduction"); red_eye) {
++    ++in_image;
++    if (!one_of(*red_eye, kRedEye)) {
++      return std::nullopt;
++    }
++    p.red_eye_reduction = *red_eye;
++  }
++  if (!range(image, "imageWidth", &p.image_width, &in_image) ||
++      !range(image, "imageHeight", &p.image_height, &in_image) ||
++      !modes(image, "fillLightMode", kFillLight, &p.fill_light_mode, &in_image) ||
++      in_caps != caps->size() || in_settings != settings->size() || in_image != image->size()) {
++    return std::nullopt;
++  }
++  return p;
++}
++
+ // The cameras of --lds-file-cameras, or nullopt when the value is malformed.
+ inline std::optional<std::vector<LdsFileCamera>> LdsParseFileCameras(std::string_view v) {
+   std::vector<LdsFileCamera> out;
+@@ -72,7 +238,8 @@
+     const std::string* model = d ? d->FindString("model") : nullptr;
+     const std::string* facing = d ? d->FindString("facing") : nullptr;
+     const base::ListValue* formats = d ? d->FindList("formats") : nullptr;
+-    if (!file || !name || d->size() != 2u + !!model + !!facing + !!formats) {
++    const base::DictValue* photo = d ? d->FindDict("photo") : nullptr;  // patch 0096
++    if (!file || !name || d->size() != 2u + !!model + !!facing + !!formats + !!photo) {
+       return std::nullopt;
+     }
+     const std::string lower = base::ToLowerASCII(*file);
+@@ -108,6 +275,9 @@
+       }
+       cam.formats.push_back({w, h, static_cast<float>(fps)});
+     }
++    if (photo && !(cam.photo = LdsParseCameraPhoto(*photo))) {
++      return std::nullopt;
++    }
+     out.push_back(std::move(cam));
+   }
+   return out;

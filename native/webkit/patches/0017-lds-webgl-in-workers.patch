@@ -1,0 +1,198 @@
+Subject: [PATCH] LDS: webgl in workers
+
+--- a/Source/WebCore/html/HTMLCanvasElement.cpp
++++ b/Source/WebCore/html/HTMLCanvasElement.cpp
+@@ -668,10 +668,12 @@
+ }
+ 
+ // Local Device Studio (LDSNoise.h): the pixel rule of an export. A transferControlToOffscreen()
+-// placeholder gets the 2D rule: WebKitGTK offers WebGL to an OffscreenCanvas only with
+-// AllowWebGLInWorkers, which is off.
++// placeholder gets the rule of the context its OffscreenCanvas drew the frame with (WebGL needs the
++// AllowWebGLInWorkers preference).
+ static LDSNoiseRule ldsNoiseRule(CanvasRenderingContext* context)
+ {
++    if (auto* placeholder = dynamicDowncast<PlaceholderRenderingContext>(context))
++        return placeholder->ldsWebGL() ? LDSNoiseRule::WebGL : LDSNoiseRule::Canvas2D;
+     return context && context->isWebGL() ? LDSNoiseRule::WebGL : LDSNoiseRule::Canvas2D;
+ }
+ 
+--- a/Source/WebCore/html/OffscreenCanvas.cpp
++++ b/Source/WebCore/html/OffscreenCanvas.cpp
+@@ -412,7 +412,7 @@
+     RefPtr imageBuffer = m_context->surfaceBufferToImageBuffer(CanvasRenderingContext::SurfaceBuffer::DisplayBuffer);
+     if (!imageBuffer)
+         return;
+-    protect(m_placeholderSource)->setPlaceholderBuffer(*imageBuffer, m_context->canvasBase().originClean(), m_context->isOpaque());
++    protect(m_placeholderSource)->setPlaceholderBuffer(*imageBuffer, m_context->canvasBase().originClean(), m_context->isOpaque(), m_context->isWebGL());
+ }
+ 
+ void OffscreenCanvas::scheduleCommitToPlaceholderCanvas()
+--- a/Source/WebCore/html/canvas/PlaceholderRenderingContext.cpp
++++ b/Source/WebCore/html/canvas/PlaceholderRenderingContext.cpp
+@@ -49,7 +49,7 @@
+ {
+ }
+ 
+-void PlaceholderRenderingContextSource::setPlaceholderBuffer(ImageBuffer& imageBuffer, bool originClean, bool opaque)
++void PlaceholderRenderingContextSource::setPlaceholderBuffer(ImageBuffer& imageBuffer, bool originClean, bool opaque, bool webGL)
+ {
+     auto bufferVersion = ++m_bufferVersion;
+     {
+@@ -66,7 +66,7 @@
+     std::unique_ptr serializedClone = ImageBuffer::sinkIntoSerializedImageBuffer(WTF::move(clone));
+     if (!serializedClone)
+         return;
+-    callOnMainThread([weakPlaceholder = m_placeholder, buffer = WTF::move(serializedClone), bufferVersion, originClean, opaque] () mutable {
++    callOnMainThread([weakPlaceholder = m_placeholder, buffer = WTF::move(serializedClone), bufferVersion, originClean, opaque, webGL] () mutable {
+         assertIsMainThread();
+         RefPtr placeholder = weakPlaceholder.get();
+         if (!placeholder)
+@@ -86,7 +86,7 @@
+             }
+         }
+ 
+-        placeholder->setPlaceholderBuffer(imageBuffer.releaseNonNull(), originClean, opaque);
++        placeholder->setPlaceholderBuffer(imageBuffer.releaseNonNull(), originClean, opaque, webGL);
+         source->m_placeholderBufferVersion = bufferVersion;
+     });
+ }
+@@ -131,9 +131,10 @@
+     m_source->setContentsToLayer(layer, m_buffer.get(), m_opaque);
+ }
+ 
+-void PlaceholderRenderingContext::setPlaceholderBuffer(Ref<ImageBuffer>&& newBuffer, bool originClean, bool opaque)
++void PlaceholderRenderingContext::setPlaceholderBuffer(Ref<ImageBuffer>&& newBuffer, bool originClean, bool opaque, bool webGL)
+ {
+     m_opaque = opaque;
++    m_webGL = webGL;
+     IntSize newSize = newBuffer->truncatedLogicalSize();
+     updateMemoryCost(newBuffer->memoryCost());
+     m_buffer = WTF::move(newBuffer);
+--- a/Source/WebCore/html/canvas/PlaceholderRenderingContext.h
++++ b/Source/WebCore/html/canvas/PlaceholderRenderingContext.h
+@@ -45,7 +45,7 @@
+     virtual ~PlaceholderRenderingContextSource() = default;
+ 
+     // Called by the offscreen context to submit the frame.
+-    void setPlaceholderBuffer(ImageBuffer&, bool originClean, bool opaque);
++    void setPlaceholderBuffer(ImageBuffer&, bool originClean, bool opaque, bool webGL);
+ 
+     // Called by the placeholder context to attach to compositor layer.
+     void setContentsToLayer(GraphicsLayer&, ImageBuffer*, bool opaque);
+@@ -68,7 +68,9 @@
+ 
+     HTMLCanvasElement& NODELETE canvas() const;
+     IntSize NODELETE size() const;
+-    void setPlaceholderBuffer(Ref<ImageBuffer>&&, bool originClean, bool opaque);
++    void setPlaceholderBuffer(Ref<ImageBuffer>&&, bool originClean, bool opaque, bool webGL);
++    // Local Device Studio: the last frame came from a WebGL context (the noise rule of its exports).
++    bool ldsWebGL() const { return m_webGL; }
+ 
+     PlaceholderRenderingContextSource& source() const { return m_source; }
+ 
+@@ -85,6 +87,7 @@
+     const Ref<PlaceholderRenderingContextSource> m_source;
+     RefPtr<ImageBuffer> m_buffer;
+     bool m_opaque { false };
++    bool m_webGL { false };
+ };
+ 
+ }
+--- a/Source/WebCore/platform/graphics/texmap/GraphicsContextGLTextureMapperANGLE.cpp
++++ b/Source/WebCore/platform/graphics/texmap/GraphicsContextGLTextureMapperANGLE.cpp
+@@ -35,8 +35,11 @@
+ #include "Logging.h"
+ #include "PixelBuffer.h"
+ #include "PlatformDisplay.h"
++#include <cstdlib>
++#include <wtf/MainThread.h>
+ #include <wtf/StdLibExtras.h>
+ #include <wtf/TZoneMallocInlines.h>
++#include <wtf/Threading.h>
+ 
+ #if ENABLE(MEDIA_STREAM) || ENABLE(WEB_CODECS)
+ #include "VideoFrame.h"
+@@ -229,9 +232,24 @@
+ }
+ #endif
+ 
++// Local Device Studio: with LDS_WEBGL_IN_WORKERS set (and the AllowWebGLInWorkers preference on), a WebGL
++// context made off the main thread (an OffscreenCanvas in a worker) gets an ANGLE virtualization group of
++// its own thread and no sharing context. Every context of group 0 runs on one native EGL context, which
++// stays current on the thread that used it last, and EGL makes a context current on one thread only: stock
++// WebKitGTK gave WebGL to whichever thread came first and null to the other. A worker's canvas reaches its
++// placeholder as image buffers, so it shares nothing with the compositor.
++static bool ldsOwnThreadGroup()
++{
++    if (isMainThread())
++        return false;
++    const char* value = getenv("LDS_WEBGL_IN_WORKERS");
++    return value && *value;
++}
++
+ bool GraphicsContextGLTextureMapperANGLE::platformInitializeContext()
+ {
+     m_isForWebGL2 = contextAttributes().isWebGL2;
++    const bool ldsOwnGroup = ldsOwnThreadGroup();
+ 
+     auto& sharedDisplay = PlatformDisplay::sharedDisplay();
+     m_displayObj = sharedDisplay.angleEGLDisplay();
+@@ -303,7 +321,8 @@
+     eglContextAttributes.append(EGL_FALSE);
+ #if USE(COORDINATED_GRAPHICS)
+     eglContextAttributes.append(EGL_CONTEXT_VIRTUALIZATION_GROUP_ANGLE);
+-    eglContextAttributes.append(0);
++    // Local Device Studio: the thread's own group, never 0 (the WTF thread uid starts at 1).
++    eglContextAttributes.append(ldsOwnGroup ? static_cast<EGLint>(1 + Thread::currentSingleton().uid() % 0x7ffffffe) : 0);
+ #endif
+ 
+     if (WTF::contains(unsafeSpan(displayExtensions), "EGL_ANGLE_power_preference"_span)) {
+@@ -317,10 +336,12 @@
+ #if PLATFORM(WIN)
+     m_contextObj = EGL_CreateContext(m_displayObj, m_configObj, sharedDisplay.angleSharingGLContext(), eglContextAttributes.span().data());
+ #else
+-    m_angleSharingContextObj = sharedDisplay.angleSharingGLContext();
+-    if (m_angleSharingContextObj == EGL_NO_CONTEXT) {
+-        LOG(WebGL, "ANGLE sharing EGLContext Initialization failed.");
+-        return false;
++    if (!ldsOwnGroup) { // Local Device Studio: none for a worker's context
++        m_angleSharingContextObj = sharedDisplay.angleSharingGLContext();
++        if (m_angleSharingContextObj == EGL_NO_CONTEXT) {
++            LOG(WebGL, "ANGLE sharing EGLContext Initialization failed.");
++            return false;
++        }
+     }
+ 
+     m_contextObj = EGL_CreateContext(m_displayObj, m_configObj, m_angleSharingContextObj, eglContextAttributes.span().data());
+--- a/Source/WebKit/WebProcess/WebCoreSupport/WebWorkerClient.cpp
++++ b/Source/WebKit/WebProcess/WebCoreSupport/WebWorkerClient.cpp
+@@ -37,6 +37,7 @@
+ #include "WebProcess.h"
+ #include <WebCore/ImageBuffer.h>
+ #include <WebCore/Page.h>
++#include <cstdlib>
+ #include <wtf/TZoneMallocInlines.h>
+ 
+ #if ENABLE(WEBGL) && ENABLE(GPU_PROCESS)
+@@ -122,7 +123,8 @@
+     assertIsCurrent(*dispatcher);
+     if (!WebProcess::singleton().shouldUseRemoteRenderingForWebGL()) {
+         // ANGLE does not support multithreading, so we cannot create in-process contexts in worker threads.
+-        return nullptr;
++        // Local Device Studio (0017): it can with LDS_WEBGL_IN_WORKERS (WebWorkerClient below).
++        return WebWorkerClient::createGraphicsContextGL(attributes);
+     }
+     return RemoteGraphicsContextGLProxy::create(attributes, protect(ensureRenderingBackend()), *dispatcher);
+ }
+@@ -190,6 +192,10 @@
+ {
+     assertIsCurrent(*dispatcher().get());
+     // ANGLE does not support multithreading, so we cannot create in-process contexts in worker threads.
++    // Local Device Studio (0017): with LDS_WEBGL_IN_WORKERS set, a worker's context gets an ANGLE
++    // virtualization group of its own thread (GraphicsContextGLTextureMapperANGLE.cpp), as in 2.52.
++    if (const char* value = getenv("LDS_WEBGL_IN_WORKERS"); value && *value)
++        return WebCore::createWebProcessGraphicsContextGL(attributes);
+     return nullptr;
+ }
+ #endif

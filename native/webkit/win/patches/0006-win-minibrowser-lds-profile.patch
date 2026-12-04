@@ -1,0 +1,547 @@
+Windows: minibrowser lds profile
+diff --git a/Tools/MiniBrowser/win/MainWindow.cpp b/Tools/MiniBrowser/win/MainWindow.cpp
+index f6fff84c2..ce0d557cb 100644
+--- a/Tools/MiniBrowser/win/MainWindow.cpp
++++ b/Tools/MiniBrowser/win/MainWindow.cpp
+@@ -37,6 +37,25 @@ float deviceScaleFactorForWindow(HWND);
+ 
+ static const wchar_t* kMiniBrowserRegistryKey = L"Software\\WebKit\\MiniBrowser";
+ 
++// Local Device Studio (native/webkit/win 0006): LDS_MINIBROWSER_VIEWPORT ("width,height") is the page's viewport in CSS
++// pixels: the window is then the web view alone (no toolbar, no frame), with its bottom at LDS_MINIBROWSER_OUTER's height
++// ("width,height"): the device's browser bars are the outer window's part above the view, as the GTK runner lays it out.
++static bool ldsSize(const wchar_t* name, int& width, int& height)
++{
++    wchar_t* value = nullptr;
++    size_t length = 0;
++    if (_wdupenv_s(&value, &length, name) || !value)
++        return false;
++    int w = 0, h = 0;
++    bool ok = swscanf_s(value, L"%d,%d", &w, &h) == 2 && w > 0 && h > 0;
++    free(value);
++    if (ok) {
++        width = w;
++        height = h;
++    }
++    return ok;
++}
++
+ static constexpr int kToolbarImageSize = 32;
+ static constexpr int kToolbarURLBarIndex = 4;
+ static constexpr int kToolbarProgressIndicatorIndex = 5;
+@@ -202,8 +221,14 @@ bool MainWindow::init(BrowserWindowFactory factory, HINSTANCE hInstance, bool us
+ 
+     auto title = loadString(IDS_APP_TITLE);
+ 
+-    m_hMainWnd = CreateWindow(s_windowClass.c_str(), title.c_str(), WS_OVERLAPPEDWINDOW,
+-        CW_USEDEFAULT, 0, CW_USEDEFAULT, 0, 0, 0, hInstance, this);
++    int ldsWidth = 0, ldsHeight = 0;
++    m_ldsViewport = ldsSize(L"LDS_MINIBROWSER_VIEWPORT", ldsWidth, ldsHeight);
++    if (m_ldsViewport)
++        m_hMainWnd = CreateWindow(s_windowClass.c_str(), title.c_str(), WS_POPUP, 0, 0, ldsWidth, ldsHeight, 0, 0, hInstance, this);
++    else {
++        m_hMainWnd = CreateWindow(s_windowClass.c_str(), title.c_str(), WS_OVERLAPPEDWINDOW,
++            CW_USEDEFAULT, 0, CW_USEDEFAULT, 0, 0, 0, hInstance, this);
++    }
+ 
+     if (!m_hMainWnd)
+         return false;
+@@ -223,6 +248,15 @@ bool MainWindow::init(BrowserWindowFactory factory, HINSTANCE hInstance, bool us
+     resetFeatureMenu(BrowserWindow::FeatureType::InternalDebug);
+     
+     updateDeviceScaleFactor();
++    if (m_ldsViewport) {
++        SetMenu(m_hMainWnd, nullptr); // the window class's menu bar would take the view's top
++        ShowWindow(m_hToolbarWnd, SW_HIDE);
++        int outerWidth = ldsWidth, outerHeight = ldsHeight;
++        ldsSize(L"LDS_MINIBROWSER_OUTER", outerWidth, outerHeight);
++        float scale = WebCore::deviceScaleFactorForWindow(m_hMainWnd);
++        SetWindowPos(m_hMainWnd, nullptr, 0, std::lround(std::max(0, outerHeight - ldsHeight) * scale), std::lround(ldsWidth * scale),
++            std::lround(ldsHeight * scale), SWP_NOZORDER | SWP_NOACTIVATE);
++    }
+     resizeSubViews();
+     SetFocus(m_hURLBarWnd);
+     return true;
+@@ -235,14 +269,14 @@ void MainWindow::resizeSubViews()
+ 
+     resizeToolbar(rcClient.right);
+ 
+-    if (m_browserWindow->usesLayeredWebView() || !m_browserWindow->hwnd())
+-        return;
++    if (!m_browserWindow || m_browserWindow->usesLayeredWebView() || !m_browserWindow->hwnd()) // LDS: a sized popup's
++        return; // WM_SIZE comes before the view exists
+ 
+     RECT rect;
+     GetWindowRect(m_hToolbarWnd, &rect);
+     POINT toolbarBottom = { 0, rect.bottom };
+     ScreenToClient(m_hMainWnd, &toolbarBottom);
+-    auto height = toolbarBottom.y;
++    auto height = m_ldsViewport ? 0 : toolbarBottom.y;
+     MoveWindow(m_browserWindow->hwnd(), 0, height, rcClient.right, rcClient.bottom - height, true);
+ }
+ 
+@@ -389,6 +423,12 @@ LRESULT CALLBACK MainWindow::WndProc(HWND hWnd, UINT message, WPARAM wParam, LPA
+     case WM_SIZE:
+         thisWindow->resizeSubViews();
+         break;
++    case WM_GETMINMAXINFO:
++        if (thisWindow && thisWindow->m_ldsViewport) { // a phone's viewport at its pixel ratio may outgrow this screen
++            auto* info = reinterpret_cast<MINMAXINFO*>(lParam);
++            info->ptMaxSize = info->ptMaxTrackSize = { 32767, 32767 };
++        }
++        break;
+     case WM_DPICHANGED: {
+         thisWindow->updateDeviceScaleFactor();
+         thisWindow->browserWindow()->adjustScaleFactors();
+diff --git a/Tools/MiniBrowser/win/MainWindow.h b/Tools/MiniBrowser/win/MainWindow.h
+index 82c6fe6b5..36980f7a3 100644
+--- a/Tools/MiniBrowser/win/MainWindow.h
++++ b/Tools/MiniBrowser/win/MainWindow.h
+@@ -81,4 +81,5 @@ private:
+     HGDIOBJ m_hURLBarFont { nullptr };
+     RefPtr<BrowserWindow> m_browserWindow;
+     int m_toolbarItemsWidth { };
++    bool m_ldsViewport { false }; // LDS (win 0006): LDS_MINIBROWSER_VIEWPORT
+ };
+diff --git a/Tools/MiniBrowser/win/WebKitBrowserWindow.cpp b/Tools/MiniBrowser/win/WebKitBrowserWindow.cpp
+index 990ba53c5..a6f3e69fb 100644
+--- a/Tools/MiniBrowser/win/WebKitBrowserWindow.cpp
++++ b/Tools/MiniBrowser/win/WebKitBrowserWindow.cpp
+@@ -37,18 +37,27 @@
+ #include <WebKit/WKDownloadClient.h>
+ #include <WebKit/WKDownloadRef.h>
+ #include <WebKit/WKFrameInfoRef.h>
++#include <WebKit/WKGeolocationManager.h>
++#include <WebKit/WKGeolocationPermissionRequest.h>
++#include <WebKit/WKGeolocationPosition.h>
+ #include <WebKit/WKHTTPCookieStoreRef.h>
+ #include <WebKit/WKInspector.h>
++#include <WebKit/WKMediaKeySystemPermissionCallback.h>
+ #include <WebKit/WKNavigationResponseRef.h>
++#include <WebKit/WKNotificationPermissionRequest.h>
+ #include <WebKit/WKPagePrivate.h>
+ #include <WebKit/WKPreferencesRefPrivate.h>
+ #include <WebKit/WKProtectionSpace.h>
+ #include <WebKit/WKProtectionSpaceCurl.h>
++#include <WebKit/WKQueryPermissionResultCallback.h>
+ #include <WebKit/WKSecurityOriginRef.h>
+ #include <WebKit/WKURLResponse.h>
++#include <WebKit/WKUserContentControllerRef.h>
+ #include <WebKit/WKWebsiteDataStoreConfigurationRef.h>
+ #include <WebKit/WKWebsiteDataStoreRef.h>
+ #include <WebKit/WKWebsiteDataStoreRefCurl.h>
++#include <cctype>
++#include <chrono>
+ #include <filesystem>
+ #include <sstream>
+ #include <vector>
+@@ -118,6 +127,131 @@ WKRetainPtr<WKURLRef> createWKURL(const std::wstring& str)
+     return adoptWK(WKURLCreateWithUTF8CString(utf8.data()));
+ }
+ 
++// Local Device Studio (native/webkit/win 0006): a profile's configuration from the environment that LDS's Windows
++// runner (lds.runtime.webkit, runner_win.py) gives WebDriver, which passes it on to MiniBrowser and WebKit's processes:
++//   LDS_MINIBROWSER_USER_AGENT    the profile's user agent
++//   LDS_MINIBROWSER_LANGUAGES     comma-separated: navigator.language(s), Accept-Language, Intl's default locale
++//   LDS_MINIBROWSER_TIMEZONE      an IANA zone: Date's and Intl's time zone (ICU on Windows reads no TZ)
++//   LDS_MINIBROWSER_SWITCHES      comma-separated Key=0|1: WebKit feature switches (experimental and internal)
++//   LDS_MINIBROWSER_PROXY         every request through this proxy URL, except LDS_MINIBROWSER_PROXY_BYPASS's
++//                                 comma-separated hosts
++//   LDS_MINIBROWSER_SCALE         the device's pixel ratio (devicePixelRatio), instead of the window's DPI
++//   LDS_MINIBROWSER_FONTS         semicolon-separated WebKitSettings-name=value: the generic font families and sizes
++//                                 (default-, serif-, sans-serif-, monospace-, cursive-, fantasy-, pictograph-font-family,
++//                                 default-font-size, default-monospace-font-size, minimum-font-size)
++//   LDS_MINIBROWSER_PERMISSIONS   comma-separated name=granted|denied|prompt: navigator.permissions.query's answers and
++//                                 the requests' outcome (geolocation, notifications); prompt, and a name not listed, is a
++//                                 prompt nobody answers
++//   LDS_MINIBROWSER_GEOLOCATION   latitude,longitude[,accuracy]: the position a granted geolocation request gets
++//   LDS_MINIBROWSER_MESSAGE_HANDLERS  comma-separated window.webkit.messageHandlers names; their posts are ignored
++//   LDS_MINIBROWSER_TERMINATED    a file that gets why a web process ended (crashed, exceeded-memory-limit, ...)
++//   LDS_MINIBROWSER_TRUST_PROXY   1: every certificate is taken (an interactive session whose every request goes to the LDS
++//                                 TLS proxy, which verifies each origin's real certificate itself)
++//                                 (a certificate that fails verification is taken only so, or as the engine's LDS_TLS_ALLOW
++//                                 allows it, automation or not: stock MiniBrowser accepted any under automation)
++//   LDS_MINIBROWSER_VIEWPORT, LDS_MINIBROWSER_OUTER  "width,height": the page's viewport and the outer window it reports
++//                                 (outerWidth, outerHeight; at the screen's top left): MainWindow.cpp
++// Unset: MiniBrowser's own defaults.
++static std::wstring ldsEnv(const wchar_t* name)
++{
++    wchar_t* value = nullptr;
++    size_t length = 0;
++    if (_wdupenv_s(&value, &length, name) || !value)
++        return { };
++    std::wstring out(value);
++    free(value);
++    return out;
++}
++
++static std::vector<std::wstring> ldsList(const std::wstring& value)
++{
++    std::vector<std::wstring> out;
++    size_t start = 0;
++    while (start <= value.size()) {
++        size_t comma = value.find(L',', start);
++        auto item = value.substr(start, comma == std::wstring::npos ? std::wstring::npos : comma - start);
++        if (!item.empty())
++            out.push_back(item);
++        if (comma == std::wstring::npos)
++            break;
++        start = comma + 1;
++    }
++    return out;
++}
++
++static std::wstring ldsPermission(const std::wstring& name)
++{
++    for (auto& item : ldsList(ldsEnv(L"LDS_MINIBROWSER_PERMISSIONS"))) {
++        auto equals = item.find(L'=');
++        if (equals != std::wstring::npos && item.substr(0, equals) == name)
++            return item.substr(equals + 1);
++    }
++    return L"prompt";
++}
++
++static std::vector<WKRetainPtr<WKTypeRef>>& ldsUnansweredRequests()
++{
++    static std::vector<WKRetainPtr<WKTypeRef>> requests; // a released request is denied: a prompt keeps it
++    return requests;
++}
++
++static void ldsQueryPermission(WKStringRef name, WKSecurityOriginRef, WKQueryPermissionResultCallbackRef callback)
++{
++    auto state = ldsPermission(createString(name));
++    if (state == L"granted")
++        WKQueryPermissionResultCallbackCompleteWithGranted(callback);
++    else if (state == L"denied")
++        WKQueryPermissionResultCallbackCompleteWithDenied(callback);
++    else
++        WKQueryPermissionResultCallbackCompleteWithPrompt(callback);
++}
++
++static void ldsGeolocationPermission(WKPageRef, WKFrameRef, WKSecurityOriginRef, WKGeolocationPermissionRequestRef request, const void*)
++{
++    auto state = ldsPermission(L"geolocation");
++    if (state == L"granted")
++        WKGeolocationPermissionRequestAllow(request);
++    else if (state == L"denied")
++        WKGeolocationPermissionRequestDeny(request);
++    else
++        ldsUnansweredRequests().push_back(WKRetainPtr<WKTypeRef>(request));
++}
++
++// LDS (win 0006): LDS_MINIBROWSER_TERMINATED names a file that gets the reason a web process ended with, as WebKitGTK's
++// web-process-terminated names it (crashed, exceeded-memory-limit, exceeded-cpu-limit, terminated-by-api): the runner
++// reports a crashed web process at once, as the GTK runner does
++static void ldsWebProcessDidTerminate(WKPageRef, WKProcessTerminationReason reason, const void*)
++{
++    auto path = ldsEnv(L"LDS_MINIBROWSER_TERMINATED");
++    if (path.empty())
++        return;
++    const char* name = reason == kWKProcessTerminationReasonCrash ? "crashed"
++        : reason == kWKProcessTerminationReasonExceededMemoryLimit ? "exceeded-memory-limit"
++        : reason == kWKProcessTerminationReasonExceededCPULimit ? "exceeded-cpu-limit" : "terminated-by-api";
++    if (FILE* file = _wfopen(path.c_str(), L"wb")) {
++        fputs(name, file);
++        fclose(file);
++    }
++}
++
++// LDS (win 0006): EME access is granted as the GTK runner grants it: Safari asks nobody before a key system's access
++// (the stock C API denies without this callback, so com.apple.fps, 0034, answered NotSupportedError)
++static void ldsMediaKeySystemPermission(WKPageRef, WKSecurityOriginRef, WKStringRef, WKMediaKeySystemPermissionCallbackRef callback)
++{
++    WKMediaKeySystemPermissionCallbackComplete(callback, true);
++}
++
++static void ldsNotificationPermission(WKPageRef, WKSecurityOriginRef, WKNotificationPermissionRequestRef request, const void*)
++{
++    auto state = ldsPermission(L"notifications");
++    if (state == L"granted")
++        WKNotificationPermissionRequestAllow(request);
++    else if (state == L"denied")
++        WKNotificationPermissionRequestDeny(request);
++    else
++        ldsUnansweredRequests().push_back(WKRetainPtr<WKTypeRef>(request));
++}
++
+ WKRetainPtr<WKStringRef> injectedBundlePath()
+ {
+     auto module = GetModuleHandle(nullptr);
+@@ -142,17 +276,91 @@ Ref<BrowserWindow> WebKitBrowserWindow::create(BrowserWindowClient& client, HWND
+ 
+     auto contextConf = adoptWK(WKContextConfigurationCreate());
+     WKContextConfigurationSetInjectedBundlePath(contextConf.get(), injectedBundlePath().get());
++    if (auto languages = ldsList(ldsEnv(L"LDS_MINIBROWSER_LANGUAGES")); !languages.empty()) {
++        std::vector<WKRetainPtr<WKStringRef>> strings;
++        std::vector<WKTypeRef> values;
++        for (auto& language : languages)
++            strings.push_back(createWKString(language));
++        for (auto& string : strings)
++            values.push_back(string.get());
++        auto array = adoptWK(WKArrayCreate(values.data(), values.size()));
++        WKContextConfigurationSetOverrideLanguages(contextConf.get(), array.get());
++    }
++    if (auto timeZone = ldsEnv(L"LDS_MINIBROWSER_TIMEZONE"); !timeZone.empty())
++        WKContextConfigurationSetTimeZoneOverride(contextConf.get(), createWKString(timeZone).get());
+ 
+     auto context = adoptWK(WKContextCreateWithConfiguration(contextConf.get()));
++    if (auto fix = ldsList(ldsEnv(L"LDS_MINIBROWSER_GEOLOCATION")); fix.size() >= 2) {
++        static double position[3];
++        position[0] = std::stod(fix[0]);
++        position[1] = std::stod(fix[1]);
++        position[2] = fix.size() > 2 ? std::stod(fix[2]) : 50;
++        WKGeolocationProviderV0 provider = { };
++        provider.base.version = 0;
++        provider.startUpdating = [](WKGeolocationManagerRef manager, const void*) {
++            auto now = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
++            auto fix = adoptWK(WKGeolocationPositionCreate(now, position[0], position[1], position[2]));
++            WKGeolocationManagerProviderDidChangePosition(manager, fix.get());
++        };
++        provider.stopUpdating = [](WKGeolocationManagerRef, const void*) { };
++        WKGeolocationManagerSetProvider(WKContextGetGeolocationManager(context.get()), &provider.base);
++    }
+ 
+     auto preferences = adoptWK(WKPreferencesCreate());
+-    WKPreferencesSetMediaCapabilitiesEnabled(preferences.get(), false);
+     WKPreferencesSetDeveloperExtrasEnabled(preferences.get(), true);
++    for (auto& item : ldsList(ldsEnv(L"LDS_MINIBROWSER_SWITCHES"))) {
++        auto equals = item.find(L'=');
++        if (equals == std::wstring::npos)
++            continue;
++        auto key = createWKString(item.substr(0, equals));
++        bool on = item.substr(equals + 1) == L"1";
++        WKPreferencesSetExperimentalFeatureForKey(preferences.get(), on, key.get());
++        WKPreferencesSetInternalDebugFeatureForKey(preferences.get(), on, key.get());
++    }
++    auto fonts = ldsEnv(L"LDS_MINIBROWSER_FONTS");
++    for (size_t start = 0, end = 0; start < fonts.size(); start = end == std::wstring::npos ? fonts.size() : end + 1) {
++        end = fonts.find(L';', start);
++        auto item = fonts.substr(start, end == std::wstring::npos ? std::wstring::npos : end - start);
++        auto equals = item.find(L'=');
++        if (equals == std::wstring::npos)
++            continue;
++        auto name = item.substr(0, equals);
++        auto value = item.substr(equals + 1);
++        auto family = createWKString(value);
++        if (name == L"default-font-family")
++            WKPreferencesSetStandardFontFamily(preferences.get(), family.get());
++        else if (name == L"serif-font-family")
++            WKPreferencesSetSerifFontFamily(preferences.get(), family.get());
++        else if (name == L"sans-serif-font-family")
++            WKPreferencesSetSansSerifFontFamily(preferences.get(), family.get());
++        else if (name == L"monospace-font-family")
++            WKPreferencesSetFixedFontFamily(preferences.get(), family.get());
++        else if (name == L"cursive-font-family")
++            WKPreferencesSetCursiveFontFamily(preferences.get(), family.get());
++        else if (name == L"fantasy-font-family")
++            WKPreferencesSetFantasyFontFamily(preferences.get(), family.get());
++        else if (name == L"pictograph-font-family")
++            WKPreferencesSetPictographFontFamily(preferences.get(), family.get());
++        else if (name == L"default-font-size")
++            WKPreferencesSetDefaultFontSize(preferences.get(), std::stoul(value));
++        else if (name == L"default-monospace-font-size")
++            WKPreferencesSetDefaultFixedFontSize(preferences.get(), std::stoul(value));
++        else if (name == L"minimum-font-size")
++            WKPreferencesSetMinimumFontSize(preferences.get(), std::stoul(value));
++    }
+ 
+     auto pageConf = adoptWK(WKPageConfigurationCreate());
+     WKPageConfigurationSetWebsiteDataStore(pageConf.get(), websiteDataStore.get());
+     WKPageConfigurationSetContext(pageConf.get(), context.get());
+     WKPageConfigurationSetPreferences(pageConf.get(), preferences.get());
++    if (auto names = ldsList(ldsEnv(L"LDS_MINIBROWSER_MESSAGE_HANDLERS")); !names.empty()) {
++        auto controller = adoptWK(WKUserContentControllerCreate());
++        for (auto& name : names) {
++            WKUserContentControllerAddScriptMessageHandler(controller.get(), createWKString(name).get(),
++                [](WKScriptMessageRef, WKCompletionListenerRef, const void*) { }, nullptr);
++        }
++        WKPageConfigurationSetUserContentController(pageConf.get(), controller.get());
++    }
+ 
+     return adoptRef(*new WebKitBrowserWindow(client, pageConf.get(), mainWnd));
+ }
+@@ -177,10 +385,15 @@ WebKitBrowserWindow::WebKitBrowserWindow(BrowserWindowClient& client, WKPageConf
+     navigationClient.navigationActionDidBecomeDownload = navigationActionDidBecomeDownload;
+     navigationClient.navigationResponseDidBecomeDownload = navigationResponseDidBecomeDownload;
+     navigationClient.contextMenuDidCreateDownload = contextMenuDidCreateDownload;
++    navigationClient.webProcessDidTerminate = ldsWebProcessDidTerminate;
+     WKPageSetPageNavigationClient(page, &navigationClient.base);
+ 
+-    WKPageUIClientV13 uiClient = { };
+-    uiClient.base.version = 13;
++    WKPageUIClientV19 uiClient = { };
++    uiClient.base.version = 19;
++    uiClient.decidePolicyForGeolocationPermissionRequest = ldsGeolocationPermission;
++    uiClient.decidePolicyForNotificationPermissionRequest = ldsNotificationPermission;
++    uiClient.decidePolicyForMediaKeySystemPermissionRequest = ldsMediaKeySystemPermission;
++    uiClient.queryPermission = ldsQueryPermission;
+     uiClient.base.clientInfo = this;
+     uiClient.createNewPage = createNewPage;
+     uiClient.close = close;
+@@ -200,6 +413,11 @@ WebKitBrowserWindow::WebKitBrowserWindow(BrowserWindowClient& client, WKPageConf
+     stateClient.didChangeActiveURL = didChangeActiveURL;
+     WKPageSetPageStateClient(page, &stateClient.base);
+ 
++    if (auto userAgent = ldsEnv(L"LDS_MINIBROWSER_USER_AGENT"); !userAgent.empty())
++        WKPageSetCustomUserAgent(page, createWKString(userAgent).get());
++    if (auto proxy = ldsEnv(L"LDS_MINIBROWSER_PROXY"); !proxy.empty())
++        m_proxy = { true, true, proxy, ldsEnv(L"LDS_MINIBROWSER_PROXY_BYPASS") };
++
+     updateProxySettings();
+ 
+     adjustScaleFactors();
+@@ -230,6 +448,11 @@ void WebKitBrowserWindow::updateProxySettings()
+ void WebKitBrowserWindow::adjustScaleFactors()
+ {
+     WKPageRef page = WKViewGetPage(m_view.get());
++    // Local Device Studio (0006): LDS_MINIBROWSER_SCALE, the device's pixel ratio (devicePixelRatio), not the window's
++    if (auto scale = ldsEnv(L"LDS_MINIBROWSER_SCALE"); !scale.empty() && std::stod(scale) > 0) {
++        WKPageSetCustomBackingScaleFactor(page, std::stod(scale));
++        return;
++    }
+     WKPageSetCustomBackingScaleFactor(page, std::round(WebCore::deviceScaleFactorForWindow(hwnd())));
+ }
+ 
+@@ -517,7 +740,10 @@ void WebKitBrowserWindow::decidePolicyForNavigationResponse(WKPageRef, WKNavigat
+     auto response = adoptWK(WKNavigationResponseCopyResponse(navigationResponse));
+     auto code = WKURLResponseHTTPStatusCode(response.get());
+     auto expectedContentLength = WKURLResponseGetExpectedContentLength(response.get());
+-    if (code > 300 && !expectedContentLength) {
++    // LDS (win 0006): under automation MiniBrowser shows no modal box (it would stop WebDriver and the live view): a
++    // failed load is the page's error, a download goes to the run's data directory, a JavaScript dialog is answered as
++    // WebDriver's default user prompt handler does (dismissed: OK, Cancel, no value)
++    if (code > 300 && !expectedContentLength && !thisWindow.m_isControlledByAutomation) {
+         std::wstringstream text;
+         text << L"Error Code: " << code << std::endl;
+         text << L"MIME type: " << createString(adoptWK(WKURLResponseCopyMIMEType(response.get())).get()) << std::endl;
+@@ -535,7 +761,7 @@ void WebKitBrowserWindow::decidePolicyForNavigationResponse(WKPageRef, WKNavigat
+         text << L"MIME type: " << createString(adoptWK(WKURLResponseCopyMIMEType(response.get())).get()) << std::endl;
+         text << L"URL: " << createString(adoptWK(WKURLResponseCopyURL(response.get())).get());
+ 
+-        if (MessageBox(thisWindow.hwnd(), text.str().c_str(), L"Unsupported MIME type", MB_OKCANCEL | MB_ICONWARNING) == IDOK)
++        if (thisWindow.m_isControlledByAutomation || MessageBox(thisWindow.hwnd(), text.str().c_str(), L"Unsupported MIME type", MB_OKCANCEL | MB_ICONWARNING) == IDOK)
+             WKFramePolicyListenerDownload(listener);
+         else
+             WKFramePolicyListenerIgnore(listener);
+@@ -545,6 +771,8 @@ void WebKitBrowserWindow::decidePolicyForNavigationResponse(WKPageRef, WKNavigat
+ void WebKitBrowserWindow::didFailProvisionalNavigation(WKPageRef, WKNavigationRef, WKErrorRef error, WKTypeRef, const void* clientInfo)
+ {
+     auto& thisWindow = toWebKitBrowserWindow(clientInfo);
++    if (thisWindow.m_isControlledByAutomation)
++        return;
+     std::wstringstream text;
+     text << createString(adoptWK(WKErrorCopyLocalizedDescription(error)).get()) << std::endl;
+     text << L"Error Code: " << WKErrorGetErrorCode(error) << std::endl;
+@@ -624,23 +852,18 @@ void WebKitBrowserWindow::didReceiveAuthenticationChallenge(WKPageRef, WKAuthent
+     auto decisionListener = WKAuthenticationChallengeGetDecisionListener(challenge);
+     auto authenticationScheme = WKProtectionSpaceGetAuthenticationScheme(protectionSpace);
+ 
+-    if (thisWindow.m_isControlledByAutomation) {
+-        WKRetainPtr<WKStringRef> username = createWKString("accept server trust");
+-        WKRetainPtr<WKStringRef> password = createWKString("");
+-        WKRetainPtr<WKCredentialRef> wkCredential = adoptWK(WKCredentialCreate(username.get(), password.get(), kWKCredentialPersistenceForSession));
+-        WKAuthenticationDecisionListenerUseCredential(decisionListener, wkCredential.get());
+-        return;
+-    }
+-
++    // LDS (win 0006): no dialog under automation, and a certificate that fails verification only with
++    // LDS_MINIBROWSER_TRUST_PROXY (stock: any certificate and a dummy credential for every challenge under automation)
+     if (authenticationScheme == kWKProtectionSpaceAuthenticationSchemeServerTrustEvaluationRequested) {
+-        if (thisWindow.canTrustServerCertificate(protectionSpace)) {
++        if (ldsEnv(L"LDS_MINIBROWSER_TRUST_PROXY") == L"1"
++            || (!thisWindow.m_isControlledByAutomation && thisWindow.canTrustServerCertificate(protectionSpace))) {
+             WKRetainPtr<WKStringRef> username = createWKString("accept server trust");
+             WKRetainPtr<WKStringRef> password = createWKString("");
+             WKRetainPtr<WKCredentialRef> wkCredential = adoptWK(WKCredentialCreate(username.get(), password.get(), kWKCredentialPersistenceForSession));
+             WKAuthenticationDecisionListenerUseCredential(decisionListener, wkCredential.get());
+             return;
+         }
+-    } else {
++    } else if (!thisWindow.m_isControlledByAutomation) {
+         if (auto credential = askCredential(thisWindow.hwnd(), toAuthText(protectionSpace))) {
+             WKRetainPtr<WKStringRef> username = createWKString(credential->username);
+             WKRetainPtr<WKStringRef> password = createWKString(credential->password);
+@@ -715,6 +938,12 @@ WKStringRef WebKitBrowserWindow::downloadDecideDestinationWithResponse(WKDownloa
+     }
+ 
+     std::wstring folderPath;
++    if (auto data = ldsEnv(L"LDS_WEBKIT_DATA_DIR"); !data.empty() && thisWindow.m_isControlledByAutomation) {
++        auto downloads = std::filesystem::path(data) / L"Downloads"; // the run's own, as GTK's run HOME
++        std::error_code ignored;
++        std::filesystem::create_directories(downloads, ignored);
++        return createWKString((downloads / filename).wstring()).leakRef();
++    }
+     if (!getKnownFolderPath(FOLDERID_Downloads, folderPath)) {
+         MessageBox(thisWindow.hwnd(), L"Could not get Downloads folder path.", L"Download Failure", MB_OK | MB_ICONWARNING);
+         return nullptr;
+@@ -726,12 +955,16 @@ WKStringRef WebKitBrowserWindow::downloadDecideDestinationWithResponse(WKDownloa
+ void WebKitBrowserWindow::downloadDidFinish(WKDownloadRef, const void* clientInfo)
+ {
+     auto& thisWindow = toWebKitBrowserWindow(clientInfo);
++    if (thisWindow.m_isControlledByAutomation)
++        return;
+     MessageBox(thisWindow.hwnd(), L"File has been downloaded successfully.", L"Download", MB_OK);
+ }
+ 
+ void WebKitBrowserWindow::downloadDidFailWithError(WKDownloadRef, WKErrorRef error, WKDataRef, const void* clientInfo)
+ {
+     auto& thisWindow = toWebKitBrowserWindow(clientInfo);
++    if (thisWindow.m_isControlledByAutomation)
++        return;
+     std::wstringstream text;
+     text << createString(adoptWK(WKErrorCopyLocalizedDescription(error)).get()) << std::endl;
+     text << L"Error Code: " << WKErrorGetErrorCode(error) << std::endl;
+@@ -770,6 +1003,8 @@ void WebKitBrowserWindow::didNotHandleKeyEvent(WKPageRef, WKNativeEventPtr event
+ WKRect WebKitBrowserWindow::getWindowFrame(WKPageRef, const void* clientInfo)
+ {
+     auto& thisWindow = toWebKitBrowserWindow(clientInfo);
++    if (auto outer = ldsList(ldsEnv(L"LDS_MINIBROWSER_OUTER")); outer.size() == 2) // LDS (win 0006): the device's window
++        return WKRectMake(0, 0, std::stod(outer[0]), std::stod(outer[1]));
+     RECT rect;
+     GetWindowRect(thisWindow.hwnd(), &rect);
+     return WKRectMake(rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top);
+@@ -781,7 +1016,8 @@ void WebKitBrowserWindow::runJavaScriptAlert(WKPageRef, WKStringRef alertText, W
+     std::wstring title = L"Alert: ";
+     title += createString(adoptWK(WKSecurityOriginCopyToString(securityOrigin)).get());
+     auto text = createString(alertText);
+-    MessageBox(thisWindow.m_hMainWnd, text.c_str(), title.c_str(), MB_OK);
++    if (!thisWindow.m_isControlledByAutomation)
++        MessageBox(thisWindow.m_hMainWnd, text.c_str(), title.c_str(), MB_OK);
+     WKPageRunJavaScriptAlertResultListenerCall(listener);
+ }
+ 
+@@ -791,7 +1027,7 @@ void WebKitBrowserWindow::runJavaScriptConfirm(WKPageRef, WKStringRef message, W
+     std::wstring title = L"Confirm: ";
+     title += createString(adoptWK(WKSecurityOriginCopyToString(securityOrigin)).get());
+     auto text = createString(message);
+-    bool result = MessageBox(thisWindow.m_hMainWnd, text.c_str(), title.c_str(), MB_OKCANCEL) == IDOK;
++    bool result = !thisWindow.m_isControlledByAutomation && MessageBox(thisWindow.m_hMainWnd, text.c_str(), title.c_str(), MB_OKCANCEL) == IDOK;
+     WKPageRunJavaScriptConfirmResultListenerCall(listener, result);
+ }
+ 
+@@ -802,6 +1038,10 @@ void WebKitBrowserWindow::runJavaScriptPrompt(WKPageRef, WKStringRef message, WK
+     title += createString(adoptWK(WKSecurityOriginCopyToString(securityOrigin)).get());
+     auto text = createString(message);
+     text += L"\nDefault Value: " + createString(defaultValue);
++    if (thisWindow.m_isControlledByAutomation) {
++        WKPageRunJavaScriptPromptResultListenerCall(listener, nullptr);
++        return;
++    }
+     MessageBox(thisWindow.m_hMainWnd, text.c_str(), title.c_str(), MB_OK);
+     WKPageRunJavaScriptPromptResultListenerCall(listener, defaultValue);
+ }
+diff --git a/Tools/MiniBrowser/win/WinMain.cpp b/Tools/MiniBrowser/win/WinMain.cpp
+index 3cac4453b..0873d2be9 100644
+--- a/Tools/MiniBrowser/win/WinMain.cpp
++++ b/Tools/MiniBrowser/win/WinMain.cpp
+@@ -71,8 +71,8 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE, _In_ LPWSTR, _
+ 
+     if (options.requestedURL.length())
+         mainWindow.loadURL(options.requestedURL.GetBSTR());
+-    else
+-        mainWindow.goHome();
++    else if (!_wgetenv(L"WEBKIT_INSPECTOR_SERVER")) // LDS (win 0006): WebDriver's launch (it sets this) loads no start page
++        mainWindow.goHome(); // (stock: www.webkit.org on every launch, through the session's proxy)
+ 
+ #pragma warning(disable:4509)
+ 

@@ -1,0 +1,408 @@
+Subject: [PATCH] LDS: coretext precision
+
+LDS-Features: coretext_precision
+--- a/Source/WebCore/platform/graphics/skia/ComplexTextControllerSkia.cpp
++++ b/Source/WebCore/platform/graphics/skia/ComplexTextControllerSkia.cpp
+@@ -45,6 +45,15 @@
+     return static_cast<float>(value) / (1 << 16);
+ }
+ 
++// LDS (0092): what collectComplexTextRunsForCharacters knows of the text that the run built from a HarfBuzz buffer
++// takes for its advances (CoreText's rule): Safari's code path, and a variable face's kerning per glyph in 16.16 font
++// units (empty: none found that way; NaN: not for that glyph). Set around ComplexTextRun::create on this thread only.
++struct LDSShaping {
++    bool widthIterator { false };
++    Vector<double> kernUnits;
++};
++static thread_local const LDSShaping* ldsShaping;
++
+ ComplexTextController::ComplexTextRun::ComplexTextRun(hb_buffer_t* buffer, const Font& font, std::span<const char16_t> characters, unsigned stringLocation, unsigned indexBegin, unsigned indexEnd)
+     : m_initialAdvance(0, 0)
+     , m_font(font)
+@@ -87,7 +96,11 @@
+             // LDS (0084): CoreText's advance in floating point, as the font gave it to HarfBuzz (in 16.16, which a
+             // 1000-unit font's 31.264 px is not), plus what shaping added (LDSCoreText::shapedAdvance)
+             float exact = m_font->widthForGlyph(glyph, Font::SyntheticBoldInclusion::Exclude);
+-            advanceX = LDSCoreText::shapedAdvance(m_font->platformData().skFont(), glyph, exact, glyphPositions[i].x_advance);
++            // LDS (0092): and as Safari's code path adds the kerning, a variable face's at CoreText's precision
++            bool widthIterator = ldsShaping && ldsShaping->widthIterator;
++            auto kernUnits = ldsShaping && ldsShaping->kernUnits.size() == m_glyphCount && !std::isnan(ldsShaping->kernUnits[i])
++                ? std::optional<double>(ldsShaping->kernUnits[i]) : std::nullopt;
++            advanceX = LDSCoreText::shapedAdvance(m_font->platformData().skFont(), glyph, exact, glyphPositions[i].x_advance, widthIterator, kernUnits);
+             // LDS (0085): an Apple 'kern' table's variation subtables, which HarfBuzz skips (Skia at a width or weight
+             // of its own), the pair's difference on its first glyph, as a CTRun's advance
+             const SkFont& skFont = m_font->platformData().skFont();
+@@ -246,6 +259,17 @@
+     // This is exactly what hb_language_from_string() expects, so we can pass directly.
+     auto language = hb_language_from_string(m_fontCascade->fontDescription().computedLocale().string().utf8().data(), -1);
+ 
++    // LDS (0092): Safari's code path for the text, as ComplexTextController::adjustGlyphsAndAdvances takes it (0091)
++    LDSShaping lds;
++    if (LDSCoreText::enabled()) {
++        lds.widthIterator = (!m_run->characterScanForCodePath() || m_run->is8Bit() ? FontCascade::CodePath::Simple
++            : FontCascade::characterRangeCodePath(m_run->span16())) != FontCascade::CodePath::Complex;
++    }
++    auto* hbFace = hb_font_get_face(hbFont);
++    bool ldsLegacyKerning = LDSCoreText::enabled() && !hb_ot_layout_has_positioning(hbFace);
++    bool ldsVariableKerning = LDSCoreText::enabled() && m_fontCascade->enableKerning() && hb_ot_var_has_data(hbFace)
++        && hb_ot_layout_has_positioning(hbFace) && fontPlatformData.orientation() == FontOrientation::Horizontal;
++
+     auto shapeFunction = [&](const HBRun& run) {
+         hb_buffer_set_cluster_level(buffer.get(), HB_BUFFER_CLUSTER_LEVEL_CHARACTERS);
+         hb_buffer_set_language(buffer.get(), language);
+@@ -260,7 +284,91 @@
+         hb_buffer_add_utf16(buffer.get(), reinterpret_cast<const uint16_t*>(characters.data()), characters.size(), run.startIndex, run.endIndex - run.startIndex);
+ 
+         hb_shape(hbFont, buffer.get(), featuresData, featuresSize);
++        if (ldsLegacyKerning && HB_DIRECTION_IS_FORWARD(hb_buffer_get_direction(buffer.get()))) {
++            // LDS (0092): HarfBuzz's 'kern' and 'kerx' machine (hb-kern.hh) splits a pair's kerning, half on the first
++            // glyph's advance, the rest on the second's advance and offset (a state-table kerx adds a value to both
++            // too); CoreText puts it on the first glyph (Optima's 'iv' at 13 px: -18 units on 'i', Safari 95.84899139,
++            // a split pair's float sum 95.84899902). A glyph's offset that moved its own advance goes to the previous
++            // glyph's advance: the same pen positions, kerning on the first glyph (no GPOS: no mark is attached so;
++            // a zero advance, which a mark has, is left)
++            unsigned count = 0;
++            auto* positions = hb_buffer_get_glyph_positions(buffer.get(), &count);
++            for (unsigned i = 1; i < count; ++i) {
++                auto& position = positions[i];
++                if (!position.x_offset || position.y_offset || !position.x_advance || !positions[i - 1].x_advance)
++                    continue;
++                positions[i - 1].x_advance += position.x_offset;
++                position.x_advance -= position.x_offset;
++                position.x_offset = 0;
++            }
++        }
++        lds.kernUnits.clear();
++        if (ldsVariableKerning) {
++            // LDS (0092): a variable face's GPOS kerning comes in its instance's fractions of a unit, which CoreText
++            // keeps in 16.16 font units and HarfBuzz rounds to the 16.16 pixels of the font's scale (SF's 'Ha' at
++            // 20 px: -7.08984375 units, -4537.5 there); shaped again on the unscaled font at 65536 per unit with and
++            // without kerning, each glyph's difference is its kerning so, taken for a glyph whose unkerned shaping
++            // added what most of the run's did, the face's tracking (a mark's or a cursive join's stays HarfBuzz's)
++            static thread_local HbUniquePtr<hb_buffer_t> fine(hb_buffer_create());
++            HbUniquePtr<hb_font_t> fineFont(hb_font_create_sub_font(hb_font_get_parent(hbFont)));
++            int scale = static_cast<int>(std::min<unsigned>(hb_face_get_upem(hbFace), 1u << 14) << 16);
++            hb_font_set_scale(fineFont.get(), scale, scale);
++            hb_font_set_ptem(fineFont.get(), fontPlatformData.size());
++            if (auto* typeface = fontPlatformData.skFont().getTypeface()) { // the instance as CoreText normalizes it
++                Vector<int> coordinates;
++                for (double coordinate : LDSCoreText::instanceCoordinates(*typeface))
++                    coordinates.append(static_cast<int>(std::lround(coordinate * 16384)));
++                if (!coordinates.isEmpty())
++                    hb_font_set_var_coords_normalized(fineFont.get(), coordinates.span().data(), coordinates.size());
++            }
++            Vector<hb_feature_t> fineFeatures(std::span<const hb_feature_t>(featuresData, featuresSize));
++            auto shapeFine = [&](bool kerning) {
++                hb_buffer_clear_contents(fine.get());
++                hb_buffer_set_cluster_level(fine.get(), HB_BUFFER_CLUSTER_LEVEL_CHARACTERS);
++                hb_buffer_set_language(fine.get(), language);
++                hb_buffer_set_script(fine.get(), hb_buffer_get_script(buffer.get()));
++                hb_buffer_set_direction(fine.get(), hb_buffer_get_direction(buffer.get()));
++                hb_buffer_add_utf16(fine.get(), reinterpret_cast<const uint16_t*>(characters.data()), characters.size(), run.startIndex, run.endIndex - run.startIndex);
++                Vector<hb_feature_t> withKerning(fineFeatures);
++                withKerning.append({ HB_TAG('k', 'e', 'r', 'n'), kerning, 0, static_cast<unsigned>(-1) });
++                hb_shape(fineFont.get(), fine.get(), withKerning.span().data(), withKerning.size());
++                unsigned count = 0;
++                auto* infos = hb_buffer_get_glyph_infos(fine.get(), &count);
++                auto* positions = hb_buffer_get_glyph_positions(fine.get(), &count);
++                Vector<std::pair<hb_codepoint_t, hb_position_t>> advances;
++                for (unsigned i = 0; i < count; ++i)
++                    advances.append({ infos[i].codepoint, positions[i].x_advance });
++                return advances;
++            };
++            auto kerned = shapeFine(true);
++            auto plain = shapeFine(false);
++            unsigned count = 0;
++            auto* infos = hb_buffer_get_glyph_infos(buffer.get(), &count);
++            bool same = kerned.size() == count && plain.size() == count;
++            for (unsigned i = 0; same && i < count; ++i)
++                same = kerned[i].first == infos[i].codepoint && plain[i].first == infos[i].codepoint;
++            Vector<hb_position_t> added; // what unkerned shaping added to each glyph's own advance
++            for (unsigned i = 0; same && i < count; ++i)
++                added.append(plain[i].second - hb_font_get_glyph_h_advance(fineFont.get(), plain[i].first));
++            auto sorted = added;
++            std::ranges::sort(sorted);
++            hb_position_t tracking = 0;
++            for (size_t i = 0, best = 0; i < sorted.size();) {
++                size_t j = i;
++                while (j < sorted.size() && sorted[j] == sorted[i])
++                    ++j;
++                if (j - i > best)
++                    best = j - i, tracking = sorted[i];
++                i = j;
++            }
++            for (unsigned i = 0; i < added.size(); ++i) {
++                lds.kernUnits.append(added[i] == tracking ? (kerned[i].second - plain[i].second) / static_cast<double>(scale) * hb_face_get_upem(hbFace)
++                    : std::numeric_limits<double>::quiet_NaN());
++            }
++        }
++        ldsShaping = LDSCoreText::enabled() ? &lds : nullptr;
+         m_complexTextRuns.append(ComplexTextRun::create(buffer.get(), *font, characters, stringLocation, run.startIndex, run.endIndex));
++        ldsShaping = nullptr;
+         hb_buffer_reset(buffer.get());
+     };
+     if (m_run->ltr())
+--- a/Source/WebCore/platform/graphics/skia/FontSkia.cpp
++++ b/Source/WebCore/platform/graphics/skia/FontSkia.cpp
+@@ -52,7 +52,8 @@
+         return { };
+ 
+     const auto& font = m_platformData.skFont();
+-    if (auto coreText = LDSCoreText::bounds(font, glyph)) { // LDS (0084): CoreText's exact box
++    // LDS (0084): CoreText's exact box; 0092: the outline from the HarfBuzz font's face, not Skia's 64 px path
++    if (auto coreText = LDSCoreText::bounds(font, glyph, LDSCoreText::enabled() && m_platformData.skiaHarfBuzzFont() ? m_platformData.hbFont() : nullptr)) {
+         coreText->fRight += m_syntheticBoldOffset; // LDS (0085): and a synthetic bold's width, as FontCoreText.cpp
+         return *coreText;
+     }
+@@ -76,8 +77,9 @@
+     const auto& font = m_platformData.skFont();
+     font.getBounds(glyphs.span(), bounds.mutableSpan(), nullptr);
+     if (LDSCoreText::enabled()) { // LDS (0084): CoreText's exact boxes
++        auto* hbFont = m_platformData.skiaHarfBuzzFont() ? m_platformData.hbFont() : nullptr; // LDS (0092): the outlines from its face
+         for (size_t i = 0; i < glyphs.size(); ++i) {
+-            if (auto coreText = LDSCoreText::bounds(font, glyphs[i])) {
++            if (auto coreText = LDSCoreText::bounds(font, glyphs[i], hbFont)) {
+                 bounds[i] = *coreText;
+                 bounds[i].fRight += m_syntheticBoldOffset; // LDS (0085)
+             }
+--- a/Source/WebCore/platform/graphics/skia/LDSCoreText.h
++++ b/Source/WebCore/platform/graphics/skia/LDSCoreText.h
+@@ -38,11 +38,13 @@
+ #include <skia/core/SkData.h>
+ #include <skia/core/SkFont.h>
+ #include <skia/core/SkPath.h>
++#include <skia/core/SkPathBuilder.h>
+ #include <skia/core/SkRect.h>
+ #include <skia/core/SkStream.h>
+ #include <skia/core/SkString.h>
+ #include <skia/core/SkTypeface.h>
+ WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_END
++#include <hb.h>
+ #if !OS(ANDROID) && (!PLATFORM(WIN) || USE(SKIA_FONTCONFIG))
+ #include <fontconfig/fontconfig.h>
+ #endif
+@@ -308,6 +310,17 @@
+     return delta;
+ }
+ 
++// The face's normalized variation coordinates as CoreText rounds them (normalizedCoordinates of its design position;
++// LDS 0092: also its GPOS kerning's, which HarfBuzz's own normalization puts a 2.14 step off: SF's opsz at 21 px)
++inline std::vector<double> instanceCoordinates(const SkTypeface& face)
++{
++    std::vector<SkFontArguments::VariationPosition::Coordinate> design(std::max(face.getVariationDesignPosition({ }), 0));
++    if (face.getVariationDesignPosition({ design.data(), design.size() }) != static_cast<int>(design.size()))
++        design.clear();
++    return normalizedCoordinates(bytesOf(face.copyTableData(tag('f', 'v', 'a', 'r'))),
++        bytesOf(face.copyTableData(tag('a', 'v', 'a', 'r'))), design);
++}
++
+ // A variable face's advance in font units as CoreText scales it: hmtx's plus HVAR's delta, unrounded (FreeType and
+ // HarfBuzz round the delta to whole units: SF's 'a' at 20 px, opsz 20, 10.3516 px, Safari 10.3505); nullopt without
+ // HVAR (a TrueType GX font's advances come from its gvar phantom points: Skia's)
+@@ -323,13 +336,8 @@
+         if (known.size() >= 64)
+             known.clear();
+         Instance instance { face.copyTableData(tag('H', 'V', 'A', 'R')), { } };
+-        if (instance.hvar) {
+-            std::vector<SkFontArguments::VariationPosition::Coordinate> design(std::max(face.getVariationDesignPosition({ }), 0));
+-            if (face.getVariationDesignPosition({ design.data(), design.size() }) != static_cast<int>(design.size()))
+-                design.clear();
+-            instance.coordinates = normalizedCoordinates(bytesOf(face.copyTableData(tag('f', 'v', 'a', 'r'))),
+-                bytesOf(face.copyTableData(tag('a', 'v', 'a', 'r'))), design);
+-        }
++        if (instance.hvar)
++            instance.coordinates = instanceCoordinates(face);
+         it = known.emplace(face.uniqueID(), std::move(instance)).first;
+     }
+     auto units = advanceUnits(face, glyph);
+@@ -354,14 +362,19 @@
+     double track = upem && withTracking && tracked(*face) ? trackingUnits(*face, size) : 0;
+     if (upem && face->getVariationDesignPosition({ }) > 0) {
+         if (auto units = variableAdvanceUnits(*face, glyph))
+-            return (*units + track) * size / *upem;
+-        // no HVAR (a TrueType GX font such as Skia: its gvar's phantom points): FreeType's unhinted advance, fractional
+-        // as CoreText's whatever the session's hinting and subpixel settings
++            return (*units + track) * (size / *upem);
++        // no HVAR (a TrueType GX font such as Skia, the system font's .ThonburiUI: its gvar's phantom points): the
++        // advance in whole units (FreeType's unhinted one whatever the session's hinting and subpixel settings), which
++        // CoreText keeps as a 16.16 fraction of the em, truncated (LDS 0092: .ThonburiUI's 1648 of 2560 units are
++        // 1647.96875, so its ไทย at 10 px is 17.089691162109375, not 17.08984375; a 2048-unit em keeps whole units)
++        if (size <= 0)
++            return 0.;
+         SkFont linear(font);
+         linear.setSubpixel(true);
+         linear.setHinting(SkFontHinting::kNone);
+         linear.setLinearMetrics(true);
+-        return linear.getWidth(glyph) + track * size / *upem;
++        double units = std::round(linear.getWidth(glyph) * *upem / size);
++        return std::floor(units * 65536 / *upem) / 65536 * size + track * size / *upem;
+     }
+     auto units = advanceUnits(*face, glyph);
+     if (!upem || !units)
+@@ -373,7 +386,9 @@
+         double wide = emojiWidth(size);
+         return std::floor(wide + trackingUnits(*face, size) * wide / *upem + 0.5);
+     }
+-    return (*units + track) * size / *upem;
++    // LDS (0092): CoreText scales by size / upem (American Typewriter's '0', 637 units, at 13 px: 8.2809999999999988,
++    // 637 * 13 / 1000 8.2810000000000006; a CTRun adds its kerning to it)
++    return (*units + track) * (size / *upem);
+ }
+ 
+ inline float advance(const SkFont& font, uint16_t glyph, float skiaWidth, bool withTracking = true)
+@@ -385,26 +400,40 @@
+ // A shaped glyph's advance as CoreText gives it: `exact` (Font::widthForGlyph) plus what shaping added to the advance
+ // HarfBuzz got (`xAdvance`, 16.16: the advance without tracking, HarfBuzz's own unrounded 'trak' of a tracked face,
+ // which its STAT turns on whatever the features, kerning): kerning in whole font units added in double and rounded to
+-// float once, as a CTRun's advance (16.16 kept Avenir's 'Hamburgefonstiv' 7.6e-6 px wider at 10 px, float addition
+-// Didot's 'fo' 1 ulp off); a unit of 16.16 is rounding; anything else as HarfBuzz gave it
+-inline float shapedAdvance(const SkFont& font, uint16_t glyph, float exact, int xAdvance)
++// float once (16.16 kept Avenir's 'Hamburgefonstiv' 7.6e-6 px wider at 10 px, float addition Didot's 'fo' 1 ulp off);
++// a unit of 16.16 is rounding; anything else as HarfBuzz gave it. LDS (0092): the kerning is added to what Safari's
++// path has: a CTRun's advance (CoreText's line: complex text) is the exact advance plus it, CTFontShapeGlyphs' (Safari's
++// WidthIterator: simple text, `widthIterator`) the advance WebKit gave it, Font::widthForGlyph's float (Marker
++// Felt's 'Hamburgefonstiv' at 13 px: 90.58399963378906, the exact one's 90.5840072631836). `kernUnits`: the kerning in
++// 16.16 font units where shaping found it so (a variable face's: SF's at 20 px -7.08984375, which HarfBuzz's 16.16
++// pixels round) for a glyph whose shaping added nothing else
++inline float shapedAdvance(const SkFont& font, uint16_t glyph, float exact, int xAdvance, bool widthIterator = false,
++    std::optional<double> kernUnits = std::nullopt)
+ {
+     const SkTypeface* face = font.getTypeface();
+     auto upem = face ? unitsPerEm(*face) : std::nullopt;
+     double size = font.getSize();
+     if (!upem || size <= 0)
+         return exact + (xAdvance - static_cast<int>(exact * 65536)) / 65536.f;
++    auto kerned = [&](double units) {
++        if (!units)
++            return exact;
++        double kerning = units * (size / *upem);
++        return static_cast<float>((widthIterator ? static_cast<double>(exact) : exactAdvance(font, glyph).value_or(exact)) + kerning);
++    };
+     auto base = exactAdvance(font, glyph, false);
+     int harfBuzz = base ? static_cast<int>(static_cast<float>(*base) * 65536) : static_cast<int>(exact * 65536);
+     if (base && tracked(*face))
+         harfBuzz += static_cast<int>(std::lround(static_cast<float>(trackingUnits(*face, size, false)) * static_cast<float>(size * 65536) / *upem));
++    if (kernUnits)
++        return kerned(*kernUnits);
+     int shaped = xAdvance - harfBuzz;
+     if (std::abs(shaped) <= 1)
+         return exact;
+     double units = shaped / 65536.0 * *upem / size;
+     if (std::abs(units - std::round(units)) >= 0.01)
+         return exact + shaped / 65536.f;
+-    return static_cast<float>(exactAdvance(font, glyph).value_or(exact) + std::round(units) * size / *upem);
++    return kerned(std::round(units));
+ }
+ 
+ // CoreText's box of an Apple Color Emoji glyph (y up, CTFontGetBoundingRectsForGlyphs): its image's em square, or its
+@@ -433,9 +462,40 @@
+     return SkRect::MakeXYWH(x, -(y + h), w, h); // y down
+ }
+ 
++// HarfBuzz's drawing of an outline into a Skia path, y down (LDS 0092)
++inline hb_draw_funcs_t* pathDrawing()
++{
++    static hb_draw_funcs_t* funcs = [] {
++        hb_draw_funcs_t* f = hb_draw_funcs_create();
++        hb_draw_funcs_set_move_to_func(f, [](hb_draw_funcs_t*, void* path, hb_draw_state_t*, float x, float y, void*) {
++            static_cast<SkPathBuilder*>(path)->moveTo(x, -y);
++        }, nullptr, nullptr);
++        hb_draw_funcs_set_line_to_func(f, [](hb_draw_funcs_t*, void* path, hb_draw_state_t*, float x, float y, void*) {
++            static_cast<SkPathBuilder*>(path)->lineTo(x, -y);
++        }, nullptr, nullptr);
++        hb_draw_funcs_set_quadratic_to_func(f, [](hb_draw_funcs_t*, void* path, hb_draw_state_t*, float cx, float cy, float x, float y, void*) {
++            static_cast<SkPathBuilder*>(path)->quadTo(cx, -cy, x, -y);
++        }, nullptr, nullptr);
++        hb_draw_funcs_set_cubic_to_func(f, [](hb_draw_funcs_t*, void* path, hb_draw_state_t*, float c1x, float c1y, float c2x, float c2y, float x, float y, void*) {
++            static_cast<SkPathBuilder*>(path)->cubicTo(c1x, -c1y, c2x, -c2y, x, -y);
++        }, nullptr, nullptr);
++        hb_draw_funcs_set_close_path_func(f, [](hb_draw_funcs_t*, void* path, hb_draw_state_t*, void*) {
++            static_cast<SkPathBuilder*>(path)->close();
++        }, nullptr, nullptr);
++        hb_draw_funcs_make_immutable(f);
++        return f;
++    }();
++    return funcs;
++}
++
+ // CoreText's box of `glyph` (y down): an emoji's by emojiBox, an outline's exact box (its points in font units,
+-// scaled), nullopt where Skia's stays
+-inline std::optional<SkRect> bounds(const SkFont& font, uint16_t glyph)
++// scaled), nullopt where Skia's stays. LDS (0092): the outline from `hbFont`'s face (WebKit's HarfBuzz font of the
++// typeface: its parent is unscaled, its variations the instance's): Skia draws a path at its canonical 64 px, in
++// FreeType's 26.6 there, so a 1000-unit font's point came out to 1/4096 em (Hiragino Sans W8's あ top, 833 units at
++// 16 px: 13.328125 as WebKit's LayoutUnit, CoreText's 13.328 is 13.3125). CoreText's box is the outline's rounded out
++// to whole font units, its varied points in 1/64 unit (SF's 'g' at 24 px: its path -371.8125 to 1066.734375, its box
++// -372 to 1067; a static face's points are whole units)
++inline std::optional<SkRect> bounds(const SkFont& font, uint16_t glyph, hb_font_t* hbFont = nullptr)
+ {
+     const SkTypeface* face = font.getTypeface();
+     if (!enabled() || !face || font.isEmbolden() || font.getSkewX() || font.getScaleX() != 1)
+@@ -445,7 +505,7 @@
+         return std::nullopt;
+     double size = font.getSize();
+     SkFont em(font);
+-    em.setSize(*upem); // the outline's points in font units, which FreeType's 26.6 keeps exact
++    em.setSize(*upem); // the outline's points in font units (Skia's path: from its canonical size, above)
+     em.setSubpixel(true);
+     em.setHinting(SkFontHinting::kNone);
+     em.setLinearMetrics(true);
+@@ -459,6 +519,19 @@
+                 path->computeTightBounds().right() / *upem, path->computeTightBounds().bottom() / *upem);
+         return emojiBox(size, unit, trackingUnits(*face, size), *upem);
+     }
++    if (hb_font_t* unscaled = hbFont ? hb_font_get_parent(hbFont) : nullptr) {
++        SkPathBuilder outline;
++        hb_font_draw_glyph(unscaled, glyph, pathDrawing(), &outline);
++        int scale = 0;
++        hb_font_get_scale(unscaled, &scale, nullptr);
++        auto b = outline.isEmpty() || scale <= 0 ? std::nullopt : outline.computeTightBounds();
++        if (b) {
++            double k = size / scale, units = static_cast<double>(*upem) / scale;
++            auto down = [&](float v) { return std::floor(std::round(v * units * 64) / 64) / units; };
++            auto up = [&](float v) { return std::ceil(std::round(v * units * 64) / 64) / units; };
++            return SkRect::MakeLTRB(down(b->left()) * k, down(b->top()) * k, up(b->right()) * k, up(b->bottom()) * k);
++        }
++    }
+     auto path = em.getPath(glyph); // a variable face's too: FreeType draws its instance
+     if (!path)
+         return std::nullopt;
+@@ -1023,8 +1096,11 @@
+ // upright or italic as asked, of normal width where the family has one; with `cssWeight` (a family's face, as Safari's
+ // font database matches CoreText's CSS weight attribute, the OS/2 weight class: Hiragino Sans W4 for 400) by CSS's
+ // rule, ties by the nearest CoreText weight trait (Chalkboard SE's Regular, not its Light: both 400); without it (a
+-// fallback face after a primary of that trait) by the nearest trait; then `prefer` (the face fontconfig matched).
+-// nullopt for a family the set has not. Remembered.
++// fallback face after a primary of that trait) by the nearest trait; then `prefer` (the face fontconfig matched); a tie
++// by the lighter OS/2 weight, a named face before a variable font's unnamed pattern, then the PostScript name and the
++// file, not fontconfig's listing order, which the host's directory order sets (LDS 0092: Impact, 0.62, falls back to
++// Hiragino Sans W8 as on macOS 27.2, not W9, also 0.62: Windows listed W9 first; .SF Armenian's Regular instance, as
++// CoreText's, not its variable pattern). nullopt for a family the set has not. Remembered.
+ inline std::optional<Face> faceByTrait(std::string_view family, double trait, bool italic, std::string_view prefer = { },
+     std::optional<int> cssWeight = std::nullopt)
+ {
+@@ -1056,8 +1132,11 @@
+         double score = std::abs(weightTrait(postScript, faceWeight) - trait) + ((slant != FC_SLANT_ROMAN) != italic ? 1e7 : 0)
+             + (width != FC_WIDTH_NORMAL ? 1e6 : 0) + (!prefer.empty() && postScript == prefer ? -1e-6 : 0)
+             + (cssWeight ? cssWeightRank(faceWeight, *cssWeight) * 10 : 0);
+-        if (!best || score < bestScore) {
+-            best = Face { reinterpret_cast<const char*>(file), index, faceWeight, postScript, slant != FC_SLANT_ROMAN };
++        std::string path = reinterpret_cast<const char*>(file);
++        bool unnamed = postScript.empty(), bestUnnamed = best && best->postScriptName.empty();
++        if (!best || score < bestScore || (score == bestScore && std::tie(faceWeight, unnamed, postScript, path)
++            < std::tie(best->weight, bestUnnamed, best->postScriptName, best->file))) {
++            best = Face { path, index, faceWeight, postScript, slant != FC_SLANT_ROMAN };
+             bestScore = score;
+         }
+     }
+--- a/Source/WebCore/platform/graphics/skia/SkiaHarfBuzzFont.cpp
++++ b/Source/WebCore/platform/graphics/skia/SkiaHarfBuzzFont.cpp
+@@ -233,7 +233,7 @@
+     SkRect bounds = m_scaledFont.getBounds(glyph, nullptr);
+     if (!m_scaledFont.isSubpixel())
+         bounds.set(bounds.roundOut());
+-    if (auto coreText = LDSCoreText::bounds(m_scaledFont, glyph)) // LDS (0084): CoreText's exact box
++    if (auto coreText = LDSCoreText::bounds(m_scaledFont, glyph, m_font.get())) // LDS (0084): CoreText's exact box (0092: this face's outline)
+         bounds = *coreText;
+ 
+     extents->x_bearing = skScalarToHarfBuzzPosition(bounds.fLeft);

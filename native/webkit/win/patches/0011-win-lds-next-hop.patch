@@ -1,0 +1,52 @@
+Windows: lds next hop
+diff --git a/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.cpp b/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.cpp
+index 0a2c25f81..adb6413b6 100644
+--- a/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.cpp
++++ b/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.cpp
+@@ -162,6 +162,25 @@ void NetworkDataTaskCurl::curlDidReceiveResponse(CurlRequest& request, CurlRespo
+     if (state() == State::Canceling || state() == State::Completed || !m_client)
+         return;
+ 
++    // LDS (native/webkit/win 0011, 0010's on curl): behind the LDS TLS proxy (LDS_NEXT_HOP_HEADER set) the hop that counts
++    // is the proxy's to the origin (h3, h2 or http/1.1), which it names in X-LDS-Next-Hop; that header never reaches the
++    // page. updateNetworkLoadMetrics() keeps it over curl's own (the hop to the proxy) until the next response.
++    static bool ldsNextHop = [] {
++        const char* value = getenv("LDS_NEXT_HOP_HEADER");
++        return value && *value;
++    }();
++    if (ldsNextHop) {
++        m_ldsNextHop = String();
++        receivedResponse.headers.removeAllMatching([&](const String& line) {
++            if (!line.startsWithIgnoringASCIICase("x-lds-next-hop:"_s))
++                return false;
++            auto hop = line.substring(sizeof("x-lds-next-hop:") - 1).trim(deprecatedIsSpaceOrNewline);
++            if (hop == "h3"_s || hop == "h2"_s || hop == "http/1.1"_s || hop == "http/1.0"_s)
++                m_ldsNextHop = hop;
++            return true;
++        });
++    }
++
+     m_response = ResourceResponse(receivedResponse);
+ 
+     updateNetworkLoadMetrics(receivedResponse.networkLoadMetrics);
+@@ -599,6 +618,8 @@ void NetworkDataTaskCurl::updateNetworkLoadMetrics(WebCore::NetworkLoadMetrics&
+     networkLoadMetrics.redirectCount = m_redirectCount;
+     networkLoadMetrics.failsTAOCheck = m_failsTAOCheck;
+     networkLoadMetrics.hasCrossOriginRedirect = m_hasCrossOriginRedirect;
++    if (!m_ldsNextHop.isNull())
++        networkLoadMetrics.protocol = m_ldsNextHop;
+ }
+ 
+ void NetworkDataTaskCurl::setTimingAllowFailedFlag()
+diff --git a/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.h b/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.h
+index 7babe41b8..7c89b0738 100644
+--- a/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.h
++++ b/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.h
+@@ -120,6 +120,7 @@ private:
+ 
+     MonotonicTime m_startTime;
+     bool m_failsTAOCheck { false };
++    String m_ldsNextHop; // LDS (win 0011): the proxy's hop to the origin (X-LDS-Next-Hop)
+     bool m_hasCrossOriginRedirect { false };
+ };
+ 

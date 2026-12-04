@@ -1,0 +1,253 @@
+macOS: webgpu dawn cocoa
+--- a/Source/WebCore/Configurations/WebCore.xcconfig
++++ b/Source/WebCore/Configurations/WebCore.xcconfig
+@@ -33,7 +33,12 @@
+ WK_PGO_GEN_FLAGS = $(WK_PGO_GEN_FLAGS_$(ENABLE_LLVM_PROFILE_GENERATION));
+ WK_PGO_GEN_FLAGS_YES = -fprofile-generate;
+ 
+-GCC_PREPROCESSOR_DEFINITIONS = $(DEBUG_DEFINES) BUILDING_WEBKIT GL_SILENCE_DEPRECATION=1 GLES_SILENCE_DEPRECATION=1 $(ENABLE_PDFJS) $(ENABLE_LLVM_PROFILE_GENERATION_DEFINES) $(inherited) $(GCC_PREPROCESSOR_DEFINITIONS_$(ENABLE_WEBGPU_SWIFT));
++GCC_PREPROCESSOR_DEFINITIONS = $(DEBUG_DEFINES) BUILDING_WEBKIT GL_SILENCE_DEPRECATION=1 GLES_SILENCE_DEPRECATION=1 $(ENABLE_PDFJS) $(ENABLE_LLVM_PROFILE_GENERATION_DEFINES) $(inherited) $(GCC_PREPROCESSOR_DEFINITIONS_$(ENABLE_WEBGPU_SWIFT)) $(LDS_DAWN_DEFINES_$(LDS_DAWN));
++// Local Device Studio (mac 0021): WebGPU on Dawn (0067-0070) instead of WebGPU.framework on this Mac's Metal GPU;
++// build-webkit's arguments LDS_DAWN=YES and LDS_DEPS (mac/build-webgpu.py's directory) turn it on
++LDS_DAWN_DEFINES_YES = USE_DAWN=1;
++// Dawn's headers first in HEADER_SEARCH_PATHS: no WebGPU/WebGPU.h stands for webgpu/webgpu.h (a case-insensitive disk)
++LDS_DAWN_HEADER_SEARCH_PATHS_YES = $(LDS_DEPS)/dawn/sdk/include;
+ GCC_PREPROCESSOR_DEFINITIONS_ENABLE_WEBGPU_SWIFT = ENABLE_WEBGPU_SWIFT;
+ 
+ WK_OPTIMIZATION_PROFILE_FILE = $(BUILT_PRODUCTS_DIR)/DerivedSources/WebCore/Profiling/$(arch).profdata;
+@@ -66,7 +71,7 @@
+ 
+ // Local Device Studio (mac layer): the series' new headers (dom/GestureEvent.h, page/WebPageNamespace.h, ...) by name
+ LDS_HEADER_SEARCH_PATHS = $(SRCROOT)/dom $(SRCROOT)/page $(SRCROOT)/platform $(SRCROOT)/platform/graphics $(SRCROOT)/Modules/airplay $(SRCROOT)/Modules/audiosession $(SRCROOT)/Modules/applepay/lds;
+-HEADER_SEARCH_PATHS = /usr/include/libxslt /usr/include/libxml2 $(BUILT_PRODUCTS_DIR)/DerivedSources/WebCore $(BUILT_PRODUCTS_DIR)$(WK_LIBRARY_HEADERS_FOLDER_PATH) $(WEBKITADDITIONS_HEADER_SEARCH_PATHS) $(ANGLE_HEADER_SEARCH_PATHS) $(LIBWEBRTC_HEADER_SEARCH_PATHS) $(LIBWEBM_HEADER_SEARCH_PATHS) $(HEADER_SEARCH_PATHS) $(SRCROOT) $(LDS_HEADER_SEARCH_PATHS);
++HEADER_SEARCH_PATHS = $(LDS_DAWN_HEADER_SEARCH_PATHS_$(LDS_DAWN)) /usr/include/libxslt /usr/include/libxml2 $(BUILT_PRODUCTS_DIR)/DerivedSources/WebCore $(BUILT_PRODUCTS_DIR)$(WK_LIBRARY_HEADERS_FOLDER_PATH) $(WEBKITADDITIONS_HEADER_SEARCH_PATHS) $(ANGLE_HEADER_SEARCH_PATHS) $(LIBWEBRTC_HEADER_SEARCH_PATHS) $(LIBWEBM_HEADER_SEARCH_PATHS) $(HEADER_SEARCH_PATHS) $(SRCROOT) $(LDS_HEADER_SEARCH_PATHS);
+ SYSTEM_HEADER_SEARCH_PATHS = $(PROJECT_DIR)/PAL/ThirdParty/dav1d/include $(WK_PRIVATE_SDK_DIR)$(WK_ALTERNATE_WEBKIT_SDK_PATH)$(WK_LIBRARY_HEADERS_FOLDER_PATH) $(inherited);
+ LIBRARY_SEARCH_PATHS = $(WK_PRIVATE_SDK_DIR)/System/Library/PrivateFrameworks/FontServices.framework "$(SDK_DIR)$(WEBCORE_LIBRARY_DIR)" $(SDK_DIR)$(WK_LIBRARY_INSTALL_PATH) "$(SDKROOT)/usr/lib/swift" $(inherited);
+ 
+@@ -96,7 +101,11 @@
+ 
+ WK_ANGLE_LDFLAGS = -weak-lANGLE-shared;
+ 
+-WK_WEBGPU_LDFLAGS = -weak_framework WebGPU;
++WK_WEBGPU_LDFLAGS = $(WK_WEBGPU_LDFLAGS_LDS_DAWN_$(LDS_DAWN));
++WK_WEBGPU_LDFLAGS_LDS_DAWN_ = -weak_framework WebGPU;
++WK_WEBGPU_LDFLAGS_LDS_DAWN_NO = -weak_framework WebGPU;
++// mac 0021: Dawn's static library (Tint, its Vulkan and Null backends), linked in as on GTK and Windows
++WK_WEBGPU_LDFLAGS_LDS_DAWN_YES = $(LDS_DEPS)/dawn/sdk/lib/libwebgpu_dawn.a -framework QuartzCore;
+ 
+ WK_APPKIT_LDFLAGS = $(WK_APPKIT_LDFLAGS_$(WK_PLATFORM_NAME));
+ WK_APPKIT_LDFLAGS_macosx = -framework AppKit;
+--- a/Source/WebKit/Configurations/BaseTarget.xcconfig
++++ b/Source/WebKit/Configurations/BaseTarget.xcconfig
+@@ -39,13 +39,16 @@
+ ENABLE_LLVM_PROFILE_GENERATION_DEFINES_YES = ENABLE_LLVM_PROFILE_GENERATION=1;
+ 
+ GCC_PREFIX_HEADER = WebKitPrefix.h;
+-GCC_PREPROCESSOR_DEFINITIONS = $(DEBUG_DEFINES) $(WK_CORE_PREDICTION_DEFINES) $(WK_FORMATREADERBUNDLE_CODESIGNING_DEFINES) $(ENABLE_PDFJS) $(ENABLE_LLVM_PROFILE_GENERATION_DEFINES) $(WK_BUNDLE_VERSION_DEFINES) $(WK_IS_PRODUCTION_BUILD_DEFINES) $(inherited) FRAMEWORK_NAME=WebKit;
++GCC_PREPROCESSOR_DEFINITIONS = $(DEBUG_DEFINES) $(WK_CORE_PREDICTION_DEFINES) $(WK_FORMATREADERBUNDLE_CODESIGNING_DEFINES) $(ENABLE_PDFJS) $(ENABLE_LLVM_PROFILE_GENERATION_DEFINES) $(WK_BUNDLE_VERSION_DEFINES) $(WK_IS_PRODUCTION_BUILD_DEFINES) $(inherited) FRAMEWORK_NAME=WebKit $(LDS_DAWN_DEFINES_$(LDS_DAWN));
++// Local Device Studio (mac 0021): WebGPU on Dawn in the GPU process, as WebCore (its WebCore.xcconfig)
++LDS_DAWN_DEFINES_YES = USE_DAWN=1;
++LDS_DAWN_HEADER_SEARCH_PATHS_YES = $(LDS_DEPS)/dawn/sdk/include;
+ SWIFT_ACTIVE_COMPILATION_CONDITIONS = $(inherited) $(DEBUG_DEFINES);
+ 
+ ALTERNATE_HEADER_SEARCH_PATHS = $(ALTERNATE_HEADER_SEARCH_PATHS_$(SDK_VARIANT));
+ ALTERNATE_HEADER_SEARCH_PATHS_iosmac = $(BUILT_PRODUCTS_DIR)$(WK_ALTERNATE_FRAMEWORKS_DIR)$(WK_LIBRARY_HEADERS_FOLDER_PATH)
+ 
+-HEADER_SEARCH_PATHS = $(ALTERNATE_HEADER_SEARCH_PATHS) $(BUILT_PRODUCTS_DIR)$(WK_LIBRARY_HEADERS_FOLDER_PATH) "$(WEBCORE_PRIVATE_HEADERS_DIR)/ForwardingHeaders" $(BUILT_PRODUCTS_DIR)/DerivedSources/WebKit $(BUILT_PRODUCTS_DIR)/DerivedSources/WebKit/IPC $(WEBGPU_HEADER_SEARCH_PATHS) $(WEBKITADDITIONS_HEADER_SEARCH_PATHS) $(LIBWEBRTC_HEADER_SEARCH_PATHS) $(LIBWEBM_HEADER_SEARCH_PATHS) $(SRCROOT) $(HEADER_SEARCH_PATHS);
++HEADER_SEARCH_PATHS = $(LDS_DAWN_HEADER_SEARCH_PATHS_$(LDS_DAWN)) $(ALTERNATE_HEADER_SEARCH_PATHS) $(BUILT_PRODUCTS_DIR)$(WK_LIBRARY_HEADERS_FOLDER_PATH) "$(WEBCORE_PRIVATE_HEADERS_DIR)/ForwardingHeaders" $(BUILT_PRODUCTS_DIR)/DerivedSources/WebKit $(BUILT_PRODUCTS_DIR)/DerivedSources/WebKit/IPC $(WEBGPU_HEADER_SEARCH_PATHS) $(WEBKITADDITIONS_HEADER_SEARCH_PATHS) $(LIBWEBRTC_HEADER_SEARCH_PATHS) $(LIBWEBM_HEADER_SEARCH_PATHS) $(SRCROOT) $(HEADER_SEARCH_PATHS);
+ SYSTEM_HEADER_SEARCH_PATHS = $(WK_PRIVATE_SDK_DIR)$(WK_ALTERNATE_WEBKIT_SDK_PATH)$(WK_LIBRARY_HEADERS_FOLDER_PATH) $(inherited);
+ 
+ WK_OPTIMIZATION_PROFILE_FILE = $(BUILT_PRODUCTS_DIR)/DerivedSources/WebKit/Profiling/$(arch).profdata;
+--- a/Source/WebCore/html/canvas/GPUCanvasContextCocoa.mm
++++ b/Source/WebCore/html/canvas/GPUCanvasContextCocoa.mm
+@@ -115,6 +115,7 @@
+ 
+ WTF_MAKE_TZONE_ALLOCATED_IMPL(GPUCanvasContextCocoa);
+ 
++#if !USE(DAWN) // LDS (mac 0021): on Dawn the canvas is GPUCanvasContext.cpp's (0069), its frames read back
+ std::unique_ptr<GPUCanvasContext> GPUCanvasContext::create(CanvasBase& canvas, GPU& gpu, Document* document)
+ {
+     auto context = GPUCanvasContextCocoa::create(canvas, gpu, document);
+@@ -122,6 +123,7 @@
+         context->suspendIfNeeded();
+     return context;
+ }
++#endif
+ 
+ static GPUPresentationContextDescriptor NODELETE presentationContextDescriptor(GPUCompositorIntegration& compositorIntegration)
+ {
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUCompositorIntegrationImpl.cpp
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUCompositorIntegrationImpl.cpp
+@@ -96,6 +96,15 @@
+     completion(image.get());
+ }
+ 
++#if PLATFORM(COCOA)
++// LDS (mac 0021): no IOSurface render buffers on Dawn: the canvas reads its frames back (0069, 0070), as on GTK and
++// Windows, so GPUCanvasContextCocoa, which asks for them, is not made (GPUCanvasContext.cpp's create)
++Vector<MachSendRight> CompositorIntegrationImpl::recreateRenderBuffers(int, int, WebCore::DestinationColorSpace&&, WebCore::AlphaPremultiplication, TextureFormat, unsigned, Device&)
++{
++    return { };
++}
++#endif
++
+ void CompositorIntegrationImpl::paintCompositedResultsToCanvas(WebCore::ImageBuffer& buffer, uint32_t)
+ {
+     if (RefPtr presentationContext = m_presentationContext)
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUCreateImpl.cpp
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUCreateImpl.cpp
+@@ -37,7 +37,11 @@
+ #include <wtf/BlockPtr.h>
+ #endif
+ 
+-#if PLATFORM(COCOA)
++#if PLATFORM(COCOA) && USE(DAWN)
++#include <dawn/native/DawnNative.h>
++#include <dlfcn.h>
++#include <wtf/FileSystem.h>
++#elif PLATFORM(COCOA)
+ #include <wtf/darwin/WeakLinking.h>
+ 
+ WTF_WEAK_LINK_FORCE_IMPORT(wgpuCreateInstance);
+@@ -57,6 +61,23 @@
+         .requiredFeatures = &timedWaitAny,
+         .requiredLimits = nullptr,
+     };
++#if PLATFORM(COCOA)
++    // LDS (mac 0021): Dawn opens the prefix's Vulkan loader, Frameworks/libvulkan.dylib beside libANGLE-shared (mac
++    // 0020; the GPU process's sandbox maps it only there), first: else it looks beside WebCore's binary
++    // (Frameworks/WebCore.framework/Versions/A), the GPU process's executable, then by name
++    Dl_info image { };
++    String frameworks;
++    if (dladdr(reinterpret_cast<const void*>(&create), &image) && image.dli_fname) {
++        frameworks = String::fromUTF8(image.dli_fname);
++        for (int i = 0; i < 4; ++i)
++            frameworks = FileSystem::parentPath(frameworks);
++    }
++    auto searchPath = makeString(frameworks, '/').utf8();
++    std::string_view searchPaths[] = { { searchPath.data(), searchPath.length() } };
++    dawn::native::DawnInstanceDescriptor dawnDescriptor;
++    dawnDescriptor.additionalRuntimeSearchPaths = { searchPaths, frameworks.isEmpty() ? 0u : 1u };
++    descriptor.nextInChain = reinterpret_cast<WGPUChainedStruct*>(static_cast<wgpu::ChainedStruct*>(&dawnDescriptor));
++#endif
+     auto instance = adoptWebGPU(wgpuCreateInstance(&descriptor));
+     if (!instance)
+         return nullptr;
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUDeviceImpl.cpp
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUDeviceImpl.cpp
+@@ -673,6 +673,13 @@
+ {
+     wgpuDeviceSetLabel(m_backing.get(), label.utf8().data());
+ }
++
++#if PLATFORM(COCOA) && ENABLE(VIDEO)
++// LDS (mac 0021): no video frame import on Dawn yet (0069: importExternalTexture fails), nothing to update
++void DeviceImpl::updateExternalTexture(const WebCore::WebGPU::ExternalTexture&, const WebCore::MediaPlayerIdentifier&)
++{
++}
++#endif
+ #else
+ DeviceImpl::DeviceImpl(WebGPUPtr<WGPUDevice>&& device, Ref<SupportedFeatures>&& features, Ref<SupportedLimits>&& limits, ConvertToBackingContext& convertToBackingContext)
+     : Device(WTF::move(features), WTF::move(limits))
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUExternalTextureImpl.cpp
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUExternalTextureImpl.cpp
+@@ -67,7 +67,11 @@
+ #if PLATFORM(COCOA)
+ void ExternalTextureImpl::updateExternalTexture(CVPixelBufferRef pixelBuffer)
+ {
++#if USE(DAWN)
++    UNUSED_PARAM(pixelBuffer); // LDS (mac 0021): no video frame import on Dawn yet (0069: importExternalTexture fails)
++#else
+     wgpuExternalTextureUpdate(m_backing.get(), pixelBuffer);
++#endif
+ }
+ #endif
+ 
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUXRBindingImpl.cpp
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUXRBindingImpl.cpp
+@@ -26,7 +26,7 @@
+ #include "config.h"
+ #include "WebGPUXRBindingImpl.h"
+ 
+-#if HAVE(WEBGPU_IMPLEMENTATION) && ENABLE(WEBGPU)
++#if HAVE(WEBGPU_IMPLEMENTATION) && ENABLE(WEBGPU) && !USE(DAWN) // LDS (mac 0021): no WebXR objects on Dawn (0068)
+ 
+ #include "WebGPUConvertToBackingContext.h"
+ #include "WebGPUDevice.h"
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUXRBindingImpl.h
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUXRBindingImpl.h
+@@ -25,7 +25,7 @@
+ 
+ #pragma once
+ 
+-#if HAVE(WEBGPU_IMPLEMENTATION) && ENABLE(WEBGPU)
++#if HAVE(WEBGPU_IMPLEMENTATION) && ENABLE(WEBGPU) && !USE(DAWN) // LDS (mac 0021): no WebXR objects on Dawn (0068)
+ 
+ #include "WebGPUPtr.h"
+ #include "WebGPUXRBinding.h"
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUXRProjectionLayerImpl.cpp
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUXRProjectionLayerImpl.cpp
+@@ -26,7 +26,7 @@
+ #include "config.h"
+ #include "WebGPUXRProjectionLayerImpl.h"
+ 
+-#if HAVE(WEBGPU_IMPLEMENTATION) && ENABLE(WEBGPU)
++#if HAVE(WEBGPU_IMPLEMENTATION) && ENABLE(WEBGPU) && !USE(DAWN) // LDS (mac 0021): no WebXR objects on Dawn (0068)
+ 
+ #include "PlatformXR.h"
+ #include "WebGPUConvertToBackingContext.h"
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUXRProjectionLayerImpl.h
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUXRProjectionLayerImpl.h
+@@ -25,7 +25,7 @@
+ 
+ #pragma once
+ 
+-#if HAVE(WEBGPU_IMPLEMENTATION) && ENABLE(WEBGPU)
++#if HAVE(WEBGPU_IMPLEMENTATION) && ENABLE(WEBGPU) && !USE(DAWN) // LDS (mac 0021): no WebXR objects on Dawn (0068)
+ 
+ #include "WebGPUPtr.h"
+ #include "WebGPUXRProjectionLayer.h"
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUXRSubImageImpl.cpp
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUXRSubImageImpl.cpp
+@@ -26,7 +26,7 @@
+ #include "config.h"
+ #include "WebGPUXRSubImageImpl.h"
+ 
+-#if HAVE(WEBGPU_IMPLEMENTATION) && ENABLE(WEBGPU)
++#if HAVE(WEBGPU_IMPLEMENTATION) && ENABLE(WEBGPU) && !USE(DAWN) // LDS (mac 0021): no WebXR objects on Dawn (0068)
+ 
+ #include "WebGPUConvertToBackingContext.h"
+ #include "WebGPUDevice.h"
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUXRSubImageImpl.h
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUXRSubImageImpl.h
+@@ -25,7 +25,7 @@
+ 
+ #pragma once
+ 
+-#if HAVE(WEBGPU_IMPLEMENTATION) && ENABLE(WEBGPU)
++#if HAVE(WEBGPU_IMPLEMENTATION) && ENABLE(WEBGPU) && !USE(DAWN) // LDS (mac 0021): no WebXR objects on Dawn (0068)
+ 
+ #include "WebGPUPtr.h"
+ #include "WebGPUXRSubImage.h"
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUXRViewImpl.cpp
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUXRViewImpl.cpp
+@@ -26,7 +26,7 @@
+ #include "config.h"
+ #include "WebGPUXRViewImpl.h"
+ 
+-#if HAVE(WEBGPU_IMPLEMENTATION) && ENABLE(WEBGPU)
++#if HAVE(WEBGPU_IMPLEMENTATION) && ENABLE(WEBGPU) && !USE(DAWN) // LDS (mac 0021): no WebXR objects on Dawn (0068)
+ 
+ #include "WebGPUConvertToBackingContext.h"
+ #include "WebGPUDevice.h"
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUXRViewImpl.h
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUXRViewImpl.h
+@@ -25,7 +25,7 @@
+ 
+ #pragma once
+ 
+-#if HAVE(WEBGPU_IMPLEMENTATION) && ENABLE(WEBGPU)
++#if HAVE(WEBGPU_IMPLEMENTATION) && ENABLE(WEBGPU) && !USE(DAWN) // LDS (mac 0021): no WebXR objects on Dawn (0068)
+ 
+ #include "WebGPUPtr.h"
+ #include "WebGPUXRView.h"

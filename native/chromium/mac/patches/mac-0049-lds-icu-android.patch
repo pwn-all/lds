@@ -1,0 +1,20 @@
+LDS-Features:
+macOS: icu android
+--- a/base/i18n/icu_util.cc
++++ b/base/i18n/icu_util.cc
+@@ -189,6 +189,15 @@
+ #else  // !BUILDFLAG(IS_APPLE)
+   // Assume it is in the framework bundle's Resources directory.
+   FilePath data_path = apple::PathForFrameworkBundleResource(kIcuDataFileName);
++#if BUILDFLAG(IS_MAC)
++  // Local Device Studio (macOS layer, 0049's icu_android): Chrome on Android's ICU data, in the
++  // framework's Resources beside icudtl.dat (mac/manifest.py installs it there): every process maps
++  // its own ICU, renderers too, whose sandbox reads the bundle.
++  if (!data_path.empty() && CommandLine::InitializedForCurrentProcess() &&
++      CommandLine::ForCurrentProcess()->GetSwitchValueASCII("lds-icu-data") == "android") {
++    data_path = data_path.DirName().AppendASCII("icudtl-android.dat");
++  }
++#endif  // BUILDFLAG(IS_MAC)
+ #if BUILDFLAG(IS_IOS)
+   FilePath override_data_path = ios::FilePathOfEmbeddedICU();
+   if (!override_data_path.empty()) {

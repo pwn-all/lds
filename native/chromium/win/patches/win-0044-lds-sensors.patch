@@ -1,0 +1,67 @@
+LDS-Features:
+Windows: sensors
+--- a/services/device/generic_sensor/platform_sensor_provider_lds.cc
++++ b/services/device/generic_sensor/platform_sensor_provider_lds.cc
+@@ -2,6 +2,7 @@
+ 
+ #include "services/device/generic_sensor/platform_sensor_provider_lds.h"
+ 
++#include <algorithm>
+ #include <utility>
+ 
+ #include "base/command_line.h"
+@@ -72,14 +73,27 @@
+  protected:
+   ~PlatformSensorLds() override = default;
+ 
++  // Win layer: readings at precise deadlines, as the phone's hardware gives them. Windows'
++  // default timer resolution is 15.6 ms: a flexible 60 Hz timer fires every second tick
++  // (~32 Hz); a precise wake-up makes the thread raise it while the sensor runs.
+   bool StartSensor(const PlatformSensorConfiguration& c) override {
+-    timer_.Start(FROM_HERE, base::Hertz(c.frequency()),
+-                 base::BindRepeating(&PlatformSensorLds::Read, base::Unretained(this)));
++    period_ = base::Hertz(c.frequency());
++    next_ = base::TimeTicks::Now() + period_;
++    Schedule();
+     return true;
+   }
+   void StopSensor() override { timer_.Stop(); }
+ 
+  private:
++  void Schedule() {
++    timer_.Start(FROM_HERE, next_, base::BindOnce(&PlatformSensorLds::Tick, base::Unretained(this)),
++                 base::subtle::DelayPolicy::kPrecise);
++  }
++  void Tick() {
++    next_ = std::max(next_ + period_, base::TimeTicks::Now());  // late: no burst to catch up
++    Schedule();
++    Read();
++  }
+   void Read() {
+     SensorReading r;
+     const double t = (base::TimeTicks::Now() - base::TimeTicks()).InSecondsF();
+@@ -115,7 +129,9 @@
+ 
+   scoped_refptr<LdsSensorModel> model_;
+   const LdsSensorKind kind_;
+-  base::RepeatingTimer timer_;
++  base::DeadlineTimer timer_;
++  base::TimeDelta period_;
++  base::TimeTicks next_;
+ };
+ 
+ }  // namespace
+--- a/third_party/blink/renderer/modules/sensor/sensor_proxy_impl.cc
++++ b/third_party/blink/renderer/modules/sensor/sensor_proxy_impl.cc
+@@ -229,8 +229,10 @@
+   if (ShouldProcessReadings()) {
+     // TODO(crbug/721297) : We need to find out an algorithm for resulting
+     // polling frequency.
++    // Local Device Studio (win layer of patch 0044): precise, so that Windows' 15.6 ms timer
++    // resolution does not halve a 60 Hz sensor's readings.
+     polling_timer_.StartRepeating(base::Seconds(1 / active_frequencies_.back()),
+-                                  FROM_HERE);
++                                  FROM_HERE, /*precise=*/true);
+   } else {
+     polling_timer_.Stop();
+   }

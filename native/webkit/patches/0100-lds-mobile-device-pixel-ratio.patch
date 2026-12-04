@@ -1,0 +1,35 @@
+Subject: [PATCH] LDS: mobile device pixel ratio
+
+--- a/Source/WebCore/page/LocalDOMWindow.cpp
++++ b/Source/WebCore/page/LocalDOMWindow.cpp
+@@ -1783,6 +1783,20 @@
+     return WebKitPoint::create(nodePoint.x(), nodePoint.y());
+ }
+ 
++// LDS (0100): a phone's page (LDS_MOBILE_VIEWPORT=1, patch 0015) is scaled to the device width by WebCore's own page
++// scale, which a port without delegated scaling (GTK, Windows) also returns as the main frame's frameScaleFactor(): a
++// page without a viewport meta (980 CSS px at 390 px) read devicePixelRatio 1.19 on an iPhone at 3, and its frames 3.
++// Safari on iOS delegates that scale to the UI process (Page::delegatesScaling), so devicePixelRatio stays the
++// screen's in the main frame too; only page zoom counts. Otherwise stock.
++static bool ldsMobileViewport()
++{
++    static const bool mobile = [] {
++        const char* value = getenv("LDS_MOBILE_VIEWPORT");
++        return value && !strcmp(value, "1");
++    }();
++    return mobile;
++}
++
+ double LocalDOMWindow::devicePixelRatio() const
+ {
+     RefPtr frame = this->frame();
+@@ -1796,7 +1810,8 @@
+     // Page zoom applies to all frames synchronously, so include it in devicePixelRatio
+     // for both main frame and iframes. frameScaleFactor() doesn't include page zoom
+     // since page zoom is applied globally for rendering.
+-    auto frameScaleRatio = frame->frameScaleFactor() * frame->pageZoomFactor();
++    auto frameScale = frame->isMainFrame() && ldsMobileViewport() ? 1.0f : frame->frameScaleFactor(); // LDS (0100)
++    auto frameScaleRatio = frameScale * frame->pageZoomFactor();
+     return page->deviceScaleFactor() * frameScaleRatio;
+ }
+ 

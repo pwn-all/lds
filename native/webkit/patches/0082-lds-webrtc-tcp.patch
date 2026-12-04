@@ -1,0 +1,287 @@
+Subject: [PATCH] LDS: webrtc tcp
+
+LDS-Features: webrtc_tcp_relay
+--- a/Source/WebKit/NetworkProcess/webrtc/rice/RiceBackend.cpp
++++ b/Source/WebKit/NetworkProcess/webrtc/rice/RiceBackend.cpp
+@@ -32,6 +32,7 @@
+ #include <rice-io.h>
+ #include <wtf/CompletionHandler.h>
+ #include <wtf/MainThread.h>
++#include <wtf/NeverDestroyed.h>
+ #include <wtf/StdLibExtras.h>
+ #include <wtf/TZoneMallocInlines.h>
+ #include <wtf/Threading.h>
+@@ -193,6 +194,59 @@
+     return address;
+ }
+ 
++// LDS (native/webkit 0082): TCP through the profile's network (TURN over TCP and TLS; ICE-TCP has no host candidate
++// behind the relay, as Safari gathers none). The relay's TCP request (\0\0\xfd and the destination's RFC 1928 address)
++// is answered with \0\0\xfd, a reply code (0: done) and a port on 127.0.0.1 whose one connection the relay joins to
++// the destination through the route's gateway, as the page's other TCP (the proxy, block lists, local destinations).
++// The agent knows such a connection by the placeholder host and its loopback port, and its peer as the destination:
++// ldsTcpPeers maps the loopback socket ("127.0.0.1:<port>") to the relay's end and the destination (isolated copies:
++// the rice-io thread, the receive source and IPC read them).
++struct LdsTcpPeer {
++    String relayAddress;
++    String peer;
++};
++static Lock ldsTcpLock;
++static HashMap<String, LdsTcpPeer>& ldsTcpPeers() WTF_REQUIRES_LOCK(ldsTcpLock)
++{
++    static NeverDestroyed<HashMap<String, LdsTcpPeer>> peers;
++    return peers;
++}
++
++// The relay's port for one connection to `to` (an address the agent resolved), or nullopt when it refuses.
++static std::optional<uint16_t> ldsRelayTcpPort(uint16_t relay, const String& to)
++{
++    Vector<uint8_t> request;
++    if (!ldsFrame(to, { }, request))
++        return std::nullopt;
++    request[2] = 0xfd;
++    GUniqueOutPtr<GError> error;
++    auto socket = adoptGRef(g_socket_new(G_SOCKET_FAMILY_IPV4, G_SOCKET_TYPE_DATAGRAM, G_SOCKET_PROTOCOL_UDP, &error.outPtr()));
++    if (!socket)
++        return std::nullopt;
++    g_socket_set_timeout(socket.get(), 5);
++    auto loopback = adoptGRef(g_inet_address_new_loopback(G_SOCKET_FAMILY_IPV4));
++    auto target = adoptGRef(g_inet_socket_address_new(loopback.get(), relay));
++    if (!g_socket_connect(socket.get(), target.get(), nullptr, &error.outPtr())
++        || g_socket_send(socket.get(), reinterpret_cast<const char*>(request.span().data()), request.size(), nullptr, &error.outPtr()) < 0)
++        return std::nullopt;
++    std::array<uint8_t, 16> reply;
++    auto received = g_socket_receive(socket.get(), reinterpret_cast<char*>(reply.data()), reply.size(), nullptr, &error.outPtr());
++    if (received != 6 || reply[0] || reply[1] || reply[2] != 0xfd || reply[3])
++        return std::nullopt;
++    return static_cast<uint16_t>((reply[4] << 8) | reply[5]);
++}
++
++// The destination of the relay connection whose loopback socket is `local`, if it is one.
++static bool ldsTcpPeerOf(const String& local, String& peer)
++{
++    Locker locker { ldsTcpLock };
++    auto it = ldsTcpPeers().find(local);
++    if (it == ldsTcpPeers().end())
++        return false;
++    peer = it->value.peer.isolatedCopy();
++    return true;
++}
++
+ struct RecvSource {
+     GSource source;
+     Atomic<bool> needsDispatch;
+@@ -440,10 +494,18 @@
+         return;
+ 
+     auto relay = ldsRelayPort();
+-    if (relay && (protocol != RTCIceProtocol::Udp || !*relay))
+-        return; // LDS: no ICE-TCP through the relay, and nothing at all with an invalid relay port
++    if (relay && !*relay)
++        return; // LDS: nothing at all with an invalid relay port
++    auto relayTo = relay ? makeString("127.0.0.1:"_s, *relay) : to;
++    if (relay && protocol == RTCIceProtocol::Tcp) { // LDS (0082): a connection the relay made, to its loopback port
++        Locker locker { ldsTcpLock };
++        auto peer = ldsTcpPeers().find(ldsWithHost("127.0.0.1"_s, from));
++        if (peer == ldsTcpPeers().end() || peer->value.peer != to)
++            return;
++        relayTo = peer->value.relayAddress.isolatedCopy();
++    }
+     const auto riceFrom = ensureRiceAddressFromCache(relay ? ldsWithHost("127.0.0.1"_s, from) : from); // LDS: the placeholder base's socket
+-    const auto riceTo = ensureRiceAddressFromCache(relay ? makeString("127.0.0.1:"_s, *relay) : to);
++    const auto riceTo = ensureRiceAddressFromCache(relayTo);
+ 
+     RiceTransportType transport;
+     switch (protocol) {
+@@ -462,7 +524,7 @@
+     auto buffer = sharedMemory->createSharedBuffer(sharedMemory->size());
+     auto data = buffer->span();
+     Vector<uint8_t> framed;
+-    if (relay) {
++    if (relay && protocol == RTCIceProtocol::Udp) {
+         if (!riceFrom || !ldsFrame(to, data, framed))
+             return;
+         data = framed.span();
+@@ -493,6 +555,10 @@
+ 
+         auto riceSockets = getSocketsForStream(streamId);
+         for (auto& [localAddressString, remoteAddressString] : addresses) {
++            if (ldsRelayPort()) { // LDS (0082)
++                Locker locker { ldsTcpLock };
++                ldsTcpPeers().remove(localAddressString);
++            }
+             GUniquePtr<RiceAddress> localAddress(riceAddressFromString(localAddressString));
+             GUniquePtr<RiceAddress> remoteAddress(riceAddressFromString(remoteAddressString));
+             rice_sockets_remove_tcp(riceSockets.get(), localAddress.get(), remoteAddress.get());
+@@ -530,8 +596,10 @@
+     // LDS: the relay's sockets (ICE, TURN) instead of the interfaces
+     if (auto address = ldsAddRelaySocket(sockets.get(), udpAddresses); !address.isEmpty())
+         gatheredAddresses.add({ address, RTCIceProtocol::Udp }, emptyString());
+-    if (auto address = ldsAddRelaySocket(sockets.get(), udpAddresses); !address.isEmpty())
++    if (auto address = ldsAddRelaySocket(sockets.get(), udpAddresses); !address.isEmpty()) {
+         turnAddresses.append({ address, RTCIceProtocol::Udp });
++        turnAddresses.append({ address, RTCIceProtocol::Tcp }); // LDS (0082): TURN over TCP/TLS (librice takes the host, connects through allocateSocket)
++    }
+     size_t totalInterfaces = 0;
+     auto interfaces = ldsRelayPort() ? nullptr : rice_interfaces(&totalInterfaces);
+     std::span<RiceAddress*> interfaceAddresses = WTF::unsafeMakeSpan(interfaces, totalInterfaces);
+@@ -626,8 +694,9 @@
+             auto to = riceAddressToString(recv.data.to);
+             auto payload = std::span<const uint8_t> { data }.first(recv.data.len);
+             if (auto relay = ldsRelayPort()) {
+-                // LDS: only the relay talks to these sockets, and its datagrams name their sender in the header
+-                if (!ldsUnframe(recv.data.from, *relay, payload, from))
++                // LDS: only the relay talks to these sockets: its datagrams name their sender in the header, and its
++                // TCP connections (0082) carry their destination's bytes
++                if (recv.data.transport == RICE_TRANSPORT_TYPE_TCP ? !ldsTcpPeerOf(to, from) : !ldsUnframe(recv.data.from, *relay, payload, from))
+                     break;
+                 to = ldsWithHost(ldsPlaceholderHost, to);
+             }
+@@ -639,6 +708,14 @@
+             break;
+         }
+         case RICE_IO_RECV_CLOSED:
++            if (ldsRelayPort() && recv.closed.transport == RICE_TRANSPORT_TYPE_TCP) {
++                // LDS (0082): one relay connection ended (its destination closed or could not be reached): it alone
++                // leaves the stream, whose other sockets go on receiving
++                rice_sockets_remove_tcp(sockets.get(), recv.closed.to, recv.closed.from);
++                Locker locker { ldsTcpLock };
++                ldsTcpPeers().remove(riceAddressToString(recv.closed.to));
++                break;
++            }
+             isClosed = true;
+             break;
+         }
+@@ -682,10 +759,15 @@
+ 
+     if (protocol == WebCore::RTCIceProtocol::Udp)
+         return;
+-    if (ldsRelayPort())
+-        return; // LDS: no ICE-TCP through the relay (2.54 connects ICE-TCP's active sockets here)
++    auto relay = ldsRelayPort();
++    std::optional<uint16_t> relayTcpPort;
++    if (relay) { // LDS (0082): a connection from the relay, never from this host's interfaces
++        relayTcpPort = *relay ? ldsRelayTcpPort(*relay, to) : std::nullopt;
++        if (!relayTcpPort)
++            return;
++    }
+ 
+-    GUniquePtr<RiceAddress> remoteAddress(riceAddressFromString(to));
++    GUniquePtr<RiceAddress> remoteAddress(riceAddressFromString(relay ? makeString("127.0.0.1:"_s, *relayTcpPort) : to));
+ 
+     auto data = createSocketAllocationData();
+     data->backend = this;
+@@ -710,11 +792,20 @@
+ 
+         GUniquePtr<RiceAddress> localAddress(rice_tcp_socket_local_addr(socket));
+         auto localAddressString = riceAddressToString(localAddress.get());
++        auto remoteAddressString = data->to;
++        if (ldsRelayPort()) { // LDS (0082): the relay's end, and the destination the agent asked for
++            GUniquePtr<RiceAddress> relayAddress(rice_tcp_socket_remote_addr(socket));
++            remoteAddressString = riceAddressToString(relayAddress.get());
++            Locker locker { ldsTcpLock };
++            ldsTcpPeers().set(localAddressString.isolatedCopy(), LdsTcpPeer { remoteAddressString.isolatedCopy(), data->to.isolatedCopy() });
++        }
+ 
+         auto tcpAddresses = backend->m_tcpAddresses.ensure(data->streamId, [] {
+             return Vector<std::pair<String, String>> { };
+         });
+-        tcpAddresses.iterator->value.append({ localAddressString, data->to });
++        tcpAddresses.iterator->value.append({ localAddressString, remoteAddressString });
++        if (ldsRelayPort())
++            localAddressString = ldsWithHost(ldsPlaceholderHost, localAddressString); // LDS (0082): as the agent knows it
+ 
+         rice_sockets_add_tcp(sockets.get(), socket);
+         backend->configureSockets();
+@@ -731,8 +822,17 @@
+     if (protocol == WebCore::RTCIceProtocol::Udp)
+         return;
+ 
+-    GUniquePtr<RiceAddress> localAddress(riceAddressFromString(from));
+-    GUniquePtr<RiceAddress> remoteAddress(riceAddressFromString(to));
++    auto local = from;
++    auto remote = to;
++    if (ldsRelayPort()) { // LDS (0082): the relay's connection behind the placeholder's
++        local = ldsWithHost("127.0.0.1"_s, from);
++        Locker locker { ldsTcpLock };
++        remote = ldsTcpPeers().take(local).relayAddress;
++        if (remote.isNull())
++            return;
++    }
++    GUniquePtr<RiceAddress> localAddress(riceAddressFromString(local));
++    GUniquePtr<RiceAddress> remoteAddress(riceAddressFromString(remote));
+     auto sockets = getSocketsForStream(streamId);
+     rice_sockets_remove_tcp(sockets.get(), localAddress.get(), remoteAddress.get());
+     m_tcpAddresses.removeIf([&](auto& item) -> bool {
+@@ -741,7 +841,7 @@
+             return false;
+ 
+         addresses.removeFirstMatching([&](const auto& pair) -> bool {
+-            return pair.first == from && pair.second == to;
++            return pair.first == local && pair.second == remote;
+         });
+         return addresses.isEmpty();
+     });
+--- a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerIceAgent.cpp
++++ b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerIceAgent.cpp
+@@ -330,8 +330,11 @@
+         }
+     }
+ 
++    // LDS (0082): as Safari's libwebrtc (ice_server_parsing.cc) and RFC 7065, turns: without a transport is TLS over
++    // TCP (DTLS only with transport=udp), and turn: on port 443 is plain TURN; GTK took turns: for DTLS and turn:443 for
++    // TLS, so a server Safari reaches gave no relay candidate.
+     if (!transport)
+-        transport = "udp"_s;
++        transport = isTurns ? "tcp"_s : "udp"_s;
+ 
+     if (transport == "tcp"_s)
+         relayTransport = RICE_TRANSPORT_TYPE_TCP;
+@@ -340,8 +343,6 @@
+ 
+     RELEASE_ASSERT(url.port());
+     auto port = url.port().value();
+-    if (!isTurns && port == 443)
+-        isTurns = true;
+ 
+     const auto& host = url.host();
+     if (URL::hostIsIPAddress(host)) {
+--- a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerIceStream.cpp
++++ b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerIceStream.cpp
+@@ -181,15 +181,24 @@
+     auto addressDataStorage = riceAddressValues.span();
+     auto riceTransportStorage = riceTransports.span();
+ 
++    // LDS (native/webkit 0082): librice pairs the n-th local TURN socket with the n-th TURN config and reads as many
++    // configs as sockets. The sockets came in the network process's order (UDP, then TCP, per interface), unrelated to
++    // the page's servers: a TCP or TLS server could get a UDP socket, a second server none, and more sockets than
++    // servers read past the configs. Each server now gets every local socket of its transport.
+     auto turnConfigs = webkitGstWebRTCIceAgentGetTurnConfigs(agent.get());
+     Vector<GUniquePtr<RiceAddress>> turnAddresses;
+-    if (!turnConfigs.isEmpty()) {
++    Vector<RiceTurnConfig*> turnConfigValues;
++    for (auto& config : turnConfigs) {
++        auto transport = rice_turn_config_get_client_transport(config.get());
+         for (const auto& [addressString, protocol] : gatherResult.turnAddresses) {
++            if (fromRTCIceProtocol(protocol) != transport)
++                continue;
+             GUniquePtr<RiceAddress> address(rice_address_new_from_string(addressString.ascii().data()));
+             if (!address) [[unlikely]]
+                 continue;
+ 
+             turnAddresses.append(WTF::move(address));
++            turnConfigValues.append(rice_turn_config_copy(config.get()));
+         }
+     }
+ 
+@@ -198,10 +207,6 @@
+         turnAddressValues.append(addr.get());
+     auto turnAddressDataStorage = turnAddressValues.span();
+ 
+-    Vector<RiceTurnConfig*> turnConfigValues;
+-    for (auto& config : turnConfigs)
+-        turnConfigValues.append(rice_turn_config_copy(config.get()));
+-
+     auto turnConfigDataStorage = turnConfigValues.releaseBuffer();
+ 
+     GRefPtr component = adoptGRef(rice_stream_get_component(stream->priv->riceStream.get(), 1));

@@ -1,0 +1,65 @@
+LDS-Features: coretext_symbols
+--- a/third_party/blink/public/common/lds_font_fallback.h
++++ b/third_party/blink/public/common/lds_font_fallback.h
+@@ -492,9 +492,11 @@
+ // The face a list entry stands for with character `c`, nullopt for one no set has: ".Times Fallback"
+ // is CoreText's Times New Roman less its Arabic (U+0600-06FF, 0750-077F, FB50-FDFF, FE70-FEFF) and
+ // the joiners (U+200C, 200D): measured with CTFontCopyCharacterSet on macOS 27.2, nothing else
+-// differs; ".Apple Symbols Fallback" (Dingbats U+2701-27BF and U+F8FF, Apple Symbols has neither)
+-// and the other hidden faces are not in a set (shortcut: their characters go on down the list,
+-// until a Mac's set can name such a face).
++// differs. ".Apple Symbols Fallback" (patch 0113, CTFontCopyCharacterSet of the face Helvetica's
++// cascade list names on macOS 27.2) has 940 of Apple Symbols' characters, 170 of Zapf Dingbats'
++// and U+F8FF: Chrome 158 there reports Apple Symbols for U+2611 and Zapf Dingbats for U+270F, 2764
++// and the other Dingbats of a common emoji test (CSS.getPlatformFontsForNode), so at its place in
++// a list its characters are those faces'. U+F8FF and the other hidden faces are in no set.
+ inline std::optional<std::string_view> LdsCoreTextFace(std::string_view entry, UChar32 c) {
+   if (entry == ".Times Fallback") {
+     const bool arabic = (c >= 0x600 && c <= 0x6FF) || (c >= 0x750 && c <= 0x77F) ||
+@@ -502,6 +504,22 @@
+                         c == 0x200C || c == 0x200D;
+     return arabic ? std::nullopt : std::optional<std::string_view>("Times New Roman");
+   }
++  if (entry == ".Apple Symbols Fallback") {
++    static constexpr std::pair<UChar32, UChar32> kDingbats[] = {
++        {0x2701, 0x2704}, {0x270C, 0x2727}, {0x2729, 0x274B}, {0x274D, 0x274D}, {0x274F, 0x2752},
++        {0x2756, 0x2756}, {0x2758, 0x275E}, {0x2761, 0x2794}, {0x2798, 0x27AF}, {0x27B1, 0x27BE}};
++    static constexpr std::pair<UChar32, UChar32> kSymbols[] = {
++        {0x2004, 0x200A}, {0x2139, 0x2139}, {0x2200, 0x22EE}, {0x22F0, 0x22FF},
++        {0x2610, 0x2612}, {0x27C0, 0x27C4}, {0x27C7, 0x27CA}, {0x27D0, 0x27EB},
++        {0x2800, 0x28FF}, {0x2980, 0x2A0F}, {0x2A11, 0x2A11}, {0x2A16, 0x2AFF},
++        {0x1F310, 0x1F310}, {0x1F3A4, 0x1F3A4}};
++    auto in = [c](base::span<const std::pair<UChar32, UChar32>> ranges) {
++      return std::ranges::any_of(ranges, [c](auto r) { return c >= r.first && c <= r.second; });
++    };
++    return in(kDingbats)  ? std::optional<std::string_view>("Zapf Dingbats")
++           : in(kSymbols) ? std::optional<std::string_view>("Apple Symbols")
++                          : std::nullopt;
++  }
+   return entry.starts_with('.') ? std::nullopt : std::optional<std::string_view>(entry);
+ }
+ 
+--- a/lds/font_fallback_unittest.cc
++++ b/lds/font_fallback_unittest.cc
+@@ -164,12 +164,19 @@
+   EXPECT_EQ(LdsCoreTextClassOf("Courier", false, 5), kMono);  // its post table says proportional
+   EXPECT_EQ(LdsCoreTextClassOf("Monaco", false, 8), kMono);
+   EXPECT_EQ(LdsCoreTextClassOf("Liberation Mono", true, 8), kMono);
+-  // the hidden entries: .Times Fallback is Times New Roman but for Arabic; the others in no set
++  // the hidden entries: .Times Fallback is Times New Roman but for Arabic; .Apple Symbols Fallback
++  // Zapf Dingbats' and Apple Symbols' characters (patch 0113); the others in no set
+   EXPECT_EQ(LdsCoreTextFace(".Times Fallback", 0x5E9), "Times New Roman");  // Hebrew
+   EXPECT_EQ(LdsCoreTextFace(".Times Fallback", 0x416), "Times New Roman");  // Cyrillic
+   EXPECT_FALSE(LdsCoreTextFace(".Times Fallback", 0x645));                  // Arabic: Geeza Pro's
+   EXPECT_FALSE(LdsCoreTextFace(".Times Fallback", 0xFEE1));
+-  EXPECT_FALSE(LdsCoreTextFace(".Apple Symbols Fallback", 0x2702));
++  EXPECT_EQ(LdsCoreTextFace(".Apple Symbols Fallback", 0x2702), "Zapf Dingbats");  // scissors
++  EXPECT_EQ(LdsCoreTextFace(".Apple Symbols Fallback", 0x2764), "Zapf Dingbats");  // heart
++  EXPECT_EQ(LdsCoreTextFace(".Apple Symbols Fallback", 0x2611), "Apple Symbols");  // ballot box
++  EXPECT_FALSE(LdsCoreTextFace(".Apple Symbols Fallback", 0x2705));  // not in the face
++  EXPECT_FALSE(LdsCoreTextFace(".Apple Symbols Fallback", 0x262F));  // Apple SD Gothic Neo's
++  EXPECT_FALSE(LdsCoreTextFace(".Apple Symbols Fallback", 0xF8FF));
++  EXPECT_FALSE(LdsCoreTextFace(".Apple Symbols Fallback", 0x41));
+   EXPECT_EQ(LdsCoreTextFace("Geeza Pro", 0x645), "Geeza Pro");
+   // each list as CoreText orders it, a family once
+   auto starts = [](LdsCoreTextClass k, std::vector<std::string_view> head) {

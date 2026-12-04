@@ -1,0 +1,161 @@
+Subject: [PATCH] LDS: picture in picture
+
+LDS-Features: picture_in_picture
+--- a/Source/WebCore/Modules/pictureinpicture/Document+PictureInPicture.idl
++++ b/Source/WebCore/Modules/pictureinpicture/Document+PictureInPicture.idl
+@@ -27,6 +27,7 @@
+ [
+     Conditional=PICTURE_IN_PICTURE_API,
+     EnabledBySetting=PictureInPictureAPIEnabled,
++    EnabledByDeprecatedGlobalSetting=LdsPictureInPictureEnabled,
+     ImplementedBy=DocumentPictureInPicture
+ ] partial interface Document {
+     readonly attribute boolean pictureInPictureEnabled;
+--- a/Source/WebCore/Modules/pictureinpicture/DocumentOrShadowRoot+PictureInPicture.idl
++++ b/Source/WebCore/Modules/pictureinpicture/DocumentOrShadowRoot+PictureInPicture.idl
+@@ -27,6 +27,7 @@
+ [
+     Conditional=PICTURE_IN_PICTURE_API,
+     EnabledBySetting=PictureInPictureAPIEnabled,
++    EnabledByDeprecatedGlobalSetting=LdsPictureInPictureEnabled,
+     ImplementedBy=DocumentOrShadowRootPictureInPicture
+ ] partial interface mixin DocumentOrShadowRoot {
+     readonly attribute Element? pictureInPictureElement;
+--- a/Source/WebCore/Modules/pictureinpicture/HTMLVideoElement+PictureInPicture.idl
++++ b/Source/WebCore/Modules/pictureinpicture/HTMLVideoElement+PictureInPicture.idl
+@@ -27,6 +27,7 @@
+ [
+     Conditional=PICTURE_IN_PICTURE_API,
+     EnabledBySetting=PictureInPictureAPIEnabled,
++    EnabledByDeprecatedGlobalSetting=LdsPictureInPictureEnabled,
+     ImplementedBy=HTMLVideoElementPictureInPicture
+ ] partial interface HTMLVideoElement {
+     [NewObject] Promise<PictureInPictureWindow> requestPictureInPicture();
+--- a/Source/WebCore/Modules/pictureinpicture/HTMLVideoElementPictureInPicture.cpp
++++ b/Source/WebCore/Modules/pictureinpicture/HTMLVideoElementPictureInPicture.cpp
+@@ -132,11 +132,18 @@
+         return;
+     }
+ 
++#if ENABLE(VIDEO_PRESENTATION_MODE)
+     if (videoElement.webkitSupportsPresentationMode(HTMLVideoElement::VideoPresentationMode::PictureInPicture)) {
+         videoElementPictureInPicture->m_enterPictureInPicturePromise = WTF::move(promise);
+         videoElement.webkitSetPresentationMode(HTMLVideoElement::VideoPresentationMode::PictureInPicture);
+     } else
+         promise->reject(ExceptionCode::NotSupportedError, "The video element does not support the Picture-in-Picture mode."_s);
++#else
++    // LDS device-lab (LDS_PICTURE_IN_PICTURE, native/webkit 0044): this port has no picture-in-picture window (0031's
++    // presentation mode leaves the video inline, which would leave this promise pending): after Safari's own checks
++    // the request is refused, as Safari refuses one the platform does not allow.
++    promise->reject(ExceptionCode::NotAllowedError);
++#endif
+ }
+ 
+ bool HTMLVideoElementPictureInPicture::autoPictureInPicture(HTMLVideoElement& videoElement)
+--- a/Source/WebCore/Modules/pictureinpicture/PictureInPictureEvent.idl
++++ b/Source/WebCore/Modules/pictureinpicture/PictureInPictureEvent.idl
+@@ -36,6 +36,7 @@
+ [
+     Conditional=PICTURE_IN_PICTURE_API,
+     EnabledBySetting=PictureInPictureAPIEnabled,
++    EnabledByDeprecatedGlobalSetting=LdsPictureInPictureEnabled,
+     Exposed=Window
+ ] interface PictureInPictureEvent : Event {
+     constructor([AtomString] DOMString type, PictureInPictureEventInit eventInitDict);
+--- a/Source/WebCore/Modules/pictureinpicture/PictureInPictureWindow.idl
++++ b/Source/WebCore/Modules/pictureinpicture/PictureInPictureWindow.idl
+@@ -28,6 +28,7 @@
+     ActiveDOMObject,
+     Conditional=PICTURE_IN_PICTURE_API,
+     EnabledBySetting=PictureInPictureAPIEnabled,
++    EnabledByDeprecatedGlobalSetting=LdsPictureInPictureEnabled,
+     Exposed=Window
+ ] interface PictureInPictureWindow : EventTarget {
+   readonly attribute long width;
+--- a/Source/WebCore/css/CSSPseudoSelectors.json
++++ b/Source/WebCore/css/CSSPseudoSelectors.json
+@@ -209,7 +209,8 @@
+             "conditional": "ENABLE(VIDEO)"
+         },
+         "picture-in-picture": {
+-            "conditional": "ENABLE(PICTURE_IN_PICTURE_API)"
++            "conditional": "ENABLE(PICTURE_IN_PICTURE_API)",
++            "settings-flag": "DeprecatedGlobalSettings::ldsPictureInPictureEnabled"
+         },
+         "placeholder-shown": {},
+         "playing": {
+--- a/Source/WebCore/html/HTMLVideoElement.cpp
++++ b/Source/WebCore/html/HTMLVideoElement.cpp
+@@ -534,6 +534,13 @@
+         webkitExitFullscreen();
+ }
+ 
++#if ENABLE(PICTURE_IN_PICTURE_API)
++void HTMLVideoElement::setPictureInPictureObserver(PictureInPictureObserver* observer)
++{
++    m_pictureInPictureObserver = observer;
++}
++#endif
++
+ #endif
+ 
+ void HTMLVideoElement::didMoveToNewDocument(Document& oldDocument, Document& newDocument)
+--- a/Source/WebCore/html/HTMLVideoElement.h
++++ b/Source/WebCore/html/HTMLVideoElement.h
+@@ -130,6 +130,9 @@
+     bool webkitSupportsPresentationMode(VideoPresentationMode) const;
+     VideoPresentationMode webkitPresentationModeForBindings() const;
+     void webkitSetPresentationMode(VideoPresentationMode);
++#if ENABLE(PICTURE_IN_PICTURE_API)
++    void setPictureInPictureObserver(PictureInPictureObserver*); // LDS device-lab: the standard API (0044)
++#endif
+ #endif
+ 
+ #if PLATFORM(MAC) && ENABLE(VIDEO_PRESENTATION_MODE)
+--- a/Source/WebCore/page/DeprecatedGlobalSettings.cpp
++++ b/Source/WebCore/page/DeprecatedGlobalSettings.cpp
+@@ -160,6 +160,12 @@
+     return ldsApplePay().value_or(false);
+ }
+ 
++bool DeprecatedGlobalSettings::ldsPictureInPictureEnabled()
++{
++    static const bool enabled = ldsEnvironment("LDS_PICTURE_IN_PICTURE");
++    return enabled;
++}
++
+ bool DeprecatedGlobalSettings::ldsWebPageNamespaceEnabled()
+ {
+     static const bool enabled = ldsEnvironment("LDS_WEB_PAGE_NAMESPACE");
+--- a/Source/WebCore/page/DeprecatedGlobalSettings.h
++++ b/Source/WebCore/page/DeprecatedGlobalSettings.h
+@@ -115,6 +115,7 @@
+     // LDS device-lab: Safari's API set (native/webkit 0030-0032), from the web process environment; unset: absent.
+     WEBCORE_EXPORT static bool ldsApplePayEnabled(); // LDS_APPLE_PAY (0043): ApplePaySession, PaymentRequest's Apple Pay method
+     static bool ldsApplePayCanMakePayments(); // LDS_APPLE_PAY=can-pay: canMakePayments() is true
++    static bool ldsPictureInPictureEnabled(); // LDS_PICTURE_IN_PICTURE (0044): the standard Picture-in-Picture API
+     static bool ldsWebPageNamespaceEnabled(); // LDS_WEB_PAGE_NAMESPACE: window.browser
+     static bool ldsWebAuthnEnabled(); // LDS_WEBAUTHN: Credential, CredentialsContainer, PublicKeyCredential, navigator.credentials (0042)
+     static bool ldsAirPlayEnabled(); // LDS_AIRPLAY: AirPlay's media element surface, no receiver
+--- a/Source/WebCore/platform/PictureInPictureSupport.h
++++ b/Source/WebCore/platform/PictureInPictureSupport.h
+@@ -25,11 +25,19 @@
+ 
+ #pragma once
+ 
++#if !ENABLE(VIDEO_PRESENTATION_MODE) && ENABLE(PICTURE_IN_PICTURE_API)
++#include "DeprecatedGlobalSettings.h"
++#endif
++
+ namespace WebCore {
+ 
+ #if ENABLE(VIDEO_PRESENTATION_MODE)
+ WEBCORE_EXPORT void setSupportsPictureInPicture(bool);
+ WEBCORE_EXPORT bool supportsPictureInPicture();
++#elif ENABLE(PICTURE_IN_PICTURE_API)
++// LDS device-lab: picture-in-picture is supported as on the device with LDS_PICTURE_IN_PICTURE (native/webkit 0044);
++// this port has no picture-in-picture window (HTMLVideoElementPictureInPicture::requestPictureInPicture).
++inline bool supportsPictureInPicture() { return DeprecatedGlobalSettings::ldsPictureInPictureEnabled(); }
+ #else
+ constexpr bool supportsPictureInPicture() { return false; }
+ #endif

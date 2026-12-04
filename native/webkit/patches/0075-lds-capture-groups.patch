@@ -1,0 +1,43 @@
+Subject: [PATCH] LDS: capture groups
+
+LDS-Features: capture_groups
+--- a/Source/WebCore/platform/mock/MockRealtimeMediaSourceCenter.cpp
++++ b/Source/WebCore/platform/mock/MockRealtimeMediaSourceCenter.cpp
+@@ -183,6 +183,7 @@
+         bool firstMicrophone = true;
+         bool firstSpeaker = true;
+         uint32_t index = 0;
++        HashMap<String, String> groups; // 0075: persistent ID -> the device's groupId class
+         for (auto& item : *items) {
+             RefPtr object = item->asObject();
+             auto kind = object ? object->getString("kind"_s) : String();
+@@ -190,6 +191,11 @@
+             if (label.isEmpty() || label.length() > 127)
+                 return std::nullopt;
+             auto persistentId = makeString("lds-capture-device-"_s, ++index);
++            if (auto group = object->getString("group"_s); !group.isEmpty()) {
++                if (group.length() > 32)
++                    return std::nullopt;
++                groups.add(persistentId, WTF::move(group));
++            }
+             if (kind == "camera"_s) {
+                 auto properties = std::get<MockCameraProperties>(camera->properties);
+                 properties.facingMode = object->getString("facing"_s) == "environment"_s ? VideoFacingMode::Environment : VideoFacingMode::User;
+@@ -242,6 +248,17 @@
+             else
+                 return std::nullopt;
+         }
++        // 0075: a speaker of a microphone's group is related to that microphone, so the two share a groupId (as a
++        // device's codec lists them); a speaker of a group without a microphone gets that group's own
++        for (auto& device : result.devices) {
++            auto group = groups.get(device.persistentId);
++            if (!device.isSpeaker() || group.isEmpty())
++                continue;
++            auto microphone = std::ranges::find_if(result.devices, [&](auto& other) {
++                return other.isMicrophone() && groups.get(other.persistentId) == group;
++            });
++            std::get<MockSpeakerProperties>(device.properties).relatedMicrophoneId = microphone != result.devices.end() ? microphone->persistentId : makeString("lds-capture-group-"_s, group);
++        }
+         return result;
+     }();
+     return list.get();

@@ -1,0 +1,75 @@
+macOS: screen cocoa
+--- a/Source/WebCore/platform/mac/PlatformScreenMac.mm
++++ b/Source/WebCore/platform/mac/PlatformScreenMac.mm
+@@ -40,6 +40,7 @@
+ #import <pal/spi/cg/CoreGraphicsSPI.h>
+ #import <pal/spi/cocoa/AVFoundationSPI.h>
+ #import <wtf/ProcessPrivilege.h>
++#import <wtf/text/StringToIntegerConversion.h>
+ 
+ #import <pal/cocoa/AVFoundationSoftLink.h>
+ 
+@@ -129,11 +130,63 @@
+ }
+ #endif
+ 
++// LDS device-lab: the captured device's one screen, from LDS_SCREEN_SIZE ("width,height" in CSS pixels, each an
++// integer above 0), instead of this Mac's: a session over SSH has no screen at all (NSScreen lists none, so a page
++// saw 0x0) and a logged-in Mac its own displays. Its available area is LDS_SCREEN_AVAIL's ("left,top,width,height"),
++// else the whole screen (0012's parameter on GTK); LDS_COLOR_GAMUT=p3 a Display P3 screen and LDS_DYNAMIC_RANGE=high
++// an HDR one (0012's), else sRGB without HDR. 24-bit color, 8 bits a component, as every Apple display reports.
++// Unset, empty or malformed: this Mac's screens (stock).
++static std::optional<Vector<int>> ldsIntegers(const char* name, size_t count)
++{
++    const char* value = getenv(name);
++    if (!value || !*value)
++        return std::nullopt;
++    Vector<int> numbers;
++    for (auto part : StringView::fromLatin1(value).split(',')) {
++        auto number = parseInteger<int>(part);
++        if (!number)
++            return std::nullopt;
++        numbers.append(*number);
++    }
++    if (numbers.size() != count || numbers[count - 2] <= 0 || numbers[count - 1] <= 0)
++        return std::nullopt;
++    return numbers;
++}
++
++static std::optional<ScreenData> ldsScreenData()
++{
++    auto size = ldsIntegers("LDS_SCREEN_SIZE", 2);
++    if (!size)
++        return std::nullopt;
++    auto equals = [](const char* name, const char* expected) {
++        const char* value = getenv(name);
++        return value && !strcmp(value, expected);
++    };
++    ScreenData data;
++    data.screenRect = FloatRect(0, 0, (*size)[0], (*size)[1]);
++    auto avail = ldsIntegers("LDS_SCREEN_AVAIL", 4);
++    data.screenAvailableRect = avail ? FloatRect((*avail)[0], (*avail)[1], (*avail)[2], (*avail)[3]) : data.screenRect;
++    data.screenSupportsExtendedColor = equals("LDS_COLOR_GAMUT", "p3");
++    data.colorSpace = data.screenSupportsExtendedColor ? DestinationColorSpace::DisplayP3() : DestinationColorSpace::SRGB();
++    data.screenDepth = 24;
++    data.screenDepthPerComponent = 8;
++    data.screenSupportsHighDynamicRange = equals("LDS_DYNAMIC_RANGE", "high");
++    data.preferredDynamicRangeMode = data.screenSupportsHighDynamicRange ? DynamicRangeMode::HLG : DynamicRangeMode::Standard;
++    return data;
++}
++
+ ScreenProperties collectScreenProperties()
+ {
+     ASSERT(hasProcessPrivilege(ProcessPrivilege::CanCommunicateWithWindowServer));
+ 
+     ScreenProperties screenProperties;
++    if (auto data = ldsScreenData()) {
++        // LDS device-lab: the device's screen alone, under this Mac's main display ID (the page's window is there)
++        auto displayID = CGMainDisplayID() ? CGMainDisplayID() : 1;
++        screenProperties.screenDataMap.set(displayID, WTF::move(*data));
++        screenProperties.primaryDisplayID = displayID;
++        return screenProperties;
++    }
+     bool screenHasInvertedColors = [[NSWorkspace sharedWorkspace] accessibilityDisplayShouldInvertColors];
+ 
+     auto screenSupportsHighDynamicRange = [](PlatformDisplayID displayID, DynamicRangeMode& dynamicRangeMode) {

@@ -1,0 +1,486 @@
+LDS-Features: api_platform
+--- a/content/app/lds_switches_c.inc
++++ b/content/app/lds_switches_c.inc
+@@ -6,6 +6,14 @@
+ 
+ inline constexpr SwitchRow kSwitchesC[] = {
+     {},  // no switch (an array may not be empty); rows below
++    // patch 0040 (api_platform): the platform whose web API answers the build gives
++    // (third_party/blink/public/common/lds_api_platform.h)
++    {.name = "lds-api-platform",
++     .problem = [](std::string_view v) -> const char* {
++       return v == "android" || v == "mac" || v == "win" || v == "chromeos"
++                  ? nullptr
++                  : "not android, mac, win or chromeos";
++     }},
+ };
+ 
+ }  // namespace content::lds
+--- a/lds/tests_c.gni
++++ b/lds/tests_c.gni
+@@ -1,4 +1,4 @@
+ # Local Device Studio, chain C (Blink surfaces, patches 0040-0049): its sources and deps of
+ # lds_unittests (lds/BUILD.gn, patch 0019). Only this chain's patches change this file.
+-lds_tests_c_sources = []
++lds_tests_c_sources = [ "api_platform_unittest.cc" ]
+ lds_tests_c_deps = []
+--- /dev/null
++++ b/lds/api_platform_unittest.cc
+@@ -0,0 +1,25 @@
++// Local Device Studio (see native/chromium in LDS), chain C: the startup check's row of patch 0040
++// (content/app/lds_switches_c.inc): --lds-api-platform names a platform Chrome ships on.
++
++#include "content/app/lds_switches.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace content {
++namespace {
++
++TEST(LdsApiPlatformTest, TheSwitchNamesAPlatformOfChrome) {
++  for (const char* v : {"android", "mac", "win", "chromeos"}) {
++    EXPECT_EQ(lds::LdsSwitchProblem("lds-api-platform", v), nullptr) << v;
++  }
++  for (const char* v : {"", "linux", "ios", "Android", "android,mac"}) {
++    EXPECT_STREQ(lds::LdsSwitchProblem("lds-api-platform", v), "not android, mac, win or chromeos")
++        << v;
++  }
++  base::CommandLine cl(base::CommandLine::NO_PROGRAM);
++  cl.AppendSwitchASCII("lds-api-platform", "ios");
++  EXPECT_EQ(LdsSwitchError(cl),
++            "LDS: --lds-api-platform not android, mac, win or chromeos; the browser does not start");
++}
++
++}  // namespace
++}  // namespace content
+--- /dev/null
++++ b/third_party/blink/public/common/lds_api_platform.h
+@@ -0,0 +1,48 @@
++// Local Device Studio (see native/chromium in LDS), patch 0040 (feature api_platform): the platform
++// whose web API answers this Linux build gives, from --lds-api-platform=android|mac|win|chromeos
++// (absent: Linux, the build's own). The startup check (content/app/lds_switches_c.inc) refuses
++// other values and patch 0014 copies the switch to every child process, so the browser and its
++// renderers agree. Where Chromium compiles a platform's answer with BUILDFLAG(IS_ANDROID) or a
++// browser-side service exists on that platform only, the LDS code asks this instead. Which Blink
++// runtime features are on is not decided here: LDS passes the platform's set with the stock
++// --enable-blink-features / --disable-blink-features (lds-build.json "blink_features").
++
++#ifndef THIRD_PARTY_BLINK_PUBLIC_COMMON_LDS_API_PLATFORM_H_
++#define THIRD_PARTY_BLINK_PUBLIC_COMMON_LDS_API_PLATFORM_H_
++
++#include <string>
++
++#include "base/command_line.h"
++#include "base/time/time.h"
++
++namespace blink::lds {
++
++enum class ApiPlatform { kLinux, kAndroid, kMac, kWin, kChromeOS };
++
++inline ApiPlatform GetApiPlatform() {
++  static const ApiPlatform platform = [] {
++    if (!base::CommandLine::InitializedForCurrentProcess()) {
++      return ApiPlatform::kLinux;
++    }
++    const std::string v =
++        base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII("lds-api-platform");
++    return v == "android"    ? ApiPlatform::kAndroid
++           : v == "mac"      ? ApiPlatform::kMac
++           : v == "win"      ? ApiPlatform::kWin
++           : v == "chromeos" ? ApiPlatform::kChromeOS
++                             : ApiPlatform::kLinux;
++  }();
++  return platform;
++}
++
++inline bool ApiPlatformIsAndroid() {
++  return GetApiPlatform() == ApiPlatform::kAndroid;
++}
++
++// How long a person takes to dismiss a sheet or chooser the page opened (share sheet, contact
++// picker, Bluetooth chooser) when nobody picks anything: one fixed value, never per launch.
++inline constexpr base::TimeDelta kDismissDelay = base::Milliseconds(1200);
++
++}  // namespace blink::lds
++
++#endif  // THIRD_PARTY_BLINK_PUBLIC_COMMON_LDS_API_PLATFORM_H_
+--- a/third_party/blink/renderer/modules/permissions/permission_utils.cc
++++ b/third_party/blink/renderer/modules/permissions/permission_utils.cc
+@@ -7,6 +7,7 @@
+ #include <utility>
+ 
+ #include "build/build_config.h"
++#include "third_party/blink/public/common/lds_api_platform.h"  // Local Device Studio
+ #include "third_party/blink/public/mojom/permissions/permission.mojom-blink.h"
+ #include "third_party/blink/public/mojom/permissions/permission_status.mojom-blink-forward.h"
+ #include "third_party/blink/public/mojom/permissions/permission_status.mojom-blink.h"
+@@ -430,22 +431,26 @@
+ 
+     case V8PermissionName::Enum::kKeyboardLock: {
+ #if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
+-      return CreatePermissionDescriptor(PermissionName::KEYBOARD_LOCK);
+-#else
++      // Local Device Studio: Android has no such permission (--lds-api-platform).
++      if (!lds::ApiPlatformIsAndroid()) {
++        return CreatePermissionDescriptor(PermissionName::KEYBOARD_LOCK);
++      }
++#endif  // !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
+       exception_state.ThrowTypeError(
+           "The Keyboard Lock permission isn't available on this platform.");
+       return nullptr;
+-#endif  // !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
+     }
+ 
+     case V8PermissionName::Enum::kPointerLock: {
+ #if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
+-      return CreatePermissionDescriptor(PermissionName::POINTER_LOCK);
+-#else
++      // Local Device Studio: Android has no such permission (--lds-api-platform).
++      if (!lds::ApiPlatformIsAndroid()) {
++        return CreatePermissionDescriptor(PermissionName::POINTER_LOCK);
++      }
++#endif  // !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
+       exception_state.ThrowTypeError(
+           "The Pointer Lock permission isn't available on this platform.");
+       return nullptr;
+-#endif  // !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
+     }
+ 
+     case V8PermissionName::Enum::kFullscreen: {
+--- a/third_party/blink/renderer/modules/webshare/navigator_share.cc
++++ b/third_party/blink/renderer/modules/webshare/navigator_share.cc
+@@ -10,6 +10,7 @@
+ 
+ #include "base/files/safe_base_name.h"
+ #include "build/build_config.h"
++#include "third_party/blink/public/common/lds_api_platform.h"  // Local Device Studio
+ #include "services/network/public/mojom/permissions_policy/permissions_policy_feature.mojom-blink.h"
+ #include "third_party/abseil-cpp/absl/cleanup/cleanup.h"
+ #include "third_party/blink/public/common/frame/user_activation_update_scope.h"
+@@ -45,6 +46,10 @@
+ #else
+ constexpr uint32_t kMaxTextLength = 1U * 1024 * 1024;
+ #endif
++// Local Device Studio: Android's limit under --lds-api-platform=android.
++uint32_t LdsMaxTextLength() {
++  return lds::ApiPlatformIsAndroid() ? 120U * 1024 : kMaxTextLength;
++}
+ constexpr uint32_t kMaxUrlLength = 16U * 1024;
+ 
+ // Gets the human-friendly error message for a ShareError. |error| must not be
+@@ -250,7 +255,7 @@
+ // the platform-specific bug, it is explicitly skipping section §2.1.2 step 2 of
+ // the Web Share spec. https://www.w3.org/TR/web-share/#share-method
+ #if !BUILDFLAG(IS_ANDROID)
+-  if (!clients_.empty()) {
++  if (!clients_.empty() && !lds::ApiPlatformIsAndroid()) {
+     exception_state.ThrowDOMException(DOMExceptionCode::kInvalidStateError,
+                                       "An earlier share has not yet completed.");
+     return EmptyPromise();
+@@ -303,7 +308,7 @@
+   }
+ 
+   if ((data->hasTitle() && data->title().length() > kMaxTitleLength) ||
+-      (data->hasText() && data->text().length() > kMaxTextLength) ||
++      (data->hasText() && data->text().length() > LdsMaxTextLength()) ||
+       (data->hasUrl() && data->url().length() > kMaxUrlLength)) {
+     execution_context->AddConsoleMessage(
+         mojom::blink::ConsoleMessageSource::kJavaScript,
+--- a/third_party/blink/renderer/modules/speech/speech_recognition.cc
++++ b/third_party/blink/renderer/modules/speech/speech_recognition.cc
+@@ -34,6 +34,7 @@
+ #include "base/metrics/histogram_functions.h"
+ #include "base/time/time.h"
+ #include "build/build_config.h"
++#include "third_party/blink/public/common/lds_api_platform.h"  // Local Device Studio
+ #include "media/base/audio_parameters.h"
+ #include "media/base/channel_layout.h"
+ #include "media/base/media_switches.h"
+@@ -677,6 +678,10 @@
+ #if BUILDFLAG(IS_ANDROID)
+   if (!GetPage()->IsPageVisible())
+     abort();
++#else
++  if (lds::ApiPlatformIsAndroid() && !GetPage()->IsPageVisible()) {  // Local Device Studio
++    abort();
++  }
+ #endif
+ }
+ 
+--- a/chrome/browser/chrome_browser_interface_binders.cc
++++ b/chrome/browser/chrome_browser_interface_binders.cc
+@@ -129,6 +129,15 @@
+ #include "third_party/blink/public/mojom/webshare/webshare.mojom.h"
+ #endif
+ 
++#if BUILDFLAG(IS_LINUX)  // Local Device Studio (patch 0040, see native/chromium in LDS)
++#include "base/containers/flat_set.h"
++#include "base/task/sequenced_task_runner.h"
++#include "services/device/public/mojom/nfc.mojom.h"
++#include "third_party/blink/public/common/lds_api_platform.h"
++#include "third_party/blink/public/mojom/digital_goods/digital_goods.mojom.h"
++#include "third_party/blink/public/mojom/webshare/webshare.mojom.h"
++#endif
++
+ #if BUILDFLAG(ENABLE_SPEECH_SERVICE)
+ #include "chrome/browser/accessibility/live_caption/live_caption_controller_factory.h"
+ #include "chrome/browser/accessibility/live_caption/live_caption_speech_recognition_host.h"
+@@ -295,6 +304,104 @@
+ }
+ #endif
+ 
++#if BUILDFLAG(IS_LINUX)
++// Local Device Studio (patch 0040): the share sheet of Chrome on Android, macOS, Windows and
++// ChromeOS when the person picks no target. This Linux build has no sheet, so share() ends as
++// there once it is dismissed: AbortError "Share canceled" (ShareError::CANCELED).
++class LdsShareService : public blink::mojom::ShareService {
++ public:
++  static void Create(content::RenderFrameHost*,
++                     mojo::PendingReceiver<blink::mojom::ShareService> receiver) {
++    mojo::MakeSelfOwnedReceiver(std::make_unique<LdsShareService>(),
++                                std::move(receiver));
++  }
++
++  void Share(const std::string&,
++             const std::string&,
++             const GURL&,
++             std::vector<blink::mojom::SharedFilePtr>,
++             ShareCallback callback) override {
++    base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++        FROM_HERE,
++        base::BindOnce(std::move(callback), blink::mojom::ShareError::CANCELED),
++        blink::lds::kDismissDelay);
++  }
++};
++
++// Local Device Studio (patch 0040): Digital Goods of Chrome on Android and ChromeOS in a browser
++// tab, not a Trusted Web Activity: as DigitalGoodsFactoryImpl answers there
++// (chrome/browser/apps/digital_goods), "unsupported payment method" for another method than Play
++// Billing, else "unsupported context".
++class LdsDigitalGoodsFactory : public payments::mojom::DigitalGoodsFactory {
++ public:
++  static void Create(content::RenderFrameHost*,
++                     mojo::PendingReceiver<payments::mojom::DigitalGoodsFactory> receiver) {
++    mojo::MakeSelfOwnedReceiver(std::make_unique<LdsDigitalGoodsFactory>(),
++                                std::move(receiver));
++  }
++
++  void CreateDigitalGoods(const std::string& payment_method,
++                          CreateDigitalGoodsCallback callback) override {
++    std::move(callback).Run(
++        payment_method == "https://play.google.com/billing"
++            ? payments::mojom::CreateDigitalGoodsResponseCode::kUnsupportedContext
++            : payments::mojom::CreateDigitalGoodsResponseCode::kUnsupportedPaymentMethod,
++        mojo::NullRemote());
++  }
++};
++
++// Local Device Studio (patch 0040): Chrome on Android's NFC reader with no tag near the phone
++// (services/device/nfc/android NfcImpl): scan() starts and reads nothing, write() and
++// makeReadOnly() wait for a tag until they are aborted or replaced. Linux has no NFC service:
++// without this binder an NDEFReader with "nfc" granted (DevTools can grant it) would end the
++// renderer with a bad mojo message.
++class LdsNfc : public device::mojom::NFC {
++ public:
++  static void Create(content::RenderFrameHost*,
++                     mojo::PendingReceiver<device::mojom::NFC> receiver) {
++    mojo::MakeSelfOwnedReceiver(std::make_unique<LdsNfc>(), std::move(receiver));
++  }
++
++  void SetClient(mojo::PendingRemote<device::mojom::NFCClient>) override {}  // no tag: no reading
++  void Push(device::mojom::NDEFMessagePtr,
++            device::mojom::NDEFWriteOptionsPtr,
++            PushCallback callback) override {
++    Cancel(push_, "Push is cancelled due to a new push request.");
++    push_ = std::move(callback);
++  }
++  void CancelPush() override { Cancel(push_, "The push operation is cancelled."); }
++  void MakeReadOnly(MakeReadOnlyCallback callback) override {
++    Cancel(read_only_, "Make read-only is cancelled due to a new make read-only request.");
++    read_only_ = std::move(callback);
++  }
++  void CancelMakeReadOnly() override {
++    Cancel(read_only_, "The make read-only operation is cancelled.");
++  }
++  void Watch(uint32_t id, WatchCallback callback) override {
++    std::move(callback).Run(
++        watches_.insert(id).second
++            ? nullptr
++            : device::mojom::NDEFError::New(
++                  device::mojom::NDEFErrorType::NOT_READABLE,
++                  "Cannot start because the received scan request is duplicate."));
++  }
++  void CancelWatch(uint32_t id) override { watches_.erase(id); }
++
++ private:
++  static void Cancel(base::OnceCallback<void(device::mojom::NDEFErrorPtr)>& pending,
++                     const char* message) {
++    if (pending) {
++      std::move(pending).Run(device::mojom::NDEFError::New(
++          device::mojom::NDEFErrorType::OPERATION_CANCELLED, message));
++    }
++  }
++
++  PushCallback push_;  // one pending operation of each kind, as NfcImpl keeps
++  MakeReadOnlyCallback read_only_;
++  base::flat_set<uint32_t> watches_;
++};
++#endif  // BUILDFLAG(IS_LINUX)
++
+ void BindNetworkHintsHandler(
+     content::RenderFrameHost* frame_host,
+     mojo::PendingReceiver<network_hints::mojom::NetworkHintsHandler> receiver) {
+@@ -569,6 +676,20 @@
+   map->Add<blink::mojom::ShareService>(
+       &ForwardToJavaFrame<blink::mojom::ShareService>);
+ #endif
++#if BUILDFLAG(IS_LINUX)
++  // Local Device Studio (patch 0040): the services --enable-blink-features exposes for the
++  // platform the build presents; without a binder the first call would end the renderer.
++  if (blink::lds::GetApiPlatform() != blink::lds::ApiPlatform::kLinux) {
++    map->Add<blink::mojom::ShareService>(&LdsShareService::Create);
++  }
++  if (blink::lds::GetApiPlatform() == blink::lds::ApiPlatform::kAndroid ||
++      blink::lds::GetApiPlatform() == blink::lds::ApiPlatform::kChromeOS) {
++    map->Add<payments::mojom::DigitalGoodsFactory>(&LdsDigitalGoodsFactory::Create);
++  }
++  if (blink::lds::GetApiPlatform() == blink::lds::ApiPlatform::kAndroid) {
++    map->Add<device::mojom::NFC>(&LdsNfc::Create);  // WebNFC is Android's only
++  }
++#endif
+ 
+   map->Add<network_hints::mojom::NetworkHintsHandler>(&BindNetworkHintsHandler);
+   map->Add<media::mojom::OnDeviceSpeechRecognition>(
+--- a/components/permissions/contexts/nfc_permission_context.cc
++++ b/components/permissions/contexts/nfc_permission_context.cc
+@@ -5,6 +5,7 @@
+ #include "components/permissions/contexts/nfc_permission_context.h"
+ 
+ #include "build/build_config.h"
++#include "third_party/blink/public/common/lds_api_platform.h"  // Local Device Studio
+ #include "components/content_settings/browser/page_specific_content_settings.h"
+ #include "components/permissions/permission_decision.h"
+ #include "components/permissions/permission_request_id.h"
+@@ -36,6 +37,13 @@
+   return ContentSettingPermissionContextBase::GetContentSettingStatusInternal(
+       render_frame_host, requesting_origin, embedding_origin);
+ #else
++  // Local Device Studio (patch 0040): Android's state, the profile's setting (ask by default).
++  if (blink::lds::ApiPlatformIsAndroid() && render_frame_host &&
++      render_frame_host->IsInPrimaryMainFrame() &&
++      !render_frame_host->GetLastCommittedOrigin().opaque()) {
++    return ContentSettingPermissionContextBase::GetContentSettingStatusInternal(
++        render_frame_host, requesting_origin, embedding_origin);
++  }
+   return CONTENT_SETTING_BLOCK;
+ #endif
+ }
+@@ -43,6 +51,16 @@
+ void NfcPermissionContext::DecidePermission(
+     std::unique_ptr<PermissionRequestData> request_data,
+     BrowserPermissionCallback callback) {
++#if !BUILDFLAG(IS_ANDROID)
++  // Local Device Studio (patch 0040): this build has no NFC prompt; a request ends as Android's
++  // prompt nobody answers, dismissed: denied this time, the setting stays as it was.
++  if (blink::lds::ApiPlatformIsAndroid()) {
++    std::move(callback).Run(content::PermissionResult(
++        blink::mojom::PermissionStatus::DENIED,
++        content::PermissionStatusSource::UNSPECIFIED));
++    return;
++  }
++#endif
+   if (!request_data->user_gesture) {
+     std::move(callback).Run(content::PermissionResult(
+         blink::mojom::PermissionStatus::DENIED,
+--- a/content/browser/bluetooth/web_bluetooth_service_impl.cc
++++ b/content/browser/bluetooth/web_bluetooth_service_impl.cc
+@@ -10,6 +10,9 @@
+ 
+ #include "content/browser/bluetooth/web_bluetooth_service_impl.h"
+ 
++#include "base/task/sequenced_task_runner.h"
++#include "third_party/blink/public/common/lds_api_platform.h"  // Local Device Studio
++
+ #include <algorithm>
+ #include <memory>
+ #include <utility>
+@@ -816,6 +819,14 @@
+     return;
+   }
+ 
++  // Local Device Studio (patch 0040): the Bluetooth radio of the presented phone or computer
++  // (Chrome exposes Web Bluetooth on Android, macOS, Windows and ChromeOS); the host's adapter is
++  // never asked.
++  if (blink::lds::GetApiPlatform() != blink::lds::ApiPlatform::kLinux) {
++    std::move(callback).Run(/*result=*/true);
++    return;
++  }
++
+   if (!BluetoothAdapterFactoryWrapper::Get().IsLowEnergySupported()) {
+     std::move(callback).Run(/*result=*/false);
+     return;
+@@ -873,6 +884,19 @@
+     return;
+   }
+ 
++  // Local Device Studio (patch 0040): the device chooser that the person closes without picking a
++  // device (NotFoundError "User cancelled the requestDevice() chooser."); the host's adapter is
++  // never asked.
++  if (blink::lds::GetApiPlatform() != blink::lds::ApiPlatform::kLinux) {
++    base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++        FROM_HERE,
++        base::BindOnce(std::move(callback),
++                       blink::mojom::WebBluetoothResult::CHOOSER_CANCELLED,
++                       /*device=*/nullptr),
++        blink::lds::kDismissDelay);
++    return;
++  }
++
+   if (!GetAdapter() &&
+       !BluetoothAdapterFactoryWrapper::Get().IsLowEnergySupported()) {
+     std::move(callback).Run(
+--- a/content/browser/contacts/contacts_manager_impl.cc
++++ b/content/browser/contacts/contacts_manager_impl.cc
+@@ -22,11 +22,33 @@
+ #if BUILDFLAG(IS_ANDROID)
+ #include "content/browser/contacts/contacts_provider_android.h"
+ #endif
++#include "base/task/sequenced_task_runner.h"
++#include "third_party/blink/public/common/lds_api_platform.h"  // Local Device Studio
+ 
+ namespace content {
+ 
+ namespace {
+ 
++// Local Device Studio (patch 0040): the contact picker of Chrome on Android when the person
++// dismisses it: select() resolves with no contacts (ContactsProviderAndroid ends the list empty).
++class LdsContactsProvider : public ContactsProvider {
++ public:
++  void Select(bool,
++              bool,
++              bool,
++              bool,
++              bool,
++              bool,
++              ContactsSelectedCallback callback) override {
++    base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++        FROM_HERE,
++        base::BindOnce(std::move(callback),
++                       std::vector<blink::mojom::ContactInfoPtr>(),
++                       /*percentage_shared=*/0, PROPERTIES_NONE),
++        blink::lds::kDismissDelay);
++  }
++};
++
+ std::unique_ptr<ContactsProvider> CreateProvider(
+     RenderFrameHost& render_frame_host) {
+   if (render_frame_host.GetParentOrOuterDocument())
+@@ -34,6 +56,9 @@
+ #if BUILDFLAG(IS_ANDROID)
+   return std::make_unique<ContactsProviderAndroid>(&render_frame_host);
+ #else
++  if (blink::lds::ApiPlatformIsAndroid()) {
++    return std::make_unique<LdsContactsProvider>();
++  }
+   return nullptr;
+ #endif
+ }

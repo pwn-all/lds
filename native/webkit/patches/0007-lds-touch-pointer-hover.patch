@@ -1,0 +1,119 @@
+Subject: [PATCH] LDS: touch pointer hover
+
+--- a/Source/WebCore/page/Navigator.cpp
++++ b/Source/WebCore/page/Navigator.cpp
+@@ -64,6 +64,7 @@
+ #include <wtf/StdLibExtras.h>
+ #include <wtf/TZoneMallocInlines.h>
+ #include <wtf/WeakPtr.h>
++#include <wtf/text/StringToIntegerConversion.h>
+ 
+ namespace WebCore {
+ 
+@@ -452,6 +453,15 @@
+ 
+ int Navigator::maxTouchPoints() const
+ {
++    // LDS device-lab: the captured device's touch points, from LDS_MAX_TOUCH_POINTS (0-10; otherwise stock).
++    static const int ldsTouchPoints = [] {
++        const char* value = getenv("LDS_MAX_TOUCH_POINTS");
++        auto points = value ? parseInteger<int>(StringView::fromLatin1(value)) : std::nullopt;
++        return points && *points >= 0 && *points <= 10 ? *points : -1;
++    }();
++    if (ldsTouchPoints >= 0)
++        return ldsTouchPoints;
++
+ #if ENABLE(IOS_TOUCH_EVENTS) && !PLATFORM(MACCATALYST)
+     RefPtr document = this->document();
+     if (!document || !document->quirks().needsZeroMaxTouchPointsQuirk())
+--- a/Source/WebCore/platform/gtk/PlatformScreenGtk.cpp
++++ b/Source/WebCore/platform/gtk/PlatformScreenGtk.cpp
+@@ -38,6 +38,7 @@
+ #include "ScreenProperties.h"
+ #include "SystemSettings.h"
+ #include "Widget.h"
++#include <wtf/text/StringToIntegerConversion.h>
+ 
+ namespace WebCore {
+ 
+@@ -129,6 +130,16 @@
+ #if ENABLE(TOUCH_EVENTS)
+ bool screenHasTouchDevice()
+ {
++    // LDS device-lab: a touch screen exactly when LDS_MAX_TOUCH_POINTS (0-10; otherwise stock) is above 0. This is the
++    // default of the TouchEventDOMAttributesEnabled setting: the ontouch* attributes follow the captured device.
++    static const int ldsTouchPoints = [] {
++        const char* value = getenv("LDS_MAX_TOUCH_POINTS");
++        auto points = value ? parseInteger<int>(StringView::fromLatin1(value)) : std::nullopt;
++        return points && *points >= 0 && *points <= 10 ? *points : -1;
++    }();
++    if (ldsTouchPoints >= 0)
++        return ldsTouchPoints > 0;
++
+     Ref platformScreen = PlatformScreen::singleton();
+     return platformScreen->screenProperties().screenHasTouchDevice;
+ }
+--- a/Source/WebKit/WebProcess/WebPage/glib/WebPageGLib.cpp
++++ b/Source/WebKit/WebProcess/WebPage/glib/WebPageGLib.cpp
+@@ -398,18 +398,52 @@
+     return WebCore::standardUserAgentForURL(url);
+ }
+ 
++// LDS device-lab: the captured device's pointer (LDS_POINTER: coarse or fine) and hover (LDS_HOVER: none or hover),
++// as its only pointing device, for the pointer, any-pointer, hover and any-hover media features. Otherwise stock.
++static std::optional<PointerCharacteristics> ldsPointer()
++{
++    static const std::optional<PointerCharacteristics> pointer = []() -> std::optional<PointerCharacteristics> {
++        const char* value = getenv("LDS_POINTER");
++        if (value && !strcmp(value, "coarse"))
++            return PointerCharacteristics::Coarse;
++        if (value && !strcmp(value, "fine"))
++            return PointerCharacteristics::Fine;
++        return std::nullopt;
++    }();
++    return pointer;
++}
++
++static std::optional<bool> ldsHover()
++{
++    static const std::optional<bool> hover = []() -> std::optional<bool> {
++        const char* value = getenv("LDS_HOVER");
++        if (value && !strcmp(value, "hover"))
++            return true;
++        if (value && !strcmp(value, "none"))
++            return false;
++        return std::nullopt;
++    }();
++    return hover;
++}
++
+ bool WebPage::hoverSupportedByPrimaryPointingDevice() const
+ {
++    if (auto hover = ldsHover())
++        return *hover;
+     return WebProcess::singleton().primaryPointingDevice() == AvailableInputDevices::Mouse;
+ }
+ 
+ bool WebPage::hoverSupportedByAnyAvailablePointingDevice() const
+ {
++    if (auto hover = ldsHover())
++        return *hover;
+     return WebProcess::singleton().availableInputDevices().contains(AvailableInputDevices::Mouse);
+ }
+ 
+ std::optional<PointerCharacteristics> WebPage::pointerCharacteristicsOfPrimaryPointingDevice() const
+ {
++    if (auto pointer = ldsPointer())
++        return pointer;
+     const auto& primaryPointingDevice = WebProcess::singleton().primaryPointingDevice();
+     if (primaryPointingDevice == AvailableInputDevices::Mouse)
+         return PointerCharacteristics::Fine;
+@@ -420,6 +454,8 @@
+ 
+ OptionSet<PointerCharacteristics> WebPage::pointerCharacteristicsOfAllAvailablePointingDevices() const
+ {
++    if (auto pointer = ldsPointer())
++        return *pointer;
+     OptionSet<PointerCharacteristics> pointerCharacteristics;
+     const auto& availableInputs = WebProcess::singleton().availableInputDevices();
+     if (availableInputs.contains(AvailableInputDevices::Mouse))

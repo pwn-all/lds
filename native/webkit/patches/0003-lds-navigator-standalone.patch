@@ -1,0 +1,94 @@
+Subject: [PATCH] LDS: navigator standalone
+
+--- a/Source/WebCore/page/DeprecatedGlobalSettings.cpp
++++ b/Source/WebCore/page/DeprecatedGlobalSettings.cpp
+@@ -130,6 +130,23 @@
+     return singleton().m_allowsAnySSLCertificate;
+ }
+ 
++static const char* ldsEnvironment(const char* name)
++{
++    const char* value = getenv(name);
++    return value && *value ? value : nullptr;
++}
++
++bool DeprecatedGlobalSettings::ldsNavigatorStandaloneEnabled()
++{
++    return ldsEnvironment("LDS_NAVIGATOR_STANDALONE");
++}
++
++bool DeprecatedGlobalSettings::ldsNavigatorStandalone()
++{
++    const char* value = ldsEnvironment("LDS_NAVIGATOR_STANDALONE");
++    return value && (!strcmp(value, "true") || !strcmp(value, "1"));
++}
++
+ #if ENABLE(WEB_PUSH_NOTIFICATIONS)
+ 
+ bool DeprecatedGlobalSettings::builtInNotificationsEnabled()
+--- a/Source/WebCore/page/DeprecatedGlobalSettings.h
++++ b/Source/WebCore/page/DeprecatedGlobalSettings.h
+@@ -117,6 +117,10 @@
+     WEBCORE_EXPORT static bool NODELETE builtInNotificationsEnabled();
+ #endif
+ 
++    // LDS device-lab: Apple-only navigator surface, from the web process environment. Unset: absent, as in stock WebKitGTK.
++    static bool ldsNavigatorStandaloneEnabled(); // LDS_NAVIGATOR_STANDALONE is set
++    static bool ldsNavigatorStandalone(); // its value: "true" or "1"
++
+ #if ENABLE(MODEL_ELEMENT)
+     static void setModelDocumentEnabled(bool isEnabled) { singleton().m_modelDocumentEnabled = isEnabled; }
+     static bool modelDocumentEnabled() { return singleton().m_modelDocumentEnabled; }
+--- a/Source/WebCore/page/Navigator.cpp
++++ b/Source/WebCore/page/Navigator.cpp
+@@ -30,6 +30,7 @@
+ #include "DOMMimeTypeArray.h"
+ #include "DOMPlugin.h"
+ #include "DOMPluginArray.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "DocumentPage.h"
+ #include "DocumentQuirks.h"
+ #include "FrameInlines.h"
+@@ -361,16 +362,12 @@
+     return page->cookieJar().cookiesEnabled(*document);
+ }
+ 
+-#if ENABLE(NAVIGATOR_STANDALONE)
+-
++// LDS device-lab: the captured device's value, from LDS_NAVIGATOR_STANDALONE (the attribute is absent while it is unset).
+ bool Navigator::standalone() const
+ {
+-    auto* frame = this->frame();
+-    return frame && frame->settings().standalone();
++    return DeprecatedGlobalSettings::ldsNavigatorStandalone();
+ }
+ 
+-#endif
+-
+ GPU* Navigator::gpu()
+ {
+ #if HAVE(WEBGPU_IMPLEMENTATION)
+--- a/Source/WebCore/page/Navigator.h
++++ b/Source/WebCore/page/Navigator.h
+@@ -63,9 +63,7 @@
+     void share(Document&, const ShareData&, Ref<DeferredPromise>&&);
+     NavigatorUAData& userAgentData() const;
+     
+-#if ENABLE(NAVIGATOR_STANDALONE)
+     bool NODELETE standalone() const;
+-#endif
+ 
+     int NODELETE maxTouchPoints() const;
+ 
+--- a/Source/WebCore/page/Navigator.idl
++++ b/Source/WebCore/page/Navigator.idl
+@@ -23,7 +23,8 @@
+     Exposed=Window
+ ] interface Navigator {
+     // Non-standard.
+-    [Conditional=NAVIGATOR_STANDALONE] readonly attribute boolean standalone;
++    // LDS device-lab: present only while the web process has LDS_NAVIGATOR_STANDALONE (Safari has it on iOS and macOS; stock WebKitGTK not).
++    [EnabledByDeprecatedGlobalSetting=LdsNavigatorStandaloneEnabled] readonly attribute boolean standalone;
+ 
+     [CallWith=CurrentScriptExecutionContext] readonly attribute unsigned long long hardwareConcurrency;
+ };

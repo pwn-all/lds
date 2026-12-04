@@ -1,0 +1,289 @@
+LDS-Features: screen viewport
+--- a/ui/display/display_util.cc
++++ b/ui/display/display_util.cc
+@@ -4,13 +4,42 @@
+ 
+ #include "ui/display/display_util.h"
+ 
++#include <optional>
++#include <string>
++
++#include "base/command_line.h"
+ #include "base/notreached.h"
++#include "base/strings/string_number_conversions.h"
+ #include "build/build_config.h"
+ #include "ui/display/display.h"
+ #include "ui/display/screen.h"
+ 
+ namespace display {
+ 
++namespace {
++
++// Local Device Studio: --lds-screen=WxH, the profile's screen in DIPs (CSS pixels). Every
++// ScreenInfo the browser sends to renderers then has this size at 0,0 and no taskbar.
++std::optional<gfx::Size> LdsScreenSize() {
++  static const std::optional<gfx::Size> size = []() -> std::optional<gfx::Size> {
++    const std::string v =
++        base::CommandLine::InitializedForCurrentProcess()
++            ? base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII("lds-screen")
++            : std::string();
++    const size_t x = v.find('x');
++    int w = 0, h = 0;
++    if (x == std::string::npos || !base::StringToInt(v.substr(0, x), &w) ||
++        !base::StringToInt(v.substr(x + 1), &h) || w <= 0 || h <= 0 || w > 16384 ||
++        h > 16384) {
++      return std::nullopt;
++    }
++    return gfx::Size(w, h);
++  }();
++  return size;
++}
++
++}  // namespace
++
+ // static
+ void DisplayUtil::DisplayToScreenInfo(ScreenInfo* screen_info,
+                                       const Display& display) {
+@@ -58,6 +87,18 @@
+   screen_info->display_frequency = display.display_frequency();
+   screen_info->display_id = display.id();
+   screen_info->label = display.label();
++
++  // Local Device Studio: screen.width/height/availWidth/availHeight are the profile's,
++  // availLeft/availTop 0, and the orientation is that of a display of this size at angle 0.
++  // The real displays still place windows (window.screenX/Y, outerWidth/outerHeight).
++  if (const std::optional<gfx::Size> lds = LdsScreenSize()) {
++    screen_info->rect = gfx::Rect(*lds);
++    screen_info->available_rect = screen_info->rect;
++    screen_info->orientation_angle = 0;
++    screen_info->orientation_type =
++        lds->width() >= lds->height() ? mojom::ScreenOrientation::kLandscapePrimary
++                                      : mojom::ScreenOrientation::kPortraitPrimary;
++  }
+ }
+ 
+ // static
+--- /dev/null
++++ b/content/browser/web_contents/lds_viewport.h
+@@ -0,0 +1,47 @@
++// Local Device Studio (native/chromium in LDS): --lds-viewport=WxH, the profile's viewport in
++// DIPs (CSS pixels). The main frame view of every top-level tab and popup gets this size
++// whatever the content area of its window is, as DevTools device metrics give it
++// (WebContentsImpl::SetDeviceEmulationSize), so pages see it as innerWidth/innerHeight.
++// Unset or malformed: the content area, as in stock Chromium.
++
++#ifndef CONTENT_BROWSER_WEB_CONTENTS_LDS_VIEWPORT_H_
++#define CONTENT_BROWSER_WEB_CONTENTS_LDS_VIEWPORT_H_
++
++#include <string>
++
++#include "base/command_line.h"
++#include "base/strings/string_number_conversions.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/common/url_utils.h"
++#include "ui/gfx/geometry/size.h"
++
++namespace content {
++
++inline gfx::Size LdsViewportSize() {
++  static const gfx::Size size = [] {
++    const std::string v =
++        base::CommandLine::InitializedForCurrentProcess()
++            ? base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII("lds-viewport")
++            : std::string();
++    const size_t x = v.find('x');
++    int w = 0, h = 0;
++    if (x == std::string::npos || !base::StringToInt(v.substr(0, x), &w) ||
++        !base::StringToInt(v.substr(x + 1), &h) || w <= 0 || h <= 0 || w > 16384 ||
++        h > 16384) {
++      return gfx::Size();
++    }
++    return gfx::Size(w, h);
++  }();
++  return size;
++}
++
++// Pages only: not inner (guest) contents and not the browser's own WebUI (e.g.
++// chrome://omnibox-popup.top-chrome/), which keep the size of their views.
++inline bool LdsViewportApplies(WebContents* contents) {
++  return !LdsViewportSize().IsEmpty() && !contents->GetOuterWebContents() &&
++         !HasWebUIScheme(contents->GetVisibleURL());
++}
++
++}  // namespace content
++
++#endif  // CONTENT_BROWSER_WEB_CONTENTS_LDS_VIEWPORT_H_
+--- a/content/browser/web_contents/web_contents_impl.cc
++++ b/content/browser/web_contents/web_contents_impl.cc
+@@ -132,6 +132,7 @@
+ #include "content/browser/wake_lock/wake_lock_context_host.h"
+ #include "content/browser/web_contents/file_chooser_impl.h"
+ #include "content/browser/web_contents/java_script_dialog_commit_deferring_condition.h"
++#include "content/browser/web_contents/lds_viewport.h"  // Local Device Studio
+ #include "content/browser/web_contents/slow_web_preference_cache.h"
+ #include "content/browser/web_contents/web_contents_view.h"
+ #include "content/browser/web_contents/web_contents_view_child_frame.h"
+@@ -11946,6 +11947,11 @@
+     return device_emulation_size_;
+   }
+ 
++  // Local Device Studio: the profile's viewport for top-level contents (lds_viewport.h).
++  if (LdsViewportApplies(this)) {
++    return LdsViewportSize();
++  }
++
+   return GetContainerBounds().size();
+ }
+ 
+--- a/content/browser/web_contents/web_contents_view_aura.cc
++++ b/content/browser/web_contents/web_contents_view_aura.cc
+@@ -40,6 +40,7 @@
+ #include "content/browser/renderer_host/render_widget_host_impl.h"
+ #include "content/browser/renderer_host/render_widget_host_view_aura.h"
+ #include "content/browser/web_contents/aura/gesture_nav_simple.h"
++#include "content/browser/web_contents/lds_viewport.h"  // Local Device Studio
+ #include "content/browser/web_contents/web_contents_impl.h"
+ #include "content/public/browser/browser_context.h"
+ #include "content/public/browser/child_process_host.h"
+@@ -1410,8 +1411,9 @@
+ void WebContentsViewAura::OnBoundsChanged(const gfx::Rect& old_bounds,
+                                           const gfx::Rect& new_bounds) {
+   RenderWidgetHostView* rwhv = web_contents_->GetRenderWidgetHostView();
++  // Local Device Studio: the profile's viewport, not the content area (lds_viewport.h).
+   if (rwhv)
+-    rwhv->SetSize(new_bounds.size());
++    rwhv->SetSize(LdsViewportApplies(web_contents_) ? LdsViewportSize() : new_bounds.size());
+ 
+   // Constrained web dialogs, need to be kept centered over our content area.
+   for (size_t i = 0; i < window_->children().size(); i++) {
+--- a/third_party/blink/renderer/core/frame/web_frame_widget_impl.cc
++++ b/third_party/blink/renderer/core/frame/web_frame_widget_impl.cc
+@@ -36,6 +36,7 @@
+ #include <utility>
+ 
+ #include "base/auto_reset.h"
++#include "base/command_line.h"  // Local Device Studio
+ #include "base/containers/to_vector.h"
+ #include "base/debug/crash_logging.h"
+ #include "base/debug/dump_without_crashing.h"
+@@ -44,6 +45,7 @@
+ #include "base/metrics/histogram_functions.h"
+ #include "base/metrics/histogram_macros.h"
+ #include "base/numerics/safe_conversions.h"
++#include "base/strings/string_number_conversions.h"  // Local Device Studio
+ #include "base/task/single_thread_task_runner.h"
+ #include "base/time/time.h"
+ #include "base/types/optional_ref.h"
+@@ -58,6 +60,7 @@
+ #include "components/viz/common/resources/transferable_resource.h"
+ #include "third_party/blink/public/common/features.h"
+ #include "third_party/blink/public/common/features_generated.h"
++#include "third_party/blink/public/common/widget/device_emulation_params.h"  // LDS
+ #include "third_party/blink/public/common/metrics/document_update_reason.h"
+ #include "third_party/blink/public/common/page/page_zoom.h"
+ #include "third_party/blink/public/common/thread_safe_browser_interface_broker_proxy.h"
+@@ -432,6 +435,51 @@
+ }
+ #endif  // BUILDFLAG(IS_WIN)
+ 
++// Local Device Studio (native/chromium in LDS): --lds-mobile applies Blink's own mobile
++// device emulation to every main frame widget from its first visual properties, with no
++// DevTools session: mobile viewport (<meta name=viewport>, text size adjust, overlay
++// scrollbars, page scale limits), the window and widget at 0,0 with the widget's size
++// (outerWidth/outerHeight equal innerWidth/innerHeight, screenX/screenY 0) and the screen the
++// browser reports (--lds-screen). The browser sizes the widget (--lds-viewport).
++std::optional<DeviceEmulationParams> LdsMobileEmulation(WebFrameWidgetImpl* widget) {
++  static const bool mobile =
++      base::CommandLine::InitializedForCurrentProcess() &&
++      base::CommandLine::ForCurrentProcess()->HasSwitch("lds-mobile");
++  if (!mobile || !widget->ForMainFrame() || widget->DeviceEmulator()) {
++    return std::nullopt;
++  }
++  DeviceEmulationParams params;
++  params.screen_type = mojom::EmulatedScreenType::kMobile;
++  params.screen_size = widget->GetScreenInfo().rect.size();
++  params.force_android_overlay_scrollbar = true;
++  params.force_viewport_meta = true;
++  params.force_text_size_adjust = true;
++  return params;
++}
++
++// Local Device Studio: with --lds-mobile, the window that child frames in another process
++// report: the main frame's (0,0 and --lds-viewport=WxH). Empty: the real window.
++gfx::Rect LdsMobileWindowRect() {
++  static const gfx::Rect rect = [] {
++    const base::CommandLine* cl = base::CommandLine::InitializedForCurrentProcess()
++                                      ? base::CommandLine::ForCurrentProcess()
++                                      : nullptr;
++    if (!cl || !cl->HasSwitch("lds-mobile")) {
++      return gfx::Rect();
++    }
++    const std::string v = cl->GetSwitchValueASCII("lds-viewport");
++    const size_t x = v.find('x');
++    int w = 0, h = 0;
++    if (x == std::string::npos || !base::StringToInt(v.substr(0, x), &w) ||
++        !base::StringToInt(v.substr(x + 1), &h) || w <= 0 || h <= 0 || w > 16384 ||
++        h > 16384) {
++      return gfx::Rect();
++    }
++    return gfx::Rect(w, h);
++  }();
++  return rect;
++}
++
+ }  // namespace
+ 
+ // WebFrameWidget ------------------------------------------------------------
+@@ -2507,6 +2555,11 @@
+     device_emulator_->DisableAndApply();
+   }
+   device_emulator_ = nullptr;
++  // Local Device Studio: a DevTools client that clears its device metrics returns the page
++  // to the profile's mobile emulation, not to none.
++  if (std::optional<DeviceEmulationParams> lds = LdsMobileEmulation(this)) {
++    EnableDeviceEmulation(*lds, mojom::blink::DeviceEmulationCacheBehavior::kKeepCache);
++  }
+ }
+ 
+ void WebFrameWidgetImpl::SetIsInertForSubFrame(bool inert) {
+@@ -3748,6 +3801,9 @@
+ void WebFrameWidgetImpl::ApplyVisualProperties(
+     const VisualProperties& visual_properties) {
+   widget_base_->UpdateVisualProperties(visual_properties);
++  if (std::optional<DeviceEmulationParams> lds = LdsMobileEmulation(this)) {
++    EnableDeviceEmulation(*lds, mojom::blink::DeviceEmulationCacheBehavior::kKeepCache);
++  }
+ }
+ 
+ bool WebFrameWidgetImpl::IsFullscreenGranted() {
+@@ -5481,6 +5537,13 @@
+                                           window_screen_rect);
+   }
+ 
++  // Local Device Studio: a child frame widget reports the main frame's mobile window, so
++  // outerWidth/outerHeight and screenX/screenY agree in every frame.
++  if (ForSubframe() && !LdsMobileWindowRect().IsEmpty()) {
++    widget_base_->SetScreenRects(widget_screen_rect, LdsMobileWindowRect());
++    return true;
++  }
++
+   // Check movement from the committed `WindowScreenRect()`, not `WindowRect()`,
+   // which may include pending updates from renderer-initiated moveTo|By calls.
+   if (widget_base_->WindowScreenRect().origin() !=
+--- a/content/child/runtime_features.cc
++++ b/content/child/runtime_features.cc
+@@ -602,6 +602,14 @@
+   if (command_line.HasSwitch("lds-webrtc-off")) {
+     WebRuntimeFeatures::EnableFeatureFromString("LdsRTCPeerConnection", false);
+   }
++  // Local Device Studio: a mobile profile (--lds-mobile) has in every frame and process what
++  // Blink's mobile emulation turns on for its main frame: overlay scrollbars,
++  // window.orientation with orientationchange, and the mobile form-control theme.
++  if (command_line.HasSwitch("lds-mobile")) {
++    WebRuntimeFeatures::EnableOverlayScrollbars(true);
++    WebRuntimeFeatures::EnableFeatureFromString("OrientationEvent", true);
++    WebRuntimeFeatures::EnableFeatureFromString("MobileLayoutTheme", true);
++  }
+ 
+   if (command_line.HasSwitch(blink::switches::kXSLTEnabledPolicy)) {
+     std::string value =

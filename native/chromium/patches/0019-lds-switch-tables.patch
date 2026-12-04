@@ -1,0 +1,301 @@
+LDS-Features: switch_tables
+--- a/content/app/lds_switches.h
++++ b/content/app/lds_switches.h
+@@ -4,11 +4,12 @@
+ // and one line on stderr that names the switch, never its value (some carry a seed or captured
+ // strings), instead of running with the stock value. child_process_launcher.cc copies the
+ // checked switches to every child process, so the readers in the other patches see only values
+-// that passed here. A new switch gets a row in LdsSwitchProblem.
++// that passed here. A switch of the patches before 0019 has its row in LdsSwitchProblem; one of
++// a later patch gets a SwitchRow in its chain's table (feature switch_tables, below).
+ //
+ // --lds-switches-file=<path> (feature switches_file) carries the switches whose values must not
+ // show in /proc/<pid>/cmdline, which every local user can read: a JSON object
+-// {"lds-farbling-seed": "...", ...} of kLdsFileSwitches names and string values, in a regular file
++// {"lds-farbling-seed": "...", ...} of LdsIsFileSwitch names and string values, in a regular file
+ // of this user that nobody else may read or write (mode 0600). The browser reads it while it is
+ // still single-threaded, adds its switches to its own command line in memory only, and hands
+ // them to every later process through the environment (kLdsSwitchesEnv), which only this user can
+@@ -33,6 +34,7 @@
+ 
+ #include "base/base64.h"
+ #include "base/command_line.h"
++#include "base/containers/span.h"
+ #include "base/environment.h"
+ #include "base/files/file_util.h"
+ #include "base/files/scoped_file.h"
+@@ -125,6 +127,56 @@
+   return d.size() == 3 && std::abs(d[0]) <= 90 && std::abs(d[1]) <= 180 && d[2] >= 0;
+ }
+ 
++// A flag: the switch takes no value.
++inline const char* NoValue(std::string_view v) {
++  return v.empty() ? nullptr : "takes no value";
++}
++
++// A switch of the patches after 0019, in the table of its chain (feature switch_tables), one file
++// per chain so that their series merge without conflicts: content/app/lds_switches_g.inc (WebGL
++// and WebGPU, patches 0020-0029), lds_switches_p.inc (platform, 0030-0039), lds_switches_c.inc
++// (Blink surfaces, 0040-0049). Each file defines content::lds::kSwitches<G|P|C>, an array of
++// designated rows ({.name = "lds-...", .problem = ...}); the headers its checks need go above its
++// namespace. The startup check, LdsSwitchError and the switches file treat a row as 0014's rows.
++struct SwitchRow {
++  std::string_view name;
++  const char* (*problem)(std::string_view value);  // nullptr when well-formed; NoValue for a flag
++  bool in_file = false;    // --lds-switches-file may carry it (a value /proc must not show)
++  std::string_view needs;  // a switch it does not start without (as --lds-quic-relay)
++};
++
++}  // namespace lds
++}  // namespace content
++
++#include "content/app/lds_switches_c.inc"
++#include "content/app/lds_switches_g.inc"
++#include "content/app/lds_switches_p.inc"
++#if defined(LDS_SWITCHES_TEST)  // lds_unittests only (lds/BUILD.gn): a chain table of test rows
++#include "lds/switches_test.inc"
++#endif
++
++namespace content {
++namespace lds {
++
++inline constexpr base::span<const SwitchRow> kChainSwitches[] = {
++    kSwitchesG, kSwitchesP, kSwitchesC,
++#if defined(LDS_SWITCHES_TEST)
++    kSwitchesTest,
++#endif
++};
++
++// The chains' row of `name`, or nullptr. A row without a check counts as no row: unknown.
++inline const SwitchRow* ChainRow(std::string_view name) {
++  for (base::span<const SwitchRow> table : kChainSwitches) {
++    for (const SwitchRow& row : table) {
++      if (row.problem && row.name == name) {
++        return &row;
++      }
++    }
++  }
++  return nullptr;
++}
++
+ // What is wrong with --name=value, or nullptr when the switch is known and its value well-formed.
+ inline const char* LdsSwitchProblem(std::string_view name, std::string_view v) {
+   static constexpr std::string_view kFlags[] = {
+@@ -201,6 +253,9 @@
+   if (name == "lds-geolocation") {
+     return Geolocation(v) ? nullptr : "not LAT,LON,ACCURACY in range";
+   }
++  if (const SwitchRow* row = ChainRow(name)) {
++    return row->problem(v);
++  }
+   return "unknown to this build";
+ }
+ 
+@@ -219,6 +274,14 @@
+   if (cl.HasSwitch("lds-quic-relay") && !cl.HasSwitch("lds-udp-relay")) {
+     return "LDS: --lds-quic-relay needs --lds-udp-relay; the browser does not start";
+   }
++  for (base::span<const lds::SwitchRow> table : lds::kChainSwitches) {
++    for (const lds::SwitchRow& row : table) {
++      if (row.problem && !row.needs.empty() && cl.HasSwitch(row.name) && !cl.HasSwitch(row.needs)) {
++        return base::StrCat(
++            {"LDS: --", row.name, " needs --", row.needs, "; the browser does not start"});
++      }
++    }
++  }
+   return std::nullopt;
+ }
+ 
+@@ -236,6 +299,12 @@
+     "lds-farbling-seed", "lds-webgl-identity", "lds-ua-metadata", "lds-webgl-caps",
+     "lds-geolocation"};
+ 
++// A switch --lds-switches-file may carry: kLdsFileSwitches and the chains' rows with in_file.
++inline bool LdsIsFileSwitch(std::string_view name) {
++  const lds::SwitchRow* row = lds::ChainRow(name);
++  return std::ranges::contains(kLdsFileSwitches, name) || (row && row->in_file);
++}
++
+ // Browser process, still single-threaded: puts the switches of --lds-switches-file into the
+ // environment of every later process. A message when the file cannot be used, or nullopt.
+ inline std::optional<std::string> LdsExportSwitchesFile(const base::CommandLine& cl) {
+@@ -269,7 +338,7 @@
+     return fail("is not a JSON object");
+   }
+   for (const auto [name, value] : *dict) {
+-    if (!std::ranges::contains(kLdsFileSwitches, name) || !value.is_string()) {
++    if (!LdsIsFileSwitch(name) || !value.is_string()) {
+       return fail(base::StrCat({"has ", name, ", which is not a switch it carries as a string"}));
+     }
+     if (cl.HasSwitch(name)) {
+--- /dev/null
++++ b/content/app/lds_switches_c.inc
+@@ -0,0 +1,11 @@
++// Local Device Studio, chain C (Blink surfaces, patches 0040-0049): the rows of its --lds-*
++// switches in the startup check (SwitchRow in content/app/lds_switches.h, patch 0019). Only this
++// chain's patches change this file; the headers its checks need go above the namespace.
++
++namespace content::lds {
++
++inline constexpr SwitchRow kSwitchesC[] = {
++    {},  // no switch (an array may not be empty); rows below
++};
++
++}  // namespace content::lds
+--- /dev/null
++++ b/content/app/lds_switches_g.inc
+@@ -0,0 +1,11 @@
++// Local Device Studio, chain G (WebGL and WebGPU, patches 0020-0029): the rows of its --lds-*
++// switches in the startup check (SwitchRow in content/app/lds_switches.h, patch 0019). Only this
++// chain's patches change this file; the headers its checks need go above the namespace.
++
++namespace content::lds {
++
++inline constexpr SwitchRow kSwitchesG[] = {
++    {},  // no switch (an array may not be empty); rows below
++};
++
++}  // namespace content::lds
+--- /dev/null
++++ b/content/app/lds_switches_p.inc
+@@ -0,0 +1,11 @@
++// Local Device Studio, chain P (platform, patches 0030-0039): the rows of its --lds-* switches
++// in the startup check (SwitchRow in content/app/lds_switches.h, patch 0019). Only this chain's
++// patches change this file; the headers its checks need go above the namespace.
++
++namespace content::lds {
++
++inline constexpr SwitchRow kSwitchesP[] = {
++    {},  // no switch (an array may not be empty); rows below
++};
++
++}  // namespace content::lds
+--- a/lds/BUILD.gn
++++ b/lds/BUILD.gn
+@@ -4,6 +4,12 @@
+ # executable with its own main: //base/test's support needs test fonts, which the source tarball
+ # does not have.
+ 
++# The tests of the patches after 0019, one file per chain so that their series merge without
++# conflicts: G (WebGL and WebGPU, 0020-0029), P (platform, 0030-0039), C (Blink surfaces, 0040-0049).
++import("//lds/tests_c.gni")
++import("//lds/tests_g.gni")
++import("//lds/tests_p.gni")
++
+ executable("lds_unittests") {
+   testonly = true
+   sources = [
+@@ -11,6 +17,10 @@
+     "run_lds_unittests.cc",
+     "switches_unittest.cc",
+   ]
++  sources += lds_tests_g_sources + lds_tests_p_sources + lds_tests_c_sources
++
++  # The rows of switches_test.inc join the startup check's chain tables in this binary only.
++  defines = [ "LDS_SWITCHES_TEST" ]
+   deps = [
+     "//base",
+     "//base:i18n",
+@@ -19,4 +29,5 @@
+     "//testing/gtest",
+     "//third_party/icu",
+   ]
++  deps += lds_tests_g_deps + lds_tests_p_deps + lds_tests_c_deps
+ }
+--- /dev/null
++++ b/lds/switches_test.inc
+@@ -0,0 +1,16 @@
++// Local Device Studio: in lds_unittests only (lds/BUILD.gn defines LDS_SWITCHES_TEST), a table
++// written as a chain writes its own (content/app/lds_switches_<chain>.inc), so that the gtests
++// prove the startup check uses such rows (lds/switches_unittest.cc). Chrome does not know them.
++
++namespace content::lds {
++
++inline constexpr SwitchRow kSwitchesTest[] = {
++    {.name = "lds-test-count",
++     .problem = [](std::string_view v) { return Int(v, 1, 9) ? nullptr : "not an integer 1..9"; }},
++    {.name = "lds-test-secret",
++     .problem = [](std::string_view v) { return Printable(v, 1, 64) ? nullptr : "not printable"; },
++     .in_file = true},
++    {.name = "lds-test-flag", .problem = NoValue, .needs = "lds-test-count"},
++};
++
++}  // namespace content::lds
+--- a/lds/switches_unittest.cc
++++ b/lds/switches_unittest.cc
+@@ -1,6 +1,6 @@
+ // Local Device Studio (see native/chromium in LDS): the startup check of the --lds-* switches
+-// (content/app/lds_switches.h, patch 0014) and the parsers it shares with the readers
+-// (gpu/config/lds_webgl_caps.h, lds_webgl_identity.h).
++// (content/app/lds_switches.h, patch 0014; its chain tables, 0019) and the parsers it shares with
++// the readers (gpu/config/lds_webgl_caps.h, lds_webgl_identity.h).
+ 
+ #include "content/app/lds_switches.h"
+ 
+@@ -191,5 +191,45 @@
+   base::Environment::Create()->UnSetVar(kLdsSwitchesEnv);
+ }
+ 
++// Patch 0019 (switch_tables): a row of a chain's table is checked as a row of 0014 is, through the
++// same functions. lds/switches_test.inc is such a table, built into lds_unittests only.
++TEST(LdsSwitchesTest, ARowOfAChainTableIsChecked) {
++  EXPECT_EQ(lds::LdsSwitchProblem("lds-test-count", "9"), nullptr);
++  EXPECT_STREQ(lds::LdsSwitchProblem("lds-test-count", "10"), "not an integer 1..9");
++  EXPECT_EQ(lds::LdsSwitchProblem("lds-test-flag", ""), nullptr);
++  EXPECT_STREQ(lds::LdsSwitchProblem("lds-test-flag", "1"), "takes no value");
++  EXPECT_STREQ(lds::LdsSwitchProblem("lds-test-other", ""), "unknown to this build");
++  EXPECT_STREQ(lds::LdsSwitchProblem("", ""), "unknown to this build");  // not the empty {} rows
++  base::CommandLine cl(base::CommandLine::NO_PROGRAM);
++  cl.AppendSwitchASCII("lds-test-count", "SECRET");
++  EXPECT_EQ(LdsSwitchError(cl),
++            "LDS: --lds-test-count not an integer 1..9; the browser does not start");
++}
++
++TEST(LdsSwitchesTest, AChainRowNeedsItsSwitch) {
++  base::CommandLine cl(base::CommandLine::NO_PROGRAM);
++  cl.AppendSwitch("lds-test-flag");
++  EXPECT_EQ(LdsSwitchError(cl),
++            "LDS: --lds-test-flag needs --lds-test-count; the browser does not start");
++  cl.AppendSwitchASCII("lds-test-count", "3");
++  EXPECT_FALSE(LdsSwitchError(cl));
++}
++
++TEST(LdsSwitchesTest, TheSwitchesFileCarriesAChainRowWithInFile) {
++  base::ScopedTempDir dir;
++  ASSERT_TRUE(dir.CreateUniqueTempDir());
++  const base::FilePath file = dir.GetPath().AppendASCII("switches.json");
++  base::CommandLine cl(base::CommandLine::NO_PROGRAM);
++  cl.AppendSwitchPath("lds-switches-file", file);
++  ASSERT_TRUE(base::WriteFile(file, R"({"lds-test-secret": "s3cret"})"));
++  ASSERT_EQ(chmod(file.value().c_str(), 0600), 0);
++  EXPECT_FALSE(LdsExportSwitchesFile(cl));
++  ASSERT_TRUE(base::WriteFile(file, R"({"lds-test-count": "3"})"));  // a row without in_file
++  EXPECT_EQ(LdsExportSwitchesFile(cl),
++            "LDS: --lds-switches-file has lds-test-count, which is not a switch it carries as a "
++            "string; the browser does not start");
++  base::Environment::Create()->UnSetVar(kLdsSwitchesEnv);
++}
++
+ }  // namespace
+ }  // namespace content
+--- /dev/null
++++ b/lds/tests_c.gni
+@@ -0,0 +1,4 @@
++# Local Device Studio, chain C (Blink surfaces, patches 0040-0049): its sources and deps of
++# lds_unittests (lds/BUILD.gn, patch 0019). Only this chain's patches change this file.
++lds_tests_c_sources = []
++lds_tests_c_deps = []
+--- /dev/null
++++ b/lds/tests_g.gni
+@@ -0,0 +1,4 @@
++# Local Device Studio, chain G (WebGL and WebGPU, patches 0020-0029): its sources and deps of
++# lds_unittests (lds/BUILD.gn, patch 0019). Only this chain's patches change this file.
++lds_tests_g_sources = []
++lds_tests_g_deps = []
+--- /dev/null
++++ b/lds/tests_p.gni
+@@ -0,0 +1,4 @@
++# Local Device Studio, chain P (platform, patches 0030-0039): its sources and deps of
++# lds_unittests (lds/BUILD.gn, patch 0019). Only this chain's patches change this file.
++lds_tests_p_sources = []
++lds_tests_p_deps = []

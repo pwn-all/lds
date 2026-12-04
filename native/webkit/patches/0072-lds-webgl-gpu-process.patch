@@ -1,0 +1,306 @@
+Subject: [PATCH] LDS: webgl gpu process
+
+LDS-Features: webgl_gpu_process
+--- a/Source/WebCore/platform/graphics/texmap/GraphicsContextGLTextureMapperANGLE.h
++++ b/Source/WebCore/platform/graphics/texmap/GraphicsContextGLTextureMapperANGLE.h
+@@ -38,6 +38,10 @@
+ 
+ class TextureMapperGCGLPlatformLayer;
+ 
++// LDS (0071, 0072): WebGL on ANGLE's Vulkan backend and the prefix's SwiftShader (LDS_WEBGL_SWIFTSHADER=1); false in a
++// build without USE_ANGLE_VULKAN
++bool ldsWebGLOnSwiftShader(); // one binary with WebKit on GTK; PlatformDisplayANGLE.cpp declares it alike
++
+ class GraphicsContextGLTextureMapperANGLE : public GLContextWrapper, public GraphicsContextGLANGLE {
+     WTF_MAKE_TZONE_ALLOCATED(GraphicsContextGLTextureMapperANGLE);
+ public:
+@@ -56,6 +60,11 @@
+ 
+     bool reshapeDrawingBuffer() override;
+     void prepareForDisplay() override;
++#if USE(COORDINATED_GRAPHICS)
++    // LDS (0072): the frame prepareForDisplay presents, read back top-down (RGBA8, the context's alpha), for a
++    // compositor that shares no texture with this context (0071's in-process path, the GPU process's WebGL)
++    WEBCORE_EXPORT RefPtr<PixelBuffer> ldsPrepareForDisplayPixels();
++#endif
+ 
+ #if ENABLE(WEBXR)
+     GCGLExternalSync createExternalSync(ExternalSyncSource&&) final;
+--- a/Source/WebCore/platform/graphics/texmap/GraphicsContextGLTextureMapperANGLE.cpp
++++ b/Source/WebCore/platform/graphics/texmap/GraphicsContextGLTextureMapperANGLE.cpp
+@@ -161,8 +161,11 @@
+     return readRenderingResultsForPainting();
+ }
+ 
+-#if USE(ANGLE_VULKAN)
+-bool ldsWebGLOnSwiftShader(); // LDS (0071): PlatformDisplayANGLE.cpp
++#if !USE(ANGLE_VULKAN)
++bool ldsWebGLOnSwiftShader() // LDS (0072): PlatformDisplayANGLE.cpp's with ANGLE's Vulkan backend
++{
++    return false;
++}
+ #endif
+ 
+ RefPtr<GraphicsContextGL> createWebProcessGraphicsContextGL(const GraphicsContextGLAttributes& attributes)
+@@ -468,20 +471,9 @@
+     // LDS (0071): ANGLE on SwiftShader shares no texture with the compositor's GL: the frame is read back (as for a
+     // canvas's painting) into an image the compositor uploads
+     if (ldsWebGLOnSwiftShader()) {
+-        prepareTexture();
+-        RefPtr pixels = readRenderingResults();
+-        swapCompositorTexture();
+-        if (!pixels || pixels->size().isEmpty())
++        RefPtr pixels = ldsPrepareForDisplayPixels();
++        if (!pixels)
+             return;
+-        size_t rowStride = pixels->size().width() * 4; // GL's rows bottom up: the image's top down
+-        auto rowBuffer = MallocSpan<uint8_t>::malloc(rowStride);
+-        for (auto bytes = pixels->bytes(); bytes.size() >= rowStride * 2; bytes = bytes.subspan(rowStride, bytes.size() - 2 * rowStride)) {
+-            auto top = bytes.first(rowStride);
+-            auto bottom = bytes.last(rowStride);
+-            memcpySpan(rowBuffer.mutableSpan(), bottom);
+-            memcpySpan(bottom, top);
+-            memcpySpan(top, rowBuffer.span());
+-        }
+         if (RefPtr image = createNativeImageFromPixelBuffer(contextAttributes(), pixels.releaseNonNull()))
+             m_layerContentsDisplayDelegate->setDisplayBuffer(CoordinatedPlatformLayerBufferNativeImage::create(image.releaseNonNull(), nullptr));
+         return;
+@@ -501,6 +493,29 @@
+ #endif
+ }
+ 
++#if USE(COORDINATED_GRAPHICS)
++RefPtr<PixelBuffer> GraphicsContextGLTextureMapperANGLE::ldsPrepareForDisplayPixels()
++{
++    if (!makeContextCurrent())
++        return nullptr;
++    prepareTexture();
++    RefPtr pixels = readRenderingResults();
++    swapCompositorTexture();
++    if (!pixels || pixels->size().isEmpty())
++        return nullptr;
++    size_t rowStride = pixels->size().width() * 4; // GL's rows bottom up: the image's top down
++    auto rowBuffer = MallocSpan<uint8_t>::malloc(rowStride);
++    for (auto bytes = pixels->bytes(); bytes.size() >= rowStride * 2; bytes = bytes.subspan(rowStride, bytes.size() - 2 * rowStride)) {
++        auto top = bytes.first(rowStride);
++        auto bottom = bytes.last(rowStride);
++        memcpySpan(rowBuffer.mutableSpan(), bottom);
++        memcpySpan(bottom, top);
++        memcpySpan(top, rowBuffer.span());
++    }
++    return pixels;
++}
++#endif
++
+ GLContextWrapper::Type GraphicsContextGLTextureMapperANGLE::type() const
+ {
+     return GLContextWrapper::Type::Angle;
+--- a/Source/WebKit/GPUProcess/graphics/RemoteGraphicsContextGL.h
++++ b/Source/WebKit/GPUProcess/graphics/RemoteGraphicsContextGL.h
+@@ -51,6 +51,7 @@
+ #elif USE(GBM)
+ #include <WebCore/DMABufBuffer.h>
+ #include <WebCore/GraphicsContextGLTextureMapperGBM.h>
++#include <WebCore/SharedMemory.h>
+ #else
+ #include <WebCore/GraphicsContextGLTextureMapperANGLE.h>
+ #endif
+@@ -127,6 +128,10 @@
+ #else
+     void prepareForDisplay(CompletionHandler<void()>&&);
+ #endif
++#if USE(GBM)
++    // LDS (0072): the presented frame in shared memory, for a context of the prefix's SwiftShader (no GBM buffer)
++    void prepareForDisplayInSharedMemory(CompletionHandler<void(std::optional<WebCore::SharedMemory::Handle>&&, WebCore::IntSize)>&&);
++#endif
+     void getErrors(CompletionHandler<void(GCGLErrorCodeSet)>&&);
+     void copyNativeImageYFlipped(WebCore::GraphicsContextGL::SurfaceBuffer, WebCore::RenderingResourceIdentifier);
+ #if ENABLE(MEDIA_STREAM) || ENABLE(WEB_CODECS)
+@@ -160,7 +165,8 @@
+ #if PLATFORM(COCOA)
+     using GCGLContext = WebCore::GraphicsContextGLCocoa;
+ #elif USE(GBM)
+-    using GCGLContext = WebCore::GraphicsContextGLTextureMapperGBM;
++    // LDS (0072): the GBM context's base, which a context of the prefix's SwiftShader is (RemoteGraphicsContextGLGBM.cpp)
++    using GCGLContext = WebCore::GraphicsContextGLTextureMapperANGLE;
+ #else
+     using GCGLContext = WebCore::GraphicsContextGLTextureMapperANGLE;
+ #endif
+--- a/Source/WebKit/GPUProcess/graphics/RemoteGraphicsContextGL.cpp
++++ b/Source/WebKit/GPUProcess/graphics/RemoteGraphicsContextGL.cpp
+@@ -211,6 +211,27 @@
+ }
+ #endif
+ 
++#if USE(GBM)
++// LDS (0072): a context of the prefix's SwiftShader (ANGLE's Vulkan, no GBM buffer) presents its frame read back here,
++// top-down RGBA8 as 0071's in-process path reads it, handed to the web process's compositor in shared memory
++void RemoteGraphicsContextGL::prepareForDisplayInSharedMemory(CompletionHandler<void(std::optional<WebCore::SharedMemory::Handle>&&, WebCore::IntSize)>&& completionHandler)
++{
++    assertIsCurrent(workQueue());
++    if (!WebCore::ldsWebGLOnSwiftShader()) { // a GBM context presents its buffer (PrepareForDisplay)
++        completionHandler(std::nullopt, { });
++        return;
++    }
++    RefPtr pixels = protect(m_context)->ldsPrepareForDisplayPixels();
++    RefPtr memory = pixels ? WebCore::SharedMemory::allocate(pixels->bytes().size()) : nullptr;
++    if (!memory) {
++        completionHandler(std::nullopt, { });
++        return;
++    }
++    memcpySpan(memory->mutableSpan(), pixels->bytes());
++    completionHandler(memory->createHandle(WebCore::SharedMemory::Protection::ReadOnly), pixels->size());
++}
++#endif
++
+ void RemoteGraphicsContextGL::getErrors(CompletionHandler<void(GCGLErrorCodeSet)>&& completionHandler)
+ {
+     assertIsCurrent(workQueue());
+--- a/Source/WebKit/GPUProcess/graphics/RemoteGraphicsContextGL.messages.in
++++ b/Source/WebKit/GPUProcess/graphics/RemoteGraphicsContextGL.messages.in
+@@ -39,6 +39,7 @@
+ #endif
+ #if USE(GBM)
+     void PrepareForDisplay() -> (uint64_t bufferID, std::optional<WebCore::DMABufBufferAttributes> dmabufAttributes, UnixFileDescriptor fenceFD) Synchronous NotStreamEncodableReply
++    void PrepareForDisplayInSharedMemory() -> (std::optional<WebCore::SharedMemory::Handle> pixels, WebCore::IntSize size) Synchronous NotStreamEncodableReply
+ #endif
+ #if !PLATFORM(COCOA) && !USE(GRAPHICS_LAYER_WC) && !USE(GBM)
+     void PrepareForDisplay() -> () Synchronous
+--- a/Source/WebKit/GPUProcess/graphics/RemoteGraphicsContextGLGBM.cpp
++++ b/Source/WebKit/GPUProcess/graphics/RemoteGraphicsContextGLGBM.cpp
+@@ -55,22 +55,33 @@
+ void RemoteGraphicsContextGLGBM::platformWorkQueueInitialize(WebCore::GraphicsContextGLAttributes&& attributes)
+ {
+     assertIsCurrent(workQueue());
++    // LDS (0072): on the prefix's SwiftShader (0071: ANGLE's Vulkan) no GBM buffer, the frame goes in shared memory
++    // (PrepareForDisplayInSharedMemory), so WebGL runs here on a host without a render node too
++    if (WebCore::ldsWebGLOnSwiftShader()) {
++        m_context = WebCore::GraphicsContextGLTextureMapperANGLE::create(WTF::move(attributes));
++        return;
++    }
+     m_context = WebCore::GraphicsContextGLTextureMapperGBM::create(WTF::move(attributes));
+ }
+ 
+ void RemoteGraphicsContextGLGBM::prepareForDisplay(CompletionHandler<void(uint64_t, std::optional<WebCore::DMABufBuffer::Attributes>&&, UnixFileDescriptor&&)>&& completionHandler)
+ {
+     assertIsCurrent(workQueue());
++    if (WebCore::ldsWebGLOnSwiftShader()) { // LDS (0072): no GBM buffer (PrepareForDisplayInSharedMemory)
++        completionHandler(0, std::nullopt, { });
++        return;
++    }
+ 
++    auto& context = static_cast<WebCore::GraphicsContextGLTextureMapperGBM&>(*m_context); // made GBM above
+     UnixFileDescriptor fenceFD;
+-    m_context->prepareForDisplayWithFinishedSignal([this, &fenceFD] {
++    context.prepareForDisplayWithFinishedSignal([this, &context, &fenceFD] {
+         assertIsCurrent(workQueue());
+-        fenceFD = m_context->createExportedFence();
++        fenceFD = context.createExportedFence();
+         if (!fenceFD)
+-            m_context->flush();
++            context.flush();
+     });
+ 
+-    auto* buffer = m_context->displayBuffer();
++    auto* buffer = context.displayBuffer();
+     if (!buffer) {
+         completionHandler(0, std::nullopt, { });
+         return;
+--- a/Source/WebKit/WebProcess/GPU/graphics/gbm/RemoteGraphicsContextGLProxyGBM.cpp
++++ b/Source/WebKit/WebProcess/GPU/graphics/gbm/RemoteGraphicsContextGLProxyGBM.cpp
+@@ -28,7 +28,12 @@
+ 
+ #if ENABLE(GPU_PROCESS) && ENABLE(WEBGL) && USE(COORDINATED_GRAPHICS) && USE(GBM)
+ #include <WebCore/CoordinatedPlatformLayerBufferDMABuf.h>
++#include <WebCore/CoordinatedPlatformLayerBufferNativeImage.h>
+ #include <WebCore/DMABufBuffer.h>
++#include <WebCore/GraphicsContextGLTextureMapperANGLE.h>
++#include <WebCore/NativeImage.h>
++#include <WebCore/SharedMemory.h>
++#include <WebCore/TypedArrayPixelBuffer.h>
+ #include <WebCore/GraphicsLayerContentsDisplayDelegateCoordinated.h>
+ #include <WebCore/TextureMapperFlags.h>
+ 
+@@ -52,6 +57,7 @@
+     // WebCore::GraphicsContextGL
+     RefPtr<GraphicsLayerContentsDisplayDelegate> layerContentsDisplayDelegate() final { return m_layerContentsDisplayDelegate.copyRef(); }
+     void prepareForDisplay() final;
++    void ldsPrepareForDisplayInSharedMemory();
+ 
+     const Ref<GraphicsLayerContentsDisplayDelegate> m_layerContentsDisplayDelegate;
+     RefPtr<DMABufBuffer> m_drawingBuffer;
+@@ -63,6 +69,11 @@
+     if (isContextLost())
+         return;
+ 
++    if (ldsWebGLOnSwiftShader()) {
++        ldsPrepareForDisplayInSharedMemory();
++        return;
++    }
++
+     auto sendResult = sendSync(Messages::RemoteGraphicsContextGL::PrepareForDisplay());
+     if (!sendResult.succeeded()) {
+         markContextLost();
+@@ -87,6 +98,30 @@
+     m_hasPreparedForDisplay = true;
+ }
+ 
++// LDS (0072): WebGL on the prefix's SwiftShader in the GPU process: the presented frame comes back in shared memory
++// (top-down RGBA8, 0071's in-process readback) and reaches the compositor as the in-process path's image does
++void RemoteGraphicsContextGLProxyGBM::ldsPrepareForDisplayInSharedMemory()
++{
++    auto sendResult = sendSync(Messages::RemoteGraphicsContextGL::PrepareForDisplayInSharedMemory());
++    if (!sendResult.succeeded()) {
++        markContextLost();
++        return;
++    }
++    auto [handle, size] = sendResult.takeReply();
++    RefPtr memory = handle ? SharedMemory::map(WTF::move(*handle), SharedMemory::Protection::ReadOnly) : nullptr;
++    if (!memory || size.isEmpty() || memory->size() < static_cast<size_t>(size.width()) * size.height() * 4)
++        return;
++    PixelBufferFormat format { AlphaPremultiplication::Unpremultiplied, PixelFormat::RGBA8, DestinationColorSpace::SRGB() };
++    auto pixels = ByteArrayPixelBuffer::create(format, size, memory->span().first(static_cast<size_t>(size.width()) * size.height() * 4));
++    if (!pixels)
++        return;
++    RefPtr image = createNativeImageFromPixelBuffer(contextAttributes(), WTF::move(*pixels));
++    if (!image)
++        return;
++    m_layerContentsDisplayDelegate->setDisplayBuffer(CoordinatedPlatformLayerBufferNativeImage::create(image.releaseNonNull(), nullptr));
++    m_hasPreparedForDisplay = true;
++}
++
+ Ref<RemoteGraphicsContextGLProxy> RemoteGraphicsContextGLProxy::platformCreate(const GraphicsContextGLAttributes& attributes, RemoteRenderingBackendProxy& renderingBackend)
+ {
+     return adoptRef(*new RemoteGraphicsContextGLProxyGBM(attributes, renderingBackend));
+--- a/Source/WebKit/WebProcess/WebProcess.cpp
++++ b/Source/WebKit/WebProcess/WebProcess.cpp
+@@ -2589,7 +2589,8 @@
+ {
+ #if USE(COORDINATED_GRAPHICS)
+ #if USE(GBM)
+-    return m_useGPUProcessForWebGL && WebCore::GraphicsContextGLTextureMapperGBM::checkRequirements();
++    // LDS (0072): on the prefix's SwiftShader the GPU process's WebGL needs no render node (frames in shared memory)
++    return m_useGPUProcessForWebGL && (WebCore::ldsWebGLOnSwiftShader() || WebCore::GraphicsContextGLTextureMapperGBM::checkRequirements());
+ #else
+     return false;
+ #endif
+--- a/Source/WebKit/Scripts/webkit/opaque_ipc_types.tracking.in
++++ b/Source/WebKit/Scripts/webkit/opaque_ipc_types.tracking.in
+@@ -435,6 +435,7 @@
+ 
+ [UnsafeWrapper] std::optional<WebCore::SharedMemory::Handle> {
+     [NotSentFromWebContent] MessageParamReply RemoteCompositorIntegration.ReadCompositedResults pixels
++    [NotSentFromWebContent] MessageParamReply RemoteGraphicsContextGL.PrepareForDisplayInSharedMemory pixels
+     [Legacy] MessageParamReply WebPage.DrawPagesForPrinting data
+     [Legacy] MessageParamReply WebPage.DrawPagesForPrintingDuringDOMPrintOperation data
+     [Legacy] MessageParamReply RemoteMediaResourceLoader.DataReceived remoteData
+--- a/Source/WebCore/platform/TextureMapper.cmake
++++ b/Source/WebCore/platform/TextureMapper.cmake
+@@ -97,6 +97,7 @@
+         platform/graphics/texmap/coordinated/CoordinatedImageBackingStore.h
+         platform/graphics/texmap/coordinated/CoordinatedPlatformLayer.h
+         platform/graphics/texmap/coordinated/CoordinatedPlatformLayerBuffer.h
++        platform/graphics/texmap/coordinated/CoordinatedPlatformLayerBufferNativeImage.h
+         platform/graphics/texmap/coordinated/CoordinatedPlatformLayerBufferProxy.h
+         platform/graphics/texmap/coordinated/CoordinatedTileBuffer.h
+         platform/graphics/texmap/coordinated/GraphicsLayerContentsDisplayDelegateCoordinated.h

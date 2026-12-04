@@ -1,0 +1,1064 @@
+Subject: [PATCH] LDS: audio vdsp
+
+LDS-Features: audio_vdsp_apple
+--- a/Source/WebCore/Modules/webaudio/RealtimeAnalyser.cpp
++++ b/Source/WebCore/Modules/webaudio/RealtimeAnalyser.cpp
+@@ -32,6 +32,7 @@
+ #include "AudioNode.h"
+ #include "AudioUtilities.h"
+ #include "FFTFrame.h"
++#include "LDSAppleVDSP.h"
+ #include "LDSNoise.h"
+ #include "VectorMath.h"
+ #include <JavaScriptCore/Float32Array.h>
+@@ -121,6 +122,14 @@
+     
+     for (unsigned i = 0; i < n; ++i) {
+         double x = static_cast<double>(i) / static_cast<double>(n);
++#if !PLATFORM(COCOA)
++        // LDS (0108): macOS's cos, which Safari's window calls, on these arguments
++        if (AudioUtilities::ldsAppleArithmetic()) {
++            double window = a0 - a1 * LDSAppleVDSP::cos(2 * std::numbers::pi * x) + a2 * LDSAppleVDSP::cos(4 * std::numbers::pi * x);
++            p[i] *= float(window);
++            continue;
++        }
++#endif
+         double window = a0 - a1 * cos(2 * std::numbers::pi * x) + a2 * cos(4 * std::numbers::pi * x);
+         p[i] *= float(window);
+     }
+@@ -193,7 +202,8 @@
+     auto destination = magnitudeBuffer().span();
+     for (size_t i = 0; i < destination.size(); ++i) {
+         std::complex<double> c(realP[i], imagP[i]);
+-        double scalarMagnitude = std::abs(c) * magnitudeScale;        
++        // LDS (0108): macOS's hypot of two floats is sqrt(x^2 + y^2) in double (every tested pair)
++        double scalarMagnitude = LDS_APPLE_LIBM(std::sqrt(c.real() * c.real() + c.imag() * c.imag()), std::abs(c)) * magnitudeScale;
+         destination[i] = static_cast<float>(k * destination[i] + (1 - k) * scalarMagnitude);
+     }
+ 
+--- a/Source/WebCore/Sources.txt
++++ b/Source/WebCore/Sources.txt
+@@ -2537,6 +2537,7 @@
+ platform/audio/HRTFKernel.cpp
+ platform/audio/HRTFPanner.cpp
+ platform/audio/IIRFilter.cpp
++platform/audio/LDSAppleVDSP.cpp @no-unify
+ platform/audio/MediaSessionManagerInterface.cpp
+ platform/audio/MultiChannelResampler.cpp
+ platform/audio/Panner.cpp
+--- a/Source/WebCore/platform/audio/VectorMath.cpp
++++ b/Source/WebCore/platform/audio/VectorMath.cpp
+@@ -28,6 +28,7 @@
+ #if ENABLE(WEB_AUDIO)
+ 
+ #include "AudioUtilities.h"
++#include "LDSAppleVDSP.h"
+ #include "VectorMath.h"
+ 
+ #if USE(ACCELERATE)
+@@ -912,6 +913,8 @@
+ void linearToDecibels(std::span<const float> inputVector, std::span<float> outputVector)
+ {
+     RELEASE_ASSERT(outputVector.size() >= inputVector.size());
++    if (AudioUtilities::ldsAppleArithmetic())
++        return LDSAppleVDSP::linearToDecibels(inputVector.data(), outputVector.data(), inputVector.size()); // LDS (0108): vDSP_vdbcon
+     for (auto [i, inputValue] : indexedRange(inputVector))
+         outputVector[i] = AudioUtilities::linearToDecibels(inputValue);
+ }
+--- a/Source/WebCore/platform/audio/gstreamer/FFTFrameGStreamer.cpp
++++ b/Source/WebCore/platform/audio/gstreamer/FFTFrameGStreamer.cpp
+@@ -24,6 +24,7 @@
+ 
+ #include "FFTFrame.h"
+ 
++#include "LDSAppleVDSP.h"
+ #include "VectorMath.h"
+ #include <cstring>
+ 
+@@ -104,6 +105,27 @@
+ 
+ void FFTFrame::doFFT(std::span<const float> data)
+ {
++    if (ldsApplePacking() && m_FFTSize >= 2) {
++        // LDS (0108): Accelerate's own transform where it is modelled, as FFTFrameCocoa calls it: vDSP_ctoz,
++        // vDSP_fft_zrip, x 0.5 (vDSP's forward is twice the DFT); the packed layout is vDSP's
++        auto realData = m_realData.span();
++        auto imagData = m_imagData.span();
++        unsigned halfSize = m_FFTSize / 2;
++        for (unsigned i = 0; i < halfSize; ++i) {
++            realData[i] = data[2 * i];
++            imagData[i] = data[2 * i + 1];
++        }
++        if (LDSAppleVDSP::fftZrip(realData.data(), imagData.data(), m_log2FFTSize, true)) {
++            for (unsigned i = 0; i < halfSize; ++i) {
++                realData[i] *= 0.5f;
++                imagData[i] *= 0.5f;
++            }
++            realData[halfSize] = 0;
++            imagData[halfSize] = 0;
++            return;
++        }
++    }
++
+     gst_fft_f32_fft(m_fft.get(), data.data(), m_complexData.mutableSpan().data());
+ 
+     auto imagData = m_imagData.span();
+@@ -125,6 +147,15 @@
+     //  Merge the real and imaginary vectors to complex vector.
+     auto imagData = m_imagData.span();
+     auto realData = m_realData.span();
++    if (ldsApplePacking() && m_FFTSize >= 2 && LDSAppleVDSP::fftZrip(realData.data(), imagData.data(), m_log2FFTSize, false)) {
++        // LDS (0108): as FFTFrameCocoa, vDSP_fft_zrip in place on the frame, vDSP_ztoc, x 1 / n
++        for (unsigned i = 0; i < m_FFTSize / 2; ++i) {
++            data[2 * i] = realData[i];
++            data[2 * i + 1] = imagData[i];
++        }
++        VectorMath::multiplyByScalar(data.first(m_FFTSize), 1.0f / m_FFTSize, data);
++        return;
++    }
+     for (size_t i = 0; i < unpackedFFTDataSize(m_FFTSize); ++i) {
+         m_complexData[i].i = imagData[i];
+         m_complexData[i].r = realData[i];
+--- /dev/null
++++ b/Source/WebCore/platform/audio/LDSAppleVDSP.cpp
+@@ -0,0 +1,906 @@
++/*
++ * LDS device-lab (native/webkit 0108): see LDSAppleVDSP.h.
++ */
++
++#include "config.h"
++#include "LDSAppleVDSP.h"
++
++#if ENABLE(WEB_AUDIO) && !PLATFORM(COCOA)
++
++#include "LDSAppleLibm.h"
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstring>
++#include <limits>
++#include <vector>
++
++// Every product and every sum below is one of vDSP's roundings (or the C library's): none may become a fused
++// multiply-add; std::fma is written where the modelled results need a fused one.
++#if COMPILER(CLANG)
++#pragma clang fp contract(off)
++#endif
++
++WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
++
++namespace WebCore::LDSAppleVDSP {
++
++namespace {
++
++// FreeBSD msun's cos and sin kernels (k_cos.c, k_sin.c, e_rem_pio2.c of 2005): the same double on every platform, for
++// the window's cos and the FFT's twiddles. Derived from msun, under its notice:
++// ====================================================
++// Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
++//
++// Developed at SunPro, a Sun Microsystems, Inc. business.
++// (k_cos.c and k_sin.c: Developed at SunSoft, a Sun Microsystems, Inc. business.)
++// Permission to use, copy, modify, and distribute this
++// software is freely granted, provided that this notice
++// is preserved.
++// ====================================================
++int32_t highWord(double x)
++{
++    uint64_t u;
++    std::memcpy(&u, &x, sizeof u);
++    return static_cast<int32_t>(u >> 32);
++}
++
++double fromWords(int32_t high, uint32_t low)
++{
++    uint64_t u = (static_cast<uint64_t>(static_cast<uint32_t>(high)) << 32) | low;
++    double d;
++    std::memcpy(&d, &u, sizeof d);
++    return d;
++}
++
++double kernelCos(double x, double y)
++{
++    constexpr double C1 = 4.16666666666666019037e-02, C2 = -1.38888888888741095749e-03, C3 = 2.48015872894767294178e-05;
++    constexpr double C4 = -2.75573143513906633035e-07, C5 = 2.08757232129817482790e-09, C6 = -1.13596475577881948265e-11;
++    int32_t ix = highWord(x) & 0x7fffffff;
++    if (ix < 0x3e400000 && !static_cast<int>(x))
++        return 1;
++    double z = x * x;
++    double r = z * (C1 + z * (C2 + z * (C3 + z * (C4 + z * (C5 + z * C6)))));
++    if (ix < 0x3FD33333)
++        return 1 - (0.5 * z - (z * r - x * y));
++    double qx = ix > 0x3fe90000 ? 0.28125 : fromWords(ix - 0x00200000, 0);
++    double hz = 0.5 * z - qx;
++    double a = 1 - qx;
++    return a - (hz - (z * r - x * y));
++}
++
++double kernelSin(double x, double y, bool tail)
++{
++    constexpr double S1 = -1.66666666666666324348e-01, S2 = 8.33333333332248946124e-03, S3 = -1.98412698298579493134e-04;
++    constexpr double S4 = 2.75573137070700676789e-06, S5 = -2.50507602534068634195e-08, S6 = 1.58969099521155010221e-10;
++    int32_t ix = highWord(x) & 0x7fffffff;
++    if (ix < 0x3e400000 && !static_cast<int>(x))
++        return x;
++    double z = x * x;
++    double v = z * x;
++    double r = S2 + z * (S3 + z * (S4 + z * (S5 + z * S6)));
++    if (!tail)
++        return x + v * (S1 + z * r);
++    return x - ((z * (0.5 * y - v * r) - y) - v * S1);
++}
++
++// x >= 0 and below 2^19 pi / 2: x - n pi / 2 as y[0] + y[1], returns n
++int remPio2(double x, double* y)
++{
++    constexpr double invpio2 = 6.36619772367581382433e-01, pio2_1 = 1.57079632673412561417e+00;
++    constexpr double pio2_1t = 6.07710050650619224932e-11, pio2_2 = 6.07710050630396597660e-11;
++    constexpr double pio2_2t = 2.02226624879595063154e-21, pio2_3 = 2.02226624871116645580e-21;
++    constexpr double pio2_3t = 8.47842766036889956997e-32;
++    static constexpr int32_t npio2HighWords[32] = {
++        0x3FF921FB, 0x400921FB, 0x4012D97C, 0x401921FB, 0x401F6A7A, 0x4022D97C, 0x4025FDBB, 0x402921FB,
++        0x402C463A, 0x402F6A7A, 0x4031475C, 0x4032D97C, 0x40346B9C, 0x4035FDBB, 0x40378FDB, 0x403921FB,
++        0x403AB41B, 0x403C463A, 0x403DD85A, 0x403F6A7A, 0x40407E4C, 0x4041475C, 0x4042106C, 0x4042D97C,
++        0x4043A28C, 0x40446B9C, 0x404534AC, 0x4045FDBB, 0x4046C6CB, 0x40478FDB, 0x404858EB, 0x404921FB,
++    };
++    int32_t ix = highWord(x);
++    if (ix <= 0x3fe921fb) {
++        y[0] = x;
++        y[1] = 0;
++        return 0;
++    }
++    if (ix < 0x4002d97c) {
++        double z = x - pio2_1;
++        if (ix != 0x3ff921fb) {
++            y[0] = z - pio2_1t;
++            y[1] = (z - y[0]) - pio2_1t;
++        } else {
++            z -= pio2_2;
++            y[0] = z - pio2_2t;
++            y[1] = (z - y[0]) - pio2_2t;
++        }
++        return 1;
++    }
++    int n = static_cast<int32_t>(x * invpio2 + 0.5);
++    double fn = n;
++    double r = x - fn * pio2_1;
++    double w = fn * pio2_1t;
++    if (n < 32 && ix != npio2HighWords[n - 1])
++        y[0] = r - w;
++    else {
++        int j = ix >> 20;
++        y[0] = r - w;
++        int i = j - ((highWord(y[0]) >> 20) & 0x7ff);
++        if (i > 16) {
++            double t = r;
++            w = fn * pio2_2;
++            r = t - w;
++            w = fn * pio2_2t - ((t - r) - w);
++            y[0] = r - w;
++            i = j - ((highWord(y[0]) >> 20) & 0x7ff);
++            if (i > 49) {
++                t = r;
++                w = fn * pio2_3;
++                r = t - w;
++                w = fn * pio2_3t - ((t - r) - w);
++                y[0] = r - w;
++            }
++        }
++    }
++    y[1] = (r - y[0]) - w;
++    return n;
++}
++
++constexpr double msunLimit = 0x1.921fb54442d18p+19; // 2^19 pi / 2: the medium reduction's end
++
++double msunCos(double x)
++{
++    x = std::fabs(x);
++    if (!(x < msunLimit))
++        return std::cos(x); // never an argument of the window or the twiddles
++    double y[2];
++    switch (remPio2(x, y) & 3) {
++    case 0:
++        return kernelCos(y[0], y[1]);
++    case 1:
++        return -kernelSin(y[0], y[1], true);
++    case 2:
++        return -kernelCos(y[0], y[1]);
++    default:
++        return kernelSin(y[0], y[1], true);
++    }
++}
++
++double msunSin(double x)
++{
++    double a = std::fabs(x);
++    if (!(a < msunLimit))
++        return std::sin(x);
++    double s;
++    if (highWord(a) <= 0x3fe921fb)
++        s = kernelSin(a, 0, false);
++    else {
++        double y[2];
++        switch (remPio2(a, y) & 3) {
++        case 0:
++            s = kernelSin(y[0], y[1], true);
++            break;
++        case 1:
++            s = kernelCos(y[0], y[1]);
++            break;
++        case 2:
++            s = -kernelSin(y[0], y[1], true);
++            break;
++        default:
++            s = -kernelCos(y[0], y[1]);
++            break;
++        }
++    }
++    return std::signbit(x) ? -s : s;
++}
++
++// The window's arguments are fl(2 pi j / 32768), j = 0 ... 65535 (4 pi i / n is 2 pi (2 i) / n); macOS's cos is
++// one ulp above (Up) or below (Down) msunCos at these j (macOS 27.2's cos, at all 49152 of them that the window
++// takes), equal at the rest.
++static const uint16_t windowCosineUp[1060] = {
++    735, 850, 1009, 1109, 1207, 1312, 1399, 1411, 1559, 1580, 1816, 1900, 2111, 2194, 2365, 2430,
++    2572, 2755, 2798, 2842, 2862, 2905, 2954, 2994, 3011, 3035, 3110, 3124, 3248, 3369, 3434, 3443,
++    3454, 3578, 3623, 3657, 3664, 3672, 3676, 3693, 3734, 3785, 3866, 3877, 3893, 3898, 3907, 3914,
++    3954, 3965, 4032, 4042, 4045, 4074, 5587, 5591, 5598, 5626, 5645, 5668, 5679, 5681, 5687, 5693,
++    5718, 5775, 5803, 5861, 5891, 5899, 5931, 5959, 5968, 6022, 6168, 6197, 6289, 6513, 6519, 6703,
++    6916, 7142, 7149, 7155, 7358, 7491, 7601, 9173, 9962, 10090, 10105, 10183, 10219, 10294, 10372, 10510,
++    10516, 10566, 10688, 10766, 12293, 12295, 12322, 12338, 12345, 12346, 12373, 12392, 12407, 12445, 12450, 12451,
++    12456, 12458, 12467, 12479, 12496, 12528, 12529, 12551, 12565, 12591, 12619, 12627, 12647, 12656, 12664, 12672,
++    12677, 12699, 12720, 12721, 12737, 12775, 12815, 12872, 12890, 12904, 12940, 12956, 12964, 12968, 12988, 13002,
++    13028, 13059, 13096, 13112, 13122, 13131, 13134, 13144, 13158, 13203, 13271, 13298, 13313, 13315, 13334, 13381,
++    13409, 13461, 13494, 13504, 13508, 13561, 13562, 13589, 13590, 13600, 13625, 13677, 13692, 13751, 13769, 13783,
++    13813, 13829, 13835, 13858, 13884, 13946, 13970, 13974, 14037, 14051, 14054, 14086, 14119, 14272, 14274, 14276,
++    14320, 14355, 14358, 14364, 14366, 14426, 14442, 14444, 14497, 14520, 14526, 14573, 14579, 14614, 14707, 14798,
++    15030, 15041, 15049, 15067, 15088, 15119, 15321, 15424, 16831, 16935, 16977, 17157, 17363, 17568, 17683, 17775,
++    17809, 17832, 17875, 17881, 17897, 17932, 17979, 18309, 18381, 18384, 18386, 18391, 18401, 18426, 18451, 18475,
++    18507, 18519, 18567, 18604, 18682, 18777, 18798, 18801, 18807, 18839, 18854, 18856, 18876, 18927, 18934, 18961,
++    18975, 18990, 19033, 19047, 19056, 19082, 19129, 19132, 19165, 19168, 19170, 19207, 19216, 19224, 19225, 19249,
++    19260, 19271, 19274, 19375, 19390, 19407, 19411, 19463, 19468, 19473, 19488, 19518, 19525, 19533, 19580, 19587,
++    19596, 19597, 19629, 19641, 19707, 19718, 19743, 19784, 19797, 19802, 19814, 19891, 19894, 19913, 19928, 19949,
++    19959, 19967, 20062, 20075, 20105, 20119, 20120, 20123, 20146, 20171, 20176, 20199, 20211, 20227, 20241, 20250,
++    20266, 20276, 20279, 20283, 20309, 20320, 20370, 20380, 20394, 20399, 20403, 20420, 20447, 20454, 20456, 20518,
++    20523, 20582, 20603, 20614, 20615, 20627, 20635, 20719, 20752, 20761, 20790, 20841, 20853, 20856, 20863, 20882,
++    20943, 20956, 20957, 20959, 20984, 20992, 21011, 21017, 21077, 21084, 21090, 21092, 21108, 21112, 21117, 21126,
++    21130, 21202, 21215, 21241, 21243, 21250, 21257, 21264, 21288, 21298, 21305, 21329, 21330, 21347, 21352, 21358,
++    21372, 21384, 21389, 21395, 21454, 21480, 21524, 21539, 21543, 21563, 21566, 21573, 21604, 21662, 21701, 21774,
++    21820, 21822, 21824, 21844, 21858, 21875, 21880, 21887, 21889, 21897, 21909, 21917, 21925, 21926, 21933, 21962,
++    23507, 24926, 25399, 25403, 25450, 25642, 25736, 25812, 25815, 25838, 26563, 27168, 27192, 27215, 27223, 27249,
++    27257, 27279, 27281, 27285, 27287, 27295, 27299, 27302, 27316, 27323, 27338, 27341, 27348, 27352, 27354, 27366,
++    27375, 27377, 27401, 27417, 27450, 27453, 27463, 27475, 27476, 27481, 27509, 27510, 27537, 27549, 27561, 27565,
++    27598, 27612, 27614, 27616, 27621, 27622, 27624, 27630, 27634, 27644, 27659, 27675, 27685, 27703, 27712, 27719,
++    27721, 27724, 27726, 27732, 27735, 27754, 27760, 27765, 27767, 27773, 27774, 27797, 27828, 27841, 27900, 27904,
++    27916, 27949, 27970, 27979, 27981, 27987, 27992, 28003, 28004, 28006, 28030, 28034, 28043, 28053, 28055, 28056,
++    28065, 28070, 28071, 28072, 28073, 28088, 28091, 28094, 28116, 28162, 28172, 28185, 28188, 28204, 28215, 28217,
++    28219, 28227, 28240, 28253, 28267, 28276, 28284, 28292, 28312, 28316, 28332, 28340, 28346, 28350, 28353, 28371,
++    28387, 28405, 28412, 28415, 28416, 28426, 28444, 28449, 28450, 28457, 28460, 28470, 28471, 28473, 28479, 28482,
++    28493, 28496, 28498, 28502, 28503, 28505, 28506, 28508, 28513, 28516, 28528, 28529, 28531, 28532, 28535, 28548,
++    28552, 28553, 28561, 28564, 28565, 28569, 28575, 28576, 28578, 28579, 28587, 28588, 28595, 28608, 28612, 28613,
++    28621, 28633, 28648, 28653, 28660, 28663, 28665, 28684, 28688, 28690, 28691, 28694, 28706, 28708, 28727, 28757,
++    28791, 28794, 28797, 28805, 28812, 28823, 28828, 28831, 28840, 28848, 28850, 28868, 28890, 28912, 28926, 28934,
++    28935, 28944, 28962, 28970, 28974, 28986, 28987, 28999, 29003, 29018, 29045, 29046, 29051, 29098, 29159, 29166,
++    29183, 29184, 29191, 29197, 29216, 29233, 29251, 29257, 29263, 29277, 29293, 29296, 29305, 29314, 29315, 29328,
++    29356, 29387, 29397, 29483, 29496, 29504, 29508, 29514, 29522, 29542, 29585, 29613, 29635, 29643, 29654, 29678,
++    29721, 29725, 29727, 29729, 29733, 29736, 29770, 29771, 29782, 29799, 29800, 29806, 29811, 29833, 29847, 29854,
++    29876, 29911, 29915, 29935, 29939, 29953, 29965, 29990, 30014, 30021, 30027, 30028, 30032, 30039, 30044, 30045,
++    30071, 30073, 30092, 30093, 30127, 30136, 30137, 30140, 30147, 30155, 30187, 30199, 30236, 30240, 30265, 30325,
++    30343, 30508, 30547, 30556, 30648, 30679, 30699, 30706, 30711, 30717, 30728, 30758, 30788, 30913, 30924, 30947,
++    31003, 31177, 31181, 31240, 31242, 31255, 31427, 31630, 31736, 31792, 33494, 33832, 33890, 34070, 34150, 34472,
++    34552, 34616, 34634, 34698, 34752, 34800, 34938, 34954, 35076, 35118, 35354, 35388, 35420, 35534, 35578, 35610,
++    35630, 35686, 35688, 35706, 35710, 35734, 35738, 35748, 35756, 35798, 35860, 35866, 35888, 36004, 36006, 36030,
++    36036, 36066, 36094, 36158, 36176, 36226, 36238, 36284, 36286, 36320, 36362, 36376, 36428, 36470, 36478, 36484,
++    36520, 36576, 36726, 36742, 36792, 36814, 36822, 36828, 36846, 36848, 36862, 37054, 37110, 37194, 38190, 39672,
++    39876, 39934, 40000, 45058, 45070, 45100, 45124, 45128, 45184, 45188, 45192, 45194, 45270, 45306, 45324, 45338,
++    45348, 45366, 45398, 45424, 45436, 45442, 45444, 45512, 45514, 45528, 45616, 45846, 45944, 45958, 46022, 46076,
++    46094, 46142, 46172, 46182, 46248, 46252, 46326, 46396, 46434, 46628, 46632, 46674, 46682, 46712, 46788, 46840,
++    46864, 46914, 46950, 47108, 47144, 47156, 47170, 47222, 47292, 47640, 47800, 49614, 49998, 51026, 51276, 51286,
++    51710, 51724, 51834, 51896, 51984, 52022, 52028, 52110, 52138, 52180, 52274, 52320, 52414, 52420, 52456, 52530,
++    52630, 52642, 52726, 52780, 52826, 52828, 52842, 52852, 52866, 52904, 52908, 52970, 52978, 52982, 52986, 52992,
++    53012, 53040, 53044, 53048, 53074, 53078, 53090, 53094, 53124, 53154, 53158, 53164, 53184, 53196, 53206, 53228,
++    53242, 53258, 53336, 53358, 53438, 53468, 53578, 53728, 53978, 54108, 54156, 54164, 54788, 54842, 54926, 55018,
++    55060, 55320, 55328, 55446, 55908, 57872, 57980, 58708, 58804, 58946, 59094, 59198, 59206, 59258, 59416, 59422,
++    59432, 59562, 59632, 59678, 59696, 59724, 59772, 59804, 59870, 59894, 59914, 59940, 59948, 60000, 60056, 60082,
++    60144, 60208, 60314, 60318, 60334, 60414, 60526, 60610, 60618, 60634, 60664, 60750, 60754, 60756, 60888, 60894,
++    60906, 60926, 60968, 61012, 61022, 61066, 61082, 61268, 61304, 61370, 61378, 61384, 61428, 61450, 61452, 61458,
++    61466, 61474, 61510, 61516, 61536, 61550, 61552, 61558, 61604, 61666, 61714, 61722, 61734, 61786, 61808, 61812,
++    61840, 61848, 61890, 61892, 61922, 62030, 62106, 62114, 62234, 62256, 62334, 62336, 62402, 62480, 62484, 62494,
++    62508, 62516, 62586, 62644, 62796, 62850, 62872, 62886, 62950, 62952, 63160, 63384, 63548, 63688, 64004, 64140,
++    64164, 64168, 64200, 64236,
++};
++static const uint16_t windowCosineDown[1279] = {
++    885, 1014, 1112, 1261, 1290, 1350, 1379, 1445, 1458, 1497, 1781, 1786, 1869, 1943, 1950, 2088,
++    2132, 2149, 2178, 2238, 2309, 2311, 2344, 2377, 2397, 2420, 2423, 2455, 2532, 2672, 2841, 3001,
++    3067, 3196, 3203, 3213, 3241, 3255, 3300, 3307, 3333, 3359, 3394, 3397, 3421, 3431, 3447, 3456,
++    3570, 3635, 3656, 3699, 3708, 3735, 3751, 3790, 3825, 3858, 3889, 3896, 3908, 3922, 3980, 4019,
++    4036, 4049, 4054, 4063, 4098, 4112, 4126, 4134, 4144, 4158, 4168, 4169, 4173, 4188, 4189, 4199,
++    4209, 4214, 4218, 4233, 4241, 4248, 4270, 4279, 4288, 4307, 4325, 4326, 4340, 4350, 4352, 4379,
++    4393, 4402, 4437, 4448, 4453, 4459, 4466, 4497, 4517, 4518, 4519, 4528, 4529, 4532, 4582, 4587,
++    4599, 4606, 4616, 4623, 4632, 4634, 4667, 4674, 4676, 4686, 4719, 4722, 4739, 4757, 4762, 4765,
++    4771, 4791, 4821, 4835, 4837, 4863, 4894, 4896, 4957, 4961, 4975, 4996, 4997, 5033, 5053, 5057,
++    5108, 5117, 5138, 5143, 5166, 5177, 5204, 5249, 5268, 5269, 5273, 5309, 5329, 5331, 5332, 5358,
++    5408, 5450, 5451, 5464, 5482, 5508, 5541, 5543, 5547, 5557, 5560, 5564, 5566, 5570, 5571, 5578,
++    8947, 9186, 9384, 9487, 9544, 9931, 9970, 10060, 10070, 10100, 10118, 10392, 10401, 10480, 10554, 10699,
++    10761, 10809, 10816, 10819, 10829, 10830, 10831, 10839, 10840, 10844, 10873, 10882, 10884, 10891, 10895, 10897,
++    10907, 10911, 10913, 10918, 10947, 10954, 10957, 10968, 10972, 10980, 10981, 10988, 10993, 11008, 11019, 11030,
++    11031, 11032, 11047, 11078, 11079, 11109, 11113, 11123, 11128, 11132, 11133, 11159, 11163, 11186, 11188, 11208,
++    11210, 11225, 11232, 11240, 11246, 11258, 11263, 11281, 11282, 11286, 11287, 11295, 11302, 11309, 11312, 11313,
++    11328, 11329, 11331, 11334, 11341, 11351, 11386, 11401, 11407, 11409, 11410, 11411, 11414, 11422, 11458, 11471,
++    11481, 11490, 11500, 11509, 11513, 11518, 11523, 11529, 11533, 11546, 11551, 11557, 11565, 11566, 11595, 11596,
++    11619, 11622, 11625, 11629, 11637, 11640, 11643, 11644, 11648, 11659, 11661, 11667, 11668, 11672, 11677, 11685,
++    11687, 11704, 11710, 11738, 11756, 11758, 11761, 11778, 11780, 11781, 11787, 11795, 11796, 11801, 11805, 11806,
++    11810, 11821, 11827, 11830, 11831, 11832, 11834, 11852, 11859, 11861, 11866, 11869, 11876, 11877, 11883, 11897,
++    11898, 11911, 11926, 11928, 11932, 11935, 11955, 11970, 11972, 11973, 11974, 11991, 11995, 12000, 12002, 12004,
++    12017, 12022, 12033, 12035, 12055, 12056, 12057, 12059, 12060, 12062, 12066, 12078, 12085, 12087, 12095, 12096,
++    12109, 12112, 12115, 12121, 12132, 12134, 12137, 12138, 12143, 12145, 12148, 12163, 12170, 12176, 12178, 12182,
++    12183, 12187, 12188, 12192, 12203, 12209, 12211, 12222, 12230, 12231, 12233, 12235, 12236, 12242, 12244, 12248,
++    12258, 12260, 12264, 12265, 12268, 12272, 12276, 12281, 12286, 12289, 12301, 12315, 12351, 12363, 12366, 12381,
++    12382, 12389, 12393, 12399, 12400, 12420, 12429, 12436, 12437, 12442, 12443, 12460, 12499, 12503, 12515, 12573,
++    12579, 12596, 12610, 12617, 12632, 12633, 12644, 12687, 12697, 12715, 12763, 12791, 12794, 12808, 12827, 12845,
++    12858, 12860, 12901, 12913, 12919, 12980, 12982, 13048, 13078, 13085, 13090, 13092, 13121, 13148, 13178, 13238,
++    13244, 13246, 13254, 13266, 13267, 13274, 13287, 13290, 13336, 13347, 13374, 13407, 13421, 13428, 13430, 13438,
++    13447, 13457, 13458, 13467, 13469, 13493, 13580, 13607, 13611, 13647, 13704, 13729, 13738, 13791, 13812, 13842,
++    13892, 13939, 13943, 14035, 14042, 14085, 14092, 14115, 14177, 14202, 14204, 14209, 14339, 14408, 14440, 14451,
++    14475, 14525, 14549, 14640, 14656, 14716, 14761, 14804, 14862, 14878, 14883, 14964, 15035, 15087, 15249, 15264,
++    15329, 15552, 15631, 15696, 15729, 15781, 16767, 16962, 17392, 17465, 17521, 17640, 17699, 17729, 17732, 17753,
++    17783, 17905, 18016, 18254, 18268, 18375, 18385, 18438, 18471, 18484, 18518, 18560, 18577, 18579, 18632, 18641,
++    18653, 18678, 18689, 18716, 18726, 18733, 18746, 18751, 18773, 18910, 18956, 18994, 19028, 19035, 19039, 19055,
++    19074, 19134, 19200, 19222, 19234, 19269, 19306, 19310, 19334, 19341, 19349, 19361, 19368, 19397, 19423, 19449,
++    19490, 19507, 19574, 19608, 19613, 19694, 19767, 19769, 19775, 19776, 19777, 19781, 19796, 19834, 19856, 19859,
++    19875, 19885, 19901, 19930, 19955, 20061, 20087, 20106, 20128, 20182, 20196, 20214, 20260, 20261, 20262, 20288,
++    20291, 20298, 20347, 20351, 20363, 20391, 20392, 20414, 20435, 20469, 20470, 20660, 20932, 21004, 21936, 21987,
++    22010, 22015, 22081, 22085, 22087, 22100, 22106, 22128, 22149, 22214, 22240, 22247, 22251, 22256, 22288, 22355,
++    22392, 22397, 22417, 22456, 22465, 22467, 22479, 22508, 22548, 22572, 22656, 22746, 22779, 22780, 22896, 22915,
++    22943, 22957, 23008, 23042, 23150, 23161, 23266, 23268, 25887, 25988, 26197, 26291, 26369, 26403, 26405, 26465,
++    26505, 26530, 26582, 26645, 26701, 26756, 26795, 26938, 27016, 27051, 27053, 27152, 28692, 28696, 28710, 28714,
++    28728, 28731, 28732, 28738, 28761, 28768, 28769, 28776, 28790, 28796, 28801, 28813, 28822, 28832, 28833, 28841,
++    28844, 28860, 28873, 28877, 28884, 28893, 28895, 28910, 28911, 28915, 28918, 28921, 28928, 28930, 28941, 28947,
++    28952, 28960, 28963, 28980, 28989, 28992, 29017, 29021, 29037, 29040, 29052, 29058, 29063, 29069, 29083, 29093,
++    29106, 29119, 29141, 29155, 29169, 29173, 29204, 29234, 29301, 29307, 29335, 29345, 29349, 29365, 29385, 29448,
++    29505, 29507, 29544, 29554, 29571, 29600, 29623, 29636, 29644, 29673, 29705, 29710, 29715, 29730, 29747, 29750,
++    29777, 29792, 29809, 29827, 29873, 29886, 29947, 29950, 30010, 30064, 30072, 30080, 30083, 30121, 30134, 30143,
++    30154, 30189, 30234, 30250, 30295, 30383, 30434, 30439, 30449, 30461, 30534, 30560, 30575, 30576, 30583, 30592,
++    30609, 30696, 30828, 30830, 31021, 31063, 31132, 31217, 31278, 31404, 31598, 31603, 31668, 31776, 32153, 33802,
++    33828, 33938, 33964, 34062, 34204, 34290, 34630, 34652, 34678, 34724, 34750, 34810, 34816, 34926, 34984, 34994,
++    35202, 35270, 35336, 35396, 35416, 35428, 35436, 35496, 35498, 35520, 35528, 35540, 35550, 35556, 35570, 35574,
++    35588, 35598, 35612, 35616, 35628, 35652, 35662, 35728, 35750, 35794, 35834, 35840, 35886, 35932, 36034, 36092,
++    36138, 36162, 36174, 36192, 36198, 36214, 36266, 36274, 36322, 36338, 36340, 36366, 36378, 36388, 36390, 36420,
++    36460, 36474, 36490, 36518, 36526, 36566, 36574, 36592, 36602, 36642, 36676, 36682, 36732, 36734, 36746, 36760,
++    36804, 36818, 36870, 36906, 36938, 36944, 37022, 37066, 37120, 37132, 37154, 37198, 37240, 37334, 37498, 37626,
++    37672, 37676, 37702, 37714, 37756, 37768, 37834, 37988, 38048, 38140, 38204, 38228, 38264, 38286, 38358, 38396,
++    38660, 38776, 38852, 38892, 38940, 39114, 39128, 39222, 39450, 39476, 39516, 39536, 39642, 41770, 41880, 42378,
++    42546, 42632, 42636, 42642, 42720, 42762, 42782, 42826, 42844, 42914, 42930, 42944, 42970, 42974, 43118, 43140,
++    43178, 43186, 43220, 43226, 43248, 43262, 43264, 43290, 43294, 43388, 43422, 43426, 43444, 43450, 43468, 43486,
++    43496, 43522, 43530, 43576, 43584, 43612, 43622, 43648, 43670, 43682, 43724, 43756, 43760, 43766, 43770, 43850,
++    43856, 43866, 43998, 44002, 44040, 44044, 44090, 44124, 44150, 44160, 44304, 44324, 44328, 44344, 44366, 44370,
++    44404, 44408, 44426, 44432, 44466, 44508, 44516, 44550, 44552, 44562, 44568, 44646, 44650, 44652, 44678, 44684,
++    44722, 44726, 44732, 44748, 44788, 44856, 44858, 44862, 44866, 44892, 44914, 44958, 44964, 44984, 44988, 45000,
++    45022, 45060, 45074, 45082, 45088, 45122, 45126, 45158, 45174, 45182, 45204, 45222, 45226, 45228, 45234, 45236,
++    45248, 45258, 45274, 45290, 45302, 45310, 45320, 45336, 45380, 45388, 45410, 45412, 45420, 45430, 45432, 45440,
++    45446, 45448, 45504, 45540, 45546, 45572, 45602, 45656, 45686, 45700, 45742, 45774, 45822, 45848, 45866, 45926,
++    45968, 46006, 46088, 46116, 46126, 46146, 46226, 46242, 46254, 46356, 46376, 46414, 46418, 46472, 46506, 46510,
++    46536, 46542, 46630, 46740, 46936, 46988, 47072, 47162, 47236, 47252, 47386, 47458, 47766, 47824, 50238, 50362,
++    50468, 50470, 50554, 51016, 51020, 51044, 51104, 51132, 51166, 51180, 51294, 51348, 51386, 51388, 51402, 51416,
++    51418, 51436, 51446, 51466, 51514, 51586, 51806, 51930, 51986, 52018, 52048, 52054, 52064, 52076, 52134, 52184,
++    52244, 52458, 52476, 52508, 52518, 52526, 52556, 52652, 52662, 52672, 52694, 52696, 52786, 52816, 52818, 52840,
++    52876, 52922, 52930, 52942, 52946, 52954, 52974, 53006, 53016, 53026, 53032, 53038, 53050, 53096, 53098, 53102,
++    53134, 53174, 53232, 53248, 53312, 53328, 53404, 53430, 53450, 53582, 53630, 53682, 54602, 55202, 55652, 55982,
++    56040, 56050, 56178, 56242, 56246, 56248, 56250, 56408, 56662, 58476, 61484, 61496, 61526, 61540, 61570, 61574,
++    61586, 61600, 61624, 61628, 61662, 61682, 61690, 61692, 61696, 61710, 61718, 61726, 61756, 61762, 61822, 61836,
++    61846, 61908, 61976, 62110, 62128, 62182, 62468, 62624, 62666, 62670, 62756, 62948, 62956, 62988, 63030, 63116,
++    63188, 63262, 63352, 63358, 63412, 63558, 63590, 63686, 63856, 63952, 64012, 64026, 64036, 64078, 64462,
++};
++
++} // namespace
++
++double cos(double x)
++{
++    double base = msunCos(x);
++    double j = std::nearbyint(x * (32768 / (2 * 3.14159265358979323846)));
++    if (!(j >= 0 && j < 65536) || 2 * 3.14159265358979323846 * (j / 32768) != x)
++        return base;
++    auto key = static_cast<uint16_t>(j);
++    if (std::binary_search(std::begin(windowCosineUp), std::end(windowCosineUp), key))
++        return std::nextafter(base, 2.0);
++    if (std::binary_search(std::begin(windowCosineDown), std::end(windowCosineDown), key))
++        return std::nextafter(base, -2.0);
++    return base;
++}
++
++namespace {
++
++// vDSP_fft_zrip / vDSP_fft_zip, path A (realp and imagp 64-byte aligned), equal to Accelerate's output on macOS 27.2,
++// signed zeros included, for every tested input of each size modelled.
++struct Complex {
++    float r, i;
++};
++
++// (float) cos and sin of the double angle -2 pi e / n (forward): vDSP keeps the double's residues at quarter turns
++Complex twiddle(long e, long n, int direction)
++{
++    double t = -direction * 2 * 3.14159265358979323846 * e / n;
++    return { static_cast<float>(msunCos(t)), static_cast<float>(msunSin(t)) };
++}
++
++// the angle (2 pi k / n) a in double: the first step's folded tables
++Complex foldedTwiddle(double a, double k, double n, int direction)
++{
++    double t = -direction * ((2 * 3.14159265358979323846 * k / n) * a);
++    return { static_cast<float>(msunCos(t)), static_cast<float>(msunSin(t)) };
++}
++
++// exact at quarter turns, else twiddle(): the last DFT16's matrix
++Complex exactTwiddle(long e, long n, int direction)
++{
++    e %= n;
++    if (e < 0)
++        e += n;
++    if (!(e * 4 % n)) {
++        static constexpr Complex quarter[4] = { { 1, 0 }, { 0, -1 }, { -1, 0 }, { 0, 1 } };
++        Complex w = quarter[e * 4 / n];
++        if (direction < 0)
++            w.i = -w.i;
++        return w;
++    }
++    return twiddle(e, n, direction);
++}
++
++// x w as SME accumulates it: re = xr wr - xi wi, im = xi wr + xr wi, one rounding per product step
++Complex multiply(Complex x, Complex w)
++{
++    return { std::fma(-x.i, w.i, x.r * w.r), std::fma(x.r, w.i, x.i * w.r) };
++}
++
++void accumulate(Complex& a, Complex x, Complex f)
++{
++    a.r = std::fma(x.r, f.r, a.r);
++    a.r = std::fma(-x.i, f.i, a.r);
++    a.i = std::fma(x.i, f.r, a.i);
++    a.i = std::fma(x.r, f.i, a.i);
++}
++
++// Forward complex FFT, 512 or 1024 points (S x 16, S = 32 or 64): per n1 (n = n1 + 16 n2) a radix-S/16 pre-step over
++// n2 / 16 (exact rotations, adds), then 16 terms with the folded tables in natural order; the twiddle W_N^(n1 k2),
++// twiddle first; a DFT16 over n1 (exact matrix) accumulated in the order 0, 8, 1, 15, 2, 14, ...
++std::vector<Complex> zipForward(const std::vector<Complex>& x)
++{
++    const int n = x.size(), s = n / 16, p = s / 16;
++    static constexpr int order[16] = { 0, 8, 1, 15, 2, 14, 3, 13, 4, 12, 5, 11, 6, 10, 7, 9 };
++    std::vector<Complex> y(n), out(n);
++    for (int n1 = 0; n1 < 16; ++n1) {
++        for (int k2 = 0; k2 < s; ++k2) {
++            Complex a = { 0, 0 };
++            for (int lo = 0; lo < 16; ++lo) {
++                Complex u = x[n1 + 16 * lo];
++                for (int hi = 1; hi < p; ++hi) {
++                    Complex w = exactTwiddle(static_cast<long>(hi) * k2, p, 1), v = x[n1 + 16 * (lo + 16 * hi)];
++                    u = { u.r + (v.r * w.r - v.i * w.i), u.i + (v.r * w.i + v.i * w.r) };
++                }
++                accumulate(a, u, foldedTwiddle(lo, k2, s, 1));
++            }
++            y[n1 * s + k2] = n1 * k2 ? multiply(twiddle(static_cast<long>(n1) * k2, n, 1), a) : a;
++        }
++    }
++    for (int k2 = 0; k2 < s; ++k2) {
++        for (int k1 = 0; k1 < 16; ++k1) {
++            Complex a = { 0, 0 };
++            for (int j = 0; j < 16; ++j)
++                accumulate(a, y[order[j] * s + k2], exactTwiddle(static_cast<long>(order[j]) * k1, 16, 1));
++            out[k2 + s * k1] = a;
++        }
++    }
++    return out;
++}
++
++Complex rotateQuarter(Complex w, int q) // w (-i)^q, exact
++{
++    for (q &= 3; q; --q)
++        w = { w.i, -w.r };
++    return w;
++}
++
++// the 2048-point kernel's DFT16 matrix: exact at quarter turns except n, k = 2 mod 4 (rotated raw residues)
++Complex dft16Entry(int n, int k)
++{
++    if (n % 4 == 2 && k % 4 == 2)
++        return rotateQuarter(twiddle(static_cast<long>(n) * 2 % 16, 16, 1), n * (k / 4));
++    return exactTwiddle(static_cast<long>(n) * k, 16, 1);
++}
++
++// DFT16 as the 2048-point kernel computes it: per input residue e (n = e + 4f) a fused sum over f with
++// dft16Entry(n, k % 4), entry first, rotated by (-i)^(e (k / 4)), the four sums added in order e = 0 ... 3
++Complex dft16(const Complex* in, int stride, int k)
++{
++    Complex a = { 0, 0 };
++    for (int e = 0; e < 4; ++e) {
++        Complex s = { 0, 0 };
++        for (int f = 0; f < 4; ++f)
++            accumulate(s, dft16Entry(e + 4 * f, k % 4), in[(e + 4 * f) * stride]);
++        s = rotateQuarter(s, e * (k / 4));
++        a = e ? Complex { a.r + s.r, a.i + s.i } : s;
++    }
++    return a;
++}
++
++// Forward complex FFT, 2048 points (16 x 8 x 16; n = n1 + 16 c1 + 128 c2, k = d2 + 16 e1 + 128 k1): per
++// m' = n1 + 16 c1 a dft16 over c2, then x W2048^(m' d2), data first; per n1 eight terms over c1 with
++// W128^((m' e1) mod 128), in pairs (c1, c1 + 1) whose products interleave, the pairs in a per-n1 rotated order; a dft16
++// over n1.
++std::vector<Complex> zipForward2048(const std::vector<Complex>& x)
++{
++    static constexpr int start[16] = { 0, 2, 0, 2, 1, 0, 2, 0, 3, 3, 1, 2, 3, 3, 1, 1 };
++    std::vector<Complex> y(2048), z(16), out(2048);
++    for (int mp = 0; mp < 128; ++mp) {
++        for (int d2 = 0; d2 < 16; ++d2) {
++            Complex a = dft16(&x[mp], 128, d2);
++            y[mp * 16 + d2] = mp * d2 ? multiply(a, twiddle(static_cast<long>(mp) * d2, 2048, 1)) : a;
++        }
++    }
++    for (int d2 = 0; d2 < 16; ++d2) {
++        for (int e1 = 0; e1 < 8; ++e1) {
++            for (int n1 = 0; n1 < 16; ++n1) {
++                Complex a = { 0, 0 };
++                for (int g = 0; g < 4; ++g) {
++                    int ma = n1 + 32 * ((start[n1] + g) % 4), mb = ma + 16;
++                    Complex ga = twiddle(static_cast<long>(ma) * e1 % 128, 128, 1), gb = twiddle(static_cast<long>(mb) * e1 % 128, 128, 1);
++                    Complex ya = y[ma * 16 + d2], yb = y[mb * 16 + d2];
++                    a.r = std::fma(ga.r, ya.r, a.r);
++                    a.r = std::fma(gb.r, yb.r, a.r);
++                    a.r = std::fma(-ga.i, ya.i, a.r);
++                    a.r = std::fma(-gb.i, yb.i, a.r);
++                    a.i = std::fma(ga.i, ya.r, a.i);
++                    a.i = std::fma(gb.i, yb.r, a.i);
++                    a.i = std::fma(ga.r, ya.i, a.i);
++                    a.i = std::fma(gb.r, yb.i, a.i);
++                }
++                z[n1] = a;
++            }
++            for (int k1 = 0; k1 < 16; ++k1)
++                out[d2 + 16 * e1 + 128 * k1] = dft16(z.data(), 1, k1);
++        }
++    }
++    return out;
++}
++
++// the angle -((2 pi e1 / 256) n1 + (2 pi e1 / 16) c1) in double: the 4096-point kernel's middle-step table
++Complex summedTwiddle(double e1, double n1, double c1)
++{
++    double t = -((2 * 3.14159265358979323846 * e1 / 256) * n1 + (2 * 3.14159265358979323846 * e1 / 16) * c1);
++    return { static_cast<float>(msunCos(t)), static_cast<float>(msunSin(t)) };
++}
++
++// Forward complex FFT, 4096 points (16 x 16 x 16; n = n1 + 16 c1 + 256 c2, k = d2 + 16 e1 + 256 k1): per m' = n1 + 16 c1
++// a dft16 over c2, then x W4096^(m' d2), data first; per n1 16 terms over c1 with summedTwiddle(e1; n1, c1), data
++// first, c1 in natural order from a per-n1 start (0 or 2); a dft16 over n1.
++std::vector<Complex> zipForward4096(const std::vector<Complex>& x)
++{
++    static constexpr int start[16] = { 0, 0, 0, 0, 2, 0, 0, 0, 2, 2, 2, 0, 2, 2, 2, 2 };
++    std::vector<Complex> y(4096), z(16), out(4096);
++    for (int mp = 0; mp < 256; ++mp) {
++        for (int d2 = 0; d2 < 16; ++d2) {
++            Complex a = dft16(&x[mp], 256, d2);
++            y[mp * 16 + d2] = mp * d2 ? multiply(a, twiddle(static_cast<long>(mp) * d2, 4096, 1)) : a;
++        }
++    }
++    for (int d2 = 0; d2 < 16; ++d2) {
++        for (int e1 = 0; e1 < 16; ++e1) {
++            for (int n1 = 0; n1 < 16; ++n1) {
++                Complex a = { 0, 0 };
++                for (int j = 0; j < 16; ++j) {
++                    int c1 = (start[n1] + j) % 16;
++                    accumulate(a, y[(n1 + 16 * c1) * 16 + d2], summedTwiddle(e1, n1, c1));
++                }
++                z[n1] = a;
++            }
++            for (int k1 = 0; k1 < 16; ++k1)
++                out[d2 + 16 * e1 + 256 * k1] = dft16(z.data(), 1, k1);
++        }
++    }
++    return out;
++}
++
++// Forward complex FFT, 8192 or 16384 points (S x 16, S = 512 or 1024; n = n1 + 16 c1 + 256 j): zipForward's recipe one
++// level deeper. Per n1 the S-point DFT as 16 terms over c1 with the folded tables, natural order, each on the
++// p-point DFT over j (p = S / 16) that zipForward's first step makes; the twiddle W_N^(n1 k2), twiddle first; a DFT16
++// over n1 in the order 0, 8, 1, 15, 2, 14, ...
++std::vector<Complex> zipForwardDeep(const std::vector<Complex>& x)
++{
++    const int n = x.size(), s = n / 16, p = s / 16, pp = p / 16;
++    static constexpr int order[16] = { 0, 8, 1, 15, 2, 14, 3, 13, 4, 12, 5, 11, 6, 10, 7, 9 };
++    std::vector<Complex> y(n), out(n), d(16 * p);
++    for (int n1 = 0; n1 < 16; ++n1) {
++        for (int c1 = 0; c1 < 16; ++c1) {
++            for (int k = 0; k < p; ++k) {
++                Complex a = { 0, 0 };
++                for (int lo = 0; lo < 16; ++lo) {
++                    const int base = n1 + 16 * c1 + 256 * lo;
++                    Complex u = x[base];
++                    for (int hi = 1; hi < pp; ++hi) {
++                        Complex w = exactTwiddle(static_cast<long>(hi) * k, pp, 1), v = x[base + 4096 * hi];
++                        u = { u.r + (v.r * w.r - v.i * w.i), u.i + (v.r * w.i + v.i * w.r) };
++                    }
++                    accumulate(a, u, foldedTwiddle(lo, k, p, 1));
++                }
++                d[c1 * p + k] = a;
++            }
++        }
++        for (int k2 = 0; k2 < s; ++k2) {
++            Complex a = { 0, 0 };
++            for (int c1 = 0; c1 < 16; ++c1)
++                accumulate(a, d[c1 * p + k2 % p], foldedTwiddle(c1, k2, s, 1));
++            y[n1 * s + k2] = n1 * k2 ? multiply(twiddle(static_cast<long>(n1) * k2, n, 1), a) : a;
++        }
++    }
++    for (int k2 = 0; k2 < s; ++k2) {
++        for (int k1 = 0; k1 < 16; ++k1) {
++            Complex a = { 0, 0 };
++            for (int j = 0; j < 16; ++j)
++                accumulate(a, y[order[j] * s + k2], exactTwiddle(static_cast<long>(order[j]) * k1, 16, 1));
++            out[k2 + s * k1] = a;
++        }
++    }
++    return out;
++}
++
++// Below 256 points one NEON kernel (path B's, too): decimation in time, radix-4 passes from the top, a DFT4 (m even)
++// or DFT8 (m odd) at the bottom. A pass (size N, Q = N / 4, Y_r the sub-FFT of x[4n + r], phi = 2 pi k / N in double):
++// tangent twiddles u_j = Y_j[k] (1 - i t_j) by FMA, t_j = (float) tan(j phi), and a butterfly with c1 = (float) cos phi,
++// c2 = (float) cos 2 phi, r3 = (float) (cos 3 phi / cos phi); at k = N / 8 an exact -i except in the top pass.
++Complex add(Complex a, Complex b) { return { a.r + b.r, a.i + b.i }; }
++Complex subtract(Complex a, Complex b) { return { a.r - b.r, a.i - b.i }; }
++Complex rotate(Complex a, int direction) { return direction > 0 ? Complex { a.i, -a.r } : Complex { -a.i, a.r }; } // -i forward, i inverse
++Complex fused(float c, Complex u, Complex a) { return { std::fma(c, u.r, a.r), std::fma(c, u.i, a.i) }; }
++Complex tangent(Complex y, float t) { return { std::fma(t, y.i, y.r), std::fma(-t, y.r, y.i) }; } // y (1 - i t)
++
++void dft4(Complex* x, int direction)
++{
++    Complex t0 = add(x[0], x[2]), t1 = subtract(x[0], x[2]), t2 = add(x[1], x[3]), t3 = rotate(subtract(x[1], x[3]), direction);
++    x[0] = add(t0, t2);
++    x[1] = add(t1, t3);
++    x[2] = subtract(t0, t2);
++    x[3] = subtract(t1, t3);
++}
++
++void dft8(Complex* x, int direction)
++{
++    const float r = static_cast<float>(0.70710678118654752440); // (1 -+ i) sums rounded first, then x sqrt(1/2)
++    Complex e[4] = { x[0], x[2], x[4], x[6] }, o[4] = { x[1], x[3], x[5], x[7] };
++    dft4(e, direction);
++    dft4(o, direction);
++    Complex a = { o[1].r + direction * o[1].i, o[1].i - direction * o[1].r }, b = { o[3].r - direction * o[3].i, o[3].i + direction * o[3].r };
++    Complex t[4] = { o[0], { r * a.r, r * a.i }, rotate(o[2], direction), { -r * b.r, -r * b.i } };
++    for (int k = 0; k < 4; ++k) {
++        x[k] = add(e[k], t[k]);
++        x[k + 4] = subtract(e[k], t[k]);
++    }
++}
++
++void neonFFT(Complex* x, int n, int direction, bool top)
++{
++    if (n == 1)
++        return;
++    if (n == 2) {
++        Complex a = x[0];
++        x[0] = add(a, x[1]);
++        x[1] = subtract(a, x[1]);
++        return;
++    }
++    if (n == 4)
++        return dft4(x, direction);
++    if (n == 8)
++        return dft8(x, direction);
++    const int q = n / 4;
++    std::vector<Complex> y(n);
++    for (int r = 0; r < 4; ++r) {
++        for (int j = 0; j < q; ++j)
++            y[r * q + j] = x[4 * j + r];
++        neonFFT(&y[r * q], q, direction, false);
++    }
++    for (int k = 0; k < q; ++k) {
++        Complex y0 = y[k], u1 = y[q + k], u2 = y[2 * q + k], u3 = y[3 * q + k];
++        float c1 = 1, c2 = 1, r3 = 1;
++        if (k) {
++            double phi = 2 * 3.14159265358979323846 * k / n;
++            auto tan = [](double a) { return msunSin(a) / msunCos(a); };
++            u1 = tangent(u1, direction * static_cast<float>(tan(phi)));
++            u3 = tangent(u3, direction * static_cast<float>(tan(3 * phi)));
++            c1 = static_cast<float>(msunCos(phi));
++            r3 = static_cast<float>(msunCos(3 * phi) / msunCos(phi));
++            if (8 * k == n && !top)
++                u2 = rotate(u2, direction);
++            else {
++                u2 = tangent(u2, direction * static_cast<float>(tan(2 * phi)));
++                c2 = static_cast<float>(msunCos(2 * phi));
++            }
++        }
++        Complex a = fused(c2, u2, y0), b = fused(-c2, u2, y0), p = fused(r3, u3, u1), m = rotate(fused(-r3, u3, u1), direction);
++        x[k] = fused(c1, p, a);
++        x[k + 2 * q] = fused(-c1, p, a);
++        x[k + q] = fused(c1, m, b);
++        x[k + 3 * q] = fused(-c1, m, b);
++    }
++}
++
++// Forward complex FFT, 256 points (SME, 16 x 16; n = n1 + 16 n2, k = k2 + 16 k1): per column two fused accumulators,
++// over n2 = 1 ... 7 and over n2 = 0, 15, 14, ..., 8, added once; x W256^(n1 k2), data first; per k2, k1 one fused chain
++// over n1 in the order 0, 8, 4, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15.
++std::vector<Complex> zipForward256(const std::vector<Complex>& x)
++{
++    static constexpr int order[16] = { 0, 8, 4, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15 };
++    auto term = [](Complex& s, Complex v, Complex f) {
++        s.r = std::fma(v.r, f.r, s.r);
++        s.r = std::fma(-v.i, f.i, s.r);
++        s.i = std::fma(v.r, f.i, s.i);
++        s.i = std::fma(v.i, f.r, s.i);
++    };
++    std::vector<Complex> y(256), out(256);
++    for (int n1 = 0; n1 < 16; ++n1) {
++        for (int k2 = 0; k2 < 16; ++k2) {
++            Complex a = { 0, 0 }, b = { 0, 0 };
++            for (int n2 = 1; n2 < 8; ++n2)
++                term(a, x[n1 + 16 * n2], exactTwiddle(static_cast<long>(n2) * k2, 16, 1));
++            for (int j = 0; j <= 8; ++j) {
++                int n2 = (16 - j) % 16;
++                term(b, x[n1 + 16 * n2], exactTwiddle(static_cast<long>(n2) * k2, 16, 1));
++            }
++            Complex v = { a.r + b.r, a.i + b.i };
++            y[n1 * 16 + k2] = n1 * k2 ? multiply(v, twiddle(static_cast<long>(n1) * k2, 256, 1)) : v;
++        }
++    }
++    for (int k2 = 0; k2 < 16; ++k2) {
++        for (int k1 = 0; k1 < 16; ++k1) {
++            Complex a = { 0, 0 };
++            for (int j = 0; j < 16; ++j)
++                accumulate(a, y[order[j] * 16 + k2], exactTwiddle(static_cast<long>(order[j]) * k1, 16, 1));
++            out[k2 + 16 * k1] = a;
++        }
++    }
++    return out;
++}
++
++// the inverse is the forward of the input with re and im swapped, swapped back (the NEON kernel conjugates)
++std::vector<Complex> zip(std::vector<Complex> x, int direction)
++{
++    if (x.size() < 256) {
++        neonFFT(x.data(), x.size(), direction, true);
++        return x;
++    }
++    auto forward = [](const std::vector<Complex>& v) {
++        switch (v.size()) {
++        case 256:
++            return zipForward256(v);
++        case 2048:
++            return zipForward2048(v);
++        case 4096:
++            return zipForward4096(v);
++        case 8192:
++        case 16384:
++            return zipForwardDeep(v);
++        default:
++            return zipForward(v);
++        }
++    };
++    if (direction > 0)
++        return forward(x);
++    for (auto& v : x)
++        v = { v.i, v.r };
++    auto out = forward(x);
++    for (auto& v : out)
++        v = { v.i, v.r };
++    return out;
++}
++
++// the real split's twiddle for k <= n / 4: the angle fl(fl(2 pi / n) k), cos by Apple's cosf (0090), sin in double
++Complex splitTwiddle(int k, int n)
++{
++    float t = static_cast<float>(2 * 3.14159265358979323846 / n) * static_cast<float>(k);
++    return { LDSAppleLibm::cosf(t), static_cast<float>(msunSin(static_cast<double>(t))) };
++}
++
++bool zripModelled(unsigned log2n, bool)
++{
++    return log2n >= 5 && log2n <= 15;
++}
++
++// vDSP_fft_zrip, path A: the zip of h = n / 2 points and the real split, in one of two forms by size: plain (E plus
++// the products: 32 ... 2048, 16384, 32768 points) or fused (4096, 8192: one FMA chain from E over the four products, the
++// cos pair first, each pair in an order of its own). E = a + conj(b), O = a - conj(b) of bins k and h - k.
++void zrip(float* re, float* im, unsigned log2n, int direction)
++{
++    const int n = 1 << log2n, h = n / 2;
++    const bool fused = log2n == 12 || log2n == 13;
++    auto tw = [&](int k) {
++        Complex w = splitTwiddle(k <= h / 2 ? k : h - k, n);
++        if (k >= h / 2)
++            w.r = -w.r;
++        return w;
++    };
++    std::vector<Complex> z(h);
++    if (direction > 0) {
++        for (int i = 0; i < h; ++i)
++            z[i] = { re[i], im[i] };
++        auto Z = zip(z, 1);
++        re[0] = (Z[0].r + Z[0].i) * 2;
++        im[0] = (Z[0].r - Z[0].i) * 2;
++        for (int k = 1; k < h; ++k) {
++            Complex a = Z[k], b = { Z[h - k].r, -Z[h - k].i }, w = tw(k);
++            float s = w.i, c = w.r, xr = a.r + b.r, xi = a.i + b.i;
++            if (!fused) {
++                Complex o = { a.r - b.r, a.i - b.i };
++                re[k] = xr + (-s * o.r + c * o.i);
++                im[k] = k == h / 2 ? -s * o.i - c * o.r : xi + (-s * o.i - c * o.r); // the middle bin's E.i (0) is not added: its -0
++                continue;
++            }
++            bool low = k < h / 2;
++            Complex lo = low ? a : b, hi = low ? b : a; // the lower index's term
++            float sign = low ? 1 : -1; // a's products carry -, b's + (O = a - conj(b))
++            xr = std::fma(sign * c, lo.i, xr);
++            xr = std::fma(-sign * c, hi.i, xr);
++            xr = std::fma(sign * s, hi.r, xr);
++            xr = std::fma(-sign * s, lo.r, xr);
++            xi = std::fma(sign * c, hi.r, xi);
++            xi = std::fma(-sign * c, lo.r, xi);
++            xi = std::fma(-sign * s, lo.i, xi);
++            xi = std::fma(sign * s, hi.i, xi);
++            re[k] = xr;
++            im[k] = xi;
++        }
++        return;
++    }
++    z[0] = { re[0] + im[0], re[0] - im[0] };
++    for (int k = 1; k < h; ++k) {
++        Complex a = { re[k], im[k] }, b = { re[h - k], -im[h - k] }, w = tw(k);
++        float s = w.i, c = w.r, zr = a.r + b.r, zi = a.i + b.i;
++        if (!fused) {
++            Complex o = { a.r - b.r, a.i - b.i };
++            z[k] = { zr + (-s * o.r - c * o.i), zi + (c * o.r - s * o.i) };
++            continue;
++        }
++        bool low = k < h / 2;
++        Complex lo = low ? a : b, hi = low ? b : a;
++        float sign = low ? 1 : -1;
++        zr = std::fma(-sign * c, lo.i, zr);
++        zr = std::fma(sign * c, hi.i, zr);
++        zr = std::fma(-sign * s, lo.r, zr);
++        zr = std::fma(sign * s, hi.r, zr);
++        zi = std::fma(sign * c, lo.r, zi);
++        zi = std::fma(-sign * c, hi.r, zi);
++        zi = std::fma(-sign * s, lo.i, zi);
++        zi = std::fma(sign * s, hi.i, zi);
++        z[k] = { zr, zi };
++    }
++    auto out = zip(z, -1);
++    for (int i = 0; i < h; ++i) {
++        re[i] = out[i].r;
++        im[i] = out[i].i;
++    }
++}
++
++} // namespace
++
++bool fftZrip(float* real, float* imag, unsigned log2n, bool forward)
++{
++    if (!zripModelled(log2n, forward))
++        return false;
++    zrip(real, imag, log2n, forward ? 1 : -1);
++    return true;
++}
++
++namespace {
++
++// vDSP_vdbcon's log2 kernel: x = 2^n z, z in [0.71875, 1.4375); c = z rounded to 3 mantissa bits (8 nodes), each with
++// a float invc ~ 1 / c whose -log2(invc) is the float T (to ~1e-12); r = fma(z, invc, -1);
++// L = ((n + T) + C5 r^5) + r (C1 + C2 r + r^2 (C3 + C4 r)), each step rounded to float in that order.
++float vdbconLog2(float q)
++{
++    static constexpr uint32_t inverses[8] = { 0x3faad23b, 0x3f9d7339, 0x3f92c6ac, 0x3f8827e9, 0x3f800000, 0x3f642f47, 0x3f4d34fa, 0x3f3a8deb };
++    static constexpr uint32_t logarithms[8] = { 0xbed52af4, 0xbe98f5dc, 0xbe4a3655, 0xbdb68248, 0x00000000, 0x3e29ecac, 0x3ea35c65, 0x3ee9c09e };
++    auto fromBits = [](uint32_t u) {
++        float f;
++        std::memcpy(&f, &u, sizeof f);
++        return f;
++    };
++    const float C1 = fromBits(0x3fb8aa3b), C2 = fromBits(0xbf38aa2d), C3 = fromBits(0x3ef63990), C4 = fromBits(0xbeb92e96), C5 = fromBits(0x3e920a1d);
++    int scale = 0;
++    if (q < 0x1p-126f) { // subnormal: an exact power-of-two scaling gives the same result
++        q *= 0x1p32f;
++        scale = 32;
++    }
++    uint32_t ix;
++    std::memcpy(&ix, &q, sizeof ix);
++    uint32_t tmp = ix - 0x3f380000u;
++    int n = (static_cast<int32_t>(tmp) >> 23) - scale;
++    uint32_t iz = ix - (tmp & 0xff800000u);
++    int j = static_cast<int>((((iz + 0x80000u) & 0xfff00000u) - 0x3f400000u) >> 20);
++    float z = fromBits(iz), invc = fromBits(inverses[j]), T = fromBits(logarithms[j]);
++    float r = std::fma(z, invc, -1.0f);
++    float r2 = r * r;
++    float tail = C5 * (r2 * r2 * r);
++    float body = r * std::fma(std::fma(C4, r, C3), r2, std::fma(C2, r, C1));
++    return ((static_cast<float>(n) + T) + tail) + body;
++}
++
++} // namespace
++
++// vDSP_vdbcon(input, 1, &one, output, 1, size, 1): 20 (log10(2) L), L its own log2 kernel; bit for bit on every
++// tested pair (230400: every reference and flag, subnormals, a 1024-bin analyser frame)
++void linearToDecibels(const float* input, float* output, size_t size)
++{
++    constexpr float log10Of2 = 0.30102999566398120f;
++    for (size_t i = 0; i < size; ++i) {
++        float q = input[i], L;
++        if (q > 0 && q < std::numeric_limits<float>::infinity())
++            L = vdbconLog2(q);
++        else if (!q)
++            L = -std::numeric_limits<float>::infinity();
++        else if (q == std::numeric_limits<float>::infinity())
++            L = q;
++        else
++            L = std::numeric_limits<float>::quiet_NaN(); // negative or NaN: not among the tested inputs
++        output[i] = 20 * (log10Of2 * L);
++    }
++}
++
++} // namespace WebCore::LDSAppleVDSP
++
++WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
++
++#endif // ENABLE(WEB_AUDIO) && !PLATFORM(COCOA)
+--- /dev/null
++++ b/Source/WebCore/platform/audio/LDSAppleVDSP.h
+@@ -0,0 +1,31 @@
++/*
++ * LDS device-lab (native/webkit 0108): the Accelerate routines Safari's WebAudio calls, as an Apple M4 or later runs
++ * them on macOS 27.2, for an Apple device's WebAudio off a Mac (LDS_AUDIO_DSP=apple, 0026's parameter; 0090 has the
++ * float libm and the fused multiply-adds). Models of observable behaviour: each was derived only from the routines' inputs
++ * and outputs on macOS 27.2 (Apple Silicon); nothing of Apple's
++ * libraries was read. Compiled apart (LDSAppleVDSP.cpp, @no-unify): its products and sums are never contracted.
++ */
++
++#pragma once
++
++#if ENABLE(WEB_AUDIO) && !PLATFORM(COCOA)
++
++#include <cstddef>
++
++namespace WebCore::LDSAppleVDSP {
++
++// vDSP_fft_zrip(setup, { real, imag }, 1, log2n, forward ? FFT_FORWARD : FFT_INVERSE), in place on the split arrays
++// (n / 2 floats each), vDSP's raw scaling (forward 2x, inverse 1x), as Safari's buffers take it (path A: real and
++// imag 64-byte aligned). Returns false and leaves the arrays as they were for a size that is not modelled.
++bool fftZrip(float* real, float* imag, unsigned log2n, bool forward);
++
++// macOS's cos: bit for bit on every argument of RealtimeAnalyser's Blackman window (2 pi i / n and 4 pi i / n,
++// n = 32 ... 32768), elsewhere FreeBSD's msun kernel (within an ulp of it).
++double cos(double);
++
++// vDSP_vdbcon(input, 1, &one, output, 1, size, 1): 20 log10 as Accelerate computes it (getFloatFrequencyData on Cocoa).
++void linearToDecibels(const float* input, float* output, size_t size);
++
++} // namespace WebCore::LDSAppleVDSP
++
++#endif // ENABLE(WEB_AUDIO) && !PLATFORM(COCOA)

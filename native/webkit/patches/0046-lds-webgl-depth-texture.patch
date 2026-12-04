@@ -1,0 +1,35 @@
+Subject: [PATCH] LDS: webgl depth texture
+
+--- a/Source/WebCore/html/canvas/WebGLDepthTexture.cpp
++++ b/Source/WebCore/html/canvas/WebGLDepthTexture.cpp
+@@ -28,7 +28,9 @@
+ #if ENABLE(WEBGL)
+ #include "WebGLDepthTexture.h"
+ 
++#include <stdlib.h>
+ #include <wtf/TZoneMallocInlines.h>
++#include <wtf/text/StringView.h>
+ 
+ namespace WebCore {
+ 
+@@ -44,7 +46,19 @@
+ 
+ bool WebGLDepthTexture::supported(GraphicsContextGL& context)
+ {
+-    return context.supportsExtension(GCGLExtension::OES_depth_texture);
++    if (context.supportsExtension(GCGLExtension::OES_depth_texture))
++        return true;
++    // Local Device Studio (LDS_WEBGL_EXTENSIONS, native/webkit 0046): for a device whose WebGL 1 has
++    // WEBGL_depth_texture, ANGLE's GL_ANGLE_depth_texture backs it, as Chromium's (feature_info.cc): its rules are
++    // WEBGL_depth_texture's (level 0, no pixel upload). ANGLE's GL backend offers GL_OES_depth_texture only with a
++    // DEPTH_COMPONENT32 renderbuffer (GL_OES_depth32, Caps.cpp), which Mesa's OpenGL ES lacks. Unset: stock.
++    const char* allowed = getenv("LDS_WEBGL_EXTENSIONS");
++    if (!allowed || !*allowed || !context.supportsExtension(GCGLExtension::ANGLE_depth_texture))
++        return false;
++    for (auto name : StringView::fromLatin1(allowed).split(','))
++        if (name == "WEBGL_depth_texture"_s)
++            return true;
++    return false;
+ }
+ 
+ } // namespace WebCore

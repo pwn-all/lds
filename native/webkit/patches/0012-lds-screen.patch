@@ -1,0 +1,222 @@
+Subject: [PATCH] LDS: screen
+
+--- a/Source/WebCore/css/query/MediaQueryFeatures.cpp
++++ b/Source/WebCore/css/query/MediaQueryFeatures.cpp
+@@ -386,6 +386,13 @@
+                     return true;
+                 if (frame->settings().forcedSupportsHighDynamicRangeValue() == ForcedAccessibilityValue::Off)
+                     return false;
++                // LDS device-lab: LDS_DYNAMIC_RANGE=high, the captured device's HDR display.
++                static const bool ldsHigh = [] {
++                    const char* value = getenv("LDS_DYNAMIC_RANGE");
++                    return value && !strcmp(value, "high");
++                }();
++                if (ldsHigh)
++                    return true;
+                 return screenSupportsHighDynamicRange(protect(frame->mainFrame().virtualView()).get());
+             }();
+ 
+--- a/Source/WebCore/page/ScreenOrientation.cpp
++++ b/Source/WebCore/page/ScreenOrientation.cpp
+@@ -42,6 +42,7 @@
+ #include "VisibilityState.h"
+ #include <JavaScriptCore/HeapCellInlines.h>
+ #include <wtf/TZoneMallocInlines.h>
++#include <wtf/text/StringToIntegerConversion.h>
+ #include "DocumentPage.h"
+ 
+ namespace WebCore {
+@@ -177,21 +178,64 @@
+     return { };
+ }
+ 
++static std::optional<std::pair<ScreenOrientationType, bool>> ldsScreenOrientation()
++{
++    // LDS device-lab: LDS_SCREEN_ORIENTATION ("<type>" or "<type>,<angle>": portrait-primary, portrait-secondary,
++    // landscape-primary or landscape-secondary, and 0, 90, 180 or 270; otherwise stock): the captured device's
++    // orientation, and its natural one, portrait for a phone held upright (angle 0 or 180 in a portrait type).
++    static const std::optional<std::pair<WebCore::ScreenOrientationType, bool>> lds = []() -> std::optional<std::pair<WebCore::ScreenOrientationType, bool>> {
++        const char* value = getenv("LDS_SCREEN_ORIENTATION");
++        if (!value)
++            return std::nullopt;
++        auto parts = StringView::fromLatin1(value).split(',');
++        Vector<StringView> items;
++        for (auto part : parts)
++            items.append(part);
++        if (items.isEmpty() || items.size() > 2)
++            return std::nullopt;
++        std::optional<WebCore::ScreenOrientationType> type;
++        if (items[0] == "portrait-primary"_s)
++            type = WebCore::ScreenOrientationType::PortraitPrimary;
++        else if (items[0] == "portrait-secondary"_s)
++            type = WebCore::ScreenOrientationType::PortraitSecondary;
++        else if (items[0] == "landscape-primary"_s)
++            type = WebCore::ScreenOrientationType::LandscapePrimary;
++        else if (items[0] == "landscape-secondary"_s)
++            type = WebCore::ScreenOrientationType::LandscapeSecondary;
++        if (!type)
++            return std::nullopt;
++        auto angle = items.size() == 2 ? parseInteger<int>(items[1]) : std::optional<int> { 0 };
++        if (!angle || (*angle != 0 && *angle != 90 && *angle != 180 && *angle != 270))
++            return std::nullopt;
++        bool upright = *angle == 0 || *angle == 180;
++        return std::pair { *type, WebCore::isPortrait(*type) == upright };
++    }();
++    return lds;
++}
++
++// The device's natural orientation (LDS_SCREEN_ORIENTATION), else this platform's.
++static ScreenOrientationType ldsNaturalScreenOrientationType()
++{
++    if (auto lds = ldsScreenOrientation())
++        return lds->second ? ScreenOrientationType::PortraitPrimary : ScreenOrientationType::LandscapePrimary;
++    return naturalScreenOrientationType();
++}
++
+ auto ScreenOrientation::type() const -> Type
+ {
+     RefPtr manager = this->manager();
+     if (!manager)
+-        return naturalScreenOrientationType();
++        return ldsNaturalScreenOrientationType();
+     return manager->currentOrientation();
+ }
+ 
+ uint16_t ScreenOrientation::angle() const
+ {
+     RefPtr manager = this->manager();
+-    auto orientation = manager ? manager->currentOrientation() : naturalScreenOrientationType();
++    auto orientation = manager ? manager->currentOrientation() : ldsNaturalScreenOrientationType();
+ 
+     // https://w3c.github.io/screen-orientation/#dfn-screen-orientation-values-table
+-    if (isPortrait(naturalScreenOrientationType())) {
++    if (isPortrait(ldsNaturalScreenOrientationType())) {
+         switch (orientation) {
+         case Type::PortraitPrimary:
+             return 0;
+--- a/Source/WebCore/platform/gtk/PlatformScreenGtk.cpp
++++ b/Source/WebCore/platform/gtk/PlatformScreenGtk.cpp
+@@ -124,7 +124,12 @@
+ 
+ bool screenSupportsExtendedColor(Widget*)
+ {
+-    return false;
++    // LDS device-lab: LDS_COLOR_GAMUT=p3, the captured device's wide-gamut display (the color-gamut media feature).
++    static const bool p3 = [] {
++        const char* value = getenv("LDS_COLOR_GAMUT");
++        return value && !strcmp(value, "p3");
++    }();
++    return p3;
+ }
+ 
+ #if ENABLE(TOUCH_EVENTS)
+--- a/Source/WebKit/UIProcess/WebPageProxy.cpp
++++ b/Source/WebKit/UIProcess/WebPageProxy.cpp
+@@ -323,6 +323,7 @@
+ #include <wtf/URLParser.h>
+ #include <wtf/WeakPtr.h>
+ #include <wtf/text/MakeString.h>
++#include <wtf/text/StringToIntegerConversion.h>
+ #include <wtf/text/StringView.h>
+ #include <wtf/text/TextStream.h>
+ 
+@@ -509,6 +510,43 @@
+ 
+ using namespace WebCore;
+ 
++#if !PLATFORM(IOS_FAMILY)
++static std::optional<WebCore::ScreenOrientationType> ldsScreenOrientation()
++{
++    // LDS device-lab: LDS_SCREEN_ORIENTATION ("<type>" or "<type>,<angle>": portrait-primary, portrait-secondary,
++    // landscape-primary or landscape-secondary, and 0, 90, 180 or 270; otherwise stock): the captured device's
++    // orientation, and its natural one, portrait for a phone held upright (angle 0 or 180 in a portrait type).
++    static const std::optional<std::pair<WebCore::ScreenOrientationType, bool>> lds = []() -> std::optional<std::pair<WebCore::ScreenOrientationType, bool>> {
++        const char* value = getenv("LDS_SCREEN_ORIENTATION");
++        if (!value)
++            return std::nullopt;
++        auto parts = StringView::fromLatin1(value).split(',');
++        Vector<StringView> items;
++        for (auto part : parts)
++            items.append(part);
++        if (items.isEmpty() || items.size() > 2)
++            return std::nullopt;
++        std::optional<WebCore::ScreenOrientationType> type;
++        if (items[0] == "portrait-primary"_s)
++            type = WebCore::ScreenOrientationType::PortraitPrimary;
++        else if (items[0] == "portrait-secondary"_s)
++            type = WebCore::ScreenOrientationType::PortraitSecondary;
++        else if (items[0] == "landscape-primary"_s)
++            type = WebCore::ScreenOrientationType::LandscapePrimary;
++        else if (items[0] == "landscape-secondary"_s)
++            type = WebCore::ScreenOrientationType::LandscapeSecondary;
++        if (!type)
++            return std::nullopt;
++        auto angle = items.size() == 2 ? parseInteger<int>(items[1]) : std::optional<int> { 0 };
++        if (!angle || (*angle != 0 && *angle != 90 && *angle != 180 && *angle != 270))
++            return std::nullopt;
++        bool upright = *angle == 0 || *angle == 180;
++        return std::pair { *type, WebCore::isPortrait(*type) == upright };
++    }();
++    return lds ? std::optional { lds->first } : std::nullopt;
++}
++#endif
++
+ static constexpr Seconds resetRecentCrashCountDelay = 30_s;
+ static constexpr unsigned maximumWebProcessRelaunchAttempts = 1;
+ static constexpr Seconds tryCloseTimeoutDelay = 50_ms;
+@@ -1740,6 +1778,8 @@
+ 
+ #if !PLATFORM(IOS_FAMILY)
+     auto currentOrientation = WebCore::naturalScreenOrientationType();
++    if (auto lds = ldsScreenOrientation())
++        currentOrientation = *lds;
+ #else
+     auto currentOrientation = toScreenOrientationType(m_deviceOrientation);
+ #endif
+--- a/Source/WebKit/UIProcess/gtk/ScreenManagerGtk.cpp
++++ b/Source/WebKit/UIProcess/gtk/ScreenManagerGtk.cpp
+@@ -29,10 +29,35 @@
+ #include "GtkUtilities.h"
+ #include <WebCore/PlatformScreen.h>
+ #include <cmath>
++#include <wtf/text/StringToIntegerConversion.h>
+ 
+ namespace WebKit {
+ using namespace WebCore;
+ 
++// LDS device-lab: the captured device's available screen area, from LDS_SCREEN_AVAIL ("left,top,width,height" in CSS
++// pixels, each an integer, width and height above 0; otherwise the monitor's work area, stock). A Mac's menu bar and
++// Dock leave less than the screen; the virtual display has neither.
++static std::optional<FloatRect> ldsScreenAvailableRect()
++{
++    static const std::optional<FloatRect> rect = []() -> std::optional<FloatRect> {
++        const char* value = getenv("LDS_SCREEN_AVAIL");
++        if (!value)
++            return std::nullopt;
++        auto parts = StringView::fromLatin1(value).split(',');
++        Vector<int> numbers;
++        for (auto part : parts) {
++            auto number = parseInteger<int>(part);
++            if (!number)
++                return std::nullopt;
++            numbers.append(*number);
++        }
++        if (numbers.size() != 4 || numbers[2] <= 0 || numbers[3] <= 0)
++            return std::nullopt;
++        return FloatRect(numbers[0], numbers[1], numbers[2], numbers[3]);
++    }();
++    return rect;
++}
++
+ PlatformDisplayID ScreenManager::generatePlatformDisplayID(GdkMonitor*)
+ {
+     static PlatformDisplayID id;
+@@ -129,6 +154,8 @@
+         GdkRectangle workArea;
+         monitorWorkArea(monitor, &workArea);
+         data.screenAvailableRect = FloatRect(workArea.x, workArea.y, workArea.width, workArea.height);
++        if (auto rect = ldsScreenAvailableRect())
++            data.screenAvailableRect = *rect;
+         GdkRectangle geometry;
+         gdk_monitor_get_geometry(monitor, &geometry);
+         data.screenRect = FloatRect(geometry.x, geometry.y, geometry.width, geometry.height);

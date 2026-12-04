@@ -1,0 +1,74 @@
+Subject: [PATCH] LDS: device orientation ios
+
+--- a/Source/WebCore/dom/DeviceOrientationEvent.h
++++ b/Source/WebCore/dom/DeviceOrientationEvent.h
+@@ -60,6 +60,9 @@
+ 
+     void initDeviceOrientationEvent(const AtomString& type, bool bubbles, bool cancelable, std::optional<double> alpha, std::optional<double> beta, std::optional<double> gamma, std::optional<double> compassHeading, std::optional<double> compassAccuracy);
+ #else
++    // LDS device-lab: iOS's webkitCompassHeading and webkitCompassAccuracy (LDS_DEVICE_ORIENTATION=ios): no compass here.
++    std::optional<double> compassHeading() const { return std::nullopt; }
++    std::optional<double> compassAccuracy() const { return std::nullopt; }
+     std::optional<bool> NODELETE absolute() const;
+ 
+     void initDeviceOrientationEvent(const AtomString& type, bool bubbles, bool cancelable, std::optional<double> alpha, std::optional<double> beta, std::optional<double> gamma, std::optional<bool> absolute);
+--- a/Source/WebCore/dom/DeviceOrientationEvent.idl
++++ b/Source/WebCore/dom/DeviceOrientationEvent.idl
+@@ -49,7 +49,11 @@
+                                     optional unrestricted double? compassHeading = null,
+                                     optional unrestricted double? compassAccuracy = null);
+ #else
+-    readonly attribute boolean? absolute;
++    // LDS device-lab: Safari on iOS's shape with LDS_DEVICE_ORIENTATION=ios: webkitCompassHeading and
++    // webkitCompassAccuracy (null: this port has no compass), no absolute. Otherwise the W3C shape, stock.
++    [EnabledByDeprecatedGlobalSetting=LdsDeviceOrientationIosEnabled, ImplementedAs=compassHeading] readonly attribute unrestricted double? webkitCompassHeading;
++    [EnabledByDeprecatedGlobalSetting=LdsDeviceOrientationIosEnabled, ImplementedAs=compassAccuracy] readonly attribute unrestricted double? webkitCompassAccuracy;
++    [EnabledByDeprecatedGlobalSetting=LdsDeviceOrientationW3cEnabled] readonly attribute boolean? absolute;
+     undefined initDeviceOrientationEvent(optional [AtomString] DOMString type = "",
+                                     optional boolean bubbles = false,
+                                     optional boolean cancelable = false,
+--- a/Source/WebCore/dom/Document.cpp
++++ b/Source/WebCore/dom/Document.cpp
+@@ -7233,9 +7233,10 @@
+     // FIXME: Consider including support for these event classes even when device orientation
+     // support is not enabled.
+ #if ENABLE(DEVICE_ORIENTATION)
+-    if (equalLettersIgnoringASCIICase(type, "devicemotionevent"_s))
++    // LDS device-lab: only where the interfaces exist (the DeviceOrientationEvent switch): NotSupportedError otherwise.
++    if (equalLettersIgnoringASCIICase(type, "devicemotionevent"_s) && settings().deviceOrientationEventEnabled())
+         return Ref<Event> { DeviceMotionEvent::createForBindings() };
+-    if (equalLettersIgnoringASCIICase(type, "deviceorientationevent"_s))
++    if (equalLettersIgnoringASCIICase(type, "deviceorientationevent"_s) && settings().deviceOrientationEventEnabled())
+         return Ref<Event> { DeviceOrientationEvent::createForBindings() };
+ #endif
+ 
+--- a/Source/WebCore/page/DeprecatedGlobalSettings.cpp
++++ b/Source/WebCore/page/DeprecatedGlobalSettings.cpp
+@@ -170,6 +170,15 @@
+     return enabled;
+ }
+ 
++bool DeprecatedGlobalSettings::ldsDeviceOrientationIosEnabled()
++{
++    static const bool enabled = [] {
++        const char* value = ldsEnvironment("LDS_DEVICE_ORIENTATION");
++        return value && !strcmp(value, "ios");
++    }();
++    return enabled;
++}
++
+ bool DeprecatedGlobalSettings::ldsGestureEventHandlersEnabled()
+ {
+     static const bool enabled = [] {
+--- a/Source/WebCore/page/DeprecatedGlobalSettings.h
++++ b/Source/WebCore/page/DeprecatedGlobalSettings.h
+@@ -126,6 +126,9 @@
+     // LDS device-lab: Safari's GestureEvent with LDS_GESTURE_EVENTS=ios or mac; its ongesture* handlers with ios only.
+     static bool ldsGestureEventsEnabled();
+     static bool ldsGestureEventHandlersEnabled();
++    // LDS device-lab: DeviceOrientationEvent as Safari on iOS has it (LDS_DEVICE_ORIENTATION=ios), else the W3C shape.
++    static bool ldsDeviceOrientationIosEnabled();
++    static bool ldsDeviceOrientationW3cEnabled() { return !ldsDeviceOrientationIosEnabled(); }
+ 
+ #if ENABLE(MODEL_ELEMENT)
+     static void setModelDocumentEnabled(bool isEnabled) { singleton().m_modelDocumentEnabled = isEnabled; }

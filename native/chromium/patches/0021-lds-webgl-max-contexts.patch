@@ -1,0 +1,46 @@
+LDS-Features: webgl_max_contexts
+--- a/content/app/lds_switches_g.inc
++++ b/content/app/lds_switches_g.inc
+@@ -6,6 +6,9 @@
+ 
+ inline constexpr SwitchRow kSwitchesG[] = {
+     {},  // no switch (an array may not be empty); rows below
++    // patch 0021: active WebGL contexts of a page (Chrome: 16, on Android 8)
++    {.name = "lds-webgl-max-contexts",
++     .problem = [](std::string_view v) { return Int(v, 1, 64) ? nullptr : "not an integer 1..64"; }},
+ };
+ 
+ }  // namespace content::lds
+--- a/content/renderer/webgraphicscontext3d_provider_impl.cc
++++ b/content/renderer/webgraphicscontext3d_provider_impl.cc
+@@ -137,6 +137,12 @@
+         prefs.max_active_webgl_contexts_on_worker = max_val;
+       }
+     }
++    // Local Device Studio (patch 0021): the device's limit for a page, as Chrome on Android has 8;
++    // unlike the stock switch above, workers keep their 4 (lds_switches_g.inc checks the value).
++    if (command_line->HasSwitch("lds-webgl-max-contexts")) {
++      base::StringToUint(command_line->GetSwitchValueASCII("lds-webgl-max-contexts"),
++                         &prefs.max_active_webgl_contexts);
++    }
+   }
+ 
+   return prefs;
+--- a/lds/g_unittest.cc
++++ b/lds/g_unittest.cc
+@@ -44,5 +44,15 @@
+   }
+ }
+ 
++// Patch 0021: --lds-webgl-max-contexts.
++TEST(LdsChainGTest, WebGLMaxContextsRow) {
++  EXPECT_EQ(lds::LdsSwitchProblem("lds-webgl-max-contexts", "8"), nullptr);
++  EXPECT_EQ(lds::LdsSwitchProblem("lds-webgl-max-contexts", "64"), nullptr);
++  for (const char* bad : {"0", "65", "8x", ""}) {
++    EXPECT_STREQ(lds::LdsSwitchProblem("lds-webgl-max-contexts", bad), "not an integer 1..64")
++        << bad;
++  }
++}
++
+ }  // namespace
+ }  // namespace content

@@ -1,0 +1,271 @@
+LDS-Features:
+Windows: libm
+--- a/skia/BUILD.gn
++++ b/skia/BUILD.gn
+@@ -1151,9 +1151,23 @@
+       ":skia_lds_libm_aor",  # patch 0035
+       ":skia_lds_libm_cr",  # patch 0056
+     ]
++    if (is_win) {
++      deps += [ ":lds_crt_math" ]  # win-0032: the static UCRT's own functions
++    }
+     visibility = [ ":skia_opts" ]
+   }
+ 
++  # Windows (win-0032): the static UCRT's sin, cos, ... (the CRT Chrome links), exported from a DLL of
++  # their own under the names lds_crt_sin, lds_crt_cos, ... (lds_crt_math.c): SkLdsLibm.cpp defines
++  # the C library's names in the binary itself, as on Linux, and calls these without the bionic switch.
++  if (is_win) {
++    shared_library("lds_crt_math") {
++      sources = [ "//third_party/skia/src/opts/lds_a64/lds_crt_math.c" ]
++      cflags_c = [ "-fno-builtin" ]  # each export a call of the UCRT's function, never inlined or folded
++      visibility = [ ":skia_lds_libm" ]
++    }
++  }
++
+   # Local Device Studio (native/chromium, patch 0056): --lds-libm=cr. CORE-MATH's correctly rounded
+   # log10f, log2f, powf and exp2f (src/opts/lds_a64/libm/core-math, unchanged; MIT licence, commit
+   # a3fe413fd752, as native/webkit/build.sh pins it), with Chromium's flags: no FP contraction, and
+@@ -1183,6 +1197,10 @@
+       "-fno-math-errno",
+       "-Wno-everything",  # arm-optimized-routines' sources as bionic has them
+     ]
++    if (is_win) {
++      # clang-cl ignores -ffp-contract (an unknown option) and Chromium sets /clang:-ffp-contract=off
++      cflags_c += [ "/clang:-ffp-contract=fast" ]
++    }
+     visibility = [ ":skia_lds_libm_aor" ]
+   }
+   source_set("skia_lds_libm_aor") {
+--- a/third_party/skia/src/opts/lds_a64/SkLdsLibm.cpp
++++ b/third_party/skia/src/opts/lds_a64/SkLdsLibm.cpp
+@@ -11,9 +11,24 @@
+ // and rotations) are not replaced: glibc's FMA variants return bionic's arm64 value for every
+ // finite float (checked over all 2^32 inputs), so the switch needs FMA.
+ 
++//
++// Windows (win-0032): the binary defines these names too (a definition in its own objects keeps
++// the static UCRT's out of the link), and without the switch they call the static UCRT's own, the
++// CRT Chrome links (ucrtbase.dll's pow is not the same), which lds_crt_math.dll exports as
++// lds_crt_NAME (skia/BUILD.gn). There is no sincos in the UCRT, so none here either.
++
+ #include "src/opts/lds_a64/SkLdsRasterArch.h"
+ 
++#if defined(_WIN32)
++#define LDS_LIBM_NAME(name) name
++#define LDS_LIBM_ATTRS
++#define LDS_LIBM_NOEXCEPT
++#else
+ #include <dlfcn.h>
++#define LDS_LIBM_NAME(name) name
++#define LDS_LIBM_ATTRS __attribute__((visibility("hidden")))
++#define LDS_LIBM_NOEXCEPT noexcept
++#endif
+ 
+ #include <atomic>
+ 
+@@ -35,6 +50,7 @@
+ using Unary = double (*)(double);
+ using SinCos = void (*)(double, double*, double*);
+ 
++#if !defined(_WIN32)
+ // glibc's function `name`; every thread that races here stores the same pointer.
+ template <typename Fn>
+ Fn Glibc(std::atomic<void*>& slot, const char* name) {
+@@ -49,6 +65,10 @@
+     return reinterpret_cast<Fn>(fn);
+ }
+ std::atomic<void*> gSin, gCos, gSinCos;
++#define LDS_LIBM_LIBC(Fn, name) Glibc<Fn>(gLds_##name, #name)
++#else
++#define LDS_LIBM_LIBC(Fn, name) lds_crt_##name
++#endif
+ }  // namespace
+ 
+ namespace SkOpts {
+@@ -72,6 +92,12 @@
+ // Hidden: the executable's own calls bind here when it is linked, and neither dlsym nor another
+ // library's calls see these (they keep glibc's).
+ extern "C" {
++#if defined(_WIN32)
++__declspec(dllimport) double lds_crt_sin(double);
++__declspec(dllimport) double lds_crt_cos(double);
++double sin(double x) { return Bionic() ? lds_bsd_sin(x) : lds_crt_sin(x); }
++double cos(double x) { return Bionic() ? lds_bsd_cos(x) : lds_crt_cos(x); }
++#else
+ __attribute__((visibility("hidden"))) double sin(double x) noexcept {
+     return Bionic() ? lds_bsd_sin(x) : Glibc<Unary>(gSin, "sin")(x);
+ }
+@@ -85,6 +111,7 @@
+         Glibc<SinCos>(gSinCos, "sincos")(x, s, c);
+     }
+ }
++#endif
+ }
+ 
+ // Local Device Studio (patch 0035): the rest of bionic's libm that WebAudio (DynamicsCompressor's
+@@ -112,15 +139,22 @@
+ float lds_bsd_acosf(float);
+ }
+ 
+-#define LDS_LIBM1(T, name, bionic)                                              \
+-    static std::atomic<void*> gLds_##name;                                     \
+-    extern "C" __attribute__((visibility("hidden"))) T name(T x) noexcept {    \
+-        return Bionic() ? bionic(x) : Glibc<T (*)(T)>(gLds_##name, #name)(x);  \
++#if defined(_WIN32)
++#define LDS_LIBM_SLOT(T, name, ...) extern "C" __declspec(dllimport) T lds_crt_##name(__VA_ARGS__);
++#else
++#define LDS_LIBM_SLOT(T, name, ...) static std::atomic<void*> gLds_##name;
++#endif
++#define LDS_LIBM1(T, name, bionic)                                                   \
++    LDS_LIBM_SLOT(T, name, T)                                                        \
++    extern "C" LDS_LIBM_ATTRS T LDS_LIBM_NAME(name)(T x) LDS_LIBM_NOEXCEPT {         \
++        using Fn = T (*)(T);                                                         \
++        return Bionic() ? bionic(x) : LDS_LIBM_LIBC(Fn, name)(x);                    \
+     }
+ #define LDS_LIBM2(T, name, bionic)                                                   \
+-    static std::atomic<void*> gLds_##name;                                          \
+-    extern "C" __attribute__((visibility("hidden"))) T name(T x, T y) noexcept {    \
+-        return Bionic() ? bionic(x, y) : Glibc<T (*)(T, T)>(gLds_##name, #name)(x, y); \
++    LDS_LIBM_SLOT(T, name, T, T)                                                     \
++    extern "C" LDS_LIBM_ATTRS T LDS_LIBM_NAME(name)(T x, T y) LDS_LIBM_NOEXCEPT {    \
++        using Fn = T (*)(T, T);                                                      \
++        return Bionic() ? bionic(x, y) : LDS_LIBM_LIBC(Fn, name)(x, y);              \
+     }
+ // Local Device Studio (patch 0056): --lds-libm=cr, a Mac identity's stand-in for
+ // Apple's libm, not reproduced: CORE-MATH's correctly rounded log10f, log2f, powf and exp2f
+@@ -144,17 +178,19 @@
+ static float LdsApplePowf(float x, float y) {
+     return x == 10.0f ? lds_apple::Exp10f(y) : cr_powf(x, y);
+ }
+-#define LDS_LIBM1_CR(T, name, bionic, cr)                                                     \
+-    static std::atomic<void*> gLds_##name;                                                   \
+-    extern "C" __attribute__((visibility("hidden"))) T name(T x) noexcept {                  \
+-        return Bionic() ? bionic(x) : Cr() ? cr(x) : Glibc<T (*)(T)>(gLds_##name, #name)(x); \
+-    }
+-#define LDS_LIBM2_CR(T, name, bionic, cr)                                              \
+-    static std::atomic<void*> gLds_##name;                                            \
+-    extern "C" __attribute__((visibility("hidden"))) T name(T x, T y) noexcept {      \
+-        return Bionic() ? bionic(x, y)                                                \
+-               : Cr()   ? cr(x, y)                                                    \
+-                        : Glibc<T (*)(T, T)>(gLds_##name, #name)(x, y);               \
++#define LDS_LIBM1_CR(T, name, bionic, cr)                                            \
++    LDS_LIBM_SLOT(T, name, T)                                                        \
++    extern "C" LDS_LIBM_ATTRS T LDS_LIBM_NAME(name)(T x) LDS_LIBM_NOEXCEPT {         \
++        using Fn = T (*)(T);                                                         \
++        return Bionic() ? bionic(x) : Cr() ? cr(x) : LDS_LIBM_LIBC(Fn, name)(x);     \
++    }
++#define LDS_LIBM2_CR(T, name, bionic, cr)                                            \
++    LDS_LIBM_SLOT(T, name, T, T)                                                     \
++    extern "C" LDS_LIBM_ATTRS T LDS_LIBM_NAME(name)(T x, T y) LDS_LIBM_NOEXCEPT {    \
++        using Fn = T (*)(T, T);                                                      \
++        return Bionic() ? bionic(x, y)                                               \
++               : Cr()   ? cr(x, y)                                                   \
++                        : LDS_LIBM_LIBC(Fn, name)(x, y);                             \
+     }
+ LDS_LIBM1(double, exp, lds_aor_exp)
+ LDS_LIBM1(double, exp2, lds_aor_exp2)
+@@ -175,3 +211,4 @@
+ #undef LDS_LIBM2
+ #undef LDS_LIBM1_CR
+ #undef LDS_LIBM2_CR
++#undef LDS_LIBM_SLOT
+--- a/third_party/skia/src/opts/lds_a64/libm/lds_msun.h
++++ b/third_party/skia/src/opts/lds_a64/libm/lds_msun.h
+@@ -11,7 +11,14 @@
+ #include <float.h>
+ #include <math.h>
+ #include <stdint.h>
++#if defined(_WIN32)
++/* Windows (win-0032): no <sys/cdefs.h>. FreeBSD's files alias their long double versions to
++ * these where long double is double, as on Windows: not wanted (the lds_bsd_* names are all) */
++#define __weak_reference(sym, alias)
++#define __always_inline __inline __attribute__((__always_inline__))
++#else
+ #include <sys/cdefs.h>
++#endif
+ 
+ typedef double __double_t;
+ typedef float __float_t;
+--- a/third_party/skia/src/opts/lds_a64/libm/machine/endian.h
++++ b/third_party/skia/src/opts/lds_a64/libm/machine/endian.h
+@@ -1,5 +1,19 @@
+ /* Local Device Studio (native/chromium, patch 0032): <machine/endian.h> for FreeBSD's math_private.h. */
++#if defined(_WIN32)
++/* Windows (win-0032): no <endian.h>, and little-endian on every architecture it runs on; nor are
++ * BSD's u_int32_t and u_int64_t in its <sys/types.h> */
++#include <stdint.h>
++#define __LITTLE_ENDIAN 1234
++#define __BIG_ENDIAN 4321
++#define __BYTE_ORDER __LITTLE_ENDIAN
++#define LITTLE_ENDIAN __LITTLE_ENDIAN /* glibc's <endian.h> has these names too */
++#define BIG_ENDIAN __BIG_ENDIAN
++#define BYTE_ORDER __BYTE_ORDER
++typedef uint32_t u_int32_t;
++typedef uint64_t u_int64_t;
++#else
+ #include <endian.h>
++#endif
+ #define _LITTLE_ENDIAN __LITTLE_ENDIAN
+ #define _BIG_ENDIAN __BIG_ENDIAN
+ #define _BYTE_ORDER __BYTE_ORDER
+--- /dev/null
++++ b/third_party/skia/src/opts/lds_a64/lds_crt_math.c
+@@ -0,0 +1,43 @@
++// Copyright 2026 Local Device Studio. Use of this source code is governed by a BSD-style license.
++//
++// Local Device Studio (native/chromium/win, win-0032): lds_crt_math.dll holds the static UCRT's sin,
++// cos, pow, ... (the CRT Chrome links, which ucrtbase.dll's pow is not) and exports each as
++// lds_crt_NAME: a call of the UCRT's own, as any binary linking the static UCRT makes it (a .def
++// export of the UCRT's names resolves six of them wrongly). C, the functions declared here, not by
++// <math.h> and its C++ overloads; built without builtins, so each is a call.
++
++double sin(double);
++double cos(double);
++double exp(double);
++double exp2(double);
++double log(double);
++double log2(double);
++double pow(double, double);
++float expf(float);
++float exp2f(float);
++float logf(float);
++float log2f(float);
++float powf(float, float);
++double atan(double);
++double atan2(double, double);
++double hypot(double, double);
++float log10f(float);
++float acosf(float);
++
++__declspec(dllexport) double lds_crt_sin(double x) { return sin(x); }
++__declspec(dllexport) double lds_crt_cos(double x) { return cos(x); }
++__declspec(dllexport) double lds_crt_exp(double x) { return exp(x); }
++__declspec(dllexport) double lds_crt_exp2(double x) { return exp2(x); }
++__declspec(dllexport) double lds_crt_log(double x) { return log(x); }
++__declspec(dllexport) double lds_crt_log2(double x) { return log2(x); }
++__declspec(dllexport) double lds_crt_pow(double x, double y) { return pow(x, y); }
++__declspec(dllexport) float lds_crt_expf(float x) { return expf(x); }
++__declspec(dllexport) float lds_crt_exp2f(float x) { return exp2f(x); }
++__declspec(dllexport) float lds_crt_logf(float x) { return logf(x); }
++__declspec(dllexport) float lds_crt_log2f(float x) { return log2f(x); }
++__declspec(dllexport) float lds_crt_powf(float x, float y) { return powf(x, y); }
++__declspec(dllexport) double lds_crt_atan(double x) { return atan(x); }
++__declspec(dllexport) double lds_crt_atan2(double x, double y) { return atan2(x, y); }
++__declspec(dllexport) double lds_crt_hypot(double x, double y) { return hypot(x, y); }
++__declspec(dllexport) float lds_crt_log10f(float x) { return log10f(x); }
++__declspec(dllexport) float lds_crt_acosf(float x) { return acosf(x); }
+--- a/chrome/browser/chrome_content_browser_client.cc
++++ b/chrome/browser/chrome_content_browser_client.cc
+@@ -5588,6 +5588,11 @@
+   // non-renderer process types (renderer main DLLs are configured via
+   // GetRendererSandboxPolicyExtension()).
+   result = config->AllowExtraDll(GetModulePath(chrome::kElfDll).value());
++  // Local Device Studio (win-0032): chrome.dll imports the static UCRT's math functions from
++  // lds_crt_math.dll, beside it; every process that loads chrome.dll loads it
++  if (result == sandbox::SBOX_ALL_OK) {
++    result = config->AllowExtraDll(GetModulePath(L"lds_crt_math.dll").value());
++  }
+   if (result == sandbox::SBOX_ALL_OK &&
+       sandbox_type != sandbox::mojom::Sandbox::kRenderer) {
+     result = config->AllowExtraDll(

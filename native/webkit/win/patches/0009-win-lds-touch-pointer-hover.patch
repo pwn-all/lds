@@ -1,0 +1,72 @@
+Windows: lds touch pointer hover
+diff --git a/Source/WebCore/platform/PlatformScreen.h b/Source/WebCore/platform/PlatformScreen.h
+index 68f7a5502..13c50dc83 100644
+--- a/Source/WebCore/platform/PlatformScreen.h
++++ b/Source/WebCore/platform/PlatformScreen.h
+@@ -170,7 +170,7 @@ WEBCORE_EXPORT float screenScaleFactor(UIScreen * = nullptr);
+ #endif
+ 
+ #if ENABLE(TOUCH_EVENTS)
+-#if PLATFORM(GTK)
++#if PLATFORM(GTK) || PLATFORM(WIN)
+ WEBCORE_EXPORT bool screenHasTouchDevice();
+ #else
+ constexpr bool screenHasTouchDevice() { return true; }
+diff --git a/Source/WebKit/WebProcess/WebPage/win/WebPageWin.cpp b/Source/WebKit/WebProcess/WebPage/win/WebPageWin.cpp
+index 506ae38c6..56e44682a 100644
+--- a/Source/WebKit/WebProcess/WebPage/win/WebPageWin.cpp
++++ b/Source/WebKit/WebProcess/WebPage/win/WebPageWin.cpp
+@@ -82,24 +82,49 @@ String WebPage::platformUserAgent(const URL&) const
+     return { };
+ }
+ 
++// LDS device-lab (native/webkit/win 0009, 0007's on this port): the captured device's pointer (LDS_POINTER: coarse or
++// fine) and hover (LDS_HOVER: none or hover), as its only pointing device, for the pointer, any-pointer, hover and
++// any-hover media features. Otherwise stock (a mouse).
++static std::optional<PointerCharacteristics> ldsPointer()
++{
++    static const std::optional<PointerCharacteristics> pointer = []() -> std::optional<PointerCharacteristics> {
++        const char* value = getenv("LDS_POINTER");
++        if (value && !strcmp(value, "coarse"))
++            return PointerCharacteristics::Coarse;
++        if (value && !strcmp(value, "fine"))
++            return PointerCharacteristics::Fine;
++        return std::nullopt;
++    }();
++    return pointer;
++}
++
++static bool ldsHover()
++{
++    static const bool hover = [] {
++        const char* value = getenv("LDS_HOVER");
++        return !value || strcmp(value, "none");
++    }();
++    return hover;
++}
++
+ bool WebPage::hoverSupportedByPrimaryPointingDevice() const
+ {
+-    return true;
++    return ldsHover();
+ }
+ 
+ bool WebPage::hoverSupportedByAnyAvailablePointingDevice() const
+ {
+-    return true;
++    return ldsHover();
+ }
+ 
+ std::optional<PointerCharacteristics> WebPage::pointerCharacteristicsOfPrimaryPointingDevice() const
+ {
+-    return PointerCharacteristics::Fine;
++    return ldsPointer().value_or(PointerCharacteristics::Fine);
+ }
+ 
+ OptionSet<PointerCharacteristics> WebPage::pointerCharacteristicsOfAllAvailablePointingDevices() const
+ {
+-    return PointerCharacteristics::Fine;
++    return ldsPointer().value_or(PointerCharacteristics::Fine);
+ }
+ 
+ static const unsigned CtrlKey = 1 << 0;

@@ -1,0 +1,50 @@
+LDS-Features:
+macOS: raster arch arm64
+--- a/skia/BUILD.gn
++++ b/skia/BUILD.gn
+@@ -1213,6 +1213,16 @@
+   }
+ }
+ 
++# Local Device Studio (macOS layer): on an arm64 Mac the arm64 raster class is Skia's own NEON code
++# (--lds-raster-arch=arm64 replaces nothing), the x86-64 classes do not run, and bionic's and
++# CORE-MATH's libm are not interposed yet (--lds-libm is refused; mac/manifest.py lists them).
++if (current_cpu == "arm64" && is_mac) {
++  skia_source_set("skia_lds_arm64") {
++    sources = [ "//third_party/skia/src/opts/lds_a64/SkLdsArm64.cpp" ]
++    visibility = [ ":skia_opts" ]
++  }
++}
++
+ if (current_cpu == "loong64") {
+   skia_source_set("skia_opts_lasx") {
+     sources = skia_opts.lasx_sources
+@@ -1229,6 +1239,9 @@
+   defines = []
+ 
+   deps = [ "//base" ]
++  if (current_cpu == "arm64" && is_mac) {
++    deps += [ ":skia_lds_arm64" ]  # Local Device Studio (macOS layer): 0031's and 0032's entry points
++  }
+ 
+   if (current_cpu == "x86" || current_cpu == "x64") {
+     deps += [ ":skia_opts_ml3" ]
+--- /dev/null
++++ b/third_party/skia/src/opts/lds_a64/SkLdsArm64.cpp
+@@ -0,0 +1,16 @@
++// Local Device Studio (native/chromium, macOS layer): patch 0031's and 0032's entry points in an
++// arm64 build. The arm64 raster class is this CPU's own Skia code (NEON, compiled for AArch64), so
++// selecting it replaces nothing; the x86-64 classes cannot run here. bionic's and CORE-MATH's libm
++// are not interposed in this build yet: --lds-libm is refused (the startup check names why).
++
++#include "src/opts/lds_a64/SkLdsRasterArch.h"
++
++namespace SkOpts {
++bool LdsRasterArchSupported(std::string_view arch) { return arch == "arm64"; }
++
++bool LdsSetRasterArch(std::string_view arch) { return arch == "arm64"; }
++
++bool LdsLibmSupported(std::string_view) { return false; }
++
++bool LdsSetLibm(std::string_view) { return false; }
++}  // namespace SkOpts

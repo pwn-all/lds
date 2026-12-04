@@ -1,0 +1,325 @@
+LDS-Features: audio_vdsp_apple
+--- /dev/null
++++ b/lds/audio_vdsp_unittest.cc
+@@ -0,0 +1,83 @@
++// Local Device Studio (see native/chromium in LDS): patch 0116's model of Accelerate's vDSP_conv, vDSP_svesq,
++// vDSP_zvmul and vDSP_vsma (--lds-audio-arch=arm64-apple) on fixed inputs. The expected bits are Accelerate's own,
++// on an Apple Silicon Mac (macOS 27.2) for the same inputs with Blink's arguments
++// (mac/vector_math_mac.h).
++
++#include "third_party/blink/renderer/platform/audio/cpu/lds_a64/vector_math_vdsp.h"
++
++#include <bit>
++#include <cstdint>
++#include <vector>
++
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace blink::vector_math::vdsp {
++namespace {
++
++// xorshift32 from `seed`, as floats k / 2^23 - 1 in [-1, 1)
++std::vector<float> Inputs(uint32_t seed, size_t n) {
++  std::vector<float> v(n);
++  for (float& f : v) {
++    seed ^= seed << 13;
++    seed ^= seed >> 17;
++    seed ^= seed << 5;
++    f = static_cast<float>(seed >> 8) * 0x1p-23f - 1;
++  }
++  return v;
++}
++
++uint32_t Bits(float f) {
++  return std::bit_cast<uint32_t>(f);
++}
++
++// FNV-1a over the floats' bits
++uint64_t Digest(const std::vector<float>& v) {
++  uint64_t h = 0xcbf29ce484222325ull;
++  for (float f : v) {
++    h = (h ^ Bits(f)) * 0x100000001b3ull;
++  }
++  return h;
++}
++
++TEST(LdsAudioVdsp, ConvAsAccelerate) {
++  // DirectConvolver's call: 64 taps, a render quantum of 128 (whole blocks of 16 outputs), and 20 (a
++  // render size hint's last outputs, the eight-lane path)
++  std::vector<float> source = Inputs(1, 128 + 63), filter = Inputs(2, 64);
++  std::vector<float> dest(128);
++  Conv(source, filter, dest);
++  EXPECT_EQ(Bits(dest[0]), 0x3fe48723u);
++  EXPECT_EQ(Bits(dest[5]), 0xbf1759e6u);  // the second four outputs of a block: their own tap order
++  EXPECT_EQ(Bits(dest[127]), 0xc00b555au);
++  EXPECT_EQ(Digest(dest), 0xa12be524afcf3c49ull);
++
++  source = Inputs(1, 20 + 63);
++  dest.assign(20, 0);
++  Conv(source, filter, dest);
++  EXPECT_EQ(Bits(dest[19]), 0x3f92ef38u);
++  EXPECT_EQ(Digest(dest), 0x9120b3ec2a12f693ull);
++}
++
++TEST(LdsAudioVdsp, VsvesqAsAccelerate) {
++  // 11025: a 0.25 s impulse response at 44.1 kHz (Reverb's normalization)
++  EXPECT_EQ(Bits(Vsvesq(Inputs(3, 11025))), 0x456800d3u);
++  EXPECT_EQ(Bits(Vsvesq(Inputs(3, 13))), 0x40a25157u);
++  EXPECT_EQ(Bits(Vsvesq(Inputs(3, 100))), 0x420c73adu);
++}
++
++TEST(LdsAudioVdsp, ZvmulAsAccelerate) {
++  // in place on the first operand, as FFTFrame::Multiply
++  std::vector<float> real1 = Inputs(4, 64), imag1 = Inputs(5, 64);
++  const std::vector<float> real2 = Inputs(6, 64), imag2 = Inputs(7, 64);
++  Zvmul(real1, imag1, real2, imag2, real1, imag1);
++  EXPECT_EQ(Digest(real1), 0x766fb91a21811c20ull);
++  EXPECT_EQ(Digest(imag1), 0x54ba68b2fea093fdull);
++}
++
++TEST(LdsAudioVdsp, VsmaAsAccelerate) {
++  std::vector<float> dest = Inputs(9, 37);
++  Vsma(Inputs(8, 37), 0.7f, dest);
++  EXPECT_EQ(Digest(dest), 0xacd1352a8a7706ebull);
++}
++
++}  // namespace
++}  // namespace blink::vector_math::vdsp
+--- a/lds/tests_c.gni
++++ b/lds/tests_c.gni
+@@ -32,3 +32,6 @@
+ if (is_linux) {
+   lds_tests_c_sources += [ "aac_encoder_unittest.cc" ]
+ }
++
++# patch 0116: the model of Accelerate's vDSP sums for --lds-audio-arch=arm64-apple
++lds_tests_c_sources += [ "audio_vdsp_unittest.cc" ]
+--- a/third_party/blink/renderer/platform/BUILD.gn
++++ b/third_party/blink/renderer/platform/BUILD.gn
+@@ -2037,6 +2037,7 @@
+     sources += [
+       "audio/cpu/lds_a64/arm_neon.h",
+       "audio/cpu/lds_a64/delay_lds_a64.cc",
++      "audio/cpu/lds_a64/vector_math_vdsp.h",  # patch 0116
+     ]
+     include_dirs +=
+         [ "//third_party/blink/renderer/platform/audio/cpu/lds_a64" ]
+--- /dev/null
++++ b/third_party/blink/renderer/platform/audio/cpu/lds_a64/vector_math_vdsp.h
+@@ -0,0 +1,143 @@
++// Local Device Studio (see native/chromium in LDS), patch 0116: what Accelerate's vDSP computes for
++// Blink's vector_math on an Apple Silicon Mac (mac/vector_math_mac.h) in the four functions whose
++// order of operations is vDSP's own, for --lds-audio-arch=arm64-apple on x86-64 (vector_math.cc).
++// Equal to Accelerate's results on macOS 27.2 (Apple Silicon): exact products and sums
++// reveal each summation tree, random and edge inputs then match bit for bit (lds/
++// audio_vdsp_unittest.cc keeps a sample). std::fma is IEEE fusedMultiplyAdd, the FMA
++// instruction's value, on every x86-64 CPU (the instruction or the C library's fmaf).
++//   Conv    vDSP_conv(source, 1, &filter.back(), -1, dest, 1, frames, 64), DirectConvolver's 64
++//           taps: outputs in whole blocks of 16 fuse the products into three accumulators, taps
++//           0-15 in turn, then each 8 taps C A B C A B C A, and return A + (B + C); the second
++//           four outputs of a block take each 8 taps in the order 0 1 2 4 5 6 7 3. The outputs
++//           after the last whole block fuse into eight lanes (tap mod 8), summed
++//           ((0+4)+(1+5))+((2+6)+(3+7)).
++//   Vsvesq  vDSP_svesq: squares fused into 4 vectors of 4 lanes per 16 elements (two such sets
++//           alternating, from 64 elements on), the sets added, one more block of 16, the vectors
++//           summed (0+2)+(1+3), then blocks of 4, a pair and a single into the lanes, and
++//           (l0+l1)+(l2+l3); below 16, 8 elements start as two rounded squares added.
++//   Zvmul   vDSP_zvmul: real fma(-i1, i2, r1*r2), imag fma(i1, r2, r1*i2).
++//   Vsma    vDSP_vsma: dest = fma(source, scale, dest).
++// The element-wise functions (Vadd, Vsub, Vmul, Vsmul, Vsadd, Vclip, Vmaxmgv) equal NEON's.
++
++#ifndef THIRD_PARTY_BLINK_RENDERER_PLATFORM_AUDIO_CPU_LDS_A64_VECTOR_MATH_VDSP_H_
++#define THIRD_PARTY_BLINK_RENDERER_PLATFORM_AUDIO_CPU_LDS_A64_VECTOR_MATH_VDSP_H_
++
++#include <array>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++
++#include "base/containers/span.h"
++
++namespace blink::vector_math::vdsp {
++
++// Blink's only Conv kernel size (DirectConvolver: ReverbConvolver::kMinFFTSize / 2).
++inline constexpr size_t kConvTaps = 64;
++
++inline void Conv(base::span<const float> source,
++                 base::span<const float> filter,
++                 base::span<float> dest) {
++  static constexpr std::array<uint8_t, 8> kSecondOrder = {0, 1, 2, 4, 5, 6, 7, 3};
++  static constexpr std::array<uint8_t, 8> kChain = {2, 0, 1, 2, 0, 1, 2, 0};
++  const size_t frames = dest.size();
++  const size_t blocks = frames - frames % 16;
++  for (size_t o = 0; o < frames; ++o) {
++    if (o < blocks) {
++      const bool second = (o & 15) >= 4 && (o & 15) < 8;
++      std::array<float, 3> acc = {};
++      for (size_t j = 0; j < kConvTaps; ++j) {
++        const size_t p = (j & ~size_t{7}) + (second ? kSecondOrder[j & 7] : (j & 7));
++        float& a = acc[j < 16 ? j % 3 : kChain[j & 7]];
++        a = std::fma(source[o + p], filter[kConvTaps - 1 - p], a);
++      }
++      dest[o] = acc[0] + (acc[1] + acc[2]);
++    } else {
++      std::array<float, 8> lane = {};
++      for (size_t p = 0; p < kConvTaps; ++p) {
++        lane[p & 7] = std::fma(source[o + p], filter[kConvTaps - 1 - p], lane[p & 7]);
++      }
++      dest[o] = ((lane[0] + lane[4]) + (lane[1] + lane[5])) +
++                ((lane[2] + lane[6]) + (lane[3] + lane[7]));
++    }
++  }
++}
++
++inline float Vsvesq(base::span<const float> x) {
++  const size_t n = x.size();
++  const size_t nb = n / 16;
++  std::array<float, 16> a = {};
++  std::array<float, 16> b = {};
++  std::array<float, 4> v = {};
++  size_t k = 0;
++  if (nb) {
++    for (size_t i = 0; i < 16; ++i) {
++      a[i] = x[i] * x[i];
++    }
++    for (k = 1; nb - k >= 3; k += 2) {
++      for (size_t i = 0; i < 16; ++i) {
++        b[i] = std::fma(x[16 * k + i], x[16 * k + i], b[i]);
++      }
++      for (size_t i = 0; i < 16; ++i) {
++        a[i] = std::fma(x[16 * k + 16 + i], x[16 * k + 16 + i], a[i]);
++      }
++    }
++    for (size_t i = 0; i < 16; ++i) {
++      a[i] = a[i] + b[i];
++    }
++    if (k < nb) {
++      for (size_t i = 0; i < 16; ++i) {
++        a[i] = std::fma(x[16 * k + i], x[16 * k + i], a[i]);
++      }
++      ++k;
++    }
++    for (size_t i = 0; i < 4; ++i) {
++      v[i] = (a[i] + a[8 + i]) + (a[4 + i] + a[12 + i]);
++    }
++  }
++  size_t j = 16 * k;
++  if (!nb && n >= 8) {
++    for (size_t i = 0; i < 4; ++i) {
++      v[i] = x[i] * x[i] + x[4 + i] * x[4 + i];
++    }
++    j = 8;
++  }
++  for (; j + 4 <= n; j += 4) {
++    for (size_t i = 0; i < 4; ++i) {
++      v[i] = std::fma(x[j + i], x[j + i], v[i]);
++    }
++  }
++  if (j + 2 <= n) {
++    v[0] = std::fma(x[j], x[j], v[0]);
++    v[1] = std::fma(x[j + 1], x[j + 1], v[1]);
++    j += 2;
++  }
++  if (j < n) {
++    v[0] = std::fma(x[j], x[j], v[0]);
++  }
++  return (v[0] + v[1]) + (v[2] + v[3]);
++}
++
++inline void Zvmul(base::span<const float> real1,
++                  base::span<const float> imag1,
++                  base::span<const float> real2,
++                  base::span<const float> imag2,
++                  base::span<float> real_dest,
++                  base::span<float> imag_dest) {
++  for (size_t i = 0; i < real_dest.size(); ++i) {
++    // Both before storing: the destination may be a source (FFTFrame::Multiply).
++    const float real = std::fma(-imag1[i], imag2[i], real1[i] * real2[i]);
++    const float imag = std::fma(imag1[i], real2[i], real1[i] * imag2[i]);
++    real_dest[i] = real;
++    imag_dest[i] = imag;
++  }
++}
++
++inline void Vsma(base::span<const float> source, float scale, base::span<float> dest) {
++  for (size_t i = 0; i < dest.size(); ++i) {
++    dest[i] = std::fma(source[i], scale, dest[i]);
++  }
++}
++
++}  // namespace blink::vector_math::vdsp
++
++#endif  // THIRD_PARTY_BLINK_RENDERER_PLATFORM_AUDIO_CPU_LDS_A64_VECTOR_MATH_VDSP_H_
+--- a/third_party/blink/renderer/platform/audio/lds_audio_arch.h
++++ b/third_party/blink/renderer/platform/audio/lds_audio_arch.h
+@@ -10,7 +10,7 @@
+ //              too (CPU_ARM_NEON, RustFFT's NEON planner), with the Mac's own Biquad: a filter
+ //              without automation runs vDSP_deq22D (biquad.cc, LdsAudioApple below). vector_math is
+ //              vDSP there: its element-wise functions equal NEON's bit for bit; Conv, Vsvesq, Zvmul
+-//              and Vsma sum or fuse in an order Apple does not publish and stay NEON's.
++//              and Vsma sum or fuse in vDSP's own order (patch 0116, cpu/lds_a64/vector_math_vdsp.h).
+ // The startup check (content/app/lds_switches_p.inc) refused other values and the ones this CPU
+ // cannot run.
+ 
+--- a/third_party/blink/renderer/platform/audio/vector_math.cc
++++ b/third_party/blink/renderer/platform/audio/vector_math.cc
+@@ -46,11 +46,20 @@
+ // source set finds as <arm_neon.h>).
+ #if defined(ARCH_CPU_X86_64) && !BUILDFLAG(IS_MAC)
+ #include "third_party/blink/renderer/platform/audio/cpu/arm/vector_math_neon.h"
++#include "third_party/blink/renderer/platform/audio/cpu/lds_a64/vector_math_vdsp.h"
+ #include "third_party/blink/renderer/platform/audio/lds_audio_arch.h"
+ #define LDS_IMPL(fn, ...) \
+   return LdsAudioArm64() ? neon::fn(__VA_ARGS__) : impl::fn(__VA_ARGS__)
++// Patch 0116: --lds-audio-arch=arm64-apple takes vDSP's order where it is not NEON's (Accelerate,
++// mac/vector_math_mac.h, on an Apple Silicon Mac).
++#define LDS_IMPL_VDSP(fn, ...)    \
++  if (LdsAudioApple()) {          \
++    return vdsp::fn(__VA_ARGS__); \
++  }                               \
++  LDS_IMPL(fn, __VA_ARGS__)
+ #else
+ #define LDS_IMPL(fn, ...) return impl::fn(__VA_ARGS__)
++#define LDS_IMPL_VDSP(fn, ...) LDS_IMPL(fn, __VA_ARGS__)
+ #endif
+ 
+ namespace blink::vector_math {
+@@ -80,6 +89,11 @@
+           base::span<float> dest,
+           const AudioFloatArray& prepared_filter) {
+   // Only contiguous convolution is implemented by all implementations.
++#if defined(ARCH_CPU_X86_64) && !BUILDFLAG(IS_MAC)
++  if (LdsAudioApple() && filter.size() == vdsp::kConvTaps) {  // DirectConvolver's
++    return vdsp::Conv(source, filter, dest);
++  }
++#endif
+   LDS_IMPL(Conv, source, filter, dest, prepared_filter.as_span());
+ }
+ 
+@@ -123,7 +137,7 @@
+ }
+ 
+ void Vsma(base::span<const float> source, float scale, base::span<float> dest) {
+-  LDS_IMPL(Vsma, source, scale, dest);
++  LDS_IMPL_VDSP(Vsma, source, scale, dest);
+ }
+ 
+ void Vsmul(base::span<const float> source,
+@@ -139,7 +153,7 @@
+ }
+ 
+ float Vsvesq(base::span<const float> source) {
+-  LDS_IMPL(Vsvesq, source);
++  LDS_IMPL_VDSP(Vsvesq, source);
+ }
+ 
+ void Zvmul(base::span<const float> real1,
+@@ -148,7 +162,7 @@
+            base::span<const float> imag2,
+            base::span<float> real_dest,
+            base::span<float> imag_dest) {
+-  LDS_IMPL(Zvmul, real1, imag1, real2, imag2, real_dest, imag_dest);
++  LDS_IMPL_VDSP(Zvmul, real1, imag1, real2, imag2, real_dest, imag_dest);
+ }
+ 
+ }  // namespace blink::vector_math

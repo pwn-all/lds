@@ -1,0 +1,167 @@
+LDS-Features: camera_facing
+--- /dev/null
++++ b/lds/camera_facing_unittest.cc
+@@ -0,0 +1,33 @@
++// Local Device Studio (see native/chromium in LDS), chain C: patch 0046's parser of
++// --lds-camera-facing (media/capture/video/linux/lds_camera_facing.h) and its row in the startup
++// check.
++
++#include "base/base64.h"
++#include "content/app/lds_switches.h"
++#include "media/capture/video/linux/lds_camera_facing.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace media {
++namespace {
++
++TEST(LdsCameraFacingTest, EachNamedCameraLooksOneWay) {
++  const std::string phone =
++      base::Base64Encode(R"({"camera2 1, facing front": "user", "camera2 0, facing back": )"
++                         R"("environment"})");
++  const auto facing = LdsParseCameraFacing(phone);
++  ASSERT_TRUE(facing);
++  EXPECT_EQ(facing->size(), 2u);
++  EXPECT_TRUE(facing->at("camera2 1, facing front"));
++  EXPECT_FALSE(facing->at("camera2 0, facing back"));
++  EXPECT_EQ(content::lds::LdsSwitchProblem("lds-camera-facing", phone), nullptr);
++  for (const std::string& v :
++       {std::string(), std::string("user"), base::Base64Encode("{}"), base::Base64Encode("[]"),
++        base::Base64Encode(R"({"a": "front"})"), base::Base64Encode(R"({"": "user"})"),
++        base::Base64Encode(R"({"a": true})")}) {
++    EXPECT_FALSE(LdsParseCameraFacing(v)) << v;
++    EXPECT_NE(content::lds::LdsSwitchProblem("lds-camera-facing", v), nullptr) << v;
++  }
++}
++
++}  // namespace
++}  // namespace media
+--- /dev/null
++++ b/media/capture/video/linux/lds_camera_facing.h
+@@ -0,0 +1,49 @@
++// Local Device Studio (see native/chromium in LDS), patch 0046 (feature camera_facing):
++// --lds-camera-facing=<base64 of JSON {"<camera name>": "user" | "environment", ...}>, which way
++// each of the profile's cameras looks, by the name the V4L2 device shows (the v4l2loopback card
++// label LDS gave it): MediaStreamTrack and InputDeviceInfo getCapabilities().facingMode and
++// getSettings().facingMode, facingMode constraints and the device order (front, then back) are
++// then a phone's. At most 16 cameras, names of 1..127 bytes. A camera not named has none, as
++// this machine's webcams. Header-only: the startup check (content/app/lds_switches_c.inc) refuses
++// what LdsParseCameraFacing does not accept.
++
++#ifndef MEDIA_CAPTURE_VIDEO_LINUX_LDS_CAMERA_FACING_H_
++#define MEDIA_CAPTURE_VIDEO_LINUX_LDS_CAMERA_FACING_H_
++
++#include <optional>
++#include <string>
++#include <string_view>
++
++#include "base/base64.h"
++#include "base/containers/flat_map.h"
++#include "base/json/json_reader.h"
++#include "base/values.h"
++
++namespace media {
++
++// camera name -> true: user (front), false: environment (back)
++using LdsCameraFacing = base::flat_map<std::string, bool>;
++
++inline std::optional<LdsCameraFacing> LdsParseCameraFacing(std::string_view v) {
++  std::string json;
++  std::optional<base::DictValue> dict;
++  if (base::Base64Decode(v, &json)) {
++    dict = base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC);
++  }
++  if (!dict || dict->empty() || dict->size() > 16) {
++    return std::nullopt;
++  }
++  LdsCameraFacing out;
++  for (const auto [name, facing] : *dict) {
++    const std::string* f = facing.GetIfString();
++    if (name.empty() || name.size() > 127 || !f || (*f != "user" && *f != "environment")) {
++      return std::nullopt;
++    }
++    out[name] = *f == "user";
++  }
++  return out;
++}
++
++}  // namespace media
++
++#endif  // MEDIA_CAPTURE_VIDEO_LINUX_LDS_CAMERA_FACING_H_
+--- a/media/capture/video/linux/video_capture_device_factory_v4l2.cc
++++ b/media/capture/video/linux/video_capture_device_factory_v4l2.cc
+@@ -13,16 +13,19 @@
+ #include <string_view>
+ #include <utility>
+ 
++#include "base/command_line.h"
+ #include "base/compiler_specific.h"
+ #include "base/files/file_enumerator.h"
+ #include "base/files/file_util.h"
+ #include "base/logging.h"
++#include "base/no_destructor.h"
+ #include "base/notimplemented.h"
+ #include "base/posix/eintr_wrapper.h"
+ #include "base/strings/string_util.h"
+ #include "base/strings/stringprintf.h"
+ #include "base/task/single_thread_task_runner.h"
+ #include "build/build_config.h"
++#include "media/capture/video/linux/lds_camera_facing.h"
+ #include "media/capture/video/linux/scoped_v4l2_device_fd.h"
+ #include "media/capture/video/linux/v4l2_capture_device.h"
+ #include "media/capture/video/linux/v4l2_capture_device_impl.h"
+@@ -197,6 +200,21 @@
+       }
+ 
+       VideoFacingMode facing_mode = VideoFacingMode::MEDIA_VIDEO_FACING_NONE;
++      // Local Device Studio (--lds-camera-facing, patch 0046): which way the profile's camera of
++      // this name looks, as a phone's front and back cameras do.
++      static const base::NoDestructor<std::optional<LdsCameraFacing>> lds([] {
++        const base::CommandLine& cl = *base::CommandLine::ForCurrentProcess();
++        return cl.HasSwitch("lds-camera-facing")  // checked at startup (lds_switches_c.inc)
++                   ? LdsParseCameraFacing(cl.GetSwitchValueASCII("lds-camera-facing"))
++                   : std::nullopt;
++      }());
++      if (lds->has_value()) {
++        const auto it = (*lds)->find(display_name);
++        if (it != (*lds)->end()) {
++          facing_mode = it->second ? VideoFacingMode::MEDIA_VIDEO_FACING_USER
++                                   : VideoFacingMode::MEDIA_VIDEO_FACING_ENVIRONMENT;
++        }
++      }
+ 
+       VideoCaptureFormats supported_formats;
+       GetSupportedFormatsForV4L2BufferType(fd.get(), &supported_formats);
+--- a/content/app/lds_switches_c.inc
++++ b/content/app/lds_switches_c.inc
+@@ -7,6 +7,7 @@
+ #include "services/device/generic_sensor/lds_sensors.h"  // patch 0044
+ #include "content/renderer/lds_connection.h"  // patch 0045
+ #include "services/device/battery/lds_battery.h"  // patch 0045
++#include "media/capture/video/linux/lds_camera_facing.h"  // patch 0046
+ 
+ namespace content::lds {
+ 
+@@ -113,6 +114,14 @@
+                                     : "not TYPE,DOWNLINK_MAX (wifi, cellular, ethernet, bluetooth "
+                                       "or unknown; Mbit/s 0..1000000 or inf)";
+      }},
++    // patch 0046 (camera_facing): which way each camera looks, base64 JSON {name: facing}
++    // (media/capture/video/linux/lds_camera_facing.h)
++    {.name = "lds-camera-facing",
++     .problem = [](std::string_view v) -> const char* {
++       return media::LdsParseCameraFacing(v)
++                  ? nullptr
++                  : "not base64 JSON {camera name: user or environment} of the documented shape";
++     }},
+ };
+ 
+ }  // namespace content::lds
+--- a/lds/tests_c.gni
++++ b/lds/tests_c.gni
+@@ -7,5 +7,6 @@
+   "touch_input_unittest.cc",
+   "sensors_unittest.cc",
+   "battery_connection_unittest.cc",
++  "camera_facing_unittest.cc",
+ ]
+ lds_tests_c_deps = []

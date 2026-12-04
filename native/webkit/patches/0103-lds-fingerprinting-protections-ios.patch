@@ -1,0 +1,45 @@
+Subject: [PATCH] LDS: fingerprinting protections ios
+
+LDS-Features: fingerprinting_protections_ios
+--- a/Source/WebKit/UIProcess/WebPageProxy.cpp
++++ b/Source/WebKit/UIProcess/WebPageProxy.cpp
+@@ -10183,7 +10183,7 @@
+ {
+     static const bool on = [] {
+         const char* value = getenv("LDS_FINGERPRINTING_PROTECTIONS");
+-        return value && !strcmp(value, "1");
++        return value && (!strcmp(value, "1") || !strcmp(value, "ios")); // 0103: "ios", an iPhone's Safari
+     }();
+     return on;
+ }
+--- a/Source/WebKit/WebProcess/WebPage/WebPage.cpp
++++ b/Source/WebKit/WebProcess/WebPage/WebPage.cpp
+@@ -3315,8 +3315,28 @@
+ 
+ #if !PLATFORM(IOS_FAMILY)
+ 
++// Local Device Studio (0103): an iPhone's Safari with its fingerprinting protection (LDS_FINGERPRINTING_PROTECTIONS=ios)
++// answers screen and avail with iOS's rule (WebPageIOS.mm, the small-screen idiom): the first of iOS's fixed sizes at
++// least as wide as the device's screen (0012's), not the viewport as the other ports and macOS do.
++static bool ldsIOSFingerprintingProtections()
++{
++    static const bool ios = [] {
++        const char* value = getenv("LDS_FINGERPRINTING_PROTECTIONS");
++        return value && !strcmp(value, "ios");
++    }();
++    return ios;
++}
++
+ FloatSize WebPage::screenSizeForFingerprintingProtections(const LocalFrame& frame, FloatSize defaultSize) const
+ {
++    if (ldsIOSFingerprintingProtections()) {
++        static constexpr std::array fixedSizes { FloatSize { 320, 568 }, FloatSize { 375, 667 }, FloatSize { 390, 844 }, FloatSize { 414, 896 } };
++        for (auto fixedSize : fixedSizes) {
++            if (defaultSize.width() <= fixedSize.width())
++                return fixedSize;
++        }
++        return fixedSizes.back();
++    }
+     return frame.view() ? FloatSize { protect(frame.view())->unobscuredContentRectIncludingScrollbars().size() } : defaultSize;
+ }
+ 

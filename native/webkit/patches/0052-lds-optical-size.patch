@@ -1,0 +1,61 @@
+Subject: [PATCH] LDS: optical size
+
+--- a/Source/WebCore/platform/graphics/skia/FontCacheSkia.cpp
++++ b/Source/WebCore/platform/graphics/skia/FontCacheSkia.cpp
+@@ -413,6 +413,47 @@
+         || family == "-apple-system-font";
+ }
+ 
++// Local Device Studio (0052): CoreText draws a local variable font with an 'opsz' axis at its own size (font-optical-
++// sizing: auto), on iOS and macOS alike; WebKit's Skia port gives every font its default position. macOS's SF
++// (SFNS.ttf, opsz 17-96, default 28) draws its Text design at 16 px in Safari and its Display design here otherwise.
++// With LDS_APPLE_CSS (patch 0036: a Safari profile) a local typeface gets the font size as its opsz, clamped to the
++// axis; its other axes stay as matched, an explicit opsz in font-variation-settings wins.
++static sk_sp<SkTypeface> ldsWithOpticalSize(sk_sp<SkTypeface>&& typeface, float size, const FontDescription& description)
++{
++    constexpr SkFourByteTag opszTag = SkSetFourByteTag('o', 'p', 's', 'z');
++    for (auto& setting : description.variationSettings()) {
++        auto tag = setting.tag();
++        if (tag[0] == 'o' && tag[1] == 'p' && tag[2] == 's' && tag[3] == 'z')
++            return WTF::move(typeface);
++    }
++    int count = typeface->getVariationDesignParameters({ });
++    if (count <= 0)
++        return WTF::move(typeface);
++    Vector<SkFontParameters::Variation::Axis> axes(count);
++    Vector<SkFontArguments::VariationPosition::Coordinate> position(count);
++    if (typeface->getVariationDesignParameters({ axes.mutableSpan().data(), axes.size() }) != count
++        || typeface->getVariationDesignPosition({ position.mutableSpan().data(), position.size() }) != count)
++        return WTF::move(typeface);
++    for (auto& axis : axes) {
++        if (axis.tag != opszTag)
++            continue;
++        float opsz = std::clamp(size, axis.min, axis.max);
++        for (auto& coordinate : position) {
++            if (coordinate.axis == opszTag) {
++                if (coordinate.value == opsz)
++                    return WTF::move(typeface);
++                coordinate.value = opsz;
++            }
++        }
++        SkFontArguments arguments;
++        arguments.setVariationDesignPosition({ position.mutableSpan().data(), static_cast<int>(position.size()) });
++        if (auto sized = typeface->makeClone(arguments))
++            return sized;
++        return WTF::move(typeface);
++    }
++    return WTF::move(typeface);
++}
++
+ std::unique_ptr<FontPlatformData> FontCache::createFontPlatformData(const FontDescription& fontDescription, const AtomString& family, const FontCreationContext& fontCreationContext, OptionSet<FontLookupOptions> options)
+ {
+     if (isUnsupportedFamilyFont(family))
+@@ -424,6 +465,8 @@
+         return nullptr;
+ 
+     auto size = fontDescription.adjustedSizeForFontFace(fontCreationContext.sizeAdjust());
++    if (ldsAppleCSS() != LDSApplePlatform::None && fontDescription.opticalSizing() == FontOpticalSizing::Auto)
++        typeface = ldsWithOpticalSize(WTF::move(typeface), size, fontDescription);
+     auto features = computeFeatures(fontDescription, fontCreationContext);
+     auto [syntheticBold, syntheticOblique] = computeSynthesisProperties(*typeface, fontDescription, options);
+     FontPlatformData platformData(WTF::move(typeface), size, syntheticBold, syntheticOblique, fontDescription.orientation(), fontDescription.widthVariant(), fontDescription.textRenderingMode(), WTF::move(features));

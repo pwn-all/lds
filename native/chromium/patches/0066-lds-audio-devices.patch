@@ -1,0 +1,473 @@
+LDS-Features: audio_devices
+--- a/content/app/lds_switches_c.inc
++++ b/content/app/lds_switches_c.inc
+@@ -9,6 +9,7 @@
+ #include "services/device/battery/lds_battery.h"  // patch 0045
+ #include "media/capture/video/linux/lds_camera_facing.h"  // patch 0046
+ #include "media/capture/video/lds_file_cameras.h"  // patch 0065
++#include "media/audio/lds_audio_devices.h"  // patch 0066
+ #include "content/browser/speech/lds_speech.h"  // patch 0047
+ #include "content/browser/webauth/lds_webauthn.h"  // patch 0048
+ #include "media/base/lds_media.h"  // patch 0049
+@@ -259,6 +260,15 @@
+                   ? nullptr
+                   : "not empty or base64 JSON [{file, name, model?, facing?}, ...] of 0..16 cameras";
+      }, .in_file = true},
++    // patch 0066 (audio_devices): the profile's microphones as WAV files and its speakers, by the
++    // device's labels, base64 JSON (media/audio/lds_audio_devices.h)
++    {.name = "lds-audio-devices",
++     .problem = [](std::string_view v) -> const char* {
++       return media::LdsParseAudioDevices(v)
++                  ? nullptr
++                  : "not base64 JSON {inputs: [{name, file}], outputs: [name], sample_rate, channels, "
++                    "default_named}";
++     }, .in_file = true},
+ };
+ 
+ }  // namespace content::lds
+--- /dev/null
++++ b/lds/audio_devices_unittest.cc
+@@ -0,0 +1,73 @@
++// Local Device Studio (see native/chromium in LDS), chain C: patch 0066's parser of
++// --lds-audio-devices (media/audio/lds_audio_devices.h) and its row in the startup check.
++
++#include "base/base64.h"
++#include "content/app/lds_switches.h"
++#include "media/audio/lds_audio_devices.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace media {
++namespace {
++
++std::string B64(std::string_view json) {
++  return base::Base64Encode(json);
++}
++
++TEST(LdsAudioDevicesTest, TheDevicesMicrophonesAndSpeakers) {
++  const auto mac = LdsParseAudioDevices(B64(
++      R"j({"inputs": [{"name": "Микрофон MacBook Air (Built-in)", "file": "/run/lds/mic.wav"},)j"
++      R"j( {"name": "USB Mic", "file": "C:\\lds\\usb.WAV"}],)j"
++      R"j( "outputs": ["Динамики MacBook Air (Built-in)"], "sample_rate": 48000, "channels": 1,)j"
++      R"j( "default_named": true})j"));
++  ASSERT_TRUE(mac);
++  ASSERT_EQ(mac->inputs.size(), 2u);
++  EXPECT_EQ(mac->inputs[0].name, "Микрофон MacBook Air (Built-in)");
++  EXPECT_EQ(*mac->InputFile("default"), "/run/lds/mic.wav");  // the first is the default
++  EXPECT_EQ(*mac->InputFile(LdsAudioDevices::InputId(1)), "C:\\lds\\usb.WAV");
++  EXPECT_EQ(mac->InputFile("lds_in_2"), nullptr);
++  EXPECT_EQ(mac->InputFile("communications"), nullptr);
++  EXPECT_TRUE(mac->IsOutput(LdsAudioDevices::OutputId(0)));
++  EXPECT_FALSE(mac->IsOutput("default"));  // the machine's own default output, as it is
++  EXPECT_EQ((std::pair{mac->sample_rate, mac->channels}), (std::pair{48000, 1}));
++  EXPECT_TRUE(mac->default_named);
++  EXPECT_EQ(content::lds::LdsSwitchProblem(
++                "lds-audio-devices",
++                B64(R"j({"inputs": [], "outputs": [], "sample_rate": 44100, "channels": 2,)j"
++                    R"j( "default_named": false})j")),
++            nullptr);  // no microphones; the default output alone (Android's)
++}
++
++TEST(LdsAudioDevicesTest, MalformedValuesStopTheStart) {
++  for (std::string_view json : std::initializer_list<std::string_view>{
++           R"j([])j", R"j({"inputs": [], "outputs": [], "sample_rate": 48000})j",
++           R"j({"inputs": [], "outputs": [], "sample_rate": 48000, "channels": 1})j",
++           R"j({"inputs": [],)j"
++               R"j( "outputs": [], "sample_rate": 48000, "channels": 1, "default_named": 1})j",
++           R"j({"inputs": [],)j"
++               R"j( "outputs": [], "sample_rate": 4000, "channels": 1, "default_named": true})j",
++           R"j({"inputs": [],)j"
++               R"j( "outputs": [], "sample_rate": 48000, "channels": 3, "default_named": true})j",
++           R"j({"inputs": [{"name": "m", "file": "mic.wav"}],)j"
++               R"j( "outputs": [], "sample_rate": 48000, "channels": 1, "default_named": true})j",
++           R"j({"inputs": [{"name": "m", "file": "/mic.mp3"}],)j"
++               R"j( "outputs": [], "sample_rate": 48000, "channels": 1, "default_named": true})j",
++           R"j({"inputs": [{"name": "", "file": "/mic.wav"}],)j"
++               R"j( "outputs": [], "sample_rate": 48000, "channels": 1, "default_named": true})j",
++           R"j({"inputs": [{"name": "m", "file": "/m.wav", "x": 1}],)j"
++               R"j( "outputs": [], "sample_rate": 48000, "channels": 1, "default_named": true})j",
++           R"j({"inputs": [],)j"
++               R"j( "outputs": [""], "sample_rate": 48000, "channels": 1, "default_named": true})j",
++           R"j({"inputs": [],)j"
++               R"j( "outputs": [1], "sample_rate": 48000, "channels": 1, "default_named": true})j",
++           R"j({"inputs": [],)j"
++               R"j( "outputs": [], "sample_rate": 48000, "channels": 1, "default_named": true, "x": 0})j"}) {
++    const std::string v = B64(json);
++    EXPECT_FALSE(LdsParseAudioDevices(v)) << json;
++    EXPECT_NE(content::lds::LdsSwitchProblem("lds-audio-devices", v), nullptr) << json;
++  }
++  EXPECT_FALSE(LdsParseAudioDevices("not base64!"));
++  EXPECT_FALSE(LdsParseAudioDevices(""));
++}
++
++}  // namespace
++}  // namespace media
+--- a/lds/tests_c.gni
++++ b/lds/tests_c.gni
+@@ -16,5 +16,6 @@
+   "font_fallback_unittest.cc",
+   "barcode_decoder_unittest.cc",
+   "file_cameras_unittest.cc",
++  "audio_devices_unittest.cc",
+ ]
+ lds_tests_c_deps = [ "//third_party/lds_zxing" ]
+--- a/media/audio/audio_manager_base.cc
++++ b/media/audio/audio_manager_base.cc
+@@ -28,6 +28,7 @@
+ #include "media/audio/audio_output_proxy.h"
+ #include "media/audio/audio_output_resampler.h"
+ #include "media/audio/fake_audio_input_stream.h"
++#include "media/audio/lds_audio_devices.h"
+ #include "media/audio/fake_audio_output_stream.h"
+ #include "media/base/device_enumeration_outcome.h"
+ #include "media/base/media_switches.h"
+@@ -303,9 +304,40 @@
+                                    "AudioManager starts.");
+ }
+ 
++namespace {
++
++// Patch 0066: the devices of --lds-audio-devices, the first also as "default", each its own group.
++// AudioDeviceDescription::LocalizeDeviceDescriptions names the default "Default - <name>", or
++// "Default" without a name (Android's and PulseAudio's: no real default device behind it).
++void LdsDescribe(const std::vector<std::string>& names,
++                 std::string (*id)(size_t),
++                 bool default_named,
++                 AudioDeviceDescriptions* device_descriptions) {
++  for (size_t i = 0; i < names.size(); ++i) {
++    if (i == 0) {
++      device_descriptions->emplace_back(default_named ? names[0] : std::string(),
++                                        AudioDeviceDescription::kDefaultDeviceId,
++                                        id(0), /*is_system_default=*/true,
++                                        /*is_communications_device=*/false);
++    }
++    device_descriptions->emplace_back(names[i], id(i), id(i), /*is_system_default=*/i == 0,
++                                      /*is_communications_device=*/false);
++  }
++}
++
++}  // namespace
++
+ void AudioManagerBase::GetAudioInputDeviceDescriptions(
+     AudioDeviceDescriptions* device_descriptions) {
+   CHECK(GetTaskRunner()->BelongsToCurrentThread());
++  if (const LdsAudioDevices* lds = LdsAudioDevicesFromSwitch()) {
++    std::vector<std::string> names;
++    for (const auto& input : lds->inputs) {
++      names.push_back(input.name);
++    }
++    LdsDescribe(names, &LdsAudioDevices::InputId, lds->default_named, device_descriptions);
++    return;
++  }
+   bool success = GetAudioDeviceDescriptions(
+       device_descriptions, &AudioManagerBase::GetAudioInputDeviceNames,
+       &AudioManagerBase::GetDefaultInputDeviceID,
+@@ -321,6 +353,16 @@
+ void AudioManagerBase::GetAudioOutputDeviceDescriptions(
+     AudioDeviceDescriptions* device_descriptions) {
+   CHECK(GetTaskRunner()->BelongsToCurrentThread());
++  if (const LdsAudioDevices* lds = LdsAudioDevicesFromSwitch()) {  // patch 0066
++    if (lds->outputs.empty()) {  // Android's: the default output alone, unnamed
++      device_descriptions->emplace_back(std::string(), AudioDeviceDescription::kDefaultDeviceId,
++                                        LdsAudioDevices::OutputId(0), /*is_system_default=*/true,
++                                        /*is_communications_device=*/false);
++      return;
++    }
++    LdsDescribe(lds->outputs, &LdsAudioDevices::OutputId, lds->default_named, device_descriptions);
++    return;
++  }
+   bool success = GetAudioDeviceDescriptions(
+       device_descriptions, &AudioManagerBase::GetAudioOutputDeviceNames,
+       &AudioManagerBase::GetDefaultOutputDeviceID,
+@@ -520,7 +562,12 @@
+            << params.frames_per_buffer();
+ 
+   AudioInputStream* stream;
+-  switch (params.format()) {
++  // Patch 0066: a microphone of --lds-audio-devices plays its file; system audio stays the machine's.
++  const LdsAudioDevices* lds = AudioDeviceDescription::IsLoopbackDevice(device_id)
++                                   ? nullptr
++                                   : LdsAudioDevicesFromSwitch();
++  const std::string* lds_file = lds ? lds->InputFile(device_id) : nullptr;
++  switch (lds ? AudioParameters::AUDIO_FAKE : params.format()) {
+     case AudioParameters::AUDIO_PCM_LINEAR:
+       stream = MakeLinearInputStream(params, device_id, log_callback);
+       break;
+@@ -528,7 +575,10 @@
+       stream = MakeLowLatencyInputStream(params, device_id, log_callback);
+       break;
+     case AudioParameters::AUDIO_FAKE:
+-      stream = FakeAudioInputStream::MakeFakeStream(this, params);
++      stream = !lds ? FakeAudioInputStream::MakeFakeStream(this, params)
++               : lds_file ? FakeAudioInputStream::MakeLdsFileStream(
++                                this, params, base::FilePath::FromUTF8Unsafe(*lds_file))
++                          : nullptr;
+       break;
+     default:
+       stream = nullptr;
+@@ -578,6 +628,11 @@
+   DCHECK(params.IsValid());
+   std::optional<StreamFormat> uma_stream_format;
+ 
++  // Patch 0066: a speaker of --lds-audio-devices plays on the machine's default output.
++  if (const LdsAudioDevices* lds = LdsAudioDevicesFromSwitch(); lds && lds->IsOutput(device_id)) {
++    return MakeAudioOutputStreamProxy(params, AudioDeviceDescription::kDefaultDeviceId);
++  }
++
+   // If the caller supplied an empty device id to select the default device,
+   // we fetch the actual device id of the default device so that the lookup
+   // will find the correct device regardless of whether it was opened as
+--- a/media/audio/audio_system_helper.cc
++++ b/media/audio/audio_system_helper.cc
+@@ -6,6 +6,7 @@
+ 
+ #include "base/task/single_thread_task_runner.h"
+ #include "media/audio/audio_manager.h"
++#include "media/audio/lds_audio_devices.h"
+ #include "media/base/limits.h"
+ 
+ namespace media {
+@@ -80,7 +81,9 @@
+     AudioSystem::OnDeviceIdCallback on_device_id_cb) {
+   DCHECK(audio_manager_->GetTaskRunner()->BelongsToCurrentThread());
+   const std::string associated_output_device_id =
+-      audio_manager_->GetAssociatedOutputDeviceID(input_device_id);
++      LdsAudioDevicesFromSwitch()
++          ? std::string()  // patch 0066: no machine output pairs with a profile's microphone
++          : audio_manager_->GetAssociatedOutputDeviceID(input_device_id);
+   std::move(on_device_id_cb)
+       .Run(associated_output_device_id.empty() ? std::optional<std::string>()
+                                                : associated_output_device_id);
+@@ -91,7 +94,9 @@
+     AudioSystem::OnInputDeviceInfoCallback on_input_device_info_cb) {
+   DCHECK(audio_manager_->GetTaskRunner()->BelongsToCurrentThread());
+   const std::string associated_output_device_id =
+-      audio_manager_->GetAssociatedOutputDeviceID(input_device_id);
++      LdsAudioDevicesFromSwitch()
++          ? std::string()  // patch 0066: no machine output pairs with a profile's microphone
++          : audio_manager_->GetAssociatedOutputDeviceID(input_device_id);
+   std::move(on_input_device_info_cb)
+       .Run(ComputeInputParameters(input_device_id),
+            associated_output_device_id.empty() ? std::optional<std::string>()
+@@ -102,6 +107,18 @@
+     const std::string& device_id) {
+   DCHECK(audio_manager_->GetTaskRunner()->BelongsToCurrentThread());
+ 
++  // Patch 0066: a microphone of --lds-audio-devices has the profile's rate and channels, 10 ms
++  // buffers; one not in the list does not exist.
++  if (const LdsAudioDevices* lds = LdsAudioDevicesFromSwitch();
++      lds && !AudioDeviceDescription::IsLoopbackDevice(device_id)) {
++    if (!lds->InputFile(device_id)) {
++      return std::nullopt;
++    }
++    return AudioParameters(AudioParameters::AUDIO_PCM_LOW_LATENCY,
++                           ChannelLayoutConfig::Guess(lds->channels), lds->sample_rate,
++                           lds->sample_rate / 100);
++  }
++
+   // TODO(olka): remove this when AudioManager::GetInputStreamParameters()
+   // returns invalid parameters if the device is not found.
+   if (AudioDeviceDescription::IsLoopbackDevice(device_id)) {
+@@ -130,8 +147,10 @@
+   if (!audio_manager_->HasAudioOutputDevices())
+     return std::optional<AudioParameters>();
+ 
++  // Patch 0066: a speaker of --lds-audio-devices is the machine's default output.
++  const LdsAudioDevices* lds = LdsAudioDevicesFromSwitch();
+   std::string effective_device_id =
+-      AudioDeviceDescription::IsDefaultDevice(device_id)
++      AudioDeviceDescription::IsDefaultDevice(device_id) || (lds && lds->IsOutput(device_id))
+           ? audio_manager_->GetDefaultOutputDeviceID()
+           : device_id;
+ 
+--- a/media/audio/fake_audio_input_stream.cc
++++ b/media/audio/fake_audio_input_stream.cc
+@@ -41,6 +41,15 @@
+   return new FakeAudioInputStream(manager, params);
+ }
+ 
++AudioInputStream* FakeAudioInputStream::MakeLdsFileStream(
++    AudioManagerBase* manager,
++    const AudioParameters& params,
++    const base::FilePath& wav_file) {
++  auto* stream = new FakeAudioInputStream(manager, params);
++  stream->lds_file_ = wav_file;
++  return stream;
++}
++
+ FakeAudioInputStream::FakeAudioInputStream(AudioManagerBase* manager,
+                                            const AudioParameters& params)
+     : audio_manager_(manager),
+@@ -181,6 +190,9 @@
+ std::unique_ptr<AudioSourceCallback> FakeAudioInputStream::ChooseSource() {
+   DCHECK(capture_thread_->task_runner()->BelongsToCurrentThread());
+ 
++  if (!lds_file_.empty()) {  // patch 0066
++    return std::make_unique<FileSource>(params_, lds_file_, /*loop=*/true);
++  }
+   if (base::CommandLine::ForCurrentProcess()->HasSwitch(
+       switches::kUseFileForFakeAudioCapture)) {
+     base::CommandLine::StringType switch_value =
+--- a/media/audio/fake_audio_input_stream.h
++++ b/media/audio/fake_audio_input_stream.h
+@@ -12,6 +12,7 @@
+ #include <vector>
+ 
+ #include "base/functional/callback_forward.h"
++#include "base/files/file_path.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/scoped_refptr.h"
+ #include "base/threading/thread.h"
+@@ -33,6 +34,10 @@
+  public:
+   static AudioInputStream* MakeFakeStream(AudioManagerBase* manager,
+                                           const AudioParameters& params);
++  // LDS (patch 0066): a stream that plays `wav_file` in a loop, a microphone of --lds-audio-devices.
++  static AudioInputStream* MakeLdsFileStream(AudioManagerBase* manager,
++                                             const AudioParameters& params,
++                                             const base::FilePath& wav_file);
+ 
+   FakeAudioInputStream(const FakeAudioInputStream&) = delete;
+   FakeAudioInputStream& operator=(const FakeAudioInputStream&) = delete;
+@@ -79,6 +84,7 @@
+   base::Lock callback_lock_;
+   raw_ptr<AudioInputCallback> callback_ GUARDED_BY(callback_lock_);
+   AudioParameters params_;
++  base::FilePath lds_file_;  // patch 0066: the microphone's file, else empty
+ 
+   std::unique_ptr<FakeAudioWorker> fake_audio_worker_;
+   std::unique_ptr<AudioOutputStream::AudioSourceCallback> audio_source_;
+--- /dev/null
++++ b/media/audio/lds_audio_devices.h
+@@ -0,0 +1,132 @@
++// Copyright 2026 Local Device Studio. Use of this source code is governed by a BSD-style license.
++//
++// Patch 0066 (feature audio_devices): --lds-audio-devices=BASE64(JSON), the profile's microphones as
++// WAV files and its speakers by name, each under the device's own label:
++//   {"inputs": [{"name": "Микрофон MacBook Air (Built-in)", "file": "/abs/mic.wav"}],
++//    "outputs": ["Динамики MacBook Air (Built-in)"], "sample_rate": 48000, "channels": 1,
++//    "default_named": true}
++// The lists replace the machine's devices (a profile never sees this machine's microphone or
++// speakers); the first of each is also the default, which Chrome itself names "Default - <name>"
++// as on macOS and Windows (default_named), or "Default" as on Android and Linux; no outputs: the
++// default one alone, unnamed, as Chrome on Android lists it (AudioManagerAndroid). A
++// microphone plays its file in a loop (FileSource: PCM or float WAV, resampled); a speaker plays on
++// the machine's default output. Cross-platform (Linux, Windows, macOS) in AudioManagerBase: no
++// PulseAudio, no driver, no root. The audio service reads the files: unsandboxed on Linux by
++// default; on Windows and macOS LDS adds --disable-features=AudioServiceSandbox with this switch.
++
++#ifndef MEDIA_AUDIO_LDS_AUDIO_DEVICES_H_
++#define MEDIA_AUDIO_LDS_AUDIO_DEVICES_H_
++
++#include <optional>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++#include "base/base64.h"
++#include "base/command_line.h"
++#include "base/json/json_reader.h"
++#include "base/no_destructor.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
++#include "base/values.h"
++
++namespace media {
++
++struct LdsAudioDevices {
++  struct Input {
++    std::string name;
++    std::string file;
++  };
++  std::vector<Input> inputs;
++  std::vector<std::string> outputs;
++  int sample_rate = 48000;
++  int channels = 1;
++  bool default_named = true;
++
++  // The raw ids: "default" is the first device of a kind; the pages see them hashed, as any.
++  static std::string InputId(size_t i) { return "lds_in_" + base::NumberToString(i); }
++  static std::string OutputId(size_t i) { return "lds_out_" + base::NumberToString(i); }
++
++  // The file of input `id` ("default": the first), or nullptr for an id not in the list.
++  const std::string* InputFile(std::string_view id) const {
++    for (size_t i = 0; i < inputs.size(); ++i) {
++      if ((i == 0 && id == "default") || id == InputId(i)) {
++        return &inputs[i].file;
++      }
++    }
++    return nullptr;
++  }
++
++  bool IsOutput(std::string_view id) const {
++    for (size_t i = 0; i < outputs.size(); ++i) {
++      if (id == OutputId(i)) {
++        return true;
++      }
++    }
++    return false;
++  }
++};
++
++namespace lds_audio_internal {
++inline bool LdsDeviceName(const std::string* name) {
++  return name && !name->empty() && name->size() <= 127 && base::IsStringUTF8(*name);
++}
++}  // namespace lds_audio_internal
++
++// The devices of --lds-audio-devices, or nullopt when the value is malformed.
++inline std::optional<LdsAudioDevices> LdsParseAudioDevices(std::string_view v) {
++  using lds_audio_internal::LdsDeviceName;
++  std::string json;
++  if (!base::Base64Decode(v, &json)) {
++    return std::nullopt;
++  }
++  std::optional<base::DictValue> d = base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC);
++  const base::ListValue* inputs = d ? d->FindList("inputs") : nullptr;
++  const base::ListValue* outputs = d ? d->FindList("outputs") : nullptr;
++  const std::optional<int> rate = d ? d->FindInt("sample_rate") : std::nullopt;
++  const std::optional<int> channels = d ? d->FindInt("channels") : std::nullopt;
++  const std::optional<bool> named = d ? d->FindBool("default_named") : std::nullopt;
++  if (!inputs || !outputs || !rate || !channels || !named || d->size() != 5u || inputs->size() > 8 ||
++      outputs->size() > 8 || *rate < 8000 || *rate > 192000 || *channels < 1 || *channels > 2) {
++    return std::nullopt;
++  }
++  LdsAudioDevices out;
++  out.sample_rate = *rate;
++  out.channels = *channels;
++  out.default_named = *named;
++  for (const base::Value& item : *inputs) {
++    const base::DictValue* in = item.GetIfDict();
++    const std::string* name = in ? in->FindString("name") : nullptr;
++    const std::string* file = in ? in->FindString("file") : nullptr;
++    if (!LdsDeviceName(name) || !file || in->size() != 2u || file->size() > 4096 ||
++        !(file->starts_with('/') || (file->size() > 2 && (*file)[1] == ':')) ||
++        !base::ToLowerASCII(*file).ends_with(".wav")) {
++      return std::nullopt;
++    }
++    out.inputs.push_back({*name, *file});
++  }
++  for (const base::Value& item : *outputs) {
++    if (!LdsDeviceName(item.GetIfString())) {
++      return std::nullopt;
++    }
++    out.outputs.push_back(item.GetString());
++  }
++  return out;
++}
++
++// This process's --lds-audio-devices (checked at startup by content/app/lds_switches_c.inc), or
++// nullptr without it.
++inline const LdsAudioDevices* LdsAudioDevicesFromSwitch() {
++  static const base::NoDestructor<std::optional<LdsAudioDevices>> devices([] {
++    const base::CommandLine* cl = base::CommandLine::ForCurrentProcess();
++    return cl->HasSwitch("lds-audio-devices")
++               ? LdsParseAudioDevices(cl->GetSwitchValueASCII("lds-audio-devices"))
++               : std::nullopt;
++  }());
++  return devices->has_value() ? &devices->value() : nullptr;
++}
++
++}  // namespace media
++
++#endif  // MEDIA_AUDIO_LDS_AUDIO_DEVICES_H_

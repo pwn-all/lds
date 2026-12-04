@@ -1,0 +1,341 @@
+Subject: [PATCH] LDS: noise surfaces
+
+LDS-Features: noise_surfaces profile_noise_v3 noise_webgl_export
+--- a/Source/WebCore/platform/graphics/LDSNoise.h
++++ b/Source/WebCore/platform/graphics/LDSNoise.h
+@@ -12,13 +12,20 @@
+ //    read area, applying it again changes nothing, and it can run in place, row by row.
+ //  - Audio (OfflineAudioContext data): the low 8 mantissa bits of a sample are replaced by a
+ //    hash of its other mantissa bits; sign and exponent are kept.
+-//  - With LDS_NOISE_READBACK=1 (patch 0048) getImageData() gets a 2D canvas's export rule too
++//  - Translucent rule (patch 0074, profile_noise_v3; Chromium's v3): a pixel with 0 < alpha < 255
++//    whose 4-neighbours all differ from it in alpha and value >> 1 gets a keyed bit in bit 0 of
++//    each colour channel where that keeps its premultiplied value (within 0.4 of it), so an export
++//    drawn into a canvas exports the same again. Exports are the canvas as getImageData() reads it
++//    (unpremultiplied) with both rules, on every port (ldsNoiseExportPixels).
++//  - With LDS_NOISE_READBACK=1 (patch 0048) getImageData() gets a 2D canvas's export rules too
+ //    (ldsNoiseReadbackPixels); without it getImageData() stays exact.
+ // The reference model is tests/support/lds_noise_model.py in LDS.
+ 
+ #pragma once
+ 
+ #include "ImageBuffer.h"
++#include "ImageUtilities.h"
++#include "NativeImage.h"
+ #include "PixelBuffer.h"
+ #include <algorithm>
+ #include <bit>
+@@ -27,8 +34,15 @@
+ #include <cstring>
+ #include <optional>
+ #include <span>
++#include <string_view>
+ #include <vector>
+ #include <wtf/DataLog.h>
++#if USE(SKIA)
++WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
++#include <skia/core/SkImage.h>
++#include <skia/core/SkPixmap.h>
++WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_END
++#endif
+ 
+ WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
+ 
+@@ -69,6 +83,44 @@
+     return key;
+ }
+ 
++// Patch 0074 (noise_surfaces, as LDS Chromium patch 0079's --lds-noise-surfaces):
++// LDS_NOISE_SURFACES=canvas,webgl,audio (a subset, or none) keeps the noise to the listed surfaces:
++// canvas the 2D rule (a 2D canvas's or OffscreenCanvas's exports, getImageData with patch 0048),
++// webgl the WebGL rule (a WebGL canvas's exports, default-framebuffer readPixels), audio the audio
++// rule. Unset or empty: every surface; malformed (LDS passes only such a list): ignored, every surface.
++enum class LDSNoiseSurface : uint8_t {
++    Canvas = 1,
++    WebGL = 2,
++    Audio = 4,
++};
++
++// K on `surface`: nullopt in "device" mode and on a surface LDS_NOISE_SURFACES leaves out.
++inline std::optional<uint64_t> ldsNoiseKey(LDSNoiseSurface surface)
++{
++    static const unsigned on = []() -> unsigned {
++        const char* list = getenv("LDS_NOISE_SURFACES");
++        if (!list || !*list)
++            return 7;
++        if (!strcmp(list, "none"))
++            return 0;
++        unsigned bits = 0;
++        for (std::string_view rest { list };;) {
++            const size_t comma = rest.find(',');
++            const std::string_view name = rest.substr(0, comma);
++            const unsigned bit = name == "canvas" ? 1 : name == "webgl" ? 2 : name == "audio" ? 4 : 0;
++            if (!bit) {
++                dataLogLn("LDS_NOISE_SURFACES ignored: not canvas, webgl and audio, comma-separated, or none");
++                return 7;
++            }
++            bits |= bit;
++            if (comma == std::string_view::npos)
++                return bits;
++            rest.remove_prefix(comma + 1);
++        }
++    }();
++    return on & static_cast<unsigned>(surface) ? ldsNoiseKey() : std::nullopt;
++}
++
+ // The instruction set the pixel loops use: 2 with AVX-512 (F, BW, DQ, VL), 1 with AVX2, else 0.
+ inline int ldsNoiseIsa()
+ {
+@@ -421,6 +473,40 @@
+         ldsNoiseRect(rule, src, stride, w, h, bgra, 0, w, y0, y1, dst + y0 * stride, stride);
+ }
+ 
++// Patch 0074 (profile_noise_v3): the translucent rule with key K on rows [y0, y1) of an
++// unpremultiplied w x h bitmap of 8-bit RGBA (BGRA when `bgra`) pixels, `stride` bytes apart, in
++// place; Chromium's LdsNoiseTranslucentRows bit for bit. It reads only the 4-neighbours' alpha and
++// value >> 1 and changes only translucent pixels, so it runs after the pixel rule on the same rows.
++inline void ldsNoiseTranslucentRows(uint64_t key, uint8_t* base, size_t stride, int w, int h, bool bgra, int y0, int y1)
++{
++    using namespace lds_noise;
++    const uint64_t keyPx = ldsNoiseMix(key ^ 0x706978656c730000u); // "pixels"
++    const int r = bgra ? 2 : 0, b = 2 - r;
++    auto at = [&](int x, int y) -> uint32_t {
++        return x < 0 || y < 0 || x >= w || y >= h ? 0 : load(base + y * stride + size_t { 4 } * x);
++    };
++    for (int y = std::max(y0, 0); y < std::min(y1, h); ++y) {
++        uint8_t* row = base + y * stride;
++        for (int x = 0; x < w; ++x) {
++            const uint32_t v = load(row + size_t { 4 } * x), a = v >> 24;
++            if (!a || a == 255)
++                continue;
++            const uint32_t k = v & same, left = at(x - 1, y), right = at(x + 1, y), up = at(x, y - 1), down = at(x, y + 1);
++            if ((left & same) == k || (right & same) == k || (up & same) == k || (down & same) == k)
++                continue;
++            const uint64_t own = uint64_t { 1 } << 30 | uint64_t { a } << 21 | (v >> (8 * r + 1) & 0x7F) | (v >> 9 & 0x7F) << 7 | uint64_t { v >> (8 * b + 1) & 0x7F } << 14;
++            const uint64_t hh = ldsNoiseMix(keyPx ^ ldsNoiseMix(own) ^ (term(left, r, b) + term(right, r, b) + term(up, r, b) + term(down, r, b)));
++            const int bit = static_cast<int>(hh >> 2 & 1);
++            uint8_t* p = row + size_t { 4 } * x;
++            for (int c = 0; c < 3; ++c) {
++                const int value = p[c], t = (value & 0xFE) | bit, premul = (value * static_cast<int>(a) + 127) / 255;
++                if (std::abs(t * static_cast<int>(a) - 255 * premul) <= 101)
++                    p[c] = static_cast<uint8_t>(t);
++            }
++        }
++    }
++}
++
+ #undef LDS_INLINE
+ 
+ // What an export (toDataURL, toBlob, convertToBlob) of `source` encodes in the "profile" mode: an
+@@ -431,7 +517,7 @@
+ inline RefPtr<ImageBuffer> ldsNoiseImageBuffer(ImageBuffer& source, LDSNoiseRule rule)
+ {
+     const PixelFormat pixelFormat = source.pixelFormat();
+-    if (!ldsNoiseKey() || source.resolutionScale() != 1 || (pixelFormat != PixelFormat::BGRA8 && pixelFormat != PixelFormat::BGRX8))
++    if (!ldsNoiseKey(rule == LDSNoiseRule::WebGL ? LDSNoiseSurface::WebGL : LDSNoiseSurface::Canvas) || source.resolutionScale() != 1 || (pixelFormat != PixelFormat::BGRA8 && pixelFormat != PixelFormat::BGRX8))
+         return nullptr;
+     const IntRect rect { { }, source.truncatedLogicalSize() };
+     if (rect.isEmpty())
+@@ -446,6 +532,73 @@
+     return copy;
+ }
+ 
++// Patch 0074 (profile_noise_v3): what an export (toDataURL, toBlob, convertToBlob) of `source` encodes in the
++// "profile" mode: the canvas's pixels as the export reads them (unpremultiplied 8-bit RGBA) with the pixel rule and
++// the translucent rule, as LDS Chromium's v3 exports: a 2D canvas as getImageData() reads it (the model's noise_pixels
++// of getImageData, translucent=True); a WebGL canvas as the device's own export does (the model's noise_pixels of the
++// device's export): `straight`, the drawing buffer's exact values the CG ports encode for a context
++// without premultipliedAlpha, else on Skia the premultiplied buffer unpremultiplied as Skia's encoders do
++// (SkConvertPixels), not getPixelBuffer's conversion. nullptr without a key on the rule's surface, and for buffers the
++// rules do not cover (not 8-bit, not at scale 1): the caller exports as before.
++inline RefPtr<PixelBuffer> ldsNoiseExportPixels(ImageBuffer& source, LDSNoiseRule rule, RefPtr<PixelBuffer>&& straight = nullptr)
++{
++    const PixelFormat pixelFormat = source.pixelFormat();
++    const std::optional<uint64_t> key = ldsNoiseKey(rule == LDSNoiseRule::WebGL ? LDSNoiseSurface::WebGL : LDSNoiseSurface::Canvas);
++    if (!key || source.resolutionScale() != 1 || (pixelFormat != PixelFormat::BGRA8 && pixelFormat != PixelFormat::BGRX8))
++        return nullptr;
++    IntRect rect { { }, source.truncatedLogicalSize() };
++    if (rect.isEmpty())
++        return nullptr;
++    RefPtr<PixelBuffer> pixels;
++    if (straight && straight->format().pixelFormat == PixelFormat::RGBA8 && straight->format().alphaFormat == AlphaPremultiplication::Unpremultiplied) {
++        pixels = WTF::move(straight);
++        rect.setSize(pixels->size());
++    }
++#if USE(SKIA)
++    if (!pixels && rule == LDSNoiseRule::WebGL) {
++        RefPtr premultiplied = source.getPixelBuffer({ AlphaPremultiplication::Premultiplied, PixelFormat::RGBA8, source.colorSpace() }, rect);
++        pixels = premultiplied ? source.getPixelBuffer({ AlphaPremultiplication::Unpremultiplied, PixelFormat::RGBA8, source.colorSpace() }, rect) : nullptr;
++        if (!pixels)
++            return nullptr;
++        const size_t rowBytes = size_t { 4 } * rect.width();
++        const SkImageInfo from = SkImageInfo::Make(rect.width(), rect.height(), kRGBA_8888_SkColorType, kPremul_SkAlphaType);
++        if (!SkPixmap(from, premultiplied->bytes().data(), rowBytes).readPixels(from.makeAlphaType(kUnpremul_SkAlphaType), pixels->bytes().data(), rowBytes))
++            return nullptr;
++    }
++#endif
++    if (!pixels)
++        pixels = source.getPixelBuffer({ AlphaPremultiplication::Unpremultiplied, PixelFormat::RGBA8, source.colorSpace() }, rect);
++    if (!pixels)
++        return nullptr;
++    uint8_t* data = pixels->bytes().data();
++    const size_t stride = size_t { 4 } * rect.width();
++    ldsNoiseRows(rule, data, data, stride, rect.width(), rect.height(), /* bgra */ false, 0, rect.height());
++    ldsNoiseTranslucentRows(*key, data, stride, rect.width(), rect.height(), /* bgra */ false, 0, rect.height());
++    return pixels;
++}
++
++// Such pixels encoded as the port encodes an image: on Skia an unpremultiplied image, its values as they are (a JPEG
++// composites it over black as a premultiplied one would be); on CG encodeData(PixelBuffer). Empty when it fails or the
++// port has neither: the caller exports as before.
++inline Vector<uint8_t> ldsNoiseEncode(const PixelBuffer& pixels, const String& mimeType, std::optional<double> quality)
++{
++#if USE(SKIA)
++    const IntSize size = pixels.size();
++    const SkImageInfo info = SkImageInfo::Make(size.width(), size.height(), kRGBA_8888_SkColorType, kUnpremul_SkAlphaType, pixels.format().colorSpace.platformColorSpace());
++    sk_sp<SkImage> image = SkImages::RasterFromPixmapCopy(SkPixmap(info, pixels.bytes().data(), size_t { 4 } * size.width()));
++    if (!image)
++        return { };
++    return encodeData(NativeImage::create(WTF::move(image)), mimeType, quality);
++#elif USE(CG)
++    return encodeData(pixels, mimeType, quality);
++#else
++    UNUSED_PARAM(pixels);
++    UNUSED_PARAM(mimeType);
++    UNUSED_PARAM(quality);
++    return { };
++#endif
++}
++
+ // LDS_NOISE_READBACK=1 (patch 0048, as Chromium patch 0059's --lds-farbling-readback):
+ // getImageData() gets the export rule too, with a key. Unset or any other value: by
+ // default getImageData() stays exact.
+@@ -455,7 +608,7 @@
+         const char* value = getenv("LDS_NOISE_READBACK");
+         return value && !strcmp(value, "1");
+     }();
+-    return readback && ldsNoiseKey();
++    return readback && ldsNoiseKey(LDSNoiseSurface::Canvas);
+ }
+ 
+ // getImageData() with LDS_NOISE_READBACK: the rule a 2D canvas's export gets (the 2D pixel rule;
+@@ -481,6 +634,7 @@
+     uint8_t* data = pixels.bytes().data();
+     if (rect == canvas) {
+         ldsNoiseRows(LDSNoiseRule::Canvas2D, data, data, stride, rect.width(), rect.height(), /* bgra */ false, 0, rect.height());
++        ldsNoiseTranslucentRows(*ldsNoiseKey(), data, stride, rect.width(), rect.height(), /* bgra */ false, 0, rect.height()); // patch 0074
+         return true;
+     }
+     IntRect area = inside;
+@@ -492,6 +646,18 @@
+     const int x0 = inside.x() - area.x(), y0 = inside.y() - area.y();
+     uint8_t* out = data + static_cast<size_t>(inside.y() - rect.y()) * stride + size_t { 4 } * (inside.x() - rect.x());
+     ldsNoiseRect(LDSNoiseRule::Canvas2D, around->bytes().data(), size_t { 4 } * area.width(), area.width(), area.height(), /* bgra */ false, x0, x0 + inside.width(), y0, y0 + inside.height(), out, stride);
++    // patch 0074: the translucent rule decided on the larger read too; the pixel rule above changed only opaque
++    // pixels, this one only translucent ones, which are copied in
++    uint8_t* aroundData = around->bytes().data();
++    const size_t aroundStride = size_t { 4 } * area.width();
++    ldsNoiseTranslucentRows(*ldsNoiseKey(), aroundData, aroundStride, area.width(), area.height(), /* bgra */ false, y0, y0 + inside.height());
++    for (int y = 0; y < inside.height(); ++y) {
++        for (int x = 0; x < inside.width(); ++x) {
++            const uint8_t* q = aroundData + (y0 + y) * aroundStride + size_t { 4 } * (x0 + x);
++            if (q[3] && q[3] != 255)
++                memcpy(out + y * stride + size_t { 4 } * x, q, 4);
++        }
++    }
+     return true;
+ }
+ 
+@@ -501,7 +667,7 @@
+ // and analyser threads all call this.
+ inline void ldsNoiseAudio(std::span<float> data)
+ {
+-    const std::optional<uint64_t> key = ldsNoiseKey();
++    const std::optional<uint64_t> key = ldsNoiseKey(LDSNoiseSurface::Audio);
+     if (!key)
+         return;
+     const uint64_t keyAu = ldsNoiseMix(*key ^ 0x617564696f000000u); // "audio"
+--- a/Source/WebCore/html/canvas/WebGLRenderingContextBase.cpp
++++ b/Source/WebCore/html/canvas/WebGLRenderingContextBase.cpp
+@@ -3075,7 +3075,7 @@
+     };
+     const int fromX = clip(x, size.width()), toX = clip(int64_t { x } + width, size.width());
+     const int fromY = clip(y, size.height()), toY = clip(int64_t { y } + height, size.height());
+-    const bool noise = ldsNoiseKey() && format == GraphicsContextGL::RGBA && type == GraphicsContextGL::UNSIGNED_BYTE
++    const bool noise = ldsNoiseKey(LDSNoiseSurface::WebGL) && format == GraphicsContextGL::RGBA && type == GraphicsContextGL::UNSIGNED_BYTE
+         && !getFramebufferBinding(isWebGL2() ? GraphicsContextGL::READ_FRAMEBUFFER : GraphicsContextGL::FRAMEBUFFER) && fromX < toX && fromY < toY
+         && (!isWebGL2() || graphicsContextGL()->getInteger(GraphicsContextGL::READ_BUFFER) != GraphicsContextGL::NONE);
+     const bool shared = pixels.isShared();
+--- a/Source/WebCore/html/HTMLCanvasElement.cpp
++++ b/Source/WebCore/html/HTMLCanvasElement.cpp
+@@ -78,6 +78,8 @@
+ #include <math.h>
+ #include <wtf/RAMSize.h>
+ #include <wtf/TZoneMallocInlines.h>
++#include <wtf/text/Base64.h>
++#include <wtf/text/MakeString.h>
+ #include <wtf/text/StringBuilder.h>
+ 
+ #if ENABLE(MEDIA_STREAM)
+@@ -687,6 +689,21 @@
+     return WTF::move(buffer);
+ }
+ 
++// Local Device Studio (LDSNoise.h, patch 0074): an export in the "profile" mode is the canvas as getImageData() reads
++// it with the rules, the translucent one too; empty without them (the export goes on as before).
++static Vector<uint8_t> ldsNoisedData(RefPtr<ImageBuffer>&& buffer, CanvasRenderingContext* context, const String& mimeType, std::optional<double> quality)
++{
++    RefPtr<PixelBuffer> straight;
++#if USE(CG) && ENABLE(WEBGL)
++    // a CG port's own export of a WebGL canvas without premultipliedAlpha encodes its drawing buffer
++    // (getImageData()), exactly: the noise starts from those values, not from the premultiplied buffer
++    if (RefPtr webgl = buffer && ldsNoiseKey(LDSNoiseSurface::WebGL) ? dynamicDowncast<WebGLRenderingContextBase>(context) : nullptr)
++        straight = webgl->drawingBufferToPixelBuffer();
++#endif
++    RefPtr pixels = buffer ? ldsNoiseExportPixels(*buffer, ldsNoiseRule(context), WTF::move(straight)) : nullptr;
++    return pixels ? ldsNoiseEncode(*pixels, mimeType, quality) : Vector<uint8_t> { };
++}
++
+ ExceptionOr<UncachedString> HTMLCanvasElement::toDataURL(const String& mimeType, JSC::JSValue qualityValue)
+ {
+     if (!originClean())
+@@ -704,6 +721,9 @@
+     if (document->requiresScriptTrackingPrivacyProtection(ScriptTrackingPrivacyCategory::Canvas))
+         return UncachedString { encodeDataURL(createImageForNoiseInjection(), encodingMIMEType, quality) };
+ 
++    if (auto noised = ldsNoisedData(makeRenderingResultsAvailable(), m_context.get(), encodingMIMEType, quality); !noised.isEmpty())
++        return UncachedString { makeString("data:"_s, encodingMIMEType, ";base64,"_s, base64Encoded(noised)) };
++
+ #if USE(CG)
+     // Try to get ImageData first, as that may avoid lossy conversions.
+     if (auto imageData = getImageData())
+@@ -742,6 +762,8 @@
+     Vector<uint8_t> blobData;
+     if (document->requiresScriptTrackingPrivacyProtection(ScriptTrackingPrivacyCategory::Canvas))
+         blobData = encodeData(createImageForNoiseInjection(), encodingMIMEType, quality);
++    else if (auto noised = ldsNoisedData(makeRenderingResultsAvailable(), m_context.get(), encodingMIMEType, quality); !noised.isEmpty())
++        blobData = WTF::move(noised);
+ #if USE(CG)
+     else if (auto imageData = getImageData())
+         blobData = encodeData(imageData->byteArrayPixelBuffer().get(), encodingMIMEType, quality);
+--- a/Source/WebCore/html/OffscreenCanvas.cpp
++++ b/Source/WebCore/html/OffscreenCanvas.cpp
+@@ -334,10 +334,15 @@
+         blobData = encodeData(createImageForNoiseInjection(), encodingMIMEType, quality);
+     else {
+         RefPtr buffer = makeRenderingResultsAvailable();
+-        // Local Device Studio: the "profile" noise mode's pixel rule (LDSNoise.h).
+-        if (RefPtr noised = buffer ? ldsNoiseImageBuffer(*buffer, m_context && m_context->isWebGL() ? LDSNoiseRule::WebGL : LDSNoiseRule::Canvas2D) : nullptr)
++        // Local Device Studio: the "profile" noise mode's rules (LDSNoise.h): the buffer as getImageData() reads it with
++        // the pixel and translucent rules (patch 0074), else the premultiplied copy with the pixel rule.
++        const LDSNoiseRule rule = m_context && m_context->isWebGL() ? LDSNoiseRule::WebGL : LDSNoiseRule::Canvas2D;
++        if (RefPtr pixels = buffer ? ldsNoiseExportPixels(*buffer, rule) : nullptr)
++            blobData = ldsNoiseEncode(*pixels, encodingMIMEType, quality);
++        if (RefPtr noised = blobData.isEmpty() && buffer ? ldsNoiseImageBuffer(*buffer, rule) : nullptr)
+             buffer = WTF::move(noised);
+-        blobData = encodeData(WTF::move(buffer), encodingMIMEType, quality);
++        if (blobData.isEmpty())
++            blobData = encodeData(WTF::move(buffer), encodingMIMEType, quality);
+     }
+ 
+     if (blobData.isEmpty()) {

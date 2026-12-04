@@ -1,0 +1,109 @@
+LDS-Features: user_agent client_hints ch_build_grease
+--- a/components/embedder_support/user_agent_utils.cc
++++ b/components/embedder_support/user_agent_utils.cc
+@@ -14,8 +14,11 @@
+ #include <vector>
+ 
+ #include "base/android/device_info.h"
++#include "base/base64.h"
+ #include "base/command_line.h"
+ #include "base/feature_list.h"
++#include "base/json/json_reader.h"
++#include "base/values.h"
+ #include "base/logging.h"
+ #include "base/no_destructor.h"
+ #include "base/strings/strcat.h"
+@@ -632,7 +635,93 @@
+ #endif
+ }
+ 
++namespace {
++
++// Local Device Studio: User-Agent Client Hints declared by the profile, passed as
++// --lds-ua-metadata=<base64 JSON> (the same fields as DevTools' userAgentMetadata).
++// Parsed once; nullopt when the switch is absent or malformed.
++std::optional<blink::UserAgentMetadata> ParseLdsUserAgentMetadata() {
++  const base::CommandLine* cl = base::CommandLine::ForCurrentProcess();
++  if (!cl->HasSwitch("lds-ua-metadata")) {
++    return std::nullopt;
++  }
++  std::string json;
++  if (!base::Base64Decode(cl->GetSwitchValueASCII("lds-ua-metadata"), &json)) {
++    LOG(ERROR) << "--lds-ua-metadata is not base64";
++    return std::nullopt;
++  }
++  std::optional<base::DictValue> dict =
++      base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC);
++  if (!dict) {
++    LOG(ERROR) << "--lds-ua-metadata is not a JSON object";
++    return std::nullopt;
++  }
++  blink::UserAgentMetadata m;
++  // Both return false when the key is absent (or null).
++  auto brands = [&](const char* key, blink::UserAgentBrandList& out) {
++    const base::ListValue* list = dict->FindList(key);
++    if (list) {
++      for (const base::Value& v : *list) {
++        const base::DictValue* b = v.GetIfDict();
++        const std::string* brand = b ? b->FindString("brand") : nullptr;
++        const std::string* version = b ? b->FindString("version") : nullptr;
++        if (brand && version) {
++          out.emplace_back(*brand, *version);
++        }
++      }
++    }
++    return list != nullptr;
++  };
++  auto str = [&](const char* key, std::string& out) {
++    const std::string* s = dict->FindString(key);
++    if (s) {
++      out = *s;
++    }
++    return s != nullptr;
++  };
++  str("platform", m.platform);
++  str("platformVersion", m.platform_version);
++  str("architecture", m.architecture);
++  str("model", m.model);
++  str("bitness", m.bitness);
++  // An absent brand list or full version is the build's own, with the GREASE entry and order
++  // GenerateBrandVersionList gives for this major, as stock Chromium sends them. A given one stays
++  // as given, even empty: an identity of another engine (a Safari UA) has no brands at all.
++  if (!brands("brands", m.brand_version_list)) {
++    m.brand_version_list = GetUserAgentBrandMajorVersionListInternal(std::nullopt);
++  }
++  if (!brands("fullVersionList", m.brand_full_version_list)) {
++    m.brand_full_version_list = GetUserAgentBrandFullVersionListInternal(std::nullopt);
++  }
++  if (!str("fullVersion", m.full_version)) {
++    m.full_version = std::string(version_info::GetVersionNumber());
++  }
++  m.mobile = dict->FindBool("mobile").value_or(false);
++  m.wow64 = dict->FindBool("wow64").value_or(false);
++  m.form_factors = {m.mobile ? blink::kMobileFormFactor
++                             : blink::kDesktopFormFactor};
++  return m;
++}
++
++const std::optional<blink::UserAgentMetadata>& LdsUserAgentMetadata() {
++  static const base::NoDestructor<std::optional<blink::UserAgentMetadata>>
++      metadata(ParseLdsUserAgentMetadata());
++  return *metadata;
++}
++
++}  // namespace
++
+ blink::UserAgentMetadata GetUserAgentMetadata(bool only_low_entropy_ch) {
++  if (const auto& lds = LdsUserAgentMetadata(); lds.has_value()) {
++    if (!only_low_entropy_ch) {
++      return *lds;
++    }
++    blink::UserAgentMetadata low;
++    low.brand_version_list = lds->brand_version_list;
++    low.mobile = lds->mobile;
++    low.platform = lds->platform;
++    return low;
++  }
+   blink::UserAgentMetadata metadata;
+ 
+   // Low entropy client hints.

@@ -1,0 +1,32 @@
+Windows: navigator webdriver hidden
+diff --git a/Source/WebCore/Modules/webdriver/NavigatorWebDriver.cpp b/Source/WebCore/Modules/webdriver/NavigatorWebDriver.cpp
+--- a/Source/WebCore/Modules/webdriver/NavigatorWebDriver.cpp
++++ b/Source/WebCore/Modules/webdriver/NavigatorWebDriver.cpp
+@@ -39,6 +39,18 @@
+ 
+ WTF_MAKE_TZONE_ALLOCATED_IMPL(NavigatorWebDriver);
+ 
++// LDS (native/webkit/win 0025): LDS_AUTOMATION_HIDDEN=1 (runner_win): navigator.webdriver is false although WebDriver
++// drives the page, as on WebKitGTK, whose runner drives it through the API, not WebDriver (Safari's own: false). The
++// page's automation is LDS's live view and agent channel, not the device's. Otherwise stock.
++static bool ldsAutomationHidden()
++{
++    static const bool enabled = [] {
++        const char* value = getenv("LDS_AUTOMATION_HIDDEN");
++        return value && !strcmp(value, "1");
++    }();
++    return enabled;
++}
++
+ NavigatorWebDriver::NavigatorWebDriver() = default;
+ 
+ NavigatorWebDriver::~NavigatorWebDriver() = default;
+@@ -57,7 +69,7 @@
+     case NavigatorWebDriverActivePolicy::Auto:
+         break;
+     }
+-    return frame->page()->isControlledByAutomation();
++    return frame->page()->isControlledByAutomation() && !ldsAutomationHidden();
+ }
+ 
+ NavigatorWebDriver* NavigatorWebDriver::from(Navigator* navigator)

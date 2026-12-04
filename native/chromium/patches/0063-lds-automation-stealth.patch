@@ -1,0 +1,169 @@
+LDS-Features: automation_stealth
+--- a/content/app/lds_switches_c.inc
++++ b/content/app/lds_switches_c.inc
+@@ -247,6 +247,9 @@
+     // rules too (third_party/blink/renderer/core/canvas_interventions/lds_noise.h); a flag, and only
+     // with the seed it is keyed by
+     {.name = "lds-farbling-readback", .problem = NoValue, .needs = "lds-farbling-seed"},
++    // patch 0063 (automation_stealth): the V8 inspector runs no page code to describe or preview a
++    // value (third_party/blink/renderer/core/inspector/thread_debugger_common_impl.cc); a flag
++    {.name = "lds-automation-stealth", .problem = NoValue},
+ };
+ 
+ }  // namespace content::lds
+--- a/third_party/blink/renderer/core/inspector/thread_debugger_common_impl.cc
++++ b/third_party/blink/renderer/core/inspector/thread_debugger_common_impl.cc
+@@ -7,6 +7,7 @@
+ #include <memory>
+ 
+ #include "base/check.h"
++#include "base/command_line.h"  // patch 0063
+ #include "base/rand_util.h"
+ #include "gin/public/gin_embedders.h"
+ #include "third_party/blink/public/mojom/frame/user_activation_notification_type.mojom-blink.h"
+@@ -688,6 +689,16 @@
+   return !object->IsApiWrapper() || V8DOMWrapper::IsWrapper(isolate_, object);
+ }
+ 
++// Local Device Studio (--lds-automation-stealth, patch 0063:
++// automation stealth): an automation client with Runtime enabled makes the inspector describe
++// and preview every console argument and exception; with the switch that runs no page code (no
++// getter, no Proxy trap, no Error.prepareStackTrace), so a page cannot tell a client is attached.
++bool ThreadDebuggerCommonImpl::ldsAutomationStealth() {
++  static const bool on = base::CommandLine::ForCurrentProcess()->HasSwitch(
++      "lds-automation-stealth");
++  return on;
++}
++
+ static void ReturnDataCallback(
+     const v8::FunctionCallbackInfo<v8::Value>& info) {
+   info.GetReturnValue().Set(info.DataV2().As<v8::Value>());
+--- a/third_party/blink/renderer/core/inspector/thread_debugger_common_impl.h
++++ b/third_party/blink/renderer/core/inspector/thread_debugger_common_impl.h
+@@ -87,6 +87,7 @@
+       v8::Local<v8::Value>) override;
+   double currentTimeMS() override;
+   bool isInspectableHeapObject(v8::Local<v8::Object>) override;
++  bool ldsAutomationStealth() override;  // patch 0063
+   void consoleTime(v8::Isolate* isolate, v8::Local<v8::String> label) override;
+   void consoleTimeEnd(v8::Isolate* isolate,
+                       v8::Local<v8::String> label) override;
+--- a/v8/include/v8-inspector.h
++++ b/v8/include/v8-inspector.h
+@@ -285,6 +285,9 @@
+     return nullptr;
+   }
+   virtual bool isInspectableHeapObject(v8::Local<v8::Object>) { return true; }
++  // Local Device Studio (--lds-automation-stealth, patch 0063): describing or
++  // previewing a value calls no getter and no Proxy trap of the page.
++  virtual bool ldsAutomationStealth() { return false; }
+ 
+   virtual v8::Local<v8::Context> ensureDefaultContextInGroup(
+       int contextGroupId) {
+--- a/v8/src/inspector/v8-console-message.cc
++++ b/v8/src/inspector/v8-console-message.cc
+@@ -290,7 +290,11 @@
+   if (value->IsObject() && m_type == ConsoleAPIType::kTable &&
+       generatePreview) {
+     v8::MaybeLocal<v8::Array> columns;
+-    if (m_arguments.size() > 1) {
++    // Local Device Studio (--lds-automation-stealth, patch 0063): no columns,
++    // as reading or building them runs an element's getter or setter of the
++    // page; the table has every column.
++    if (m_arguments.size() > 1 &&
++        !inspector->client()->ldsAutomationStealth()) {
+       v8::Local<v8::Value> secondArgument = m_arguments[1]->Get(isolate);
+       if (secondArgument->IsArray()) {
+         columns = secondArgument.As<v8::Array>();
+--- a/v8/src/inspector/value-mirror.cc
++++ b/v8/src/inspector/value-mirror.cc
+@@ -22,6 +22,7 @@
+ #include "src/inspector/v8-deep-serializer.h"
+ #include "src/inspector/v8-inspector-impl.h"
+ #include "src/inspector/v8-serialization-duplicate-tracker.h"
++#include "src/inspector/v8-stack-trace-impl.h"  // patch 0063
+ #include "src/inspector/v8-value-utils.h"
+ 
+ namespace v8_inspector {
+@@ -242,6 +243,38 @@
+       ->client();
+ }
+ 
++// Local Device Studio (--lds-automation-stealth, patch 0063): a value is
++// described and previewed without running page code (V8InspectorClient::
++// ldsAutomationStealth).
++bool ldsStealth(v8::Local<v8::Context> context) {
++  return clientFor(context)->ldsAutomationStealth();
++}
++
++// Then a property is read only where it is a data property, on the object or
++// its prototype chain before any Proxy: never through a getter (a built-in one
++// may run page code too: Error's stack getter calls Error.prepareStackTrace)
++// or a trap.
++v8::MaybeLocal<v8::Value> ldsDataProperty(v8::Local<v8::Context> context,
++                                          v8::Local<v8::Object> object,
++                                          v8::Local<v8::Name> name) {
++  v8::Local<v8::String> valueKey =
++      toV8String(v8::Isolate::GetCurrent(), "value");
++  for (v8::Local<v8::Value> o = object; o->IsObject() && !o->IsProxy();
++       o = o.As<v8::Object>()->GetPrototype()) {
++    v8::Local<v8::Value> descriptor;
++    if (!o.As<v8::Object>()
++             ->GetOwnPropertyDescriptor(context, name)
++             .ToLocal(&descriptor)) {
++      return {};
++    }
++    if (!descriptor->IsObject()) continue;
++    v8::Local<v8::Object> fields = descriptor.As<v8::Object>();
++    if (!fields->HasOwnProperty(context, valueKey).FromMaybe(false)) return {};
++    return fields->Get(context, valueKey);
++  }
++  return {};
++}
++
+ V8InternalValueType v8InternalValueTypeFrom(v8::Local<v8::Context> context,
+                                             v8::Local<v8::Value> value) {
+   if (!value->IsObject()) return V8InternalValueType::kNone;
+@@ -333,6 +366,7 @@
+   v8::TryCatch tryCatch(isolate);
+   v8::MicrotasksScope microtasksScope(context,
+                                       v8::MicrotasksScope::kDoNotRunMicrotasks);
++  if (ldsStealth(context)) return ldsDataProperty(context, object, name);
+   v8::Local<v8::Value> descriptor;
+   if (!object->GetOwnPropertyDescriptor(context, name).ToLocal(&descriptor)) {
+     return v8::MaybeLocal<v8::Value>();
+@@ -406,6 +440,15 @@
+     }
+     if (tryCatch.HasTerminated()) return String16();
+   }
++  // patch 0063: the stack is the frames V8 captured with the error (as it
++  // does while Runtime is enabled), in its format, not its stack property.
++  if (!stack.has_value() && ldsStealth(context)) {
++    std::unique_ptr<V8StackTraceImpl> trace =
++        static_cast<V8InspectorImpl*>(v8::debug::GetInspector(isolate))
++            ->debugger()
++            ->createStackTrace(v8::Exception::GetStackTrace(object));
++    if (trace) stack = toString16(trace->toString()->string());
++  }
+ 
+   std::optional<String16> message;
+   {
+@@ -1778,6 +1821,7 @@
+           }
+           isAccessorProperty = getterMirror || setterMirror;
+           if (name != "__proto__" && !getterFunction.IsEmpty() &&
++              !ldsStealth(context) &&  // patch 0063: shown as an accessor
+               isBuiltinGetter(getterFunction) &&
+               !doesAttributeHaveObservableSideEffectOnGet(context, object,
+                                                           v8Name)) {
+@@ -1963,7 +2007,9 @@
+     v8::Isolate* isolate = v8::Isolate::GetCurrent();
+     v8::TryCatch tryCatch(isolate);
+     v8::Local<v8::Value> lengthValue;
+-    if (value->Get(context, toV8String(isolate, "length"))
++    v8::Local<v8::String> length = toV8String(isolate, "length");
++    if ((ldsStealth(context) ? ldsDataProperty(context, value, length)  // 0063
++                             : value->Get(context, length))
+             .ToLocal(&lengthValue)) {
+       if (lengthValue->IsInt32()) {
+         return std::make_unique<ObjectMirror>(

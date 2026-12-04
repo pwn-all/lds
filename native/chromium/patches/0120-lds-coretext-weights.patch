@@ -1,0 +1,482 @@
+LDS-Features: coretext_weights
+--- a/third_party/blink/public/common/lds_font_fallback.h
++++ b/third_party/blink/public/common/lds_font_fallback.h
+@@ -15,6 +15,7 @@
+ #define THIRD_PARTY_BLINK_PUBLIC_COMMON_LDS_FONT_FALLBACK_H_
+ 
+ #include <algorithm>
++#include <cmath>
+ #include <optional>
+ #include <string>
+ #include <string_view>
+@@ -582,6 +583,237 @@
+   return kSans;
+ }
+ 
++// Local Device Studio (patch 0120, feature coretext_weights, --lds-font-platform=mac): CoreText's
++// weight trait (kCTFontWeightTrait) of the faces of the families its fallback reaches (0111's lists,
++// 0099's Han faces) on macOS 27.2. Apple's faces carry it in their 'meta' table's private 'appl'
++// record, not as their OS/2 weight class: Hiragino Sans W3 (class 300) is CoreText's regular 0, W4
++// (class 400) its medium 0.23 (a copy without the record: W3 -0.23, W4 0). Measured with
++// CTFontCopyTraits for every face of a Mac's collection (macOS 27.2); families of two
++// non-variable faces or more, lightest first, italic faces marked; Hiragino Kaku Gothic ProN's from
++// its files (the collection lists only Hiragino Sans of them).
++struct LdsCoreTextFaceWeight {
++  const char* family;
++  const char* postscript_name;
++  float weight;
++  bool italic = false;
++};
++inline constexpr LdsCoreTextFaceWeight kLdsCoreTextFaces[] = {
++    {"Apple SD Gothic Neo", "AppleSDGothicNeo-Thin", -0.8f},
++    {"Apple SD Gothic Neo", "AppleSDGothicNeo-UltraLight", -0.6f},
++    {"Apple SD Gothic Neo", "AppleSDGothicNeo-Light", -0.4f},
++    {"Apple SD Gothic Neo", "AppleSDGothicNeo-Regular", 0.0f},
++    {"Apple SD Gothic Neo", "AppleSDGothicNeo-Medium", 0.23f},
++    {"Apple SD Gothic Neo", "AppleSDGothicNeo-SemiBold", 0.3f},
++    {"Apple SD Gothic Neo", "AppleSDGothicNeo-Bold", 0.4f},
++    {"Apple SD Gothic Neo", "AppleSDGothicNeo-ExtraBold", 0.56f},
++    {"Apple SD Gothic Neo", "AppleSDGothicNeo-Heavy", 0.56f},
++    {"Courier New", "CourierNewPSMT", 0.0f},
++    {"Courier New", "CourierNewPS-ItalicMT", 0.0f, true},
++    {"Courier New", "CourierNewPS-BoldMT", 0.4f},
++    {"Courier New", "CourierNewPS-BoldItalicMT", 0.4f, true},
++    {"Euphemia UCAS", "EuphemiaUCAS", 0.0f},
++    {"Euphemia UCAS", "EuphemiaUCAS-Italic", 0.0f, true},
++    {"Euphemia UCAS", "EuphemiaUCAS-Bold", 0.4f},
++    {"Galvji", "Galvji", 0.0f},
++    {"Galvji", "Galvji-Oblique", 0.0f, true},
++    {"Galvji", "Galvji-Bold", 0.4f},
++    {"Galvji", "Galvji-BoldOblique", 0.4f, true},
++    {"Geeza Pro", "GeezaPro", 0.0f},
++    {"Geeza Pro", "GeezaPro-Bold", 0.4f},
++    {"Helvetica", "Helvetica-Light", -0.4f},
++    {"Helvetica", "Helvetica-LightOblique", -0.4f, true},
++    {"Helvetica", "Helvetica", 0.0f},
++    {"Helvetica", "Helvetica-Oblique", 0.0f, true},
++    {"Helvetica", "Helvetica-Bold", 0.4f},
++    {"Helvetica", "Helvetica-BoldOblique", 0.4f, true},
++    {"Hiragino Kaku Gothic ProN", "HiraKakuProN-W3", 0.0f},
++    {"Hiragino Kaku Gothic ProN", "HiraKakuProN-W6", 0.4f},
++    {"Hiragino Mincho ProN", "HiraMinProN-W3", 0.0f},
++    {"Hiragino Mincho ProN", "HiraMinProN-W6", 0.4f},
++    {"Hiragino Sans", "HiraginoSans-W0", -0.8f},
++    {"Hiragino Sans", "HiraginoSans-W1", -0.6f},
++    {"Hiragino Sans", "HiraginoSans-W2", -0.4f},
++    {"Hiragino Sans", "HiraginoSans-W3", 0.0f},
++    {"Hiragino Sans", "HiraginoSans-W4", 0.23f},
++    {"Hiragino Sans", "HiraginoSans-W5", 0.3f},
++    {"Hiragino Sans", "HiraginoSans-W6", 0.4f},
++    {"Hiragino Sans", "HiraginoSans-W7", 0.56f},
++    {"Hiragino Sans", "HiraginoSans-W8", 0.62f},
++    {"Hiragino Sans", "HiraginoSans-W9", 0.62f},
++    {"Hiragino Sans GB", "HiraginoSansGB-W3", 0.0f},
++    {"Hiragino Sans GB", "HiraginoSansGB-W6", 0.4f},
++    {"ITF Devanagari", "ITFDevanagari-Light", -0.4f},
++    {"ITF Devanagari", "ITFDevanagari-Book", 0.0f},
++    {"ITF Devanagari", "ITFDevanagari-Medium", 0.23f},
++    {"ITF Devanagari", "ITFDevanagari-Demi", 0.3f},
++    {"ITF Devanagari", "ITFDevanagari-Bold", 0.4f},
++    {"Kailasa", "Kailasa", 0.0f},
++    {"Kailasa", "Kailasa-Bold", 0.4f},
++    {"Kannada MN", "KannadaMN", 0.0f},
++    {"Kannada MN", "KannadaMN-Bold", 0.4f},
++    {"Khmer MN", "KhmerMN", 0.0f},
++    {"Khmer MN", "KhmerMN-Bold", 0.4f},
++    {"Kohinoor Bangla", "KohinoorBangla-Light", -0.4f},
++    {"Kohinoor Bangla", "KohinoorBangla-Regular", 0.0f},
++    {"Kohinoor Bangla", "KohinoorBangla-Medium", 0.23f},
++    {"Kohinoor Bangla", "KohinoorBangla-Semibold", 0.3f},
++    {"Kohinoor Bangla", "KohinoorBangla-Bold", 0.4f},
++    {"Kohinoor Devanagari", "KohinoorDevanagari-Light", -0.4f},
++    {"Kohinoor Devanagari", "KohinoorDevanagari-Regular", 0.0f},
++    {"Kohinoor Devanagari", "KohinoorDevanagari-Medium", 0.23f},
++    {"Kohinoor Devanagari", "KohinoorDevanagari-Semibold", 0.3f},
++    {"Kohinoor Devanagari", "KohinoorDevanagari-Bold", 0.4f},
++    {"Kohinoor Gujarati", "KohinoorGujarati-Light", -0.4f},
++    {"Kohinoor Gujarati", "KohinoorGujarati-Regular", 0.0f},
++    {"Kohinoor Gujarati", "KohinoorGujarati-Medium", 0.23f},
++    {"Kohinoor Gujarati", "KohinoorGujarati-Semibold", 0.3f},
++    {"Kohinoor Gujarati", "KohinoorGujarati-Bold", 0.4f},
++    {"Kohinoor Telugu", "KohinoorTelugu-Light", -0.4f},
++    {"Kohinoor Telugu", "KohinoorTelugu-Regular", 0.0f},
++    {"Kohinoor Telugu", "KohinoorTelugu-Medium", 0.23f},
++    {"Kohinoor Telugu", "KohinoorTelugu-Semibold", 0.3f},
++    {"Kohinoor Telugu", "KohinoorTelugu-Bold", 0.4f},
++    {"Lao MN", "LaoMN", 0.0f},
++    {"Lao MN", "LaoMN-Bold", 0.4f},
++    {"Lucida Grande", "LucidaGrande", 0.0f},
++    {"Lucida Grande", "LucidaGrande-Bold", 0.4f},
++    {"Malayalam MN", "MalayalamMN", 0.0f},
++    {"Malayalam MN", "MalayalamMN-Bold", 0.4f},
++    {"Malayalam Sangam MN", "MalayalamSangamMN", 0.0f},
++    {"Malayalam Sangam MN", "MalayalamSangamMN-Bold", 0.4f},
++    {"Menlo", "Menlo-Regular", 0.0f},
++    {"Menlo", "Menlo-Italic", 0.0f, true},
++    {"Menlo", "Menlo-Bold", 0.4f},
++    {"Menlo", "Menlo-BoldItalic", 0.4f, true},
++    {"Mukta Mahee", "MuktaMahee-ExtraLight", -0.8f},
++    {"Mukta Mahee", "MuktaMahee-Light", -0.4f},
++    {"Mukta Mahee", "MuktaMahee-Regular", 0.0f},
++    {"Mukta Mahee", "MuktaMahee-Medium", 0.23f},
++    {"Mukta Mahee", "MuktaMahee-SemiBold", 0.3f},
++    {"Mukta Mahee", "MuktaMahee-Bold", 0.4f},
++    {"Mukta Mahee", "MuktaMahee-ExtraBold", 0.56f},
++    {"Noto Nastaliq Urdu", "NotoNastaliqUrdu", 0.0f},
++    {"Noto Nastaliq Urdu", "NotoNastaliqUrdu-Bold", 0.4f},
++    {"Noto Sans Kannada", "NotoSansKannada-Thin", -0.8f},
++    {"Noto Sans Kannada", "NotoSansKannada-ExtraLight", -0.6f},
++    {"Noto Sans Kannada", "NotoSansKannada-Light", -0.4f},
++    {"Noto Sans Kannada", "NotoSansKannada-Regular", 0.0f},
++    {"Noto Sans Kannada", "NotoSansKannada-Medium", 0.23f},
++    {"Noto Sans Kannada", "NotoSansKannada-SemiBold", 0.3f},
++    {"Noto Sans Kannada", "NotoSansKannada-Bold", 0.4f},
++    {"Noto Sans Kannada", "NotoSansKannada-ExtraBold", 0.56f},
++    {"Noto Sans Kannada", "NotoSansKannada-Black", 0.62f},
++    {"Noto Sans Oriya", "NotoSansOriya", 0.0f},
++    {"Noto Sans Oriya", "NotoSansOriya-Bold", 0.4f},
++    {"Noto Serif Myanmar", "NotoSerifMyanmar-Thin", -0.8f},
++    {"Noto Serif Myanmar", "NotoSerifMyanmar-ExtraLight", -0.6f},
++    {"Noto Serif Myanmar", "NotoSerifMyanmar-Light", -0.4f},
++    {"Noto Serif Myanmar", "NotoSerifMyanmar-Regular", 0.0f},
++    {"Noto Serif Myanmar", "NotoSerifMyanmar-Medium", 0.23f},
++    {"Noto Serif Myanmar", "NotoSerifMyanmar-SemiBold", 0.3f},
++    {"Noto Serif Myanmar", "NotoSerifMyanmar-Bold", 0.4f},
++    {"Noto Serif Myanmar", "NotoSerifMyanmar-ExtraBold", 0.56f},
++    {"Noto Serif Myanmar", "NotoSerifMyanmar-Black", 0.62f},
++    {"Oriya MN", "OriyaMN", 0.0f},
++    {"Oriya MN", "OriyaMN-Bold", 0.4f},
++    {"Sinhala MN", "SinhalaMN", 0.0f},
++    {"Sinhala MN", "SinhalaMN-Bold", 0.4f},
++    {"Sinhala Sangam MN", "SinhalaSangamMN", 0.0f},
++    {"Sinhala Sangam MN", "SinhalaSangamMN-Bold", 0.4f},
++    {"Snell Roundhand", "SnellRoundhand", 0.0f},
++    {"Snell Roundhand", "SnellRoundhand-Bold", 0.4f},
++    {"Snell Roundhand", "SnellRoundhand-Black", 0.62f},
++    {"Songti SC", "STSongti-SC-Light", -0.4f},
++    {"Songti SC", "STSongti-SC-Regular", 0.0f},
++    {"Songti SC", "STSongti-SC-Bold", 0.4f},
++    {"Songti SC", "STSongti-SC-Black", 0.62f},
++    {"Songti TC", "STSongti-TC-Light", -0.4f},
++    {"Songti TC", "STSongti-TC-Regular", 0.0f},
++    {"Songti TC", "STSongti-TC-Bold", 0.4f},
++    {"Tamil Sangam MN", "TamilSangamMN", 0.0f},
++    {"Tamil Sangam MN", "TamilSangamMN-Bold", 0.4f},
++    {"Thonburi", "Thonburi-Light", -0.4f},
++    {"Thonburi", "Thonburi", 0.0f},
++    {"Thonburi", "Thonburi-Bold", 0.4f},
++    {"Times New Roman", "TimesNewRomanPSMT", 0.0f},
++    {"Times New Roman", "TimesNewRomanPS-ItalicMT", 0.0f, true},
++    {"Times New Roman", "TimesNewRomanPS-BoldMT", 0.4f},
++    {"Times New Roman", "TimesNewRomanPS-BoldItalicMT", 0.4f, true},
++};
++
++// Other faces of macOS 27.2 whose weight trait CoreText's bold trait (a weight of 0.3 or more, every
++// face of the collection) follows and their OS/2 class does not (Impact, class 400, is bold 0.62).
++inline constexpr std::pair<const char*, float> kLdsCoreTextOtherWeights[] = {
++    {"BanglaMN-Bold", 0.4f}, {"BodoniSvtyTwoOSITCTT-Bold", 0.0f}, {"CorsivaHebrew-Bold", 0.4f},
++    {"GillSans-UltraBold", 0.62f}, {"Impact", 0.62f}, {"KannadaSangamMN-Bold", 0.4f},
++    {"Krungthep", 0.4f}, {"MyanmarMN-Bold", 0.4f}, {"MyanmarSangamMN-Bold", 0.4f},
++    {"NewPeninimMT-Bold", 0.4f}, {"NewPeninimMT-BoldInclined", 0.4f}, {"OriyaSangamMN-Bold", 0.4f},
++    {"RaananaBold", 0.4f}, {"STHeitiSC-Medium", 0.4f}, {"STHeitiTC-Medium", 0.4f},
++    {"SignPainter-HouseScriptSemibold", 0.3f}, {"Silom", 0.4f}, {"TeluguMN-Bold", 0.4f},
++    {"TeluguSangamMN-Bold", 0.4f}};
++
++// Blink's ToCTFontWeight (mac/font_matcher_mac.mm): the weight trait of a CSS weight.
++inline float LdsToCTFontWeight(int css_weight) {
++  if (css_weight <= 50 || css_weight >= 950) {
++    return 0.0f;
++  }
++  constexpr float kWeights[] = {-0.80f, -0.60f, -0.40f, 0.0f, 0.23f, 0.30f, 0.40f, 0.56f, 0.62f};
++  return kWeights[(css_weight - 50) / 100];
++}
++
++// A face's weight trait: the lists', else its OS/2 class's as ToCTFontWeight maps it (CoreText's for
++// the other faces of the collection but variable ones and a few Apple faces neither bold nor in a
++// fallback; shortcut: list such a face when a page reaches it).
++inline float LdsCoreTextWeightOf(std::string_view postscript_name, int os2_weight) {
++  for (const LdsCoreTextFaceWeight& face : kLdsCoreTextFaces) {
++    if (postscript_name == face.postscript_name) {
++      return face.weight;
++    }
++  }
++  for (const auto& [name, weight] : kLdsCoreTextOtherWeights) {
++    if (postscript_name == name) {
++      return weight;
++    }
++  }
++  return LdsToCTFontWeight(os2_weight);
++}
++
++// CoreText's bold trait (mac/font_cache_mac.mm emboldens a face without it above weight 500).
++inline bool LdsCoreTextBold(std::string_view postscript_name, int os2_weight) {
++  return LdsCoreTextWeightOf(postscript_name, os2_weight) >= 0.3f;
++}
++
++// The faces of a family of kLdsCoreTextFaces, empty for another.
++inline base::span<const LdsCoreTextFaceWeight> LdsCoreTextFaces(std::string_view family) {
++  const LdsCoreTextFaceWeight* first = std::find_if(
++      std::begin(kLdsCoreTextFaces), std::end(kLdsCoreTextFaces),
++      [&](const LdsCoreTextFaceWeight& face) { return family == face.family; });
++  const LdsCoreTextFaceWeight* last =
++      std::find_if(first, std::end(kLdsCoreTextFaces),
++                   [&](const LdsCoreTextFaceWeight& face) { return family != face.family; });
++  return base::span<const LdsCoreTextFaceWeight>(first, last);
++}
++
++// The face CoreText's descriptor matching takes of `faces` for a weight trait and slope
++// (CTFontCreateWithFontDescriptor of a family and traits, as Chrome on macOS asks it): the nearest
++// weight, then the slope asked for, then the lighter; every CSS weight and slope of each listed
++// family on macOS 27.2 (648 matches). Null for no face.
++inline const LdsCoreTextFaceWeight* LdsCoreTextNearestFace(
++    base::span<const LdsCoreTextFaceWeight> faces, float weight, bool italic) {
++  const LdsCoreTextFaceWeight* best = nullptr;
++  for (const LdsCoreTextFaceWeight& face : faces) {
++    if (!best) {
++      best = &face;
++      continue;
++    }
++    const float d = std::abs(face.weight - weight), best_d = std::abs(best->weight - weight);
++    if (d < best_d || (d == best_d && face.italic == italic && best->italic != italic)) {
++      best = &face;
++    }
++  }
++  return best;
++}
++
+ }  // namespace blink::lds
+ 
+ #endif  // THIRD_PARTY_BLINK_PUBLIC_COMMON_LDS_FONT_FALLBACK_H_
+--- a/lds/font_fallback_unittest.cc
++++ b/lds/font_fallback_unittest.cc
+@@ -2,6 +2,7 @@
+ // --lds-font-fallback and its port of Skia's Android fallback order
+ // (third_party/blink/public/common/lds_font_fallback.h), and its row in the startup check.
+ 
++#include <algorithm>
+ #include <set>
+ #include <string>
+ #include <vector>
+@@ -206,6 +207,56 @@
+   EXPECT_TRUE(has(kSerif, "Noto Serif Myanmar") && has(kSans, "Noto Sans Myanmar"));
+ }
+ 
++TEST(LdsFontFallbackTest, CoreTextWeights) {
++  // patch 0120: the face CoreText's fallback takes of a family by weight trait (macOS 27.2)
++  auto face = [](std::string_view family, int css, bool italic = false) {
++    const LdsCoreTextFaceWeight* f =
++        LdsCoreTextNearestFace(LdsCoreTextFaces(family), LdsToCTFontWeight(css), italic);
++    return f ? std::string_view(f->postscript_name) : std::string_view();
++  };
++  // Chrome 158: Hiragino Sans W3 at 400 (OS/2 class 300; fontconfig's class took W4), W2 300, W4 500,
++  // W5 600, W6 700, W0 100, W8 900 (W8 and W9 are both 0.62: the lighter)
++  EXPECT_EQ(face("Hiragino Sans", 400), "HiraginoSans-W3");
++  EXPECT_EQ(face("Hiragino Sans", 300), "HiraginoSans-W2");
++  EXPECT_EQ(face("Hiragino Sans", 500), "HiraginoSans-W4");
++  EXPECT_EQ(face("Hiragino Sans", 600), "HiraginoSans-W5");
++  EXPECT_EQ(face("Hiragino Sans", 700), "HiraginoSans-W6");
++  EXPECT_EQ(face("Hiragino Sans", 100), "HiraginoSans-W0");
++  EXPECT_EQ(face("Hiragino Sans", 900), "HiraginoSans-W8");
++  // CoreText's scale: 500 (0.23) is nearer Bold (0.4) than Regular (0)
++  EXPECT_EQ(face("Helvetica", 500), "Helvetica-Bold");
++  EXPECT_EQ(face("Helvetica", 400, true), "Helvetica-Oblique");
++  EXPECT_EQ(face("Helvetica", 400), "Helvetica");
++  // the weight before the slope: Euphemia UCAS has no bold italic
++  EXPECT_EQ(face("Euphemia UCAS", 500, true), "EuphemiaUCAS-Bold");
++  EXPECT_EQ(face("Euphemia UCAS", 400, true), "EuphemiaUCAS-Italic");
++  EXPECT_EQ(face("Mukta Mahee", 200), "MuktaMahee-ExtraLight");  // -0.8 by a float's width
++  EXPECT_EQ(face("Hiragino Kaku Gothic ProN", 400), "HiraKakuProN-W3");
++  EXPECT_EQ(face("Lucida Grande", 500), "LucidaGrande-Bold");  // class 500 is CoreText's regular
++  EXPECT_EQ(face("Kailasa", 700), "Kailasa-Bold");             // both of class 400
++  EXPECT_EQ(face("Arial", 400), "");                            // not a fallback family
++  for (const LdsCoreTextFaceWeight& f : kLdsCoreTextFaces) {   // lightest first, once each
++    const auto faces = LdsCoreTextFaces(f.family);
++    EXPECT_TRUE(std::is_sorted(faces.begin(), faces.end(), [](const auto& a, const auto& b) {
++      return a.weight < b.weight;
++    }));
++    EXPECT_GE(faces.size(), 2u);
++  }
++  EXPECT_FLOAT_EQ(LdsToCTFontWeight(400), 0.0f);
++  EXPECT_FLOAT_EQ(LdsToCTFontWeight(449), 0.0f);
++  EXPECT_FLOAT_EQ(LdsToCTFontWeight(450), 0.23f);
++  EXPECT_FLOAT_EQ(LdsToCTFontWeight(950), 0.0f);
++  // the bold trait: CoreText's weight trait of 0.3 or more, not the OS/2 class
++  EXPECT_TRUE(LdsCoreTextBold("HiraginoSans-W5", 500));
++  EXPECT_FALSE(LdsCoreTextBold("HiraginoSans-W4", 400));
++  EXPECT_TRUE(LdsCoreTextBold("Impact", 400));
++  EXPECT_FALSE(LdsCoreTextBold("BodoniSvtyTwoOSITCTT-Bold", 700));
++  EXPECT_TRUE(LdsCoreTextBold("Arial-BoldMT", 700));
++  EXPECT_FALSE(LdsCoreTextBold("Apple-Chancery", 0));
++  EXPECT_TRUE(LdsCoreTextBold("SomeSemibold", 600));
++  EXPECT_FALSE(LdsCoreTextBold("SomeMedium", 500));
++}
++
+ TEST(LdsFontFallbackTest, TheSwitchIsChecked) {
+   EXPECT_EQ(content::lds::LdsSwitchProblem("lds-font-fallback", base::Base64Encode(kChain)),
+             nullptr);
+--- a/third_party/blink/renderer/platform/fonts/linux/font_cache_linux.cc
++++ b/third_party/blink/renderer/platform/fonts/linux/font_cache_linux.cc
+@@ -70,6 +70,80 @@
+   return false;
+ }
+ 
++// Local Device Studio (patch 0120, --lds-font-platform=mac): a typeface's CoreText weight trait
++// (lds::LdsCoreTextWeightOf: by its PostScript name, else its OS/2 weight class).
++float LdsCoreTextWeight(const SkTypeface& typeface) {
++  SkString name;
++  typeface.getPostScriptName(&name);
++  uint8_t os2[2] = {};
++  const int weight_class =
++      typeface.getTableData(SkSetFourByteTag('O', 'S', '/', '2'), 4, 2, os2) == 2
++          ? os2[0] << 8 | os2[1]
++          : 400;
++  return lds::LdsCoreTextWeightOf(std::string_view(name.c_str(), name.size()), weight_class);
++}
++
++// Local Device Studio (patch 0120, feature coretext_weights, --lds-font-platform=mac): the face of
++// `family` Chrome on macOS takes for `c` after `primary` (mac/font_cache_mac.mm GetSubstituteFont,
++// GetAlternateFontPlatformData): CTFontCreateForString's, the cascade's face at the primary font's
++// weight trait and slope (the family's regular face for an entry of Apple Color Emoji's list, the
++// monochrome emoji path); where the text's weight (Blink's ToCTFontWeight), the primary's slope or
++// bold trait is not that face's, the face of the family CoreText matches to them, if it has the
++// character (lds::LdsCoreTextNearestFace). Chrome 158 on macOS 27.2 took Hiragino Sans W3 at 400,
++// W2 at 300, W4 500, W5 600, W6 700, at 100 and 900 W0 and W8 where they have the character and
++// else the cascade's W2 and W6 (after Helvetica Light and Bold); after an italic font a character
++// Menlo Italic lacks goes on down the list (☠ to Apple Symbols): a probe's 92 emojis in 9 weights
++// and italic, 1012 of 1012 faces and widths. fontconfig's OS/2 classes took W4 at 400. A face is
++// found by its PostScript name, as local() finds it; null where the cascade's face lacks the
++// character (CoreText goes on down the list). A family the list lacks, or whose face the set does
++// not have: fontconfig's face of the family, as before.
++const SimpleFontData* LdsCoreTextFallbackFace(FontCache& cache,
++                                              const FontDescription& description,
++                                              std::string_view family,
++                                              const SimpleFontData& primary,
++                                              UChar32 c,
++                                              bool regular_entry = false) {
++  auto own = [&](const SimpleFontData* data) -> const SimpleFontData* {
++    SkString name;
++    if (data) {
++      data->PlatformData().Typeface()->getFamilyName(&name);
++    }
++    return data && std::string_view(name.c_str(), name.size()) == family ? data : nullptr;
++  };
++  auto with_character = [&](const SimpleFontData* data) {
++    return data && data->GlyphForCharacter(c) ? data : nullptr;
++  };
++  auto by_family = [&]() {
++    return with_character(own(cache.GetFontData(description, AtomicString::FromUtf8(family))));
++  };
++  const base::span<const lds::LdsCoreTextFaceWeight> faces = lds::LdsCoreTextFaces(family);
++  const SkTypeface* primary_face = primary.PlatformData().Typeface();
++  if (faces.empty() || !primary_face) {
++    return by_family();
++  }
++  auto face = [&](const lds::LdsCoreTextFaceWeight& f) {
++    return own(cache.GetFontData(description, AtomicString::FromUtf8(f.postscript_name),
++                                 AlternateFontName::kLocalUniqueFace));
++  };
++  const float primary_weight = LdsCoreTextWeight(*primary_face);
++  const bool italic = primary_face->isItalic() || primary.PlatformData().SyntheticItalic();
++  const bool bold = primary_weight >= 0.3f || primary.PlatformData().SyntheticBold();
++  const lds::LdsCoreTextFaceWeight* substitute = lds::LdsCoreTextNearestFace(
++      faces, regular_entry ? 0.0f : primary_weight, !regular_entry && italic);
++  const float weight = lds::LdsToCTFontWeight(description.Weight());
++  if (weight != substitute->weight || italic != substitute->italic ||
++      bold != (substitute->weight >= 0.3f)) {
++    const lds::LdsCoreTextFaceWeight* best = lds::LdsCoreTextNearestFace(faces, weight, italic);
++    if (best != substitute) {
++      if (const SimpleFontData* data = with_character(face(*best))) {
++        return data;
++      }
++    }
++  }
++  const SimpleFontData* data = face(*substitute);
++  return data ? with_character(data) : by_family();
++}
++
+ }  // namespace
+ 
+ static AtomicString& MutableSystemFontFamily() {
+@@ -203,6 +277,14 @@
+           : primary == "System Font"                  ? base::span<const char* const>(system)
+                                                       : base::span<const char* const>(pingfang);
+       for (const char* family : families) {
++        // patch 0120: CoreText's face of a list's own family; a stand-in (second) as fontconfig's
++        if (font_data_to_substitute && family == families.front()) {
++          if (const SimpleFontData* data = LdsCoreTextFallbackFace(
++                  *this, font_description, family, *font_data_to_substitute, c)) {
++            return data;
++          }
++          continue;
++        }
+         const SimpleFontData* data =
+             GetFontData(font_description, AtomicString::FromUtf8(family));
+         if (data && own_family(data) == family && data->GlyphForCharacter(c)) {
+@@ -245,10 +327,9 @@
+       const bool fixed_pitch =
+           primary_face.getTableData(SkSetFourByteTag('p', 'o', 's', 't'), 12, 4, post) == 4 &&
+           (post[0] | post[1] | post[2] | post[3]) != 0;
+-      auto face = [&](std::string_view family) -> const SimpleFontData* {
+-        const SimpleFontData* data = GetFontData(
+-            font_description, AtomicString::FromUtf8(family));
+-        return data && own_family(data) == family && data->GlyphForCharacter(c) ? data : nullptr;
++      auto face = [&](std::string_view family) {  // patch 0120: the face CoreText takes of it
++        return LdsCoreTextFallbackFace(*this, font_description, family, *font_data_to_substitute,
++                                       c);
+       };
+       for (std::string_view entry : lds::LdsCoreTextCascade(lds::LdsCoreTextClassOf(
+                primary, fixed_pitch, os2_class))) {
+@@ -257,6 +338,27 @@
+           continue;
+         }
+         const std::string_view family = *visible;
++        // patch 0120: an emoji CoreText takes from Apple Color Emoji is, in Chrome on macOS, the
++        // monochrome face of Apple Symbols with Apple Color Emoji's own cascade list (GetSubstituteFont;
++        // macOS 27.2: that list is the sans list less Apple Color Emoji, its entries regular faces):
++        // italic ✈ was Apple Color Emoji here, Menlo Regular in Chrome 158 (Menlo Italic lacks it)
++        if (family == "Apple Color Emoji" && unicode::IsEmoji(c)) {
++          auto mono = [&](std::string_view f) {
++            return LdsCoreTextFallbackFace(*this, font_description, f, *font_data_to_substitute, c,
++                                           /*regular_entry=*/true);
++          };
++          if (const SimpleFontData* data = mono("Apple Symbols")) {
++            return data;
++          }
++          for (std::string_view mono_entry : lds::LdsCoreTextCascade(lds::LdsCoreTextClass::kSans)) {
++            const std::optional<std::string_view> mono_face = lds::LdsCoreTextFace(mono_entry, c);
++            if (mono_face && *mono_face != "Apple Color Emoji") {
++              if (const SimpleFontData* data = mono(*mono_face)) {
++                return data;
++              }
++            }
++          }
++        }
+         if (const SimpleFontData* data = face(family)) {
+           return data;
+         }
+--- a/third_party/blink/renderer/platform/fonts/skia/font_cache_skia.cc
++++ b/third_party/blink/renderer/platform/fonts/skia/font_cache_skia.cc
+@@ -427,10 +427,21 @@
+ 
+   // Local Device Studio (--lds-font-platform=mac): Chrome on macOS emboldens a face without
+   // CoreText's bold trait for a weight above 500 (mac/font_cache_mac.mm); Linux's rule, 200 above the
+-  // face's weight, emboldened Apple Chancery (OS/2 weight 0) at 400, a quarter pixel on each side
++  // face's weight, emboldened Apple Chancery (OS/2 weight 0) at 400, a quarter pixel on each side.
++  // Patch 0120: the trait is CoreText's weight trait of 0.3 or more (lds::LdsCoreTextBold), not the
++  // OS/2 class: Hiragino Sans W5 (500) and Impact (400) are bold there, Bodoni 72 Oldstyle Bold not
++  auto lds_coretext_bold = [](const SkTypeface& face) {
++    SkString name;
++    face.getPostScriptName(&name);
++    uint8_t os2[2] = {};
++    return face.getTableData(SkSetFourByteTag('O', 'S', '/', '2'), 4, 2, os2) == 2
++               ? lds::LdsCoreTextBold(std::string_view(name.c_str(), name.size()),
++                                      os2[0] << 8 | os2[1])
++               : face.isBold();
++  };
+   const bool lds_mac_bold = GetLdsFontPlatform() == LdsFontPlatform::kMac &&
+                             font_description.Weight() > FontSelectionValue(500) &&
+-                            !typeface->isBold();
++                            !lds_coretext_bold(*typeface);
+   bool synthetic_bold =
+       ((GetLdsFontPlatform() == LdsFontPlatform::kMac
+             ? lds_mac_bold

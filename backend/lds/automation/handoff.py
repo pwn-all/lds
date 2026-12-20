@@ -54,6 +54,39 @@ class Pending:
 
 
 PENDING: dict[str, Pending] = {}
+_STOPPED_STATES = frozenset({"STOPPING", "STOPPED", "CRASHED", "ERROR"})
+
+
+def _watch(c: Container) -> None:
+    """Cancel any open handoff when its profile stops or crashes, waking waiting agents and unblocking start."""
+    entry = c.extras.get("handoff_watcher")
+    if entry is not None and not entry[0].done():
+        return
+    q = c.bus.subscribe()
+
+    async def run() -> None:
+        try:
+            while True:
+                ev = await q.get()
+                if ev.get("type") != "profile.status" or ev.get("status") not in _STOPPED_STATES:
+                    continue
+                pid = str(ev.get("id") or "")
+                p = PENDING.get(pid)
+                if p is not None and p.result is None:
+                    await finish(c, p, "cancelled", "system")
+        finally:
+            c.bus.unsubscribe(q)
+
+    c.extras["handoff_watcher"] = (asyncio.create_task(run()), q)
+
+
+async def close(c: Container) -> None:
+    entry = c.extras.pop("handoff_watcher", None)
+    if entry is not None:
+        task, q = entry
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        c.bus.unsubscribe(q)
 
 
 async def finish(c: Container, p: Pending, result: Literal["done", "cancelled", "timeout"], by: str) -> None:
@@ -100,6 +133,7 @@ async def _handoff(c: Container, subject: T.Subject, args: Any, actor: str) -> d
             raise LdsError("handoff_pending", "another handoff is pending", status=409)
         now = time.time()
         p = PENDING[pid] = Pending(pid, args.message, actor, now, now + args.timeout_s)
+        _watch(c)
         await c.audit.record(
             "automation.handoff",
             actor=actor,

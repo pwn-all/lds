@@ -93,3 +93,40 @@ async def test_scheduler_limits_and_priorities(tmp_path):
     sched.submit("x", "browser", 0, launch)
     assert sched.cancel("x")
     await sched.stop()
+
+
+async def test_scheduler_deduplicates_concurrent_submits_for_same_profile(tmp_path):
+    sched = ResourceScheduler(EventBus(), tmp_path, limits={"browser": 4}, min_free_ram_mb=1, min_free_disk_mb=1,
+                              launch_timeout_s=5)
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = 0
+
+    async def launch(_pid):
+        nonlocal calls
+        calls += 1
+        started.set()
+        await release.wait()
+
+    await sched.start()
+    try:
+        # Duplicate while queued/in-flight shares the same future and runs launch once
+        f1 = sched.submit("dup", "browser", 0, launch)
+        f2 = sched.submit("dup", "browser", 0, launch)
+        assert f1 is f2
+        await asyncio.wait_for(started.wait(), 5)
+        f3 = sched.submit("dup", "browser", 0, launch)
+        assert f3 is f1
+        release.set()
+        await asyncio.gather(f1, f2, f3)
+        assert calls == 1
+        # Even after launch finishes, a held profile is not launched a second time until released
+        f4 = sched.submit("dup", "browser", 0, launch)
+        await asyncio.sleep(0.15)
+        assert calls == 1 and not f4.done()
+        sched.release("dup")
+        await asyncio.wait_for(f4, 5)
+        assert calls == 2
+        sched.release("dup")
+    finally:
+        await sched.stop()

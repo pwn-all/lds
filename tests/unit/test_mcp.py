@@ -144,6 +144,29 @@ async def test_every_wait_is_capped_and_answers_waiting(api, monkeypatch):
     handoff.PENDING.pop(p["id"])
 
 
+async def test_handoff_cancels_when_profile_stops_or_crashes(api, container, monkeypatch):
+    async def running_automation(_container, _profile):
+        return "automation"
+
+    monkeypatch.setattr(handoff, "run_mode", running_automation)
+    p = (await api.post("/profiles", json={"name": "auto-stop", "automation": {"cdp_enabled": True}})).json()
+    await container.profiles.set_status(p["id"], "RUNNING", force=True)
+
+    task = asyncio.create_task(call(api, "handoff", profile_id=p["id"], message="sign in", timeout_s=300))
+    for _ in range(50):
+        if handoff.view(p["id"]) is not None:
+            break
+        await asyncio.sleep(0.02)
+    assert handoff.view(p["id"]) is not None
+
+    await container.profiles.set_status(p["id"], "CRASHED", "browser died", force=True)
+    res = await asyncio.wait_for(task, 5)
+    out = json.loads(res["content"][0]["text"])
+    assert not res["isError"] and out == {"status": "cancelled", "by": "system"}
+    assert handoff.view(p["id"]) is None
+    await handoff.require_available(container, p["id"])  # start is no longer blocked by handoff_pending
+
+
 def test_a_screenshot_is_image_content_and_a_snapshot_plain_text():
     shot = M.tool_result("screenshot", {"target_id": "T", "mime": "image/jpeg", "data": "/9j/"})
     assert shot["content"][0] == {"type": "image", "data": "/9j/", "mimeType": "image/jpeg"}

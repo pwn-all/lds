@@ -51,6 +51,7 @@ class ResourceScheduler:
         self._queue: list[_Item] = []
         self._seq = itertools.count()
         self._held: dict[str, str] = {}  # profile_id -> kind (slot held while running)
+        self._in_flight: dict[str, asyncio.Future[None]] = {}
         self._wake = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
         self.waiting_reason: dict[str, str] = {}
@@ -70,6 +71,11 @@ class ResourceScheduler:
     def submit(
         self, profile_id: str, kind: str, priority: int, launch: Launch, ram_mb: int = 0
     ) -> asyncio.Future[None]:
+        for existing in self._queue:
+            if existing.profile_id == profile_id and not existing.future.done():
+                return existing.future
+        if (running := self._in_flight.get(profile_id)) is not None and not running.done():
+            return running
         fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
         heapq.heappush(self._queue, _Item((-priority, next(self._seq)), profile_id, kind, ram_mb, launch, fut))
         self._wake.set()
@@ -123,6 +129,8 @@ class ResourceScheduler:
             self._wake.clear()
             launched = False
             for item in sorted(self._queue):
+                if item.profile_id in self._held:
+                    continue
                 reason = self._resources_ok(item)
                 if reason:
                     if self.waiting_reason.get(item.profile_id) != reason:
@@ -133,6 +141,7 @@ class ResourceScheduler:
                 heapq.heapify(self._queue)
                 self.waiting_reason.pop(item.profile_id, None)
                 self._held[item.profile_id] = item.kind
+                self._in_flight[item.profile_id] = item.future
                 task = asyncio.create_task(self._run(item))
                 self._launches.add(task)
                 task.add_done_callback(self._launches.discard)
@@ -153,3 +162,6 @@ class ResourceScheduler:
             if not item.future.done():
                 item.future.set_exception(e)
             log.info("launch_failed", profile=item.profile_id, error=str(e))
+        finally:
+            if self._in_flight.get(item.profile_id) is item.future:
+                self._in_flight.pop(item.profile_id, None)

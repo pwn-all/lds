@@ -290,7 +290,7 @@ class ProfileManager:
         self.bus.publish("profile.deleted", id=profile_id)
 
     async def set_archived(self, profile_id: str, archived: bool, actor: str = "system") -> Profile:
-        async with self.db.session() as s:
+        async with self.lock(profile_id), self.db.session() as s:
             p = await s.get(Profile, profile_id)
             if p is None:
                 raise NotFound("profile", profile_id)
@@ -409,51 +409,62 @@ class ProfileManager:
             await s.commit()
 
     async def clone(self, profile_id: str, req: CloneRequest, actor: str = "system") -> builtins.list[Profile]:
-        src = await self.get(profile_id)
-        if req.include_user_data and src.status in ACTIVE:
-            raise Conflict("stop the profile before copying its browser data")
-        if req.include_user_data:
-            self.require_kept_data(src)
-        out = []
-        for i in range(req.count):
-            name = req.name or f"{src.name} (copy)"
-            if req.count > 1:
-                name = f"{name} {i + 1}"
-            body = ProfileCreate(
-                name=name[:128],
-                group_name=src.group_name,
-                tags=list(src.tags),
-                description=src.description,
-                notes=src.notes,
-                runtime=src.runtime,
-                isolation=src.isolation,  # type: ignore[arg-type]
-                template_id=src.template_id,
-                browser_build_id=src.browser_build_id,
-                network_id=src.network_id if req.include_network else None,
-                camera_id=src.camera_id,
-                environment=BrowserEnvironmentConfig.model_validate(src.environment).model_copy(
-                    update={"noise_seed": None}  # a copy is another profile: its own noise
-                ),
-                permissions=dict(src.permissions),
-                media=src.media,
-                automation=src.automation,  # type: ignore[arg-type]
-                storage=src.storage,
-                resource_limits=src.resource_limits,  # type: ignore[arg-type]
-                start_urls=list(src.start_urls),
-                priority=src.priority,
-            )
-            copy = await self.create(body, actor)
+        from lds.services.data_lock import profile_in_use
+
+        out: builtins.list[Profile] = []
+        lock = self.lock(profile_id) if req.include_user_data else None
+        if lock is not None:
+            await lock.acquire()
+        try:
+            src = await self.get(profile_id)
+            if req.include_user_data and src.status in ACTIVE:
+                raise Conflict("stop the profile before copying its browser data")
             if req.include_user_data:
-                dst = self.paths(copy.id).user_data
-                await asyncio.to_thread(
-                    shutil.copytree,
-                    self.paths(src.id).user_data,
-                    dst,
-                    dirs_exist_ok=True,
-                    symlinks=True,
-                    ignore=shutil.ignore_patterns("Singleton*", "DevToolsActivePort", "lds.lock"),
+                self.require_kept_data(src)
+                if profile_in_use(self.paths(profile_id).lock):
+                    raise Conflict("profile data is in use by a running browser")
+            for i in range(req.count):
+                name = req.name or f"{src.name} (copy)"
+                if req.count > 1:
+                    name = f"{name} {i + 1}"
+                body = ProfileCreate(
+                    name=name[:128],
+                    group_name=src.group_name,
+                    tags=list(src.tags),
+                    description=src.description,
+                    notes=src.notes,
+                    runtime=src.runtime,
+                    isolation=src.isolation,  # type: ignore[arg-type]
+                    template_id=src.template_id,
+                    browser_build_id=src.browser_build_id,
+                    network_id=src.network_id if req.include_network else None,
+                    camera_id=src.camera_id,
+                    environment=BrowserEnvironmentConfig.model_validate(src.environment).model_copy(
+                        update={"noise_seed": None}  # a copy is another profile: its own noise
+                    ),
+                    permissions=dict(src.permissions),
+                    media=src.media,
+                    automation=src.automation,  # type: ignore[arg-type]
+                    storage=src.storage,
+                    resource_limits=src.resource_limits,  # type: ignore[arg-type]
+                    start_urls=list(src.start_urls),
+                    priority=src.priority,
                 )
-            out.append(copy)
+                copy = await self.create(body, actor)
+                if req.include_user_data:
+                    dst = self.paths(copy.id).user_data
+                    await asyncio.to_thread(
+                        shutil.copytree,
+                        self.paths(src.id).user_data,
+                        dst,
+                        dirs_exist_ok=True,
+                        symlinks=True,
+                        ignore=shutil.ignore_patterns("Singleton*", "DevToolsActivePort", "lds.lock"),
+                    )
+                out.append(copy)
+        finally:
+            if lock is not None:
+                lock.release()
         await self.audit.record(
             "profile.clone",
             actor=actor,

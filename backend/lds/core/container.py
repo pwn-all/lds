@@ -101,8 +101,10 @@ class Container:
                 with contextlib.suppress(Exception):
                     await sub.stop_service()
                 log.info("subsystem_stopped", subsystem=name)
+        from lds.automation import handoff
         from lds.services import shares, sync
 
+        await handoff.close(self)
         await shares.close(self)
         await sync.close(self)
         await self.browsers.shutdown()

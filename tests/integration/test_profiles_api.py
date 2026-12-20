@@ -298,7 +298,7 @@ async def test_profiles_with_the_hosts_identity_show_the_linux_desktop_fonts_whe
         async def sys_fams():
             return set(system)
 
-        async def lib_fams():
+        async def lib_fams(_platform=None):
             return set(available)
 
         monkeypatch.setattr(font_presets, "installed_families", sys_fams)
@@ -327,7 +327,11 @@ async def test_profiles_with_the_hosts_identity_show_the_linux_desktop_fonts_whe
     # another OS's identity: its OS's preset, this host's fonts only as hidden fallbacks, never under their own names
     win = await fontconfig({"name": "win", "template_id": "desktop-windows"})
     hidden = '</string></test><edit name="family" mode="assign" binding="same"><string>LDS Hidden Family</string>'
-    assert win and "<string>Arial</string>" in win and f"<string>DejaVu Sans{hidden}" in win, win
+    assert win and "<string>Arial</string>" in win and f"<string>Liberation Sans{hidden}" in win, win
+    assert all(
+        f'<patelt name="family"><string>{f}</string></patelt>' not in win or f"<string>{f}{hidden}" in win
+        for f in host
+    ), win
     ua = {"name": "ua", "environment": {"user_agent": "Mozilla/5.0 (X11; Linux x86_64) Chrome/{major}.0.0.0"}}
     assert await fontconfig(ua) is None
     own = await fontconfig({"name": "own", "environment": {"fonts": {"families": ["DejaVu Serif"]}}})
@@ -360,7 +364,7 @@ def test_the_doctor_check_names_the_missing_linux_desktop_fonts():
 
 async def test_font_presets_and_this_machines_families(api, container):
     from lds.runtime.browser.android_fonts import RELEASES
-    from lds.services.font_presets import SIMILAR, android_font_set
+    from lds.services.font_presets import android_font_set, similar_substitutions
 
     body = (await api.get("/profiles/font-presets")).json()
     # Android's set where this host has its fonts.xml's files (Roboto, Noto: a Linux host; Windows has none)
@@ -372,17 +376,37 @@ async def test_font_presets_and_this_machines_families(api, container):
     if shutil.which("fc-list"):  # the system fonts fontconfig lists (the editor marks the rest missing)
         assert body["available"]
     # the editor's preview of automatic substitutions: the launch's own rule (font_presets.similar_substitutions)
-    # a sans family this host lacks (a Mac has Helvetica Neue itself)
-    absent = next(f for f in ("Helvetica Neue", "Roboto", "LDS Absent Sans") if f not in body["available"])
-    families = [absent, body["available"][0] if body["available"] else "DejaVu Sans"]
+    present = body["available"][0] if body["available"] else "DejaVu Sans"
+    families = ["Menlo", "Arial", "Helvetica Neue", present]
     r = await api.post("/profiles/font-substitutions", json={"families": families})
     assert r.status_code == 200, r.text
     subs = r.json()["substitutions"]
-    assert families[1] not in subs  # installed: drawn as itself
-    if set(SIMILAR["sans"]) & set(body["available"]):  # an open sans design here (Windows' own families are none)
-        assert subs[absent]["family"] in body["available"] and subs[absent]["how"]
+    assert present not in subs  # installed: drawn as itself
+    expected = {
+        f: {"family": target, "how": how}
+        for f, (target, how) in similar_substitutions(families, set(body["available"])).items()
+    }
+    assert subs == expected
+    if "DejaVu Sans Mono" in body["available"] and "Menlo" not in body["available"]:
+        assert subs["Menlo"] == {"family": "DejaVu Sans Mono", "how": "mono"}
     bad = await api.post("/profiles/font-substitutions", json={"families": "Arial"})
     assert bad.status_code == 422 and bad.json()["code"] == "invalid_families"
+
+
+async def test_clone_with_user_data_refuses_in_use_lock(api, container):
+    import os
+
+    from lds.core.paths import try_lock
+
+    p = (await api.post("/profiles", json={"name": "locked-clone"})).json()
+    lock_path = container.profiles.paths(p["id"]).lock
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        assert try_lock(fd)
+        r = await api.post(f"/profiles/{p['id']}/clone", json={"include_user_data": True})
+        assert r.status_code == 409 and "in use" in r.json()["message"]
+    finally:
+        os.close(fd)
 
 
 async def test_the_migration_gives_the_brand_lists_lds_wrote_to_the_build(api, container):

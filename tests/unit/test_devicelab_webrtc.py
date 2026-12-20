@@ -117,3 +117,12 @@ def test_rtcpeerconnection_on_the_relay_is_the_devices_api():
     off = engines._row("capabilities.apis.webrtc", "browser", True, None, False, "", features=frozenset({"webrtc"}))
     assert (off.result, off.accuracy) == ("UNSUPPORTED", None) and "UDP relay" in off.reason
     assert engines._row("capabilities.apis.webrtc", "browser", True, None, False, "").reason == engines.NO_WEBRTC
+
+
+def test_candidates_must_match_the_captured_types_except_for_requested_stun():
+    route = SimpleNamespace(udp_path=tls.UDP_RELAY, udp_none="proxy")
+    planned = _row(_plan())
+    extra = SRFLX.replace("typ srflx", "typ relay")
+    for candidate in (SRFLX, extra):
+        assert webrtc.report_row(planned, route, [HOST, candidate], "", None).result == "MISMATCH"
+    assert webrtc.report_row(planned, route, [HOST, SRFLX], "stun.example:3478", "198.51.100.7").result == "APPLIED"

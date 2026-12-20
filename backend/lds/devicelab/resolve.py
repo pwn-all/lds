@@ -9,13 +9,12 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
-import math
 import re
 import socket
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, TypeGuard
 
 from pydantic import JsonValue, ValidationError
 
@@ -1051,7 +1050,7 @@ def _cameras(value: Any, default: Any = None) -> list[dict[str, Any]]:
 def _portrait(cam: dict[str, Any], unknown: bool = False) -> bool:
     """The screen was upright when the camera's sizes were read (camera_default's or the camera's own orientation;
     `unknown` where the capture has neither)."""
-    first = cam.get("default") if isinstance(cam.get("default"), dict) else {}
+    first = cam["default"] if isinstance(cam.get("default"), dict) else {}
     so = cam.get("screen_orientation") or first.get("screen_orientation")
     return str(so.get("type") or "").startswith("portrait") if isinstance(so, dict) else unknown
 
@@ -1068,7 +1067,7 @@ def _frames_turned(main: dict[str, Any]) -> bool:
             and s.get("width") != s.get("height")
             and all(_number(x) for x in (s.get("width"), s.get("height"), m.get("video_width"), m.get("video_height")))
         ):
-            return (s["width"] > s["height"]) != (m["video_width"] > m["video_height"])
+            return bool((s["width"] > s["height"]) != (m["video_width"] > m["video_height"]))
     return False
 
 
@@ -1207,8 +1206,8 @@ WEBKIT_CONTROLS = ("zoom", "focusDistance", "whiteBalanceMode", "torch", *PHOTO_
 WEBKIT_OPENS = ("whiteBalanceMode", "zoom", "torch")
 
 
-def _number(x: Any) -> bool:
-    return isinstance(x, int | float) and not isinstance(x, bool) and math.isfinite(x)
+def _number(x: Any) -> TypeGuard[int | float]:
+    return isinstance(x, int | float) and not isinstance(x, bool) and abs(x) <= 1e100
 
 
 def _photo_range(r: Any) -> dict[str, Any] | None:
@@ -1234,15 +1233,15 @@ def photo_state(cam: Any) -> dict[str, Any] | None:
         return None
     photo = cam.get("photo")
     pc = photo.get("capabilities") if isinstance(photo, dict) else None
-    caps = cam.get("capabilities") if isinstance(cam.get("capabilities"), dict) else {}
-    s = cam.get("settings") if isinstance(cam.get("settings"), dict) else {}
+    caps = cam["capabilities"] if isinstance(cam.get("capabilities"), dict) else {}
+    s = cam["settings"] if isinstance(cam.get("settings"), dict) else {}
     out_caps: dict[str, Any] = {}
     out_settings: dict[str, Any] = {}
     for k in PHOTO_MODES:
         modes = caps.get(k)
         if isinstance(modes, list) and 0 < len(modes) <= 4 and all(m in METERING for m in modes):
             out_caps[k] = modes
-            if s.get(k) in METERING:
+            if k in s and s[k] in METERING:
                 out_settings[k] = s[k]
     for k in PHOTO_RANGES:
         if (r := _photo_range(caps.get(k))) is not None:
@@ -1299,7 +1298,7 @@ def camera_photos(value: Any, default: Any = None) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
     for cam in _cameras(value, default):
         label = cam.get("label")
-        state = photo_state(cam.get("default") if cam.get("default") is not None else cam)
+        state = photo_state(cam["default"] if isinstance(cam.get("default"), dict) else cam)
         if isinstance(label, str) and label and state is not None:
             out[label] = state
     return out
@@ -1311,7 +1310,7 @@ def camera_controls(value: Any, default: Any = None) -> dict[str, dict[str, Any]
     (a Mac's lists none: it gets none), and the settings a track opens with that the capabilities allow."""
     out: dict[str, dict[str, Any]] = {}
     for cam in _cameras(value, default):
-        label, raw = cam.get("label"), cam.get("default") if cam.get("default") is not None else cam
+        label, raw = cam.get("label"), cam["default"] if isinstance(cam.get("default"), dict) else cam
         caps_in = raw.get("capabilities") if isinstance(raw.get("capabilities"), dict) else {}
         if not isinstance(label, str) or not label or not caps_in:
             continue
@@ -1572,7 +1571,8 @@ def _no_trust_anchor_ids(doc: DeviceSnapshotDoc) -> str:
     are Chrome's), the WebGL vendor Brave farbles to "Brave" or the device's user-declared description."""
     ua = doc.value("platform", "ua_data")
     listed = ua.get("brands") if isinstance(ua, dict) else None
-    if named := {b.get("brand") for b in listed or [] if isinstance(b, dict)} & emulation.NO_TRUST_ANCHOR_IDS:
+    brands = {name for b in listed or [] if isinstance(b, dict) and isinstance(name := b.get("brand"), str)}
+    if named := brands & emulation.NO_TRUST_ANCHOR_IDS:
         return f"the device's brand list names {min(named)}"
     if (family := _family(doc)) in ("brave", "samsung"):
         return f"the device's browser family is {family}"
@@ -2265,7 +2265,7 @@ class _Builder:
         major = build.get("major")
         if "ch_full_version" not in self.host.features or not major:
             return f"the full version is this build's ({build.get('version') or '?'}, no patch feature ch_full_version)"
-        lists = high.get("fullVersionList") if isinstance(high.get("fullVersionList"), list) else []
+        lists = high["fullVersionList"] if isinstance(high.get("fullVersionList"), list) else []
         names = ("Google Chrome", "Chromium")
         own = [b.get("version") for b in lists if isinstance(b, dict) and b.get("brand") in names]
         full = next((v for v in [*own, high.get("uaFullVersion")] if isinstance(v, str) and v), None)
@@ -2317,7 +2317,7 @@ class _Builder:
         if arm and "arm64_frames" in self.host.features:
             # a Mac's renderer holds more of the stack than this host's before a page runs; another device's is
             # not measured (taken as this host's)
-            base, osn = emulation.V8_STACK_BASE, os_name(arch_doc)
+            base, osn = emulation.V8_STACK_BASE, os_name(arch_doc) if arch_doc else None
             held = base[osn] - base.get(self.host.host_os, base[osn]) if osn in base else 0
             kb = V8_STACK_KB - round(held / 1024)
             self.env["js_stack_kb"], self.env["js_arm64_frames"] = kb, True
@@ -2666,7 +2666,7 @@ class _Builder:
                 alternative=BUILD_ALT,
             )
         elif ch_platform:
-            ch = {  # no brands: the build sends its own, with the GREASE entry and order of its major
+            ch: dict[str, Any] = {  # no brands: the build sends its own, with the GREASE entry and order of its major
                 "platform": ch_platform,
                 "platform_version": str(self.val("platform", "os_version") or ""),
                 "architecture": str(self.val("platform", "architecture") or ""),
@@ -3146,15 +3146,18 @@ class _Builder:
         # only Google's network voices on a Mac or Windows PC, which have their own: Chrome listed the OS's later and
         # the capture page took the list too early, so it is taken as not captured
         if voices and chrome_ranges.target_os(env) in ("macos", "windows") and all(x["local"] is False for x in voices):
-            voices, missing = None, VOICES_TRUNCATED.format(n=len(voices))
+            missing = VOICES_TRUNCATED.format(n=len(voices))
+            voices = None
         if voices is not None:
             first = next((x for x in v("speech_voices") if isinstance(x, dict) and x.get("default")), None)
             why = VOICES_REASON
             if voices and first is not None and first.get("name") != voices[0]["name"]:
                 why += "; the device's default is not its first voice (Chrome makes the first the default)"
-            if (b := self.cfg.browser).locale and b.locale != self.val("browser", "locale"):
-                voices = exit_locale.system_voices(voices, b.locale, b.languages, chrome_ranges.target_os(env))
-                why += f"; named and ordered as on that system in the profile's language {b.locale}"
+            if (browser := self.cfg.browser).locale and browser.locale != self.val("browser", "locale"):
+                voices = exit_locale.system_voices(
+                    voices, browser.locale, browser.languages, chrome_ranges.target_os(env)
+                )
+                why += f"; named and ordered as on that system in the profile's language {browser.locale}"
             self.setenv("browser", "capabilities.speech_voices", "speech_voices", v("speech_voices"), voices, why)
         elif (cv := emulation.speech_voices(env)) is not None:
             why = f"{VOICES_REASON}; {missing}: " + VOICES_CLASS.get(chrome_ranges.target_os(env) or "", "")
@@ -3715,10 +3718,12 @@ class _Builder:
         """The unmasked renderer the GPU identity reports. The caps are made before _gpu_identity sets it, so before
         then: device's is the snapshot's, masked's on a Mac profile the Apple bucket's (gpu.bucket_for)."""
         if "webgl_identity" in self.env:
-            return self.env["webgl_identity"].get("unmasked_renderer")
+            renderer = self.env["webgl_identity"].get("unmasked_renderer")
+            return renderer if isinstance(renderer, str) else None
         mode = self.identity()
         if mode == "device":
-            return self.val("gpu", "webgl.unmasked_renderer")
+            renderer = self.val("gpu", "webgl.unmasked_renderer")
+            return renderer if isinstance(renderer, str) else None
         if mode == "masked" and self.val("platform", "os_family") in OS_BUCKETS:
             bucket, _, _ = self._masked_bucket()
             return bucket["strings"][1] if bucket else None
@@ -4111,7 +4116,9 @@ class _Builder:
             p, hv, bv = f"gpu.webgl.limits.{name}", host.get(name), own.get(name)
             lowered = isinstance(device, int) and isinstance(bv, int) and bv < device
             target = bv if lowered else device
-            note = f"; the {bucket['label']} bucket's under masked (the device's {device})" if lowered else ""
+            note = (
+                f"; the {bucket['label']} bucket's under masked (the device's {device})" if lowered and bucket else ""
+            )
             mins = None if name in EXT_PARAM_LIMITS else WEBGL_LIMITS.get(name)  # a range: extension_parameters
             floor = None if mins is None else mins[1] if webgl2 or mins[0] is None else mins[0]
             low = name == "MIN_PROGRAM_TEXEL_OFFSET"  # negative: lowered towards -8
@@ -4441,9 +4448,9 @@ class _Builder:
 
             # math on where more of the device's functions fall within the report's factor 8 than without; a tie (no
             # function SwiftShader's table knows) by the device's sin, cos and acos, a GPU's or SwiftShader's own
-            on, off = fits(drawn(True)[2]), fits(drawn(False)[2])
+            math_on, math_off = fits(drawn(True)[2]), fits(drawn(False)[2])
             gpu_like = all(errs.get(k, MATH_GPU) <= MATH_GPU for k in ("sin", "cos", "acos"))
-            gpu_class = on > off or (on == off and gpu_like)
+            gpu_class = math_on > math_off or (math_on == math_off and gpu_like)
             precise, coarse_tan, shown = drawn(gpu_class)
             render |= {"math": gpu_class, "math_precise": precise, "tan_rcp": coarse_tan}
             # the honest row (§10.5): what SwiftShader shows further from the device's than a factor 8 is not asked
@@ -4589,13 +4596,14 @@ class _Builder:
         """A WebKit session's engine-wide rows a page cannot read directly (INFO in the report): canvas and text without
         this host's traits (patch 0038; the canvas rows compare its effect) and the prefix's ICU (Intl's data)."""
         from lds.devicelab import engines
+        from lds.runtime import webkit
 
         if self.host.host_os == "macos":  # the Cocoa port: Apple's own rasterisers and ICU, as Safari's
             self.row("browser", engines.RASTER, None, {"skia": "portable", "text": "apple"}, "INFO",
                      reason=engines.COCOA_RASTER)  # fmt: skip
-            self.rows[-1][0].mechanism = engines.OWN
+            self.rows[-1][0].mechanism = OWN
             self.row("browser", engines.INTL, None, {"icu": "apple"}, "INFO", reason=engines.COCOA_ICU)
-            self.rows[-1][0].mechanism = engines.OWN
+            self.rows[-1][0].mechanism = OWN
             return
         if "portable_raster" in features:
             self.row("browser", engines.RASTER, None, {"skia": "portable", "text": "apple"}, key="raster",
@@ -4607,7 +4615,7 @@ class _Builder:
                      alternative=ON_DEVICE)  # fmt: skip
             self.rows[-1][0].mechanism = UNSUPPORTED
         if "apple_icu" in features:
-            tz = engines.webkit.icu_tz_version(engines.webkit.prefix()) or "unknown"  # this host's sessions' prefix
+            tz = webkit.icu_tz_version(webkit.prefix()) or "unknown"  # this host's sessions' prefix
             why = engines.ICU_REASON.format(tz=tz)
             self.row("browser", engines.INTL, None, {"icu": "apple"}, key="intl", reason=why)
             self.rows[-1][0].mechanism, self.rows[-1][0].accuracy = engines.ICU, "class"
@@ -5465,15 +5473,11 @@ class _Builder:
                     self.rows[-1][0].mechanism = UNSUPPORTED
 
 
-def _number(v: Any) -> bool:
-    return isinstance(v, int | float) and not isinstance(v, bool)
-
-
 def _json(v: Any) -> JsonValue:
     return sorted(v) if isinstance(v, set) else v
 
 
-def _typed(doc: DeviceSnapshotDoc) -> DeviceSnapshotDoc:
+def typed_snapshot(doc: DeviceSnapshotDoc) -> DeviceSnapshotDoc:
     """A value of the wrong JSON type (the snapshot's validation reports it) counts as not captured here; an entry the
     capture has no value for stays, with its status and note (why it is missing: no such API, a permission)."""
     keep = [o for o in doc.observations
@@ -5500,7 +5504,7 @@ def resolve(
     """`noised`: snapshot id -> its browser noise (Registry.browser_noise: with the device's other captures); without
     it, what each snapshot itself shows (lds.devicelab.noise.browser_noise)."""
     issues = Issues()
-    snapshots_by_id = {k: _typed(d) for k, d in snapshots_by_id.items()}
+    snapshots_by_id = {k: typed_snapshot(d) for k, d in snapshots_by_id.items()}
     chosen = {str(k): v for k, v in profile.configuration_settings.sources.items()}
     sources = {c: chosen.get(c, profile.source_snapshot_id) for c in CATEGORIES}
     docs: dict[str, DeviceSnapshotDoc] = {}

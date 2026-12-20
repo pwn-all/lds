@@ -2198,3 +2198,11 @@ def test_missing_webkit_reading_does_not_embed_the_snapshot():
 def test_webkit_gtk_only_applies_integer_scales():
     assert engines.applies("display.device_pixel_ratio", "device_scale_factor", 2.0) == "NATIVE"
     assert engines.applies("display.device_pixel_ratio", "device_scale_factor", 1.5) is None
+
+
+def test_engine_inputs_exclude_the_same_invalid_values_as_the_plan():
+    doc = safari_doc(**{"capabilities.apis": "bad", "audio.sample_rate": "48000"})
+    selected = engines.selected_docs({"s": doc}, {"capabilities": "s", "audio": "s"})
+    assert selected["audio"].value("audio", "sample_rate") is None
+    assert engines.webrtc_run(selected, None) == {}
+    assert doc.value("audio", "sample_rate") == "48000"

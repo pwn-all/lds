@@ -206,7 +206,9 @@ def report_row(planned: ExpectedRow, route: Any, lines: list[str] | str, stun: s
     if not answers and srflx:
         problems.append(f"server-reflexive {srflx} on a network that carries no UDP")
     want, note = plan_shape(planned.source)
-    if any(want.get(k) != seen[k] for k in ("host", "protocols", "raddr_hidden")):
+    # The capture has no ICE servers. Only the optional STUN probe can add a server-reflexive candidate.
+    types = [t for t in seen["types"] if not (stun and t == "srflx")]
+    if types != want.get("types") or any(want.get(k) != seen[k] for k in ("host", "protocols", "raddr_hidden")):
         problems.append(f"the device's ICE shape is {json.dumps(want)}")
     checked = (
         f"STUN {stun}: exit {expected}" if stun else "no STUN server set (Settings → Diagnostics): exit not checked"

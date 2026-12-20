@@ -64,6 +64,7 @@ from lds.devicelab.resolve import (
     camera_controls,
     camera_modes,
     merge_limits,
+    typed_snapshot,
 )
 from lds.devicelab.schemas import CATEGORIES, CONTROL_SET, Adapter, DeviceSnapshotDoc, ExpectedRow, ReportRow
 from lds.diagnostics.browser import MAX_BODY, SERVICE_WORKER, capture_page
@@ -991,7 +992,8 @@ def not_applied(key: str, parameter: str = "") -> str:
 
 def selected_docs(snapshots: dict[str, DeviceSnapshotDoc], sources: dict[str, str]) -> dict[str, DeviceSnapshotDoc]:
     """Use the plan's category sources, excluding any separate calibration target."""
-    return {category: snapshots[sid] for category, sid in sources.items()}
+    selected = {sid: typed_snapshot(snapshots[sid]) for sid in set(sources.values())}
+    return {category: selected[sid] for category, sid in sources.items()}
 
 
 def _source(docs: dict[str, DeviceSnapshotDoc]) -> DeviceSnapshotDoc | None:

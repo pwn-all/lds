@@ -766,22 +766,21 @@ LDS-Features: screen_avail screen_label mobile_window fullscreen_viewport popup_
  gfx::Rect LdsMobileWindowRect() {
    static const gfx::Rect rect = [] {
      const base::CommandLine* cl = base::CommandLine::InitializedForCurrentProcess()
-@@ -2255,7 +2274,15 @@
+@@ -2255,6 +2274,14 @@
      }
  
      if (DeviceEmulator() && widget_base_ && !widget_base_->WillBeDestroyed()) {
-+      // Local Device Studio (patch 0041): the emulator takes the browser's screen as
-+      // its original before it applies, so the widget never saw the original change: a child
-+      // frame in another process kept the screen it had when a phone turned (they get the
-+      // original), and window.screen sent no change event. Both as without emulation.
-+      const display::ScreenInfos lds_previous = GetOriginalScreenInfos();
-       DeviceEmulator()->UpdateVisualProperties(visual_properties);
-+      if (lds_previous != GetOriginalScreenInfos()) {
-+        DidUpdateSurfaceAndScreen(lds_previous);
++      // Local Device Studio (patch 0041): Blink now compares effective
++      // screens for change events and remote frames. Check the original scale
++      // here, before the emulator replaces its copy of the browser's screen.
++      if (size_ == new_size &&
++          GetOriginalScreenInfos().current().device_scale_factor !=
++              visual_properties.screen_infos.current().device_scale_factor) {
++        View()->CancelPagePopup();
 +      }
+       DeviceEmulator()->UpdateVisualProperties(visual_properties);
        return;
      }
- 
 @@ -3897,6 +3924,15 @@
    widget_base_->UpdateVisualProperties(visual_properties);
    if (std::optional<DeviceEmulationParams> lds = LdsMobileEmulation(this)) {

@@ -451,6 +451,14 @@ def test_profile_hooks_run_in_the_expected_order_on_the_patched_sources(tmp_path
     assert text.index("if (evicted)") < text.index("LdsSoftKeyboardFocusChanged(") < text.index(
         "saved_text_input_state_for_suppression_.reset()"
     )
+    widget = "third_party/blink/renderer/core/frame/web_frame_widget_impl.cc"
+    sizing = method(widget, "WebFrameWidgetImpl::ApplyVisualPropertiesSizing")
+    assert sizing.index("GetOriginalScreenInfos().current().device_scale_factor") < sizing.index(
+        "DeviceEmulator()->UpdateVisualProperties("
+    )
+    assert "DidUpdateSurfaceAndScreen(" not in sizing  # Blink already forwards the new effective screen
+    update = method(widget, "WebFrameWidgetImpl::DidUpdateSurfaceAndScreen")
+    assert "remote_frame->DidChangeScreenInfos(effective_screen_infos)" in update
     shutdown = method("third_party/blink/renderer/core/workers/worker_thread.cc",
                       "WorkerThread::PrepareForShutdownOnWorkerThread")
     assert shutdown.index("UnthrottleCurrentThread()") < shutdown.index("is_shutdown_deferred_")

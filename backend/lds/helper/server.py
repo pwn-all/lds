@@ -682,6 +682,9 @@ class _Handler(socketserver.BaseRequestHandler):
 
 class _Server(socketserver.ThreadingUnixStreamServer):
     daemon_threads = True
+    # Each proxied connection of a runtime is a request; a client connects with a timeout, which on a unix socket
+    # fails at once (EAGAIN) when the backlog is full: socketserver's 5 dropped calls of concurrent page loads.
+    request_queue_size = socket.SOMAXCONN
     helper: Helper
 
 

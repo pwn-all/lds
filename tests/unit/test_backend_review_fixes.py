@@ -570,3 +570,27 @@ async def test_the_camera_check_starts_chromium_without_resolving_a_name(tmp_pat
     assert "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1" in spec.args
     assert "--disable-background-networking" in spec.args and "--disable-component-update" in spec.args
     assert f"--use-file-for-fake-video-capture={cam.device_path}" in spec.args
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="lds-helper and its network namespaces are Linux's")
+def test_the_helper_queues_many_concurrent_connections(tmp_path):
+    """Every proxied connection of an OS-isolated runtime is a helper call, made with a timeout: on a unix socket such
+    a connect fails at once (EAGAIN) when the listen backlog is full instead of waiting for the accept."""
+    import os
+    import socket
+
+    from lds.helper.server import HelperConfig, serve
+
+    server = serve(HelperConfig(socket=tmp_path / "h.sock", allowed_uids={os.getuid()}, state_dir=tmp_path / "state"))
+    clients: list[socket.socket] = []
+    try:
+        for _ in range(64):  # nothing accepts yet: each waits in the backlog, as during a burst
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            clients.append(s)
+            s.settimeout(1)
+            s.connect(str(tmp_path / "h.sock"))
+        assert len(clients) == 64
+    finally:
+        for s in clients:
+            s.close()
+        server.server_close()

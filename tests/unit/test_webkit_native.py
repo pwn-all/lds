@@ -812,6 +812,14 @@ def test_ice_addresses_keep_socket_and_tls_names_separate():
     assert "String transport;" in query
 
 
+def test_safe_area_keeps_empty_fields_for_validation():
+    device = {"safe_area": {"auto": [0, 0, 0, 0], "cover": [10, 0, 12, 0]}}
+    assert webkit.device_env(device)["LDS_SAFE_AREA_INSETS"] == "auto:0,0,0,0;cover:10,0,12,0"
+    code = "\n".join(ADDED["0015-lds-mobile-viewport.patch"])
+    assert "group.substring(colon + 1).splitAllowingEmptyEntries(',')" in code
+    assert "StringView::fromLatin1(value).splitAllowingEmptyEntries(';')" in code
+
+
 def test_rice_bases_match_both_address_families():
     code = "\n".join(ADDED["0082-lds-webrtc-tcp.patch"])
     assert "if (riceAddresses.isEmpty())\n        return FALSE;" in code

@@ -265,3 +265,22 @@ def test_requestanimationframe_runs_at_the_devices_rate(url):
     assert abs(rate(IPHONE_ENV) - (60 if webkit.MAC else 62.5)) <= engines.FPS_TOLERANCE
     for fps in (59, 45):
         assert abs(rate({**IPHONE_ENV, "max_fps": fps}) - fps) <= engines.FPS_TOLERANCE, fps
+
+
+@needs_webkit
+def test_landscape_angle_in_window_and_frame(url):
+    device = {**IPHONE, "orientation": {"type": "landscape-primary", "angle": 270}}
+    script = """
+      const child = document.body.appendChild(document.createElement('iframe')).contentWindow;
+      const read = w => [w.screen.orientation.type, w.screen.orientation.angle, w.orientation];
+      return JSON.stringify([read(window), read(child)]);
+    """
+    env = {**IPHONE_ENV, "screen": {"width": 844, "height": 390}}
+    out = webkit.run(env, url + "/", action="call_async", script=script, device=device)
+    assert json.loads(out["result"]) == [["landscape-primary", 270, -90]] * 2
+
+
+@needs_webkit
+def test_missing_screen_coordinate_keeps_the_monitor_area(url, monkeypatch):
+    monkeypatch.setenv("LDS_SCREEN_AVAIL", "0,,1,1200,800")
+    assert surface(url, MAC_ENV)["avail"] == [0, 0, 1440, 900]

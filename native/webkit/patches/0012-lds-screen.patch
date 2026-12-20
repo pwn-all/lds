@@ -26,20 +26,20 @@ Subject: [PATCH] LDS: screen
  #include "DocumentPage.h"
  
  namespace WebCore {
-@@ -177,21 +178,64 @@
+@@ -177,8 +178,51 @@
      return { };
  }
  
-+static std::optional<std::pair<ScreenOrientationType, bool>> ldsScreenOrientation()
++static std::optional<std::pair<ScreenOrientationType, uint16_t>> ldsScreenOrientation()
 +{
 +    // LDS device-lab: LDS_SCREEN_ORIENTATION ("<type>" or "<type>,<angle>": portrait-primary, portrait-secondary,
 +    // landscape-primary or landscape-secondary, and 0, 90, 180 or 270; otherwise stock): the captured device's
-+    // orientation, and its natural one, portrait for a phone held upright (angle 0 or 180 in a portrait type).
-+    static const std::optional<std::pair<WebCore::ScreenOrientationType, bool>> lds = []() -> std::optional<std::pair<WebCore::ScreenOrientationType, bool>> {
++    // orientation and angle. The type alone does not determine the angle.
++    static const std::optional<std::pair<WebCore::ScreenOrientationType, uint16_t>> lds = []() -> std::optional<std::pair<WebCore::ScreenOrientationType, uint16_t>> {
 +        const char* value = getenv("LDS_SCREEN_ORIENTATION");
 +        if (!value)
 +            return std::nullopt;
-+        auto parts = StringView::fromLatin1(value).split(',');
++        auto parts = StringView::fromLatin1(value).splitAllowingEmptyEntries(',');
 +        Vector<StringView> items;
 +        for (auto part : parts)
 +            items.append(part);
@@ -59,41 +59,34 @@ Subject: [PATCH] LDS: screen
 +        auto angle = items.size() == 2 ? parseInteger<int>(items[1]) : std::optional<int> { 0 };
 +        if (!angle || (*angle != 0 && *angle != 90 && *angle != 180 && *angle != 270))
 +            return std::nullopt;
-+        bool upright = *angle == 0 || *angle == 180;
-+        return std::pair { *type, WebCore::isPortrait(*type) == upright };
++        return std::pair { *type, static_cast<uint16_t>(*angle) };
 +    }();
 +    return lds;
 +}
 +
-+// The device's natural orientation (LDS_SCREEN_ORIENTATION), else this platform's.
-+static ScreenOrientationType ldsNaturalScreenOrientationType()
++std::optional<int> ScreenOrientation::ldsWindowOrientation()
 +{
 +    if (auto lds = ldsScreenOrientation())
-+        return lds->second ? ScreenOrientationType::PortraitPrimary : ScreenOrientationType::LandscapePrimary;
-+    return naturalScreenOrientationType();
++        return lds->second == 270 ? -90 : lds->second;
++    return std::nullopt;
 +}
 +
  auto ScreenOrientation::type() const -> Type
  {
++    if (auto lds = ldsScreenOrientation())
++        return lds->first;
      RefPtr manager = this->manager();
      if (!manager)
--        return naturalScreenOrientationType();
-+        return ldsNaturalScreenOrientationType();
-     return manager->currentOrientation();
- }
+         return naturalScreenOrientationType();
+@@ -187,6 +231,8 @@
  
  uint16_t ScreenOrientation::angle() const
  {
++    if (auto lds = ldsScreenOrientation())
++        return lds->second;
      RefPtr manager = this->manager();
--    auto orientation = manager ? manager->currentOrientation() : naturalScreenOrientationType();
-+    auto orientation = manager ? manager->currentOrientation() : ldsNaturalScreenOrientationType();
+     auto orientation = manager ? manager->currentOrientation() : naturalScreenOrientationType();
  
-     // https://w3c.github.io/screen-orientation/#dfn-screen-orientation-values-table
--    if (isPortrait(naturalScreenOrientationType())) {
-+    if (isPortrait(ldsNaturalScreenOrientationType())) {
-         switch (orientation) {
-         case Type::PortraitPrimary:
-             return 0;
 --- a/Source/WebCore/platform/gtk/PlatformScreenGtk.cpp
 +++ b/Source/WebCore/platform/gtk/PlatformScreenGtk.cpp
 @@ -124,7 +124,12 @@
@@ -134,7 +127,7 @@ Subject: [PATCH] LDS: screen
 +        const char* value = getenv("LDS_SCREEN_ORIENTATION");
 +        if (!value)
 +            return std::nullopt;
-+        auto parts = StringView::fromLatin1(value).split(',');
++        auto parts = StringView::fromLatin1(value).splitAllowingEmptyEntries(',');
 +        Vector<StringView> items;
 +        for (auto part : parts)
 +            items.append(part);
@@ -193,7 +186,7 @@ Subject: [PATCH] LDS: screen
 +        const char* value = getenv("LDS_SCREEN_AVAIL");
 +        if (!value)
 +            return std::nullopt;
-+        auto parts = StringView::fromLatin1(value).split(',');
++        auto parts = StringView::fromLatin1(value).splitAllowingEmptyEntries(',');
 +        Vector<int> numbers;
 +        for (auto part : parts) {
 +            auto number = parseInteger<int>(part);
@@ -220,3 +213,32 @@ Subject: [PATCH] LDS: screen
          GdkRectangle geometry;
          gdk_monitor_get_geometry(monitor, &geometry);
          data.screenRect = FloatRect(geometry.x, geometry.y, geometry.width, geometry.height);
+--- a/Source/WebCore/page/LocalFrame.cpp
++++ b/Source/WebCore/page/LocalFrame.cpp
+@@ -110,6 +110,7 @@
+ #include "SVGDocument.h"
+ #include "SVGDocumentExtensions.h"
+ #include "SVGElementTypeHelpers.h"
++#include "ScreenOrientation.h"
+ #include "ScriptController.h"
+ #include "ScriptSourceCode.h"
+ #include "ScrollingCoordinator.h"
+@@ -464,6 +465,8 @@
+ 
+ IntDegrees LocalFrame::orientation() const
+ {
++    if (auto angle = ScreenOrientation::ldsWindowOrientation())
++        return *angle;
+     if (RefPtr page = this->page())
+         return page->chrome().client().deviceOrientation();
+     return 0;
+--- a/Source/WebCore/page/ScreenOrientation.h
++++ b/Source/WebCore/page/ScreenOrientation.h
+@@ -56,6 +56,7 @@
+     ExceptionOr<void> unlock();
+     Type type() const;
+     uint16_t angle() const;
++    static std::optional<int> ldsWindowOrientation();
+ 
+ private:
+     ScreenOrientation(Document*);

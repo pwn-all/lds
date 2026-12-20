@@ -108,6 +108,10 @@ async def test_websocket_accepts_case_insensitive_bearer_header_and_rejects_non_
         async with websockets.connect(cdp_url, additional_headers={"Authorization": f"Basic {token}"}):
             pass
     assert e.value.response.status_code == 403
+    with pytest.raises(websockets.InvalidStatus) as e:
+        async with websockets.connect(cdp_url, additional_headers={"Authorization": token}):
+            pass
+    assert e.value.response.status_code == 403
     async with websockets.connect(cdp_url, additional_headers={"Authorization": f"bearer {token}"}) as ws:
         # authenticated and accepted; closed with 4409 because the profile is not running
         with pytest.raises(websockets.ConnectionClosed) as closed:
@@ -120,22 +124,22 @@ async def test_screencast_reencodes_json_and_blocks_newline_injection(api, conta
 
     import websockets
 
-    p = (await api.post("/profiles", json={"name": "sc-ws"})).json()
-    sock = container.browsers.socket_path(p["id"])
-    sock.parent.mkdir(parents=True, exist_ok=True)
-    received: list[str] = []
+    from lds.runtime.control import ControlServer
 
-    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    p = (await api.post("/profiles", json={"name": "sc-ws"})).json()
+    received: list[str] = []
+    finished = asyncio.Event()
+
+    async def handle(_params, reader: asyncio.StreamReader, _writer: asyncio.StreamWriter) -> None:
         try:
-            open_req = json.loads(await reader.readline())
-            writer.write(json.dumps({"id": open_req.get("id"), "result": "stream"}).encode() + b"\n")
-            await writer.drain()
             while line := await reader.readline():
                 received.append(line.decode())
         finally:
-            writer.close()
+            finished.set()
 
-    server = await asyncio.start_unix_server(handle, path=str(sock))
+    server = ControlServer(container.browsers.socket_path(p["id"]))
+    server.streams["screencast"] = handle
+    await server.start()
     token = (container.settings.data_dir / "cli-token").read_text().strip()
     try:
         async with websockets.connect(
@@ -143,15 +147,13 @@ async def test_screencast_reencodes_json_and_blocks_newline_injection(api, conta
             additional_headers={"Authorization": f"Bearer {token}"},
         ) as ws:
             await ws.send('{"type":"text","text":"line1\\nline2"}')
-            await asyncio.sleep(0.1)
             # non-JSON frame with raw newline closes the socket instead of reaching the runtime pipe
             await ws.send('{"type":"x"}\n{"injected":true}')
             with pytest.raises(websockets.ConnectionClosed):
                 await asyncio.wait_for(ws.recv(), 5)
+        await asyncio.wait_for(finished.wait(), 5)
     finally:
-        server.close()
-        await server.wait_closed()
-        sock.unlink(missing_ok=True)
+        await server.stop()
 
     assert len(received) == 1
     assert received[0].count("\n") == 1

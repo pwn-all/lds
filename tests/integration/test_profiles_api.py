@@ -325,9 +325,12 @@ async def test_profiles_with_the_hosts_identity_show_the_linux_desktop_fonts_whe
         assert conf and all(f"<string>{f}</string>" in conf for f in want) and "Roboto" not in conf, conf
     assert (await api.get("/profiles/font-presets")).json()["host_identity"]["families"] == want
     # another OS's identity: its OS's preset, this host's fonts only as hidden fallbacks, never under their own names
-    win = await fontconfig({"name": "win", "template_id": "desktop-windows"})
+    with monkeypatch.context() as inventory:
+        inventory.setattr("lds.devicelab.fonts.parse_families", lambda _text: host | {"Liberation Sans"})
+        win = await fontconfig({"name": "win", "template_id": "desktop-windows"})
     hidden = '</string></test><edit name="family" mode="assign" binding="same"><string>LDS Hidden Family</string>'
-    assert win and "<string>Arial</string>" in win and f"<string>Liberation Sans{hidden}" in win, win
+    assert win and "<alias><family>Arial</family><prefer><family>Liberation Sans</family></prefer></alias>" in win
+    assert f"<string>Liberation Sans{hidden}" in win, win
     assert all(
         f'<patelt name="family"><string>{f}</string></patelt>' not in win or f"<string>{f}{hidden}" in win
         for f in host
@@ -362,9 +365,9 @@ def test_the_doctor_check_names_the_missing_linux_desktop_fonts():
     assert desktop_fonts_check(set(LINUX_DESKTOP))[0] == "ok"
 
 
-async def test_font_presets_and_this_machines_families(api, container):
+async def test_font_presets_and_this_machines_families(api, container, monkeypatch):
     from lds.runtime.browser.android_fonts import RELEASES
-    from lds.services.font_presets import android_font_set, similar_substitutions
+    from lds.services.font_presets import android_font_set
 
     body = (await api.get("/profiles/font-presets")).json()
     # Android's set where this host has its fonts.xml's files (Roboto, Noto: a Linux host; Windows has none)
@@ -376,19 +379,18 @@ async def test_font_presets_and_this_machines_families(api, container):
     if shutil.which("fc-list"):  # the system fonts fontconfig lists (the editor marks the rest missing)
         assert body["available"]
     # the editor's preview of automatic substitutions: the launch's own rule (font_presets.similar_substitutions)
-    present = body["available"][0] if body["available"] else "DejaVu Sans"
-    families = ["Menlo", "Arial", "Helvetica Neue", present]
+    async def available(_platform=None):
+        return {"DejaVu Sans Mono", "Liberation Sans", "DejaVu Serif"}
+
+    monkeypatch.setattr(container.extras["device_lab"].fonts, "available_families", available)
+    families = ["Menlo", "Arial", "Helvetica Neue", "DejaVu Serif"]
     r = await api.post("/profiles/font-substitutions", json={"families": families})
     assert r.status_code == 200, r.text
-    subs = r.json()["substitutions"]
-    assert present not in subs  # installed: drawn as itself
-    expected = {
-        f: {"family": target, "how": how}
-        for f, (target, how) in similar_substitutions(families, set(body["available"])).items()
+    assert r.json()["substitutions"] == {
+        "Menlo": {"family": "DejaVu Sans Mono", "how": "mono"},
+        "Arial": {"family": "Liberation Sans", "how": "metric"},
+        "Helvetica Neue": {"family": "Liberation Sans", "how": "sans"},
     }
-    assert subs == expected
-    if "DejaVu Sans Mono" in body["available"] and "Menlo" not in body["available"]:
-        assert subs["Menlo"] == {"family": "DejaVu Sans Mono", "how": "mono"}
     bad = await api.post("/profiles/font-substitutions", json={"families": "Arial"})
     assert bad.status_code == 422 and bad.json()["code"] == "invalid_families"
 

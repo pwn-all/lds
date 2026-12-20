@@ -268,3 +268,28 @@ def test_invalid_netscape_expiry_skips_only_that_row(expiry):
     fmt, accepted, skipped = cookies.parse(row % expiry + row % b"-1")
     assert fmt == "netscape" and len(accepted) == 1 and "expires" not in accepted[0]
     assert [item["row"] for item in skipped] == [1]
+
+
+async def test_bulk_profile_export_records_the_requesting_actor(container):
+    pid = (await container.profiles.create(ProfileCreate(name="export"))).id
+    job = await container.jobs.submit("profiles.bulk", {"action": "export", "ids": [pid], "actor": "operator"})
+    done = await container.jobs.wait(job.id, 10)
+    assert done.status == "succeeded" and done.result["failed"] == 0
+    events = [event for event in await container.audit.list(20, None) if event.action == "profile.export"]
+    assert [(event.target_id, event.actor) for event in events] == [(pid, "operator")]
+
+
+async def test_cookie_import_skips_empty_writes(container, monkeypatch):
+    methods = []
+
+    async def cdp(_pid, method, _params):
+        methods.append(method)
+        return {}
+
+    mgr = container.extras["cookies"]
+    monkeypatch.setattr(mgr, "_running", container.profiles.get)
+    monkeypatch.setattr(mgr, "_cdp", cdp)
+    pid = (await container.profiles.create(ProfileCreate(name="empty"))).id
+    result = await mgr.import_file(pid, b"invalid row\n")
+    assert result["skipped_count"] == 1 and result["imported"] == 0
+    assert "Storage.setCookies" not in methods

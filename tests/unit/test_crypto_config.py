@@ -79,7 +79,7 @@ def test_malformed_schema_version_and_ssh_config_raise_lds_error():
             profile_from_doc({"schema_version": bad_ver, "name": "x"})
         assert e.value.code == "schema_version"
 
-    for bad_ssh in ('Host "unterminated\n  HostName 1.2.3.4\n', "Host box\n  Port abc\n", "Host box\n  ServerAliveInterval no\n"):
+    for bad_ssh in ('Host "unterminated\n  HostName box.example\n', "Host box\n  Port abc\n", "Host box\n  ServerAliveInterval no\n"):
         with pytest.raises(LdsError) as e:
             parse_ssh_config(bad_ssh)
         assert e.value.code == "bad_ssh_config" and e.value.status == 422

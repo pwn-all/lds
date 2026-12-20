@@ -530,7 +530,8 @@ LIMIT_NAMES = tuple(sorted({*WEBGL_CLAMPABLE_LIMITS, *WEBKIT_CLAMPABLE_LIMITS}))
 # webkit.run(webgl=...) key; env.webgl_caps needs 0018 too.
 WEBGL_KEYS = {"webgl_workers": ("webgl_workers", "workers"), "webgl_precision": ("webgl_caps", "precision"),
               "webgl_msl": ("webgl_msl", "translated_source")}  # fmt: skip
-FEATURE_OF = {"webgl_caps": "webgl_caps", **{key: feature for key, (feature, _arg) in WEBGL_KEYS.items()},
+FEATURE_OF = {"output_latency": "audio_output_latency",
+              "webgl_caps": "webgl_caps", **{key: feature for key, (feature, _arg) in WEBGL_KEYS.items()},
               "webgpu": "webgpu", "webgpu_caps": "webgpu_caps", "camera_photo": "camera_controls",
               "camera_modes": "camera_modes"}  # fmt: skip
 MIN_OFFSET = "gpu.webgl.limits.MIN_PROGRAM_TEXEL_OFFSET"  # narrower is closer to 0
@@ -582,6 +583,7 @@ OBSERVED: dict[str, tuple[Adapter, str]] = {
 # How the runner applies an environment key (lds.runtime.webkit.run, runner.py); PATCHED: a parameter of the patched
 # WebKitGTK (lds.runtime.webkit.engine_env, native/webkit), in every realm.
 MECHANISM = {
+    "output_latency": PATCHED,
     "user_agent": "NATIVE",  # WebKitSettings: navigator.userAgent and the HTTP header
     "platform": PATCH_REPORTED,  # LDS_NAVIGATOR_PLATFORM (0001): a reported value, the OS stays this host's
     "hardware_concurrency": PATCH_REPORTED,  # LDS_HARDWARE_CONCURRENCY (0002): reported, the cores stay the host's
@@ -710,6 +712,7 @@ NOTE = {
     "and limit rows name it",
     "fonts": "a closed fontconfig of the session: no other font of this host, no distribution alias; a width probe "
     "finds a family every generic falls back to only against another family of the set (not in a one-family set)",
+    "output_latency": "WebKit reports the device's AudioContext.outputLatency in seconds (LDS_AUDIO_OUTPUT_LATENCY)",
     "audio_output": "AudioContext's rate and channel count through LDS_AUDIO_SAMPLE_RATE and LDS_AUDIO_CHANNELS of the "
     "LDS WebKit for macOS (native/webkit 0025's counterpart, mac 0014): the output unit renders at the device's rate, "
     "never this Mac's"
@@ -930,6 +933,8 @@ def _rate(requested: Any) -> bool:
 def applies(parameter: str, key: str, requested: Any, features: frozenset[str] = frozenset()) -> str | None:
     """The mechanism by which a WebKit session shows `requested` for the resolver row (`parameter`, env `key`), or
     None when the runner cannot apply it. `features`: the optional patches of the library (webkit.features())."""
+    if key == "device_scale_factor" and (requested < 1 or requested != int(requested)):
+        return None  # GDK_SCALE falls back to 1 for fractional scales
     if (need := FEATURE_OF.get(key)) and need not in features:
         return None
     if parameter.startswith("gpu.webgpu") and "webgpu" not in features:
@@ -2147,7 +2152,8 @@ def _captured_row(
     seen = report_observed(captured, planned) if isinstance(captured, DeviceSnapshotDoc) else None
     base = planned.model_dump(exclude={"plan", "mechanism", "reason"})
     if seen is None:
-        why = f"{planned.reason}; the session's capture did not observe it ({captured or 'no camera track'})"
+        detail = captured if isinstance(captured, str) else "no reading"
+        why = f"{planned.reason}; the session's capture did not observe it ({detail})"
         return ReportRow(**base, observed=None, mechanism=how, result="INFO", reason=why)
     if seen == planned.requested:
         return ReportRow(**base, observed=seen, mechanism=how, result="APPLIED", reason=planned.reason)
@@ -2168,6 +2174,7 @@ def webrtc_run(docs: dict[str, DeviceSnapshotDoc], route: Route | None) -> dict[
 # Rows a WebKit session's patch applies that only the capture page observes (its camera tracks), judged from the
 # session's capture document
 CAPTURED_ROWS = {
+    "audio.output_latency": "output_latency",
     "capabilities.camera_photo": "camera_photo",
     "capabilities.camera_modes": "camera_modes",
     "capabilities.camera_answers": "camera_modes",

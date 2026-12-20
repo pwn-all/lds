@@ -2167,3 +2167,34 @@ def test_webkit_uses_selected_categories_and_excludes_the_benchmark_target():
     assert engines.webkit_device(docs)["window"]["inner"] == viewport
     assert engines.webkit_expectations(docs)["display.viewport"] == viewport
     assert engines.webkit_surface(docs, frozenset({"touch"}))["pointer"] == "coarse"
+
+
+def test_webkit_audio_uses_its_own_build_and_verifies_seconds():
+    doc = safari_doc(**{"audio.sample_rate": 48000, "audio.max_channel_count": 2, "audio.output_latency": 0.012})
+    features = frozenset({"audio_sample_rate", "audio_output_latency"})
+    h = HostInfo("linux", None, False, set(), webkit=True, webkit_features=features)
+    r = resolve(LabProfileCreate(name="p", source_snapshot_id="s"), {"s": doc}, h)
+    rows = {x.parameter: x for x in r.rows}
+    for name in ("audio.sample_rate", "audio.max_channel_count", "audio.output_latency"):
+        assert rows[name].plan == "APPLY"
+    env = env_of(r)
+    assert webkit.engine_env(env, features=features)["LDS_AUDIO_OUTPUT_LATENCY"] == "0.012"
+    for latency, verdict in ((0.012, "APPLIED"), (0.014, "MISMATCH")):
+        captured = safari_doc(**{"audio.output_latency": latency})
+        result = engines._report(r.rows, env, {}, {}, {}, captured=captured, features=features)
+        observed = by_parameter(result)["audio.output_latency"]
+        assert (observed["result"], observed["observed"]) == (verdict, latency)
+    assert next(x for x in plan(doc).rows if x.parameter == "audio.output_latency").plan == "INFO"
+
+
+def test_missing_webkit_reading_does_not_embed_the_snapshot():
+    planned = ExpectedRow(adapter="browser", parameter="capabilities.camera_modes", requested={}, plan="APPLY")
+    captured = safari_doc()
+    result = engines._captured_row(planned, captured, frozenset({"camera_modes"}))
+    assert result.result == "INFO"
+    assert captured.value("platform", "user_agent") not in result.reason
+
+
+def test_webkit_gtk_only_applies_integer_scales():
+    assert engines.applies("display.device_pixel_ratio", "device_scale_factor", 2.0) == "NATIVE"
+    assert engines.applies("display.device_pixel_ratio", "device_scale_factor", 1.5) is None

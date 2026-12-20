@@ -4483,7 +4483,7 @@ class _Builder:
         if a.source == "host":  # offered only where this host runs the profile's platform (host_choices)
             self.row("audio", "audio.output", {"sample_rate": rate, "channels": channels}, "host", plan="INFO",
                      reason=HOST_DIMENSION.format(what="audio output format"))  # fmt: skip
-        elif not self.host.audio_output:
+        elif not self.webkit_session and not self.host.audio_output:
             why = "needs Chromium patch 0068 (audio_live) or PulseAudio on Linux" + (
                 "" if self.host.host_os == "linux" else f" (host: {self.host.host_os})"
             )
@@ -4547,10 +4547,11 @@ class _Builder:
             planned
             and isinstance(out_latency, int | float)
             and 0 < out_latency <= 1
-            and "audio_output_latency" in self.host.features
+            and "audio_output_latency" in (self.host.webkit_features if self.webkit_session else self.host.features)
         ):
             planned["output_latency"] = out_latency  # self.env's audio_output
-            self.row("audio", "audio.output_latency", out_latency, out_latency, key="audio_output",
+            self.row("audio", "audio.output_latency", out_latency, out_latency,
+                     key="output_latency" if self.webkit_session else "audio_output",
                      reason=OUTPUT_LATENCY_REASON)  # fmt: skip
         else:
             why = (

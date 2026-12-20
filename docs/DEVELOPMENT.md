@@ -15,7 +15,8 @@ Run the server and the browser tests as a **regular user**: the browser sandbox 
 .venv/bin/ruff check backend tests scripts && .venv/bin/ruff format --check backend && .venv/bin/mypy
 .venv/bin/python -m pytest -q tests/unit                    # fast, no browser
 .venv/bin/python -m pytest -q tests -m chromium              # needs a built LDS Chromium (LDS_CHROMIUM=<build>/chrome)
-cd frontend && npm run typecheck
+(cd frontend && npm run typecheck && npm test)
+(cd capture && npm ci && npm run typecheck && npm test)  # the capture page's collectors, the lds-capture app
 ```
 
 | Test group | Needs |

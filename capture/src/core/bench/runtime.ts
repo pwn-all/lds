@@ -53,6 +53,9 @@ async function timerBatch(): Promise<number[]> {
 }
 
 const DOM_N = 2000
+/** domRound did the work: every node, and their 2 px heights within 1 % (layout rounding: Chrome on real Android
+ *  phones with a fractional CSS viewport laid them out 3995 of 4000 px high). */
+export const domDone = (count: number, height: number) => count === DOM_N && Math.abs(height - DOM_N * 2) <= (DOM_N * 2) / 100
 function domRound(): [number, number] {
   const box = document.createElement('div')
   box.style.position = 'absolute'
@@ -130,7 +133,7 @@ export const RUNTIME: BenchDef[] = [
         expected,
         iterate: () => {
           const [ms, [count, height]] = wall(domRound)
-          return { ms, ok: count === DOM_N && height === DOM_N * 2, actual: [count, height] }
+          return { ms, ok: domDone(count, height), actual: [count, height] }
         },
       }
     },

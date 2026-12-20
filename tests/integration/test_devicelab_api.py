@@ -32,7 +32,26 @@ async def save(api, name, device_id=None, **conditions):
     return r.json()
 
 
-async def test_lifecycle_devices_snapshots_profiles(api, container):
+async def test_profile_without_a_browser_reports_the_missing_build(api, container, monkeypatch):
+    from lds.devicelab.resolve import HostInfo
+
+    async def no_build():
+        return HostInfo("linux", None, False, set())
+
+    monkeypatch.setattr(container.extras["device_lab"], "host_info", no_build)
+    win = await save(api, "windows_chrome_nvidia")
+    r = await api.post("/device-lab/profiles", json={"name": "Office PC", "source_snapshot_id": win["id"]})
+    assert r.status_code == 201 and r.json()["validation_status"] == "INVALID"
+    assert "no_browser" in {i["code"] for i in r.json()["validation"]["issues"] if i["severity"] == "error"}
+
+
+async def test_lifecycle_devices_snapshots_profiles(api, container, monkeypatch):
+    from tests.unit.test_devicelab_resolve import GPU_STRINGS, host
+
+    async def with_build(*args, **kwargs):
+        return host(features=[*GPU_STRINGS, "cpu_throttling"])
+
+    monkeypatch.setattr(container.extras["device_lab"], "host_info", with_build)
     win = await save(api, "windows_chrome_nvidia")
     win2 = await save(api, "windows_chrome_nvidia", device_id=win["device_id"], user_note="second run")
     mac = await save(api, "macos_safari_m1")
@@ -89,10 +108,10 @@ async def test_lifecycle_devices_snapshots_profiles(api, container):
     assert hist[1]["details"]["profile_version"] == 2
     res = (await api.get(f"/device-lab/profiles/{p1['id']}/resolved")).json()
     assert res["env"]["timezone"] == "Asia/Tokyo" and res["sources"]["display"] == win2["id"] and res["host"]["key"]
-    # GPU identity auto: SwiftShader's own strings without a GPU, the device's (or a bucket) on one
+    # Auto selects the captured GPU identity even on a software renderer.
     row = next(r for r in res["rows"] if r["parameter"] == "gpu.webgl.unmasked_renderer")
     mode = (res["env"].get("webgl_identity") or {}).get("mode")
-    assert (row["plan"], mode) in (("UNSUPPORTED", None), ("APPLY", "device"), ("APPLY", "masked")), (row, mode)
+    assert (row["plan"], mode) == ("APPLY", "device"), (row, mode)
     res3 = (await api.get(f"/device-lab/profiles/{p3['id']}/resolved")).json()
     assert res3["env"]["cpu_throttling_rate"] == 3
     r = await api.post(f"/device-lab/profiles/{p4['id']}/validate")

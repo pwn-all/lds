@@ -522,10 +522,17 @@ def _handle_connection(sock: Any, proxy: TlsProxy) -> None:
     if parts[0].upper() == "CONNECT":
         if _refused(proxy, parts[1], 443):
             return  # closed without a tunnel: the browser sees a failed connection, as for a closed port
-        host, _, port_s = parts[1].partition(":")
+        try:
+            dest = urlsplit(f"//{parts[1]}")
+            host, port = dest.hostname or "", dest.port or 443
+        except ValueError:
+            host, port = "", 0
+        if not host:
+            sock.sendall(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+            return
         _read_headers(fp)  # drain the CONNECT headers
         sock.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-        _tunnel(sock, proxy, host, int(port_s) if port_s else 443)
+        _tunnel(sock, proxy, host, port)
     elif parts[1].startswith(("http://", "https://")):
         # a plain (non-CONNECT) HTTP proxy request has an absolute-form target (GET http://host/path); no TLS to end
         _serve(sock, fp, proxy, base="", first_line=first)

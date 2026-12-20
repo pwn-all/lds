@@ -3,6 +3,7 @@ options and manifest, and the backend's names for both agree; the README lists e
 
 import importlib.util
 import math
+import os
 import re
 import struct
 import subprocess
@@ -35,6 +36,21 @@ def test_series_is_numbered_and_each_new_patch_is_well_formed():
     for p in SERIES[7:]:
         assert p.text.startswith("Subject: [PATCH] LDS: "), p.name
         assert not pt.hunk_errors(p.text), (p.name, pt.hunk_errors(p.text))
+
+
+@pytest.mark.parametrize("platform", ["linux", "mac", "win"])
+def test_webkit_series_applies_without_fuzz_or_offset(platform):
+    """Use a pristine checkout of the release tag for all ports. Debian's source omits platform files."""
+    pristine = os.environ.get("LDS_WEBKIT_PRISTINE")
+    if not pristine:
+        pytest.skip("set LDS_WEBKIT_PRISTINE to the pristine WebKit release checkout")
+    dirs = [NATIVE / "patches"]
+    if platform == "mac":
+        dirs.append(NATIVE / "mac/patches")
+    if platform == "win":
+        dirs = [NATIVE / "win/patches", *dirs, NATIVE / "win/patches-after"]
+    assert all(any(d.glob("*.patch")) for d in dirs)
+    assert pt.check(Path(pristine), dirs) == []
 
 
 def test_every_marker_the_backend_checks_is_compiled_in_by_a_patch():

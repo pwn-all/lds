@@ -23,7 +23,7 @@ index e95e84256..26847c15c 100644
  
      Lock stateLock;
      AgentState state WTF_GUARDED_BY_LOCK(stateLock) { AgentState::Open };
-@@ -759,7 +764,11 @@ static void webkitGstWebRTCIceAgentConstructed(GObject* object)
+@@ -775,7 +780,11 @@ static void webkitGstWebRTCIceAgentConstructed(GObject* object)
  
      // FIXME: We are abusing ASCIILiteral here, it would be good to have String support for the
      // RunLoop name.
@@ -35,11 +35,38 @@ index e95e84256..26847c15c 100644
      priv->agent = adoptGRef(rice_agent_new(true, true));
  }
  
+diff --git a/Source/WebKit/NetworkProcess/webrtc/rice/RiceBackend.h b/Source/WebKit/NetworkProcess/webrtc/rice/RiceBackend.h
+index 422915f1f..cbc2892fc 100644
+--- a/Source/WebKit/NetworkProcess/webrtc/rice/RiceBackend.h
++++ b/Source/WebKit/NetworkProcess/webrtc/rice/RiceBackend.h
+@@ -40,6 +40,10 @@
+ #include <wtf/Identified.h>
+ #include <wtf/RefCounted.h>
+ #include <wtf/RunLoop.h>
++
++#if OS(WINDOWS)
++#include <WebCore/RiceUtilities.h> // LDS (win 0017): RiceContextThread
++#endif
+ #include <wtf/TZoneMalloc.h>
+ #include <wtf/ThreadSafeRefCounted.h>
+ #include <wtf/ThreadSafeWeakPtr.h>
+@@ -106,7 +110,11 @@ private:
+
+     WeakPtr<NetworkConnectionToWebProcess> m_connection;
+
++#if OS(WINDOWS)
++    std::unique_ptr<WebCore::RiceContextThread> m_runLoop; // LDS (win 0017): RiceUtilities.h
++#else
+     RefPtr<RunLoop> m_runLoop;
++#endif
+
+     void configureSockets();
+
 diff --git a/Source/WebKit/NetworkProcess/webrtc/rice/RiceBackend.cpp b/Source/WebKit/NetworkProcess/webrtc/rice/RiceBackend.cpp
 index 3fc45c253..76fdcc724 100644
 --- a/Source/WebKit/NetworkProcess/webrtc/rice/RiceBackend.cpp
 +++ b/Source/WebKit/NetworkProcess/webrtc/rice/RiceBackend.cpp
-@@ -281,7 +281,11 @@ RiceBackend::RiceBackend(NetworkConnectionToWebProcess& connection)
+@@ -345,7 +345,11 @@ RiceBackend::RiceBackend(NetworkConnectionToWebProcess& connection)
      auto threadName = makeString("webrtc-rice-"_s, id);
      counter.exchangeAdd(1);
  

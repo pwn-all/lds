@@ -3,7 +3,7 @@ software believes it is online) and every packet leaving it except loopback is c
 The control plane must send nothing; a profile's browser may, and its traffic is reported separately.
 
 Root only; the server runs as the unprivileged test user (default `lds`, override LDS_TEST_USER) with
-the editable install at /home/<user>/venv.
+that user's interpreter and the backend under test.
 """
 
 import json
@@ -16,6 +16,8 @@ import time
 from pathlib import Path
 
 import pytest
+
+import lds
 
 if sys.platform == "win32":  # its POSIX-only modules (fcntl, grp, pwd) do not import there
     pytest.skip("lds-helper's network namespaces are Linux's", allow_module_level=True)
@@ -76,7 +78,7 @@ def test_control_plane_sends_nothing_offline(tmp_path):
     except KeyError:
         pytest.skip(f"user {USER} missing")
     venv = Path(pw.pw_dir) / "venv" / "bin"
-    if not (venv / "lds").exists():
+    if not (venv / "python").exists():
         pytest.skip("test user has no LDS venv")
     sh("ip", "netns", "del", NS, check=False)
     sh("ip", "netns", "add", NS)
@@ -108,9 +110,25 @@ def test_control_plane_sends_nothing_offline(tmp_path):
         counter_file.write_text("0")
         counter_file.chmod(0o666)
         (work / "client.py").write_text(CLIENT)
-        env = {"HOME": pw.pw_dir, "PATH": "/usr/bin:/bin", "LDS_DATA_DIR": str(data), "LDS_PORT": "8799"}
+        # the test user cannot read a checkout under a private home; run a copy of the backend under test
+        backend = Path(lds.__file__).resolve().parents[1]
+        shutil.copytree(backend, work / "backend", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        if (backend.parent / "config").is_dir():
+            shutil.copytree(backend.parent / "config", work / "config")
+        for dirpath, _dirnames, filenames in os.walk(work):
+            os.chmod(dirpath, 0o755)
+            for name in filenames:
+                path = Path(dirpath) / name
+                path.chmod(path.stat().st_mode | 0o444)
+        env = {
+            "HOME": pw.pw_dir,
+            "PATH": "/usr/bin:/bin",
+            "LDS_DATA_DIR": str(data),
+            "LDS_PORT": "8799",
+            "PYTHONPATH": str(work / "backend"),
+        }
         drop = ["setpriv", f"--reuid={pw.pw_uid}", f"--regid={pw.pw_gid}", "--init-groups"]
-        server = subprocess.Popen(["ip", "netns", "exec", NS, *drop, str(venv / "lds"), "serve"],
+        server = subprocess.Popen(["ip", "netns", "exec", NS, *drop, str(venv / "python"), "-m", "lds", "serve"],
                                   env=env, stdout=subprocess.DEVNULL, stderr=(work / "server.log").open("w"))
 
         def read_counter() -> int:

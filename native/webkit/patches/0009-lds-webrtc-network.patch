@@ -18,7 +18,7 @@ Subject: [PATCH] LDS: webrtc network
  
  struct SocketAllocationData {
      ThreadSafeWeakPtr<WebKit::RiceBackend> backend;
-@@ -55,6 +58,141 @@
+@@ -55,6 +58,142 @@
  namespace WebKit {
  using namespace WebCore;
  
@@ -34,7 +34,7 @@ Subject: [PATCH] LDS: webrtc network
 +{
 +    static std::optional<uint16_t> port = []() -> std::optional<uint16_t> {
 +        const char* value = g_getenv("LDS_WEBRTC_UDP_RELAY");
-+        if (!value || !*value)
++        if (!value)
 +            return std::nullopt;
 +        return parseInteger<uint16_t>(StringView::fromLatin1(value)).value_or(0);
 +    }();
@@ -111,7 +111,7 @@ Subject: [PATCH] LDS: webrtc network
 +// type 4 and 16 bytes per address): the first address, or why there is none.
 +static Expected<String, String> ldsRelayLookup(uint16_t relay, const String& name)
 +{
-+    if (!name.containsOnlyASCII() || name.isEmpty() || name.length() > 255)
++    if (!relay || !name.containsOnlyASCII() || name.isEmpty() || name.length() > 255)
 +        return makeUnexpected(makeString("LDS relay: cannot resolve "_s, name));
 +    auto ascii = name.ascii();
 +    GUniqueOutPtr<GError> error;
@@ -123,7 +123,8 @@ Subject: [PATCH] LDS: webrtc network
 +    auto target = adoptGRef(g_inet_socket_address_new(loopback.get(), relay));
 +    Vector<uint8_t> request { 0, 0, 0xfe, 3, static_cast<uint8_t>(ascii.length()) };
 +    request.append(byteCast<uint8_t>(ascii.span()));
-+    if (g_socket_send_to(socket.get(), target.get(), reinterpret_cast<const char*>(request.span().data()), request.size(), nullptr, &error.outPtr()) < 0)
++    if (!g_socket_connect(socket.get(), target.get(), nullptr, &error.outPtr())
++        || g_socket_send(socket.get(), reinterpret_cast<const char*>(request.span().data()), request.size(), nullptr, &error.outPtr()) < 0)
 +        return makeUnexpected(makeString("LDS relay: "_s, String::fromUTF8(error->message)));
 +    std::array<uint8_t, 512> reply;
 +    auto received = g_socket_receive(socket.get(), reinterpret_cast<char*>(reply.data()), reply.size(), nullptr, &error.outPtr());
@@ -160,7 +161,7 @@ Subject: [PATCH] LDS: webrtc network
  struct RecvSource {
      GSource source;
      Atomic<bool> needsDispatch;
-@@ -215,6 +353,22 @@
+@@ -215,6 +354,22 @@
  
  void RiceBackend::resolveAddress(const String& address, CompletionHandler<void(Expected<String, WebCore::ExceptionData>&&)>&& completionHandler)
  {
@@ -183,7 +184,7 @@ Subject: [PATCH] LDS: webrtc network
      auto data = createResolveAddressData();
      data->resolver = adoptGRef(g_resolver_get_default());
      data->address = address;
-@@ -252,6 +406,18 @@
+@@ -252,6 +407,18 @@
  
  void RiceBackend::resolveAddressSync(const String& address, CompletionHandler<void(Expected<String, WebCore::ExceptionData>&&)>&& completionHandler)
  {
@@ -202,7 +203,7 @@ Subject: [PATCH] LDS: webrtc network
      auto resolver = adoptGRef(g_resolver_get_default());
      GUniqueOutPtr<GError> error;
      GList* addresses = g_resolver_lookup_by_name(resolver.get(), address.utf8().data(), nullptr, &error.outPtr());
-@@ -273,8 +439,11 @@
+@@ -273,8 +440,11 @@
      if (!sockets) [[unlikely]]
          return;
  
@@ -216,7 +217,7 @@ Subject: [PATCH] LDS: webrtc network
  
      RiceTransportType transport;
      switch (protocol) {
-@@ -291,7 +460,14 @@
+@@ -291,7 +461,14 @@
          return;
  
      auto buffer = sharedMemory->createSharedBuffer(sharedMemory->size());
@@ -232,7 +233,7 @@ Subject: [PATCH] LDS: webrtc network
      if (result != RICE_ERROR_SUCCESS)
          g_printerr("Failed to send data, error code: %d\n", static_cast<uint32_t>(result));
  }
-@@ -351,8 +527,13 @@
+@@ -351,8 +528,13 @@
  
      Vector<GUniquePtr<RiceAddress>> udpAddresses;
  
@@ -247,7 +248,7 @@ Subject: [PATCH] LDS: webrtc network
      std::span<RiceAddress*> interfaceAddresses = WTF::unsafeMakeSpan(interfaces, totalInterfaces);
  
      // FIXME: Handle minRtpPort and maxRtpPort. https://bugs.webkit.org/show_bug.cgi?id=312255
-@@ -415,7 +596,8 @@
+@@ -415,7 +597,8 @@
          m_tcpListeners.append(WTF::move(tcpListener));
      }
  
@@ -257,7 +258,7 @@ Subject: [PATCH] LDS: webrtc network
  
      auto source = recvSourceNew();
      auto recvData = createRecvSourceData();
-@@ -442,8 +624,15 @@
+@@ -442,8 +625,15 @@
          case RICE_IO_RECV_DATA: {
              auto from = riceAddressToString(recv.data.from);
              auto to = riceAddressToString(recv.data.to);
@@ -274,7 +275,7 @@ Subject: [PATCH] LDS: webrtc network
              if (!handle) [[unlikely]]
                  break;
              backend->notifyIncomingData(sourceData->streamId, protocol, WTF::move(from), WTF::move(to), WTF::move(*handle));
-@@ -493,6 +682,8 @@
+@@ -493,6 +683,8 @@
  
      if (protocol == WebCore::RTCIceProtocol::Udp)
          return;
@@ -313,7 +314,7 @@ Subject: [PATCH] LDS: webrtc network
 +{
 +    static bool enabled = [] {
 +        const char* value = g_getenv("LDS_WEBRTC_UDP_RELAY");
-+        return value && *value;
++        return value != nullptr;
 +    }();
 +    return enabled;
 +}
@@ -340,7 +341,26 @@ Subject: [PATCH] LDS: webrtc network
  WEBKIT_DEFINE_TYPE_WITH_CODE(WebKitGstIceAgent, webkit_gst_webrtc_ice_backend, GST_TYPE_WEBRTC_ICE, GST_DEBUG_CATEGORY_INIT(webkit_webrtc_rice_debug, "webkitwebrtcrice", 0, "WebRTC Rice ICE backend"))
  
  using namespace WebCore;
-@@ -918,6 +952,8 @@
+@@ -154,7 +188,8 @@
+     if (!iceAgent) [[unlikely]]
+         return;
+ 
+-    auto address = makeString(host, ':', port);
++    // The resolver returns a bare IPv6 address. Rice expects a bracketed socket address.
++    auto address = host.contains(':') && !host.startsWith('[') ? makeString('[', host, "]:"_s, port) : makeString(host, ':', port);
+     auto addressString = address.ascii();
+     GUniquePtr<RiceAddress> stunAddress(rice_address_new_from_string(addressString.data()));
+     if (!stunAddress) {
+@@ -177,7 +212,7 @@
+     const auto& host = url.host();
+     auto port = url.port().value_or(3478);
+ 
+-    if (URL::hostIsIPAddress(host)) {
++    if (URL::hostIsIPAddress(host) || (host.startsWith('[') && host.endsWith(']'))) {
+         webkitGstWebRTCIceAgentSetRiceStunServer(backend, host, port);
+         return;
+     }
+@@ -918,6 +953,8 @@
          GST_DEBUG_OBJECT(agent, "Notifying candidate %s", sdp.utf8());
          ASSERT(startsWith(sdp.span(), "a="_s));
          String strippedSdp(sdp.span().subspan(2));

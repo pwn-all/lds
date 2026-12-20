@@ -12,7 +12,7 @@ LDS-Features: webrtc_turn_tls
  } WebKitGstIceAgentPrivate;
  
  typedef struct _WebKitGstIceAgent {
-@@ -283,7 +285,7 @@
+@@ -284,7 +286,7 @@
      return url;
  }
  
@@ -21,7 +21,7 @@ LDS-Features: webrtc_turn_tls
  {
      const auto& iceAgent = agent->priv->agent;
      if (!iceAgent) [[unlikely]]
-@@ -293,13 +295,22 @@
+@@ -294,13 +296,27 @@
      GUniquePtr<RiceCredentials> credentials(rice_credentials_new(user.utf8().data(), password.utf8().data()));
      GST_DEBUG_OBJECT(agent, "isTurns: %d address: %s riceAddress: %p", isTurns, address.ascii().data(), riceAddress.get());
  
@@ -37,15 +37,20 @@ LDS-Features: webrtc_turn_tls
      if (!riceAddress) [[unlikely]]
          return;
  
-+    if (ldsRelayTls) {
++    if (relayTransport == RICE_TRANSPORT_TYPE_TCP && ldsObfuscatesCandidates()) {
++        // Rice identifies a connection by address alone. A second URL must not change
++        // the first allocation's TLS identity or turn a plain connection into TLS.
 +        Locker locker { agent->priv->ldsTlsLock };
-+        agent->priv->ldsTlsNames.set(riceAddressToString(riceAddress.get()), tlsName);
++        auto name = ldsRelayTls ? tlsName.isolatedCopy() : String { };
++        auto entry = agent->priv->ldsTlsNames.add(riceAddressToString(riceAddress.get()), name);
++        if (!entry.isNewEntry && entry.iterator->value != name)
++            return;
 +    }
 +
      GUniquePtr<RiceTurnConfig> config(rice_turn_config_new(relayTransport, riceAddress.get(), credentials.get()));
      // LDS (patch 0066): the allocation Safari's libwebrtc asks for, one relay of the server's own address family and
      // the plain USERNAME (RFC 5766); requiring RFC 8489's USERHASH made every server without it (coturn) refuse.
-@@ -335,6 +346,10 @@
+@@ -336,6 +352,10 @@
      // TLS, so a server Safari reaches gave no relay candidate.
      if (!transport)
          transport = isTurns ? "tcp"_s : "udp"_s;
@@ -56,16 +61,20 @@ LDS-Features: webrtc_turn_tls
  
      if (transport == "tcp"_s)
          relayTransport = RICE_TRANSPORT_TYPE_TCP;
-@@ -346,7 +361,7 @@
+@@ -346,8 +366,10 @@
+     auto port = url.port().value();
  
      const auto& host = url.host();
-     if (URL::hostIsIPAddress(host)) {
+-    if (URL::hostIsIPAddress(host)) {
 -        webkitGstWebRTCIceAgentAddRiceTurnServer(agent, url.hostAndPort(), isTurns, url.user(), url.password(), relayTransport);
-+        webkitGstWebRTCIceAgentAddRiceTurnServer(agent, url.hostAndPort(), isTurns, url.user(), url.password(), relayTransport, host.toString());
++    bool bracketed = host.startsWith('[') && host.endsWith(']');
++    if (bracketed || URL::hostIsIPAddress(host)) {
++        auto name = bracketed ? host.substring(1, host.length() - 2) : host;
++        webkitGstWebRTCIceAgentAddRiceTurnServer(agent, url.hostAndPort(), isTurns, url.user(), url.password(), relayTransport, name.toString());
          return;
      }
  
-@@ -367,7 +382,7 @@
+@@ -368,7 +390,7 @@
      builder.append(':', port);
      auto turnAddress = builder.toString();
      GST_DEBUG_OBJECT(agent, "TURN address resolved to %s", turnAddress.ascii().data());
@@ -74,7 +83,7 @@ LDS-Features: webrtc_turn_tls
  }
  
  static gboolean webkitGstWebRTCIceAgentAddTurnServer(GstWebRTCICE* ice, const gchar* uri)
-@@ -986,7 +1001,12 @@
+@@ -995,7 +1017,12 @@
  
      auto from = riceAddressToString(socket.from);
      auto to = riceAddressToString(socket.to);
@@ -82,7 +91,7 @@ LDS-Features: webrtc_turn_tls
 +    String tlsName; // LDS (0083): the host a turns: server's TLS names, for the relay
 +    if (socket.transport == RICE_TRANSPORT_TYPE_TCP) {
 +        Locker locker { agent->priv->ldsTlsLock };
-+        tlsName = agent->priv->ldsTlsNames.get(to);
++        tlsName = agent->priv->ldsTlsNames.get(to).isolatedCopy();
 +    }
 +    backend->allocateSocket(socket.stream_id, socket.component_id, toRTCIceProtocol(socket.transport), WTF::move(from), WTF::move(to), WTF::move(tlsName));
  }
@@ -101,7 +110,7 @@ LDS-Features: webrtc_turn_tls
  protected:
 --- a/Source/WebKit/NetworkProcess/webrtc/rice/RiceBackend.cpp
 +++ b/Source/WebKit/NetworkProcess/webrtc/rice/RiceBackend.cpp
-@@ -213,12 +213,22 @@
+@@ -215,12 +215,22 @@
  }
  
  // The relay's port for one connection to `to` (an address the agent resolved), or nullopt when it refuses.
@@ -126,7 +135,7 @@ LDS-Features: webrtc_turn_tls
      GUniqueOutPtr<GError> error;
      auto socket = adoptGRef(g_socket_new(G_SOCKET_FAMILY_IPV4, G_SOCKET_TYPE_DATAGRAM, G_SOCKET_PROTOCOL_UDP, &error.outPtr()));
      if (!socket)
-@@ -231,7 +241,7 @@
+@@ -233,7 +243,7 @@
          return std::nullopt;
      std::array<uint8_t, 16> reply;
      auto received = g_socket_receive(socket.get(), reinterpret_cast<char*>(reply.data()), reply.size(), nullptr, &error.outPtr());
@@ -135,7 +144,7 @@ LDS-Features: webrtc_turn_tls
          return std::nullopt;
      return static_cast<uint16_t>((reply[4] << 8) | reply[5]);
  }
-@@ -750,7 +760,7 @@
+@@ -757,7 +767,7 @@
      rice_sockets_set_tos(sockets.get(), value);
  }
  
@@ -144,7 +153,7 @@ LDS-Features: webrtc_turn_tls
  {
      // Old rice-io versions lack socket close notifications support and socket timeout configuration support.
  #if !RICE_CHECK_VERSION(0, 4, 3)
-@@ -762,7 +772,7 @@
+@@ -769,7 +779,7 @@
      auto relay = ldsRelayPort();
      std::optional<uint16_t> relayTcpPort;
      if (relay) { // LDS (0082): a connection from the relay, never from this host's interfaces

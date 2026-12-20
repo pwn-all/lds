@@ -430,7 +430,7 @@ async def test_browser_noise_across_captures_is_marked_in_snapshot_and_plan(api,
         await s.commit()
     assert await container.extras["device_lab"].registry.revalidate_stale() == 1
     again = (await api.get(f"/device-lab/snapshots/{first['id']}")).json()
-    assert again["validation"]["validator_version"] == "2" and "browser_noise" not in str(again["validation"])
+    assert again["validation"]["validator_version"] == "3" and "browser_noise" not in str(again["validation"])
 
 
 async def test_snapshot_size_limit_and_doc_hint(api, container):

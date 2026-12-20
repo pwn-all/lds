@@ -317,3 +317,52 @@ def test_a_collector_1_13_document_keeps_mixvisit_mime_and_the_default_camera():
     after = copy.deepcopy(before)
     after["cameras"][1] |= {**seen, "photo": "unsupported"}
     assert camera_modes(after, "android") == camera_modes(before, "android") != {}
+
+
+@pytest.mark.parametrize(("cat", "name", "value"), [
+    ("capabilities", "battery", {"level": 2, "charging": True}),
+    ("capabilities", "sensors", {"motion": {}, "orientation": 1}),
+    ("capabilities", "connection", {"type": "wifi", "downlink_max": -10}),
+    ("capabilities", "camera_modes", {"main": {"ladder": 1}}),
+    ("capabilities", "camera_modes", {"cameras": 1}),
+    ("capabilities", "webrtc_ice", {"host": [{}]}),
+    ("browser", "http_headers", {"headers": [["a"]]}),
+    ("platform", "ua_data", {"brands": [{"brand": []}]}),
+    ("fonts", "faces", [{"sha256": [1]}]),
+])
+def test_nested_capture_types_are_invalid_and_excluded_from_planning(cat, name, value):
+    from lds.devicelab.resolve import resolve
+    from lds.devicelab.schemas import DeviceSnapshotDoc
+    from tests.unit.test_devicelab_resolve import host, profile
+
+    doc = load("windows_chrome_nvidia")
+    doc["observations"] = [o for o in doc["observations"] if (o["category"], o["name"]) != (cat, name)]
+    doc["observations"].append({"category": cat, "name": name, "status": "available", "value": value})
+    r = resolve(profile(), {"s1": DeviceSnapshotDoc.model_validate(doc)}, host())
+    assert r.env is not None
+    assert "type" in codes(validate_snapshot(doc), "error")
+
+
+def test_extreme_capture_numbers_cannot_overflow_validation():
+    doc = load("windows_chrome_nvidia")
+    doc["benchmarks"][0]["samples"] = [1.0, 1e240]
+    assert validate_snapshot(doc).status == "INVALID"
+    doc = load("windows_chrome_nvidia")
+    obs(doc, "display", "screen_width")["value"] = 10**400
+    assert validate_snapshot(doc).status == "INVALID"
+
+
+def test_ipados_full_available_screen_can_be_in_the_other_orientation():
+    from lds.devicelab import engines
+    from lds.devicelab.schemas import DeviceSnapshotDoc
+
+    doc = load("macos_safari_m1")
+    doc["device"]["platform"] = "ipados"
+    obs(doc, "platform", "os_family")["value"] = "ipados"
+    for field, value in (("screen_width", 768), ("screen_height", 1024), ("avail_width", 1024), ("avail_height", 768)):
+        obs(doc, "display", field)["value"] = value
+    assert "avail_exceeds_screen" not in codes(validate_snapshot(doc))
+    avail = engines.webkit_device({"platform": DeviceSnapshotDoc.model_validate(doc)})["avail"]
+    assert (avail["width"], avail["height"]) == (1024, 768)
+    obs(doc, "display", "avail_width")["value"] = 1025
+    assert "avail_exceeds_screen" in codes(validate_snapshot(doc), "error")

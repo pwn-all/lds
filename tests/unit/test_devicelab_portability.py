@@ -333,3 +333,25 @@ async def test_profile_version_survives_import(api, tmp_path):
     r = (await upload(api, v2, mode="apply", decisions={prof["id"]: "copy"})).json()
     new = next(i["new_id"] for i in r["items"] if i["result"] == "copied" and i["kind"] == "profile")
     assert (await api.get(f"/device-lab/profiles/{new}")).json()["profile_version"] == 2
+
+
+@pytest.mark.parametrize("bad", [{"media": {"devices": 1}}, {"media": {"camera": {"settings": {}}, "cameras": 1}},
+                                  {"snapshot": {"format": "lds.device-snapshot", "observations": [{"name": []}]}}])
+async def test_invalid_capture_wrappers_are_bad_imports(api, bad):
+    body = json.dumps({"snapshot": fixture("android_chrome"), **bad}).encode()
+    r = await upload(api, body)
+    assert r.status_code == 400 and r.json()["code"] == "bad_import"
+
+
+async def test_oversize_snapshot_is_rejected_at_preview(api):
+    doc = fixture("android_chrome")
+    doc["observations"].append({"category": "browser", "name": "extra", "value": "x" * (4 << 20),
+                                "status": "available"})
+    r = await upload(api, json.dumps(doc).encode())
+    assert r.status_code == 413 and r.json()["code"] == "too_large"
+
+
+async def test_import_limits_preview_expansion(api):
+    data = json.dumps({"format": "lds.device-lab-export", "schema_version": 1, "devices": [{}] * 10001})
+    r = await upload(api, data.encode())
+    assert r.status_code == 413 and r.json()["code"] == "too_many_items"

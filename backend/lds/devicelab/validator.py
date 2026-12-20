@@ -30,9 +30,8 @@ from lds.services.chrome_ranges import TYPICAL_DPR
 if TYPE_CHECKING:
     from lds.devicelab.resolve import HostInfo
 
-VALIDATOR_VERSION = "2"  # 2: render category, browser noise (Registry.revalidate_stale updates stored reports)
-# A lab profile's report: 3, one platform per profile (LabProfiles.revalidate_stale at start)
-PROFILE_VALIDATOR_VERSION = "3"
+VALIDATOR_VERSION = "3"  # nested observations and iPadOS screen orientation
+PROFILE_VALIDATOR_VERSION = "4"
 
 # Parameter catalog v1: category -> name -> value type. Unknown names are only checked structurally.
 CATALOG: dict[str, dict[str, str]] = {
@@ -348,7 +347,9 @@ def _structure(doc: DeviceSnapshotDoc, issues: Issues) -> None:
                 "error",
                 "structure",
                 "type",
-                f"{p} must be a {kind}, got {type(o.value).__name__}",
+                f"{p} has invalid fields"
+                if not kind or isinstance(o.value, _TYPES.get(kind, ()))
+                else f"{p} must be a {kind}, got {type(o.value).__name__}",
                 category=o.category,
                 parameter=p,
             )
@@ -383,13 +384,64 @@ def _structure(doc: DeviceSnapshotDoc, issues: Issues) -> None:
 def well_typed(category: str, name: str, value: Any) -> bool:
     """The value has its catalog type (names outside the catalog: any)."""
     kind = CATALOG.get(category, {}).get(name)
-    if not kind or kind == "any":
-        return True
-    return isinstance(value, _TYPES[kind]) and isinstance(value, bool) == (kind == "bool")
+    if kind and kind != "any" and (not isinstance(value, _TYPES[kind]) or isinstance(value, bool) != (kind == "bool")):
+        return False
+    if kind in ("num", "int"):
+        return _num(value) is not None
+    if category == "platform" and name == "ua_data":
+        high = value.get("high_entropy") or {}
+        return isinstance(high, dict) and all(
+            isinstance(items, list) and all(isinstance(b, dict) and isinstance(b.get("brand"), str) for b in items)
+            for items in (value.get("brands") or [], high.get("fullVersionList") or [])
+        )
+    if category == "browser" and name == "http_headers":
+        headers = value.get("headers", [])
+        return isinstance(headers, list) and all(
+            isinstance(h, list) and len(h) == 2 and all(isinstance(x, str) for x in h) for h in headers
+        )
+    if category == "fonts" and name == "faces":
+        return all(isinstance(f, dict) and (f.get("sha256") is None or isinstance(f["sha256"], str)) for f in value)
+    if category == "capabilities":
+        if name == "sensors":
+            return all(
+                value.get(k) is None or isinstance(value[k], dict) for k in ("motion", "orientation", "absolute")
+            )
+        if name == "battery" and value.get("level") is not None:
+            level = _num(value["level"])
+            return level is not None and 0 <= level <= 1
+        if name == "connection" and value.get("downlink_max") is not None:
+            speed = _num(value["downlink_max"])
+            return speed is not None and 0 <= speed <= 1000000
+        if name == "webrtc_ice":
+            return all(
+                isinstance(value.get(k, []), list) and all(isinstance(x, str) for x in value.get(k, []))
+                for k in ("host", "protocols", "types")
+            )
+        if name == "camera_modes":
+            return (
+                isinstance(value, dict)
+                and isinstance(value.get("cameras", []), list)
+                and all(_camera(cam) for cam in [value.get("main") or {}, *value.get("cameras", [])])
+            )
+        if name == "camera_default":
+            return _camera(value)
+    return True
+
+
+def _camera(cam: Any) -> bool:
+    if not isinstance(cam, dict) or not isinstance(cam.get("ladder") or [], list):
+        return False
+    caps = cam.get("capabilities") or {}
+    return (
+        isinstance(caps, dict)
+        and all(isinstance(caps.get(k) or {}, dict) for k in ("width", "height", "zoom", "frameRate"))
+        and isinstance(caps.get("whiteBalanceMode") or [], list)
+        and "default" not in cam
+    )
 
 
 def _num(v: Any) -> float | None:
-    return float(v) if isinstance(v, int | float) and not isinstance(v, bool) else None
+    return float(v) if isinstance(v, int | float) and not isinstance(v, bool) and abs(v) <= 1e100 else None
 
 
 def _ranges(doc: DeviceSnapshotDoc, issues: Issues) -> None:
@@ -431,6 +483,9 @@ def _ranges(doc: DeviceSnapshotDoc, issues: Issues) -> None:
                 category=b.category,
                 parameter=b.name,
             )
+            continue
+        if any(x > 1e100 for x in b.samples):  # leave room to square deviations and sum a thousand of them
+            issues.add("error", "structure", "range", f"{p}: sample too large for statistics", parameter=b.name)
             continue
         stats, out, stab = st.recompute(b)
         if (stats is None) != (b.stats is None) or (
@@ -559,9 +614,16 @@ def _logic(doc: DeviceSnapshotDoc, issues: Issues) -> None:
             category="browser",
             parameter="browser.touch",
         )
+    # iPadOS WebKit can give the full available area in the other orientation.
+    rotated = (
+        v("platform", "os_family") == "ipados"
+        and eng == "webkit"
+        and (v("display", "avail_width"), v("display", "avail_height"))
+        == (v("display", "screen_height"), v("display", "screen_width"))
+    )
     for dim in ("width", "height"):
         screen, avail, inner = (_num(v("display", f"{k}_{dim}")) for k in ("screen", "avail", "inner"))
-        if screen and avail and avail > screen:
+        if screen and avail and avail > screen and not rotated:
             issues.add(
                 "error",
                 "logic",

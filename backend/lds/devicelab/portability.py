@@ -28,6 +28,7 @@ from lds.devicelab.registry import changed, new_snapshot
 from lds.devicelab.schemas import (
     BUNDLE_FORMAT,
     EXPORT_FORMAT,
+    MAX_DOC_BYTES,
     SNAPSHOT_FORMAT,
     BundleRequest,
     DeviceSnapshotDoc,
@@ -37,6 +38,7 @@ from lds.devicelab.schemas import (
     ExportSnapshotItem,
     LabProfileCreate,
     ValidationReport,
+    canonical_json,
     canonical_sha256,
 )
 from lds.devicelab.validator import validate_profile, validate_snapshot
@@ -44,6 +46,7 @@ from lds.importers.config_files import upgrade_lab_settings
 from lds.models.orm import LabDevice, LabProfile, LabSnapshot, new_id
 from lds.services.archive import SafeZip
 
+MAX_ITEMS = 10000  # each item expands into a preview row and potentially a database lookup
 MAX_UPLOAD = 32 << 20
 MAX_TOTAL, MAX_MEMBER = 64 << 20, 16 << 20  # inside a bundle
 ID = re.compile(r"^[A-Za-z0-9_-]{1,36}$")  # ids LDS makes: uuid4 / uuid5
@@ -56,11 +59,18 @@ def capture_run_snapshot(run: dict[str, Any]) -> dict[str, Any]:
     records them now (Device Lab's microphone latency, the cameras' modes and controls); a device list the page made
     before the grant (no labels), or none (collector 1.0), becomes the media part's, made after it."""
     doc: dict[str, Any] = run["snapshot"]
-    media = run.get("media") if isinstance(run.get("media"), dict) else {}
+    media = run["media"] if isinstance(run.get("media"), dict) else {}
+    for key in ("devices", "cameras"):
+        if media.get(key) is not None and not isinstance(media[key], list):
+            raise ValueError(f"media.{key} must be an array")
     obs = doc.get("observations")
     if not isinstance(obs, list):
         return doc
-    names = {o.get("name") for o in obs if isinstance(o, dict)}
+    names = {
+        o["name"]
+        for o in obs
+        if isinstance(o, dict) and o.get("category") == "capabilities" and isinstance(o.get("name"), str)
+    }
 
     def clean(track: Any) -> dict[str, Any]:
         out = dict(track)
@@ -70,6 +80,7 @@ def capture_run_snapshot(run: dict[str, Any]) -> dict[str, Any]:
         return out
 
     added = []
+    value: Any
     mic = media.get("microphone")
     if isinstance(mic, dict) and "microphone_modes" not in names:
         value = {k: clean(mic).get(k) if isinstance(mic.get(k), dict) else None for k in ("settings", "capabilities")}
@@ -89,7 +100,11 @@ def capture_run_snapshot(run: dict[str, Any]) -> dict[str, Any]:
     listed = [d for d in media.get("devices") or [] if isinstance(d, dict) and d.get("kind") and d.get("label")]
     out = []
     for o in obs:
-        value = o.get("value") if isinstance(o, dict) and o.get("name") == "media_devices" else None
+        value = (
+            o.get("value")
+            if isinstance(o, dict) and (o.get("category"), o.get("name")) == ("capabilities", "media_devices")
+            else None
+        )
         if listed and isinstance(value, list) and not any(isinstance(d, dict) and d.get("label") for d in value):
             o = {**o, "value": [{"kind": d["kind"], "label": d["label"], "facing": d.get("facing")} for d in listed]}
         out.append(o)
@@ -352,6 +367,8 @@ class Portability:
 
     @staticmethod
     def _items(raw: dict[str, list[Any]]) -> list[Item]:
+        if sum(map(len, raw.values())) > MAX_ITEMS:
+            raise LdsError("too_many_items", f"imports are limited to {MAX_ITEMS} items", status=413)
         items: list[Item] = []
         seen: set[tuple[str, str]] = set()
         for kind, model in ITEM_MODELS.items():
@@ -384,7 +401,12 @@ class Portability:
                     it.action, it.warnings = "invalid", ["duplicate id in this import"]
                 seen.add((kind, it.id))
                 if kind == "snapshot":
-                    if canonical_sha256(it.model.doc) != it.model.sha256:
+                    data = canonical_json(it.model.doc.model_dump(mode="json"))
+                    if len(data) > MAX_DOC_BYTES:
+                        raise LdsError(
+                            "too_large", f"snapshot documents are limited to {MAX_DOC_BYTES >> 20} MiB", status=413
+                        )
+                    if hashlib.sha256(data).hexdigest() != it.model.sha256:
                         it.action, it.warnings = "invalid", ["integrity: the document does not match its sha256"]
                     else:
                         it.report = validate_snapshot(it.model.doc)

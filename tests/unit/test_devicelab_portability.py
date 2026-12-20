@@ -355,3 +355,41 @@ async def test_import_limits_preview_expansion(api):
     data = json.dumps({"format": "lds.device-lab-export", "schema_version": 1, "devices": [{}] * 10001})
     r = await upload(api, data.encode())
     assert r.status_code == 413 and r.json()["code"] == "too_many_items"
+
+
+async def test_copy_remaps_same_named_device_and_snapshot_independently(api):
+    doc = fixture("android_chrome")
+    raw = json.dumps(doc).encode()
+    imported = (await upload(api, raw, mode="apply")).json()
+    sid = next(i["id"] for i in imported["items"] if i["kind"] == "snapshot")
+    data = (await api.get("/device-lab/export", params={"kind": "snapshot", "id": sid})).json()
+    data["devices"][0]["id"] = sid
+    data["snapshots"][0]["device_id"] = sid
+    body = json.dumps(data).encode()
+    assert (await upload(api, body, mode="apply")).json()["counts"]["created"] == 1
+    copied = (await upload(api, body, mode="apply", decisions={sid: "copy"})).json()
+    assert copied["counts"]["copied"] == 2
+    ids = {i["kind"]: i["new_id"] for i in copied["items"]}
+    snapshot = (await api.get(f"/device-lab/snapshots/{ids['snapshot']}")).json()
+    assert snapshot["device_id"] == ids["device"] != ids["snapshot"]
+
+
+async def test_skipping_a_conflict_validates_the_profile_against_the_local_snapshot(api, container, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from lds.devicelab.schemas import DeviceSnapshotDoc, canonical_sha256
+    from tests.unit.test_devicelab_resolve import GPU_STRINGS, host
+
+    monkeypatch.setattr(container.extras["device_lab"], "host_info", AsyncMock(return_value=host(features=GPU_STRINGS)))
+    snap, _, profile = await make_source(api)
+    data = (await api.get("/device-lab/export", params={"kind": "profile", "id": profile["id"]})).json()
+    data["profiles"][0]["id"] = "new-profile"
+    incoming = next(s for s in data["snapshots"] if s["id"] == snap["id"])
+    next(o for o in incoming["doc"]["observations"] if o["name"] == "screen_width")["value"] = "bad"
+    incoming["sha256"] = canonical_sha256(DeviceSnapshotDoc.model_validate(incoming["doc"]))
+    result = (await upload(api, json.dumps(data).encode(), mode="apply")).json()
+    skipped = next(i for i in result["items"] if i["id"] == snap["id"])
+    assert (skipped["validation_status"], skipped["result"]) == ("INVALID", "skipped")
+    saved = (await api.get("/device-lab/profiles/new-profile")).json()
+    assert saved["source_snapshot_id"] == snap["id"]
+    assert saved["validation_status"] == profile["validation_status"] != "INVALID"

@@ -209,10 +209,10 @@ class _Plan:
     """Id remapping of copied items: references follow their copies."""
 
     def __init__(self) -> None:
-        self.ids: dict[str, str] = {}
+        self.ids: dict[tuple[Kind, str], str] = {}
 
-    def map(self, ident: str) -> str:
-        return self.ids.get(ident, ident)
+    def map(self, ident: str, kind: Kind = "snapshot") -> str:
+        return self.ids.get((kind, ident), ident)
 
     def profile(self, m: ExportProfileItem) -> LabProfileCreate:
         spec = _spec(m)
@@ -441,7 +441,7 @@ class Portability:
                 it.result = "skipped"
             elif dec == "copy" and it.action != "new":
                 it.result, it.new_id = "copied", new_id()
-                plan.ids[it.id] = it.new_id
+                plan.ids[it.kind, it.id] = it.new_id
             elif dec == "replace" and it.action == "conflict":
                 it.result = "replaced"
             elif dec == "replace":
@@ -464,7 +464,7 @@ class Portability:
             if it.result not in CREATES:
                 continue
             if it.kind == "snapshot":
-                missing = set() if plan.map(it.model.device_id) in devices else {it.model.device_id}
+                missing = set() if plan.map(it.model.device_id, "device") in devices else {it.model.device_id}
             elif it.kind == "profile":
                 missing = referenced(plan.profile(it.model)) - snapshots
             else:
@@ -504,7 +504,9 @@ class Portability:
             i for it in items if it.kind == "profile" and it.result in CREATES for i in referenced(_spec(it.model))
         }
         docs, status = await self.lab.registry.docs(wanted)
-        status |= {it.new_id or it.id: it.validation_status for it in items if it.kind == "snapshot" and it.report}
+        status |= {
+            it.new_id or it.id: it.validation_status for it in items if it.kind == "snapshot" and it.result in CREATES
+        }
         host = await self.lab.host_info()
         for it in items:
             if it.kind == "profile" and it.result in CREATES:
@@ -539,7 +541,11 @@ class Portability:
                         continue
                     rid = it.new_id or it.id
                     if kind == "snapshot":
-                        s.add(new_snapshot(plan.map(it.model.device_id), it.model.doc, "import", it.model.note, id=rid))
+                        s.add(
+                            new_snapshot(
+                                plan.map(it.model.device_id, "device"), it.model.doc, "import", it.model.note, id=rid
+                            )
+                        )
                         continue
                     fields: dict[str, Any] = (
                         it.model.model_dump(exclude={"id"})

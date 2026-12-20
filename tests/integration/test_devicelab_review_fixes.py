@@ -294,3 +294,47 @@ async def test_inbox_does_not_follow_links(container, tmp_path):
     assert listener.inbox_list() == []
     with pytest.raises(NotFound):
         listener.inbox_get(item)
+
+
+async def test_inbox_ignores_damaged_records_without_losing_good_ones(container):
+    from lds.core.errors import LdsError
+
+    lab = container.extras["device_lab"]
+    good = _inbox_item(lab)
+    bad = "00000000-0000-4000-8000-000000000003"
+    path = lab.lan.inbox / f"{bad}.json"
+    for text in ("[]", "{", json.dumps({"id": bad, "doc": [], "received_at": "today"})):
+        path.write_text(text)
+        assert [row["id"] for row in lab.lan.inbox_list()] == [good]
+        with pytest.raises(LdsError) as err:
+            lab.lan.inbox_get(bad)
+        assert err.value.code == "bad_inbox_item"
+
+
+@pytest.mark.parametrize("collision", [True, False])
+async def test_lan_rejection_preserves_existing_records_and_submission_budget(container, monkeypatch, collision):
+    from unittest.mock import AsyncMock, Mock
+
+    lab = container.extras["device_lab"]
+    item = _inbox_item(lab)
+    listener = lab.lan
+    original = listener.inbox_get(item)
+    doc = fixture("android_chrome")
+    doc["observations"] = [{"category": "display", "name": "screen_width", "status": "available", "value": 900}]
+    doc.pop("benchmarks", None)
+    doc.pop("errors", None)
+    body = json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode()
+    if collision:
+        monkeypatch.setattr(lan_mod, "new_id", lambda: item)
+    else:
+        stored = lan_mod.DeviceSnapshotDoc.model_validate_json(body).model_dump(mode="json")
+        assert len(lan_mod.canonical_json(stored)) > len(body)
+        monkeypatch.setattr(lan_mod, "MAX_DOC_BYTES", len(body))
+    monkeypatch.setattr(listener, "server", object())
+    monkeypatch.setattr(listener, "_reply", AsyncMock())
+    listener.state = {"max_submissions": 2, "submissions": 0}
+    headers = {"content-type": "application/json", "content-length": str(len(body))}
+    await listener._submit(Mock(readexactly=AsyncMock(return_value=body)), Mock(get_extra_info=lambda key: None), headers)
+    assert listener._reply.await_args.args[1] == (409 if collision else 413)
+    assert listener.state["submissions"] == 0
+    assert listener.inbox_get(item) == original and len(listener.inbox_list()) == 1

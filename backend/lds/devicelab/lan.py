@@ -33,7 +33,7 @@ from lds.core.errors import Conflict, LdsError, NotFound
 from lds.core.logging import redactor
 from lds.core.paths import ensure_private_dir
 from lds.devicelab.registry import changed
-from lds.devicelab.schemas import MAX_DOC_BYTES, DeviceSnapshotDoc, LanCaptureStart
+from lds.devicelab.schemas import MAX_DOC_BYTES, DeviceSnapshotDoc, LanCaptureStart, canonical_json
 from lds.models.orm import new_id
 
 CAPTURE_PAGE = Path(__file__).resolve().parents[1] / "web" / "dist" / "capture.html"
@@ -49,6 +49,7 @@ _REASONS = {
     201: "Created",
     400: "Bad Request",
     404: "Not Found",
+    409: "Conflict",
     411: "Length Required",
     413: "Payload Too Large",
     415: "Unsupported Media Type",
@@ -240,6 +241,9 @@ class LanCapture:
             return await self._reply(
                 writer, 400, json.dumps({"error": "invalid snapshot document", "details": errors}).encode()
             )
+        data = doc.model_dump(mode="json")
+        if len(canonical_json(data)) > MAX_DOC_BYTES:
+            return await self._reply(writer, 413, b'{"error":"the stored document would exceed 4 MiB"}')
         # stopped while this request was in flight, or the last slot is taken: the check and the reservation of a
         # slot run with no await between them, so concurrent requests cannot pass the cap
         if self.server is None or self.state["submissions"] >= self.state["max_submissions"]:
@@ -251,11 +255,19 @@ class LanCapture:
             "id": item_id,
             "received_at": datetime.now(UTC).isoformat(),
             "remote": peer[0] if peer else None,
-            "doc": doc.model_dump(mode="json"),
+            "doc": data,
         }
         path = self.inbox / f"{item_id}.json"
         try:
-            with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            self.state["submissions"] -= 1
+            return await self._reply(writer, 409, b'{"error":"inbox item already exists"}')
+        except OSError:
+            self.state["submissions"] -= 1
+            raise
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(record, f)
         except BaseException:
             path.unlink(missing_ok=True)
@@ -299,13 +311,30 @@ class LanCapture:
             raise NotFound("inbox item", item_id)
         return p
 
+    @staticmethod
+    def _record(path: Path) -> dict[str, Any]:
+        try:
+            data = json.loads(path.read_bytes())
+            if (
+                isinstance(data, dict)
+                and data.get("id") == path.stem
+                and isinstance(data.get("doc"), dict)
+                and isinstance(data.get("received_at"), str)
+            ):
+                return data
+        except FileNotFoundError:
+            raise NotFound("inbox item", path.stem) from None
+        except (ValueError, RecursionError):
+            pass
+        raise LdsError("bad_inbox_item", "invalid inbox record", status=422)
+
     def inbox_list(self) -> builtins.list[dict[str, Any]]:
         out = []
         for p in sorted(self.inbox.glob("*.json"), key=lambda p: p.lstat().st_mtime, reverse=True):
             if not _ID.fullmatch(p.stem) or p.is_symlink() or not p.is_file():
                 continue
-            with contextlib.suppress(ValueError, OSError, KeyError):
-                r = json.loads(p.read_bytes())
+            with contextlib.suppress(LdsError, OSError):
+                r = self._record(p)
                 doc = r["doc"]
                 out.append(
                     {
@@ -320,8 +349,7 @@ class LanCapture:
         return out
 
     def inbox_get(self, item_id: str) -> dict[str, Any]:
-        data: dict[str, Any] = json.loads(self._path(item_id).read_bytes())
-        return data
+        return self._record(self._path(item_id))
 
     def inbox_delete(self, item_id: str) -> None:
         self._path(item_id).unlink()
@@ -337,7 +365,7 @@ class LanCapture:
         except FileNotFoundError:
             raise NotFound("inbox item", item_id) from None
         try:
-            yield json.loads(taken.read_bytes())
+            yield self._record(taken)
         except BaseException:
             taken.rename(p)
             raise

@@ -2,7 +2,7 @@
 // Live view of one page: frames (JPEG from CDP Page.screencastFrame, or a WebKit session's PNG) drawn on a canvas,
 // mouse/wheel/keyboard forwarded as input events in page CSS pixels. `path`: another stream (a Device Lab WebKit
 // session's); `touch`: the device is a touch screen, so the mouse's press, drag and release are one finger's touches.
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { onBeforeUnmount, ref, watch } from 'vue'
 import { wsUrl } from '../../api/client'
 import type { FlowStep } from '../../api/types'
 
@@ -177,7 +177,10 @@ function key(event: 'keyDown' | 'keyUp', e: KeyboardEvent): void {
 }
 
 defineExpose({ send, reconnect: connect })
-onMounted(connect)
+watch(() => [props.profileId, props.path, props.targetId] as const, () => {
+  retries = 0
+  connect()
+}, { immediate: true, flush: 'post' })
 onBeforeUnmount(() => {
   clearTimeout(retryTimer)
   cancelAnimationFrame(moveFrame)

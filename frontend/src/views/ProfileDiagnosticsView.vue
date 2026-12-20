@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { api } from '../api/client'
 import type { BrowserDiagnostics } from '../api/types'
 import EmptyState from '../components/EmptyState.vue'
@@ -22,13 +22,17 @@ const busy = ref(false)
 const report = ref<BrowserDiagnostics | null>(null)
 
 async function run(): Promise<void> {
+  const asked = props.id
   busy.value = true
   try {
-    report.value = await api<BrowserDiagnostics>(store.path(props.id, '/diagnostics'), {
+    const row = await api<BrowserDiagnostics>(store.path(asked, '/diagnostics'), {
       method: 'POST',
       query: { stun: stun.value.trim() || null, camera: camera.value },
     })
+    if (asked !== props.id) return
+    report.value = row
   } catch (e) {
+    if (asked !== props.id) return
     ui.error(e, 'Diagnostics failed')
   } finally {
     busy.value = false
@@ -43,6 +47,10 @@ async function start(): Promise<void> {
   }
 }
 
+watch(() => props.id, () => {
+  report.value = null
+  if (!profile.value) store.load().catch((e: unknown) => ui.error(e, 'Could not load profiles'))
+})
 onMounted(() => {
   if (!profile.value) store.load().catch((e: unknown) => ui.error(e, 'Could not load profiles'))
 })

@@ -85,9 +85,13 @@ watch(
 
 async function loadRuntime(): Promise<void> {
   if (!running.value) return
+  const asked = props.id
   try {
-    runtime.value = await api<RuntimeStatus>(store.path(props.id, '/runtime'))
+    const row = await api<RuntimeStatus>(store.path(asked, '/runtime'))
+    if (asked !== props.id) return
+    runtime.value = row
   } catch {
+    if (asked !== props.id) return
     runtime.value = null
   }
 }
@@ -142,6 +146,15 @@ function focusPanel(on: boolean, id: string): void {
 }
 watch(syncing, (on) => focusPanel(on, 'h-live-sync'))
 watch(sharing, (on) => focusPanel(on, 'h-live-share'))
+watch(() => props.id, () => {
+  runtime.value = null
+  wanted.value = shown.value = null
+  url.value = ''
+  recording.value = false
+  recorded.value = []
+  sharing.value = syncing.value = false
+  void loadRuntime()
+})
 onMounted(async () => {
   if (!profile.value) await store.load().catch((e: unknown) => ui.error(e, 'Could not load profiles'))
   void loadRuntime()
@@ -285,7 +298,7 @@ function closeMore(): void {
             <Icon name="plus" /><span class="sr-only">Open the address in a new tab of this profile</span>
           </button>
         </form>
-        <Screencast v-if="running" ref="screen" :key="wanted ?? 'auto'" :profile-id="id" :target-id="wanted" @started="shown = $event" @step="addRecordedStep" @recording="recording = $event" />
+        <Screencast v-if="running" ref="screen" :key="`${id}:${wanted ?? 'auto'}`" :profile-id="id" :target-id="wanted" @started="shown = $event" @step="addRecordedStep" @recording="recording = $event" />
         <div v-else class="card grid aspect-[16/10] max-h-full w-full place-items-center">
           <!-- the header's Start is the one start action (one filled button per view) -->
           <EmptyState icon="monitor" :title="`The live view needs a running profile${profile ? ` (now ${humanise(profile.status)})` : ''}.`" />

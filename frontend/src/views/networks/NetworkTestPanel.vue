@@ -32,10 +32,14 @@ const lastCheck = computed(() => {
 const view = computed(() => (shown.value ? history.value.find((e) => e.id === shown.value)?.report : null) ?? result.value)
 
 async function loadHistory(): Promise<void> {
+  const asked = props.network?.id ?? null
   try {
-    history.value = await api<NetworkCheckEntry[]>(`${base.value}/checks`)
+    const rows = await api<NetworkCheckEntry[]>(`${base.value}/checks`)
+    if ((props.network?.id ?? null) !== asked) return
+    history.value = rows
     if (!props.network) result.value = history.value[0]?.report ?? null
   } catch (e) {
+    if ((props.network?.id ?? null) !== asked) return
     ui.error(e, 'Check history')
   }
 }
@@ -43,6 +47,7 @@ watch(
   () => props.network?.id,
   () => {
     result.value = props.network?.last_test ?? null
+    history.value = []
     shown.value = null
     void loadHistory()
   },
@@ -50,17 +55,21 @@ watch(
 onMounted(loadHistory)
 
 async function run(trustHostKey?: string): Promise<void> {
+  const asked = props.network?.id ?? null
   busy.value = true
   try {
     const body = Object.fromEntries(Object.entries(form.value).filter(([, v]) => v.trim()).map(([k, v]) => [k, v.trim()]))
-    result.value = await api<NetworkTestResult>(`${base.value}/test`, {
+    const report = await api<NetworkTestResult>(`${base.value}/test`, {
       method: 'POST',
       body: trustHostKey ? { ...body, trust_host_key: trustHostKey } : body,
     })
+    if ((props.network?.id ?? null) !== asked) return
+    result.value = report
     shown.value = null
     if (props.network) await catalog.loadNetworks()
     await loadHistory()
   } catch (e) {
+    if ((props.network?.id ?? null) !== asked) return
     ui.error(e, 'Network test failed to run')
   } finally {
     busy.value = false

@@ -133,7 +133,7 @@ The licence of the fonts you import is your responsibility.
 ## 8. Live View and diagnostics
 
 **Live View** (the eye icon of a running profile) shows the page and takes your input; **Share tab** gives a
-view-only or interactive link for a set time; **Record actions** turns what you do into a flow. **Diagnostics**
+view-only link for a set time; **Record actions** turns what you do into a flow. **Diagnostics**
 (profile → Diagnostics) shows what sites see: the address, DNS, WebRTC, time zone, and whether the values agree with
 each other. **Diagnostics → Run doctor** checks the installation, as `lds doctor` does.
 

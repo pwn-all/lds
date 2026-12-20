@@ -43,10 +43,14 @@ const observations = computed(() =>
 
 async function load(): Promise<void> {
   const id = selectedId.value
-  if (!id) return void (snap.value = null)
+  snap.value = null
+  if (!id) return
   try {
-    snap.value = await api<LabSnapshot>(`device-lab/snapshots/${encodeURIComponent(id)}`)
+    const row = await api<LabSnapshot>(`device-lab/snapshots/${encodeURIComponent(id)}`)
+    if (id !== selectedId.value) return
+    snap.value = row
   } catch (e) {
+    if (id !== selectedId.value) return
     snap.value = null
     ui.error(e, 'Could not load the snapshot')
   }

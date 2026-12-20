@@ -23,7 +23,7 @@ import threading
 import unicodedata
 import zipfile
 import zlib
-from collections.abc import Iterable, Iterator
+from collections.abc import Generator, Iterable
 from pathlib import Path
 from typing import Any
 
@@ -112,6 +112,16 @@ def safe_name(name: str) -> str:
     return re.sub(r"[^\w.\- ()]", "_", unicodedata.normalize("NFC", name))
 
 
+def _font_name(name: str, n: int = 0) -> str:
+    """Keep the extension and any collision suffix within the library and filesystem limits."""
+    clean = Path(safe_name(name).lstrip(".") or "font")
+    suffix = (f" ({n})" if n else "") + clean.suffix
+    if clean.suffix.lower() not in FONT_EXTS:
+        return clean.name  # rejected before opening the file
+    stem = clean.stem[: 120 - len(suffix)].encode()[: 255 - len(suffix)].decode(errors="ignore")
+    return stem + suffix
+
+
 def parse_families(text: str) -> set[str]:
     """fc-list/fc-query '%{family}' lines: every (localized) name of a face, comma-separated."""
     return {name.replace("\\", "").strip() for line in text.splitlines() for name in re.split(r"(?<!\\),", line)} - {""}
@@ -133,7 +143,7 @@ class FontLibrary:
         if not _NAME.fullmatch(unicodedata.normalize("NFC", name)) or name.startswith("."):
             raise LdsError("bad_name", f"{name!r} is not a font file name")
         p = self.dir / name
-        if not p.is_file():
+        if p.is_symlink() or not p.is_file():
             raise NotFound("font", name)
         return p
 
@@ -155,7 +165,7 @@ class FontLibrary:
         """Each file with its faces, families and platform (platforms(): its OS and how LDS knows it, or None)."""
         out, tagged = [], await asyncio.to_thread(platforms, self.dir)
         for p in sorted(self.dir.iterdir()):
-            if p.is_file() and not p.name.startswith(".") and p.suffix.lower() in FONT_EXTS:
+            if not p.is_symlink() and p.is_file() and not p.name.startswith(".") and p.suffix.lower() in FONT_EXTS:
                 try:
                     faces = await self.faces(p)
                 except LdsError:
@@ -172,7 +182,7 @@ class FontLibrary:
         return out
 
     async def add(self, filename: str, data: bytes) -> dict[str, Any]:
-        safe = safe_name(Path(filename).name)[:120].lstrip(".") or "font"
+        safe = _font_name(Path(filename).name)
         if Path(safe).suffix.lower() not in FONT_EXTS:
             raise LdsError("font_type", f"{safe}: fonts are .ttf, .otf or .ttc files", status=415)
         if len(data) > MAX_FONT:
@@ -189,7 +199,7 @@ class FontLibrary:
             # the free name is picked after the last await: a concurrent upload of the same name cannot take it too
             target, n = self.dir / safe, 1
             while target.exists():
-                target = self.dir / f"{Path(safe).stem} ({n}){Path(safe).suffix}"
+                target = self.dir / _font_name(safe, n)
                 n += 1
             tmp.replace(target)
         except BaseException:
@@ -227,7 +237,7 @@ class FontLibrary:
             head = f.read(4)
         if source.suffix.lower() not in FONT_EXTS or not head.startswith(MAGIC):
             raise LdsError("font_type", f"{source.name} is not a TrueType/OpenType font", status=415)
-        safe = safe_name(source.name)[:120].lstrip(".") or "font"
+        safe = _font_name(source.name)
         fd, tmp_name = tempfile.mkstemp(prefix=".import-", suffix=Path(safe).suffix, dir=self.dir)
         os.close(fd)
         tmp = Path(tmp_name)
@@ -237,7 +247,7 @@ class FontLibrary:
             faces = await self.faces(tmp)
             target, n = self.dir / safe, 1
             while target.exists():
-                target = self.dir / f"{Path(safe).stem} ({n}){Path(safe).suffix}"
+                target = self.dir / _font_name(safe, n)
                 n += 1
             tmp.replace(target)
         except BaseException:
@@ -448,7 +458,7 @@ async def import_system(
     }
 
 
-def _members(source: Path, display: str) -> Iterator[tuple[str, Any]]:
+def _members(source: Path, display: str) -> Generator[tuple[str, Any], None, None]:
     """(name, opener) of each regular file of an upload: a font file itself, or each member of a zip or tar archive
     (never extracted by its name: no path leaves the import; links, devices and directories are no members). A tar's
     declared sizes count against MAX_IMPORT_TOTAL (reading past a member decompresses it)."""
@@ -549,7 +559,7 @@ async def import_fonts(
                         skipped += 1
                         continue
                     n += 1
-                    dest = Path(tmp) / str(n) / (safe_name(base)[:120].lstrip(".") or "font")
+                    dest = Path(tmp) / str(n) / _font_name(base)
                     dest.parent.mkdir()
                     try:
                         sha = await asyncio.to_thread(_copy_capped, opener, dest, budget)
@@ -619,7 +629,9 @@ async def capture_fonts(lab: Any) -> tuple[dict[str, str], dict[str, str]]:
     ps: dict[str, set[str]] = {}
     for doc in docs.values():
         faces, plat = doc.value("fonts", "faces"), identity_platform(os_name(doc))
-        for f in faces if plat and isinstance(faces, list) else []:
+        if not plat or not isinstance(faces, list):
+            continue
+        for f in faces:
             if isinstance(f, dict) and isinstance(f.get("sha256"), str):
                 sha[f["sha256"]] = plat
             if isinstance(f, dict) and isinstance(f.get("postscript_name"), str):
@@ -658,7 +670,8 @@ async def postscript_files(files: dict[str, Path]) -> dict[str, str]:
     if not fontconfig.available("fc-query"):
         return {}
     by_path = {str(p): h for h, p in files.items()}
-    paths, out = list(by_path), {}
+    paths = list(by_path)
+    out: dict[str, str] = {}
     for i in range(0, len(paths), 200):  # a Windows command line holds 32k characters
         for line in (await _run("fc-query", "-f", "%{file}\t%{postscriptname}\n", *paths[i : i + 200]))[1].splitlines():
             file, _, name = line.partition("\t")
@@ -676,7 +689,7 @@ async def run_system_job(lab: Any, ctx: Any) -> dict[str, Any]:
     if sid := ctx.params.get("snapshot_id"):
         data = (await lab.registry.get_snapshot(sid)).data
         found = (o for o in data.get("observations", []) if (o.get("category"), o.get("name")) == ("fonts", "faces"))
-        obs = next(found, {})
+        obs: dict[str, Any] = next(found, {})
         faces = obs.get("value") if isinstance(obs.get("value"), list) else []
     await ctx.progress(0.05, "reading this machine's font files")
     result = await import_system(lab.fonts, faces, bool(ctx.params.get("dry_run")))
@@ -736,7 +749,7 @@ def _legacy_origins(directory: Path) -> dict[str, dict[str, Any]]:
 
     out: dict[str, dict[str, Any]] = {}
     for p in sorted(directory.iterdir()):  # not digests(): the same bytes may be there under two names
-        if not p.is_file() or p.name.startswith(".") or p.suffix.lower() not in FONT_EXTS:
+        if p.is_symlink() or not p.is_file() or p.name.startswith(".") or p.suffix.lower() not in FONT_EXTS:
             continue
         name, digest = p.name, sha(p)
         same_size = [h for h in host.get(name, []) if h.is_file() and h.stat().st_size == p.stat().st_size]
@@ -768,7 +781,7 @@ def digests(directory: Path) -> dict[str, str]:
     rewrote (make_readable) also under the SHA-256 of the user's file while it holds the recorded bytes."""
     out: dict[str, str] = {}
     for p in sorted(directory.iterdir()) if directory.is_dir() else ():
-        if p.is_file() and not p.name.startswith(".") and p.suffix.lower() in FONT_EXTS:
+        if not p.is_symlink() and p.is_file() and not p.name.startswith(".") and p.suffix.lower() in FONT_EXTS:
             with p.open("rb") as f:
                 out[hashlib.file_digest(f, "sha256").hexdigest()] = p.name
     with _ORIGIN_LOCK:
@@ -811,8 +824,14 @@ def env_platform(env: dict[str, Any]) -> str | None:
     from lds.schemas.environment import BrowserEnvironmentConfig  # not at the top: the schemas import the runtime
     from lds.services.chrome_ranges import target_os
 
-    keys = ("user_agent", "platform", "mobile")
-    found = target_os(BrowserEnvironmentConfig.model_construct(client_hints=None, **{k: env.get(k) for k in keys}))
+    found = target_os(
+        BrowserEnvironmentConfig.model_construct(
+            client_hints=None,
+            user_agent=env.get("user_agent"),
+            platform=env.get("platform"),
+            mobile=bool(env.get("mobile")),
+        )
+    )
     return identity_platform(found) if found else HOST_PLATFORM
 
 
@@ -861,11 +880,36 @@ def hvgl_readable(data: bytes) -> bytes | None:
     glyf and loca, its head the short loca format; every other table keeps its bytes and alignment. The engines draw
     the hvgl outlines (native/hvgl/lds_hvgl.h). None: not such a font."""
     ttc = data[:4] == b"ttcf"
-    starts = list(struct.unpack_from(f">{struct.unpack_from('>I', data, 8)[0]}I", data, 12)) if ttc else [0]
+    if len(data) < 12:
+        return None
+    starts = [0]
+    if ttc:
+        count = struct.unpack_from(">I", data, 8)[0]
+        if not 1 <= count <= 1024 or 12 + 4 * count > len(data):
+            return None
+        starts = list(struct.unpack_from(f">{count}I", data, 12))
+        if len(set(starts)) != count:
+            return None
     faces = []
+    # Faces may share tables, but each directory and the generated loca cost space per face.
+    records = generated = 0
     for at in starts:
+        if at + 12 > len(data):
+            return None
         n = struct.unpack_from(">H", data, at + 4)[0]
+        records += n
+        if n > 4093 or records > 65536 or at + 12 + n * 16 > len(data):
+            return None
         recs = [struct.unpack_from(">4sIII", data, at + 12 + 16 * i) for i in range(n)]
+        for tag, _, offset, length in recs:
+            if offset + length > len(data) or (tag == b"head" and length != 54):
+                return None
+            if tag == b"maxp":
+                if length < 6:
+                    return None
+                generated += 2 * (1 + struct.unpack_from(">H", data, offset + 4)[0])
+                if generated > 16 << 20:
+                    return None
         tags = {r[0] for r in recs}
         if b"hvgl" not in tags or tags & {b"glyf", b"loca", b"CFF ", b"CFF2"} or not {b"head", b"maxp"} <= tags:
             return None
@@ -950,7 +994,7 @@ def platforms(directory: Path) -> dict[str, tuple[str | None, str | None]]:
         record = _read_json(directory / PLATFORM_FILE)
     out: dict[str, tuple[str | None, str | None]] = {}
     for p in sorted(directory.iterdir()) if directory.is_dir() else ():
-        if not p.is_file() or p.name.startswith(".") or p.suffix.lower() not in FONT_EXTS:
+        if p.is_symlink() or not p.is_file() or p.name.startswith(".") or p.suffix.lower() not in FONT_EXTS:
             continue
         st, entry = p.stat(), record.get(p.name, {})
         if (st.st_size, st.st_mtime_ns) == (entry.get("size"), entry.get("mtime_ns")):
@@ -1070,7 +1114,7 @@ async def installed_families(library: Path | None = None, skip: set[str] | froze
             out = (await _run("fc-list", "--format", emulation.INSTANCE_FORMAT))[1]
             fams |= {name for _file, _style, name in emulation.windows_instances(out)}
         lib = library if library is not None and library.is_dir() else None
-        files = [str(p) for p in lib.iterdir() if p.is_file() and p.suffix.lower() in FONT_EXTS
+        files = [str(p) for p in lib.iterdir() if not p.is_symlink() and p.is_file() and p.suffix.lower() in FONT_EXTS
                  and p.name not in skip] if lib else []  # fmt: skip
         if files and fontconfig.available("fc-query"):
             fams |= parse_families((await _run("fc-query", "-f", "%{family}\n", *files))[1])

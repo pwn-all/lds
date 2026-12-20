@@ -335,3 +335,69 @@ async def test_a_profiles_library_fonts_travel_with_it(api, container, tmp_path)
     finally:
         await other.stop()
         shutil.rmtree(tmp_path / "machine-b", ignore_errors=True)
+
+
+async def test_replace_refuses_locked_data_before_changing_settings(api, container):
+    from lds.core.paths import try_lock
+
+    source = (await api.post("/profiles", json={"name": "incoming"})).json()
+    target = (await api.post("/profiles", json={"name": "keep"})).json()
+    paths = container.profiles.paths(target["id"])
+    (paths.user_data / "marker").write_bytes(b"keep")
+    exported = await container.extras["packages"].export_profile(source["id"], include_user_data=True)
+    with paths.lock.open("a+b") as lock:
+        assert try_lock(lock.fileno())
+        response = await api.post("/imports/package", files={"file": ("p.ldsprofile", exported.read_bytes())},
+                                  data={"mode": "replace", "target_profile_id": target["id"]})
+        assert response.status_code == 409 and response.json()["code"] == "conflict"
+    assert (await container.profiles.get(target["id"])).name == "keep"
+    assert (paths.user_data / "marker").read_bytes() == b"keep"
+
+
+async def test_export_rechecks_storage_after_preparing_settings(api, container, monkeypatch):
+    p = (await api.post("/profiles", json={"name": "changing"})).json()
+    path = f"/profiles/{p['id']}"
+
+    async def change_storage(_profile):
+        assert (await api.patch(path, json={"storage": {"ephemeral": True}})).status_code == 200
+        return {}
+
+    monkeypatch.setattr(container.extras["packages"], "_font_files", change_storage)
+    response = await api.post(f"{path}/export", json={"include_user_data": True})
+    assert response.status_code == 409 and response.json()["code"] == "conflict"
+
+
+async def test_created_profiles_have_complete_data_when_published(api, container, monkeypatch):
+    p = (await api.post("/profiles", json={"name": "source"})).json()
+    (container.profiles.paths(p["id"]).user_data / "marker").write_bytes(b"source")
+    published = {}
+    publish = container.bus.publish
+
+    def record(event, **kwargs):
+        if event == "profile.created":
+            pid = kwargs["id"]
+            marker = container.profiles.paths(pid).user_data / "marker"
+            published[pid] = marker.read_bytes() if marker.exists() else None
+        publish(event, **kwargs)
+
+    monkeypatch.setattr(container.bus, "publish", record)
+    clone = (await api.post(f"/profiles/{p['id']}/clone", json={"include_user_data": True})).json()[0]
+    packages = container.extras["packages"]
+    exported = await packages.export_profile(p["id"], include_user_data=True)
+    imported = await packages.import_package(exported.read_bytes())
+    assert published == {clone["id"]: b"source", imported["profile_id"]: b"source"}
+
+
+async def test_data_operations_refuse_orphaned_browser(api, container, monkeypatch):
+    from lds.services import data_lock
+
+    target = (await api.post("/profiles", json={"name": "orphan"})).json()["id"]
+    exported = await container.extras["packages"].export_profile(target, include_user_data=True)
+    monkeypatch.setattr(data_lock, "_browsers", lambda paths: [object()] if paths.root.name == target else [])
+    outcomes = []
+    for action in ("export", "clone", "archive"):
+        r = await api.post(f"/profiles/{target}/{action}", json={"include_user_data": True})
+        outcomes.append(r.status_code)
+    r = await api.post("/imports/package", files={"file": ("p.ldsprofile", exported.read_bytes())},
+                       data={"mode": "replace", "target_profile_id": target})
+    assert [*outcomes, r.status_code] == [409] * 4

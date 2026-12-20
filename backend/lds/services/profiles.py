@@ -7,6 +7,7 @@ import builtins
 import os
 import secrets
 import shutil
+import tempfile
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -22,6 +23,7 @@ from lds.models.db import Database
 from lds.models.orm import AndroidInstance, BrowserBuild, Camera, DeviceTemplate, NetworkConfig, Profile
 from lds.schemas.environment import BrowserEnvironmentConfig
 from lds.schemas.profile import CloneRequest, ProfileCreate, ProfileUpdate
+from lds.services import data_lock
 from lds.services.audit import AuditManager
 from lds.services.consistency import Context, Report, validate
 from lds.services.templates import TemplateService
@@ -105,6 +107,7 @@ class ProfileManager:
         status: str = "CREATED",
         new_defaults: bool = False,
         bookmarks: bytes | None = None,
+        staged_data: Path | None = None,
     ) -> Profile:
         """`new_defaults`: a browser profile made from scratch (API/editor, config-file import, a template) gets every
         protection (third-party cookies blocked and NEW_PROFILE_ENV) unless its body sets them; an Android VM gets
@@ -141,6 +144,11 @@ class ProfileManager:
             paths = self.paths(profile.id)
             try:
                 paths.create()
+                if staged_data is not None:
+                    self.require_kept_data(profile)
+                    paths.user_data.rmdir()
+                    staged_data.rename(paths.user_data)
+                    ensure_private_dir(paths.user_data)
                 if bookmarks is not None:
                     default = ensure_private_dir(paths.user_data / "Default")
                     fd = os.open(default / "Bookmarks", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -205,6 +213,7 @@ class ProfileManager:
         whole_storage: bool = False,
         expected_updated_at: datetime | None = None,
         require_stopped: bool = False,
+        staged_data: Path | None = None,
     ) -> Profile:
         """`whole_storage`: the patch's storage replaces the stored one (a package replace import), not merged."""
         fields = patch.model_dump(exclude_unset=True)
@@ -215,7 +224,7 @@ class ProfileManager:
                 raise NotFound("profile", profile_id)
             if expected_updated_at is not None and p.updated_at != expected_updated_at:
                 raise Conflict("the target profile changed. Reload it and try again")
-            if require_stopped and p.status in ACTIVE:
+            if (require_stopped or staged_data is not None) and p.status in ACTIVE:
                 raise Conflict("stop the target profile first")
             if p.status in ACTIVE and ({"runtime", "isolation"} & fields.keys()):
                 raise Conflict("stop the profile before changing its runtime or isolation")
@@ -237,7 +246,28 @@ class ProfileManager:
             if p.status == "IMPORT_FAILED":
                 check_transition(p.status, "CREATED")
                 p.status = "CREATED"
-            await s.commit()
+            if staged_data is None:
+                await s.commit()
+            else:
+                self.require_kept_data(p)
+                paths = self.paths(profile_id)
+                if await asyncio.to_thread(data_lock.in_use, paths):
+                    raise Conflict("profile data is in use by a running browser")
+                # Keep the previous data until the new settings commit under the same profile lock.
+                old = paths.root / f"user-data.old-{secrets.token_hex(8)}"
+                if paths.user_data.exists():
+                    paths.user_data.rename(old)
+                try:
+                    staged_data.rename(paths.user_data)
+                    ensure_private_dir(paths.user_data)
+                    await s.commit()
+                except BaseException:
+                    if paths.user_data.exists():
+                        paths.user_data.rename(staged_data)
+                    if old.exists():
+                        old.rename(paths.user_data)
+                    raise
+                await asyncio.to_thread(shutil.rmtree, old, True)
         await self.revalidate(profile_id)
         await self.audit.record(
             "profile.update",
@@ -294,7 +324,7 @@ class ProfileManager:
             p = await s.get(Profile, profile_id)
             if p is None:
                 raise NotFound("profile", profile_id)
-            if archived and p.status in ACTIVE:
+            if archived and (p.status in ACTIVE or await asyncio.to_thread(data_lock.in_use, self.paths(profile_id))):
                 raise Conflict("stop the profile before archiving it")
             p.archived_at = datetime.now(UTC) if archived else None
             await s.commit()
@@ -331,7 +361,6 @@ class ProfileManager:
         later data; removing it opens the data for good. Every step leaves the data whole: the marker keeps the
         plaintext the data until a seal under the stored key has finished (data_lock.recover)."""
         from lds.security import crypto
-        from lds.services import data_lock
 
         async with self.lock(profile_id):
             p = await self.get(profile_id)
@@ -409,8 +438,6 @@ class ProfileManager:
             await s.commit()
 
     async def clone(self, profile_id: str, req: CloneRequest, actor: str = "system") -> builtins.list[Profile]:
-        from lds.services.data_lock import profile_in_use
-
         out: builtins.list[Profile] = []
         lock = self.lock(profile_id) if req.include_user_data else None
         if lock is not None:
@@ -421,7 +448,7 @@ class ProfileManager:
                 raise Conflict("stop the profile before copying its browser data")
             if req.include_user_data:
                 self.require_kept_data(src)
-                if profile_in_use(self.paths(profile_id).lock):
+                if await asyncio.to_thread(data_lock.in_use, self.paths(profile_id)):
                     raise Conflict("profile data is in use by a running browser")
             for i in range(req.count):
                 name = req.name or f"{src.name} (copy)"
@@ -450,17 +477,19 @@ class ProfileManager:
                     start_urls=list(src.start_urls),
                     priority=src.priority,
                 )
-                copy = await self.create(body, actor)
                 if req.include_user_data:
-                    dst = self.paths(copy.id).user_data
-                    await asyncio.to_thread(
-                        shutil.copytree,
-                        self.paths(src.id).user_data,
-                        dst,
-                        dirs_exist_ok=True,
-                        symlinks=True,
-                        ignore=shutil.ignore_patterns("Singleton*", "DevToolsActivePort", "lds.lock"),
-                    )
+                    with tempfile.TemporaryDirectory(dir=self.profiles_dir) as tmp:
+                        staging = Path(tmp) / "user-data"
+                        await asyncio.to_thread(
+                            shutil.copytree,
+                            self.paths(src.id).user_data,
+                            staging,
+                            symlinks=True,
+                            ignore=shutil.ignore_patterns("Singleton*", "DevToolsActivePort", "lds.lock"),
+                        )
+                        copy = await self.create(body, actor, staged_data=staging)
+                else:
+                    copy = await self.create(body, actor)
                 out.append(copy)
         finally:
             if lock is not None:

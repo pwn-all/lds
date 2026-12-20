@@ -43,8 +43,8 @@ from lds.security.crypto import (
     encrypt_with_passphrase,
 )
 from lds.security.secrets import REF_PREFIX, is_ref, ref_id
+from lds.services import data_lock
 from lds.services.archive import ZIP_ERRORS, SafeZip, extract_tar, sha256_file, tar_user_data
-from lds.services.data_lock import profile_in_use
 
 FORMAT = "lds-profile"
 PKG_FILES = {
@@ -240,10 +240,13 @@ class PackageManager:
             if include_user_data:
                 async with self.c.profiles.lock(profile_id):
                     current = await self.c.profiles.get(profile_id)
+                    self.c.profiles.require_kept_data(current)
+                    if current.updated_at != p.updated_at:
+                        raise Conflict("profile changed while preparing export")
                     if current.status in ACTIVE:
                         raise Conflict("stop the profile before exporting its browser data")
                     paths = self.c.profiles.paths(profile_id)
-                    if profile_in_use(paths.lock):
+                    if await asyncio.to_thread(data_lock.in_use, paths):
                         raise Conflict("profile data is in use by a running browser")
                     sums = await asyncio.to_thread(tar_user_data, paths.user_data, ud)
                 if passphrase:  # the file list (it names site origins) stays inside the encrypted archive
@@ -527,15 +530,15 @@ class PackageManager:
                     network_id=network_id,
                     camera_id=camera_id,
                 )
-                prof = await self.c.profiles.update(target.id, patch, actor, whole_storage=True, require_stopped=True)
+                prof = await self.c.profiles.update(
+                    target.id, patch, actor, whole_storage=True, require_stopped=True, staged_data=staging
+                )
             else:
                 existing, _ = await self.c.profiles.list(q=fields.name, archived=None)
                 if any(e.name == fields.name for e in existing):
                     fields = fields.model_copy(update={"name": f"{fields.name} (imported)"[:128]})
-                prof = await self.c.profiles.create(await self._unique_seed(fields), actor)
+                prof = await self.c.profiles.create(await self._unique_seed(fields), actor, staged_data=staging)
                 created.append(("profile", prof.id))
-            if staging is not None:
-                await self._swap_user_data(prof.id, staging)
             report = await self.c.profiles.revalidate(prof.id)
             if report.state == "invalid":
                 first = next(i for i in report.issues if i["level"] == "error")
@@ -614,7 +617,7 @@ class PackageManager:
             raise LdsError(
                 "passphrase_required", "the package's browser data is encrypted; give the passphrase", status=422
             )
-        tmp = Path(tempfile.mkdtemp(prefix="lds-import-", dir=self.exports))
+        tmp = Path(tempfile.mkdtemp(prefix="lds-import-", dir=self.c.settings.profiles_dir))
         try:
             archive = await asyncio.to_thread(z.extract, name, tmp)
             if await asyncio.to_thread(sha256_file, archive) != manifest["files"].get(name):
@@ -633,21 +636,6 @@ class PackageManager:
         except BaseException:
             shutil.rmtree(tmp, ignore_errors=True)
             raise
-
-    async def _swap_user_data(self, profile_id: str, staging: Path) -> None:
-        paths = self.c.profiles.paths(profile_id)
-        async with self.c.profiles.lock(profile_id):
-            current = await self.c.profiles.get(profile_id)
-            if current.status in ACTIVE:
-                raise Conflict("stop the target profile first")
-            if profile_in_use(paths.lock):
-                raise Conflict("profile data is in use by a running browser")
-            old = paths.root / "user-data.old"
-            shutil.rmtree(old, ignore_errors=True)
-            if paths.user_data.exists():
-                paths.user_data.rename(old)
-            shutil.move(str(staging), str(paths.user_data))
-            shutil.rmtree(old, ignore_errors=True)
 
     async def _rollback(self, created: list[tuple[str, str]]) -> None:
         for kind, ident in reversed(created):

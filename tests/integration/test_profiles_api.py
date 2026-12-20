@@ -405,6 +405,8 @@ async def test_clone_with_user_data_refuses_in_use_lock(api, container):
         assert try_lock(fd)
         r = await api.post(f"/profiles/{p['id']}/clone", json={"include_user_data": True})
         assert r.status_code == 409 and "in use" in r.json()["message"]
+        r = await api.post(f"/profiles/{p['id']}/archive")
+        assert r.status_code == 409 and r.json()["code"] == "conflict"
     finally:
         os.close(fd)
 

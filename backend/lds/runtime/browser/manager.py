@@ -238,9 +238,9 @@ def udp_relayed(start_check: dict[str, Any] | None, net: Any = None, key: str = 
 
 
 def sweep_tmp(run: Path, running: set[str]) -> list[str]:
-    """Remove the t-<id> TMPDIRs under `run` of every profile not in `running`; the names removed."""
-    keep = {f"t-{i[:13]}" for i in running}
-    gone = sorted(d.name for d in run.glob("t-*") if d.is_dir() and d.name not in keep)
+    """Remove the t-<id> TMPDIRs and a-<id> audio dirs under `run` of every profile not in `running`."""
+    keep = {f"{p}{i[:13]}" for i in running for p in ("t-", "a-")}
+    gone = sorted(d.name for d in run.glob("[ta]-*") if d.is_dir() and d.name not in keep)
     for name in gone:
         shutil.rmtree(run / name, ignore_errors=True)
     return gone
@@ -607,8 +607,18 @@ class BrowserRuntimeManager:
         return ensure_private_dir(self.run_dir / f"t-{profile_id[:13]}")
 
     async def _drop_tmp(self, profile_id: str) -> None:
-        """The run's TMPDIR (component downloads, the switches file, the X socket): removed at every exit."""
-        await asyncio.to_thread(shutil.rmtree, self.run_dir / f"t-{profile_id[:13]}", True)
+        """The run's TMPDIR and audio directory: removed at every exit, including a host that died without stop."""
+        short = profile_id[:13]
+        await asyncio.to_thread(shutil.rmtree, self.run_dir / f"t-{short}", True)
+        await asyncio.to_thread(shutil.rmtree, self.run_dir / f"a-{short}", True)
+        if sys.platform.startswith("linux"):
+            from lds.platform.linux import cgroup
+
+            ok, where = cgroup.status()
+            cg = Path(where) / f"lds-gpu-{short}"
+            if ok and cg.exists():
+                with contextlib.suppress(Exception):
+                    cgroup.remove(cg)
 
     def status_path(self, profile_id: str) -> Path:
         return self.profiles.paths(profile_id).root / "runtime-status.json"

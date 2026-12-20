@@ -53,9 +53,9 @@ def test_default_var_tmp() -> None:
 
 
 def test_sweep_removes_every_tmpdir_but_the_running_ones(tmp_path: Path) -> None:
-    for name in ("t-aaaaaaaaaaaaa", "t-bbbbbbbbbbbbb", "a-ccccccccccccc"):
+    for name in ("t-aaaaaaaaaaaaa", "t-bbbbbbbbbbbbb", "a-aaaaaaaaaaaaa", "a-ccccccccccccc"):
         (tmp_path / name / "component").mkdir(parents=True)
     (tmp_path / "x.sock").touch()
     gone = sweep_tmp(tmp_path, {"aaaaaaaaaaaaa-1234-uuid"})
-    assert gone == ["t-bbbbbbbbbbbbb"]
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["a-ccccccccccccc", "t-aaaaaaaaaaaaa", "x.sock"]
+    assert gone == ["a-ccccccccccccc", "t-bbbbbbbbbbbbb"]
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["a-aaaaaaaaaaaaa", "t-aaaaaaaaaaaaa", "x.sock"]

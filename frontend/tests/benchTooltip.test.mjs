@@ -1,5 +1,6 @@
 // The benchmark chart's tooltip is HTML: a device's name (from its capture) must arrive as text.
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { benchTooltip, escapeHtml } from '../src/views/devicelab/benchTooltip.ts'
 
@@ -19,4 +20,11 @@ test('missing values show a dash and no ratio line', () => {
 test('escapeHtml covers the five HTML metacharacters', () => {
   assert.equal(escapeHtml(`&<>"'`), '&amp;&lt;&gt;&quot;&#39;')
   assert.equal(escapeHtml('plain'), 'plain')
+})
+
+test('the chart tooltip is the escaped benchTooltip text', () => {
+  const src = readFileSync(new URL('../src/views/devicelab/BenchChart.vue', import.meta.url), 'utf8')
+  assert.match(src, /benchTooltip\(/)
+  assert.doesNotMatch(src, /\$\{p\.seriesName\}/)
+  assert.doesNotMatch(src, /\$\{names\[p\.dataIndex\]\}/)
 })

@@ -7,6 +7,7 @@ Needs a build installed by native/chromium/build.sh; LDS_NATIVE_CHROME names its
 build's lds-build.json does not list its feature. Runs as a regular user (sandbox).
 """
 
+import asyncio
 import json
 import socket
 import threading
@@ -149,66 +150,51 @@ async def test_ipv4_only_uses_no_ipv6_address(servers, tmp_path):
         pytest.skip(f"this host offers no IPv6 WebRTC candidate to compare: {stock}")
 
 
-def _global_ipv4() -> str:
-    """A non-private IPv4 address of this host, or skip: a TURN server on a private address hides the error address."""
-    import ipaddress
-
-    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    try:
-        probe.connect(("1.1.1.1", 53))
-        address = probe.getsockname()[0]
-    except OSError as e:
-        pytest.skip(f"no route for a global address: {e}")
-    finally:
-        probe.close()
-    if ipaddress.ip_address(address).is_private or ipaddress.ip_address(address).is_loopback:
-        pytest.skip("this host has no global IPv4 address")
-    return address
-
-
-async def test_placeholder_tcp_turn_error_hides_the_host_address(tmp_path):
-    """TURN over TCP reports the socket's local address in icecandidateerror. With the placeholder network that
-    address is the one WebRTC asked for (192.0.2.1), not the address this machine bound."""
+@pytest.mark.parametrize(
+    ("host", "expected"),
+    [("198.51.100.1", {"192.0.2.x", "0.0.0.x"}), ("2001:db8::1", {"[0:0:0:x:x:x:x:x]"})],
+)
+async def test_placeholder_tcp_turn_error_hides_the_host_address(servers, tmp_path, host, expected):
+    """WebRTC masks the local address in a TURN error. Depending on media permission it requests the placeholder
+    interface or an any-address socket. A documentation literal keeps TURN from suppressing the error address
+    as it does for private servers. Map only the TCP connection to loopback."""
     needs("webrtc_mdns_direct")
-    host = _global_ipv4()
-    listener = socket.socket()
-    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    listener.bind((host, 0))
-    listener.listen(8)
-    port = listener.getsockname()[1]
+    if ":" in host:
+        needs("webrtc_placeholder_ipv6")
+    ports = set()
 
-    def accept() -> None:
-        while True:
-            try:
-                conn, _ = listener.accept()
-            except OSError:
-                return
-            conn.close()
+    async def accept(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            # Close after the TURN Allocate request so the client has already received SocketCreated.
+            if await reader.read(1024):
+                ports.add(writer.get_extra_info("peername")[1])
+        finally:
+            writer.close()
 
-    threading.Thread(target=accept, daemon=True).start()
-    server = serve("page")
-    try:
+    async with await asyncio.start_server(accept, "127.0.0.1", 0) as listener:
+        port = listener.sockets[0].getsockname()[1]
+        endpoint = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
         expression = """async () => { const errors = [];
-          const pc = new RTCPeerConnection({iceServers: [{urls: 'turn:HOST:PORT?transport=tcp',
+          const pc = new RTCPeerConnection({iceServers: [{urls: 'turn:ENDPOINT?transport=tcp',
             username: 'u', credential: 'p'}]});
-          pc.onicecandidateerror = e => errors.push(e.address || '');
+          pc.onicecandidateerror = e => errors.push([e.address, e.port]);
           pc.createDataChannel('x');
           await pc.setLocalDescription(await pc.createOffer());
           await new Promise(r => setTimeout(r, 4000));
           pc.close();
-          return errors; }""".replace("HOST", host).replace("PORT", str(port))
+          return errors; }""".replace("ENDPOINT", endpoint)
         errors = await run(
             tmp_path / "profile",
-            f"http://127.0.0.1:{server.server_port}/",
+            f"http://127.0.0.1:{servers['page'].server_port}/",
             expression,
             "--lds-webrtc-placeholder",
+            "--no-proxy-server",
+            f"--host-resolver-rules=MAP {host} 127.0.0.1",
         )
-    finally:
-        listener.close()
-        server.shutdown()
+    assert ports, "the listener received no TURN request"
     assert errors, "TURN over TCP raised no icecandidateerror"
-    assert set(errors) <= {"", "192.0.2.1"}, errors
-    assert host not in errors
+    assert {address for address, _ in errors} <= expected, errors
+    assert {port for _, port in errors} == ports, errors
 
 
 class _Listener:

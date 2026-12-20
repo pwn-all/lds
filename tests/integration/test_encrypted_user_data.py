@@ -106,5 +106,22 @@ async def test_encrypted_snapshot_roundtrip_and_old_snapshots(api, container):
     assert (await api.post(f"/snapshots/{plain['id']}/verify")).json()["ok"] is True
     assert (await api.post(f"/snapshots/{plain['id']}/restore")).status_code == 200
     assert cookies.read_bytes() == MARKER
+
+    # Encrypted snapshot still restores even if its empty sidecar JSON is missing
+    (path.parent / f"{snap['id']}.json").unlink()
+    cookies.write_bytes(b"overwrite")
+    assert (await api.post(f"/snapshots/{snap['id']}/restore", json={"passphrase": "snapshot-pass"})).status_code == 200
+    assert cookies.read_bytes() == MARKER
+
+    # Missing sidecar on unencrypted snapshot returns ok=False on verify (never 500)
+    (path.parent / f"{plain['id']}.json").unlink()
+    ver = await api.post(f"/snapshots/{plain['id']}/verify")
+    assert ver.status_code == 200 and ver.json()["ok"] is False
+
+    # Missing archive file on disk returns 404 on download (never 500)
+    path.unlink()
+    dl_missing = await api.get(f"/snapshots/{snap['id']}/download")
+    assert dl_missing.status_code == 404 and dl_missing.json()["code"] == "not_found"
+
     assert (await api.delete(f"/snapshots/{snap['id']}")).status_code == 200
     assert not path.exists() and not (path.parent / f"{snap['id']}.json").exists()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Form, UploadFile
@@ -10,7 +11,7 @@ from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from lds.api.deps import C, User
-from lds.core.errors import LdsError
+from lds.core.errors import LdsError, NotFound
 from lds.core.paths import safe_join
 from lds.services import browser_import
 from lds.services.snapshots import is_encrypted
@@ -99,6 +100,8 @@ async def delete_snapshot(snapshot_id: str, c: C, u: User) -> dict[str, bool]:
 @router.get("/snapshots/{snapshot_id}/download")
 async def download_snapshot(snapshot_id: str, c: C, _u: User) -> FileResponse:
     snap = await c.extras["snapshots"].get(snapshot_id)
+    if not Path(snap.path).is_file():
+        raise NotFound("snapshot archive", snapshot_id)
     if is_encrypted(snap):
         return FileResponse(
             snap.path, media_type="application/octet-stream", filename=f"snapshot-{snapshot_id[:8]}.tar.gz.enc"

@@ -107,9 +107,10 @@ def parse(data: bytes) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]]]
                 continue
             domain, subdomains, path, secure, expires, name, value = parts
             domain = "." + domain.lstrip(".") if subdomains.upper() == "TRUE" else domain.lstrip(".")
+            exp = expires.strip()
             rows.append((n, {
                 "domain": domain, "path": path, "secure": secure.upper() == "TRUE", "httpOnly": http_only,
-                "expires": int(expires) if expires.strip().isdigit() else expires, "name": name, "value": value,
+                "expires": int(exp) if re.fullmatch(r"-?\d+", exp) else expires, "name": name, "value": value,
             }))  # fmt: skip
     if len(rows) > MAX_COOKIES:
         raise LdsError("too_many_cookies", f"more than {MAX_COOKIES} cookies in the file", status=413)
@@ -216,16 +217,17 @@ class CookieManager:
         if dry_run:
             return result
         reasons: dict[int, str] = {}
-        try:
-            await self._cdp(profile_id, "Storage.setCookies", {"cookies": cookies})
-        except LdsError:  # Chromium refuses the whole call for one bad cookie: find which, keep the others
-            for i, ck in enumerate(cookies):
-                try:
-                    await self._cdp(profile_id, "Storage.setCookies", {"cookies": [ck]})
-                except LdsError as e:
-                    if e.code != "cdp_error":
-                        raise
-                    reasons[i] = e.message
+        if cookies:
+            try:
+                await self._cdp(profile_id, "Storage.setCookies", {"cookies": cookies})
+            except LdsError:  # Chromium refuses the whole call for one bad cookie: find which, keep the others
+                for i, ck in enumerate(cookies):
+                    try:
+                        await self._cdp(profile_id, "Storage.setCookies", {"cookies": [ck]})
+                    except LdsError as e:
+                        if e.code != "cdp_error":
+                            raise
+                        reasons[i] = e.message
         # Chromium reports success also for cookies its store then refuses (SameSite=None without Secure, an
         # insecure cookie over a secure one): a cookie counts as imported only if it reads back.
         stored = {_key(ck) for ck in (await self._cdp(profile_id, "Storage.getCookies", {})).get("cookies", [])}

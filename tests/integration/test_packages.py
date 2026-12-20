@@ -231,6 +231,47 @@ async def test_imported_package_cannot_grant_host_devices(api):
     res = (await api.post("/imports/package", files={"file": ("p.ldsprofile", pkg)}, data={"mode": "new"})).json()
     assert (await api.get(f"/profiles/{res['profile_id']}")).json()["camera_id"] is None
 
+    net = {
+        "schema_version": 1,
+        "name": "https-proxy",
+        "kind": "https",
+        "config": {"proxy": {"host": "proxy.example", "port": 443, "ca_file": HOST_JPG}},
+    }
+    pkg = build_package({"profile.json": json.dumps(profile).encode(), "network.json": json.dumps(net).encode()})
+    res = (await api.post("/imports/package", files={"file": ("p.ldsprofile", pkg)}, data={"mode": "new"})).json()
+    assert any("proxy CA file path not imported" in w for w in res["warnings"])
+    p = (await api.get(f"/profiles/{res['profile_id']}")).json()
+    imported_net = (await api.get(f"/networks/{p['network_id']}")).json()
+    assert imported_net["config"]["proxy"].get("ca_file") is None
+
+
+async def test_malformed_packages_return_typed_errors(api):
+    # Invalid JSON manifest
+    bad_manifest = io.BytesIO()
+    with zipfile.ZipFile(bad_manifest, "w") as z:
+        z.writestr("manifest.json", "{not-json")
+        z.writestr("profile.json", "{}")
+    r = await api.post("/imports/package", files={"file": ("p.ldsprofile", bad_manifest.getvalue())}, data={"mode": "new"})
+    assert r.status_code == 400 and r.json()["code"] == "bad_package"
+
+    # Manifest claims user_data included, but no user-data archive is present
+    pkg = build_package(
+        {"profile.json": json.dumps({"schema_version": 1, "name": "missing-ud"}).encode()},
+        {"user_data": {"included": True, "portable": True}},
+    )
+    r = await api.post("/imports/package", files={"file": ("p.ldsprofile", pkg)}, data={"mode": "new"})
+    assert r.status_code == 400 and r.json()["code"] == "bad_package"
+
+    # Invalid camera.json fails with 422 bad_package, not 500
+    pkg = build_package(
+        {
+            "profile.json": json.dumps({"schema_version": 1, "name": "bad-cam"}).encode(),
+            "camera.json": json.dumps({"schema_version": 1, "name": "c", "backend": "bogus"}).encode(),
+        }
+    )
+    r = await api.post("/imports/package", files={"file": ("p.ldsprofile", pkg)}, data={"mode": "new"})
+    assert r.status_code == 422 and r.json()["code"] == "bad_package"
+
 
 async def test_oversized_member_and_failed_replace_leave_no_changes(api):
     big = {"schema_version": 1, "name": "x", "notes": "y" * 100}

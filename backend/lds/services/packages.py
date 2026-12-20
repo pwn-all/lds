@@ -44,6 +44,7 @@ from lds.security.crypto import (
 )
 from lds.security.secrets import REF_PREFIX, is_ref, ref_id
 from lds.services.archive import SafeZip, extract_tar, sha256_file, tar_user_data
+from lds.services.data_lock import profile_in_use
 
 FORMAT = "lds-profile"
 PKG_FILES = {
@@ -105,6 +106,16 @@ def _font_members(data: bytes) -> set[str]:
 
 def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _json_obj(z: SafeZip, name: str) -> dict[str, Any]:
+    try:
+        doc = json.loads(z.read(name))
+    except ValueError as e:
+        raise LdsError("bad_package", f"{name} is not valid JSON") from e
+    if not isinstance(doc, dict):
+        raise LdsError("bad_package", f"{name} must be a JSON object")
+    return doc
 
 
 def _collect_refs(obj: Any, path: str = "") -> dict[str, str]:
@@ -228,7 +239,13 @@ class PackageManager:
             ud = Path(tmp) / "user-data.tar.gz"
             if include_user_data:
                 async with self.c.profiles.lock(profile_id):
-                    sums = await asyncio.to_thread(tar_user_data, self.c.profiles.paths(profile_id).user_data, ud)
+                    current = await self.c.profiles.get(profile_id)
+                    if current.status in ACTIVE:
+                        raise Conflict("stop the profile before exporting its browser data")
+                    paths = self.c.profiles.paths(profile_id)
+                    if profile_in_use(paths.lock):
+                        raise Conflict("profile data is in use by a running browser")
+                    sums = await asyncio.to_thread(tar_user_data, paths.user_data, ud)
                 if passphrase:  # the file list (it names site origins) stays inside the encrypted archive
                     enc = Path(tmp) / "user-data.tar.gz.enc"
                     await asyncio.to_thread(encrypt_file, ud, enc, passphrase)
@@ -315,39 +332,64 @@ class PackageManager:
         )
         if "manifest.json" not in z.names or "profile.json" not in z.names:
             raise LdsError("bad_package", "manifest.json or profile.json missing")
-        manifest = json.loads(z.read("manifest.json"))
+        manifest = _json_obj(z, "manifest.json")
         if manifest.get("format") != FORMAT or manifest.get("schema_version") != 1:
             raise LdsError("bad_package", "not an LDS profile package (or an unsupported schema version)")
-        listed = set(manifest.get("files", {}))
+        manifest_files = manifest.get("files")
+        if not isinstance(manifest_files, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in manifest_files.items()
+        ):
+            raise LdsError("bad_package", "manifest.json has an invalid files map")
+        listed = set(manifest_files)
         if (z.names - {"manifest.json"}) != listed:
             raise LdsError("integrity", "package files do not match the manifest")
+        if z.names >= USER_DATA:
+            raise LdsError("bad_package", "package cannot contain both encrypted and unencrypted user data")
         for name in listed - USER_DATA:
-            if _sha(z.read(name)) != manifest["files"][name]:
+            if _sha(z.read(name)) != manifest_files[name]:
                 raise LdsError("integrity", f"checksum mismatch: {name}")
         try:
-            body = profile_from_doc(json.loads(z.read("profile.json")))
+            body = profile_from_doc(_json_obj(z, "profile.json"))
         except ValueError as e:
             raise LdsError("bad_package", f"profile.json: {e}") from e
         if mode in {"sync_preview", "sync"}:
             return await self._sync_settings(
-                body, mode, target_profile_id, manifest["files"]["profile.json"], sync_revision, actor
+                body, mode, target_profile_id, manifest_files["profile.json"], sync_revision, actor
             )
         warnings: list[str] = []
         secrets: dict[str, str] = {}
         if "secrets.enc" in z.names:
             if passphrase:
-                secrets = json.loads(decrypt_with_passphrase(json.loads(z.read("secrets.enc")), passphrase))
+                bundle = _json_obj(z, "secrets.enc")
+                try:
+                    raw_secrets = json.loads(decrypt_with_passphrase(bundle, passphrase))
+                except ValueError as e:
+                    raise LdsError("bad_package", "secrets.enc does not contain valid JSON") from e
+                if not isinstance(raw_secrets, dict) or not all(
+                    isinstance(k, str) and isinstance(v, str) for k, v in raw_secrets.items()
+                ):
+                    raise LdsError("bad_package", "secrets.enc must be a string map")
+                secrets = raw_secrets
             else:
                 warnings.append("package has encrypted secrets; give the passphrase to import them")
-        net_doc = json.loads(z.read("network.json")) if "network.json" in z.names else None
-        cam_doc = json.loads(z.read("camera.json")) if "camera.json" in z.names else None
-        tpl_raw = json.loads(z.read("template.json")) if "template.json" in z.names else None
+        net_doc = _json_obj(z, "network.json") if "network.json" in z.names else None
+        cam_doc = _json_obj(z, "camera.json") if "camera.json" in z.names else None
+        tpl_raw = _json_obj(z, "template.json") if "template.json" in z.names else None
         if isinstance(tpl_raw, dict) and "environment" in tpl_raw:  # a template an earlier LDS exported
             tpl_raw["environment"] = upgrade_environment(tpl_raw["environment"])
-        tpl_doc = DeviceTemplateDoc.model_validate(tpl_raw) if tpl_raw is not None else None
+        try:
+            tpl_doc = DeviceTemplateDoc.model_validate(tpl_raw) if tpl_raw is not None else None
+        except ValidationError as e:
+            raise LdsError("bad_package", "invalid template.json", status=422) from e
         net_body = None
         inline: dict[str, str] = {}
         if net_doc is not None:
+            if (
+                not isinstance(net_doc.get("config"), dict)
+                or not isinstance(net_doc.get("name"), str)
+                or not isinstance(net_doc.get("kind"), str)
+            ):
+                raise LdsError("bad_package", "network.json is missing name, kind or config")
             plain, missing, inline = _plain_network(net_doc["config"], secrets)
             if missing:
                 warnings.append(f"network secrets not imported: {', '.join(sorted(set(missing)))}; set them before use")
@@ -359,9 +401,17 @@ class PackageManager:
             except LdsError as e:
                 warnings.append(f"network '{net_doc['name']}' not imported ({e.message}); assign one after import")
                 net_body = None
-        cam_body = (
-            CameraBody.model_validate({k: v for k, v in cam_doc.items() if k != "schema_version"}) if cam_doc else None
-        )
+            if net_body is not None and net_body.proxy is not None and net_body.proxy.ca_file is not None:
+                warnings.append("proxy CA file path not imported")
+                net_body = net_body.model_copy(update={"proxy": net_body.proxy.model_copy(update={"ca_file": None})})
+        try:
+            cam_body = (
+                CameraBody.model_validate({k: v for k, v in cam_doc.items() if k != "schema_version"})
+                if cam_doc
+                else None
+            )
+        except ValidationError as e:
+            raise LdsError("bad_package", "invalid camera.json", status=422) from e
         # A package comes from elsewhere: it must not reach this machine's devices, files or clipboard on its own.
         if cam_body is not None and cam_body.backend == "host_device":
             warnings.append(f"camera '{cam_body.name}' uses a host camera; not imported")
@@ -389,7 +439,11 @@ class PackageManager:
                 update={"media": body.media.model_copy(update={"microphone_source": AudioSource(kind="tone")})}
             )
         ud_info = manifest.get("user_data", {})
+        if not isinstance(ud_info, dict):
+            raise LdsError("bad_package", "manifest.json has an invalid user_data section")
         ud_encrypted = "user-data.tar.gz.enc" in z.names
+        if ud_info.get("included") and not (USER_DATA & z.names):
+            raise LdsError("bad_package", "manifest declares user_data included, but archive is missing")
         if ud_encrypted and not passphrase:
             warnings.append("package has encrypted browser data; give the passphrase to import it")
         if ud_info.get("included") and not ud_info.get("portable"):
@@ -473,7 +527,7 @@ class PackageManager:
                     network_id=network_id,
                     camera_id=camera_id,
                 )
-                prof = await self.c.profiles.update(target.id, patch, actor, whole_storage=True)
+                prof = await self.c.profiles.update(target.id, patch, actor, whole_storage=True, require_stopped=True)
             else:
                 existing, _ = await self.c.profiles.list(q=fields.name, archived=None)
                 if any(e.name == fields.name for e in existing):
@@ -583,9 +637,15 @@ class PackageManager:
     async def _swap_user_data(self, profile_id: str, staging: Path) -> None:
         paths = self.c.profiles.paths(profile_id)
         async with self.c.profiles.lock(profile_id):
+            current = await self.c.profiles.get(profile_id)
+            if current.status in ACTIVE:
+                raise Conflict("stop the target profile first")
+            if profile_in_use(paths.lock):
+                raise Conflict("profile data is in use by a running browser")
             old = paths.root / "user-data.old"
             shutil.rmtree(old, ignore_errors=True)
-            paths.user_data.rename(old)
+            if paths.user_data.exists():
+                paths.user_data.rename(old)
             shutil.move(str(staging), str(paths.user_data))
             shutil.rmtree(old, ignore_errors=True)
 

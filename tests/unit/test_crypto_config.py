@@ -69,3 +69,17 @@ def test_stdlib_log_records_lose_tokens():
                             ("127.0.0.1:5", "/api/v1/ws?token=lds_SECRETVALUE&x=1"), None)
     _ScrubFilter().filter(rec)
     assert "lds_SECRETVALUE" not in rec.getMessage() and "token=***" in rec.getMessage()
+
+
+def test_malformed_schema_version_and_ssh_config_raise_lds_error():
+    from lds.importers.network_files import parse_ssh_config
+
+    for bad_ver in ("abc", None, True, 2):
+        with pytest.raises(LdsError) as e:
+            profile_from_doc({"schema_version": bad_ver, "name": "x"})
+        assert e.value.code == "schema_version"
+
+    for bad_ssh in ('Host "unterminated\n  HostName 1.2.3.4\n', "Host box\n  Port abc\n", "Host box\n  ServerAliveInterval no\n"):
+        with pytest.raises(LdsError) as e:
+            parse_ssh_config(bad_ssh)
+        assert e.value.code == "bad_ssh_config" and e.value.status == 422

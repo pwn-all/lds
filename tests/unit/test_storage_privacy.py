@@ -203,6 +203,9 @@ def test_cookie_files_parse_both_formats_and_explain_skipped_rows():
         ("sid", ".example.org", True, True), ("ext", "example.org", False, True), ("s", "h.org", False, False)
     ]  # fmt: skip
 
+    fmt, neg, skipped = cookies.parse(b"example.org\tFALSE\t/\tFALSE\t-1\tsess\tval\n")
+    assert fmt == "netscape" and skipped == [] and len(neg) == 1 and "expires" not in neg[0]
+
     with pytest.raises(LdsError) as e:
         cookies.parse(b"[" + b" " * cookies.MAX_FILE + b"]")
     assert e.value.status == 413

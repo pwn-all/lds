@@ -76,7 +76,10 @@ def parse_ssh_config(text: str) -> tuple[list[dict[str, Any]], list[str]]:
         if key in SSH_FORBIDDEN:
             raise LdsError("ssh_forbidden", f"line {n}: {parts[0]} runs commands or includes files; not accepted")
         if key == "host":
-            patterns = shlex.split(value)
+            try:
+                patterns = shlex.split(value)
+            except ValueError as e:
+                raise LdsError("bad_ssh_config", f"line {n}: invalid Host quoting: {e}", status=422) from e
             concrete = [p for p in patterns if not any(c in p for c in "*?!")]
             current = {"alias": concrete[0], "options": {}} if concrete else None
             if current:
@@ -101,12 +104,19 @@ def parse_ssh_config(text: str) -> tuple[list[dict[str, Any]], list[str]]:
             )
         for k in sorted(unknown):
             warnings.append(f"{h['alias']}: {k} ignored")
+        try:
+            port = int(o.get("port", ["22"])[0])
+            keepalive_s = int(o.get("serveraliveinterval", ["15"])[0])
+        except ValueError as e:
+            raise LdsError(
+                "bad_ssh_config", f"{h['alias']}: Port and ServerAliveInterval must be integers", status=422
+            ) from e
         ssh: dict[str, Any] = {
             "host": o.get("hostname", [h["alias"]])[0],
-            "port": int(o.get("port", ["22"])[0]),
+            "port": port,
             "username": o.get("user", [""])[0],
             "auth": "key" if "identityfile" in o else "agent",
-            "keepalive_s": int(o.get("serveraliveinterval", ["15"])[0]),
+            "keepalive_s": keepalive_s,
         }
         if "identityfile" in o:
             # The file is not read: an imported config must not make LDS pick up arbitrary local files.

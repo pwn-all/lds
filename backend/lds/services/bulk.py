@@ -37,7 +37,7 @@ async def bulk_handler(c: Any, ctx: JobContext) -> dict[str, Any]:
                 exporter = c.extras.get("packages")
                 if exporter is None:
                     raise LdsError("unavailable", "export subsystem missing")
-                path = await exporter.export_profile(pid, include_user_data=False, passphrase=None)
+                path = await exporter.export_profile(pid, include_user_data=False, passphrase=None, actor=actor)
                 results[pid] = f"ok: {path}"
                 await ctx.progress((i + 1) / len(ids), f"{i + 1}/{len(ids)}")
                 continue

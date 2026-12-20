@@ -124,7 +124,14 @@ class SnapshotManager:
             return {"ok": False, "reason": "archive checksum mismatch"}
         if is_encrypted(snap):  # contents authenticate on restore (AES-GCM), with the passphrase
             return {"ok": True, "files": snap.file_count, "mismatched": [], "encrypted": True}
-        manifest = json.loads(_sidecar(archive).read_text(encoding="utf-8"))["files"]
+        sidecar = _sidecar(archive)
+        try:
+            doc = json.loads(sidecar.read_text(encoding="utf-8"))
+            manifest = doc["files"]
+            if not isinstance(manifest, dict):
+                raise ValueError("files must be an object")
+        except (OSError, ValueError, KeyError, TypeError):
+            return {"ok": False, "reason": "snapshot manifest is missing or corrupt"}
 
         def check_members() -> builtins.list[str]:
             import hashlib
@@ -164,7 +171,13 @@ class SnapshotManager:
             staging = paths.root / "user-data.restore"
             shutil.rmtree(staging, ignore_errors=True)
             archive = Path(snap.path)
-            manifest = json.loads(_sidecar(archive).read_text(encoding="utf-8"))["files"]
+            if is_encrypted(snap):
+                manifest: dict[str, str] = {}
+            else:
+                try:
+                    manifest = json.loads(_sidecar(archive).read_text(encoding="utf-8"))["files"]
+                except (OSError, ValueError, KeyError, TypeError) as e:
+                    raise LdsError("integrity", "snapshot manifest is missing or corrupt") from e
             plain = paths.root / "user-data.restore.tar.gz"
             try:
                 if passphrase and is_encrypted(snap):

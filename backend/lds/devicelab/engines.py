@@ -905,6 +905,7 @@ NOT_APPLIED = {
     "touch": f"{webkit.NO_TOUCH}: the page has no touch",
     "max_touch_points": f"{webkit.NO_TOUCH}: navigator.maxTouchPoints is 0",
     "device_memory": "WebKit has no navigator.deviceMemory",
+    "device_scale_factor": "GDK_SCALE takes integer scales >= 1 only",
     "color_depth": "the virtual display is 24-bit",
     "vendor": "WebKit always reports 'Apple Computer, Inc.'",
 }
@@ -931,11 +932,20 @@ def _rate(requested: Any) -> bool:
     return isinstance(requested, int) and not isinstance(requested, bool) and 3000 <= requested <= 384000
 
 
-def applies(parameter: str, key: str, requested: Any, features: frozenset[str] = frozenset()) -> str | None:
+def applies(
+    parameter: str,
+    key: str,
+    requested: Any,
+    features: frozenset[str] = frozenset(),
+    platform: str = sys.platform,
+) -> str | None:
     """The mechanism by which a WebKit session shows `requested` for the resolver row (`parameter`, env `key`), or
     None when the runner cannot apply it. `features`: the optional patches of the library (webkit.features())."""
-    if key == "device_scale_factor" and (requested < 1 or requested != int(requested)):
-        return None  # GDK_SCALE falls back to 1 for fractional scales
+    if key == "device_scale_factor":
+        if not isinstance(requested, int | float) or isinstance(requested, bool) or requested <= 0:
+            return None
+        if platform not in ("darwin", "win32") and (requested < 1 or requested != int(requested)):
+            return None  # GDK_SCALE falls back to 1 for fractional scales
     if (need := FEATURE_OF.get(key)) and need not in features:
         return None
     if parameter.startswith("gpu.webgpu") and "webgpu" not in features:
@@ -1381,8 +1391,13 @@ def device_plan(
             else captured
         )
         if resized:
-            want["width"] = max(1, screen["width"] - max(0, sw - aw))
-            want["height"] = max(1, screen["height"] - max(0, sh - ah))
+            transposed = ios and (aw, ah) == (sh, sw)
+            inset_w = 0 if transposed else max(0, sw - aw)
+            inset_h = 0 if transposed else max(0, sh - ah)
+            want["width"] = max(1, screen["width"] - inset_w)
+            want["height"] = max(1, screen["height"] - inset_h)
+            want["left"] = min(max(0, want["left"]), max(0, screen["width"] - want["width"]))
+            want["top"] = min(max(0, want["top"]), max(0, screen["height"] - want["height"]))
             why, derived = custom, True
         add("display.avail", source, want, "plausible" if derived else "bit_exact", why)
     ow, oh = _int(v("display", "outer_width")), _int(v("display", "outer_height"))
@@ -2154,7 +2169,8 @@ def _engine_output(
         how, acc, why = patched
         base = planned.model_dump(exclude={"plan", "reason", "mechanism", "accuracy", "alternative"})
         if seen is None:
-            result, why = "INFO", f"{why}; the session's capture did not observe it ({captured})"
+            detail = captured if isinstance(captured, str) else "no reading"
+            result, why = "INFO", f"{why}; the session's capture did not observe it ({detail})"
         elif seen == planned.source:
             result = "APPLIED"
         else:

@@ -376,3 +376,27 @@ def test_webkit_session_uses_the_profiles_viewport_and_resized_screen():
     assert 900 <= device["window"]["outer"]["width"] <= 1000
     assert device["avail"] == rows(r)["display.avail"].requested
     assert device["avail"]["width"] == 1000 and device["avail"]["height"] <= 800
+
+
+def test_resized_webkit_available_area_keeps_bounds_for_rotated_ipados_and_offset_screens():
+    ipad = doc(MAC, {
+        ("platform", "os_family"): "ipados",
+        ("display", "screen_width"): 768,
+        ("display", "screen_height"): 1024,
+        ("display", "avail_width"): 1024,
+        ("display", "avail_height"): 768,
+        ("display", "avail_left"): 0,
+        ("display", "avail_top"): 0,
+    })
+    avail = engines.webkit_device({"platform": ipad}, {"screen": {"width": 1024, "height": 768}})["avail"]
+    assert avail == {"left": 0, "top": 0, "width": 1024, "height": 768}
+    secondary = doc(MAC, {
+        ("display", "screen_width"): 1440,
+        ("display", "screen_height"): 900,
+        ("display", "avail_width"): 1440,
+        ("display", "avail_height"): 875,
+        ("display", "avail_left"): 1728,
+        ("display", "avail_top"): 25,
+    })
+    avail = engines.webkit_device({"platform": secondary}, {"screen": {"width": 1000, "height": 800}})["avail"]
+    assert avail == {"left": 0, "top": 25, "width": 1000, "height": 775}

@@ -5348,8 +5348,13 @@ class _Builder:
 
         unthrottled = engines.no_quota(self.host.cpu_quota_reason)  # this host's cause, e.g. the undelegated cgroup
         features = self.host.webkit_features
+        platform = {"macos": "darwin", "windows": "win32"}.get(self.host.host_os, self.host.host_os)
         for row, key in self.rows:
-            how = engines.applies(row.parameter, key, row.requested, features) if row.plan == "APPLY" else None
+            how = (
+                engines.applies(row.parameter, key, row.requested, features, platform=platform)
+                if row.plan == "APPLY"
+                else None
+            )
             if key == "cpu_throttling_rate" and not self.host.cpu_quota:
                 how = None  # its OS quota needs a cgroup systemd delegates to LDS (Delegate=yes)
             if how:

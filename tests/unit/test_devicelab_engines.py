@@ -2193,11 +2193,30 @@ def test_missing_webkit_reading_does_not_embed_the_snapshot():
     result = engines._captured_row(planned, captured, frozenset({"camera_modes"}))
     assert result.result == "INFO"
     assert captured.value("platform", "user_agent") not in result.reason
+    unobserved = captured.model_copy(
+        update={"observations": [o for o in captured.observations if (o.category, o.name) != ("cpu", "math")]}
+    )
+    patched = ExpectedRow(adapter="browser", parameter="cpu.math", source={"sin": 1}, plan="INFO",
+                          mechanism=engines.PATCHED)
+    output = engines._engine_output(patched, unobserved, patched=(engines.PATCHED, "class", "math patch"))
+    assert output.result == "INFO"
+    assert "no reading" in output.reason
+    assert unobserved.value("platform", "user_agent") not in output.reason
 
 
 def test_webkit_gtk_only_applies_integer_scales():
-    assert engines.applies("display.device_pixel_ratio", "device_scale_factor", 2.0) == "NATIVE"
-    assert engines.applies("display.device_pixel_ratio", "device_scale_factor", 1.5) is None
+    assert engines.applies("display.device_pixel_ratio", "device_scale_factor", 2.0, platform="linux") == "NATIVE"
+    assert engines.applies("display.device_pixel_ratio", "device_scale_factor", 1.5, platform="linux") is None
+    assert engines.applies("display.device_pixel_ratio", "device_scale_factor", None, platform="linux") is None
+    assert engines.applies("display.device_pixel_ratio", "device_scale_factor", True, platform="linux") is None
+    for plat in ("darwin", "win32"):
+        assert engines.applies("display.device_pixel_ratio", "device_scale_factor", 1.5, platform=plat) == "NATIVE"
+    doc = safari_doc(**{"display.device_pixel_ratio": 1.5})
+    for host_os, expected in (("linux", "UNSUPPORTED"), ("macos", "APPLY"), ("windows", "APPLY")):
+        r = resolve(LabProfileCreate(name="p", source_snapshot_id="s"), {"s": doc},
+                    HostInfo(host_os, None, False, set(), webkit=True))
+        dpr = next(x for x in r.rows if x.parameter == "display.device_pixel_ratio")
+        assert dpr.plan == expected
 
 
 def test_engine_inputs_exclude_the_same_invalid_values_as_the_plan():

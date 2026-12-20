@@ -685,6 +685,7 @@ class CameraVirtualizationManager:
     async def check(self, camera_id: str) -> dict[str, Any]:
         """Open the camera in a throwaway headless Chromium and report what MediaDevices really sees."""
         from lds.diagnostics.browser import DiagnosticsExtension
+        from lds.runtime.browser.manager import HOST_RESOLVER_RULES  # here: that module imports this one
         from lds.runtime.host import RuntimeHost
         from lds.runtime.spec import RuntimeSpec
 
@@ -706,6 +707,8 @@ class CameraVirtualizationManager:
                 raise LdsError("camera_live_unsupported", "this Chromium build cannot play a live camera", status=422,
                                hint="an LDS Chromium build with patch 0069 (camera_live)")  # fmt: skip
             args = [file_cameras_switch(str(cam.device_path), cam.os_label, None)]
+        # a local page on this host's network: no background requests, and no name resolved (EXCLUDE: the page's own)
+        args += ["--disable-background-networking", "--disable-component-update", HOST_RESOLVER_RULES]
         prefs = (
             {"media": {"video_input": {"user_preference_ranking": [cam.os_label]}}}
             if cam.backend == "v4l2loopback"

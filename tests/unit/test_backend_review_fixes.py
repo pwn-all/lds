@@ -481,3 +481,56 @@ def test_migration_0013_moves_the_old_default_host_to_auto():
     }
     for kept in ({"webgl": {"identity": "device"}}, {"webgl": {"identity": "masked"}}, {"noise": "device"}, None):
         assert mod.lab_upgrade(kept) == kept
+
+
+async def test_the_camera_check_starts_chromium_without_resolving_a_name(tmp_path, monkeypatch):
+    """The camera check runs a throwaway Chromium on this host's network for a local page: it sends no background
+    request and resolves no name, as the GPU probe and the sandbox check."""
+    import asyncio
+    from types import SimpleNamespace
+
+    import lds.diagnostics.browser as diag
+    import lds.runtime.host as runtime_host
+    from lds.media.cameras.manager import CameraVirtualizationManager
+
+    specs = []
+
+    class Host:
+        def __init__(self, spec, install_signal_handlers=True):
+            specs.append(spec)
+            self.state, self.stop_event, self.extensions = "running", asyncio.Event(), []
+
+        async def run(self):
+            await self.stop_event.wait()
+
+    class Extension:
+        async def run(self, _params):
+            return {}
+
+    monkeypatch.setattr(runtime_host, "RuntimeHost", Host)
+    monkeypatch.setattr(diag, "DiagnosticsExtension", Extension)
+    monkeypatch.setattr(discovery, "refusal", lambda _patch: None)
+    build = SimpleNamespace(path="/opt/chrome", lds_patch={})
+
+    async def resolve_build(_profile):
+        return build
+
+    browsers = SimpleNamespace(resolve_build=resolve_build, run_dir=tmp_path)
+    settings = SimpleNamespace(data_dir=tmp_path / "data")
+    mgr = CameraVirtualizationManager(SimpleNamespace(browsers=browsers, settings=settings), None)
+    cam = SimpleNamespace(backend="chromium_fake_capture", status="ready", device_path=tmp_path / "cam.mjpeg",
+                          os_label="Camera", settings={}, name="Camera")  # fmt: skip
+
+    async def get(_camera_id):
+        return cam
+
+    async def keep(_camera_id, **_fields):
+        return None
+
+    monkeypatch.setattr(mgr, "get", get)
+    monkeypatch.setattr(mgr, "_set", keep)
+    await mgr.check("c1")
+    (spec,) = specs
+    assert "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1" in spec.args
+    assert "--disable-background-networking" in spec.args and "--disable-component-update" in spec.args
+    assert f"--use-file-for-fake-video-capture={cam.device_path}" in spec.args

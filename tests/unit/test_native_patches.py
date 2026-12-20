@@ -466,13 +466,17 @@ def test_profile_hooks_run_in_the_expected_order_on_the_patched_sources(tmp_path
     # Placeholder mode reports the address WebRTC asked for, not the TCP bind address.
     tcp = "services/network/p2p/socket_tcp.cc"
     init = method(tcp, "P2PSocketTcpBase::Init")
-    assert init.index("requested_local_address_ = local_address;") < init.index("socket_->Connect(")
+    before_connect, _ = init.split("socket_->Connect(", 1)
+    assert (
+        "if (LdsPlaceholderMode()) { if (local_address.address().empty()) { OnError(); return; } "
+        "requested_local_address_ = local_address; }"
+    ) in " ".join(before_connect.split())
     created = (tmp_path / tcp).read_text().split("bool P2PSocketTcpBase::DoSendSocketCreateMsg()", 1)[1].split("\n}", 1)[0]
     bound = created.split("socket_->GetLocalAddress(&local_address)", 1)[1]
     rewrite, _ = bound.split("client_->SocketCreated(local_address, remote_address)", 1)
     assert (
-        "if (LdsPlaceholderMode() && !requested_local_address_.address().empty()) "
-        "{ local_address = net::IPEndPoint(requested_local_address_.address(), local_address.port()); }"
+        "if (!requested_local_address_.address().empty()) "
+        "{ local_address = requested_local_address_.CopyWithPort(local_address.port()); }"
     ) in " ".join(rewrite.split())
     # --lds-ipv4-only sends no AAAA, including localhost and an AAAA-only lookup.
     resolver = (tmp_path / "net/dns/host_resolver_manager.cc").read_text()

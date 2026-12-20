@@ -548,22 +548,30 @@ LDS-Features: udp_relay webrtc_mdns_host
  using PacketLength = uint16_t;
  constexpr size_t kPacketHeaderSize = sizeof(PacketLength);
  constexpr int kTcpReadBufferSize = 4096;
-@@ -82,6 +97,7 @@
+@@ -82,6 +97,15 @@
      const net::NetworkAnonymizationKey& network_anonymization_key) {
    DCHECK(!socket_);
  
-+  requested_local_address_ = local_address;
++  // Mojo permits an empty IP. Reject it in placeholder mode so there is
++  // always an address to report in place of the bind address.
++  if (LdsPlaceholderMode()) {
++    if (local_address.address().empty()) {
++      OnError();
++      return;
++    }
++    requested_local_address_ = local_address;
++  }
    remote_address_ = remote_address;
  
    if (base::FeatureList::IsEnabled(kEnforceP2PSocketPortRestrictions)) {
-@@ -171,6 +187,12 @@
+@@ -171,6 +195,12 @@
      return false;
    }
  
 +  // The bind address is this machine's (or the proxy's loopback). Placeholder mode reports
 +  // the address WebRTC asked for, so a TURN error event cannot name a host address.
-+  if (LdsPlaceholderMode() && !requested_local_address_.address().empty()) {
-+    local_address = net::IPEndPoint(requested_local_address_.address(), local_address.port());
++  if (!requested_local_address_.address().empty()) {
++    local_address = requested_local_address_.CopyWithPort(local_address.port());
 +  }
 +
    VLOG(1) << "Local address: " << local_address.ToString();
@@ -575,7 +583,7 @@ LDS-Features: udp_relay webrtc_mdns_host
    [[nodiscard]] bool DoSendSocketCreateMsg();
  
    P2PHostAndIPEndPoint remote_address_;
-+  // Local Device Studio: the address Init was given, reported in placeholder mode.
++  // Local Device Studio: the requested endpoint in placeholder mode, empty otherwise.
 +  net::IPEndPoint requested_local_address_;
  
    std::unique_ptr<net::StreamSocket> socket_;

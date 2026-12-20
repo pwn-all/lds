@@ -1319,6 +1319,34 @@ def review_fixes(browser: Browser, base: str, dist: Path) -> list[str]:
             check(f"{w}px {r}: no sideways page scroll" + (", one-row lab nav" if w == 390 else ""), ok, m)
         page.context.close()
 
+    # a device's name (a LAN submission or an imported file names it) is text in the benchmark chart's HTML tooltip
+    fake = Fake()
+    fake.docs["snap-windows_chrome_nvidia"].device.name = '<img src=x id=lds-xss onerror="window.ldsXss=1">'
+    page = new_page(fake.route, **desktop)
+    page.goto(base + "#/device-lab/benchmarks")
+    bx = page.locator("input[type=checkbox]")
+    bx.nth(0).check()
+    bx.nth(1).check()
+    chart = page.get_by_role("img", name=re.compile("Benchmark medians"))
+    chart.wait_for()
+    box = chart.bounding_box() or {"x": 0, "y": 0, "width": 0, "height": 0}
+    tip = chart.locator("div", has_text="median")
+    for y in range(int(box["height"]) - 74, 40, -20):  # rows across the bars, upwards from the axis (grid bottom 72 px)
+        for x in range(70, int(box["width"]) - 16, 3):
+            page.mouse.move(box["x"] + x, box["y"] + y)
+            if tip.count() and tip.first.is_visible():
+                break
+        else:
+            continue
+        break
+    html = tip.first.inner_html() if tip.count() else ""
+    check(
+        "benchmarks: a device name is text in the chart tooltip, not markup",
+        "&lt;img src=x id=lds-xss" in html and page.locator("#lds-xss").count() == 0 and not page.evaluate("window.ldsXss"),
+        html[:200],
+    )
+    page.context.close()
+
     # the desktop shell is unchanged: the main nav is the 192 px left sidebar
     page = new_page(Fake().route, **desktop)
     page.goto(base + "#/device-lab/devices")

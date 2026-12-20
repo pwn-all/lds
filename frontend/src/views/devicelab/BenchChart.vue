@@ -8,6 +8,7 @@ import { CanvasRenderer } from 'echarts/renderers'
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { LabCompare } from '../../api/types'
 import { isDark } from '../../composables/theme'
+import { benchTooltip } from './benchTooltip'
 
 use([BarChart, GridComponent, LegendPlainComponent, TooltipComponent, CanvasRenderer])
 
@@ -72,9 +73,7 @@ function render(): void {
         textStyle: { color: c.fg },
         formatter: (p: { seriesName?: string; dataIndex: number; seriesIndex?: number }) => {
           const s = props.compare.snapshots[Math.floor((p.seriesIndex ?? 0) / 2)]
-          const v = s ? cell(p.dataIndex, s.id) : undefined
-          const ms = (n: number | null | undefined) => (n == null ? '—' : `${n.toFixed(2)} ms`)
-          return `${names[p.dataIndex]}<br/>${p.seriesName}<br/>median ${ms(v?.median)}, p95 ${ms(v?.p95)}${v?.ratio != null ? `<br/>×${v.ratio.toFixed(2)} of the baseline` : ''}`
+          return benchTooltip(names[p.dataIndex] ?? '', p.seriesName ?? '', s ? cell(p.dataIndex, s.id) : undefined)
         },
       },
       xAxis: {

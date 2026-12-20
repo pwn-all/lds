@@ -1,5 +1,6 @@
 """Packaged helper unit and example config: the service can write profile data and start without optional dirs."""
 
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -27,9 +28,9 @@ def test_helper_unit_writes_home_profile_data_and_optional_vpn_dirs():
     assert unit["KillMode"] == "process"
 
 
-def test_helper_example_names_the_current_chromium_build():
+def test_helper_example_names_the_build_the_install_guide_installs():
     example = (ROOT / "packaging/helper.toml.example").read_text(encoding="utf-8")
     install = (ROOT / "docs/INSTALL.md").read_text(encoding="utf-8")
-    assert 'apparmor_prefixes = ["/opt/lds-chromium-158.0.8127.107"]' in example
-    assert "/opt/lds-chromium-158.0.8127.107" in install
-    assert "157.0.8103.78" not in example
+    installed = set(re.findall(r"/opt/lds-chromium-([\d.]+)", install))
+    assert len(installed) == 1, installed  # one build throughout the guide
+    assert re.findall(r'apparmor_prefixes = \["/opt/lds-chromium-([\d.]+)"\]', example) == sorted(installed)

@@ -421,22 +421,25 @@ class Helper:
         for registered, _port in sess.endpoints:
             with contextlib.suppress(ValueError):
                 prepared.add(str(_ip(registered)))
-        chosen: ipaddress.IPv4Address | ipaddress.IPv6Address | None = None
+        allowed: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
         refused: ipaddress.IPv4Address | ipaddress.IPv6Address | None = None
         for info in infos:
             addr = _ip(str(info[4][0]))
             if _forbidden_proxy_address(addr) or (_local_address(addr) and str(addr) not in prepared):
                 refused = addr
-                continue
-            chosen = addr
-            break
-        if chosen is None:
+            elif addr not in allowed:
+                allowed.append(addr)
+        if not allowed:
             raise LdsError("forbidden_endpoint", f"{refused or host} cannot be a proxy endpoint", status=403)
-        try:
-            s = ops.connect_tcp(str(chosen), port)
-        except OSError as e:
-            raise LdsError("connect_failed", f"{chosen}:{port}: {e}") from e
-        return {"connected": f"{chosen}:{port}"}, s.detach()
+        failed = ""
+        for addr in allowed:  # each checked address in turn, as create_connection tries every answer
+            try:
+                s = ops.connect_tcp(str(addr), port)
+            except OSError as e:
+                failed = f"{addr}:{port}: {e}"
+                continue
+            return {"connected": f"{addr}:{port}"}, s.detach()
+        raise LdsError("connect_failed", failed)
 
     def netns_udp(self, uid: int, gid: int, p: dict[str, Any]) -> tuple[Any, int]:
         """A UDP socket in the root namespace, connected to the SOCKS5 relay address the proxy announced.

@@ -421,6 +421,42 @@ def test_helper_connect_refuses_a_proxy_name_that_later_resolves_locally(tmp_pat
     assert e.value.code == "connect_failed" and called == [("127.0.0.1", 9)]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="lds-helper and its network namespaces are Linux's")
+def test_helper_connect_tries_each_checked_address_of_a_proxy_name(tmp_path, monkeypatch):
+    """A proxy name with an IPv6 and an IPv4 address whose IPv6 refuses: netns.connect goes on to the IPv4 address,
+    as a connection by name did, and skips an answer it may not dial."""
+    import os
+    import socket
+
+    from lds.helper import ops
+    from lds.helper.server import Helper, HelperConfig, Session
+
+    h = Helper(HelperConfig(state_dir=tmp_path / "state"))
+    uid = os.getuid()
+    h.sessions["p"] = Session("p", uid, "proxy", {}, endpoints={("dual.test", 9)})
+    answers = ["2606:4700::1111", "169.254.169.254", "93.184.215.14"]
+
+    def gai(host, port, *a, **k):
+        assert host == "dual.test"
+        return [(socket.AF_INET6 if ":" in ip else socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))
+                for ip in answers]  # fmt: skip
+
+    called: list[str] = []
+
+    def connect(host, port, timeout=15):
+        called.append(host)
+        if ":" in host:
+            raise ConnectionRefusedError("refused")
+        return socket.socket()
+
+    monkeypatch.setattr(socket, "getaddrinfo", gai)
+    monkeypatch.setattr(ops, "connect_tcp", connect)
+    res, fd = h.netns_connect(uid, 0, {"profile_id": "p", "host": "dual.test", "port": 9})
+    os.close(fd)
+    assert res == {"connected": "93.184.215.14:9"}
+    assert called == ["2606:4700::1111", "93.184.215.14"]
+
+
 def test_gpu_identity_auto_keeps_a_host_gpus_strings_from_every_page():
     """GPU identity auto (the default; migration 0013 moves the old default host to it)
     reports the captured device's strings where WebGL renders on this machine's GPU and on SwiftShader alike, masked

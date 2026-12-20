@@ -109,7 +109,7 @@ fi
 
 # librice (WebKit's ICE agent with its sockets in the network process, which patch 0009 sends through the profile's
 # network) is not packaged for Ubuntu: its C libraries are built from the pinned crates (sha256 of crates.io) with
-# cargo-c (`cargo install cargo-c`) and installed into the prefix. 2.54 wants 0.4.2 or later, and 0.4.3 for its socket
+# cargo-c and installed into the prefix. 2.54 wants 0.4.2 or later, and 0.4.3 for its socket
 # timeouts and ICE-TCP's active connections (RICE_CHECK_VERSION(0, 4, 3) in RiceBackend.cpp).
 RICE_VERSION=0.4.3
 RICE_CRATES=("rice-proto 317f44f4204b7b156ad8eb1986501b2b3f5f2f61d52376f245c2611caf8298ac"
@@ -117,7 +117,7 @@ RICE_CRATES=("rice-proto 317f44f4204b7b156ad8eb1986501b2b3f5f2f61d52376f245c2611
 RICE="$DEPS/rice"
 if [ ! -e "$RICE/.done" ]; then
   [ -d "$HOME/.cargo/bin" ] && PATH="$HOME/.cargo/bin:$PATH"
-  command -v cargo-cinstall > /dev/null || { echo "librice needs cargo and cargo-c (cargo install cargo-c)" >&2; exit 1; }
+  command -v cargo-cinstall > /dev/null || { echo "librice needs cargo-cinstall (see native/webkit/README.md)" >&2; exit 1; }
   rm -rf "$RICE" && mkdir -p "$RICE/src"
   for c in "${RICE_CRATES[@]}"; do
     name="${c%% *}" sum="${c#* }" crate="$RICE/src/${c%% *}-$RICE_VERSION.crate"
@@ -127,14 +127,21 @@ if [ ! -e "$RICE/.done" ]; then
     (cd "$RICE/src/$name-$RICE_VERSION" && TMPDIR="$RICE" CARGO_TARGET_DIR="$RICE/target" PKG_CONFIG_PATH="$RICE/root/lib/pkgconfig" \
       nice -n 10 cargo cinstall --release --locked -j "$JOBS" --prefix="$RICE/root" --libdir=lib)
   done
-  # cargo-c < 0.10.12 (e.g. Debian 13's 0.10.11 with cbindgen 0.27) skips Rust 2024 #[unsafe(no_mangle)] items and
-  # writes empty stub headers while exiting 0: fail early instead of halfway through WebKit.
-  if ! grep -q "RiceAgent" "$RICE/root/include/rice/rice-proto.h" || ! grep -q "RiceSockets" "$RICE/root/include/rice/rice-io.h"; then
-    echo "librice headers are empty: cargo-c is too old for Rust 2024 (install cargo-c >= 0.10.12 with 'cargo install cargo-c --locked')" >&2
-    exit 1
-  fi
-  touch "$RICE/.done"
 fi
+# Debian 13's cargo-c with cbindgen 0.27 silently omits Rust 2024 exports. Check the declarations
+# WebKit uses even on a cache hit, since an earlier build may have marked stub headers complete.
+if ! c++ -std=c++20 -fsyntax-only -x c++ -include "$RICE/root/include/rice/rice-proto.h" \
+    -include "$RICE/root/include/rice/rice-io.h" - <<'CPP'
+RiceAgent* agent = rice_agent_new(true, true);
+RiceAddress* address = rice_address_new_from_string("localhost");
+RiceSockets* sockets = rice_sockets_new_with_notify(nullptr, nullptr, nullptr);
+CPP
+then
+  rm -f "$RICE/.done"
+  echo "librice header check failed. Check the compiler output and cargo-c installation (native/webkit/README.md)." >&2
+  exit 1
+fi
+touch "$RICE/.done"
 export PKG_CONFIG_PATH="$RICE/root/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 export LD_LIBRARY_PATH="$RICE/root/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 

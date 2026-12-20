@@ -5,6 +5,7 @@ import importlib.util
 import math
 import os
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -730,15 +731,53 @@ def test_a_safari_identitys_system_font_is_its_instance_at_the_css_weight_and_wi
     assert "coretext_system_wght" in webkit.MANIFEST_FEATURES
 
 
-def test_build_sh_resolves_libx264_and_checks_librice_headers():
-    """Debian 13 ships libx264-164 (Ubuntu 26.04: libx264-165), so build.sh resolves the package from
-    gstreamer1.0-plugins-ugly instead of pinning one SONAME. Old cargo-c releases (Debian 13's 0.10.11 with cbindgen
-    0.27) skip Rust 2024 #[unsafe(no_mangle)] items and emit empty librice headers while exiting 0: build.sh checks
-    for RiceAgent and RiceSockets before marking the librice stage done."""
-    assert "libx264-165)" not in BUILD
-    assert "apt-cache depends gstreamer1.0-plugins-ugly" in BUILD
-    rice_block = BUILD.split('RICE="$DEPS/rice"', 1)[1].split('touch "$RICE/.done"', 1)[0]
-    assert 'grep -q "RiceAgent" "$RICE/root/include/rice/rice-proto.h"' in rice_block
-    assert 'grep -q "RiceSockets" "$RICE/root/include/rice/rice-io.h"' in rice_block
+def test_webkit_release_pins_agree_with_the_platform_recipes():
     version = dict(ln.split("=", 1) for ln in (NATIVE / "VERSION").read_text(encoding="utf-8").splitlines() if "=" in ln)
     assert version["WEBKITGTK_VERSION"] == "2.54.5" and version["DEBIAN_VERSION"] == "2.54.5-1"
+    tag = "webkitgtk-" + version["WEBKITGTK_VERSION"]
+    assert f"[string]$Tag = '{tag}'" in (NATIVE / "win/setup.ps1").read_text(encoding="utf-8")
+    assert f"--branch {tag} " in README
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Linux package selection uses bash")
+@pytest.mark.parametrize("package", ["libx264-164", "libx264-165", ""])
+def test_runtime_packages_use_the_x264_dependency_of_the_plugin(package):
+    block = BUILD[BUILD.index("RUNTIME_DEBS=(") : BUILD.index("RUNTIME_PLUGINS=(")]
+    script = """
+set -euo pipefail
+apt-cache() {
+  [[ "$*" == "depends gstreamer1.0-plugins-ugly" ]] || return 1
+  printf 'gstreamer1.0-plugins-ugly\\n  Depends: libc6\\n  Depends: %s\\n' "$package"
+}
+""" + block + 'printf "%s\\n" "${RUNTIME_DEBS[@]}"'
+    result = subprocess.run(["bash", "-c", script], env={**os.environ, "package": package}, text=True, capture_output=True)
+    if package:
+        assert result.returncode == 0, result.stderr
+        assert [p for p in result.stdout.splitlines() if p.startswith("libx264-")] == [package]
+    else:
+        assert result.returncode == 1 and "could not find libx264" in result.stderr
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux") or not shutil.which("c++"), reason="Linux C++ header probe")
+@pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize("invalid", [None, "proto", "io"])
+def test_librice_requires_usable_declarations_before_accepting_the_cache(tmp_path, cached, invalid):
+    include = tmp_path / "root/include/rice"
+    include.mkdir(parents=True)
+    proto = "struct RiceAgent; struct RiceAddress; RiceAgent* rice_agent_new(bool, bool);"
+    if invalid != "proto":
+        proto += " RiceAddress* rice_address_new_from_string(const char*);"
+    io = "struct RiceSockets; RiceSockets* rice_sockets_new_with_notify(void*, void*, void*);"
+    (include / "rice-proto.h").write_text(proto)
+    (include / "rice-io.h").write_text("/* RiceSockets */" if invalid == "io" else io)
+    stamp = tmp_path / ".done"
+    if cached:
+        stamp.touch()
+    # Replace just the download and cargo loop with the headers above. Exercise both sides of the cache guard.
+    block = BUILD.split('RICE="$DEPS/rice"\n', 1)[1].split("export PKG_CONFIG_PATH=", 1)[0]
+    script = "set -euo pipefail\n" + block.splitlines()[0] + "\n  :\n" + block.split("  done\n", 1)[1]
+    result = subprocess.run(["bash", "-c", script], env={**os.environ, "RICE": str(tmp_path)}, text=True, capture_output=True)
+    assert result.returncode == (1 if invalid else 0), result.stderr
+    assert stamp.exists() == (invalid is None)
+    if invalid:
+        assert "librice header check failed" in result.stderr

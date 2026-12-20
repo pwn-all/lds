@@ -11,13 +11,16 @@ About 10 CPU hours and 30 GB of disk. Enable the `deb-src` entries of your APT s
 
 ```sh
 sudo apt build-dep webkit2gtk
-sudo apt install cargo python3-jinja2 python3-cairo python3-gi-cairo ninja-build
-cargo install cargo-c --locked
+sudo apt install cargo libssl-dev python3-jinja2 python3-cairo python3-gi-cairo ninja-build
+cargo install cargo-c --version 0.10.13 --locked --bin cargo-cinstall
+sudo install -m 0755 "${CARGO_HOME:-$HOME/.cargo}/bin/cargo-cinstall" /usr/local/bin/
 sudo native/webkit/build.sh
 ```
 
-Do not use Debian 13's `cargo-c` package (0.10.11, `cbindgen` 0.27): it skips Rust 2024 `#[unsafe(no_mangle)]` items and
-writes empty `librice` headers. Install `cargo-c` with `cargo install cargo-c --locked` instead (with Rust >= 1.85).
+The version above works with Debian 13's Rust 1.85 and uses `cbindgen` 0.28. Debian's `cargo-c` package uses
+`cbindgen` 0.27, which skips Rust 2024 `#[unsafe(no_mangle)]` exports and writes empty `librice` headers.
+Installing `cargo-cinstall` in `/usr/local/bin` makes it available under `sudo`. Skip the two installation steps
+for `cargo-cinstall` if the build account already has a working version.
 
 Without arguments the recipe downloads Debian's source package of the release into `~/webkit-build`, checks it against
 the pinned checksums, builds it and installs it into `/opt/lds-webkitgtk-<version>`. `native/webkit/build.sh SRC DEST`

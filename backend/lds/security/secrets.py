@@ -234,6 +234,8 @@ class SecretManager:
             secret.ciphertext = nonce + self._cipher().encrypt(nonce, value.encode(), secret.id.encode())
 
     async def update(self, secret_id: str, value: str) -> None:
+        if not value:
+            raise LdsError("empty_secret", "secret value is empty")
         async with self.db.session() as s:
             secret = await s.get(Secret, secret_id)
             if secret is None:
@@ -253,9 +255,11 @@ class SecretManager:
                 raise LdsError("secret_missing", f"secret {secret_id} is missing from the OS keyring")
         else:
             blob = secret.ciphertext or b""
+            if len(blob) < 28:
+                raise LdsError("secret_corrupt", f"secret {secret_id} cannot be decrypted with master.key")
             try:
                 value = self._cipher().decrypt(blob[:12], blob[12:], secret.id.encode()).decode()
-            except InvalidTag as e:
+            except (InvalidTag, ValueError, UnicodeDecodeError) as e:
                 raise LdsError("secret_corrupt", f"secret {secret_id} cannot be decrypted with master.key") from e
         redactor.register(value)
         return value

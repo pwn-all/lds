@@ -275,3 +275,28 @@ def test_file_encryption_roundtrip_wrong_passphrase_and_tampering(tmp_path):
     with pytest.raises(LdsError) as e:
         encrypt_file(src, enc, "short")
     assert e.value.code == "weak_passphrase"
+
+
+async def test_secret_manager_rejects_empty_update_and_truncated_ciphertext(tmp_path):
+    from lds.models.orm import Secret
+
+    c = Container(Settings(data_dir=tmp_path / "d", port=8765, secrets_backend="file", gpu_probe=False))
+    await c.start()
+    try:
+        secret = await c.secrets.create("p", "password", "initial")
+        with pytest.raises(LdsError) as e:
+            await c.secrets.update(secret.id, "")
+        assert e.value.code == "empty_secret"
+        assert await c.secrets.get_value(secret.id) == "initial"
+
+        for bad in (b"", b"short", b"x" * 27):
+            async with c.db.session() as s:
+                row = await s.get(Secret, secret.id)
+                assert row is not None
+                row.ciphertext = bad
+                await s.commit()
+            with pytest.raises(LdsError) as e:
+                await c.secrets.get_value(secret.id)
+            assert e.value.code == "secret_corrupt"
+    finally:
+        await c.stop()

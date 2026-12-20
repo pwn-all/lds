@@ -85,15 +85,17 @@ User = Annotated[Principal, Depends(principal)]
 
 
 async def ws_principal(ws: WebSocket, c: Container, *, token_only: bool = False) -> Principal | None:
-    """Every WebSocket route's gate: same-origin browser with a session cookie, or `?token=` for scripts (token_only:
-    an API token only, from ?token= or Authorization). A refused socket is closed before accept, 4401 without a login
-    or 4403 for a route an automation token may not use (lds.api.scopes), and None is returned."""
+    """Every WebSocket route's gate: same-origin browser with a session cookie, or an API token from `?token=` or
+    `Authorization: Bearer` (token_only: API token only). A refused socket is closed before accept, 4401 without a
+    login or 4403 for a route an automation token may not use (lds.api.scopes), and None is returned."""
     origin = ws.headers.get("origin")
     p: Principal | None = None
     if origin is None or origin_allowed(origin, ws.app.state.allowed_hosts):
         token = ws.query_params.get("token")
-        if token_only and not token:
-            token = ws.headers.get("authorization", "").removeprefix("Bearer ").strip()
+        if not token:
+            auth = ws.headers.get("authorization", "")
+            if auth.lower().startswith("bearer "):
+                token = auth[7:].strip()
         raw = ws.cookies.get(SESSION_COOKIE)
         if token:
             p = await c.auth.principal_from_token(token)

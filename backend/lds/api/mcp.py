@@ -110,7 +110,10 @@ async def dispatch(c: Any, actor: str, method: str, params: dict[str, Any]) -> d
         tools = [{"name": n, "description": description(n), "inputSchema": T.input_schema(n)} for n in sorted(T.TOOLS)]
         return {"tools": tools}
     if method == "tools/call":
-        name, arguments = params.get("name"), params.get("arguments") or {}
+        name = params.get("name")
+        arguments = params.get("arguments")
+        if arguments is None:
+            arguments = {}
         if not isinstance(name, str) or name not in T.TOOLS:
             raise RpcError(-32602, f"unknown tool {name!r}")
         if not isinstance(arguments, dict):
@@ -139,11 +142,17 @@ async def mcp(request: Request, c: C, u: Annotated[Principal, Depends(mcp_princi
         return JSONResponse(error(None, -32600, "one JSON-RPC 2.0 message (no batches)"), status_code=400)
     if "method" not in msg or "id" not in msg:  # a notification, or a response to a request we never send
         return Response(status_code=202)
-    rid, params = msg["id"], msg.get("params") or {}
+    rid = msg["id"]
+    method = msg["method"]
+    if not isinstance(method, str):
+        return JSONResponse(error(rid, -32600, "method must be a string"))
+    params = msg.get("params")
+    if params is None:
+        params = {}
     if not isinstance(params, dict):
         return JSONResponse(error(rid, -32602, "params must be an object"))
     try:
-        result = await dispatch(c, u.name, str(msg["method"]), params)
+        result = await dispatch(c, u.name, method, params)
     except RpcError as e:
         return JSONResponse(error(rid, e.code, e.message))
     return JSONResponse({"jsonrpc": "2.0", "id": rid, "result": result})

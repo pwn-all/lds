@@ -289,7 +289,8 @@ def similar_substitutions(wanted: list[str], available: set[str]) -> dict[str, t
             own.setdefault(font_kind(family), []).append(drawn)
 
     def chain(kind: str) -> list[str]:
-        out, k = [], kind
+        out: list[str] = []
+        k: str | None = kind
         while k is not None:
             out.append(k)
             k = KIND_PARENT.get(k, None if k == "sans" else "sans")
@@ -308,8 +309,21 @@ def similar_substitutions(wanted: list[str], available: set[str]) -> dict[str, t
             out[family] = (near, kind)
             continue
         script = kind not in LATIN_KINDS  # its glyphs, not its design: an open family of its script draws them
-        if found := next((f for k in chain(kind) if (f := (own.get(k) or [None])[0] if k in LATIN_KINDS else
-                                                      first(SIMILAR[k]) if script else None)), None):  # fmt: skip
+        found = next(
+            (
+                f
+                for k in chain(kind)
+                if (
+                    f := own[k][0]
+                    if (k in LATIN_KINDS and own.get(k))
+                    else first(SIMILAR[k])
+                    if (k not in LATIN_KINDS and script)
+                    else None
+                )
+            ),
+            None,
+        )
+        if found:
             out[family] = (found, kind)
     return out
 

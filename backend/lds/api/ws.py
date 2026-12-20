@@ -66,11 +66,11 @@ async def screencast(ws: WebSocket, profile_id: str) -> None:
             await ws.send_text(line.decode())
 
     async def up() -> None:
-        while True:
-            msg = await ws.receive_text()
-            writer.write(msg.encode() + b"\n")
+        while True:  # one JSON line per message: re-encoded, so no raw newline reaches the runtime
+            payload = json.dumps(json.loads(await ws.receive_text()))
+            writer.write(payload.encode() + b"\n")
             await writer.drain()
-            fan.put(msg)
+            fan.put(payload)
 
     tasks = [asyncio.create_task(down()), asyncio.create_task(up())]
     try:
@@ -122,6 +122,7 @@ async def lab_screencast(ws: WebSocket, session_id: str) -> None:
             finally:
                 for t in tasks:
                     t.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
     with contextlib.suppress(Exception):
         await ws.close()
 
@@ -164,5 +165,6 @@ async def cdp_relay(ws: WebSocket, profile_id: str) -> None:
         for t in tasks:
             t.cancel()
         writer.close()
+        await asyncio.gather(*tasks, return_exceptions=True)
         with contextlib.suppress(Exception):
             await ws.close()

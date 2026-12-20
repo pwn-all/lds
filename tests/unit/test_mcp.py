@@ -216,3 +216,37 @@ async def test_the_bridge_takes_no_cli_token_and_talks_to_a_live_server(api, con
     printed = [json.loads(line) for line in out.decode().splitlines()]
     assert [p["id"] for p in printed] == [1, 2]
     assert printed[0]["result"]["protocolVersion"] == "2025-11-25" and printed[1]["result"]["tools"]
+
+
+async def test_mcp_rejects_falsy_non_object_params_arguments_and_non_string_method(api, container):
+    auto, _ = await container.auth.create_token("agent", "automation")
+    hdr = {"Authorization": f"Bearer {auto}"}
+
+    for bad_params in ([], "", 0, False):
+        r = await api.post("/mcp", headers=hdr, json={"jsonrpc": "2.0", "id": 1, "method": "ping", "params": bad_params})
+        assert r.status_code == 200 and r.json()["error"]["code"] == -32602, (bad_params, r.text)
+
+    for bad_args in ([], "", 0, False):
+        r = await api.post(
+            "/mcp",
+            headers=hdr,
+            json={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_profiles", "arguments": bad_args}},
+        )
+        assert r.status_code == 200 and r.json()["error"]["code"] == -32602, (bad_args, r.text)
+
+    r = await api.post("/mcp", headers=hdr, json={"jsonrpc": "2.0", "id": 3, "method": 123, "params": {}})
+    assert r.status_code == 200 and r.json()["error"]["code"] == -32600, r.text
+
+
+def test_bridge_forwards_non_object_json_and_prints_server_error():
+    def handler(request: httpx.Request) -> httpx.Response:
+        msg = json.loads(request.content)
+        if not isinstance(msg, dict):
+            return httpx.Response(400, json={"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "no batches"}})
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": msg["id"], "result": {}})
+
+    http = httpx.Client(transport=httpx.MockTransport(handler))
+    out = io.StringIO()
+    bridge_cli.bridge(['[{"jsonrpc":"2.0","id":1,"method":"ping"}]\n'], out, lambda b: http.post("http://lds/api/v1/mcp", content=b))
+    printed = [json.loads(line) for line in out.getvalue().splitlines()]
+    assert len(printed) == 1 and printed[0]["error"]["code"] == -32600

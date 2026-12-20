@@ -1174,7 +1174,9 @@ def resolve_for_build(env: BrowserEnvironmentConfig, version: str) -> BrowserEnv
         if ch["full_version_list"] is None and ch["full_version"] is None and ch["brand"] in (None, "Google Chrome"):
             from lds.services import chrome_releases  # lists left to the build: a version Chrome there runs
 
-            key = chrome_releases.platform_key(ch["platform"], ch["architecture"], ch["bitness"], env.user_agent or "")
+            plat_key = chrome_releases.platform_key(
+                ch["platform"], ch["architecture"], ch["bitness"], env.user_agent or ""
+            )
             major = version.split(".", 1)[0]
-            ch["full_version"] = chrome_releases.most_served(int(major), key) if major.isdigit() else None
+            ch["full_version"] = chrome_releases.most_served(int(major), plat_key) if major.isdigit() else None
     return BrowserEnvironmentConfig.model_validate(data)

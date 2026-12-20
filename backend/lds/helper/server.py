@@ -16,6 +16,7 @@ import os
 import pwd
 import re
 import shutil
+import signal
 import socket
 import socketserver
 import stat
@@ -76,6 +77,21 @@ def _nobody_group() -> str:
 def _peer(sock: socket.socket) -> tuple[int, int, int]:
     pid, uid, gid = struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
     return pid, uid, gid
+
+
+def _ip(raw: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    addr = ipaddress.ip_address(raw.split("%")[0])
+    if addr.version == 6 and addr.ipv4_mapped:  # ::ffff:a.b.c.d is the IPv4 address
+        return addr.ipv4_mapped
+    return addr
+
+
+def _forbidden_proxy_address(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    return bool(addr.is_link_local or addr.is_multicast or addr.is_unspecified or addr.is_reserved)
+
+
+def _local_address(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    return bool(addr.is_loopback or addr.is_private or addr in _SHARED)
 
 
 def _owned_file(path: str, uid: int, *, must_exist: bool = True) -> Path:
@@ -192,10 +208,10 @@ class Helper:
                         if not 0 < port < 65536:
                             raise LdsError("bad_endpoint", f"bad port {port}")
                         for info in socket.getaddrinfo(str(ep["host"]), port, type=socket.SOCK_STREAM):
-                            addr = ipaddress.ip_address(str(info[4][0]).split("%")[0])
+                            addr = _ip(str(info[4][0]))
                             # The helper connects as root: never towards link-local (cloud metadata), multicast
                             # or unspecified addresses, whatever the network config says.
-                            if addr.is_link_local or addr.is_multicast or addr.is_unspecified or addr.is_reserved:
+                            if _forbidden_proxy_address(addr):
                                 raise LdsError("forbidden_endpoint", f"{addr} cannot be a proxy endpoint", status=403)
                             sess.endpoints.add((str(addr), port))
                         sess.endpoints.add((str(ep["host"]), port))
@@ -395,11 +411,32 @@ class Helper:
         host, port = str(p.get("host", "")), int(p.get("port", 0))
         if (host, port) not in sess.endpoints:
             raise LdsError("forbidden", f"{host}:{port} is not an endpoint of this profile's network", status=403)
+        # Resolve here and dial the checked address: create_connection(hostname) would look the name up again
+        # and a later answer (link-local, another LAN host) would be reached as root.
         try:
-            s = ops.connect_tcp(host, port)
-        except OSError as e:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except (OSError, UnicodeError) as e:
             raise LdsError("connect_failed", f"{host}:{port}: {e}") from e
-        return {"connected": f"{host}:{port}"}, s.detach()
+        prepared = set()
+        for registered, _port in sess.endpoints:
+            with contextlib.suppress(ValueError):
+                prepared.add(str(_ip(registered)))
+        chosen: ipaddress.IPv4Address | ipaddress.IPv6Address | None = None
+        refused: ipaddress.IPv4Address | ipaddress.IPv6Address | None = None
+        for info in infos:
+            addr = _ip(str(info[4][0]))
+            if _forbidden_proxy_address(addr) or (_local_address(addr) and str(addr) not in prepared):
+                refused = addr
+                continue
+            chosen = addr
+            break
+        if chosen is None:
+            raise LdsError("forbidden_endpoint", f"{refused or host} cannot be a proxy endpoint", status=403)
+        try:
+            s = ops.connect_tcp(str(chosen), port)
+        except OSError as e:
+            raise LdsError("connect_failed", f"{chosen}:{port}: {e}") from e
+        return {"connected": f"{chosen}:{port}"}, s.detach()
 
     def netns_udp(self, uid: int, gid: int, p: dict[str, Any]) -> tuple[Any, int]:
         """A UDP socket in the root namespace, connected to the SOCKS5 relay address the proxy announced.
@@ -420,13 +457,15 @@ class Helper:
             infos = socket.getaddrinfo(host, port, type=socket.SOCK_DGRAM)
         except (OSError, UnicodeError) as e:
             raise LdsError("bad_endpoint", f"the UDP relay {host!r} does not resolve: {e}") from e
-        proxies = {h for h, _port in sess.endpoints}
-        addr = ipaddress.ip_address(str(infos[0][4][0]).split("%")[0])
-        if addr.version == 6 and addr.ipv4_mapped:  # ::ffff:a.b.c.d is the IPv4 address: checked (and dialed) as one
-            addr = addr.ipv4_mapped
-        if addr.is_link_local or addr.is_multicast or addr.is_unspecified or addr.is_reserved:
+        proxies = set()
+        for registered, _port in sess.endpoints:
+            proxies.add(registered)
+            with contextlib.suppress(ValueError):
+                proxies.add(str(_ip(registered)))
+        addr = _ip(str(infos[0][4][0]))
+        if _forbidden_proxy_address(addr):
             raise LdsError("forbidden_endpoint", f"{addr} cannot be a UDP relay", status=403)
-        if (addr.is_loopback or addr.is_private or addr in _SHARED) and str(addr) not in proxies:
+        if _local_address(addr) and str(addr) not in proxies:
             raise LdsError(
                 "forbidden_endpoint",
                 f"{addr} is on this machine or its local network and is not the proxy's own address",
@@ -689,8 +728,16 @@ def main(argv: list[str] | None = None) -> int:
     if not cfg.allowed_uids:
         print("no allowed users configured (--allow-user or allowed_uids)", file=sys.stderr)
         return 1
+    ops.reap_leftovers(cfg.state_dir)
     server = serve(cfg)
     print(f"lds-helper {__version__} on {cfg.socket}; allowed uids {sorted(cfg.allowed_uids)}", file=sys.stderr)
+
+    def stop(_signum: int, _frame: object) -> None:
+        # serve_forever runs on this thread: shutdown() from the handler would deadlock
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
     try:
         server.serve_forever()
     finally:

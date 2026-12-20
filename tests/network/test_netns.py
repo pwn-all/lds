@@ -7,6 +7,7 @@ import subprocess
 import sys
 import threading
 import uuid
+from pathlib import Path
 
 import pytest
 
@@ -340,3 +341,58 @@ async def test_helper_hardening(helper, tmp_path):
         assert e.value.code == "forbidden"
     finally:
         server.helper.cfg.apparmor_prefixes = []
+
+
+def test_helper_sigterm_tears_namespaces_down(tmp_path):
+    """systemd stops the helper with SIGTERM: the process must run its teardown, not leave the namespace."""
+    import signal
+    import time
+
+    cfg_path = tmp_path / "helper.toml"
+    sock = tmp_path / "helper.sock"
+    state = tmp_path / "state"
+    cfg_path.write_text(
+        f'socket = "{sock}"\nallowed_uids = [0]\nruntime_python = "{sys.executable}"\nstate_dir = "{state}"\n',
+        encoding="utf-8",
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "lds.helper.server", "--config", str(cfg_path)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        client = HelperClient(sock)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and not sock.exists():
+            if proc.poll() is not None:
+                err = proc.stderr.read().decode() if proc.stderr else ""
+                raise AssertionError(f"helper exited {proc.returncode}: {err}")
+            time.sleep(0.05)
+        assert sock.exists()
+        profile_id = str(uuid.uuid4())
+        ns = asyncio.run(client.call("netns.prepare", {"profile_id": profile_id, "kind": "none"}))["ns"]
+        assert Path(f"/run/netns/{ns}").exists()
+        proc.send_signal(signal.SIGTERM)
+        assert proc.wait(timeout=10) == 0
+        assert not Path(f"/run/netns/{ns}").exists()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def test_helper_start_reaps_a_namespace_left_in_its_state_dir(tmp_path):
+    """After a crash the session table is empty: the next start removes namespaces recorded in state_dir."""
+    from lds.helper import ops
+
+    profile_id = str(uuid.uuid4())
+    ns = ops.names(profile_id)["ns"]
+    state = tmp_path / "state"
+    (state / ns).mkdir(parents=True)
+    ops.create_ns(ns, [])
+    try:
+        assert ops.ns_exists(ns)
+        ops.reap_leftovers(state)
+        assert not ops.ns_exists(ns) and not (state / ns).exists()
+    finally:
+        ops.delete_ns(ns)

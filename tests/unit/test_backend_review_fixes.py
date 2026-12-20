@@ -370,6 +370,57 @@ def test_helper_never_connects_the_udp_relay_to_this_hosts_network(tmp_path):
         s.close()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="lds-helper and its network namespaces are Linux's")
+def test_helper_connect_refuses_a_proxy_name_that_later_resolves_locally(tmp_path, monkeypatch):
+    """netns.connect re-resolves a registered proxy name and dials the checked address: a later link-local or
+    foreign LAN answer is refused, and a still-allowed answer is dialed as that IP, not as the name."""
+    import os
+    import socket
+
+    from lds.core.errors import LdsError
+    from lds.helper import ops
+    from lds.helper.server import Helper, HelperConfig, Session
+
+    h = Helper(HelperConfig(state_dir=tmp_path / "state"))
+    uid = os.getuid()
+    h.sessions["p"] = Session(
+        "p", uid, "proxy", {}, endpoints={("rebind.test", 9), ("203.0.113.10", 9), ("127.0.0.1", 9)}
+    )
+    real = socket.getaddrinfo
+    answers = {"rebind.test": "169.254.169.254"}
+
+    def gai(host, port, *a, **k):
+        if host in answers:
+            ip = answers[host]
+            family = socket.AF_INET6 if ":" in ip else socket.AF_INET
+            return [(family, socket.SOCK_STREAM, 6, "", (ip, port))]
+        return real(host, port, *a, **k)
+
+    monkeypatch.setattr(socket, "getaddrinfo", gai)
+    called: list[tuple[str, int]] = []
+
+    def fake(host, port, timeout=15):
+        called.append((host, port))
+        raise OSError("simulated")
+
+    monkeypatch.setattr(ops, "connect_tcp", fake)
+    with pytest.raises(LdsError) as e:
+        h.netns_connect(uid, 0, {"profile_id": "p", "host": "rebind.test", "port": 9})
+    assert e.value.code == "forbidden_endpoint" and called == []
+    answers["rebind.test"] = "10.0.0.9"  # another LAN address, not the one prepared
+    with pytest.raises(LdsError) as e:
+        h.netns_connect(uid, 0, {"profile_id": "p", "host": "rebind.test", "port": 9})
+    assert e.value.code == "forbidden_endpoint" and called == []
+    answers["rebind.test"] = "203.0.113.10"
+    with pytest.raises(LdsError) as e:
+        h.netns_connect(uid, 0, {"profile_id": "p", "host": "rebind.test", "port": 9})
+    assert e.value.code == "connect_failed" and called == [("203.0.113.10", 9)]
+    called.clear()
+    with pytest.raises(LdsError) as e:  # the proxy's own loopback address stays reachable
+        h.netns_connect(uid, 0, {"profile_id": "p", "host": "127.0.0.1", "port": 9})
+    assert e.value.code == "connect_failed" and called == [("127.0.0.1", 9)]
+
+
 def test_gpu_identity_auto_keeps_a_host_gpus_strings_from_every_page():
     """GPU identity auto (the default; migration 0013 moves the old default host to it)
     reports the captured device's strings where WebGL renders on this machine's GPU and on SwiftShader alike, masked

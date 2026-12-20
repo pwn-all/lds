@@ -122,6 +122,36 @@ def delete_ns(ns: str) -> None:
     shutil.rmtree(NETNS_DIR / ns, ignore_errors=True)
 
 
+_NS_NAME = re.compile(r"^lds-[0-9a-f]{12}$")
+_IFACE_NAME = re.compile(r"^(?:lw|lt)[0-9a-f]{12}$")
+
+
+def reap_leftovers(state_dir: Path) -> None:
+    """Drop namespaces, tunnel devices and OpenVPN processes a previous helper left behind.
+
+    Sessions live in memory: after a crash or a stop that skipped teardown, `netns.teardown` is a no-op and
+    OpenVPN (root namespace) keeps running. Only names recorded under `state_dir` are touched.
+    """
+    if not state_dir.is_dir():
+        return
+    for entry in list(state_dir.iterdir()):
+        if not entry.is_dir() or not _NS_NAME.fullmatch(entry.name):
+            continue
+        pidfile = entry / "openvpn.pid"
+        if pidfile.is_file():
+            with contextlib.suppress(OSError, ValueError):
+                pid = int(pidfile.read_text(encoding="utf-8").strip())
+                comm = Path(f"/proc/{pid}/comm").read_text(encoding="utf-8").strip()
+                if comm == "openvpn":
+                    os.kill(pid, 15)
+        delete_ns(entry.name)
+        short = entry.name.removeprefix("lds-")
+        for iface in (f"lw{short}", f"lt{short}"):
+            if _IFACE_NAME.fullmatch(iface):
+                run(tool("ip"), "link", "del", iface, check=False)
+        shutil.rmtree(entry, ignore_errors=True)
+
+
 def amneziawg_kind() -> str:
     """How this host runs AmneziaWG (tcp_ip-2): "kernel" (the amneziawg module), "go" (amneziawg-go, userspace), or ""
     for neither; both need `awg`, AmneziaWG's wg."""

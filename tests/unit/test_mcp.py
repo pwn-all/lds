@@ -224,18 +224,21 @@ async def test_mcp_rejects_falsy_non_object_params_arguments_and_non_string_meth
 
     for bad_params in ([], "", 0, False):
         r = await api.post("/mcp", headers=hdr, json={"jsonrpc": "2.0", "id": 1, "method": "ping", "params": bad_params})
-        assert r.status_code == 200 and r.json()["error"]["code"] == -32602, (bad_params, r.text)
+        err = r.json()["error"]
+        assert r.status_code == 200 and err["code"] == -32602 and "params" in err["message"], (bad_params, r.text)
 
     for bad_args in ([], "", 0, False):
         r = await api.post(
             "/mcp",
             headers=hdr,
-            json={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_profiles", "arguments": bad_args}},
+            json={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "profiles", "arguments": bad_args}},
         )
-        assert r.status_code == 200 and r.json()["error"]["code"] == -32602, (bad_args, r.text)
+        err = r.json()["error"]
+        assert r.status_code == 200 and err["code"] == -32602 and "arguments" in err["message"], (bad_args, r.text)
 
     r = await api.post("/mcp", headers=hdr, json={"jsonrpc": "2.0", "id": 3, "method": 123, "params": {}})
-    assert r.status_code == 200 and r.json()["error"]["code"] == -32600, r.text
+    err = r.json()["error"]
+    assert r.status_code == 200 and err["code"] == -32600 and "method" in err["message"], r.text
 
 
 def test_bridge_forwards_non_object_json_and_prints_server_error():

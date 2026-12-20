@@ -112,6 +112,7 @@ see.
 sudo python3 -m venv /opt/lds/venv && sudo /opt/lds/venv/bin/pip install .
 sudo install -D -m 644 packaging/helper.toml.example /etc/lds/helper.toml
 sudoedit /etc/lds/helper.toml        # allowed_uids = [your uid], runtime_python = <your venv>/bin/python
+sudo mkdir -p /etc/netns /etc/wireguard
 sudo install -m 644 packaging/systemd/lds-helper.service /etc/systemd/system/
 sudo systemctl enable --now lds-helper
 ```

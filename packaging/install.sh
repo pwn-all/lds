@@ -25,5 +25,6 @@ Optional, as root, for OS isolation (network namespaces, WireGuard, OpenVPN) and
   install -D -m 644 $HERE/helper.toml.example /etc/lds/helper.toml   # then set allowed_uids=[$(id -u)]
                                                                       # and runtime_python=$PREFIX/bin/python
   python3 -m venv /opt/lds/venv && /opt/lds/venv/bin/pip install --no-index --find-links $HERE/wheelhouse local-device-studio
+  mkdir -p /etc/netns /etc/wireguard
   install -m 644 $HERE/systemd/lds-helper.service /etc/systemd/system/ && systemctl enable --now lds-helper
 MSG

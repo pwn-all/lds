@@ -26,7 +26,7 @@ Run the server and the browser tests as a **regular user**: the browser sandbox 
 | `tests/integration/test_webkit_*` | an LDS WebKit build (`LDS_WEBKIT_PREFIX`) |
 | `tests/network` (root) | Linux, `ip`, `nft`, `wg`, `openvpn`; run as root |
 | marker `requires_kvm` | KVM and the Android SDK |
-| `tests/integration/test_reference_devices.py` | captures of real devices in `LDS_REFERENCE_CAPTURES` (never committed), the LDS engines, a regular user; every signal of a session must be the device's or say why not (`LDS_REFERENCE_REPORT=<file>` writes requested and observed values per device) |
+| `tests/integration/test_reference_devices.py` | captures of real devices in `LDS_REFERENCE_CAPTURES` (never committed), the LDS engines, a regular user; every signal of a session must be the device's or say why not (`LDS_REFERENCE_REPORT=<file>` writes requested and observed values per device; `LDS_REFERENCE_FONTS=<dir>` starts each session's font library from the open fonts a deployment fetches); the registration probe is on, as in a deployment |
 
 ## Database and schemas
 

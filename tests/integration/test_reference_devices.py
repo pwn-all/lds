@@ -8,6 +8,14 @@ reason); a MISMATCH fails the test with the requested and the observed value.
     LDS_REFERENCE_CAPTURES=/path/to/captures   the captures (without it the tests skip)
     LDS_REFERENCE_FILTER=<regex>               only the files whose name or device name matches
     LDS_REFERENCE_REPORT=/path/report.jsonl    one line per capture: every row's requested and observed value
+    LDS_REFERENCE_FONTS=/path/font-library     a font library to start each session's from: an Android device's
+                                               fonts.xml files and the open CJK, emoji and script fonts, as a
+                                               deployment has them (`lds fonts fetch android cjk emoji scripts
+                                               desktop`); without it only this host's font directories
+
+The sessions run as a deployment runs them: the registration probe is on (this host's GPU and the CPU raster class
+whose output is the capture's, which Device Lab picks the device's class from), not off as in the other tests. With
+LDS_REFERENCE_FONTS, give pytest a --basetemp on the library's filesystem: each test's library is hard links to it.
 
 Runs as a regular user (the Chromium sandbox) with the LDS Chromium build (LDS_NATIVE_CHROME) and, for a device
 whose browser engine is WebKit (Safari, and every browser on iOS), the LDS WebKitGTK prefix."""
@@ -23,6 +31,7 @@ from typing import Any
 
 import pytest
 
+from lds.core.config import Settings
 from lds.devicelab.schemas import DeviceSnapshotDoc
 from lds.diagnostics.browser import CAPTURE_PAGE
 from tests.conftest import chromium_or_skip, webkit_or_fail
@@ -30,6 +39,7 @@ from tests.conftest import chromium_or_skip, webkit_or_fail
 ROOT = os.environ.get("LDS_REFERENCE_CAPTURES")
 FILTER = re.compile(os.environ.get("LDS_REFERENCE_FILTER") or ".")
 REPORT = os.environ.get("LDS_REFERENCE_REPORT")
+FONTS = os.environ.get("LDS_REFERENCE_FONTS")
 # The results a session row may have besides APPLIED when the device's value cannot be had on this host; each needs a
 # reason. NOT_REQUESTED: a signal the capture's collector version did not read.
 EXPLAINED = ("UNSUPPORTED", "INFO", "NOT_REQUESTED")
@@ -79,6 +89,24 @@ pytestmark = [
         not (shutil.which("pulseaudio") and shutil.which("fc-list")), reason="pulseaudio or fontconfig missing"
     ),
 ]
+
+
+@pytest.fixture
+def settings(settings: Settings) -> Settings:
+    """A deployment's settings: the registration probe on, the font library LDS_REFERENCE_FONTS names."""
+    s = settings.model_copy(update={"gpu_probe": True})
+    if FONTS:
+        library = s.data_dir / "fonts"
+        library.mkdir(parents=True, exist_ok=True)
+        fonts = [f for f in Path(FONTS).iterdir() if f.is_file() and not f.name.startswith(".")]
+        assert fonts, f"LDS_REFERENCE_FONTS={FONTS} holds no font"
+        for font in fonts:
+            if not (library / font.name).exists():
+                try:
+                    os.link(font, library / font.name)
+                except OSError:
+                    shutil.copyfile(font, library / font.name)
+    return s
 
 
 @pytest.mark.parametrize("path", captures(), ids=lambda p: p.stem)

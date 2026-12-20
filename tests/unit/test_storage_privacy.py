@@ -260,3 +260,11 @@ def test_cli_profile_commands():
     a = build_parser().parse_args(["profile", "cookies-export", "p1", "--format", "netscape", "-o", "c.txt"])
     assert (a.format, a.output) == ("netscape", "c.txt")
     assert build_parser().parse_args(["profile", "cookies-import", "p1", "c.txt", "--dry-run"]).dry_run is True
+
+
+@pytest.mark.parametrize("expiry", [b"-2", b"-" + b"9" * 5000, b"9" * 400], ids=["negative", "long", "overflow"])
+def test_invalid_netscape_expiry_skips_only_that_row(expiry):
+    row = b"example.org\tFALSE\t/\tFALSE\t%s\tsess\tval\n"
+    fmt, accepted, skipped = cookies.parse(row % expiry + row % b"-1")
+    assert fmt == "netscape" and len(accepted) == 1 and "expires" not in accepted[0]
+    assert [item["row"] for item in skipped] == [1]

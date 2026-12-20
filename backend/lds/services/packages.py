@@ -111,7 +111,7 @@ def _sha(data: bytes) -> str:
 def _json_obj(z: SafeZip, name: str) -> dict[str, Any]:
     try:
         doc = json.loads(z.read(name))
-    except ValueError as e:
+    except (ValueError, RecursionError) as e:
         raise LdsError("bad_package", f"{name} is not valid JSON") from e
     if not isinstance(doc, dict):
         raise LdsError("bad_package", f"{name} must be a JSON object")
@@ -146,6 +146,8 @@ def _plain_network(config: dict[str, Any], secrets: dict[str, str]) -> tuple[dic
                 v = o[k]
                 if k == "inline_refs" and isinstance(v, dict):
                     for tag, ref in v.items():
+                        if not isinstance(ref, str):
+                            raise LdsError("bad_package", "network inline references must be strings")
                         if ref in secrets:
                             inline[tag] = secrets[ref]
                         else:
@@ -336,7 +338,11 @@ class PackageManager:
         if "manifest.json" not in z.names or "profile.json" not in z.names:
             raise LdsError("bad_package", "manifest.json or profile.json missing")
         manifest = _json_obj(z, "manifest.json")
-        if manifest.get("format") != FORMAT or manifest.get("schema_version") != 1:
+        if (
+            manifest.get("format") != FORMAT
+            or type(manifest.get("schema_version")) is not int
+            or manifest["schema_version"] != 1
+        ):
             raise LdsError("bad_package", "not an LDS profile package (or an unsupported schema version)")
         manifest_files = manifest.get("files")
         if not isinstance(manifest_files, dict) or not all(
@@ -353,7 +359,7 @@ class PackageManager:
                 raise LdsError("integrity", f"checksum mismatch: {name}")
         try:
             body = profile_from_doc(_json_obj(z, "profile.json"))
-        except ValueError as e:
+        except (ValueError, RecursionError) as e:
             raise LdsError("bad_package", f"profile.json: {e}") from e
         if mode in {"sync_preview", "sync"}:
             return await self._sync_settings(
@@ -366,7 +372,7 @@ class PackageManager:
                 bundle = _json_obj(z, "secrets.enc")
                 try:
                     raw_secrets = json.loads(decrypt_with_passphrase(bundle, passphrase))
-                except ValueError as e:
+                except (ValueError, RecursionError) as e:
                     raise LdsError("bad_package", "secrets.enc does not contain valid JSON") from e
                 if not isinstance(raw_secrets, dict) or not all(
                     isinstance(k, str) and isinstance(v, str) for k, v in raw_secrets.items()
@@ -445,8 +451,15 @@ class PackageManager:
         if not isinstance(ud_info, dict):
             raise LdsError("bad_package", "manifest.json has an invalid user_data section")
         ud_encrypted = "user-data.tar.gz.enc" in z.names
-        if ud_info.get("included") and not (USER_DATA & z.names):
-            raise LdsError("bad_package", "manifest declares user_data included, but archive is missing")
+        sums = ud_info.get("files", {})
+        if (
+            ud_info.get("included", False) is not bool(USER_DATA & z.names)
+            or ud_info.get("encrypted", ud_encrypted) is not ud_encrypted
+            or not isinstance(ud_info.get("portable", False), bool)
+            or not isinstance(sums, dict)
+            or not all(isinstance(v, str) for v in sums.values())
+        ):
+            raise LdsError("bad_package", "invalid or inconsistent user_data metadata")
         if ud_encrypted and not passphrase:
             warnings.append("package has encrypted browser data; give the passphrase to import it")
         if ud_info.get("included") and not ud_info.get("portable"):

@@ -28,6 +28,16 @@ def _sidecar(archive: Path) -> Path:
     return archive.with_name(archive.name.split(".", 1)[0] + ".json")
 
 
+def _checksums(archive: Path) -> dict[str, str]:
+    try:
+        files = json.loads(_sidecar(archive).read_text(encoding="utf-8"))["files"]
+        if not isinstance(files, dict) or not all(isinstance(v, str) for v in files.values()):
+            raise ValueError("invalid file checksums")
+        return files
+    except (OSError, ValueError, KeyError, TypeError, RecursionError) as e:
+        raise LdsError("integrity", "snapshot manifest is missing or corrupt") from e
+
+
 def is_encrypted(snap: ProfileSnapshot) -> bool:
     return snap.path.endswith(".enc")
 
@@ -124,14 +134,10 @@ class SnapshotManager:
             return {"ok": False, "reason": "archive checksum mismatch"}
         if is_encrypted(snap):  # contents authenticate on restore (AES-GCM), with the passphrase
             return {"ok": True, "files": snap.file_count, "mismatched": [], "encrypted": True}
-        sidecar = _sidecar(archive)
         try:
-            doc = json.loads(sidecar.read_text(encoding="utf-8"))
-            manifest = doc["files"]
-            if not isinstance(manifest, dict):
-                raise ValueError("files must be an object")
-        except (OSError, ValueError, KeyError, TypeError):
-            return {"ok": False, "reason": "snapshot manifest is missing or corrupt"}
+            manifest = _checksums(archive)
+        except LdsError as e:
+            return {"ok": False, "reason": e.message}
 
         def check_members() -> builtins.list[str]:
             import hashlib
@@ -171,13 +177,7 @@ class SnapshotManager:
             staging = paths.root / "user-data.restore"
             shutil.rmtree(staging, ignore_errors=True)
             archive = Path(snap.path)
-            if is_encrypted(snap):
-                manifest: dict[str, str] = {}
-            else:
-                try:
-                    manifest = json.loads(_sidecar(archive).read_text(encoding="utf-8"))["files"]
-                except (OSError, ValueError, KeyError, TypeError) as e:
-                    raise LdsError("integrity", "snapshot manifest is missing or corrupt") from e
+            manifest = {} if is_encrypted(snap) else _checksums(archive)
             plain = paths.root / "user-data.restore.tar.gz"
             try:
                 if passphrase and is_encrypted(snap):

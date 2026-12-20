@@ -48,7 +48,7 @@ async def test_package_user_data_is_encrypted_with_the_export_passphrase(api, co
         merged = await pk.import_package(pkg, mode="merge", target_profile_id=target.id)  # takes no browser data
         assert merged["merged"] and not (other.profiles.paths(target.id).user_data / "Default").exists()
         await other.profiles.delete(target.id)
-        assert not list(pk.exports.glob("lds-import-*"))  # no decrypted leftovers
+        assert not list(other.settings.profiles_dir.glob("lds-import-*"))  # no decrypted leftovers
         res = await pk.import_package(pkg, mode="new", passphrase="transfer-pass")
         cookies = other.profiles.paths(res["profile_id"]).user_data / "Default" / "Cookies"
         assert cookies.read_bytes() == MARKER
@@ -125,3 +125,25 @@ async def test_encrypted_snapshot_roundtrip_and_old_snapshots(api, container):
 
     assert (await api.delete(f"/snapshots/{snap['id']}")).status_code == 200
     assert not path.exists() and not (path.parent / f"{snap['id']}.json").exists()
+
+
+async def test_corrupt_snapshot_metadata_cannot_be_restored(api, container, monkeypatch):
+    pid = (await api.post("/profiles", json={"name": "plain"})).json()["id"]
+    cookies = put_user_data(container, pid)
+    manager = container.extras["snapshots"]
+    snap = await manager.create(pid)
+    sidecar = Path(snap.path).parent / f"{snap.id}.json"
+    original = sidecar.read_bytes()
+    cookies.write_bytes(b"keep")
+    verify = manager.verify
+
+    async def changed(snapshot_id):
+        result = await verify(snapshot_id)
+        sidecar.write_bytes(b'{"files":[]}')
+        return result
+
+    monkeypatch.setattr(manager, "verify", changed)
+    response = await api.post(f"/snapshots/{snap.id}/restore")
+    assert response.status_code == 400 and response.json()["code"] == "integrity"
+    assert cookies.read_bytes() == b"keep"
+    sidecar.write_bytes(original)

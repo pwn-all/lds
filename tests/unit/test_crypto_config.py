@@ -74,7 +74,7 @@ def test_stdlib_log_records_lose_tokens():
 def test_malformed_schema_version_and_ssh_config_raise_lds_error():
     from lds.importers.network_files import parse_ssh_config
 
-    for bad_ver in ("abc", None, True, 2):
+    for bad_ver in ("abc", None, True, 2, 1.5, float("inf")):
         with pytest.raises(LdsError) as e:
             profile_from_doc({"schema_version": bad_ver, "name": "x"})
         assert e.value.code == "schema_version"

@@ -110,7 +110,7 @@ def parse(data: bytes) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]]]
             exp = expires.strip()
             rows.append((n, {
                 "domain": domain, "path": path, "secure": secure.upper() == "TRUE", "httpOnly": http_only,
-                "expires": int(exp) if re.fullmatch(r"-?\d+", exp) else expires, "name": name, "value": value,
+                "expires": int(exp) if re.fullmatch(r"-1|[0-9]{1,19}", exp) else expires, "name": name, "value": value,
             }))  # fmt: skip
     if len(rows) > MAX_COOKIES:
         raise LdsError("too_many_cookies", f"more than {MAX_COOKIES} cookies in the file", status=413)

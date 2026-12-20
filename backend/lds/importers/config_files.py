@@ -110,11 +110,9 @@ def profile_from_doc(doc: Any) -> ProfileCreate:
     if not isinstance(doc, dict):
         raise LdsError("bad_profile", "a profile config must be a mapping")
     raw_version = doc.get("schema_version", 1)
-    try:
-        version = int(raw_version) if not isinstance(raw_version, bool) else -1
-    except (TypeError, ValueError) as e:
-        raise LdsError("schema_version", f"unsupported profile schema_version {raw_version!r}") from e
-    if version != 1:
+    if not (
+        (type(raw_version) is int and raw_version == 1) or (isinstance(raw_version, str) and raw_version.strip() == "1")
+    ):
         raise LdsError("schema_version", f"unsupported profile schema_version {raw_version!r}")
     try:
         return ProfileCreate.model_validate(_normalize_profile(doc))

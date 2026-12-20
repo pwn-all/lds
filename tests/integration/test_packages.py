@@ -401,3 +401,31 @@ async def test_data_operations_refuse_orphaned_browser(api, container, monkeypat
     r = await api.post("/imports/package", files={"file": ("p.ldsprofile", exported.read_bytes())},
                        data={"mode": "replace", "target_profile_id": target})
     assert [*outcomes, r.status_code] == [409] * 4
+
+
+async def test_nested_package_metadata_is_validated_before_import(api):
+    import tarfile
+
+    data = io.BytesIO()
+    with tarfile.open(fileobj=data, mode="w:gz"):
+        pass
+    files = {"profile.json": b'{"name":"import"}', "user-data.tar.gz": data.getvalue()}
+    for extra in ({"files": []}, {"included": "false"}, {"included": False}, {"encrypted": True}):
+        pkg = build_package(files, {"user_data": {"included": True, **extra}})
+        r = await api.post("/imports/package", files={"file": ("p.ldsprofile", pkg)}, data={"mode": "new"})
+        assert r.status_code == 400 and r.json()["code"] == "bad_package", extra
+    assert (await api.get("/profiles")).json()["total"] == 0
+
+
+async def test_package_rejects_non_string_inline_references(api):
+    net = {"kind": "openvpn", "name": "vpn", "config": {"openvpn": {"inline_refs": {"ca": []}}}}
+    pkg = build_package({"profile.json": b'{"name":"import"}', "network.json": json.dumps(net).encode()})
+    r = await api.post("/imports/package", files={"file": ("p.ldsprofile", pkg)})
+    assert r.status_code == 400 and r.json()["code"] == "bad_package"
+
+
+async def test_package_rejects_excessive_json_nesting(api):
+    depth = 100_000
+    pkg = build_package({"profile.json": b'{"name":"x","notes":' + b"[" * depth + b"]" * depth + b"}"})
+    r = await api.post("/imports/package", files={"file": ("p.ldsprofile", pkg)})
+    assert r.status_code == 400 and r.json()["code"] == "bad_package"

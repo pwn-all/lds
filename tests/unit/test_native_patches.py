@@ -463,6 +463,26 @@ def test_profile_hooks_run_in_the_expected_order_on_the_patched_sources(tmp_path
                       "WorkerThread::PrepareForShutdownOnWorkerThread")
     assert shutdown.index("UnthrottleCurrentThread()") < shutdown.index("is_shutdown_deferred_")
 
+    # Placeholder mode reports the address WebRTC asked for, not the TCP bind address.
+    created = (tmp_path / "services/network/p2p/socket_tcp.cc").read_text().split(
+        "bool P2PSocketTcpBase::DoSendSocketCreateMsg()", 1
+    )[1].split("\n}", 1)[0]
+    assert created.index("socket_->GetLocalAddress(&local_address)") < created.index(
+        "requested_local_address_.address()"
+    ) < created.index("client_->SocketCreated(local_address, remote_address)")
+    # --lds-ipv4-only sends no AAAA, including localhost and an AAAA-only lookup.
+    resolver = (tmp_path / "net/dns/host_resolver_manager.cc").read_text()
+    assert "LdsIpv4Only() && job_key.query_types.size() == 1" in resolver
+    assert resolver.index("LdsIpv4Only() && job_key.query_types.size() == 1") < resolver.index(
+        "CreateTaskSequence(job_key, cache_usage, secure_dns_policy, out_tasks)"
+    )
+    localhost = resolver.split("HostResolverManager::ServeLocalhost(", 1)[1].split("\n}", 1)[0]
+    assert "!LdsIpv4Only() && default_family_due_to_no_ipv6" in localhost
+    hosts = resolver.split("HostResolverManager::ServeFromHosts(", 1)[1].split("\n}", 1)[0]
+    assert "!LdsIpv4Only() && default_family_due_to_no_ipv6" in hosts
+    host = method("services/network/p2p/socket_manager.cc", "P2PSocketManager::GetHostAddress")
+    assert host.index("LdsIpv4Only()") < host.index("LdsRelayResolver::Start")
+
 
 def test_a_frame_rate_lds_sets_takes_the_synthetic_time_source():
     """Windows desktop session: --lds-max-fps=10 left requestAnimationFrame at 17.5 ms. Windows' DirectComposition

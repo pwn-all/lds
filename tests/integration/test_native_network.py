@@ -120,9 +120,10 @@ def _ipv6_loopback() -> ThreadingHTTPServer:
 
 
 async def test_ipv4_only_uses_no_ipv6_address(servers, tmp_path):
-    """With --lds-ipv4-only `localhost` resolves to 127.0.0.1 only and an IPv6 literal does not connect (a server
-    on ::1 only is out of reach), and WebRTC gathers no IPv6 candidate; stock reaches ::1 and, on a host with IPv6,
-    offers IPv6 candidates. Host candidates are shown unobfuscated (WebRtcHideLocalIpsWithMdns off) to see them."""
+    """With --lds-ipv4-only an IPv6 literal does not connect (a server on ::1 only is out of reach) and WebRTC
+    gathers no IPv6 candidate; stock reaches ::1 and, on a host with IPv6, offers IPv6 candidates. Host candidates
+    are shown unobfuscated (WebRtcHideLocalIpsWithMdns off) to see them. The fetch of localhost does not show
+    whether ::1 was in the answer: the IPv6 socket is refused either way."""
     needs("ipv4_only")
     v6 = _ipv6_loopback()
     try:
@@ -146,6 +147,68 @@ async def test_ipv4_only_uses_no_ipv6_address(servers, tmp_path):
     assert only4["ipv6"] == [] and only4["ipv4"], only4
     if not stock["ipv6"]:
         pytest.skip(f"this host offers no IPv6 WebRTC candidate to compare: {stock}")
+
+
+def _global_ipv4() -> str:
+    """A non-private IPv4 address of this host, or skip: a TURN server on a private address hides the error address."""
+    import ipaddress
+
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        probe.connect(("1.1.1.1", 53))
+        address = probe.getsockname()[0]
+    except OSError as e:
+        pytest.skip(f"no route for a global address: {e}")
+    finally:
+        probe.close()
+    if ipaddress.ip_address(address).is_private or ipaddress.ip_address(address).is_loopback:
+        pytest.skip("this host has no global IPv4 address")
+    return address
+
+
+async def test_placeholder_tcp_turn_error_hides_the_host_address(tmp_path):
+    """TURN over TCP reports the socket's local address in icecandidateerror. With the placeholder network that
+    address is the one WebRTC asked for (192.0.2.1), not the address this machine bound."""
+    needs("webrtc_mdns_direct")
+    host = _global_ipv4()
+    listener = socket.socket()
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind((host, 0))
+    listener.listen(8)
+    port = listener.getsockname()[1]
+
+    def accept() -> None:
+        while True:
+            try:
+                conn, _ = listener.accept()
+            except OSError:
+                return
+            conn.close()
+
+    threading.Thread(target=accept, daemon=True).start()
+    server = serve("page")
+    try:
+        expression = """async () => { const errors = [];
+          const pc = new RTCPeerConnection({iceServers: [{urls: 'turn:HOST:PORT?transport=tcp',
+            username: 'u', credential: 'p'}]});
+          pc.onicecandidateerror = e => errors.push(e.address || '');
+          pc.createDataChannel('x');
+          await pc.setLocalDescription(await pc.createOffer());
+          await new Promise(r => setTimeout(r, 4000));
+          pc.close();
+          return errors; }""".replace("HOST", host).replace("PORT", str(port))
+        errors = await run(
+            tmp_path / "profile",
+            f"http://127.0.0.1:{server.server_port}/",
+            expression,
+            "--lds-webrtc-placeholder",
+        )
+    finally:
+        listener.close()
+        server.shutdown()
+    assert errors, "TURN over TCP raised no icecandidateerror"
+    assert set(errors) <= {"", "192.0.2.1"}, errors
+    assert host not in errors
 
 
 class _Listener:

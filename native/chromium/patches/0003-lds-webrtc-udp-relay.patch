@@ -512,3 +512,71 @@ LDS-Features: udp_relay webrtc_mdns_host
  
    VLOG(1) << "Starting mDNS responder manager.";
    DCHECK(start_result_ == SocketHandlerStartResult::UNSPECIFIED ||
+--- a/services/network/p2p/socket_tcp.cc
++++ b/services/network/p2p/socket_tcp.cc
+@@ -9,11 +9,13 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "base/command_line.h"
+ #include "base/containers/span.h"
+ #include "base/containers/span_writer.h"
+ #include "base/feature_list.h"
+ #include "base/functional/bind.h"
+ #include "base/numerics/byte_conversions.h"
++#include "base/strings/string_number_conversions.h"
+ #include "base/time/time.h"
+ #include "components/webrtc/fake_ssl_client_socket.h"
+ #include "net/base/io_buffer.h"
+@@ -33,6 +35,19 @@
+ namespace network {
+ namespace {
+ 
++// Local Device Studio: --lds-udp-relay or --lds-webrtc-placeholder (patches 0003, 0092).
++// TCP sockets still connect on this machine's route or through the proxy; the page is told
++// the placeholder address the renderer asked for, as UDP sockets already report it.
++bool LdsPlaceholderMode() {
++  unsigned value = 0;
++  if (!base::CommandLine::InitializedForCurrentProcess()) {
++    return false;
++  }
++  const base::CommandLine& cl = *base::CommandLine::ForCurrentProcess();
++  base::StringToUint(cl.GetSwitchValueASCII("lds-udp-relay"), &value);
++  return (value > 0 && value <= 65535) || cl.HasSwitch("lds-webrtc-placeholder");
++}
++
+ using PacketLength = uint16_t;
+ constexpr size_t kPacketHeaderSize = sizeof(PacketLength);
+ constexpr int kTcpReadBufferSize = 4096;
+@@ -82,6 +97,7 @@
+     const net::NetworkAnonymizationKey& network_anonymization_key) {
+   DCHECK(!socket_);
+ 
++  requested_local_address_ = local_address;
+   remote_address_ = remote_address;
+ 
+   if (base::FeatureList::IsEnabled(kEnforceP2PSocketPortRestrictions)) {
+@@ -171,6 +187,12 @@
+     return false;
+   }
+ 
++  // The bind address is this machine's (or the proxy's loopback). Placeholder mode reports
++  // the address WebRTC asked for, so a TURN error event cannot name a host address.
++  if (LdsPlaceholderMode() && !requested_local_address_.address().empty()) {
++    local_address = net::IPEndPoint(requested_local_address_.address(), local_address.port());
++  }
++
+   VLOG(1) << "Local address: " << local_address.ToString();
+ 
+   net::IPEndPoint remote_address;
+--- a/services/network/p2p/socket_tcp.h
++++ b/services/network/p2p/socket_tcp.h
+@@ -109,6 +109,8 @@
+   [[nodiscard]] bool DoSendSocketCreateMsg();
+ 
+   P2PHostAndIPEndPoint remote_address_;
++  // Local Device Studio: the address Init was given, reported in placeholder mode.
++  net::IPEndPoint requested_local_address_;
+ 
+   std::unique_ptr<net::StreamSocket> socket_;
+   scoped_refptr<net::GrowableIOBuffer> read_buffer_;

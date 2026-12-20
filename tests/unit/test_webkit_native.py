@@ -712,3 +712,17 @@ def test_a_safari_identitys_system_font_is_its_instance_at_the_css_weight_and_wi
     assert "!system && !design, (system || design) && !namedSystemFont);" in code
     assert 'equalLettersIgnoringASCIICase(family, "ui-serif"_s)' in code
     assert "coretext_system_wght" in webkit.MANIFEST_FEATURES
+
+
+def test_build_sh_resolves_libx264_and_checks_librice_headers():
+    """Debian 13 ships libx264-164 (Ubuntu 26.04: libx264-165), so build.sh resolves the package from
+    gstreamer1.0-plugins-ugly instead of pinning one SONAME. Old cargo-c releases (Debian 13's 0.10.11 with cbindgen
+    0.27) skip Rust 2024 #[unsafe(no_mangle)] items and emit empty librice headers while exiting 0: build.sh checks
+    for RiceAgent and RiceSockets before marking the librice stage done."""
+    assert "libx264-165)" not in BUILD
+    assert "apt-cache depends gstreamer1.0-plugins-ugly" in BUILD
+    rice_block = BUILD.split('RICE="$DEPS/rice"', 1)[1].split('touch "$RICE/.done"', 1)[0]
+    assert 'grep -q "RiceAgent" "$RICE/root/include/rice/rice-proto.h"' in rice_block
+    assert 'grep -q "RiceSockets" "$RICE/root/include/rice/rice-io.h"' in rice_block
+    version = dict(ln.split("=", 1) for ln in (NATIVE / "VERSION").read_text(encoding="utf-8").splitlines() if "=" in ln)
+    assert version["WEBKITGTK_VERSION"] == "2.54.5" and version["DEBIAN_VERSION"] == "2.54.5-1"

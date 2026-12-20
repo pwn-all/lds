@@ -1,20 +1,23 @@
 # Building LDS WebKit
 
 Safari and iPhone identities (Safari, Chrome on iOS) run on LDS's own WebKit build, made from the WebKit release in
-`VERSION` (**2.54.4**) with the changes in this directory. The system's WebKit is never used. LDS finds the build by
+`VERSION` (**2.54.5**) with the changes in this directory. The system's WebKit is never used. LDS finds the build by
 itself and checks it against its manifest before every session.
 
 ## Linux
 
-Ubuntu 26.04 (Fedora and Silverblue: inside a `toolbox` or `distrobox` with Ubuntu 26.04). About 10 CPU hours and
-30 GB of disk. Enable the `deb-src` entries of your APT sources first.
+Ubuntu 26.04 or Debian 13 (Fedora and Silverblue: inside a `toolbox` or `distrobox` with Ubuntu 26.04 or Debian 13).
+About 10 CPU hours and 30 GB of disk. Enable the `deb-src` entries of your APT sources first.
 
 ```sh
 sudo apt build-dep webkit2gtk
 sudo apt install cargo python3-jinja2 python3-cairo python3-gi-cairo ninja-build
-cargo install cargo-c
+cargo install cargo-c --locked
 sudo native/webkit/build.sh
 ```
+
+Do not use Debian 13's `cargo-c` package (0.10.11, `cbindgen` 0.27): it skips Rust 2024 `#[unsafe(no_mangle)]` items and
+writes empty `librice` headers. Install `cargo-c` with `cargo install cargo-c --locked` instead (with Rust >= 1.85).
 
 Without arguments the recipe downloads Debian's source package of the release into `~/webkit-build`, checks it against
 the pinned checksums, builds it and installs it into `/opt/lds-webkitgtk-<version>`. `native/webkit/build.sh SRC DEST`
@@ -40,14 +43,14 @@ py native\webkit\win\manifest.py C:\wk\WebKit
 The helper builds go to `C:\wk\deps` once per version; the result stays in `C:\wk\WebKit\WebKitBuild\Release`, where
 the last step adds what it needs at run time and its manifest. Point LDS at it before `lds serve`:
 `set LDS_WEBKIT_PREFIX=C:\wk\WebKit\WebKitBuild\Release` (or copy that directory to
-`%ProgramData%\LDS\lds-webkit-2.54.4`, where LDS looks by itself).
+`%ProgramData%\LDS\lds-webkit-2.54.5`, where LDS looks by itself).
 
 ## macOS (Apple Silicon)
 
 Xcode (not only the Command Line Tools), Git and Python 3.
 
 ```sh
-git clone --depth 1 --branch webkitgtk-2.54.4 https://github.com/WebKit/WebKit.git ~/wk
+git clone --depth 1 --branch webkitgtk-2.54.5 https://github.com/WebKit/WebKit.git ~/wk
 LDS="$PWD"   # this repository
 (cd ~/wk && for p in "$LDS"/native/webkit/patches/*.patch "$LDS"/native/webkit/mac/patches/*.patch; do git apply "$p"; done)
 python3 native/webkit/mac/build-webgpu.py ~/wk ~/wk-deps 6

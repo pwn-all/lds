@@ -127,6 +127,12 @@ if [ ! -e "$RICE/.done" ]; then
     (cd "$RICE/src/$name-$RICE_VERSION" && TMPDIR="$RICE" CARGO_TARGET_DIR="$RICE/target" PKG_CONFIG_PATH="$RICE/root/lib/pkgconfig" \
       nice -n 10 cargo cinstall --release --locked -j "$JOBS" --prefix="$RICE/root" --libdir=lib)
   done
+  # cargo-c < 0.10.12 (e.g. Debian 13's 0.10.11 with cbindgen 0.27) skips Rust 2024 #[unsafe(no_mangle)] items and
+  # writes empty stub headers while exiting 0: fail early instead of halfway through WebKit.
+  if ! grep -q "RiceAgent" "$RICE/root/include/rice/rice-proto.h" || ! grep -q "RiceSockets" "$RICE/root/include/rice/rice-io.h"; then
+    echo "librice headers are empty: cargo-c is too old for Rust 2024 (install cargo-c >= 0.10.12 with 'cargo install cargo-c --locked')" >&2
+    exit 1
+  fi
   touch "$RICE/.done"
 fi
 export PKG_CONFIG_PATH="$RICE/root/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
@@ -146,7 +152,11 @@ export LD_LIBRARY_PATH="$RICE/root/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 # MediaRecorder runs in uritranscodebin (gst-plugins-bad transcode, MediaRecorderPrivateGStreamer::preparePipeline):
 # without it every new MediaRecorder() throws NotSupportedError, as Safari never does.
 RUNTIME_DEBS=(gstreamer1.0-plugins-bad libgstreamer-plugins-bad1.0-0 gstreamer1.0-nice libnice10 libsrtp2-1
-              libgupnp-igd-1.6-0 libgupnp-1.6-0 libgssdp-1.6-0 gstreamer1.0-libav gstreamer1.0-plugins-ugly libx264-165)
+              libgupnp-igd-1.6-0 libgupnp-1.6-0 libgssdp-1.6-0 gstreamer1.0-libav gstreamer1.0-plugins-ugly)
+# libx264's SONAME varies by release (libx264-165 on Ubuntu 26.04, libx264-164 on Debian 13).
+X264_DEB="$(apt-cache depends gstreamer1.0-plugins-ugly | awk '/Depends: libx264-[0-9]+/{print $2; exit}')"
+[ -n "$X264_DEB" ] || { echo "could not find libx264 package for gstreamer1.0-plugins-ugly" >&2; exit 1; }
+RUNTIME_DEBS+=("$X264_DEB")
 RUNTIME_PLUGINS=(webrtc dtls srtp sctp nice libav videoparsersbad aom opusparse mpegtsdemux x264 hls transcode)
 RUNTIME_LIBS=(libgstwebrtc-1.0 libgstwebrtcnice-1.0 libgstsctp-1.0 libnice libsrtp2 libgupnp-igd-1.6 libgupnp-1.6
               libgssdp-1.6 libgstcodecparsers-1.0 libx264 libgstmpegts-1.0 libgstadaptivedemux-1.0 libgsturidownloader-1.0)
@@ -541,7 +551,7 @@ find "$ROOT" -type f | while read -r f; do
   esac
 done
 
-# the 4.1 API's libtool triple (OptionsGTK.cmake): 24 7 24 is .so.0.24.7 (2.54.4)
+# the 4.1 API's libtool triple (OptionsGTK.cmake): 24 8 24 is .so.0.24.8 (2.54.5)
 read -r CUR REV AGE < <(sed -n 's/.*LIBTOOL_TRIPLE(WEBKIT \([0-9]*\) \([0-9]*\) \([0-9]*\)).*/\1 \2 \3/p' \
   "$SRC/Source/cmake/OptionsGTK.cmake" | head -n 1)
 LIB="lib/libwebkit2gtk-4.1.so.$((CUR - AGE)).$AGE.$REV"

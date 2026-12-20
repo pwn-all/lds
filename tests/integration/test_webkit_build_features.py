@@ -21,10 +21,10 @@ from lds.runtime import webkit
 needs_webkit = pytest.mark.usefixtures("webkit_engine")  # the LDS prefix, else fail (stock) or skip (none)
 REPO = Path(__file__).resolve().parents[2]
 # What a prefix of the release build.sh builds has (lds-webkit.json "webkit_version"): Debian's package of WebKitGTK
-# 2.54.4 with GStreamer's WebRTC and librice. Only stable releases are built.
+# 2.54.5 with GStreamer's WebRTC and librice. Only stable releases are built.
 BY_VERSION = {
-    "2.54.4": {"lib": "libwebkit2gtk-4.1.so.0.24.7", "series": "native/webkit/patches",
-               "source": {"tag": "webkitgtk-2.54.4"}, "bundled": ("librice 0.4.3", "libnice10"),
+    "2.54.5": {"lib": "libwebkit2gtk-4.1.so.0.24.8", "series": "native/webkit/patches",
+               "source": {"tag": "webkitgtk-2.54.5"}, "bundled": ("librice 0.4.3", "libnice10"),
                "elements": {"libgstwebrtc.so", "libgstdtls.so", "libgstsrtp.so", "libgstsctp.so", "libgstnice.so"},
                "not_built": {"apple_pay_passkit", "web_authn", "libwebrtc"}},
 }  # fmt: skip
@@ -127,7 +127,7 @@ def test_the_prefix_is_verified_and_has_every_build_feature():
     if webkit.WINDOWS:  # CMakeCache.txt's switches; no install prefix, branding or compiler flags of build.sh's
         assert set(want["cmake"]) <= set(cmake), cmake
         return
-    assert f"-DCMAKE_INSTALL_PREFIX={where}" in cmake and "-DUSER_AGENT_BRANDING=Ubuntu" in cmake, cmake
+    assert f"-DCMAKE_INSTALL_PREFIX={where}" in cmake and "-DPORT=GTK" in cmake, cmake
     assert "-O2" in data["flags"]["cxxflags"] and "-DNDEBUG" in data["flags"]["cppflags"], data["flags"]
 
 

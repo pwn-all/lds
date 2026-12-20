@@ -83,3 +83,27 @@ async def test_import_rejects_unsafe_archives(api):
     r = await api.post("/browser-builds/import", files={"file": ("c.tar.gz", data)},
                        data={"sha256": hashlib.sha256(data).hexdigest()})
     assert r.json()["code"] == "archive_unsafe"
+
+
+async def test_import_system_image_rejects_path_traversal_in_source_properties(container, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from lds.core.errors import LdsError
+
+    sdk_root = tmp_path / "sdk"
+    sdk_root.mkdir()
+    monkeypatch.setitem(container.extras, "android", SimpleNamespace(require_sdk=lambda: SimpleNamespace(root=sdk_root)))
+
+    for props_text in (
+        "AndroidVersion.ApiLevel=34\nSystemImage.TagId=..\nSystemImage.Abi=escaped\n",
+        "AndroidVersion.ApiLevel=34\nSystemImage.TagId=google_apis\nSystemImage.Abi=..\n",
+        "AndroidVersion.ApiLevel=..\nSystemImage.TagId=google_apis\nSystemImage.Abi=x86_64\n",
+    ):
+        archive = tmp_path / "img.zip"
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("x86_64/source.properties", props_text)
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        with pytest.raises(LdsError) as e:
+            await container.extras["runtime_imports"].import_system_image(archive, digest)
+        assert e.value.code == "not_a_system_image"
+    assert list(sdk_root.iterdir()) == []

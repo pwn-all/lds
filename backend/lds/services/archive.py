@@ -7,10 +7,15 @@ import io
 import stat
 import tarfile
 import zipfile
+import zlib
 from collections.abc import Iterable
 from pathlib import Path, PurePosixPath
 
 from lds.core.errors import LdsError
+
+ALLOWED_ZIP_COMPRESSION = frozenset({zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED})
+MAX_TAR_ENTRIES = 200_000
+MAX_ZIP_ENTRIES = 10_000
 
 # Browser caches are large and rebuilt automatically; snapshots and exports skip them.
 CACHE_DIRS = {
@@ -63,20 +68,26 @@ def extract_tar(archive: Path, dest: Path, *, max_bytes: int, expected: dict[str
     """Extract with Python's 'data' filter (no absolute paths, links out of dest, devices, setuid) and limits."""
     dest.mkdir(parents=True, exist_ok=True, mode=0o700)
     total = 0
-    with tarfile.open(archive, "r:*") as tar:
-        members = tar.getmembers()
-        if len(members) > 200_000:
-            raise LdsError("archive_too_many_files", "archive has too many entries")
-        for m in members:
-            if m.issym() or m.islnk() or m.isdev():
-                raise LdsError("archive_link", f"links and devices are not accepted: {m.name}")
-            total += m.size
-            if total > max_bytes:
-                raise LdsError("archive_too_large", f"archive expands beyond {max_bytes // (1 << 20)} MiB")
-        try:
-            tar.extractall(dest, filter="data")
-        except tarfile.FilterError as e:  # absolute paths, paths out of dest, special files
-            raise LdsError("archive_unsafe", f"unsafe archive member: {e}") from e
+    members: list[tarfile.TarInfo] = []
+    try:
+        with tarfile.open(archive, "r:*") as tar:
+            while (m := tar.next()) is not None:
+                if len(members) >= MAX_TAR_ENTRIES:
+                    raise LdsError("archive_too_many_files", "archive has too many entries")
+                if m.issym() or m.islnk() or m.isdev():
+                    raise LdsError("archive_link", f"links and devices are not accepted: {m.name}")
+                if m.size < 0:
+                    raise LdsError("archive_unsafe", f"invalid archive member size: {m.name}")
+                total += m.size
+                if total > max_bytes:
+                    raise LdsError("archive_too_large", f"archive expands beyond {max_bytes // (1 << 20)} MiB")
+                members.append(m)
+            try:
+                tar.extractall(dest, members=members, filter="data")
+            except tarfile.FilterError as e:  # absolute paths, paths out of dest, special files
+                raise LdsError("archive_unsafe", f"unsafe archive member: {e}") from e
+    except (tarfile.TarError, EOFError, zlib.error) as e:
+        raise LdsError("bad_archive", f"corrupted or unreadable archive: {e}") from e
     if expected is not None:
         for rel, digest in expected.items():
             f = dest / rel
@@ -101,8 +112,13 @@ class SafeZip:
             self.zf = zipfile.ZipFile(io.BytesIO(data))
         except zipfile.BadZipFile as e:
             raise LdsError("bad_zip", "not a ZIP archive") from e
+        infos = self.zf.infolist()
+        if len(infos) > MAX_ZIP_ENTRIES:
+            raise LdsError("archive_too_many_files", "archive has too many entries")
         total = 0
-        for info in self.zf.infolist():
+        seen: set[str] = set()
+        self._limits: dict[str, int] = {}
+        for info in infos:
             name = info.filename
             parts = PurePosixPath(name).parts
             if name.startswith(("/", "\\")) or ".." in parts or ":" in name or "\\" in name:
@@ -112,8 +128,13 @@ class SafeZip:
                 raise LdsError("archive_link", f"symlinks are not accepted: {name}")
             if info.is_dir():
                 continue
+            if name in seen:
+                raise LdsError("bad_zip", f"duplicate file in archive: {name}")
+            seen.add(name)
             if name not in allowed:
                 raise LdsError("unexpected_file", f"unexpected file in package: {name}")
+            if info.compress_type not in ALLOWED_ZIP_COMPRESSION:
+                raise LdsError("bad_zip", f"unsupported compression method for {name}")
             if max_member is not None and name not in large_members and info.file_size > max_member:
                 raise LdsError("archive_member_too_large", f"{name} is larger than {max_member // 1024} KiB")
             total += info.file_size
@@ -121,14 +142,38 @@ class SafeZip:
                 raise LdsError("archive_too_large", f"package expands beyond {max_total // (1 << 20)} MiB")
             if info.compress_size and info.file_size / info.compress_size > max_ratio and info.file_size > 1 << 20:
                 raise LdsError("zip_bomb", f"suspicious compression ratio for {name}")
-        self.names = {i.filename for i in self.zf.infolist() if not i.is_dir()}
+            limit = max_total if (max_member is None or name in large_members) else max_member
+            self._limits[name] = min(limit, info.file_size)
+        self.names = seen
 
     def read(self, name: str) -> bytes:
-        return self.zf.read(name)
+        limit = self._limits[name]
+        buf = bytearray()
+        try:
+            with self.zf.open(name) as src:
+                while chunk := src.read(1 << 20):
+                    if len(buf) + len(chunk) > limit:
+                        raise LdsError("archive_too_large", f"{name} exceeds its declared size")
+                    buf.extend(chunk)
+        except (zipfile.BadZipFile, zlib.error, EOFError) as e:
+            raise LdsError("bad_zip", f"corrupted ZIP entry {name}: {e}") from e
+        return bytes(buf)
 
     def extract(self, name: str, dest: Path) -> Path:
+        limit = self._limits[name]
         out = dest / Path(name).name
-        with self.zf.open(name) as src, out.open("wb") as dst:
-            while chunk := src.read(1 << 20):
-                dst.write(chunk)
+        written = 0
+        try:
+            with self.zf.open(name) as src, out.open("wb") as dst:
+                while chunk := src.read(1 << 20):
+                    written += len(chunk)
+                    if written > limit:
+                        raise LdsError("archive_too_large", f"{name} exceeds its declared size")
+                    dst.write(chunk)
+        except (zipfile.BadZipFile, zlib.error, EOFError) as e:
+            out.unlink(missing_ok=True)
+            raise LdsError("bad_zip", f"corrupted ZIP entry {name}: {e}") from e
+        except BaseException:
+            out.unlink(missing_ok=True)
+            raise
         return out

@@ -79,3 +79,63 @@ def test_tar_checksums_and_size(tmp_path):
     with pytest.raises(LdsError) as e:
         extract_tar(tmp_path / "t.tar.gz", tmp_path / "o2", max_bytes=2)
     assert e.value.code == "archive_too_large"
+
+
+def test_zip_rejects_lzma_duplicates_and_corrupt_entries(tmp_path):
+    import struct
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_LZMA) as z:
+        z.writestr("profile.json", b"\0" * (2 << 20))
+    raw = bytearray(buf.getvalue())
+    cd = raw.index(b"PK\x01\x02")
+    struct.pack_into("<I", raw, 22, 100)
+    struct.pack_into("<I", raw, cd + 24, 100)
+    with pytest.raises(LdsError) as e:
+        SafeZip(bytes(raw), allowed=ALLOWED, max_total=1024, max_member=1024)
+    assert e.value.code == "bad_zip"
+
+    dup = io.BytesIO()
+    with zipfile.ZipFile(dup, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("profile.json", b"{}")
+        z.writestr("profile.json", b"{}")
+    with pytest.raises(LdsError) as e:
+        SafeZip(dup.getvalue(), allowed=ALLOWED, max_total=1 << 20)
+    assert e.value.code == "bad_zip"
+
+    bad = bytearray(make_zip([("profile.json", b'{"name":"ok"}', 0)]))
+    struct.pack_into("<I", bad, 14, 0xDEADBEEF)  # corrupt CRC-32
+    cd = bad.index(b"PK\x01\x02")
+    struct.pack_into("<I", bad, cd + 16, 0xDEADBEEF)
+    sz = SafeZip(bytes(bad), allowed=ALLOWED, max_total=1 << 20)
+    with pytest.raises(LdsError) as e:
+        sz.read("profile.json")
+    assert e.value.code == "bad_zip"
+    with pytest.raises(LdsError) as e:
+        sz.extract("profile.json", tmp_path)
+    assert e.value.code == "bad_zip" and not (tmp_path / "profile.json").exists()
+
+
+def test_tar_bomb_is_rejected_before_decompressing_body(tmp_path):
+    import time
+
+    bomb = tmp_path / "bomb.tar.gz"
+    with tarfile.open(bomb, "w:gz") as t:
+        info = tarfile.TarInfo("big.bin")
+        info.size = 200 << 20
+
+        class ZeroStream:
+            def __init__(self, n: int) -> None:
+                self.left = n
+
+            def read(self, k: int = -1) -> bytes:
+                n = self.left if k < 0 else min(k, self.left)
+                self.left -= n
+                return b"\0" * n
+
+        t.addfile(info, ZeroStream(200 << 20))
+    t0 = time.monotonic()
+    with pytest.raises(LdsError) as e:
+        extract_tar(bomb, tmp_path / "out", max_bytes=1024)
+    assert e.value.code == "archive_too_large" and time.monotonic() - t0 < 0.5
+    assert not list((tmp_path / "out").iterdir())

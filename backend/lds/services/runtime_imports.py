@@ -14,17 +14,19 @@ import re
 import shutil
 import tarfile
 import zipfile
-from pathlib import Path
+import zlib
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from lds.core.errors import Conflict, LdsError
-from lds.core.paths import ensure_private_dir
+from lds.core.paths import ensure_private_dir, safe_join
 from lds.models.orm import BrowserBuild, new_id
 from lds.runtime.browser import discovery
-from lds.services.archive import sha256_file
+from lds.services.archive import ALLOWED_ZIP_COMPRESSION, MAX_TAR_ENTRIES, sha256_file
 from lds.services.consistency import UNVERIFIED_HINT
 
 MAX_EXTRACT = 6 * 1024 * 1024 * 1024
+_IMAGE_SEG = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}$")
 
 
 def verify_archive(path: Path, sha256: str, signature_b64: str | None = None, public_key_b64: str | None = None) -> str:
@@ -51,32 +53,68 @@ def extract_runtime(archive: Path, dest: Path) -> None:
     root = dest.resolve()
     total = 0
     if zipfile.is_zipfile(archive):
-        with zipfile.ZipFile(archive) as z:
-            for info in z.infolist():
-                target = (dest / info.filename).resolve()
-                if root not in target.parents and target != root:
-                    raise LdsError("path_traversal", f"unsafe path in archive: {info.filename!r}")
-                if (info.external_attr >> 16) & 0o170000 == 0o120000:
-                    raise LdsError("archive_link", f"symlink in zip: {info.filename}")
-                total += info.file_size
-                if total > MAX_EXTRACT:
-                    raise LdsError("archive_too_large", "archive expands beyond 6 GiB")
-            for info in z.infolist():
-                z.extract(info, dest)
-                mode = (info.external_attr >> 16) & 0o777
-                if mode and not info.is_dir():
-                    (dest / info.filename).chmod(mode & 0o755)
+        try:
+            with zipfile.ZipFile(archive) as z:
+                infos = z.infolist()
+                if len(infos) > MAX_TAR_ENTRIES:
+                    raise LdsError("archive_too_many_files", "archive has too many entries")
+                seen: set[str] = set()
+                for info in infos:
+                    name = info.filename
+                    parts = PurePosixPath(name).parts
+                    if name.startswith(("/", "\\")) or ".." in parts or ":" in name or "\\" in name:
+                        raise LdsError("path_traversal", f"unsafe path in archive: {name!r}")
+                    target = (dest / name).resolve()
+                    if root not in target.parents and target != root:
+                        raise LdsError("path_traversal", f"unsafe path in archive: {name!r}")
+                    if (info.external_attr >> 16) & 0o170000 == 0o120000:
+                        raise LdsError("archive_link", f"symlink in zip: {name}")
+                    if info.is_dir():
+                        continue
+                    if name in seen:
+                        raise LdsError("bad_archive", f"duplicate entry in zip: {name}")
+                    seen.add(name)
+                    if info.compress_type not in ALLOWED_ZIP_COMPRESSION:
+                        raise LdsError("bad_archive", f"unsupported zip compression method for {name}")
+                    total += info.file_size
+                    if total > MAX_EXTRACT:
+                        raise LdsError("archive_too_large", "archive expands beyond 6 GiB")
+                written = 0
+                for info in infos:
+                    target = (dest / info.filename).resolve()
+                    if info.is_dir():
+                        target.mkdir(parents=True, exist_ok=True)
+                        continue
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with z.open(info) as src, target.open("wb") as out:
+                        while chunk := src.read(1 << 20):
+                            written += len(chunk)
+                            if written > MAX_EXTRACT:
+                                raise LdsError("archive_too_large", "archive expands beyond 6 GiB")
+                            out.write(chunk)
+                    mode = (info.external_attr >> 16) & 0o777
+                    if mode:
+                        target.chmod(mode & 0o755)
+        except (zipfile.BadZipFile, zlib.error, EOFError) as e:
+            raise LdsError("bad_archive", f"corrupted zip archive: {e}") from e
         return
     try:
         with tarfile.open(archive, "r:*") as tar:
-            for m in tar.getmembers():
+            members: list[tarfile.TarInfo] = []
+            while (m := tar.next()) is not None:
+                if len(members) >= MAX_TAR_ENTRIES:
+                    raise LdsError("archive_too_many_files", "archive has too many entries")
+                if m.size < 0:
+                    raise LdsError("archive_unsafe", f"invalid archive member size: {m.name}")
                 total += m.size
                 if total > MAX_EXTRACT:
                     raise LdsError("archive_too_large", "archive expands beyond 6 GiB")
-            tar.extractall(dest, filter="data")  # blocks absolute paths, escaping links, devices, setuid
+                members.append(m)
+            # filter="data" blocks absolute paths, escaping links, devices, setuid
+            tar.extractall(dest, members=members, filter="data")
     except tarfile.FilterError as e:
         raise LdsError("archive_unsafe", f"unsafe archive member: {e}") from e
-    except tarfile.ReadError as e:
+    except (tarfile.TarError, EOFError, zlib.error) as e:
         raise LdsError("bad_archive", "not a zip or tar archive") from e
 
 
@@ -183,9 +221,19 @@ class RuntimeImporter:
                 info.get("SystemImage.TagId"),
                 info.get("SystemImage.Abi"),
             )
-            if not (api and tag and abi and re.fullmatch(r"[\w.\-]+", f"{api}{tag}{abi}")):
-                raise LdsError("not_a_system_image", "source.properties lacks ApiLevel/TagId/Abi")
-            target = sdk.root / "system-images" / f"android-{api}" / tag / abi
+            if not (
+                api
+                and tag
+                and abi
+                and re.fullmatch(r"\d{1,3}", api)
+                and _IMAGE_SEG.fullmatch(tag)
+                and _IMAGE_SEG.fullmatch(abi)
+                and ".." not in tag
+                and ".." not in abi
+            ):
+                raise LdsError("not_a_system_image", "source.properties lacks valid ApiLevel/TagId/Abi")
+            images_root = sdk.root / "system-images"
+            target = safe_join(images_root, f"android-{api}", tag, abi)
             if target.exists():
                 raise Conflict(f"system-images;android-{api};{tag};{abi} is already installed")
             target.parent.mkdir(parents=True, exist_ok=True)

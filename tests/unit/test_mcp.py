@@ -160,6 +160,7 @@ async def test_handoff_cancels_when_profile_stops_or_crashes(api, container, mon
     assert handoff.view(p["id"]) is not None
 
     await container.profiles.set_status(p["id"], "CRASHED", "browser died", force=True)
+    assert handoff.view(p["id"]) is None
     res = await asyncio.wait_for(task, 5)
     out = json.loads(res["content"][0]["text"])
     assert not res["isError"] and out == {"status": "cancelled", "by": "system"}
@@ -253,3 +254,18 @@ def test_bridge_forwards_non_object_json_and_prints_server_error():
     bridge_cli.bridge(['[{"jsonrpc":"2.0","id":1,"method":"ping"}]\n'], out, lambda b: http.post("http://lds/api/v1/mcp", content=b))
     printed = [json.loads(line) for line in out.getvalue().splitlines()]
     assert len(printed) == 1 and printed[0]["error"]["code"] == -32600
+
+
+async def test_handoff_cannot_open_after_stop_during_mode_check(api, container, monkeypatch):
+    pid = (await api.post("/profiles", json={"name": "closing", "automation": {"cdp_enabled": True}})).json()["id"]
+    await container.profiles.set_status(pid, "RUNNING", force=True)
+
+    async def last_reply(c, profile_id):
+        await c.profiles.set_status(profile_id, "STOPPED")
+        return "automation"
+
+    monkeypatch.setattr(handoff, "run_mode", last_reply)
+    monkeypatch.setattr(handoff, "MAX_WAIT_S", 0.01)
+    res = await call(api, "handoff", profile_id=pid, message="review", timeout_s=300)
+    assert json.loads(res["content"][0]["text"]) == {"status": "cancelled", "by": "system"}
+    assert handoff.view(pid) is None

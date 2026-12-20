@@ -12,7 +12,7 @@ from typing import Any
 
 import psutil
 
-from lds.automation import flows
+from lds.automation import flows, handoff
 from lds.core.config import Settings
 from lds.core.events import EventBus
 from lds.core.jobs import JobDispatcher
@@ -60,6 +60,7 @@ class Container:
             settings, self.db, self.bus, self.audit, self.profiles, self.networks, self.scheduler
         )
         self.profiles.context_builder = self.browsers.context_for
+        self.profiles.on_status = lambda pid, status: handoff.status_changed(self, pid, status)
         self.extras: dict[str, Any] = {}  # optional subsystems (android, cameras, isolation, ...)
         self.setup_token: str | None = None
         self.stats: deque[dict[str, Any]] = deque(maxlen=720)  # 1 h at 5 s
@@ -101,10 +102,8 @@ class Container:
                 with contextlib.suppress(Exception):
                     await sub.stop_service()
                 log.info("subsystem_stopped", subsystem=name)
-        from lds.automation import handoff
         from lds.services import shares, sync
 
-        await handoff.close(self)
         await shares.close(self)
         await sync.close(self)
         await self.browsers.shutdown()

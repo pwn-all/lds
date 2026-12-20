@@ -84,6 +84,7 @@ class ProfileManager:
         self.profiles_dir = profiles_dir
         self.templates = templates
         self.context_builder: ContextBuilder | None = None
+        self.on_status: Callable[[str, str], Awaitable[None]] | None = None
         self._locks: dict[str, asyncio.Lock] = {}
 
     def lock(self, profile_id: str) -> asyncio.Lock:
@@ -300,6 +301,8 @@ class ProfileManager:
                 setattr(p, k, v)
             await s.commit()
         self.bus.publish("profile.status", id=profile_id, status=new, previous=old, reason=reason)
+        if self.on_status is not None:
+            await self.on_status(profile_id, new)
         return p
 
     async def delete(self, profile_id: str, actor: str = "system") -> None:

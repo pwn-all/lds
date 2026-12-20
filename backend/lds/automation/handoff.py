@@ -3,8 +3,8 @@ Done and Cancel while the person acts in the page, for instance to sign in or re
 
 One pending handoff per profile, in memory (`lds serve` is one process). While it is pending, the tools that
 read or change the page, or start or stop the browser, are refused (409 handoff_pending).
-Only a person's session closes it (POST /profiles/{id}/handoff), never an API token; both ends are audited
-(automation.handoff).
+Only a person's session can answer (POST /profiles/{id}/handoff). A stopped profile cancels the request.
+Both ends are audited (automation.handoff).
 """
 
 from __future__ import annotations
@@ -57,36 +57,11 @@ PENDING: dict[str, Pending] = {}
 _STOPPED_STATES = frozenset({"STOPPING", "STOPPED", "CRASHED", "ERROR"})
 
 
-def _watch(c: Container) -> None:
-    """Cancel any open handoff when its profile stops or crashes, waking waiting agents and unblocking start."""
-    entry = c.extras.get("handoff_watcher")
-    if entry is not None and not entry[0].done():
-        return
-    q = c.bus.subscribe()
-
-    async def run() -> None:
-        try:
-            while True:
-                ev = await q.get()
-                if ev.get("type") != "profile.status" or ev.get("status") not in _STOPPED_STATES:
-                    continue
-                pid = str(ev.get("id") or "")
-                p = PENDING.get(pid)
-                if p is not None and p.result is None:
-                    await finish(c, p, "cancelled", "system")
-        finally:
-            c.bus.unsubscribe(q)
-
-    c.extras["handoff_watcher"] = (asyncio.create_task(run()), q)
-
-
-async def close(c: Container) -> None:
-    entry = c.extras.pop("handoff_watcher", None)
-    if entry is not None:
-        task, q = entry
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
-        c.bus.unsubscribe(q)
+async def status_changed(c: Container, profile_id: str, status: str) -> None:
+    """Resolve the pending request before a stop returns, even if the event bus is busy."""
+    p = PENDING.get(profile_id)
+    if status in _STOPPED_STATES and p is not None and p.result is None:
+        await finish(c, p, "cancelled", "system")
 
 
 async def finish(c: Container, p: Pending, result: Literal["done", "cancelled", "timeout"], by: str) -> None:
@@ -133,7 +108,6 @@ async def _handoff(c: Container, subject: T.Subject, args: Any, actor: str) -> d
             raise LdsError("handoff_pending", "another handoff is pending", status=409)
         now = time.time()
         p = PENDING[pid] = Pending(pid, args.message, actor, now, now + args.timeout_s)
-        _watch(c)
         await c.audit.record(
             "automation.handoff",
             actor=actor,
@@ -141,7 +115,10 @@ async def _handoff(c: Container, subject: T.Subject, args: Any, actor: str) -> d
             target_id=pid,
             details={"state": "pending", "timeout_s": args.timeout_s},
         )
-        c.bus.publish("automation.handoff", **p.view())
+        # A last mode reply may arrive after the runtime stopped, before PENDING was set.
+        await status_changed(c, pid, (await c.profiles.get(pid)).status)
+        if p.result is None:
+            c.bus.publish("automation.handoff", **p.view())
     with contextlib.suppress(TimeoutError):
         await asyncio.wait_for(p.done.wait(), max(0.0, min(MAX_WAIT_S, p.deadline - time.time())))
     if p.result is None and time.time() >= p.deadline:

@@ -1299,6 +1299,7 @@ def test_values_a_1_3_collector_captured_are_the_devices_own():
     safe = {"auto": [0, 0, 0, 0], "cover": [47, 0, 34, 0]}
     doc = iphone_doc(**{"capabilities.apis": apis, "display.avail_left": 0, "display.avail_top": 0,
                         "display.orientation_angle": 0, "display.safe_area": safe})  # fmt: skip
+    doc = doc.model_copy(update={"collector_version": "1.17.2"})  # auto is used only from collector 1.17.2
     rows = {r[1]: r for r in engines.device_plan(docs_of(doc))}
     exact = [p for p in rows if p.startswith(("display.", "capabilities.apis."))
              and p.removeprefix("capabilities.apis.") not in engines.SAFARI_APIS]  # collector 1.4.0's  # fmt: skip
@@ -1307,6 +1308,40 @@ def test_values_a_1_3_collector_captured_are_the_devices_own():
     device = engines.webkit_device(docs_of(doc))
     assert device["gesture_events"] == "mac" and device["safe_area"] == safe
     assert webkit.device_env(device)["LDS_SAFE_AREA_INSETS"] == "auto:0,0,0,0;cover:47,0,34,0"
+
+
+def test_safe_area_auto_before_collector_1_17_2_is_not_requested():
+    """Captures before collector 1.17.2 read safe_area.auto under the capturing page's viewport meta. The public
+    capture page used viewport-fit=cover, so auto held cover's insets. Device Lab does not request that auto:
+    a WebKit identity applies no insets on a page that never asked for cover; Chromium identities never apply
+    safe-area insets. Cover of the old capture is still applied. Collector 1.17.2's own auto is used."""
+    captured = {"auto": [47, 0, 34, 0], "cover": [47, 0, 34, 0]}
+    old = iphone_doc(**{"display.safe_area": captured}).model_copy(update={"collector_version": "1.17.1"})
+    rows = {r[1]: r for r in engines.device_plan(docs_of(old))}
+    want = rows["display.safe_area"][3]
+    assert want["auto"] == [0, 0, 0, 0] and want["auto"] != captured["auto"], want
+    assert want["cover"] == [47, 0, 34, 0], want
+    assert rows["display.safe_area"][5] == "plausible"
+    device = engines.webkit_device(docs_of(old))
+    assert device["safe_area"] == {"auto": [0, 0, 0, 0], "cover": [47, 0, 34, 0]}
+    assert webkit.device_env(device)["LDS_SAFE_AREA_INSETS"] == "auto:0,0,0,0;cover:47,0,34,0"
+    planned = {x.parameter: x for x in plan(old).rows}
+    assert planned["display.safe_area"].requested == {"auto": [0, 0, 0, 0], "cover": [47, 0, 34, 0]}
+
+    measured = {"auto": [0, 47, 21, 47], "cover": [0, 47, 21, 47]}
+    current = iphone_doc(**{"display.safe_area": measured}).model_copy(update={"collector_version": "1.17.2"})
+    device = engines.webkit_device(docs_of(current))
+    assert device["safe_area"] == measured
+    assert webkit.device_env(device)["LDS_SAFE_AREA_INSETS"] == "auto:0,47,21,47;cover:0,47,21,47"
+
+    android = DeviceSnapshotDoc.model_validate(json.loads((FIXTURES / "android_chrome.json").read_text()))
+    android = with_values(android, **{"display.safe_area": captured}).model_copy(update={"collector_version": "1.17.1"})
+    chromium = resolve(LabProfileCreate(name="p", source_snapshot_id="s1"), {"s1": android},
+                       HostInfo("linux", host().build, True, {"Arial"}))
+    assert all(x.parameter != "display.safe_area" or x.requested is None for x in chromium.rows)
+    env = chromium.env.model_dump(mode="json", exclude_none=True) if chromium.env else {}
+    assert "safe_area" not in env
+    assert "LDS_SAFE_AREA_INSETS" not in env
 
 
 def test_a_non_apple_device_has_no_webkit_device_rows():

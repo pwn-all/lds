@@ -26,6 +26,7 @@ the Safari TLS/HTTP2 fingerprint on the profile's network); its row is built the
 from __future__ import annotations
 
 import json
+import re
 import secrets
 import sys
 import threading
@@ -1344,6 +1345,23 @@ def _insets(x: Any) -> list[int] | None:
     return x if ok else None
 
 
+def _collector_tuple(doc: DeviceSnapshotDoc | None) -> tuple[int, int, int]:
+    nums = [int(x) for x in re.findall(r"\d+", doc.collector_version)][:3] if doc else []
+    nums += [0] * (3 - len(nums))
+    return nums[0], nums[1], nums[2]
+
+
+# Collector 1.17.2 reads safe_area.auto with viewport-fit=auto. Earlier public-page captures read auto under
+# viewport-fit=cover, so auto held cover's insets.
+SAFE_AREA_AUTO_SINCE = (1, 17, 2)
+SAFE_AREA_AUTO_UNMEASURED = [0, 0, 0, 0]
+SAFE_AREA_AUTO_OLD = (
+    "safe_area.auto of a capture before collector 1.17.2 is not used: it was read under the capturing page's "
+    "viewport meta (the public capture page used viewport-fit=cover); pages without viewport-fit=cover get no "
+    "insets; cover as captured; recapture"
+)
+
+
 def device_plan(
     docs: dict[str, DeviceSnapshotDoc], env: dict[str, Any] | None = None
 ) -> list[tuple[Adapter, str, Any, Any, str, accuracy.Accuracy, str]]:
@@ -1429,8 +1447,21 @@ def device_plan(
         add("display.orientation", {"type": kind, "angle": angle}, {"type": direction, "angle": natural},
             "bit_exact" if direction == kind else "plausible", why)  # fmt: skip
     safe = v("display", "safe_area")
-    if isinstance(safe, dict) and _insets(safe.get("auto")) and _insets(safe.get("cover")):
-        add("display.safe_area", safe, {"auto": safe["auto"], "cover": safe["cover"]}, "bit_exact", captured)
+    cover = _insets(safe.get("cover")) if isinstance(safe, dict) else None
+    if cover:
+        display_doc = docs.get("display") or doc
+        auto = _insets(safe.get("auto")) if isinstance(safe, dict) else None
+        if _collector_tuple(display_doc) >= SAFE_AREA_AUTO_SINCE:
+            if auto:
+                add("display.safe_area", safe, {"auto": auto, "cover": cover}, "bit_exact", captured)
+        else:  # auto not measured: no captured auto requested
+            add(
+                "display.safe_area",
+                safe,
+                {"auto": list(SAFE_AREA_AUTO_UNMEASURED), "cover": cover},
+                "plausible",
+                SAFE_AREA_AUTO_OLD,
+            )
     apis = v("capabilities", "apis") or {}
     points = v("browser", "max_touch_points")
     platform_rule = {

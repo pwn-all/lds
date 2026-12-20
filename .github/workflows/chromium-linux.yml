@@ -1,0 +1,148 @@
+# Builds LDS Chromium for Linux x86_64 from native/chromium (the pinned Stable and the patch series) on GitHub-hosted
+# runners and tests it. The build takes longer than one job may run (6 hours on 4 cores), so it runs in stages: each
+# builds for about 5 hours and hands the build tree to the next one as an artifact; the stage that finishes uploads
+# the installed build (artifact lds-chromium-linux-x64, kept 14 days), which the test job then runs.
+name: Chromium (Linux x64)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, "ci/**"]
+    paths:
+      - native/chromium/VERSION
+      - native/chromium/args.gn
+      - native/chromium/build.sh
+      - native/chromium/patchtool.py
+      - native/chromium/patches/**
+      - native/ninja.sh
+      - native/preflight.py
+      - .github/workflows/chromium-linux.yml
+      - .github/actions/chromium-stage/**
+      - .github/scripts/chromium-stage.sh
+
+permissions:
+  contents: read
+
+concurrency:
+  group: chromium-linux-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Patch series and unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with: { python-version: "3.13" }
+      - name: Unit tests of the native build scripts
+        run: |
+          sudo apt-get install -y -q ninja-build > /dev/null
+          python -m pip install -q -e '.[dev]'
+          python -m pytest -q -p no:cacheprovider tests/unit/test_native_patches.py tests/unit/test_chromium_autobuild.py \
+            tests/unit/test_native_preflight.py tests/unit/test_native_stable.py
+
+  stage-1:
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    outputs: { status: "${{ steps.stage.outputs.status }}" }
+    steps:
+      - uses: actions/checkout@v7
+      - id: stage
+        uses: ./.github/actions/chromium-stage
+        with: { stage: "1" }
+
+  stage-2:
+    needs: stage-1
+    if: needs.stage-1.outputs.status == 'running'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    outputs: { status: "${{ steps.stage.outputs.status }}" }
+    steps:
+      - uses: actions/checkout@v7
+      - id: stage
+        uses: ./.github/actions/chromium-stage
+        with: { stage: "2" }
+
+  stage-3:
+    needs: stage-2
+    if: needs.stage-2.outputs.status == 'running'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    outputs: { status: "${{ steps.stage.outputs.status }}" }
+    steps:
+      - uses: actions/checkout@v7
+      - id: stage
+        uses: ./.github/actions/chromium-stage
+        with: { stage: "3" }
+
+  stage-4:
+    needs: stage-3
+    if: needs.stage-3.outputs.status == 'running'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    outputs: { status: "${{ steps.stage.outputs.status }}" }
+    steps:
+      - uses: actions/checkout@v7
+      - id: stage
+        uses: ./.github/actions/chromium-stage
+        with: { stage: "4" }
+
+  stage-5:
+    needs: stage-4
+    if: needs.stage-4.outputs.status == 'running'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    outputs: { status: "${{ steps.stage.outputs.status }}" }
+    steps:
+      - uses: actions/checkout@v7
+      - id: stage
+        uses: ./.github/actions/chromium-stage
+        with: { stage: "5" }
+
+  stage-6:
+    needs: stage-5
+    if: needs.stage-5.outputs.status == 'running'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    outputs: { status: "${{ steps.stage.outputs.status }}" }
+    steps:
+      - uses: actions/checkout@v7
+      - id: stage
+        uses: ./.github/actions/chromium-stage
+        with: { stage: "6", final: "true" }
+
+  test:
+    name: Test the build
+    needs: [stage-1, stage-2, stage-3, stage-4, stage-5, stage-6]
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && needs.stage-1.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with: { python-version: "3.13" }
+      - uses: actions/download-artifact@v8
+        with:
+          name: lds-chromium-linux-x64
+          path: ${{ runner.temp }}/pkg
+      - name: Unpack
+        run: |
+          cd "$RUNNER_TEMP/pkg" && sha256sum -c SHA256SUMS
+          tar -xJf lds-chromium-*-linux-x64.tar.xz
+          chrome="$(ls -d "$RUNNER_TEMP"/pkg/lds-chromium-*/chrome)"
+          echo "LDS_NATIVE_CHROME=$chrome" >> "$GITHUB_ENV"
+          cat "$(dirname "$chrome")/lds-build.json" | head -c 2000; echo
+      - name: Chromium sandbox (Ubuntu 24.04 restricts unprivileged user namespaces)
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Smoke test
+        run: |
+          "$LDS_NATIVE_CHROME" --version
+          "$LDS_NATIVE_CHROME" --headless=new --disable-gpu --dump-dom 'data:text/html,<p id=x>ok</p>' | grep -q '<p id="x">ok</p>'
+      - name: Chromium tests
+        run: |
+          python -m pip install -q -e '.[dev,tls]'
+          sudo apt-get install -y -q xvfb > /dev/null
+          xvfb-run -a timeout 160m python -m pytest -q -p no:cacheprovider -m chromium tests -rfE

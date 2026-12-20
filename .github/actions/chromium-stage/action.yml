@@ -1,0 +1,79 @@
+name: LDS Chromium build stage
+description: One stage of the Linux build of LDS Chromium (.github/scripts/chromium-stage.sh)
+
+inputs:
+  stage:
+    description: "The stage number; stage 1 starts from the source tarball, later ones from the tree the previous saved"
+    required: true
+  final:
+    description: "'true' for the last stage: it fails if the build is still not finished"
+    required: false
+    default: "false"
+
+outputs:
+  status:
+    description: "'running' when the build goes on in the next stage, 'completed' when it is built and packed"
+    value: ${{ steps.build.outputs.status }}
+
+runs:
+  using: composite
+  steps:
+    - name: Record the job start
+      shell: bash
+      run: echo "LDS_JOB_START=$(date +%s)" >> "$GITHUB_ENV"
+
+    - name: Make disk space
+      shell: bash
+      run: |
+        # preinstalled SDKs this build does not use; the build tree takes about 30 GB
+        sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL \
+          /usr/lib/jvm /usr/share/swift /usr/local/share/powershell /usr/lib/google-cloud-sdk /opt/microsoft \
+          /usr/local/julia* /usr/local/share/boost /opt/az /usr/share/miniconda || true
+        docker system prune -af > /dev/null 2>&1 || true
+        df -h / /mnt || true
+
+    - name: Pin Ninja
+      shell: bash
+      run: |
+        # the same Ninja in every stage: a different version may not read the build log of the previous one
+        curl -fsSL -o "$RUNNER_TEMP/ninja.zip" https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-linux.zip
+        echo "5749cbc4e668273514150a80e387a957f933c6ed3f5f11e03fb30955e2bbead6  $RUNNER_TEMP/ninja.zip" | sha256sum -c -
+        mkdir -p "$RUNNER_TEMP/bin" && unzip -o -q "$RUNNER_TEMP/ninja.zip" -d "$RUNNER_TEMP/bin"
+        echo "LDS_NINJA=$RUNNER_TEMP/bin/ninja" >> "$GITHUB_ENV"
+        echo "LDS_STATE_DIR=$RUNNER_TEMP/state" >> "$GITHUB_ENV"
+        command -v zstd xz > /dev/null
+
+    - name: Restore the build tree
+      if: ${{ inputs.stage != '1' }}
+      uses: actions/download-artifact@v8
+      with:
+        name: chromium-linux-tree
+        path: ${{ runner.temp }}/state
+
+    - name: Build
+      id: build
+      shell: bash
+      run: .github/scripts/chromium-stage.sh "${{ inputs.stage }}" "${{ inputs.final }}"
+
+    - name: Save the build tree
+      if: ${{ steps.build.outputs.status == 'running' }}
+      uses: actions/upload-artifact@v7
+      with:
+        name: chromium-linux-tree
+        path: ${{ steps.build.outputs.state }}
+        compression-level: 0
+        retention-days: 1
+        overwrite: true
+        if-no-files-found: error
+
+    - name: Upload the build
+      if: ${{ steps.build.outputs.status == 'completed' }}
+      uses: actions/upload-artifact@v7
+      with:
+        name: lds-chromium-linux-x64
+        path: |
+          ${{ runner.temp }}/pkg/*.tar.xz
+          ${{ runner.temp }}/pkg/SHA256SUMS
+        compression-level: 0
+        retention-days: 14
+        if-no-files-found: error

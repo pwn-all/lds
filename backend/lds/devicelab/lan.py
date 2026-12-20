@@ -229,7 +229,10 @@ class LanCapture:
         length = int(headers["content-length"])
         if length > MAX_DOC_BYTES:  # before reading anything
             return await self._reply(writer, 413, b'{"error":"the document is larger than 4 MiB"}')
+        listener = self.server
         body = await asyncio.wait_for(reader.readexactly(length), 60)
+        if listener is None or self.server is not listener:
+            return await self._reply(writer, 404, b"not found")
         try:
             doc = DeviceSnapshotDoc.model_validate_json(body)
         except ValidationError as e:
@@ -259,7 +262,7 @@ class LanCapture:
             self.state["submissions"] -= 1  # nothing was stored: the slot is free again
             raise
         await changed(self.c, "inbox", "received", item_id, "lan", {"remote": record["remote"]})
-        if self.state["submissions"] >= self.state["max_submissions"]:
+        if self.server is listener and self.state["submissions"] >= self.state["max_submissions"]:
             await self.stop("max_submissions")  # this request still gets its reply
         await self._reply(writer, 201, json.dumps({"id": item_id}).encode())
         return None
@@ -292,13 +295,15 @@ class LanCapture:
     # ---- inbox -----------------------------------------------------------------------------------------------
     def _path(self, item_id: str) -> Path:
         p = self.inbox / f"{item_id}.json"
-        if not _ID.fullmatch(item_id) or not p.is_file():
+        if not _ID.fullmatch(item_id) or p.is_symlink() or not p.is_file():
             raise NotFound("inbox item", item_id)
         return p
 
     def inbox_list(self) -> builtins.list[dict[str, Any]]:
         out = []
-        for p in sorted(self.inbox.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
+        for p in sorted(self.inbox.glob("*.json"), key=lambda p: p.lstat().st_mtime, reverse=True):
+            if not _ID.fullmatch(p.stem) or p.is_symlink() or not p.is_file():
+                continue
             with contextlib.suppress(ValueError, OSError, KeyError):
                 r = json.loads(p.read_bytes())
                 doc = r["doc"]

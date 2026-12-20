@@ -258,3 +258,39 @@ async def test_lan_listener_drops_a_stalled_tls_handshake(api, container, tmp_pa
     await until(lambda: lab.lan._open == 0)
     writer.close()
     await lab.lan.stop()
+
+
+async def test_lan_upload_cannot_cross_a_listener_restart(container, monkeypatch):
+    listener = container.extras["device_lab"].lan
+    body = json.dumps(fixture("android_chrome")).encode()
+    headers = {"content-type": "application/json", "content-length": str(len(body))}
+    replies = []
+
+    async def reply(writer, code, body):
+        replies.append(code)
+
+    async def read(length):
+        listener.server = object()  # stopped and replaced while the client was sending its body
+        listener.state = {"max_submissions": 1, "submissions": 0}
+        return body
+
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(listener, "_reply", reply)
+    monkeypatch.setattr(listener, "server", object())
+    await listener._submit(Mock(readexactly=read), Mock(), headers)
+    assert replies == [404]
+    assert listener.state["submissions"] == 0 and listener.inbox_list() == []
+
+
+async def test_inbox_does_not_follow_links(container, tmp_path):
+    from lds.core.errors import NotFound
+
+    listener = container.extras["device_lab"].lan
+    item = "00000000-0000-4000-8000-000000000002"
+    outside = tmp_path / "record.json"
+    outside.write_text(json.dumps({"id": item, "doc": {}, "received_at": "2026-01-01"}))
+    (listener.inbox / f"{item}.json").symlink_to(outside)
+    assert listener.inbox_list() == []
+    with pytest.raises(NotFound):
+        listener.inbox_get(item)

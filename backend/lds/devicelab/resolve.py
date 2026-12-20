@@ -550,6 +550,18 @@ def _field(key: str) -> Callable[[Any], Any]:
     return lambda v: v.get(key) if isinstance(v, dict) else v
 
 
+def _engine_keys(v: Any) -> Any:
+    """global_keys without the custom properties (--*) in computed_style: the capturing page's own stylesheet, which
+    differs between the public capture page and the session's (collectors before 1.17.1 listed them)."""
+    style = v.get("computed_style") if isinstance(v, dict) else None
+    if not isinstance(style, list):
+        return v
+    kept = [k for k in style if not (isinstance(k, str) and k.startswith("--"))]
+    counts = v.get("counts")
+    counts = {**counts, "computed_style": len(kept)} if isinstance(counts, dict) else counts
+    return {**v, "computed_style": kept, "counts": counts}
+
+
 def _header_names(v: Any) -> Any:
     """http_headers by name and order: values hold the page's origin and per-request fields."""
     if not isinstance(v, dict):
@@ -570,6 +582,7 @@ COMPARED_VIEW: dict[str, Callable[[Any], Any]] = {
     "browser.http_headers": _header_names,
     "browser.navigator_extras": _any_chrome_version,
     "browser.iframe_parity": _iframe_any_chrome_version,
+    "capabilities.global_keys": _engine_keys,
     # the known-answer probes (BROWSER_NOISE): whether readouts are noised, not how many values a random salt changed
     "render.canvas_noise": _without("changed"),
     "audio.noise": _without("max_deviation"),

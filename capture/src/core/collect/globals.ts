@@ -15,7 +15,8 @@ function globalKeys(): Json {
     navigator: names((window as unknown as { Navigator?: { prototype: object } }).Navigator?.prototype),
     html_element: names(HTMLElement.prototype),
     document: names(Document.prototype),
-    computed_style: [...getComputedStyle(document.documentElement)].sort(),
+    // collector 1.17.1: without custom properties (--*), the page's own stylesheet, not the engine's surface
+    computed_style: [...getComputedStyle(document.documentElement)].filter((k) => !k.startsWith('--')).sort(),
   }
   return { ...lists, counts: Object.fromEntries(Object.entries(lists).map(([k, v]) => [k, v.length])) }
 }

@@ -2,12 +2,16 @@
 that depend on the page the collectors run in (the public capture page or the session's), and how a session's value
 is compared with a device's."""
 
+import copy
 import re
 from pathlib import Path
 
+from lds.devicelab.report import build_report
+from lds.devicelab.resolve import COMPARED, COMPARED_VIEW, OWN, resolve
+from lds.devicelab.schemas import DeviceSnapshotDoc, LabProfileCreate
 from lds.devicelab.validator import CATALOG
-from tests.unit.test_devicelab_report import host_doc
-from tests.unit.test_devicelab_validator import upgrade
+from tests.unit.test_devicelab_report import VERSION, by_param, host_doc, patched_host
+from tests.unit.test_devicelab_validator import SAMPLE_1_11, upgrade
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -27,6 +31,44 @@ def test_the_backend_catalog_is_the_capture_pages():
     for category, names in page.items():
         assert len(names) == len(set(names)), category
         assert set(names) == set(CATALOG[category]), (category, set(names) ^ set(CATALOG[category]))
+
+
+# getComputedStyle(document.documentElement) as each page lists it: the engine's properties and the page's own custom
+# properties (the public capture page's palette, the session page's Tailwind theme)
+ENGINE_STYLE = ["accent-color", "align-content", "color", "display", "zoom"]
+CAPTURE_PAGE_STYLE = sorted([*ENGINE_STYLE, "--accent", "--accent-fg", "--bg", "--fg", "--line"])
+SESSION_PAGE_STYLE = sorted([*ENGINE_STYLE, "--color-amber-300", "--color-black", "--font-sans", "--spacing"])
+
+
+def keys(style: list[str], window: list[str] | None = None) -> dict:
+    lists = {"window": window or ["Array", "chrome", "window"], "navigator": ["userAgent"], "computed_style": style}
+    return {**lists, "counts": {k: len(v) for k, v in lists.items()}}
+
+
+def report_of(device_keys: dict, session_keys: dict) -> dict:
+    values = {**copy.deepcopy(SAMPLE_1_11), ("capabilities", "global_keys"): device_keys}
+    device = DeviceSnapshotDoc.model_validate(upgrade(host_doc(), values=values))
+    r = resolve(LabProfileCreate(name="p", source_snapshot_id="s1"), {"s1": device}, patched_host())
+    assert r.env is not None
+    values = {**copy.deepcopy(SAMPLE_1_11), ("capabilities", "global_keys"): session_keys}
+    session = DeviceSnapshotDoc.model_validate(upgrade(host_doc(), values=values))
+    return by_param(build_report(r.rows, session, r.env, VERSION, None, None))["capabilities.global_keys"]
+
+
+def test_global_keys_compare_the_engines_surface_not_the_pages_stylesheet():
+    """capabilities.global_keys' computed_style listed the capturing page's own custom properties (--*): a device's
+    capture (the public capture page) and a session's (the session page) never had the same list, so an engine with
+    the device's surface was UNSUPPORTED. They are left out of the comparison (and, from collector 1.17.1, of the
+    capture); a real difference of the engine's surface still shows."""
+    assert COMPARED["capabilities.global_keys"][0] == "browser"
+    row = report_of(keys(CAPTURE_PAGE_STYLE), keys(SESSION_PAGE_STYLE))
+    assert (row["result"], row["mechanism"]) == ("APPLIED", OWN), row
+    assert row["observed"]["computed_style"] == ENGINE_STYLE and row["observed"]["counts"]["computed_style"] == 5
+    assert row["source"]["computed_style"] == ENGINE_STYLE
+    other = report_of(keys(CAPTURE_PAGE_STYLE), keys(SESSION_PAGE_STYLE, ["Array", "window"]))  # no window.chrome
+    assert other["result"] == "UNSUPPORTED", other
+    view = COMPARED_VIEW["capabilities.global_keys"]
+    assert view(None) is None and view({"window": []}) == {"window": []}  # nothing to filter: as it was
 
 
 def test_mixvisit_mime_is_checked_from_collector_1_13():

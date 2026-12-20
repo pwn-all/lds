@@ -43,7 +43,9 @@ export const SCHEMA_VERSION = 1
 // 1.16.1: font candidate "Devanagari MT" (Chrome's serif Devanagari on a Mac; it was missing, so no capture recorded it)
 // 1.17.0: the editing probe's element at 16 px, so iOS does not zoom the page in to it (a real iPhone's innerWidth
 //         read 16/15 narrower afterwards)
-export const COLLECTOR_VERSION = '1.17.0'
+// 1.17.1: capabilities.global_keys' computed_style leaves out custom properties (--*): the capturing page's own
+//         stylesheet (the public capture page's and the session page's differ), not the browser's
+export const COLLECTOR_VERSION = '1.17.1'
 
 export type Category = 'platform' | 'cpu' | 'gpu' | 'display' | 'audio' | 'fonts' | 'browser' | 'capabilities' | 'render'
 export const CATEGORIES: Category[] = ['platform', 'cpu', 'gpu', 'display', 'audio', 'fonts', 'browser', 'capabilities', 'render']

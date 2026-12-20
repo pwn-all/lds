@@ -28,6 +28,7 @@ def control_medians(
         if b.name in names
         and b.stats is not None
         and b.stats.median > 0
+        and not b.error
         and b.correct is not False
         and b.stability != "failed"
         and (versions is None or versions.get(b.name) == b.version)

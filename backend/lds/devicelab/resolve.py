@@ -24,7 +24,6 @@ from lds.devicelab.calibrate import control_medians
 from lds.devicelab.fonts import identity_platform
 from lds.devicelab.schemas import (
     CATEGORIES,
-    CONTROL_SET,
     CPU_CLASS_OS,
     GPU_SET,
     SURFACES,
@@ -934,7 +933,7 @@ def predicted_sensors(s: Any, blocked: bool = False) -> dict[str, Any]:
 
 def battery_view(b: Any) -> dict[str, Any] | None:
     """What getBattery() resolved with, times as present (a number) or Infinity (None)."""
-    if not isinstance(b, dict) or not isinstance(b.get("level"), int | float):
+    if not isinstance(b, dict) or not _number(b.get("level")) or not 0 <= b["level"] <= 1:
         return None
     return {
         "charging": b.get("charging"),
@@ -5190,7 +5189,7 @@ class _Builder:
             self.setenv("performance", "cpu_throttling_rate", "cpu_throttling_rate", None, perf.cpu_rate)
         elif target is None:
             return  # the missing target is an error issue
-        elif not any(b.name in CONTROL_SET and b.stats for b in target.benchmarks):
+        elif not control_medians(target.benchmarks):
             self.row(
                 "performance",
                 "cpu_throttling_rate",

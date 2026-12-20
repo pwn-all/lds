@@ -146,7 +146,7 @@ def _observed(doc: DeviceSnapshotDoc, row: ExpectedRow) -> Any:
         return {k: seen.get(k) for k in row.requested} if isinstance(seen, dict) else None
     if p == "browser.do_not_track":  # whether the page's navigator.doNotTrack is "1"
         extras = v("browser", "navigator_extras")
-        return extras.get("do_not_track") == "1" if isinstance(extras, dict) else None
+        return extras.get("do_not_track") == "1" if isinstance(extras, dict) and "do_not_track" in extras else None
     if p == "capabilities.connection":
         c = v("capabilities", "connection")
         return {"type": c.get("type"), "downlink_max": c.get("downlink_max")} if isinstance(c, dict) else None
@@ -164,9 +164,9 @@ def _observed(doc: DeviceSnapshotDoc, row: ExpectedRow) -> Any:
     if p == "capabilities.camera_default":
         return camera_default_view(v("capabilities", "camera_default"))
     if p == "capabilities.camera_answers":  # a default open the device's capture has not is not compared
-        got = camera_answers(v("capabilities", "camera_modes"), v("capabilities", "camera_default"))
+        answers = camera_answers(v("capabilities", "camera_modes"), v("capabilities", "camera_default"))
         no_default = isinstance(row.requested, dict) and row.requested.get("default") is None
-        return {**got, "default": None} if got and no_default else got
+        return {**answers, "default": None} if answers and no_default else answers
     if p == "capabilities.camera_photo":  # a part the device's capture has not (no page 7: no "photo") is not compared
         seen = camera_photos(v("capabilities", "camera_modes"), v("capabilities", "camera_default"))
         want = row.requested if isinstance(row.requested, dict) else {}
@@ -200,8 +200,13 @@ def _observed(doc: DeviceSnapshotDoc, row: ExpectedRow) -> Any:
         names = row.source if isinstance(row.source, dict) else {}
         return {n: observed(doc, row.model_copy(update={"parameter": LIMIT + n})) for n in names}
     if p.startswith(LIMIT):
-        values = sorted(set(_limit_values(doc, p.removeprefix(LIMIT))))
+        readings = _limit_values(doc, p.removeprefix(LIMIT))
+        if any(type(x) not in (float, int) for x in readings):
+            return None
+        values = sorted(set(readings))
         return values[0] if len(values) == 1 else values or None
+    if p == "gpu.backend" and v("gpu", "webgl.available") is False and v("gpu", "webgl2.available") is not True:
+        return "disabled"
     if p == "gpu.webgpu":
         return v("gpu", "webgpu.available")
     if p == "gpu.webgpu.adapter":
@@ -239,8 +244,9 @@ def _same(
     version: str,
     fontconfig: list[list[str]] | None,
 ) -> bool:
-    p, req = row.parameter, row.requested
-    if seen is None:
+    p = row.parameter
+    req: Any = row.requested
+    if seen is None or isinstance(seen, bool) != isinstance(req, bool):
         return False
     if p == "fonts.families" and env.fonts is not None and env.fonts.android and isinstance(seen, list):
         # Android's fonts.xml names (and the full names local() finds): what the device's own capture saw
@@ -261,7 +267,27 @@ def _same(
         want = {k: req.get(k) for k in ("architecture", "bitness", "model", "mobile")}
         want["os_version"] = expand_version(str(req.get("platform_version", "")), version)
         want["platform"] = str(req.get("platform", "")).lower().replace(" ", "")  # "Chrome OS" is os_family chromeos
-        return bool({**seen, **{k: seen[k] or "" for k in CH_KEYS}} == want)
+        if {**seen, **{k: seen[k] or "" for k in CH_KEYS}} != want:
+            return False
+        if doc.obs("platform", "ua_data") is None:  # collectors before 1.11
+            return True
+        raw = _dict(doc.value("platform", "ua_data"))
+        high = _dict(raw.get("high_entropy"))
+        if raw.get("platform") != req.get("platform") or raw.get("mobile") is not req.get("mobile"):
+            return False
+        if "wow64" in req and high.get("wow64") is not req["wow64"]:
+            return False
+        brands = raw.get("brands")
+        if not isinstance(brands, list) or (
+            req.get("brand") and not any(_dict(b).get("brand") == req["brand"] for b in brands)
+        ):
+            return False
+        for key, actual in (("brands", raw.get("brands")), ("full_version_list", high.get("fullVersionList"))):
+            if req.get(key) is not None:
+                expected = [{**b, "version": expand_version(b["version"], version)} for b in req[key]]
+                if actual != expected:
+                    return False
+        return req.get("full_version") is None or bool(high.get("uaFullVersion") == req["full_version"])
     if p == "gpu.webgpu.adapter" and isinstance(req, dict) and isinstance(seen, dict):
         return all(seen.get(k) == x for k, x in req.items())  # the reported strings (and is_fallback when requested)
     if p == "render.canvas_cpu" and isinstance(req, dict) and isinstance(seen, dict):
@@ -271,11 +297,16 @@ def _same(
     if p == "browser.tap" and isinstance(req, dict) and isinstance(seen, dict):  # floats of one press
         near = {"width": 0.5, "height": 0.5, "pressure": 0.01}
         return all(
-            abs(seen[k] - x) <= near[k] if k in near and isinstance(seen.get(k), int | float) else seen.get(k) == x
+            abs(seen[k] - x) <= near[k] + 1e-12
+            if k in near and isinstance(seen.get(k), int | float)
+            else seen.get(k) == x
             for k, x in req.items()
         )
     if p == "capabilities.battery" and isinstance(req, dict) and isinstance(seen, dict):  # a percent may pass
-        return all(seen.get(k) == req[k] for k in req if k != "level") and abs(seen["level"] - req["level"]) <= 0.02
+        return (
+            all(seen.get(k) == req[k] for k in req if k != "level")
+            and abs(round(seen["level"] * 100) - round(req["level"] * 100)) <= 2
+        )
     if (
         p == "capabilities.webauthn" and isinstance(req, dict) and isinstance(seen, dict)
     ):  # the computed ones: Chromium's
@@ -308,8 +339,16 @@ def _same(
         if isinstance(reported, str) and seen == backend_of(reported):
             return webgl is True and req != "disabled"  # the probe reads the reported renderer, not the one drawing
         gpu = webgl is True and seen not in SOFTWARE
-        return bool({"disabled": webgl is False, "swiftshader": seen == "SwiftShader", "gpu": gpu}.get(str(req)))
-    if isinstance(req, list) and isinstance(seen, list) and p != "browser.languages":  # languages keep their order
+        return bool(
+            {"disabled": seen == "disabled" and webgl is False, "swiftshader": seen == "SwiftShader", "gpu": gpu}.get(
+                str(req)
+            )
+        )
+    if (
+        isinstance(req, list)
+        and isinstance(seen, list)
+        and p not in ("browser.languages", "display.screens", "gpu.webgpu.subgroup_sizes")
+    ):
         return all(_in(x, req) for x in seen) and all(_in(x, seen) for x in req)  # as sets
     return bool(seen == req)
 
@@ -352,7 +391,9 @@ def render_row(probe: dict[str, Any]) -> ReportRow:
     r = _dict(probe.get("render"))
     px = r.get("pixel")
     ok = (
-        isinstance(px, list)
+        not probe.get("error")
+        and not r.get("error")
+        and isinstance(px, list)
         and len(px) == 4
         and r.get("gl_error") == 0
         and all(isinstance(v, int) and abs(v - w) <= 3 for v, w in zip(px, RENDER, strict=True))
@@ -404,6 +445,8 @@ def throttle_row(row: ExpectedRow, perf: dict[str, Any] | None) -> ReportRow:
         seen: dict[str, Any] = {"rate": rate, "slowdown": slowdown, "error": err, "benchmarks": ratios}
         reason = f"measured slowdown {slowdown:.2f}x of the {bench} at rate {rate:g}"
     else:
+        if not measured.keys() & perf["target"].keys():
+            return unmeasured
         err, rows = relative_error(measured, perf["target"])
         seen = {"rate": rate, "error": err, "benchmarks": rows}
         reason = f"{bench} medians at the live rate {rate:g} against the target device's"
@@ -470,7 +513,11 @@ def build_report(
         if row.plan == "APPLY" and row.parameter == TLS_TAI and seen is None:  # no echo is no other value
             result, reason = "INFO", f"{reason}; {UNOBSERVED_HELLO}"
         if result == "APPLIED" and row.parameter == "client_hints":
-            reason += "; checked: platform, version, architecture, bitness, model, mobile (the page records no brands)"
+            reason += "; checked: platform, version, architecture, bitness, model, mobile"
+            if doc.obs("platform", "ua_data") is None:
+                reason += " (the page records no brands)"
+            else:
+                reason += ", explicit brand and version settings"
         if result == "MISMATCH" and row.parameter == "gpu.backend" and row.requested == "gpu" and seen in SOFTWARE:
             fallback = "SwiftShader" if seen == "SwiftShader" else "a software renderer"  # "host GPU" asked
             reason = f"no hardware GPU on this host: Chromium fell back to {fallback}"
@@ -607,7 +654,9 @@ def iframe_parity_part(
     Russian Mac's Safari
     identity's iframe UNSUPPORTED while it agrees with its window)."""
     frame, mine = source.get("iframe"), seen.get("iframe") if isinstance(seen, dict) else None
-    device = frame.get("languages") if isinstance(frame, dict) else None
+    if not isinstance(frame, dict):
+        return "", source
+    device = frame.get("languages")
     if not isinstance(device, list) or device in (list(languages), list(languages[:1])):  # none captured, or the same
         return "", source
     shown = mine.get("languages") if isinstance(mine, dict) else None

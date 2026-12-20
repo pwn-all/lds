@@ -240,6 +240,8 @@ def test_a_fixture_sessions_rows_and_classes_hold_behind_an_exit_that_decides_it
     def doc(languages, ua=UA):
         values = {**SAMPLE_1_11, ("browser", "iframe_parity"): {
             "iframe": {"screen_width": 1920, "user_agent": ua, "languages": languages}, "differs": []}}  # fmt: skip
+        # This fixture uses the Linux host UA, while the generic sample records Windows.
+        values["platform", "ua_data"] = {**values["platform", "ua_data"], "platform": "Linux"}
         d = upgrade(host_doc(), values=values)
         next(o for o in d["observations"] if o["name"] == "languages")["value"] = languages
         return DeviceSnapshotDoc.model_validate(d)
@@ -508,3 +510,82 @@ def test_the_timezone_engine_row_compares_the_exits_zone_by_its_offsets():
     assert "tzdata's for Asia/Kolkata" in compared_row(row, india).reason  # ICU's legacy name as tzdata's
     got = compared_row(row, india, "Asia/Kolkata", follow_exit=False)  # the profile's own zone
     assert got.result == "APPLIED" and "follow_exit off" in got.reason and "exit decides" not in got.reason
+
+
+def verdict(parameter, requested, **values):
+    data = host_doc()
+    for key, value in values.items():
+        cat, name = key.split(".", 1)
+        data["observations"] = [o for o in data["observations"] if (o["category"], o["name"]) != (cat, name)]
+        data["observations"].append(dict(category=cat, name=name, value=value,
+                                         status="available" if value is not None else "unavailable"))
+    session = DeviceSnapshotDoc.model_validate(data)
+    return build_report([row(parameter, requested)], session, BrowserEnvironmentConfig(), VERSION, None, None)["rows"][0]
+
+
+def test_inclusive_tolerances_for_touch_and_battery():
+    battery = dict(level=0.5, charging=False, charging_time=False, discharging_time=False)
+    for delta, expected in ((0.01, "APPLIED"), (0.02, "MISMATCH")):
+        assert verdict("browser.tap", {"pressure": 0.5}, **{"browser.tap": {"pressure": 0.5 + delta}})["result"] == expected
+        seen = dict(level=0.51 + delta, charging=False)
+        assert verdict("capabilities.battery", battery, **{"capabilities.battery": seen})["result"] == expected
+
+
+def test_missing_or_malformed_evidence_cannot_confirm_a_setting():
+    assert verdict("browser.do_not_track", False, **{"browser.navigator_extras": {"vendor": ""}})["result"] == "MISMATCH"
+    assert verdict("browser.do_not_track", False, **{"browser.navigator_extras": {"do_not_track": None}})["result"] == "APPLIED"
+    assert verdict("display.device_pixel_ratio", 1, **{"display.device_pixel_ratio": True})["result"] == "MISMATCH"
+    assert verdict("gpu.webgl.limits.MAX_TEXTURE_SIZE", 8192,
+                   **{"gpu.webgl.limits": {"MAX_TEXTURE_SIZE": {}}})["result"] == "MISMATCH"
+
+
+def test_disabled_webgl_has_no_renderer():
+    readings = {"gpu.backend": None, "gpu.webgl.available": False, "gpu.webgl2.available": False}
+    assert verdict("gpu.backend", "disabled", **readings)["result"] == "APPLIED"
+    readings["gpu.webgl2.available"] = True
+    assert verdict("gpu.backend", "disabled", **readings)["result"] == "MISMATCH"
+
+
+def test_client_hints_require_the_raw_platform_and_brand_list_when_recorded():
+    brands = [{"brand": "Browser", "version": "157"}]
+    request = dict(platform="Linux", platform_version="", architecture="x86", bitness="64", model="", mobile=False,
+                   brands=brands, wow64=False)
+    raw = dict(platform="Linux", mobile=False, brands=brands, high_entropy={"wow64": False})
+    values = {"platform.os_family": "linux", "platform.os_version": None, "platform.mobile": False,
+              "platform.architecture": "x86", "platform.bitness": "64", "platform.model": ""}
+    for data in (raw, None, dict(raw, platform="Windows"), dict(raw, brands=[]), dict(raw, high_entropy={"wow64": True})):
+        values["platform.ua_data"] = data
+        result = verdict("client_hints", request, **values)
+        assert result["result"] == ("APPLIED" if data == raw else "MISMATCH")
+
+
+def test_a_failed_draw_cannot_confirm_webgl_even_with_the_right_pixel():
+    from lds.devicelab.report import render_row
+
+    render = {"pixel": [255, 128, 64, 255], "gl_error": 0}
+    assert render_row({"render": render, "error": "lost context"}).result == "MISMATCH"
+    assert render_row({"render": dict(render, error="draw failed")}).result == "MISMATCH"
+
+
+def test_relative_performance_requires_successful_common_measurements():
+    spec = LabProfileCreate(name="target", source_snapshot_id="s", enabled_adapters={"performance": True},
+                            performance_settings={"mode": "relative"})
+    doc = DeviceSnapshotDoc.model_validate(host_doc())
+    for benchmark in doc.benchmarks:
+        benchmark.error = "failed after timing"
+    plan = resolve(spec, {"s": doc}, patched_host())
+    assert next(r for r in plan.rows if r.parameter == "cpu_throttling_rate").plan == "UNSUPPORTED"
+    perf = dict(mode="relative", rate=2, tolerance=0.1, base={}, measured={"a": 2}, target={"b": 2})
+    assert throttle_row(THROTTLE, perf).result == "MISMATCH"
+
+def test_out_of_range_condition_does_not_override_battery_defaults():
+    from lds.devicelab.resolve import battery_view
+
+    assert battery_view({"level": 2, "charging": True}) is None
+    assert battery_view({"level": True, "charging": False}) is None
+
+
+def test_subgroup_bounds_keep_their_order():
+    adapter = {"subgroup_min_size": 32, "subgroup_max_size": 128}
+    for pair, result in (([32, 128], "APPLIED"), ([128, 32], "MISMATCH")):
+        assert verdict("gpu.webgpu.subgroup_sizes", pair, **{"gpu.webgpu.adapter": adapter})["result"] == result

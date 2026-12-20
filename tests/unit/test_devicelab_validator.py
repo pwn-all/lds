@@ -366,3 +366,10 @@ def test_ipados_full_available_screen_can_be_in_the_other_orientation():
     assert (avail["width"], avail["height"]) == (1024, 768)
     obs(doc, "display", "avail_width")["value"] = 1025
     assert "avail_exceeds_screen" in codes(validate_snapshot(doc), "error")
+
+
+def test_bool_for_numeric_observation_reports_type_mismatch():
+    doc = load("windows_chrome_nvidia")
+    obs(doc, "display", "screen_width")["value"] = True
+    rep = validate_snapshot(doc)
+    assert [i.message for i in rep.issues if i.code == "type"] == ["display.screen_width must be a int, got bool"]

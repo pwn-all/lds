@@ -343,12 +343,15 @@ def _structure(doc: DeviceSnapshotDoc, issues: Issues) -> None:
                 parameter=p,
             )
         if not well_typed(o.category, o.name, o.value):
+            matches_kind = (
+                kind in _TYPES and isinstance(o.value, _TYPES[kind]) and isinstance(o.value, bool) == (kind == "bool")
+            )
             issues.add(
                 "error",
                 "structure",
                 "type",
                 f"{p} has invalid fields"
-                if not kind or isinstance(o.value, _TYPES.get(kind, ()))
+                if not kind or matches_kind
                 else f"{p} must be a {kind}, got {type(o.value).__name__}",
                 category=o.category,
                 parameter=p,

@@ -1178,8 +1178,9 @@ class DiagnosticsManager:
         if not analysis["checks"].get("webrtc_off"):
             net["webrtc_srflx"] = srflx_check(raw.get("webrtc") or {}, exits, relay)
         net["tcp_syn"] = tcp_syn_row(p.isolation_effective, params.get("tcp_fingerprint", ""), host_os(), net_kind)
+        exit_ips = {ipaddress.ip_address(e) for e in exits if _family(e)}
         for x in analysis["webrtc"]["exposed_addresses"]:
-            x["exit"] = x["address"] in exits  # the exits themselves are what sites see anyway
+            x["exit"] = bool(_family(x["address"]) and ipaddress.ip_address(x["address"]) in exit_ips)
         analysis["network_mismatches"] = [k for k, v in analysis["network"].items() if v["result"] == "mismatch"]
         noise = analysis["checks"]["noise"]
         values = noise["observed"] if noise["stable_within_page"] else None  # a changing value is no baseline

@@ -229,6 +229,30 @@ def test_ipv6_spelling_does_not_change_the_stun_exit():
     assert srflx_check(ice, {"2001:db8::5"}, None)["result"] == "match"
 
 
+async def test_ipv6_exit_spelling_marks_exposed_address_as_exit(api, container, monkeypatch):
+    from lds.diagnostics import service
+
+    assert (await api.put("/settings/diagnostics", json={"ip6_echo_url": "http://echo6.lab.example/"})).status_code == 200
+    env = {"webrtc_policy": "default_public_interface_only"}
+    pid = (await api.post("/profiles", json={"name": "diag6", "environment": env})).json()["id"]
+    async with container.db.session() as s:
+        (await s.get(Profile, pid)).status = "RUNNING"
+        await s.commit()
+
+    async def fake_call(_sock, method, params=None, timeout=None):
+        if method == "status":
+            return {"emulation": {}, "udp_relay": {"mode": "relay"}}
+        return {"intl": {"timeZone": "UTC"}, "network": {"ip6": ok("2001:0DB8:0:0:0:0:0:5")},
+                "webrtc": {"candidates": [{"type": "srflx", "address": "2001:db8::5", "protocol": "udp"}]}}
+
+    monkeypatch.setattr(service.control, "call", fake_call)
+    a = (await api.post(f"/profiles/{pid}/diagnostics")).json()["analysis"]
+    assert a["network"]["webrtc_srflx"]["result"] == "match"
+    assert a["webrtc"]["exposed_addresses"] == [
+        {"type": "srflx", "address": "2001:db8::5", "private": True, "source": "candidate", "exit": True}
+    ]
+
+
 def test_diagnostics_need_both_http_and_page_values():
     from lds.diagnostics.service import analyze
     from lds.schemas.environment import BrowserEnvironmentConfig

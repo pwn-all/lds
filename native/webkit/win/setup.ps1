@@ -1,8 +1,8 @@
 # The WebKit Windows port's sources for LDS: WebKit at the tag of the WebKitGTK release LDS builds on Linux
 # (native/webkit/VERSION), checked out with LF line endings, then these Windows build fixes (patches/) and the LDS
 # series (../patches). No administrator rights: a portable Git in the user's profile if none is installed.
-#   powershell -ExecutionPolicy Bypass -File setup.ps1 [-Src C:\wk\WebKit] [-Tag webkitgtk-2.54.4]
-param([string]$Src = 'C:\wk\WebKit', [string]$Tag = 'webkitgtk-2.54.4')
+#   powershell -ExecutionPolicy Bypass -File setup.ps1 [-Src C:\wk\WebKit] [-Tag webkitgtk-2.54.5]
+param([string]$Src = 'C:\wk\WebKit', [string]$Tag = 'webkitgtk-2.54.5')
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $git = (Get-Command git -ErrorAction SilentlyContinue).Source

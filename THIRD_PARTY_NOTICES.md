@@ -73,7 +73,7 @@ The patches (also `native/chromium/win/patches` and `mac/patches`) change the Ch
 ## Patches against WebKitGTK (`native/webkit/patches`)
 
 The patches (also `native/webkit/win` and `mac`) change the WebKitGTK release that `native/webkit/VERSION` names
-(2.54.4 on 2026-12-03), the Linux port of WebKit, built from Debian's source package (`native/webkit/README.md`).
+(2.54.5 on 2026-12-20), the Linux port of WebKit, built from Debian's source package (`native/webkit/README.md`).
 Neither its source nor the built library (`libwebkit2gtk-4.1`) is in this repository.
 
 - The changed files are BSD-2-Clause (most: `NavigatorBase.cpp`, `DeprecatedGlobalSettings`, the

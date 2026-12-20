@@ -13,7 +13,7 @@ an engine build that matches its checksums; stock Chromium, Google Chrome and th
 | Virtual cameras, microphone and speakers | yes; also a camera other apps see | yes | yes |
 | Android Emulator profiles | yes (KVM) | not tested yet | not tested yet |
 
-Current versions: Chromium **159.0.8154.112**, WebKit **2.54.4** (`python3 native/stable.py` names the current
+Current versions: Chromium **159.0.8154.112**, WebKit **2.54.5** (`python3 native/stable.py` names the current
 stable releases; the recipes build only those).
 
 ## 1. Build the engines
@@ -25,7 +25,7 @@ free disk and memory first and picks the number of jobs.
 
 ```sh
 native/chromium/build.sh ~/chromium-build /opt/lds-chromium-159.0.8154.112
-sudo native/webkit/build.sh          # fetches Debian's webkit2gtk 2.54.4 source into ~/webkit-build, checks it, builds the prefix
+sudo native/webkit/build.sh          # fetches Debian's webkit2gtk 2.54.5 source into ~/webkit-build, checks it, builds the prefix
 ```
 
 The build prerequisites of each engine are in [native/chromium](../native/chromium/README.md) and

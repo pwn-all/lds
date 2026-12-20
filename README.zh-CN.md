@@ -11,7 +11,7 @@
 <p align="center">
   <a href="LICENSE"><img alt="许可证：MIT" src="https://img.shields.io/badge/licence-MIT-2ea44f"></a>
   <a href="native/chromium/README.md"><img alt="LDS Chromium 159.0.8154.112" src="https://img.shields.io/badge/Chromium-159.0.8154.112-1a73e8"></a>
-  <a href="native/webkit/README.md"><img alt="LDS WebKit 2.54.4" src="https://img.shields.io/badge/WebKit-2.54.4-7b3fe4"></a>
+  <a href="native/webkit/README.md"><img alt="LDS WebKit 2.54.5" src="https://img.shields.io/badge/WebKit-2.54.5-7b3fe4"></a>
   <a href="#快速开始"><img alt="Linux、Windows 11+、Apple Silicon 上的 macOS" src="https://img.shields.io/badge/runs%20on-Linux%20%C2%B7%20Windows%2011%2B%20%C2%B7%20macOS%20arm64-555"></a>
   <img alt="无云端、无账号、无遥测" src="https://img.shields.io/badge/cloud-none-0a7f5a">
 </p>
@@ -29,7 +29,7 @@
 
 **Local Device Studio（LDS）** 是一个本地浏览器配置文件工作室。用真实手机、平板或电脑自带的浏览器采集一次，LDS
 就会构建出一个读起来就像那台设备的配置文件：Chrome 身份使用 **LDS Chromium 159.0.8154.112**，Safari 和 iPhone
-身份使用 **LDS WebKit 2.54.4**。所有值都在引擎内部原生设置，不注入任何 JavaScript。每个配置文件都有自己的网络，
+身份使用 **LDS WebKit 2.54.5**。所有值都在引擎内部原生设置，不注入任何 JavaScript。每个配置文件都有自己的网络，
 报告逐行说明哪些已应用、哪些无法应用。一切都在你的机器上运行：无需厂商账号，无云端，无遥测。
 
 ## 功能
@@ -185,7 +185,7 @@ LDS 没有安装程序或签名应用：你需要用本仓库中的构建脚本�
 ```sh
 git clone https://github.com/pwn-all/lds lds && cd lds
 native/chromium/build.sh ~/chromium-build /opt/lds-chromium-159.0.8154.112      # 8 核约 4 小时
-sudo native/webkit/build.sh        # Safari 和 iPhone 身份：下载 Debian 的 webkit2gtk 2.54.4，约 10 CPU 小时
+sudo native/webkit/build.sh        # Safari 和 iPhone 身份：下载 Debian 的 webkit2gtk 2.54.5，约 10 CPU 小时
 sudo apt install python3-venv ffmpeg fontconfig xvfb wireguard-tools openvpn nftables iproute2
 (cd frontend && npm ci && npm run build)
 python3 -m venv ~/.local/share/lds-venv && ~/.local/share/lds-venv/bin/pip install '.[tls]'

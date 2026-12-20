@@ -11,7 +11,7 @@
 <p align="center">
   <a href="LICENSE"><img alt="Лицензия: MIT" src="https://img.shields.io/badge/licence-MIT-2ea44f"></a>
   <a href="native/chromium/README.md"><img alt="LDS Chromium 159.0.8154.112" src="https://img.shields.io/badge/Chromium-159.0.8154.112-1a73e8"></a>
-  <a href="native/webkit/README.md"><img alt="LDS WebKit 2.54.4" src="https://img.shields.io/badge/WebKit-2.54.4-7b3fe4"></a>
+  <a href="native/webkit/README.md"><img alt="LDS WebKit 2.54.5" src="https://img.shields.io/badge/WebKit-2.54.5-7b3fe4"></a>
   <a href="#быстрый-старт"><img alt="Linux, Windows 11+, macOS на Apple Silicon" src="https://img.shields.io/badge/runs%20on-Linux%20%C2%B7%20Windows%2011%2B%20%C2%B7%20macOS%20arm64-555"></a>
   <img alt="Без облака, аккаунта и телеметрии" src="https://img.shields.io/badge/cloud-none-0a7f5a">
 </p>
@@ -29,7 +29,7 @@
 
 **Local Device Studio (LDS)** — локальная студия браузерных профилей. Один раз снимите настоящий телефон, планшет или
 компьютер его же браузером, и LDS соберёт профиль, который читается как это устройство: **LDS Chromium
-159.0.8154.112** для личностей Chrome и **LDS WebKit 2.54.4** для Safari и iPhone. Значения задаются нативно внутри
+159.0.8154.112** для личностей Chrome и **LDS WebKit 2.54.5** для Safari и iPhone. Значения задаются нативно внутри
 движков, без внедрённого JavaScript. У каждого профиля своя сеть, а отчёт построчно говорит, что применено и что
 применить нельзя. Всё работает на вашей машине: без аккаунта у вендора, без облака, без телеметрии.
 
@@ -189,7 +189,7 @@ LDS WebKit, с live view и управлением агентом. Оба дви
 ```sh
 git clone https://github.com/pwn-all/lds lds && cd lds
 native/chromium/build.sh ~/chromium-build /opt/lds-chromium-159.0.8154.112      # ~4 ч на 8 ядрах
-sudo native/webkit/build.sh        # личности Safari и iPhone: скачивает webkit2gtk 2.54.4 Debian, ~10 ч CPU
+sudo native/webkit/build.sh        # личности Safari и iPhone: скачивает webkit2gtk 2.54.5 Debian, ~10 ч CPU
 sudo apt install python3-venv ffmpeg fontconfig xvfb wireguard-tools openvpn nftables iproute2
 (cd frontend && npm ci && npm run build)
 python3 -m venv ~/.local/share/lds-venv && ~/.local/share/lds-venv/bin/pip install '.[tls]'

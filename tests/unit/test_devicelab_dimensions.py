@@ -300,7 +300,7 @@ def test_the_host_gpu_renders_another_platforms_webgl_only_when_chosen():
 def test_validation_refuses_and_stored_os_reads_raw_documents():
     rep = validate_profile(profile(sources={"audio": "s2"}), {"s1": doc(WIN), "s2": doc(ANDROID)}, host())
     assert rep.status == "INVALID" and "foreign_platform" in {i.code for i in rep.issues}
-    assert rep.validator_version == "3"  # a lab profile's: LabProfiles.revalidate_stale redoes older ones at start
+    assert rep.validator_version == "4"  # a lab profile's: LabProfiles.revalidate_stale redoes older ones at start
     raw = json.loads((FIXTURES / "macos_safari_m1.json").read_text())
     assert stored_os(raw) == "macos" and stored_os({}) is None and stored_os(None) is None
 
@@ -331,3 +331,48 @@ def test_explicit_classes_reach_the_consistency_report(cls):
     assert "audio_arch" not in st and st["raster_arch"] != "NATIVE"
     st = _param_status(env.model_copy(update={"host_classes": ["raster", "nan"]}), ctx)
     assert st["raster_arch"] == "NATIVE" and st["default_nan"] == "NATIVE" and "raster_vendor" not in st
+
+
+def test_custom_phone_display_drives_available_area_outer_orientation_and_units():
+    screen = {"width": 900, "height": 600}
+    view = {"width": 900, "height": 500}
+    config = profile(display={"source": "custom", "screen": screen, "viewport": view})
+    r = resolve(config, {"s1": doc(ANDROID)}, host(features=[*STOCK, "screen_avail", "browser_controls"]))
+    plan = rows(r)
+    for name in ("display.avail", "display.outer"):
+        assert plan[name].requested == {"x": 0, "y": 0, **screen}
+    assert plan["display.orientation"].requested == "landscape-primary"
+    assert plan["display.viewport_units"].requested == {"svh": 500, "lvh": 556, "dvh": 500}
+    assert r.env.screen_avail.width == r.env.screen.width == 900
+
+
+def test_custom_desktop_uses_its_taskbar_and_viewport():
+    config = profile(display={"source": "custom", "screen": {"width": 900, "height": 600},
+                              "viewport": {"width": 800, "height": 450}})
+    r = resolve(config, {"s1": doc(WIN)}, host(features=[*STOCK, "screen_avail", "window"]))
+    assert rows(r)["display.avail"].requested == {"x": 0, "y": 0, "width": 900, "height": 552}
+    assert rows(r)["display.outer"].requested == emulation.desktop_window(r.env).model_dump()
+    assert r.env.window.width <= 900 and r.env.window.height <= 600
+
+
+def test_an_unrepresentable_work_area_is_not_used_to_frame_the_window():
+    for width in (0, 20000):
+        r = resolve(profile(), {"s1": doc(WIN, {("display", "avail_width"): width})}, host())
+        assert rows(r)["display.avail"].plan == "UNSUPPORTED"
+        assert r.env.screen_avail is None
+
+
+def test_webkit_session_uses_the_profiles_viewport_and_resized_screen():
+    from tests.unit.test_devicelab_engines import host as webkit_host
+
+    source = doc(MAC)
+    config = profile(display={"source": "custom", "screen": {"width": 1000, "height": 800},
+                              "viewport": {"width": 900, "height": 650}})
+    r = resolve(config, {"s1": source}, webkit_host())
+    env = r.env.model_dump(mode="json", exclude_none=True)
+    device = engines.session_device(engines.selected_docs({"s1": source}, r.sources), env)
+    assert device["window"]["inner"] == rows(r)["display.viewport"].requested == {"width": 900, "height": 650}
+    assert device["window"]["outer"] == rows(r)["display.outer"].requested
+    assert 900 <= device["window"]["outer"]["width"] <= 1000
+    assert device["avail"] == rows(r)["display.avail"].requested
+    assert device["avail"]["width"] == 1000 and device["avail"]["height"] <= 800

@@ -1334,7 +1334,9 @@ def _insets(x: Any) -> list[int] | None:
     return x if ok else None
 
 
-def device_plan(docs: dict[str, DeviceSnapshotDoc]) -> list[tuple[Adapter, str, Any, Any, str, accuracy.Accuracy, str]]:
+def device_plan(
+    docs: dict[str, DeviceSnapshotDoc], env: dict[str, Any] | None = None
+) -> list[tuple[Adapter, str, Any, Any, str, accuracy.Accuracy, str]]:
     """The WebKit session's device rows (DEVICE_ROWS): (adapter, parameter, the snapshot's value or None, what the page
     is to show, key, accuracy, reason). A value the snapshot lacks (captured before collector 1.3.0) is its platform
     Safari's, from WebKit's own build conditions for iOS and macOS (accuracy class; recapture to compare): Touch Events
@@ -1358,6 +1360,11 @@ def device_plan(docs: dict[str, DeviceSnapshotDoc]) -> list[tuple[Adapter, str, 
 
     captured = "as captured on the device"
     sw, sh = _int(v("display", "screen_width")), _int(v("display", "screen_height"))
+    screen, view = (env or {}).get("screen") or {}, (env or {}).get("viewport") or {}
+    iw, ih = _int(v("display", "inner_width")), _int(v("display", "inner_height"))
+    resized = screen and (screen["width"], screen["height"]) != (sw, sh)
+    new_view = view and (view["width"], view["height"]) != (iw, ih)
+    custom = "sized for the profile's screen and viewport"
     aw, ah = _int(v("display", "avail_width")), _int(v("display", "avail_height"))
     if aw and ah and sw and sh:
         left, top = _int(v("display", "avail_left")), _int(v("display", "avail_top"))
@@ -1373,10 +1380,24 @@ def device_plan(docs: dict[str, DeviceSnapshotDoc]) -> list[tuple[Adapter, str, 
             if derived
             else captured
         )
+        if resized:
+            want["width"] = max(1, screen["width"] - max(0, sw - aw))
+            want["height"] = max(1, screen["height"] - max(0, sh - ah))
+            why, derived = custom, True
         add("display.avail", source, want, "plausible" if derived else "bit_exact", why)
     ow, oh = _int(v("display", "outer_width")), _int(v("display", "outer_height"))
     if ow and oh:
-        add("display.outer", {"width": ow, "height": oh}, {"width": ow, "height": oh}, "bit_exact", captured)
+        outer = {"width": ow, "height": oh}
+        if resized or new_view:
+            # Keep the captured frame around the new viewport, bounded by the new screen.
+            fitted = {}
+            for axis, old in (("width", iw), ("height", ih)):
+                inside = view.get(axis) or old or outer[axis]
+                outside = inside + max(0, outer[axis] - (old or outer[axis]))
+                fitted[axis] = max(inside, min(outside, screen.get(axis, outside)))
+            add("display.outer", outer, fitted, "plausible", custom)
+        else:
+            add("display.outer", outer, outer, "bit_exact", captured)
     for name, values in (("color_gamut", ("srgb", "p3")), ("dynamic_range", ("standard", "high"))):
         if (got := v("display", name)) in values:
             add(f"display.{name}", got, got, "bit_exact", captured)
@@ -1384,8 +1405,14 @@ def device_plan(docs: dict[str, DeviceSnapshotDoc]) -> list[tuple[Adapter, str, 
         angle = _int(v("display", "orientation_angle"))
         natural = 0 if angle is None else angle  # the type's own angle on its device: 0 for its primary orientation
         why = captured if angle is not None else "angle not captured (collector 1.3.0): 0, the type's primary angle"
-        add("display.orientation", {"type": kind, "angle": angle}, {"type": kind, "angle": natural},
-            "bit_exact", why)  # fmt: skip
+        direction = kind
+        if resized:
+            tall = screen["height"] > screen["width"]
+            if tall != kind.startswith("portrait"):
+                direction = "portrait-primary" if tall else "landscape-primary"
+                natural, why = (90 if ios and not tall else 0), custom
+        add("display.orientation", {"type": kind, "angle": angle}, {"type": direction, "angle": natural},
+            "bit_exact" if direction == kind else "plausible", why)  # fmt: skip
     safe = v("display", "safe_area")
     if isinstance(safe, dict) and _insets(safe.get("auto")) and _insets(safe.get("cover")):
         add("display.safe_area", safe, {"auto": safe["auto"], "cover": safe["cover"]}, "bit_exact", captured)
@@ -1493,7 +1520,7 @@ def device_plan(docs: dict[str, DeviceSnapshotDoc]) -> list[tuple[Adapter, str, 
 def session_device(docs: dict[str, DeviceSnapshotDoc], env: dict[str, Any]) -> dict[str, Any]:
     """webkit_device with Safari's Accept-Language for the languages the session applies (its exit's, or the
     capture's), so the header and navigator.languages agree, and its voices' first (default) the session's."""
-    out = webkit_device(docs)
+    out = webkit_device(docs, env)
     langs = env.get("languages")
     if out.get("accept_language") and isinstance(langs, list) and langs and all(isinstance(x, str) for x in langs):
         out["accept_language"] = safari_accept_language(langs)
@@ -1521,14 +1548,16 @@ def session_device(docs: dict[str, DeviceSnapshotDoc], env: dict[str, Any]) -> d
 HOST_CLASS_KEYS = {"audio": "audio_dsp", "nan": "nan", "libm": "math_library"}
 
 
-def webkit_device(docs: dict[str, DeviceSnapshotDoc]) -> dict[str, Any]:
+def webkit_device(docs: dict[str, DeviceSnapshotDoc], env: dict[str, Any] | None = None) -> dict[str, Any]:
     """webkit.run's `device` for the device's snapshot (lds.runtime.webkit.device_env, device_switches): its window
     (inner and outer size), available screen, color gamut, dynamic range, orientation, safe area, a phone's viewport and
     Safari's event surface (device_plan's values)."""
     doc = _source(docs)
-    want = {p: requested for _a, p, _s, requested, _k, _acc, _why in device_plan(docs)}
+    want = {p: requested for _a, p, _s, requested, _k, _acc, _why in device_plan(docs, env)}
     out: dict[str, Any] = {}
     iw, ih = (_int(doc.value("display", f"inner_{d}")) if doc else None for d in ("width", "height"))
+    if view := (env or {}).get("viewport"):
+        iw, ih = view["width"], view["height"]
     if iw and ih:
         outer = want.get("display.outer") or {"width": iw, "height": ih}
         out["window"] = {"inner": {"width": iw, "height": ih}, "outer": outer}

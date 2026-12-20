@@ -2754,7 +2754,7 @@ class _Builder:
             "lowers it (a host display that draws slower keeps its own rate)",
         )
         if not self.webkit_session:
-            self._screen_window(screen)
+            self._screen_window(self.env.get("screen"))
         if not self.webkit_session:
             self._display_color()
         for name in (
@@ -2820,6 +2820,9 @@ class _Builder:
             return all(isinstance(x, int) and not isinstance(x, bool) for x in xs)
 
         env = self.presented()
+        resized = screen is not None and (screen["width"], screen["height"]) != (v("screen_width"), v("screen_height"))
+        inner = self.env.get("viewport")
+        new_view = inner is not None and (inner["width"], inner["height"]) != (v("inner_width"), v("inner_height"))
         aw, ah, ax, ay = v("avail_width"), v("avail_height"), v("avail_left"), v("avail_top")
         area = None
         if ints(aw, ah):
@@ -2834,11 +2837,16 @@ class _Builder:
                 else ("availLeft/availTop " + NOT_CAPTURED_SC3 + ": taken as 0,0")
             )
             source = {"x": ax, "y": ay, "width": aw, "height": ah}
+            if resized and screen:
+                area = (emulation.screen_avail(env) or ScreenArea(x=0, y=0, **screen)).model_dump()
+                why, known = "the work area of the profile's screen", True
             if self._x11_outside(area):
                 self.row("display", "display.avail", source, plan="UNSUPPORTED", reason=X11_ORIGIN % "available area",
                          alternative=X11_ORIGIN_ELSEWHERE)  # fmt: skip
                 area = None
-            elif self.setenv("display", "display.avail", "screen_avail", source, area, reason=why) and not known:
+            elif not self.setenv("display", "display.avail", "screen_avail", source, area, reason=why):
+                area = None
+            elif not known:
                 self._keyed("screen_avail_size")
         elif (cls := emulation.screen_avail(env)) is not None:
             why = f"{NOT_CAPTURED_SC3}: the class's ({'Chrome on Android' if env.mobile else 'Windows taskbar'})"
@@ -2852,6 +2860,12 @@ class _Builder:
             want = {"x": 0, "y": 0, **screen}
             why = PHONE_WINDOW + ("" if outer in (want, {**want, "x": None, "y": None}) else "; the device differs")
             self.row("display", "display.outer", outer, want, key="mobile_window", reason=why)
+        elif (resized or new_view) and inner:
+            frame = emulation.desktop_window(env.model_copy(update={"screen_avail": avail_area}))
+            window = frame.model_dump() if frame else {"x": 0, "y": 0, **inner}
+            self.setenv(
+                "display", "display.outer", "window", outer, window, reason="the profile's viewport in its OS frame"
+            )
         elif (
             ints(ow, oh)
             and (ow, oh) == (v("inner_width"), v("inner_height"))
@@ -2905,12 +2919,13 @@ class _Builder:
                 self.row("display", f"display.{name}", None, plan="NOT_REQUESTED", reason=why)
         if not env.mobile:
             return
-        units, inner = v("viewport_units"), self.env.get("viewport")
-        if isinstance(units, dict) and all(isinstance(units.get(u), int | float) for u in ("svh", "lvh")):
+        units = v("viewport_units")
+        if isinstance(units, dict) and all(_number(units.get(u)) for u in ("svh", "lvh")):
             top = round(units["lvh"] - units["svh"])
             if top > 0:
                 self.env["browser_controls"] = top
-            want_u = {"svh": units["svh"], "lvh": units["svh"] + max(top, 0), "dvh": units["svh"]}
+            small = inner["height"] if new_view and inner else units["svh"]
+            want_u = {"svh": small, "lvh": small + max(top, 0), "dvh": small}
             self.row("display", "display.viewport_units", units, want_u, key="browser_controls",
                      reason=CONTROLS_CAPTURED.format(top=top))  # fmt: skip
         elif (top := emulation.browser_controls(env)) and inner:
@@ -2923,7 +2938,7 @@ class _Builder:
         features, dpr = v("media_features"), self.env.get("device_scale_factor")
         vv = features.get("visual_viewport") if isinstance(features, dict) else None
         if isinstance(vv, dict) and vv.get("scale") == 1 and inner and dpr:
-            px = {k: round(vv[k] * dpr) for k in ("width", "height") if isinstance(vv.get(k), int | float)}
+            px = {k: round(vv[k] * dpr) for k in ("width", "height") if _number(vv.get(k))}
             if len(px) == 2 and all(int(px[k] / dpr) == inner[k] for k in px):
                 self.env["viewport_pixels"] = px
         if osk := emulation.virtual_keyboard(env):
@@ -5354,7 +5369,7 @@ class _Builder:
                 row.accuracy = "class"
         # the device's screen, window and Safari event surface (engines.device_plan) instead of display's INFO rows;
         # the WebKit engine's surface, applied whatever the adapters (as webkit_surface's), so listed whatever they are
-        device = engines.device_plan(self.docs)
+        device = engines.device_plan(self.docs, self.env)
         told = {f"display.{n}" for n in ("avail_width", "avail_height", "outer_width", "outer_height", "color_gamut",
                                          "dynamic_range", "orientation")}  # fmt: skip
         told |= {parameter for _a, parameter, *_ in device}  # e.g. the codec rows: applied, no longer only compared

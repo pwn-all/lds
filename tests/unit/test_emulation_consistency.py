@@ -590,7 +590,9 @@ def test_privacy_options_labels():
     off = validate(env(), patched)
     assert {off.params[k] for k in ("webrtc_policy", "battery", "strip_tracking_params")} == {"NATIVE"}
     assert {validate(env(), ctx(build_version="141.0.7390.37")).params[k] for k in ("battery", "strip_tracking_params")} == {"NATIVE"}
-    newer = validate(e, ctx(build_version="159.0.7500.0"))  # GlobalPrivacyControlForce is checked with 157 and 158 only
+    current = validate(e, ctx(build_version="159.0.8154.112"))
+    assert current.params["global_privacy_control"] == "NATIVE" and "gpc_unsupported" not in codes(current)
+    newer = validate(e, ctx(build_version="160.0.0.0"))
     assert newer.params["global_privacy_control"] == "UNSUPPORTED" and codes(newer)["gpc_unsupported"] == "warning"
     # WebRTC off is never "forced" to another policy in proxy mode
     proxied = validate(e, ctx(network_kind="socks5", network_udp=True, build_patch={"features": ["udp_relay"]}))

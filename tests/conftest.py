@@ -41,7 +41,7 @@ def schema_env(**env: object) -> dict[str, object]:
 
 # The build the LDS Chromium tests use: the one the lane names (LDS_NATIVE_CHROME, else LDS_CHROMIUM), else the
 # deployed build (DEVELOPMENT.md)
-DEPLOYED_CHROME = "/opt/lds-chromium-158.0.8127.107/chrome"
+DEPLOYED_CHROME = "/opt/lds-chromium-159.0.8154.112/chrome"
 NATIVE_CHROME = os.environ.get("LDS_NATIVE_CHROME") or os.environ.get("LDS_CHROMIUM") or DEPLOYED_CHROME
 
 

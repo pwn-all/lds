@@ -1297,7 +1297,7 @@ def chromium_flags(env: BrowserEnvironmentConfig, features: Iterable[str] = ()) 
     # Chromium reads only the last --enable-features / --disable-features: one feature here, more by disable_features
     if env.webgpu == "disabled":  # GPU process refuses WebGPU: requestAdapter() resolves null, navigator.gpu stays
         flags.append("--disable-features=WebGPUService")
-    enable = ["GlobalPrivacyControlForce"] if sends_gpc(env) else []  # Sec-GPC and navigator's (157, 158)
+    enable = ["GlobalPrivacyControlForce"] if sends_gpc(env) else []  # Sec-GPC and navigator's
     if env.reduce_accept_language:  # stock: navigator.languages its first language only (navigator_language.cc)
         enable.append("ReduceAcceptLanguage")
     if webgpu_software(env, features) and "webgpu_canvas_gl" not in features:

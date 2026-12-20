@@ -49,7 +49,7 @@ from lds.core.config import Settings
 from lds.core.container import Container
 from lds.devicelab import DeviceLab
 
-CHROME = os.environ.get("LDS_CHROMIUM", "/opt/lds-chromium-158.0.8127.107/chrome")
+CHROME = os.environ.get("LDS_CHROMIUM", "/opt/lds-chromium-159.0.8154.112/chrome")
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "devicelab"
 VIEWPORT = {"width": 1440, "height": 900}
 PHONE = {"width": 390, "height": 844}

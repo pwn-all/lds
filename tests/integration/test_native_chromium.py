@@ -2,7 +2,7 @@
 workers and HTTP headers, with no DevTools emulation command sent for them.
 
 Needs a build installed by native/chromium/build.sh; set LDS_NATIVE_CHROME to its `chrome` (default
-/opt/lds-chromium-158.0.8127.107/chrome). Runs as a regular user (sandbox).
+/opt/lds-chromium-159.0.8154.112/chrome). Runs as a regular user (sandbox).
 """
 
 import os

@@ -347,7 +347,7 @@ def test_a_phones_view_is_its_screens_pixels():
     assert (r.env.viewport_pixels.width, r.env.viewport_pixels.height) == (1080, 1915)
     assert switches(r.env)["lds-viewport-px"] == "1080x1915" and switches(r.env)["lds-viewport"] == "411x729"
     assert "lds-viewport-px" not in switches(r.env, ALL - {"viewport_pixels"})  # a build without 0130
-    ok = validate(r.env, Context(runtime="chromium", isolation="process", build_version="158.0.8127.107",
+    ok = validate(r.env, Context(runtime="chromium", isolation="process", build_version="159.0.8154.112",
                                  build_patch={"features": sorted(ALL - {"viewport_pixels"})}))  # fmt: skip
     assert ok.params["viewport_pixels"] == UNSUPPORTED
     # a zoomed page's visual viewport is not the view: whole DIPs stay

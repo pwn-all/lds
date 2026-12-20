@@ -160,6 +160,7 @@ def test_client_hints_brands_are_those_chromium_browsers_send():
 
 
 def test_the_grease_brand_follows_the_major_like_chromium():
+    assert grease_brand(159) == ("Not/A)Brand", "8")
     assert grease_brand(131) == ("Not_A Brand", "24") and grease_brand(157) == ("Not-A.Brand", "99")
     ch = {"platform": "Windows", "platform_version": "15.0.0"}
     old = {"brands": [{"brand": "Chromium", "version": "{major}"}, {"brand": "Not_A Brand", "version": "24"}],
@@ -183,11 +184,11 @@ def test_the_webview_template_leaves_its_brand_list_to_the_build():
     from lds.schemas.environment import resolve_for_build
 
     doc = yaml.safe_load((Path(__file__).parents[2] / "config/templates/android-webview-phone.yaml").read_text())
-    e = resolve_for_build(env(**doc["environment"]), "158.0.8127.36")
+    e = resolve_for_build(env(**doc["environment"]), "159.0.8154.112")
     ch = e.client_hints
     assert (ch.brand, ch.brands, ch.full_version_list) == ("Android WebView", None, None)
-    assert "Chrome/158.0.0.0" in e.user_agent
-    assert not {"ch_grease_wrong_for_major", "ch_brand_unknown", "ch_brand_no_chromium"} & set(issues(e))
+    assert "Chrome/159.0.0.0" in e.user_agent
+    assert not {"ch_grease_wrong_for_major", "ch_brand_unknown", "ch_brand_no_chromium"} & set(issues(e, "159.0.8154.112"))
 
 
 def test_brand_lists_left_out_are_the_builds_own_and_need_ch_build_grease():

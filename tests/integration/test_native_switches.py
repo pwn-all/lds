@@ -323,8 +323,7 @@ async def test_a_full_version_of_the_builds_major_is_the_lists_full_version(port
     lists keep any fullVersion as before."""
     needs("ch_full_version")
     stock = await evaluate(port, CH)
-    major = next(b["version"] for b in stock["brands"] if b["brand"] == "Chromium")
-    full = f"{major}.0.8127.42"
+    full = stock["uaFullVersion"].rsplit(".", 1)[0] + ".999"
     res = await evaluate(port, CH, "--lds-ua-metadata=" + b64({"brand": "Google Chrome", "fullVersion": full}))
     versions = {b["brand"]: b["version"] for b in res["fullVersionList"]}
     assert versions["Google Chrome"] == versions["Chromium"] == res["uaFullVersion"] == full, res

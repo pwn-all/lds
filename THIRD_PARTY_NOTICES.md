@@ -14,7 +14,7 @@ copyright lines, vendored files and copied lists.
 ## Patches against Chromium (`native/chromium/patches`)
 
 The patches (also `native/chromium/win/patches` and `mac/patches`) change the Chromium release that
-`native/chromium/VERSION` names (158.0.8127.107 on 2026-12-02). Chromium's source is not in this repository:
+`native/chromium/VERSION` names (159.0.8154.112 on 2026-12-20). Chromium's source is not in this repository:
 `native/chromium/build.sh` downloads the official tarball (`VERSION` names it and its SHA-256).
 
 - The patch files contain context and changed lines of Chromium files. Most of them are "Copyright The Chromium

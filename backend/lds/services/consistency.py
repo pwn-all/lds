@@ -350,8 +350,10 @@ def _param_status(env: BrowserEnvironmentConfig, ctx: Context) -> dict[str, str]
         "battery": st("battery_fixed", UNSUPPORTED) if env.battery == "fixed" else NATIVE,
         "netinfo": NATIVE,  # --force-effective-connection-type
         "strip_tracking_params": st("strip_tracking_params", UNSUPPORTED) if env.strip_tracking_params else NATIVE,
-        # GlobalPrivacyControlForce, checked with Chromium 157 and 158 (Chromium plans to remove it once GPC ships)
-        "global_privacy_control": NATIVE if (ctx.build_version or "").split(".")[0] in ("157", "158") else UNSUPPORTED,
+        # GlobalPrivacyControlForce, present in Chromium 157 through 159 (Chromium plans to remove it once GPC ships)
+        "global_privacy_control": NATIVE
+        if (ctx.build_version or "").split(".")[0] in ("157", "158", "159")
+        else UNSUPPORTED,
         "do_not_track": NATIVE,  # pref enable_do_not_track
         "reduce_accept_language": NATIVE,  # Chromium feature ReduceAcceptLanguage
         "pdf_viewer": NATIVE,  # Chrome's pref plugins.always_open_pdf_externally

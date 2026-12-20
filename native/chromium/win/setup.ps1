@@ -2,7 +2,7 @@
 # release tag of the current Stable, as Chromium's Windows instructions check it out. The Linux recipe builds the
 # official tarball, which carries only Linux's dependencies (no Windows clang, DXC, ...); gclient pins each of DEPS'
 # dependencies by its git commit, CIPD instance or GCS SHA-256, and runs DEPS' hooks (clang, Rust, node, gn).
-#   setup.ps1 [-Root C:\cr] [-Version 158.0.8127.107]   (the tree: ROOT\src, about 60 GB)
+#   setup.ps1 [-Root C:\cr] [-Version 159.0.8154.112]   (the tree: ROOT\src, about 60 GB)
 # Needs Visual Studio 2026 (Build Tools) with "Desktop development with C++" and ATL, Git and Python 3 on PATH; the
 # Windows SDK the tree names and its Debugging Tools are installed here when missing.
 param([string]$Root = "C:\cr", [string]$Version = "")

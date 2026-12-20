@@ -10,7 +10,7 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="Лицензия: MIT" src="https://img.shields.io/badge/licence-MIT-2ea44f"></a>
-  <a href="native/chromium/README.md"><img alt="LDS Chromium 158.0.8127.107" src="https://img.shields.io/badge/Chromium-158.0.8127.107-1a73e8"></a>
+  <a href="native/chromium/README.md"><img alt="LDS Chromium 159.0.8154.112" src="https://img.shields.io/badge/Chromium-159.0.8154.112-1a73e8"></a>
   <a href="native/webkit/README.md"><img alt="LDS WebKit 2.54.4" src="https://img.shields.io/badge/WebKit-2.54.4-7b3fe4"></a>
   <a href="#быстрый-старт"><img alt="Linux, Windows 11+, macOS на Apple Silicon" src="https://img.shields.io/badge/runs%20on-Linux%20%C2%B7%20Windows%2011%2B%20%C2%B7%20macOS%20arm64-555"></a>
   <img alt="Без облака, аккаунта и телеметрии" src="https://img.shields.io/badge/cloud-none-0a7f5a">
@@ -29,7 +29,7 @@
 
 **Local Device Studio (LDS)** — локальная студия браузерных профилей. Один раз снимите настоящий телефон, планшет или
 компьютер его же браузером, и LDS соберёт профиль, который читается как это устройство: **LDS Chromium
-158.0.8127.107** для личностей Chrome и **LDS WebKit 2.54.4** для Safari и iPhone. Значения задаются нативно внутри
+159.0.8154.112** для личностей Chrome и **LDS WebKit 2.54.4** для Safari и iPhone. Значения задаются нативно внутри
 движков, без внедрённого JavaScript. У каждого профиля своя сеть, а отчёт построчно говорит, что применено и что
 применить нельзя. Всё работает на вашей машине: без аккаунта у вендора, без облака, без телеметрии.
 
@@ -122,7 +122,7 @@ flowchart LR
   B --> C["Профиль"]
   N["🌐 Сеть профиля<br/>прокси · SSH · WireGuard · OpenVPN"] --> D
   N --> E
-  C --> D["LDS Chromium 158"]
+  C --> D["LDS Chromium 159"]
   C --> E["LDS WebKit 2.54"]
   D --> R["📋 Отчёт<br/>запрошено · наблюдается · применено"]
   E --> R
@@ -188,7 +188,7 @@ LDS WebKit, с live view и управлением агентом. Оба дви
 
 ```sh
 git clone https://github.com/pwn-all/lds lds && cd lds
-native/chromium/build.sh ~/chromium-build /opt/lds-chromium-158.0.8127.107      # ~4 ч на 8 ядрах
+native/chromium/build.sh ~/chromium-build /opt/lds-chromium-159.0.8154.112      # ~4 ч на 8 ядрах
 sudo native/webkit/build.sh        # личности Safari и iPhone: скачивает webkit2gtk 2.54.4 Debian, ~10 ч CPU
 sudo apt install python3-venv ffmpeg fontconfig xvfb wireguard-tools openvpn nftables iproute2
 (cd frontend && npm ci && npm run build)
@@ -224,7 +224,7 @@ Visual Studio 2026 (Build Tools) с «Desktop development with C++» и ATL, Git
 ```bat
 git clone https://github.com/pwn-all/lds lds && cd lds
 powershell -File native\chromium\win\setup.ps1 -Root C:\cr
-native\chromium\win\build.cmd C:\cr 16 %ProgramData%\LDS\lds-chromium-158.0.8127.107
+native\chromium\win\build.cmd C:\cr 16 %ProgramData%\LDS\lds-chromium-159.0.8154.112
 rem LDS WebKit: сначала вспомогательные сборки, см. native\webkit\README.md
 powershell -File native\webkit\win\setup.ps1 -Src C:\wk\WebKit
 native\webkit\win\build.cmd C:\wk\WebKit 16
@@ -247,7 +247,7 @@ Xcode (не только Command Line Tools), Python 3.12+ и Node.js. Mac на 
 
 ```sh
 git clone https://github.com/pwn-all/lds lds && cd lds
-native/chromium/mac/build.sh ~/cr 6 ~/Library/Application\ Support/LDS/lds-chromium-158.0.8127.107
+native/chromium/mac/build.sh ~/cr 6 ~/Library/Application\ Support/LDS/lds-chromium-159.0.8154.112
 (cd frontend && npm ci && npm run build)
 python3 -m venv ~/.local/share/lds-venv && ~/.local/share/lds-venv/bin/pip install '.[tls]'
 ~/.local/share/lds-venv/bin/lds serve

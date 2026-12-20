@@ -1,6 +1,6 @@
 # Building LDS Chromium
 
-LDS runs Chrome identities only on its own Chromium build: **Chromium 158.0.8127.107** (the current Stable; `VERSION`
+LDS runs Chrome identities only on its own Chromium build: **Chromium 159.0.8154.112** (the current Stable; `VERSION`
 pins the source and its checksum) with the changes in this directory. Build it once per machine and per Chromium
 release; LDS finds the result by itself and checks it against its manifest before every start.
 
@@ -14,7 +14,7 @@ Ubuntu 26.04 or Debian, about 25 GB of disk, 4 hours on 8 cores. Fedora and Silv
 
 ```sh
 sudo apt install build-essential git python3 curl xz-utils ninja-build
-native/chromium/build.sh ~/chromium-build /opt/lds-chromium-158.0.8127.107
+native/chromium/build.sh ~/chromium-build /opt/lds-chromium-159.0.8154.112
 ```
 
 The first argument is the work directory (sources and build tree), the second where the build is installed. Running the
@@ -33,7 +33,7 @@ Visual Studio 2026 or its Build Tools with "Desktop development with C++" and AT
 
 ```bat
 powershell -ExecutionPolicy Bypass -File native\chromium\win\setup.ps1 -Root C:\cr
-native\chromium\win\build.cmd C:\cr 16 %ProgramData%\LDS\lds-chromium-158.0.8127.107
+native\chromium\win\build.cmd C:\cr 16 %ProgramData%\LDS\lds-chromium-159.0.8154.112
 ```
 
 `setup.ps1` checks out the release and the Windows SDK it needs; `build.cmd` builds, runs the build's tests and
@@ -48,13 +48,13 @@ mkdir -p ~/cr && cd ~/cr
 git clone https://chromium.googlesource.com/chromium/tools/depot_tools.git
 export PATH="$HOME/cr/depot_tools:$PATH"
 cat > .gclient <<'GCLIENT'
-solutions = [{"name": "src", "url": "https://chromium.googlesource.com/chromium/src.git@refs/tags/158.0.8127.107",
+solutions = [{"name": "src", "url": "https://chromium.googlesource.com/chromium/src.git@refs/tags/159.0.8154.112",
               "managed": False, "custom_deps": {}, "custom_vars": {}}]
 target_os = ["mac"]
 GCLIENT
 gclient sync --no-history
 cd -   # back to the LDS checkout
-native/chromium/mac/build.sh ~/cr 6 ~/Library/Application\ Support/LDS/lds-chromium-158.0.8127.107
+native/chromium/mac/build.sh ~/cr 6 ~/Library/Application\ Support/LDS/lds-chromium-159.0.8154.112
 ```
 
 ## Where LDS looks for builds

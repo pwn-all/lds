@@ -1167,8 +1167,8 @@ def resolve_for_build(env: BrowserEnvironmentConfig, version: str) -> BrowserEnv
         data["user_agent"] = expand_version(data["user_agent"], version)
     ch = data.get("client_hints")
     if ch:
-        for key in ("brands", "full_version_list"):
-            for b in ch[key] or []:
+        for field in ("brands", "full_version_list"):
+            for b in ch[field] or []:
                 b["version"] = expand_version(b["version"], version)
         ch["platform_version"] = expand_version(ch["platform_version"], version)
         if ch["full_version_list"] is None and ch["full_version"] is None and ch["brand"] in (None, "Google Chrome"):

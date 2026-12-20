@@ -10,7 +10,7 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="许可证：MIT" src="https://img.shields.io/badge/licence-MIT-2ea44f"></a>
-  <a href="native/chromium/README.md"><img alt="LDS Chromium 158.0.8127.107" src="https://img.shields.io/badge/Chromium-158.0.8127.107-1a73e8"></a>
+  <a href="native/chromium/README.md"><img alt="LDS Chromium 159.0.8154.112" src="https://img.shields.io/badge/Chromium-159.0.8154.112-1a73e8"></a>
   <a href="native/webkit/README.md"><img alt="LDS WebKit 2.54.4" src="https://img.shields.io/badge/WebKit-2.54.4-7b3fe4"></a>
   <a href="#快速开始"><img alt="Linux、Windows 11+、Apple Silicon 上的 macOS" src="https://img.shields.io/badge/runs%20on-Linux%20%C2%B7%20Windows%2011%2B%20%C2%B7%20macOS%20arm64-555"></a>
   <img alt="无云端、无账号、无遥测" src="https://img.shields.io/badge/cloud-none-0a7f5a">
@@ -28,7 +28,7 @@
 </p>
 
 **Local Device Studio（LDS）** 是一个本地浏览器配置文件工作室。用真实手机、平板或电脑自带的浏览器采集一次，LDS
-就会构建出一个读起来就像那台设备的配置文件：Chrome 身份使用 **LDS Chromium 158.0.8127.107**，Safari 和 iPhone
+就会构建出一个读起来就像那台设备的配置文件：Chrome 身份使用 **LDS Chromium 159.0.8154.112**，Safari 和 iPhone
 身份使用 **LDS WebKit 2.54.4**。所有值都在引擎内部原生设置，不注入任何 JavaScript。每个配置文件都有自己的网络，
 报告逐行说明哪些已应用、哪些无法应用。一切都在你的机器上运行：无需厂商账号，无云端，无遥测。
 
@@ -121,7 +121,7 @@ flowchart LR
   B --> C["配置文件"]
   N["🌐 配置文件网络<br/>代理 · SSH · WireGuard · OpenVPN"] --> D
   N --> E
-  C --> D["LDS Chromium 158"]
+  C --> D["LDS Chromium 159"]
   C --> E["LDS WebKit 2.54"]
   D --> R["📋 报告<br/>请求 · 观测 · 已应用"]
   E --> R
@@ -184,7 +184,7 @@ LDS 没有安装程序或签名应用：你需要用本仓库中的构建脚本�
 
 ```sh
 git clone https://github.com/pwn-all/lds lds && cd lds
-native/chromium/build.sh ~/chromium-build /opt/lds-chromium-158.0.8127.107      # 8 核约 4 小时
+native/chromium/build.sh ~/chromium-build /opt/lds-chromium-159.0.8154.112      # 8 核约 4 小时
 sudo native/webkit/build.sh        # Safari 和 iPhone 身份：下载 Debian 的 webkit2gtk 2.54.4，约 10 CPU 小时
 sudo apt install python3-venv ffmpeg fontconfig xvfb wireguard-tools openvpn nftables iproute2
 (cd frontend && npm ci && npm run build)
@@ -220,7 +220,7 @@ Visual Studio 2026（Build Tools），包含“使用 C++ 的桌面开发”和 
 ```bat
 git clone https://github.com/pwn-all/lds lds && cd lds
 powershell -File native\chromium\win\setup.ps1 -Root C:\cr
-native\chromium\win\build.cmd C:\cr 16 %ProgramData%\LDS\lds-chromium-158.0.8127.107
+native\chromium\win\build.cmd C:\cr 16 %ProgramData%\LDS\lds-chromium-159.0.8154.112
 rem LDS WebKit：先完成辅助构建，见 native\webkit\README.md
 powershell -File native\webkit\win\setup.ps1 -Src C:\wk\WebKit
 native\webkit\win\build.cmd C:\wk\WebKit 16
@@ -243,7 +243,7 @@ Xcode（不仅是 Command Line Tools）、Python 3.12+ 和 Node.js。不支持 I
 
 ```sh
 git clone https://github.com/pwn-all/lds lds && cd lds
-native/chromium/mac/build.sh ~/cr 6 ~/Library/Application\ Support/LDS/lds-chromium-158.0.8127.107
+native/chromium/mac/build.sh ~/cr 6 ~/Library/Application\ Support/LDS/lds-chromium-159.0.8154.112
 (cd frontend && npm ci && npm run build)
 python3 -m venv ~/.local/share/lds-venv && ~/.local/share/lds-venv/bin/pip install '.[tls]'
 ~/.local/share/lds-venv/bin/lds serve

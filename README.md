@@ -10,7 +10,7 @@ Windows, macOS, Android and iPhone identities on your own machine, every value s
 
 <p align="center">
   <a href="LICENSE"><img alt="Licence: MIT" src="https://img.shields.io/badge/licence-MIT-2ea44f"></a>
-  <a href="native/chromium/README.md"><img alt="LDS Chromium 158.0.8127.107" src="https://img.shields.io/badge/Chromium-158.0.8127.107-1a73e8"></a>
+  <a href="native/chromium/README.md"><img alt="LDS Chromium 159.0.8154.112" src="https://img.shields.io/badge/Chromium-159.0.8154.112-1a73e8"></a>
   <a href="native/webkit/README.md"><img alt="LDS WebKit 2.54.4" src="https://img.shields.io/badge/WebKit-2.54.4-7b3fe4"></a>
   <a href="#quick-start"><img alt="Linux, Windows 11+, macOS on Apple Silicon" src="https://img.shields.io/badge/runs%20on-Linux%20%C2%B7%20Windows%2011%2B%20%C2%B7%20macOS%20arm64-555"></a>
   <img alt="No cloud, no account, no telemetry" src="https://img.shields.io/badge/cloud-none-0a7f5a">
@@ -28,7 +28,7 @@ Windows, macOS, Android and iPhone identities on your own machine, every value s
 </p>
 
 **Local Device Studio (LDS)** is a local studio of browser profiles. Capture a real phone, tablet or computer once
-with its own browser, and LDS builds a profile that reads like that device: **LDS Chromium 158.0.8127.107** for Chrome
+with its own browser, and LDS builds a profile that reads like that device: **LDS Chromium 159.0.8154.112** for Chrome
 identities and **LDS WebKit 2.54.4** for Safari and iPhone identities. Values are set natively inside the engines, with
 no injected JavaScript. Each profile gets its own network, and a report says, row by row, what was applied and what
 could not be. Everything runs on your machine: no vendor account, no cloud, no telemetry.
@@ -123,7 +123,7 @@ flowchart LR
   B --> C["Profile"]
   N["🌐 Profile network<br/>proxy · SSH · WireGuard · OpenVPN"] --> D
   N --> E
-  C --> D["LDS Chromium 158"]
+  C --> D["LDS Chromium 159"]
   C --> E["LDS WebKit 2.54"]
   D --> R["📋 Report<br/>requested · observed · applied"]
   E --> R
@@ -188,7 +188,7 @@ Requirements on every OS: Python 3.12+, Node.js 20+ (for the web UI), Git, and t
 
 ```sh
 git clone https://github.com/pwn-all/lds lds && cd lds
-native/chromium/build.sh ~/chromium-build /opt/lds-chromium-158.0.8127.107      # ~4 h on 8 cores
+native/chromium/build.sh ~/chromium-build /opt/lds-chromium-159.0.8154.112      # ~4 h on 8 cores
 sudo native/webkit/build.sh        # Safari and iPhone identities: fetches Debian's webkit2gtk 2.54.4, ~10 CPU hours
 sudo apt install python3-venv ffmpeg fontconfig xvfb wireguard-tools openvpn nftables iproute2
 (cd frontend && npm ci && npm run build)
@@ -224,7 +224,7 @@ Visual Studio 2026 (Build Tools) with "Desktop development with C++" and ATL, Gi
 ```bat
 git clone https://github.com/pwn-all/lds lds && cd lds
 powershell -File native\chromium\win\setup.ps1 -Root C:\cr
-native\chromium\win\build.cmd C:\cr 16 %ProgramData%\LDS\lds-chromium-158.0.8127.107
+native\chromium\win\build.cmd C:\cr 16 %ProgramData%\LDS\lds-chromium-159.0.8154.112
 rem LDS WebKit: first its helper builds, see native\webkit\README.md
 powershell -File native\webkit\win\setup.ps1 -Src C:\wk\WebKit
 native\webkit\win\build.cmd C:\wk\WebKit 16
@@ -247,7 +247,7 @@ Xcode (not only the Command Line Tools), Python 3.12+ and Node.js. Intel Macs ar
 
 ```sh
 git clone https://github.com/pwn-all/lds lds && cd lds
-native/chromium/mac/build.sh ~/cr 6 ~/Library/Application\ Support/LDS/lds-chromium-158.0.8127.107
+native/chromium/mac/build.sh ~/cr 6 ~/Library/Application\ Support/LDS/lds-chromium-159.0.8154.112
 (cd frontend && npm ci && npm run build)
 python3 -m venv ~/.local/share/lds-venv && ~/.local/share/lds-venv/bin/pip install '.[tls]'
 ~/.local/share/lds-venv/bin/lds serve

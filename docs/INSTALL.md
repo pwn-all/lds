@@ -13,7 +13,7 @@ an engine build that matches its checksums; stock Chromium, Google Chrome and th
 | Virtual cameras, microphone and speakers | yes; also a camera other apps see | yes | yes |
 | Android Emulator profiles | yes (KVM) | not tested yet | not tested yet |
 
-Current versions: Chromium **158.0.8127.107**, WebKit **2.54.4** (`python3 native/stable.py` names the current
+Current versions: Chromium **159.0.8154.112**, WebKit **2.54.4** (`python3 native/stable.py` names the current
 stable releases; the recipes build only those).
 
 ## 1. Build the engines
@@ -24,7 +24,7 @@ free disk and memory first and picks the number of jobs.
 **Linux.**
 
 ```sh
-native/chromium/build.sh ~/chromium-build /opt/lds-chromium-158.0.8127.107
+native/chromium/build.sh ~/chromium-build /opt/lds-chromium-159.0.8154.112
 sudo native/webkit/build.sh          # fetches Debian's webkit2gtk 2.54.4 source into ~/webkit-build, checks it, builds the prefix
 ```
 
@@ -37,7 +37,7 @@ sources):
 
 ```bat
 powershell -File native\chromium\win\setup.ps1 -Root C:\cr
-native\chromium\win\build.cmd C:\cr 16 %ProgramData%\LDS\lds-chromium-158.0.8127.107
+native\chromium\win\build.cmd C:\cr 16 %ProgramData%\LDS\lds-chromium-159.0.8154.112
 rem LDS WebKit: first its helper builds, see native\webkit\README.md
 powershell -File native\webkit\win\setup.ps1 -Src C:\wk\WebKit
 native\webkit\win\build.cmd C:\wk\WebKit 16
@@ -48,7 +48,7 @@ set LDS_WEBKIT_PREFIX=C:\wk\WebKit\WebKitBuild\Release
 **macOS** (Xcode, not only the Command Line Tools; arm64 only):
 
 ```sh
-native/chromium/mac/build.sh ~/cr 6 ~/Library/Application\ Support/LDS/lds-chromium-158.0.8127.107
+native/chromium/mac/build.sh ~/cr 6 ~/Library/Application\ Support/LDS/lds-chromium-159.0.8154.112
 ```
 
 LDS WebKit on macOS: [native/webkit](../native/webkit/README.md#macos-apple-silicon).
@@ -97,7 +97,7 @@ Ubuntu restricts unprivileged user namespaces through AppArmor. The LDS Chromium
 is your build's `chrome`):
 
 ```sh
-sudo sed "s#CHROME_PATH#/opt/lds-chromium-158.0.8127.107/chrome#" packaging/apparmor/lds-chromium.template \
+sudo sed "s#CHROME_PATH#/opt/lds-chromium-159.0.8154.112/chrome#" packaging/apparmor/lds-chromium.template \
   > /etc/apparmor.d/lds-chromium && sudo apparmor_parser -r /etc/apparmor.d/lds-chromium
 ```
 

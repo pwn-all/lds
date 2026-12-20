@@ -223,12 +223,12 @@ async def test_mcp_rejects_falsy_non_object_params_arguments_and_non_string_meth
     auto, _ = await container.auth.create_token("agent", "automation")
     hdr = {"Authorization": f"Bearer {auto}"}
 
-    for bad_params in ([], "", 0, False):
+    for bad_params in ([], "", 0, False, None):
         r = await api.post("/mcp", headers=hdr, json={"jsonrpc": "2.0", "id": 1, "method": "ping", "params": bad_params})
         err = r.json()["error"]
         assert r.status_code == 200 and err["code"] == -32602 and "params" in err["message"], (bad_params, r.text)
 
-    for bad_args in ([], "", 0, False):
+    for bad_args in ([], "", 0, False, None):
         r = await api.post(
             "/mcp",
             headers=hdr,
@@ -269,3 +269,16 @@ async def test_handoff_cannot_open_after_stop_during_mode_check(api, container, 
     res = await call(api, "handoff", profile_id=pid, message="review", timeout_s=300)
     assert json.loads(res["content"][0]["text"]) == {"status": "cancelled", "by": "system"}
     assert handoff.view(pid) is None
+
+
+async def test_mcp_invalid_request_is_not_a_notification(api):
+    for msg in ({"id": 3}, {}, {"method": False}):
+        response = await api.post("/mcp", json={"jsonrpc": "2.0", **msg})
+        assert response.status_code == 200 and response.json()["error"]["code"] == -32600
+
+
+def test_bridge_reports_invalid_objects_without_a_method():
+    out = io.StringIO()
+    error = {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "invalid request"}}
+    bridge_cli.bridge(['{"jsonrpc":"2.0","id":3}'], out, lambda _: httpx.Response(200, json=error))
+    assert json.loads(out.getvalue()) == {**error, "id": 3}

@@ -44,7 +44,14 @@ def bridge(lines: Iterable[str], out: IO[str], post: Callable[[bytes], Any]) -> 
             answer: Any = _error(None, "parse error", -32700)
         else:
             rid = msg.get("id") if isinstance(msg, dict) else None
-            notification = isinstance(msg, dict) and ("method" not in msg or "id" not in msg)
+            notification = (
+                isinstance(msg, dict)
+                and msg.get("jsonrpc") == "2.0"
+                and (
+                    (isinstance(msg.get("method"), str) and "id" not in msg)
+                    or ("method" not in msg and "id" in msg and ("result" in msg or "error" in msg))
+                )
+            )
             try:
                 r = post(line.strip().encode())
             except httpx.HTTPError as e:

@@ -45,7 +45,10 @@ export const SCHEMA_VERSION = 1
 //         read 16/15 narrower afterwards)
 // 1.17.1: capabilities.global_keys' computed_style leaves out custom properties (--*): the capturing page's own
 //         stylesheet (the public capture page's and the session page's differ), not the browser's
-export const COLLECTOR_VERSION = '1.17.1'
+// 1.17.2: display.safe_area's auto reading with viewport-fit=auto set, whatever the page's own meta says (the public
+//         capture page's had cover: its earlier captures read cover's insets as auto); that page's viewport
+//         meta is the session page's
+export const COLLECTOR_VERSION = '1.17.2'
 
 export type Category = 'platform' | 'cpu' | 'gpu' | 'display' | 'audio' | 'fonts' | 'browser' | 'capabilities' | 'render'
 export const CATEGORIES: Category[] = ['platform', 'cpu', 'gpu', 'display', 'audio', 'fonts', 'browser', 'capabilities', 'render']

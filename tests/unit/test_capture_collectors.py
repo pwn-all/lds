@@ -86,3 +86,19 @@ def test_mixvisit_mime_is_checked_from_collector_1_13():
                                   "status": "available", "source": "", "method": "api", "note": ""})  # fmt: skip
     types = [i.message for i in validate_snapshot(newer).issues if i.code == "type"]
     assert types == ["capabilities.mixvisit_mime must be a dict, got list"], types
+
+
+def test_every_capture_page_has_the_same_viewport_meta():
+    """The viewport, the safe area and a phone's layout follow the page's viewport meta: the public capture page (a
+    device's capture), the session's capture page and the WebKit probe's page (engines.PROBE_PAGE) have the same one,
+    so a session is measured as its device was (the public page's viewport-fit=cover read cover's insets as auto)."""
+    from lds.devicelab.engines import PROBE_PAGE
+
+    meta = re.compile(r'<meta name="viewport" content="([^"]*)"')
+    pages = {
+        "capture/index.html": (ROOT / "capture/index.html").read_text(encoding="utf-8"),
+        "frontend/capture.html": (ROOT / "frontend/capture.html").read_text(encoding="utf-8"),
+        "engines.PROBE_PAGE": PROBE_PAGE.decode(),
+    }
+    found = {name: meta.findall(html) for name, html in pages.items()}
+    assert found == {name: ["width=device-width, initial-scale=1.0"] for name in pages}, found

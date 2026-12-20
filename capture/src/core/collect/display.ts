@@ -76,9 +76,16 @@ function viewportUnits(): Record<string, number> {
   return out
 }
 
-/** env(safe-area-inset-top/right/bottom/left) in CSS px under the page's viewport meta (viewport-fit auto) and with
- * viewport-fit=cover added for a moment; the meta is restored before it returns. */
-async function safeArea(): Promise<unknown> {
+/** The viewport meta's content with `viewport-fit=<fit>` in place of the page's own viewport-fit, if any. */
+export function withViewportFit(content: string, fit: 'auto' | 'cover'): string {
+  const rest = content.split(',').map((x) => x.trim()).filter((x) => x && !/^viewport-fit\s*=/i.test(x))
+  return [...rest, `viewport-fit=${fit}`].join(', ')
+}
+
+/** env(safe-area-inset-top/right/bottom/left) in CSS px with viewport-fit=auto and with viewport-fit=cover set on the
+ * page's viewport meta for a moment, whatever viewport-fit the page has itself (collector 1.17.2: the public capture
+ * page's meta had cover, so its "auto" was cover's); the meta is restored before it returns. */
+export async function safeArea(): Promise<unknown> {
   const meta = document.querySelector<HTMLMetaElement>('meta[name=viewport]')
   if (!meta) return none('unavailable', 'the page has no viewport meta')
   const inset = () => {
@@ -91,13 +98,15 @@ async function safeArea(): Promise<unknown> {
     return v
   }
   const own = meta.content
+  const under = async (fit: 'auto' | 'cover') => {
+    meta.content = withViewportFit(own, fit)
+    await nextFrame()
+    await nextFrame()
+    return inset()
+  }
   try {
-    await nextFrame()
-    const auto = inset()
-    meta.content = `${own}, viewport-fit=cover`
-    await nextFrame()
-    await nextFrame()
-    return ok({ auto, cover: inset() }, 'top, right, bottom, left in CSS px')
+    const auto = await under('auto')
+    return ok({ auto, cover: await under('cover') }, 'top, right, bottom, left in CSS px')
   } finally {
     meta.content = own
   }

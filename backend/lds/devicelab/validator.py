@@ -148,11 +148,13 @@ CATALOG_1_11_2: dict[str, dict[str, str]] = {"capabilities": {"apple_system_colo
 CATALOG_1_12: dict[str, dict[str, str]] = {"fonts": {"system_keywords": "dict"}, "display": {"screens": "list"}}
 # Collector 1.12.1: navigator.cpuPerformance, Chrome's CPU class (1-4; Blink only)
 CATALOG_1_12_1: dict[str, dict[str, str]] = {"cpu": {"performance": "int"}}
+# Collector 1.13.0: 58 media types' answers (canPlayType, MediaSource, MediaRecorder) and their hash
+CATALOG_1_13: dict[str, dict[str, str]] = {"capabilities": {"mixvisit_mime": "dict"}}
 # Collector 1.13.3: text_metrics' string measured run by run per family (which script's fallback differs)
 CATALOG_1_13_3: dict[str, dict[str, str]] = {"render": {"text_scripts": "dict"}}
 # Collector 1.14.0: every adapter and GPU a page reaches per powerPreference (a second GPU where one is reachable)
 CATALOG_1_14: dict[str, dict[str, str]] = {"gpu": {"webgpu.adapters": "dict", "webgl.power_preference": "dict"}}
-for _later in (CATALOG_1_11, CATALOG_1_11_2, CATALOG_1_12, CATALOG_1_12_1, CATALOG_1_13_3, CATALOG_1_14):
+for _later in (CATALOG_1_11, CATALOG_1_11_2, CATALOG_1_12, CATALOG_1_12_1, CATALOG_1_13, CATALOG_1_13_3, CATALOG_1_14):
     for _category, _names in _later.items():
         CATALOG[_category] |= _names
 _TYPES: dict[str, tuple[type, ...]] = {
@@ -366,6 +368,7 @@ def _structure(doc: DeviceSnapshotDoc, issues: Issues) -> None:
             or (version < (1, 11, 2) and n in CATALOG_1_11_2.get(cat, {}))
             or (version < (1, 12) and n in CATALOG_1_12.get(cat, {}))
             or (version < (1, 12, 1) and n in CATALOG_1_12_1.get(cat, {}))
+            or (version < (1, 13) and n in CATALOG_1_13.get(cat, {}))
             or (version < (1, 13, 3) and n in CATALOG_1_13_3.get(cat, {}))
             or (version < (1, 14) and n in CATALOG_1_14.get(cat, {}))
         )

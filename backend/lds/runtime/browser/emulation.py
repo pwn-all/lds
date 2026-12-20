@@ -14,7 +14,7 @@ import shutil
 import subprocess
 import sys
 from collections.abc import Iterable, Mapping, Sequence
-from pathlib import Path, PurePath
+from pathlib import Path, PurePath, PureWindowsPath
 from typing import Any
 from xml.sax.saxutils import escape
 
@@ -2264,12 +2264,19 @@ def fontconfig_conf(
 
 
 def reject_files(files: Sequence[PurePath]) -> str:
-    """fontconfig rules that never load these files. A glob is a file name to fontconfig: an absolute one becomes its
-    canonical form (Windows: C:/d/fonts/x.ttf), which matches neither Windows library's own spelling of the file (the
-    build's lds_fontconfig.dll: C:\\d\\fonts\\x.ttf; the WebKit prefix's GStreamer one: C:/d/fonts\\x.ttf). So each
-    glob is relative, "*" then the path without its root, "?" for each separator: kept as written, it matches every
-    spelling (both Windows libraries' and Linux's)."""
-    globs = "".join(f"<glob>*?{escape(re.sub(r'[\\/]', '?', str(f.relative_to(f.anchor))))}</glob>" for f in files)
+    """fontconfig rules that never load these files. A glob is a file name to fontconfig: it becomes its canonical
+    absolute form, a relative one under the working directory, and matches a font's file name case-sensitively. Linux
+    and macOS: the absolute path; fontconfig has no escape for "*" and "?", so each becomes "?" (any one character, that
+    one too). Windows: an absolute glob becomes C:/d/fonts/x.ttf, which matches neither Windows library's own spelling
+    of the file (the build's lds_fontconfig.dll: C:\\d\\fonts\\x.ttf; the WebKit prefix's GStreamer one:
+    C:/d/fonts\\x.ttf), so there "*" then the path without its root, "?" for each separator."""
+
+    def glob(f: PurePath) -> str:
+        if isinstance(f, PureWindowsPath):
+            return "*?" + re.sub(r"[\\/]", "?", str(f.relative_to(f.anchor)))
+        return re.sub(r"[*?]", "?", str(f))
+
+    globs = "".join(f"<glob>{escape(glob(f))}</glob>" for f in files)
     return f"  <selectfont><rejectfont>{globs}</rejectfont></selectfont>\n" if globs else ""
 
 

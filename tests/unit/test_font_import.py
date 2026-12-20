@@ -181,13 +181,32 @@ def test_a_host_seen_as_an_identity_of_one_os():
 
 def test_reject_rules_name_files_as_fontconfig_spells_them():
     rules = emulation.reject_files([Path("/data/fonts/Arial (1).ttf")])
-    assert rules == "  <selectfont><rejectfont><glob>*?data?fonts?Arial (1).ttf</glob></rejectfont></selectfont>\n"
+    assert rules == "  <selectfont><rejectfont><glob>/data/fonts/Arial (1).ttf</glob></rejectfont></selectfont>\n"
+    # fontconfig has no escape for its wildcards: each takes one character, its own too
+    assert "<glob>/data/fonts/x?y?&amp;.ttf</glob>" in emulation.reject_files([Path("/data/fonts/x*y?&.ttf")])
     assert emulation.reject_files([]) == ""
     from pathlib import PureWindowsPath
 
     # Windows: an absolute glob becomes C:/d/fonts/x.ttf, the build's fontconfig names the file C:\d\fonts\x.ttf and
     # GStreamer's (WebKit) C:/d/fonts\x.ttf; a relative glob stays as written and "?" takes either separator
     assert "<glob>*?lds?fonts?arial.ttf</glob>" in emulation.reject_files([PureWindowsPath(r"C:\lds\fonts\arial.ttf")])
+
+
+@needs_base
+@needs_fc
+def test_fc_list_leaves_out_exactly_the_rejected_files(tmp_path):
+    """fc-list, started outside the library, lists every file but the rejected ones: not another file whose name differs
+    in case, nor one a wildcard in the rejected name would also cover."""
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    for name in ("Arial.ttf", "arial.ttf", "x*y.ttf", "xzzy.ttf"):
+        (lib / name).write_bytes(font("Arial"))
+    conf = tmp_path / "fonts.conf"
+    conf.write_text(emulation.fontconfig_conf(None, lib, cache=tmp_path / "cache", library_only=True,
+                                              reject=[lib / "Arial.ttf", lib / "x*y.ttf"]))  # fmt: skip
+    env = {"FONTCONFIG_FILE": str(conf), "HOME": str(tmp_path), "PATH": "/usr/bin:/bin"}
+    out = subprocess.run(["fc-list", "-f", "%{file}\n"], env=env, cwd=tmp_path, capture_output=True, text=True).stdout
+    assert sorted(Path(f).name for f in out.split()) == ["arial.ttf", "xzzy.ttf"]
 
 
 def test_a_decomposed_library_name_is_a_font_file_name(tmp_path):

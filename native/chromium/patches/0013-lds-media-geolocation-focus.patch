@@ -1,7 +1,7 @@
 LDS-Features: color_scheme forced_colors geolocation keep_focused
 --- a/content/browser/web_contents/web_contents_impl.cc
 +++ b/content/browser/web_contents/web_contents_impl.cc
-@@ -4623,6 +4623,15 @@
+@@ -4669,6 +4669,15 @@
      SyncRendererPrefs();
    }
    base::trace_event::TraceSessionObserverList::AddObserver(this);
@@ -17,7 +17,7 @@ LDS-Features: color_scheme forced_colors geolocation keep_focused
  }
  
  void WebContentsImpl::OnWebContentsDestroyed(WebContentsImpl* web_contents) {
-@@ -8970,10 +8979,35 @@
+@@ -9105,10 +9114,35 @@
    return *web_preferences_.get();
  }
  
@@ -55,7 +55,7 @@ LDS-Features: color_scheme forced_colors geolocation keep_focused
    // to the renderer. WebPreferences updates for back-forward cached pages will
 --- a/content/browser/renderer_host/render_widget_host_impl.cc
 +++ b/content/browser/renderer_host/render_widget_host_impl.cc
-@@ -518,6 +518,9 @@
+@@ -519,6 +519,9 @@
    }
  
    const auto* command_line = base::CommandLine::ForCurrentProcess();
@@ -67,7 +67,7 @@ LDS-Features: color_scheme forced_colors geolocation keep_focused
          base::BindRepeating(&RenderWidgetHostImpl::ClearDisplayedGraphics,
 --- a/services/device/geolocation/geolocation_context.cc
 +++ b/services/device/geolocation/geolocation_context.cc
-@@ -7,13 +7,56 @@
+@@ -7,14 +7,57 @@
  #include <utility>
  #include <vector>
  
@@ -79,6 +79,7 @@ LDS-Features: color_scheme forced_colors geolocation keep_focused
 +#include "base/time/time.h"
  #include "mojo/public/cpp/bindings/self_owned_receiver.h"
  #include "services/device/geolocation/geolocation_impl.h"
+ #include "services/device/geolocation/geolocation_provider.h"
 +#include "services/device/public/cpp/geolocation/geoposition.h"
  #include "url/origin.h"
  
@@ -124,7 +125,7 @@ LDS-Features: color_scheme forced_colors geolocation keep_focused
  GeolocationContext::GeolocationContext() = default;
  
  GeolocationContext::~GeolocationContext() = default;
-@@ -36,6 +79,8 @@
+@@ -37,6 +80,8 @@
    impls_.push_back(base::WrapUnique<GeolocationImpl>(impl));
    if (geoposition_override_) {
      impl->SetOverride(*geoposition_override_);
@@ -133,7 +134,20 @@ LDS-Features: color_scheme forced_colors geolocation keep_focused
    } else {
      impl->StartListeningForUpdates();
    }
-@@ -75,8 +120,14 @@
+@@ -49,6 +94,12 @@
+     return;
+   }
+ 
++  // Use the same profile position as BindGeolocation, below a DevTools override.
++  if (mojom::GeopositionResultPtr lds = LdsPosition()) {
++    std::move(callback).Run(std::move(lds));
++    return;
++  }
++
+   mojom::GeopositionResultPtr result =
+       GeolocationProvider::GetInstance()->GetCachedPosition();
+ 
+@@ -96,8 +147,14 @@
  
  void GeolocationContext::ClearOverride() {
    geoposition_override_.reset();

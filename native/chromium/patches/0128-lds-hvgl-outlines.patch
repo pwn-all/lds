@@ -24,7 +24,7 @@ LDS-Features: hvgl_outlines
  #include "include/core/SkPictureRecorder.h"
  #include "include/core/SkStream.h"
  #include "include/effects/SkGradient.h"
-@@ -321,6 +322,24 @@
+@@ -322,6 +323,24 @@
                                                                      std::move(glyphStyles),
                                                                      std::move(palette)));
      typeface->fLdsSyntheticBold = args.getSyntheticBold().value_or(false);  // LDS: patch 0107
@@ -49,7 +49,7 @@ LDS-Features: hvgl_outlines
      return typeface;
  }
  
-@@ -456,6 +475,8 @@
+@@ -457,6 +476,8 @@
              , fGlyphStyles(realTypeface.getGlyphStyles())
              , fMappingIndex(realTypeface.getMappingIndex())
              , fPalette(realTypeface.getPalette())
@@ -58,7 +58,7 @@ LDS-Features: hvgl_outlines
              , fHintingInstance(fontations_ffi::no_hinting_instance()) {
          using AutoHinting = fontations_ffi::AutoHintingControl;
  
-@@ -678,6 +699,29 @@
+@@ -679,6 +700,29 @@
          // SkDrawable as well (see generateDrawable()). For this reason access to the
          // path extraction array needs to be made thread-safe here.
          SkAutoMutexExclusive l(fPathMutex);
@@ -68,7 +68,7 @@ LDS-Features: hvgl_outlines
 +            scalerMetrics.has_overlaps = false;
 +            scalerMetrics.has_adjusted_advance = false;
 +            scalerMetrics.adjusted_advance = 0;
-+            const uint16_t upem = fontations_ffi::units_per_em_or_zero(fBridgeFontRef);
++            const uint16_t upem = fontations_ffi::units_per_em_or_zero(*fBridgeFontRef);
 +            if (!upem) {
 +                return {};
 +            }
@@ -88,9 +88,9 @@ LDS-Features: hvgl_outlines
          // Keep allocations in check. The rust side pre-allocates a fixed amount,
          // and afer leaving this function, we shrink to the same amount.
          SK_AT_SCOPE_EXIT(fontations_ffi::shrink_verbs_points_if_needed(fPathVerbs, fPathPoints));
-@@ -1188,6 +1232,9 @@
-     const fontations_ffi::BridgeGlyphStyles& fGlyphStyles;
-     const fontations_ffi::BridgeMappingIndex& fMappingIndex;
+@@ -1192,6 +1236,9 @@
+     const raw_ref<const fontations_ffi::BridgeGlyphStyles> fGlyphStyles;
+     const raw_ref<const fontations_ffi::BridgeMappingIndex> fMappingIndex;
      const SkSpan<const SkColor> fPalette;
 +    // Local Device Studio (patch 0128): the real typeface's hvgl outlines (null: none) and axis values
 +    const lds_hvgl::Font* fLdsHvgl;
@@ -101,14 +101,14 @@ LDS-Features: hvgl_outlines
 --- a/third_party/skia/src/ports/SkTypeface_fontations_priv.h
 +++ b/third_party/skia/src/ports/SkTypeface_fontations_priv.h
 @@ -21,6 +21,7 @@
+ #include "src/core/SkAdvancedTypefaceMetrics.h"
  #include "src/core/SkScalerContext.h"
- #include "src/ports/fontations/src/ffi.rs.h"
  #include "src/ports/SkTypeface_fontations_factory.h"
 +#include "src/ports/SkLdsHvgl.h"  // Local Device Studio (patch 0128)
+ #include "src/ports/fontations/src/ffi.rs.h"
  
  #include <memory>
- 
-@@ -208,6 +209,10 @@
+@@ -215,6 +216,10 @@
      SkSpan<const SkColor> getPalette() const {
          return SkSpan(reinterpret_cast<const SkColor*>(fPalette.data()), fPalette.size());
      }
@@ -119,7 +119,7 @@ LDS-Features: hvgl_outlines
  
      static constexpr SkTypeface::FactoryId FactoryId = SkTypefaces::Fontations::FactoryId;
  
-@@ -258,6 +263,11 @@
+@@ -265,6 +270,11 @@
      rust::Box<fontations_ffi::BridgeGlyphStyles> fGlyphStyles;
      rust::Vec<uint32_t> fPalette;
  

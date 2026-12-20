@@ -9,7 +9,7 @@ LDS-Features: cpu_throttling
  #include "content/app/lds_switches.h"  // Local Device Studio
  #include "content/app/mojo_ipc_support.h"
  #include "content/browser/browser_main.h"
-@@ -953,6 +954,9 @@
+@@ -964,6 +965,9 @@
    g_fds->Set(kPseudonymizationSaltDescriptor,
               kPseudonymizationSaltDescriptor +
                   base::GlobalDescriptors::kBaseDescriptor);
@@ -287,7 +287,7 @@ LDS-Features: cpu_throttling
  #include "base/memory/raw_ptr.h"
  #include "base/metrics/histogram_functions.h"
  #include "base/synchronization/lock.h"
-@@ -567,6 +568,12 @@
+@@ -580,6 +581,12 @@
      std::unique_ptr<WorkerDevToolsParams> devtools_params) {
    DCHECK(IsCurrentThread());
    DCHECK(!worker_scheduler_);
@@ -300,14 +300,14 @@ LDS-Features: cpu_throttling
  
    // TODO(hajimehoshi, nhiroki): scheduler::NonMainThreadImpl and scheduler::
    // WorkerThreadScheduler are not in scheduler/public, then using them is a
-@@ -770,6 +777,7 @@
+@@ -783,6 +790,7 @@
  
  void WorkerThread::PrepareForShutdownOnWorkerThread() {
    DCHECK(IsCurrentThread());
 +  scheduler::lds::UnthrottleCurrentThread();  // patch 0070: no signal to a thread that ends
-   {
-     base::AutoLock locker(lock_);
-     if (thread_state_ == ThreadState::kReadyToShutdown)
+   if (pause_or_freeze_count_ > 0) {
+     CHECK(nested_runner_);
+     pause_or_freeze_count_ = 0;
 --- /dev/null
 +++ b/third_party/blink/renderer/platform/scheduler/common/lds_cpu_throttler.h
 @@ -0,0 +1,295 @@

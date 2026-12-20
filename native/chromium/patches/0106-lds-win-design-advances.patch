@@ -35,29 +35,29 @@ LDS-Features: design_advances_win
 +#endif  // SkLdsDesignAdvances_DEFINED
 --- a/third_party/skia/src/ports/SkTypeface_fontations.cpp
 +++ b/third_party/skia/src/ports/SkTypeface_fontations.cpp
-@@ -22,6 +22,7 @@
- #include "src/core/SkScopeExit.h"
+@@ -23,6 +23,7 @@
+ #include "src/partition_alloc/raw_ref.h"
  #include "src/ports/SkTypeface_fontations_priv.h"
  #include "src/ports/SkLdsHintReliant.h"  // Local Device Studio (patch 0105)
 +#include "src/ports/SkLdsDesignAdvances.h"  // Local Device Studio (patch 0106)
  #include "src/ports/fontations/src/skpath_bridge.h"
  
  #include <optional>
-@@ -376,6 +377,10 @@
+@@ -377,6 +378,10 @@
                  SkScalerContextRec::PreMatrixScale::kVertical, &fScale, &fRemainingMatrix);
  
          fDoLinearMetrics = this->isLinearMetrics();
 +        // Local Device Studio (patch 0106): a Windows identity's linear advances as DirectWrite's
 +        fLdsDesignUpem = SkLdsDesignAdvances()
-+                                 ? fontations_ffi::units_per_em_or_zero(fBridgeFontRef)
++                                 ? fontations_ffi::units_per_em_or_zero(*fBridgeFontRef)
 +                                 : 0;
  
          // See below for the exception for SkFontHinting::kSlight.
          bool forceAutoHinting = SkToBool(fRec.fFlags & kForceAutohinting_Flag);
-@@ -590,6 +595,16 @@
+@@ -594,6 +599,16 @@
          float x_advance = 0.0f;
          x_advance = fontations_ffi::unhinted_advance_width_or_zero(
-                 fBridgeFontRef, fScale.y(), fBridgeNormalizedCoords, glyph.getGlyphID());
+                 *fBridgeFontRef, fScale.y(), *fBridgeNormalizedCoords, glyph.getGlyphID());
 +        if (doLinearMetrics && fLdsDesignUpem > 0) {
 +            // Local Device Studio (patch 0106): DirectWrite's size * design advance / em in float
 +            // (SkScalerContext_DW::getAdvance); skrifa's advance at a size of one em is the design
@@ -65,13 +65,13 @@ LDS-Features: design_advances_win
 +            const float upem = fLdsDesignUpem;
 +            x_advance = fScale.y() *
 +                        fontations_ffi::unhinted_advance_width_or_zero(
-+                                fBridgeFontRef, upem, fBridgeNormalizedCoords, glyph.getGlyphID()) /
++                                *fBridgeFontRef, upem, *fBridgeNormalizedCoords, glyph.getGlyphID()) /
 +                        upem;
 +        }
          if (!doLinearMetrics) {
              fontations_ffi::BridgeScalerMetrics scalerMetrics;
              if (auto generatedPath = generatePathImpl(glyph.getGlyphID(),
-@@ -989,6 +1004,7 @@
+@@ -993,6 +1008,7 @@
      const SkSpan<const SkColor> fPalette;
      rust::Box<fontations_ffi::BridgeHintingInstance> fHintingInstance;
      bool fDoLinearMetrics = false;

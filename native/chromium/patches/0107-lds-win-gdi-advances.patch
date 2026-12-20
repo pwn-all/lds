@@ -33,7 +33,7 @@ LDS-Features: gdi_advances_win
  
 --- a/third_party/skia/src/ports/SkTypeface_fontations.cpp
 +++ b/third_party/skia/src/ports/SkTypeface_fontations.cpp
-@@ -27,6 +27,7 @@
+@@ -28,6 +28,7 @@
  
  #include <optional>
  #include <utility>
@@ -41,7 +41,7 @@ LDS-Features: gdi_advances_win
  
  namespace {
  
-@@ -48,6 +49,89 @@
+@@ -49,6 +50,89 @@
      return roundf(strikePpem) == roundf(requestedPpem);
  }
  
@@ -131,7 +131,7 @@ LDS-Features: gdi_advances_win
  [[maybe_unused]] static inline const constexpr bool kSkShowTextBlitCoverage = false;
  
  sk_sp<const SkData> streamToData(const std::unique_ptr<SkStreamAsset>& font_data) {
-@@ -227,15 +311,17 @@
+@@ -228,15 +312,17 @@
      rust::Vec<uint32_t> palette =
              resolve_palette(*bridgeFontRef, args.getPalette().index, paletteOverrides);
  
@@ -158,16 +158,16 @@ LDS-Features: gdi_advances_win
  }
  
  namespace sk_fontations {
-@@ -381,6 +467,43 @@
+@@ -382,6 +468,43 @@
          fLdsDesignUpem = SkLdsDesignAdvances()
-                                  ? fontations_ffi::units_per_em_or_zero(fBridgeFontRef)
+                                  ? fontations_ffi::units_per_em_or_zero(*fBridgeFontRef)
                                   : 0;
 +        // Local Device Studio (patch 0107): DirectWrite's bold simulation of this face (a font with
 +        // bitmap strikes matched for a bold weight it lacks, SkFontMgr_FontConfigInterface.cpp) and
 +        // GDI-classic advances at a size where SkScalerContext_DW measures that font so
 +        if (fLdsDesignUpem > 0) {
 +            fLdsBoldSimulation = realTypeface.isSyntheticBold();
-+            fLdsGdiTextSize = ldsGdiTextSize(fBridgeFontRef, fScale.y(), fRec);
++            fLdsGdiTextSize = ldsGdiTextSize(*fBridgeFontRef, fScale.y(), fRec);
 +            fLdsGdiPpem = SkScalarRoundToInt(fLdsGdiTextSize);
 +            if (fLdsGdiPpem < 1) {
 +                fLdsGdiTextSize = 0;
@@ -175,23 +175,23 @@ LDS-Features: gdi_advances_win
 +        }
 +        if (fLdsGdiTextSize > 0) {
 +            const std::vector<uint8_t> head =
-+                    ldsTable(fBridgeFontRef, SkSetFourByteTag('h', 'e', 'a', 'd'), 16, 2);
++                    ldsTable(*fBridgeFontRef, SkSetFourByteTag('h', 'e', 'a', 'd'), 16, 2);
 +            fLdsHeadFlags = head.empty() ? 0 : ldsBE16(&head[0]);
 +            const std::vector<uint8_t> os2 =
-+                    ldsTable(fBridgeFontRef, SkSetFourByteTag('O', 'S', '/', '2'), 2, 2);
-+            if (fontations_ffi::is_fixed_pitch(fBridgeFontRef) && !os2.empty()) {
++                    ldsTable(*fBridgeFontRef, SkSetFourByteTag('O', 'S', '/', '2'), 2, 2);
++            if (fontations_ffi::is_fixed_pitch(*fBridgeFontRef) && !os2.empty()) {
 +                fLdsAvgWidth = int16_t(ldsBE16(&os2[0]));
 +            }
 +            const std::vector<uint8_t> ltsh =
-+                    ldsTable(fBridgeFontRef, SkSetFourByteTag('L', 'T', 'S', 'H'), 0, 4);
++                    ldsTable(*fBridgeFontRef, SkSetFourByteTag('L', 'T', 'S', 'H'), 0, 4);
 +            fLdsLtshGlyphs = ltsh.empty() ? 0 : ldsBE16(&ltsh[2]);
 +            constexpr SkFontTableTag kHdmx = SkSetFourByteTag('h', 'd', 'm', 'x');
-+            const std::vector<uint8_t> hdmx = ldsTable(fBridgeFontRef, kHdmx, 0, 8);
++            const std::vector<uint8_t> hdmx = ldsTable(*fBridgeFontRef, kHdmx, 0, 8);
 +            const int records = hdmx.empty() ? 0 : ldsBE16(&hdmx[2]);
 +            const uint32_t recordSize = hdmx.empty() ? 0 : ldsBE32(&hdmx[4]);
 +            for (int i = 0; i < records && recordSize > 2; ++i) {
 +                const std::vector<uint8_t> pixelSize =
-+                        ldsTable(fBridgeFontRef, kHdmx, 8 + i * size_t(recordSize), 1);
++                        ldsTable(*fBridgeFontRef, kHdmx, 8 + i * size_t(recordSize), 1);
 +                if (!pixelSize.empty() && pixelSize[0] == fLdsGdiPpem) {
 +                    fLdsHdmxRecord = 8 + i * size_t(recordSize);
 +                    fLdsHdmxWidths = recordSize - 2;
@@ -202,7 +202,7 @@ LDS-Features: gdi_advances_win
  
          // See below for the exception for SkFontHinting::kSlight.
          bool forceAutoHinting = SkToBool(fRec.fFlags & kForceAutohinting_Flag);
-@@ -494,6 +617,54 @@
+@@ -495,6 +618,54 @@
          return {};
      }
  
@@ -223,28 +223,28 @@ LDS-Features: gdi_advances_win
 +        bool scaled = !(fLdsHeadFlags & 0x14);
 +        if (glyphId < fLdsLtshGlyphs) {
 +            const std::vector<uint8_t> yPel =
-+                    ldsTable(fBridgeFontRef, SkSetFourByteTag('L', 'T', 'S', 'H'), 4 + glyphId, 1);
++                    ldsTable(*fBridgeFontRef, SkSetFourByteTag('L', 'T', 'S', 'H'), 4 + glyphId, 1);
 +            scaled = yPel.empty() ? scaled : ppem >= yPel[0];
 +        }
 +        if (scaled) {
 +            return linear(units);
 +        }
 +        rust::Box<fontations_ffi::BridgeBitmapGlyph> bitmap =
-+                fontations_ffi::bitmap_glyph(fBridgeFontRef, glyphId, ppem);
++                fontations_ffi::bitmap_glyph(*fBridgeFontRef, glyphId, ppem);
 +        if (fontations_ffi::has_alpha_mask(*bitmap) &&
 +            fontations_ffi::bitmap_metrics(*bitmap).ppem_y == ppem) {
 +            return SkScalarRoundToInt(fontations_ffi::bitmap_metrics(*bitmap).advance);
 +        }
 +        if (fLdsHdmxRecord && glyphId < fLdsHdmxWidths) {
 +            const std::vector<uint8_t> width = ldsTable(
-+                    fBridgeFontRef, SkSetFourByteTag('h', 'd', 'm', 'x'), fLdsHdmxRecord + 2 + glyphId, 1);
++                    *fBridgeFontRef, SkSetFourByteTag('h', 'd', 'm', 'x'), fLdsHdmxRecord + 2 + glyphId, 1);
 +            if (!width.empty()) {
 +                return width[0];
 +            }
 +        }
 +        if (!fLdsGdiHinting) {
-+            fLdsGdiHinting = fontations_ffi::make_mono_hinting_instance(fOutlines, ppem,
-+                                                                        fBridgeNormalizedCoords);
++            fLdsGdiHinting = fontations_ffi::make_mono_hinting_instance(*fOutlines, ppem,
++                                                                        *fBridgeNormalizedCoords);
 +        }
 +        fontations_ffi::BridgeScalerMetrics metrics;
 +        if (generatePathForGlyphId(glyphId, ppem, **fLdsGdiHinting, metrics) &&
@@ -257,10 +257,10 @@ LDS-Features: gdi_advances_win
      // yScale is only used if hintinInstance is set to Unhinted,
      // otherwise the size is controlled by the configured hintingInstance.
      // hintingInstance argument is needed as COLRv1 drawing performs unhinted,
-@@ -595,17 +766,32 @@
+@@ -599,17 +770,32 @@
          float x_advance = 0.0f;
          x_advance = fontations_ffi::unhinted_advance_width_or_zero(
-                 fBridgeFontRef, fScale.y(), fBridgeNormalizedCoords, glyph.getGlyphID());
+                 *fBridgeFontRef, fScale.y(), *fBridgeNormalizedCoords, glyph.getGlyphID());
 -        if (doLinearMetrics && fLdsDesignUpem > 0) {
 +        // Local Device Studio (patch 0107): a Windows identity's linear advance (0106's) is
 +        // DirectWrite's whatever Skia draws here, the glyph's bitmap or its outline
@@ -273,10 +273,10 @@ LDS-Features: gdi_advances_win
              const float upem = fLdsDesignUpem;
 -            x_advance = fScale.y() *
 -                        fontations_ffi::unhinted_advance_width_or_zero(
--                                fBridgeFontRef, upem, fBridgeNormalizedCoords, glyph.getGlyphID()) /
+-                                *fBridgeFontRef, upem, *fBridgeNormalizedCoords, glyph.getGlyphID()) /
 -                        upem;
 +            const float units = fontations_ffi::unhinted_advance_width_or_zero(
-+                    fBridgeFontRef, upem, fBridgeNormalizedCoords, glyph.getGlyphID());
++                    *fBridgeFontRef, upem, *fBridgeNormalizedCoords, glyph.getGlyphID());
 +            if (fLdsGdiTextSize > 0) {
 +                // Local Device Studio (patch 0107): GDI's whole pixels at the rounded size (one more
 +                // for the bold simulation), DirectWrite's design units of them, rounded by Skia at
@@ -296,7 +296,7 @@ LDS-Features: gdi_advances_win
              fontations_ffi::BridgeScalerMetrics scalerMetrics;
              if (auto generatedPath = generatePathImpl(glyph.getGlyphID(),
                                                        scalerMetrics)) {
-@@ -738,7 +924,7 @@
+@@ -742,7 +928,7 @@
              matrix.mapRect(&bounds);
              mx.bounds = SkRect::Make(bounds.roundOut());
  
@@ -305,7 +305,7 @@ LDS-Features: gdi_advances_win
                  mx.advance = matrix.mapVector(bitmapMetrics.advance, 0);
              }
          } else {
-@@ -1005,6 +1191,16 @@
+@@ -1009,6 +1195,16 @@
      rust::Box<fontations_ffi::BridgeHintingInstance> fHintingInstance;
      bool fDoLinearMetrics = false;
      uint16_t fLdsDesignUpem = 0;  // Local Device Studio (patch 0106)
@@ -322,7 +322,7 @@ LDS-Features: gdi_advances_win
      // Keeping the path extraction target buffers around significantly avoids
      // allocation churn.
      SkMutex fPathMutex;
-@@ -1048,6 +1244,8 @@
+@@ -1052,6 +1248,8 @@
      fusedArgs.setCollectionIndex(fTtcIndex);
      fusedArgs.setVariationDesignPosition({fusedDesignPosition.get(), SkToInt(numAxes)});
      fusedArgs.setPalette(args.getPalette());
@@ -331,7 +331,7 @@ LDS-Features: gdi_advances_win
  
      rust::cxxbridge1::Box<fontations_ffi::BridgeNormalizedCoords> normalized_args =
              make_normalized_coords(*fBridgeFontRef, fusedArgs.getVariationDesignPosition());
-@@ -1064,13 +1262,16 @@
+@@ -1068,13 +1266,16 @@
              resolve_palette(*fBridgeFontRef, args.getPalette().index, argPaletteOverrides);
  
      if (fPalette.size() != newPalette.size() ||
@@ -351,7 +351,7 @@ LDS-Features: gdi_advances_win
      return this->onCreateScalerContextAsProxyTypeface(effects, desc, nullptr);
 --- a/third_party/skia/src/ports/SkTypeface_fontations_priv.h
 +++ b/third_party/skia/src/ports/SkTypeface_fontations_priv.h
-@@ -240,9 +240,13 @@
+@@ -247,9 +247,13 @@
      int onGetVariationDesignParameters(SkSpan<SkFontParameters::Variation::Axis>) const override;
      int onGetTableTags(SkSpan<SkFontTableTag>) const override;
      size_t onGetTableData(SkFontTableTag, size_t, size_t, void*) const override;

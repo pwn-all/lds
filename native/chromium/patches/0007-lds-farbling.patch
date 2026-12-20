@@ -60,7 +60,7 @@ LDS-Features: profile_noise profile_noise_v3
 +#endif  // THIRD_PARTY_BLINK_RENDERER_CORE_CANVAS_INTERVENTIONS_LDS_FARBLING_H_
 --- a/third_party/blink/renderer/core/html/canvas/html_canvas_element.cc
 +++ b/third_party/blink/renderer/core/html/canvas/html_canvas_element.cc
-@@ -61,6 +61,7 @@
+@@ -62,6 +62,7 @@
  #include "third_party/blink/renderer/bindings/core/v8/v8_image_encode_options.h"
  #include "third_party/blink/renderer/bindings/core/v8/v8_union_element_elementimage.h"
  #include "third_party/blink/renderer/bindings/core/v8/v8_update_element_geometry_options.h"
@@ -68,7 +68,7 @@ LDS-Features: profile_noise profile_noise_v3
  #include "third_party/blink/renderer/core/css/css_font_selector.h"
  #include "third_party/blink/renderer/core/css/style_change_reason.h"
  #include "third_party/blink/renderer/core/css/style_engine.h"
-@@ -1437,6 +1438,16 @@
+@@ -1481,6 +1482,16 @@
        ImageEncoderUtils::ToEncodingMimeType(mime_type);
  
    scoped_refptr<StaticBitmapImage> image_bitmap = Snapshot(source_buffer);
@@ -85,7 +85,7 @@ LDS-Features: profile_noise profile_noise_v3
    if (image_bitmap) {
      std::unique_ptr<ImageDataBuffer> data_buffer =
          ImageDataBuffer::Create(image_bitmap);
-@@ -1551,6 +1562,9 @@
+@@ -1595,6 +1606,9 @@
    }
  
    if (async_creator) {
@@ -136,7 +136,7 @@ LDS-Features: profile_noise profile_noise_v3
    void IdleTaskCompleteTimeoutEvent();
 --- a/third_party/blink/renderer/core/html/canvas/canvas_async_blob_creator.cc
 +++ b/third_party/blink/renderer/core/html/canvas/canvas_async_blob_creator.cc
-@@ -11,6 +11,7 @@
+@@ -12,6 +12,7 @@
  #include "third_party/blink/public/platform/platform.h"
  #include "third_party/blink/public/platform/task_type.h"
  #include "third_party/blink/renderer/bindings/core/v8/script_promise_resolver.h"
@@ -144,7 +144,7 @@ LDS-Features: profile_noise profile_noise_v3
  #include "third_party/blink/renderer/core/dom/document.h"
  #include "third_party/blink/renderer/core/dom/dom_exception.h"
  #include "third_party/blink/renderer/core/execution_context/execution_context.h"
-@@ -234,6 +235,22 @@
+@@ -235,6 +236,22 @@
  
  CanvasAsyncBlobCreator::~CanvasAsyncBlobCreator() = default;
  
@@ -167,7 +167,7 @@ LDS-Features: profile_noise profile_noise_v3
  void CanvasAsyncBlobCreator::Dispose() {
    // Eagerly let go of references to prevent retention of these
    // resources while any remaining posted tasks are queued.
-@@ -242,6 +259,7 @@
+@@ -243,6 +260,7 @@
    script_promise_resolver_.Clear();
    image_ = nullptr;
    skia_image_ = nullptr;
@@ -175,26 +175,26 @@ LDS-Features: profile_noise profile_noise_v3
    encoded_image_.clear();
  }
  
-@@ -315,6 +333,9 @@
+@@ -316,6 +334,9 @@
        // we do not need to use background task runner to reduce load on main.
        // So we just directly encode images on the worker thread.
        Vector<unsigned char> encoded_image;
 +      if (lds_noise_) {
 +        lds_noise_->Fill(src_data_.height());
 +      }
-       if (!EncodeImage(ImageDataBuffer::Create(src_data_), mime_type_, quality,
-                        &encoded_image)) {
-         context_->GetTaskRunner(TaskType::kCanvasBlobSerialization)
-@@ -339,7 +360,7 @@
-                          &CanvasAsyncBlobCreator::EncodeImageOnEncoderThread,
-                          MakeCrossThreadHandle(this), parent_frame_task_runner_,
-                          skia_image_, ImageDataBuffer::Create(src_data_),
--                         mime_type_, quality));
-+                         mime_type_, quality, std::move(lds_noise_)));
+       if (!EncodeImage(
+               ImageDataBuffer::Create(src_data_, image_->GetHdrMetadata()),
+               mime_type_, quality, &encoded_image)) {
+@@ -343,7 +364,7 @@
+               MakeCrossThreadHandle(this), parent_frame_task_runner_,
+               skia_image_,
+               ImageDataBuffer::Create(src_data_, image_->GetHdrMetadata()),
+-              mime_type_, quality));
++              mime_type_, quality, std::move(lds_noise_)));
      }
    } else {
      // Progressive encoding case, see (1) in function comment.
-@@ -401,6 +422,9 @@
+@@ -405,6 +426,9 @@
        return;
      }
  
@@ -204,7 +204,7 @@ LDS-Features: profile_noise profile_noise_v3
      if (!encoder_->encodeRows(1)) {
        idle_task_status_ = kIdleTaskFailed;
        CreateNullAndReturnResult();
-@@ -432,6 +456,9 @@
+@@ -436,6 +460,9 @@
  
    // Continue encoding from the last completed row
    for (int y = num_rows_completed_; y < src_data_.height(); ++y) {
@@ -214,7 +214,7 @@ LDS-Features: profile_noise profile_noise_v3
      if (!encoder_->encodeRows(1)) {
        idle_task_status_ = kIdleTaskFailed;
        CreateNullAndReturnResult();
-@@ -504,8 +531,12 @@
+@@ -508,8 +535,12 @@
      sk_sp<SkImage> skia_image,
      std::unique_ptr<ImageDataBuffer> data_buffer,
      ImageEncodingMimeType mime_type,
@@ -230,9 +230,9 @@ LDS-Features: profile_noise profile_noise_v3
                     &encoded_image)) {
 --- a/third_party/blink/renderer/platform/graphics/exported_canvas_resource.h
 +++ b/third_party/blink/renderer/platform/graphics/exported_canvas_resource.h
-@@ -39,8 +39,14 @@
-     return GetResourceForTesting()->GetSharedImage();
-   }
+@@ -55,11 +55,17 @@
+ 
+   gpu::SyncToken GetSyncTokenForTesting() const { return sync_token_; }
  
 +  // Local Device Studio (lds_farbling.h): whether a WebGL context produced the frame, so that a
 +  // transferControlToOffscreen() placeholder exports it with the rule its OffscreenCanvas uses.
@@ -240,14 +240,17 @@ LDS-Features: profile_noise profile_noise_v3
 +  bool LdsWebGL() const { return lds_webgl_; }
 +
   private:
-   scoped_refptr<CanvasResource> resource_;
-+  bool lds_webgl_ = false;
- };
+   bool is_cross_thread() const {
+     return base::PlatformThread::CurrentRef() != owning_thread_ref_;
+   }
  
- }  // namespace blink
++  bool lds_webgl_ = false;
+   bool origin_clean_ = true;
+   bool is_lost_ = false;
+   gpu::SyncToken last_access_sync_token_;
 --- a/third_party/blink/renderer/core/offscreencanvas/offscreen_canvas.cc
 +++ b/third_party/blink/renderer/core/offscreencanvas/offscreen_canvas.cc
-@@ -578,6 +578,7 @@
+@@ -613,6 +613,7 @@
      auto* async_creator = MakeGarbageCollected<CanvasAsyncBlobCreator>(
          image_bitmap, options, function_type, start_time, execution_context,
          resolver);
@@ -255,7 +258,7 @@ LDS-Features: profile_noise profile_noise_v3
      async_creator->ScheduleAsyncBlobCreation(options->quality());
      return resolver->Promise();
    }
-@@ -797,6 +798,7 @@
+@@ -832,6 +833,7 @@
      return false;
    }
    exported_resource->SetOriginClean(OriginClean());
@@ -274,7 +277,7 @@ LDS-Features: profile_noise profile_noise_v3
  #include "third_party/blink/renderer/core/execution_context/execution_context.h"
  #include "third_party/blink/renderer/core/frame/local_dom_window.h"
  #include "third_party/blink/renderer/core/frame/local_frame.h"
-@@ -5538,7 +5540,107 @@
+@@ -5589,7 +5591,107 @@
      if (!binder.Succeeded()) {
        return;
      }
@@ -393,7 +396,7 @@ LDS-Features: profile_noise profile_noise_v3
  #include "base/memory/raw_ptr_exclusion.h"
  #include "base/memory/scoped_refptr.h"
  #include "base/numerics/checked_math.h"
-@@ -938,6 +939,9 @@
+@@ -947,6 +948,9 @@
    bool draw_buffers_supported_;
  
    GLenum read_buffer_of_default_framebuffer_;

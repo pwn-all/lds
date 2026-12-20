@@ -433,6 +433,29 @@ def test_the_series_applies_to_pristine_sources_without_fuzz_or_offset():
     assert pt.check(_pristine()) == []
 
 
+def test_profile_hooks_run_in_the_expected_order_on_the_patched_sources(tmp_path):
+    """An offset or a repeated block can put a hook in the wrong method even when a regenerated diff applies."""
+    pt._copy_touched(_pristine(), tmp_path, SERIES)
+    pt.apply(tmp_path)
+
+    def method(path, name):
+        source = (tmp_path / path).read_text()
+        return source.split(f"void {name}(", 1)[1].split("\n}", 1)[0]
+
+    cached = method("services/device/geolocation/geolocation_context.cc", "GeolocationContext::QueryCachedPosition")
+    assert cached.index("geoposition_override_->Clone()") < cached.index("LdsPosition()") < cached.index(
+        "GeolocationProvider::GetInstance()->GetCachedPosition()"
+    )
+    assert "std::move(callback).Run(std::move(lds));\n    return;" in cached
+    text = method("content/browser/renderer_host/render_widget_host_impl.cc", "RenderWidgetHostImpl::TextInputStateChanged")
+    assert text.index("if (evicted)") < text.index("LdsSoftKeyboardFocusChanged(") < text.index(
+        "saved_text_input_state_for_suppression_.reset()"
+    )
+    shutdown = method("third_party/blink/renderer/core/workers/worker_thread.cc",
+                      "WorkerThread::PrepareForShutdownOnWorkerThread")
+    assert shutdown.index("UnthrottleCurrentThread()") < shutdown.index("is_shutdown_deferred_")
+
+
 def test_a_frame_rate_lds_sets_takes_the_synthetic_time_source():
     """Windows desktop session: --lds-max-fps=10 left requestAnimationFrame at 17.5 ms. Windows' DirectComposition
     vsync source and macOS' display link pace frames without DelayBasedTimeSource, so with --lds-max-fps or 0049's

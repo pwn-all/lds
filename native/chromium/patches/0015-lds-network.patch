@@ -120,6 +120,35 @@ LDS-Features: proxy_locked ipv4_only
        !query_types.Has(DnsQueryType::AAAA)) {
      // The caller disabled the AAAA query due to lack of detected IPv6 support.
      // (See SystemHostResolverCall for rationale).
+--- a/net/dns/host_resolver_manager_job.cc
++++ b/net/dns/host_resolver_manager_job.cc
+@@ -27,6 +27,7 @@
+ #include "net/base/address_family.h"
+ #include "net/base/ech_mode.h"
+ #include "net/base/features.h"
++#include "net/base/lds_ipv4_only.h"
+ #include "net/base/network_anonymization_key.h"
+ #include "net/base/network_handle.h"
+ #include "net/base/prioritized_dispatcher.h"
+@@ -915,10 +916,17 @@
+                          key_.GetTargetNetwork());
+   }
+ 
++  // Local Device Studio: SystemHostResolverCall retries a loopback result
++  // with AF_UNSPEC for a family chosen by the IPv6 probe. Keep an explicit
++  // IPv4 restriction on that retry without changing the job or cache key.
++  HostResolverFlags flags = key_.flags;
++  if (LdsIpv4Only()) {
++    flags &= ~HOST_RESOLVER_DEFAULT_FAMILY_SET_DUE_TO_NO_IPV6;
++  }
+   system_task_ = HostResolverSystemTask::Create(
+       std::string(key_.host.GetHostnameWithoutBrackets()),
+       HostResolver::DnsQueryTypeSetToAddressFamily(key_.query_types),
+-      key_.flags, priority(), resolver_->host_resolver_system_params_, net_log_,
++      flags, priority(), resolver_->host_resolver_system_params_, net_log_,
+       key_.GetTargetNetwork(), std::move(cache_params));
+ 
+   // Start() could be called from within Resolve(), hence it must NOT directly
 --- a/net/socket/tcp_socket_posix.cc
 +++ b/net/socket/tcp_socket_posix.cc
 @@ -29,6 +29,7 @@

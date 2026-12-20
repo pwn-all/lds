@@ -472,16 +472,31 @@ def test_profile_hooks_run_in_the_expected_order_on_the_patched_sources(tmp_path
     ) < created.index("client_->SocketCreated(local_address, remote_address)")
     # --lds-ipv4-only sends no AAAA, including localhost and an AAAA-only lookup.
     resolver = (tmp_path / "net/dns/host_resolver_manager.cc").read_text()
-    assert "LdsIpv4Only() && job_key.query_types.size() == 1" in resolver
-    assert resolver.index("LdsIpv4Only() && job_key.query_types.size() == 1") < resolver.index(
-        "CreateTaskSequence(job_key, cache_usage, secure_dns_policy, out_tasks)"
-    )
+    local = resolver.split("HostResolverManager::ResolveLocally(", 1)[1].split("\n}", 1)[0]
+    before_tasks, _ = local.split("CreateTaskSequence(job_key, cache_usage, secure_dns_policy, out_tasks)", 1)
+    assert (
+        "if (LdsIpv4Only() && job_key.query_types.size() == 1 && job_key.query_types.Has(DnsQueryType::AAAA)) "
+        "{ return HostCache::Entry(ERR_NAME_NOT_RESOLVED, HostCache::Entry::SOURCE_UNKNOWN); }"
+    ) in " ".join(before_tasks.split())
     localhost = resolver.split("HostResolverManager::ServeLocalhost(", 1)[1].split("\n}", 1)[0]
     assert "!LdsIpv4Only() && default_family_due_to_no_ipv6" in localhost
     hosts = resolver.split("HostResolverManager::ServeFromHosts(", 1)[1].split("\n}", 1)[0]
     assert "!LdsIpv4Only() && default_family_due_to_no_ipv6" in hosts
     host = method("services/network/p2p/socket_manager.cc", "P2PSocketManager::GetHostAddress")
-    assert host.index("LdsIpv4Only()") < host.index("LdsRelayResolver::Start")
+    before_relay, _ = host.split("LdsRelayResolver::Start", 1)
+    assert (
+        "if (net::LdsIpv4Only() && address_family == net::ADDRESS_FAMILY_IPV6) "
+        "{ std::move(callback).Run(net::IPAddressList()); return; }"
+    ) in " ".join(before_relay.split())
+
+    # A system lookup must keep AF_INET even when all the answers are loopback.
+    system = method("net/dns/host_resolver_manager_job.cc", "HostResolverManager::Job::StartSystemTask")
+    flags, create = system.split("HostResolverSystemTask::Create(", 1)
+    assert (
+        "HostResolverFlags flags = key_.flags; if (LdsIpv4Only()) "
+        "{ flags &= ~HOST_RESOLVER_DEFAULT_FAMILY_SET_DUE_TO_NO_IPV6; }"
+    ) in " ".join(flags.split())
+    assert "DnsQueryTypeSetToAddressFamily(key_.query_types), flags, priority()" in " ".join(create.split())
 
 
 def test_a_frame_rate_lds_sets_takes_the_synthetic_time_source():

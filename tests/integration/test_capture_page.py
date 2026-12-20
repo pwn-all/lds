@@ -30,6 +30,7 @@ from lds.devicelab.schemas import CONTROL_SET, DeviceSnapshotDoc
 from lds.devicelab.validator import validate_snapshot
 from lds.diagnostics.testlab import self_signed, server_ssl
 from tests.conftest import NATIVE_CHROME, chromium_or_skip, lds_build_json
+from tests.support.capture_catalog import capture_catalog
 
 PAGE = Path(__file__).resolve().parents[2] / "backend/lds/web/dist/capture.html"
 SW = PAGE.with_name("capture-sw.js")  # the page's service worker, built beside it
@@ -41,29 +42,8 @@ pytestmark = [
     pytest.mark.skipif(not PAGE.is_file(), reason="capture page not built (cd frontend && npm run build)"),
 ]
 
-# Design §3 parameter catalog v1.
-CATALOG = {
-    "platform": "os_family os_version architecture bitness model mobile form_factors navigator_platform user_agent "
-    "ua_data",
-    "cpu": "logical_processors device_memory_gb model timer_resolution_ms wasm wasm_simd wasm_threads shared_array_buffer "
-    "math nan_sign libm_trig js_engine performance",
-    "gpu": "webgl.available webgl.version webgl.glsl_version webgl.vendor webgl.renderer webgl.unmasked_vendor "
-    "webgl.unmasked_renderer webgl.extensions webgl.limits webgl.precision webgl2.available webgl2.version "
-    "webgl2.glsl_version webgl2.extensions webgl2.limits webgpu.available webgpu.adapter webgpu.features "
-    "webgpu.limits backend webgl.context_attributes webgl.extension_parameters webgpu.wgsl_features webgpu.adapters "
-    "webgl.power_preference",
-    "display": "screen_width screen_height avail_width avail_height inner_width inner_height outer_width outer_height "
-    "device_pixel_ratio color_depth pixel_depth orientation refresh_rate_hz color_gamut dynamic_range extended "
-    "media_features",
-    "audio": "sample_rate base_latency output_latency max_channel_count channel_count state offline_render_hash "
-    "offline_rates output_devices compressor_sum noise offline_render_masked buffer_integrity",
-    "fonts": "method complete families faces candidates coverage preferences",
-    "browser": "family version engine languages language timezone locale cookie_enabled pdf_viewer max_touch_points "
-    "touch pointer hover color_scheme reduced_motion storage_quota_mb navigator_extras headless_inputs worker_scopes "
-    "iframe_parity timezone_engine tls_hello http2 http_headers tcp_syn quic_hello",
-    "capabilities": "apis video_codecs audio_codecs answers global_keys webrtc_codecs intl_output storage_flags",
-    "render": "canvas_geometry canvas_text canvas_encoders text_metrics canvas_noise canvas_cpu dom_rects emoji_metrics",
-}
+# Every name the capture page emits (catalog.ts)
+CATALOG = capture_catalog()
 # Engine output on the capture's fixed recipes: the same in every load of the same browser.
 ENGINE_OUTPUT = (
     ("render", "canvas_geometry"),
@@ -144,7 +124,7 @@ def _recompute(samples: list[float]) -> tuple[dict[str, float], list[int]]:
 def _check(data: dict[str, Any], benchmarks: list[str]) -> DeviceSnapshotDoc:
     doc = DeviceSnapshotDoc.model_validate(data)
     seen = {(o.category, o.name) for o in doc.observations}
-    missing = [f"{c}.{n}" for c, names in CATALOG.items() for n in names.split() if (c, n) not in seen]
+    missing = [f"{c}.{n}" for c, names in CATALOG.items() for n in names if (c, n) not in seen]
     assert not missing, missing
     assert doc.obs("cpu", "model").status != "available"  # type: ignore[union-attr]
     assert doc.value("platform", "user_agent")
@@ -229,6 +209,8 @@ async def test_verify_mode_posts_a_valid_snapshot(lab: dict[str, Any]) -> None:
         assert b.correct is True, b.name
     _workers_answer(doc)
     assert doc.obs("browser", "tls_hello").note == "no network echo on this capture server"  # type: ignore[union-attr]
+    style = doc.value("capabilities", "global_keys")["computed_style"]  # the engine's properties, not the page's
+    assert "color" in style and [k for k in style if k.startswith("--")] == [], style[:5]
 
 
 def _workers_answer(doc: DeviceSnapshotDoc, service: bool = True) -> dict[str, Any]:

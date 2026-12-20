@@ -10,17 +10,11 @@ from lds.devicelab.report import build_report
 from lds.devicelab.resolve import COMPARED, COMPARED_VIEW, OWN, resolve
 from lds.devicelab.schemas import DeviceSnapshotDoc, LabProfileCreate
 from lds.devicelab.validator import CATALOG
+from tests.support.capture_catalog import capture_catalog
 from tests.unit.test_devicelab_report import VERSION, by_param, host_doc, patched_host
 from tests.unit.test_devicelab_validator import SAMPLE_1_11, upgrade
 
 ROOT = Path(__file__).resolve().parents[2]
-
-
-def capture_catalog() -> dict[str, list[str]]:
-    """CATALOG of capture/src/core/collect/catalog.ts: every name a capture emits, per category."""
-    src = (ROOT / "capture/src/core/collect/catalog.ts").read_text(encoding="utf-8")
-    body = src[src.index("export const CATALOG = {") : src.index("} as const satisfies")]
-    return {m[1]: re.findall(r"'([a-z0-9_.]+)'", m[2]) for m in re.finditer(r"(\w+): \[(.*?)\]", body, re.S)}
 
 
 def test_the_backend_catalog_is_the_capture_pages():

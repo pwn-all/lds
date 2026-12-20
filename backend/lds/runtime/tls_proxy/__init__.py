@@ -740,8 +740,17 @@ def _serve_websocket(
 
 
 def _chunks(resp: Any) -> Any:
-    """The body of a streamed response chunk by chunk, of a read one (HTTP/3) at once."""
-    return resp.iter_content() if getattr(resp, "queue", None) else [resp.content]
+    """The body of a streamed response chunk by chunk, of a read one at once.
+
+    curl_cffi 0.17 streams without a `queue` attribute and leaves `.content` empty until the stream is read.
+    """
+    content = getattr(resp, "content", b"") or b""
+    if content:
+        return [content]
+    try:
+        return resp.iter_content()
+    except AssertionError:  # stream mode is not enabled: the body is already in .content
+        return [content]
 
 
 def _headers(resp: Any) -> list[tuple[str, str]]:

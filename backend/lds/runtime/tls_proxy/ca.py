@@ -84,8 +84,9 @@ class LocalCA:
             )
             .sign(self.ca_key, hashes.SHA256())
         )
-        self._ca_key_path.write_bytes(_key_pem(self.ca_key))
-        self._ca_key_path.chmod(0o600)
+        fd = os.open(self._ca_key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(_key_pem(self.ca_key))
         self._ca_cert_path.write_bytes(self.ca_pem)
 
     @property

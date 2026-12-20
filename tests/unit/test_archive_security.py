@@ -1,4 +1,6 @@
+import gzip
 import io
+import struct
 import tarfile
 import zipfile
 
@@ -6,6 +8,7 @@ import pytest
 
 from lds.core.errors import LdsError
 from lds.services.archive import SafeZip, extract_tar
+from lds.services.runtime_imports import extract_runtime
 
 ALLOWED = {"manifest.json", "profile.json"}
 
@@ -82,8 +85,6 @@ def test_tar_checksums_and_size(tmp_path):
 
 
 def test_zip_rejects_lzma_duplicates_and_corrupt_entries(tmp_path):
-    import struct
-
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_LZMA) as z:
         z.writestr("profile.json", b"\0" * (2 << 20))
@@ -98,7 +99,8 @@ def test_zip_rejects_lzma_duplicates_and_corrupt_entries(tmp_path):
     dup = io.BytesIO()
     with zipfile.ZipFile(dup, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("profile.json", b"{}")
-        z.writestr("profile.json", b"{}")
+        with pytest.warns(UserWarning, match="Duplicate name"):
+            z.writestr("profile.json", b"{}")
     with pytest.raises(LdsError) as e:
         SafeZip(dup.getvalue(), allowed=ALLOWED, max_total=1 << 20)
     assert e.value.code == "bad_zip"
@@ -116,26 +118,70 @@ def test_zip_rejects_lzma_duplicates_and_corrupt_entries(tmp_path):
     assert e.value.code == "bad_zip" and not (tmp_path / "profile.json").exists()
 
 
-def test_tar_bomb_is_rejected_before_decompressing_body(tmp_path):
-    import time
-
-    bomb = tmp_path / "bomb.tar.gz"
-    with tarfile.open(bomb, "w:gz") as t:
-        info = tarfile.TarInfo("big.bin")
-        info.size = 200 << 20
-
-        class ZeroStream:
-            def __init__(self, n: int) -> None:
-                self.left = n
-
-            def read(self, k: int = -1) -> bytes:
-                n = self.left if k < 0 else min(k, self.left)
-                self.left -= n
-                return b"\0" * n
-
-        t.addfile(info, ZeroStream(200 << 20))
-    t0 = time.monotonic()
+@pytest.mark.parametrize("runtime", [False, True])
+@pytest.mark.parametrize("kind", [tarfile.REGTYPE, tarfile.XHDTYPE, tarfile.GNUTYPE_LONGNAME])
+def test_tar_rejects_oversized_headers_before_reading_body(tmp_path, runtime, kind):
+    # Only the header is present. Reading the body would report a truncated archive instead.
+    info = tarfile.TarInfo("large")
+    info.type, info.size = kind, 7 << 30
+    archive = tmp_path / "large.tar.gz"
+    archive.write_bytes(gzip.compress(info.tobuf()))
+    dest = tmp_path / "out"
     with pytest.raises(LdsError) as e:
-        extract_tar(bomb, tmp_path / "out", max_bytes=1024)
-    assert e.value.code == "archive_too_large" and time.monotonic() - t0 < 0.5
+        if runtime:
+            extract_runtime(archive, dest)
+        else:
+            extract_tar(archive, dest, max_bytes=1024)
+    assert e.value.code == "archive_too_large"
+    assert not list(dest.iterdir())
+
+
+@pytest.mark.parametrize("runtime", [False, True])
+@pytest.mark.parametrize("invalid", ["encrypted", "short", "version"])
+def test_invalid_zip_entries_return_archive_errors(tmp_path, runtime, invalid):
+    data = bytearray(make_zip([("profile.json", b"{}", 0)]))
+    cd = data.index(b"PK\x01\x02")
+    if invalid == "encrypted":
+        data[cd + 8] |= 1
+    elif invalid == "version":
+        data[cd + 6] = 99
+    else:
+        struct.pack_into("<I", data, cd + 24, 3)
+    archive = tmp_path / "file.zip"
+    archive.write_bytes(data)
+    with pytest.raises(LdsError) as e:
+        if runtime:
+            extract_runtime(archive, tmp_path / "out")
+        else:
+            SafeZip(bytes(data), allowed=ALLOWED, max_total=1024).read("profile.json")
+    assert e.value.code == ("bad_archive" if runtime else "bad_zip")
+
+
+@pytest.mark.parametrize("names", [("dir/file", "./dir/file"), ("dir", "dir/file"), ("dir/file", "dir")])
+def test_runtime_zip_rejects_conflicting_targets_before_writing(tmp_path, names):
+    archive = tmp_path / "file.zip"
+    archive.write_bytes(make_zip([(n, b"data", 0) for n in names]))
+    with pytest.raises(LdsError) as e:
+        extract_runtime(archive, tmp_path / "out")
+    assert e.value.code == "bad_archive"
     assert not list((tmp_path / "out").iterdir())
+
+
+def test_tar_checksums_only_apply_to_extracted_files(tmp_path):
+    import hashlib
+
+    (tmp_path / "other").write_bytes(b"abc")
+    archive = tmp_path / "data.tar.gz"
+    make_tar(archive, [("file", "file")])
+    with pytest.raises(LdsError) as e:
+        extract_tar(archive, tmp_path / "out", max_bytes=1024, expected={"../other": hashlib.sha256(b"abc").hexdigest()})
+    assert e.value.code == "integrity"
+
+
+def test_zip_cleanup_preserves_existing_file(tmp_path):
+    data = make_zip([("profile.json", b"{}", 0)])
+    existing = tmp_path / "profile.json"
+    existing.write_bytes(b"original")
+    with pytest.raises(FileExistsError):
+        SafeZip(data, allowed=ALLOWED, max_total=1024).extract("profile.json", tmp_path)
+    assert existing.read_bytes() == b"original"

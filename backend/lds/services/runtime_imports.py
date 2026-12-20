@@ -14,7 +14,6 @@ import re
 import shutil
 import tarfile
 import zipfile
-import zlib
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -22,7 +21,14 @@ from lds.core.errors import Conflict, LdsError
 from lds.core.paths import ensure_private_dir, safe_join
 from lds.models.orm import BrowserBuild, new_id
 from lds.runtime.browser import discovery
-from lds.services.archive import ALLOWED_ZIP_COMPRESSION, MAX_TAR_ENTRIES, sha256_file
+from lds.services.archive import (
+    ALLOWED_ZIP_COMPRESSION,
+    MAX_TAR_ENTRIES,
+    TAR_ERRORS,
+    ZIP_ERRORS,
+    LimitedTarInfo,
+    sha256_file,
+)
 from lds.services.consistency import UNVERIFIED_HINT
 
 MAX_EXTRACT = 6 * 1024 * 1024 * 1024
@@ -58,7 +64,8 @@ def extract_runtime(archive: Path, dest: Path) -> None:
                 infos = z.infolist()
                 if len(infos) > MAX_TAR_ENTRIES:
                     raise LdsError("archive_too_many_files", "archive has too many entries")
-                seen: set[str] = set()
+                seen: set[Path] = set()
+                dirs = {root}
                 for info in infos:
                     name = info.filename
                     parts = PurePosixPath(name).parts
@@ -69,13 +76,20 @@ def extract_runtime(archive: Path, dest: Path) -> None:
                         raise LdsError("path_traversal", f"unsafe path in archive: {name!r}")
                     if (info.external_attr >> 16) & 0o170000 == 0o120000:
                         raise LdsError("archive_link", f"symlink in zip: {name}")
+                    if target in seen or (not info.is_dir() and target in dirs):
+                        raise LdsError("bad_archive", f"conflicting entry in zip: {name}")
+                    for parent in target.parents:
+                        if parent in dirs:
+                            break
+                        if parent in seen:
+                            raise LdsError("bad_archive", f"file used as directory in zip: {name}")
+                        dirs.add(parent)
                     if info.is_dir():
+                        dirs.add(target)
                         continue
-                    if name in seen:
-                        raise LdsError("bad_archive", f"duplicate entry in zip: {name}")
-                    seen.add(name)
-                    if info.compress_type not in ALLOWED_ZIP_COMPRESSION:
-                        raise LdsError("bad_archive", f"unsupported zip compression method for {name}")
+                    seen.add(target)
+                    if info.flag_bits & 1 or info.compress_type not in ALLOWED_ZIP_COMPRESSION:
+                        raise LdsError("bad_archive", f"unsupported zip encryption or compression for {name}")
                     total += info.file_size
                     if total > MAX_EXTRACT:
                         raise LdsError("archive_too_large", "archive expands beyond 6 GiB")
@@ -92,14 +106,16 @@ def extract_runtime(archive: Path, dest: Path) -> None:
                             if written > MAX_EXTRACT:
                                 raise LdsError("archive_too_large", "archive expands beyond 6 GiB")
                             out.write(chunk)
+                        if out.tell() != info.file_size:
+                            raise LdsError("bad_archive", f"truncated ZIP entry {info.filename}")
                     mode = (info.external_attr >> 16) & 0o777
                     if mode:
                         target.chmod(mode & 0o755)
-        except (zipfile.BadZipFile, zlib.error, EOFError) as e:
+        except ZIP_ERRORS as e:
             raise LdsError("bad_archive", f"corrupted zip archive: {e}") from e
         return
     try:
-        with tarfile.open(archive, "r:*") as tar:
+        with tarfile.open(archive, "r:*", tarinfo=LimitedTarInfo) as tar:
             members: list[tarfile.TarInfo] = []
             while (m := tar.next()) is not None:
                 if len(members) >= MAX_TAR_ENTRIES:
@@ -114,7 +130,7 @@ def extract_runtime(archive: Path, dest: Path) -> None:
             tar.extractall(dest, members=members, filter="data")
     except tarfile.FilterError as e:
         raise LdsError("archive_unsafe", f"unsafe archive member: {e}") from e
-    except (tarfile.TarError, EOFError, zlib.error) as e:
+    except TAR_ERRORS as e:
         raise LdsError("bad_archive", "not a zip or tar archive") from e
 
 

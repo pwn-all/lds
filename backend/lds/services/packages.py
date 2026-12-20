@@ -43,7 +43,7 @@ from lds.security.crypto import (
     encrypt_with_passphrase,
 )
 from lds.security.secrets import REF_PREFIX, is_ref, ref_id
-from lds.services.archive import SafeZip, extract_tar, sha256_file, tar_user_data
+from lds.services.archive import ZIP_ERRORS, SafeZip, extract_tar, sha256_file, tar_user_data
 from lds.services.data_lock import profile_in_use
 
 FORMAT = "lds-profile"
@@ -100,7 +100,7 @@ def _font_members(data: bytes) -> set[str]:
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as z:
             return {n for n in z.namelist() if FONT_MEMBER.fullmatch(n)}
-    except zipfile.BadZipFile:
+    except ZIP_ERRORS:
         return set()  # SafeZip reports it
 
 

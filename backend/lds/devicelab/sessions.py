@@ -25,7 +25,7 @@ from lds.devicelab.calibrate import calibrate, control_medians
 from lds.devicelab.profiles import referenced, spec_of
 from lds.devicelab.registry import changed
 from lds.devicelab.report import GPU_THROTTLE, THROTTLE, build_report, stun_tiers
-from lds.devicelab.resolve import REDUCED_LANGUAGES, direct_ice, noised_surfaces, resolve
+from lds.devicelab.resolve import REDUCED_LANGUAGES, SAFARI_PROTECTION_NOISE, direct_ice, noised_surfaces, resolve
 from lds.devicelab.schemas import (
     CONTROL_SET,
     GPU_SET,
@@ -462,13 +462,17 @@ class Sessions:
             if fallback is None or headless is not None:
                 break
             headless = r.env.model_copy(update={"headless": True})
-        if not await self._ice_network(base, host.features) and not webkit.wants_webkit(engines.snapshot_engine(docs)):
+        selected = engines.selected_docs(docs, r.sources)
+        engine = engines.snapshot_engine(selected)
+        chromium = not webkit.wants_webkit(engine)
+        if chromium and not await self._ice_network(base, host.features):
             r.rows = [direct_ice(x) for x in r.rows]  # no placeholder network, no candidate (WebKit: its own)
         if fallback is not None:
             r.env = r.env.model_copy(update={"headless": True})
             r.rows.append(fallback)
         # e.g. no seed: fail closed, on Chromium and on WebKitGTK (LDS_NOISE_KEY needs the seed too)
-        if noised_surfaces(spec.configuration_settings) and r.env.noise != "profile":
+        protected = not chromium and any(x.reason == SAFARI_PROTECTION_NOISE for x in r.rows)
+        if noised_surfaces(spec.configuration_settings) and r.env.noise != "profile" and not protected:
             raise LdsError("noise_unsupported", NOISE_UNSUPPORTED, status=422, hint=NOISE_HINT)
         # e.g. a WebKitGTK without patch 0048: the opt-in fails closed too
         if any(x.parameter == "fingerprint.noise_readback" and x.plan == "UNSUPPORTED" for x in r.rows):
@@ -482,7 +486,6 @@ class Sessions:
         if wants_mic and (mic := device_microphone(source, browser.get("media"), playable)) is not None:
             browser["media"] = mic
         cameras = self.c.extras.get("cameras")
-        chromium = not webkit.wants_webkit(engines.snapshot_engine(docs))  # WebKit lists the device's (patch 0039)
         file = "file_cameras" in host.features  # the engine plays the camera (patch 0065): every OS, no root
         if (
             chromium
@@ -497,7 +500,7 @@ class Sessions:
             and "capture_files" in host.webkit_features
         ):
             # WebKit's device camera (0039's label) plays the file camera's picture (0056) instead of a test pattern
-            listed = engines.webkit_device(docs).get("capture_devices") or []
+            listed = engines.webkit_device(selected).get("capture_devices") or []
             if first := next((d for d in listed if d[0] == "camera"), None):
                 browser["camera_id"] = await device_camera(cameras, first[1], actor, file=True)
         if body.start_url:
@@ -528,7 +531,7 @@ class Sessions:
                 "validation": rep.model_dump(mode="json"),
                 "host": host.summary(),
                 # engine routing: a WebKit device (Safari/iOS) verifies on the WebKit backend, not Chromium
-                "engine": engines.snapshot_engine(docs),
+                "engine": engine,
                 "snapshot_ids": sorted(referenced(spec)),
             },
             base_profile_id=body.base_profile_id,
@@ -664,7 +667,9 @@ class Sessions:
         if not webkit.available():
             raise LdsError("webkit_unavailable", f"no WebKit backend: {webkit.status()[1]}", status=503)
         sess = await self.get(sid)
-        docs, _ = await self.lab.registry.docs(set(sess.profile_doc["snapshot_ids"]))
+        sources = sess.profile_doc["resolved"]["sources"]
+        snapshots, _ = await self.lab.registry.docs(set(sources.values()))
+        docs = engines.selected_docs(snapshots, sources)
         env, rows = sess.profile_doc["resolved"]["env"], sess.profile_doc["resolved"]["rows"]
         network_id = (ctx.params.get("browser") or {}).get("network_id")
         start_check = await self.c.browsers.check_network(network_id, follow_exit=follows_exit(sess))  # as Chromium's
@@ -687,8 +692,15 @@ class Sessions:
         if tls_plan is not None:
             target = tls_plan.requested.get("impersonate") if isinstance(tls_plan.requested, dict) else None
             order = tls_plan.requested.get("header_order") if isinstance(tls_plan.requested, dict) else None
-            route = await tls.open_route(self.c, ctx.params.get("browser") or {}, str(target), session_id=sid, env=env,
-                                         start_check=start_check, header_order=order)  # fmt: skip
+            route = await tls.open_route(
+                self.c,
+                ctx.params.get("browser") or {},
+                str(target),
+                session_id=sid,
+                env=env,
+                start_check=start_check,
+                header_order=order if isinstance(order, str) else None,
+            )
         live = route if isinstance(route, tls.Route) else None
         browser = ctx.params.get("browser") or {}
         if live is None and (network_id or (browser.get("isolation") or "process") != "process"):

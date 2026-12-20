@@ -222,8 +222,9 @@ class LabProfiles:
         from lds.runtime import webkit
 
         spec = spec_of(await self.get(profile_id))
-        docs, _ = await self.lab.registry.docs(referenced(spec))
-        engine = engines.snapshot_engine(docs)
+        docs, status = await self.lab.registry.docs(referenced(spec))
+        browser = spec.configuration_settings.sources.get("browser", spec.source_snapshot_id)
+        engine = engines.snapshot_engine({"browser": docs[browser]}) if browser in docs else None
         if not webkit.wants_webkit(engine):
             raise LdsError(
                 "not_webkit",
@@ -234,7 +235,10 @@ class LabProfiles:
         if not webkit.available():
             raise LdsError("webkit_unavailable", f"no WebKit backend: {webkit.status()[1]}", status=503)
         res = resolve(spec, docs, await self.lab.host_info(), await self.lab.registry.browser_noise(set(docs)))
-        env = res.env.model_dump(mode="json", exclude_none=True) if res.env else {}
+        if res.env is None or "INVALID" in status.values() or any(i.severity == "error" for i in res.issues):
+            raise LdsError("invalid_profile", "cannot verify an invalid profile", status=422)
+        docs = engines.selected_docs(docs, res.sources)
+        env = res.env.model_dump(mode="json", exclude_none=True)
         return await asyncio.to_thread(engines.webkit_verify, env, docs, res.rows, font_dir=self.lab.fonts.dir)
 
     async def history(self, profile_id: str) -> builtins.list[dict[str, Any]]:

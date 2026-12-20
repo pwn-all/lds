@@ -443,3 +443,33 @@ async def test_snapshot_size_limit_and_doc_hint(api, container):
                                 "status": "available"})
     assert (await api.post("/device-lab/snapshots", json={"doc": doc})).status_code == 413
     assert (await api.post("/device-lab/snapshots", json={"doc": doc, "inbox_id": "x"})).status_code == 422
+
+
+async def test_webkit_session_preserves_the_planned_safari_protection(api, container, monkeypatch):
+    from types import SimpleNamespace
+
+    from lds.devicelab import sessions
+    from lds.devicelab.schemas import SessionCreate
+    from tests.unit.test_devicelab_engines import host
+
+    lab = container.extras["device_lab"]
+
+    async def with_protection(*args, **kwargs):
+        return host(webkit_features=frozenset({"fingerprinting_protections"}))
+
+    async def queued(*args, **kwargs):
+        return SimpleNamespace(id="queued")
+
+    monkeypatch.setattr(lab, "host_info", with_protection)
+    monkeypatch.setattr(sessions, "_page_built", lambda: None)
+    monkeypatch.setattr(container.jobs, "submit", queued)
+    doc = fixture("macos_safari_m1")
+    next(o for o in doc["observations"] if o["name"] == "canvas_noise").update(value={"exact": False}, status="available")
+    snap = (await api.post("/device-lab/snapshots", json={"doc": doc})).json()
+    prof = (await api.post("/device-lab/profiles", json={"name": "Safari", "source_snapshot_id": snap["id"],
+                                                       "configuration_settings": {"noise": "profile"}})).json()
+    row, job = await lab.sessions.create(SessionCreate(profile_id=prof["id"]), "test")
+    assert job == "queued" and row.profile_doc["engine"] == "webkit"
+    resolved = row.profile_doc["resolved"]
+    assert resolved["env"]["noise"] == "device"
+    assert next(r["plan"] for r in resolved["rows"] if r["parameter"] == "fingerprint.noise") == "NOT_REQUESTED"

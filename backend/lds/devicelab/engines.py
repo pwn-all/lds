@@ -65,7 +65,7 @@ from lds.devicelab.resolve import (
     camera_modes,
     merge_limits,
 )
-from lds.devicelab.schemas import CONTROL_SET, Adapter, DeviceSnapshotDoc, ExpectedRow, ReportRow
+from lds.devicelab.schemas import CATEGORIES, CONTROL_SET, Adapter, DeviceSnapshotDoc, ExpectedRow, ReportRow
 from lds.diagnostics.browser import MAX_BODY, SERVICE_WORKER, capture_page
 from lds.diagnostics.service import _fonts_match
 from lds.platform import cpu_quota
@@ -984,9 +984,18 @@ def not_applied(key: str, parameter: str = "") -> str:
     return NOT_APPLIED_PARAMETER.get(parameter) or NOT_APPLIED.get(key, "the WebKit runner does not apply it")
 
 
+def selected_docs(snapshots: dict[str, DeviceSnapshotDoc], sources: dict[str, str]) -> dict[str, DeviceSnapshotDoc]:
+    """Use the plan's category sources, excluding any separate calibration target."""
+    return {category: snapshots[sid] for category, sid in sources.items()}
+
+
 def _source(docs: dict[str, DeviceSnapshotDoc]) -> DeviceSnapshotDoc | None:
     """The device's snapshot doc, whether `docs` is keyed by category (resolver) or by snapshot id (registry)."""
-    return docs.get("platform") or docs.get("browser") or next(iter(docs.values()), None)
+    base = docs.get("platform") or docs.get("browser") or next(iter(docs.values()), None)
+    if base is None or all(d is base for d in docs.values()):
+        return base
+    observations = [o for cat in CATEGORIES for o in docs.get(cat, base).observations if o.category == cat]
+    return base.model_copy(update={"observations": observations})
 
 
 def snapshot_engine(docs: dict[str, DeviceSnapshotDoc]) -> str | None:
@@ -1663,7 +1672,7 @@ def safari_protection(docs: dict[str, DeviceSnapshotDoc]) -> str:
     doc = _source(docs)
     canvas, audio = docs.get("render") or doc, docs.get("audio") or doc
     kind = {"macos": "mac", "ios": "ios"}.get(str(doc.value("platform", "os_family"))) if doc else None
-    if not kind or doc.value("browser", "engine") != "webkit":
+    if not kind or doc is None or doc.value("browser", "engine") != "webkit":
         return ""
     noised = any(surface in noise.browser_noise(d) for surface, d in (("canvas", canvas), ("audio", audio)) if d)
     return kind if noised else ""
@@ -1959,7 +1968,7 @@ def _report(
         if p == "audio.base_latency" and "base_latency" in surface:  # 128 frames at the rate patch 0025 set
             requested, key = surface["base_latency"], "base_latency"
         same = None
-        if p == "fonts.families" and requested is not None and env.get("fonts"):
+        if p == "fonts.families" and isinstance(requested, list) and env.get("fonts"):
             # the system font's CSS names the row leaves out (-apple-system: no capture lists them) are not compared
             unlisted = {a for names in APPLE_SYSTEM_ALIASES.values() for a in names} - set(requested)
             # a Mac set's cascade faces (Chrome 0111, WebKit 0084): the probe finds them, no capture's probe names them
@@ -2080,7 +2089,9 @@ PORT_TEXTS = {
 
 def port_text(text: str | None, platform: str = sys.platform) -> str | None:
     """`text` naming this host's WebKit port instead of WebKitGTK (unchanged on Linux)."""
-    for old, new in PORT_TEXTS.get(platform, ()) if text and "WebKitGTK" in text else ():
+    if not text or "WebKitGTK" not in text:
+        return text
+    for old, new in PORT_TEXTS.get(platform, ()):
         text = text.replace(old, new)
     return text
 
@@ -2335,7 +2346,7 @@ def run_capture(
     font_dir: Path | None = None,
     timeout_ms: int = 120000,
     route: Route | None = None,
-    cgroup: Path | None = None,
+    cgroup: Path | float | None = None,
     echo: str = "",
     permissions: dict[str, str] | None = None,
 ) -> DeviceSnapshotDoc:

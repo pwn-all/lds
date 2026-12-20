@@ -2153,3 +2153,17 @@ def test_the_capture_page_names_msl_before_hlsl():
     ts = (Path(__file__).resolve().parents[2] / "capture/src/core/collect/gpu.ts").read_text(encoding="utf-8")
     body = ts[ts.index("export function shaderLanguage") :]
     assert body.index("metal_stdlib") < body.index("float4")
+
+
+def test_webkit_uses_selected_categories_and_excludes_the_benchmark_target():
+    source = safari_doc()
+    other = safari_doc(**{"display.inner_width": 666, "display.inner_height": 555,
+                          "browser.pointer": "coarse", "browser.hover": False})
+    target = safari_doc(**{"browser.engine": "blink"})
+    docs = engines.selected_docs({"target": target, "source": source, "other": other},
+                                 {"platform": "source", "browser": "other", "display": "other"})
+    assert engines.snapshot_engine(docs) == "webkit"
+    viewport = {"width": 666, "height": 555}
+    assert engines.webkit_device(docs)["window"]["inner"] == viewport
+    assert engines.webkit_expectations(docs)["display.viewport"] == viewport
+    assert engines.webkit_surface(docs, frozenset({"touch"}))["pointer"] == "coarse"

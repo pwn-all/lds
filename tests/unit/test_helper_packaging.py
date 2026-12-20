@@ -19,8 +19,11 @@ def test_helper_unit_writes_home_profile_data_and_optional_vpn_dirs():
     unit = _unit_values((ROOT / "packaging/systemd/lds-helper.service").read_text(encoding="utf-8"))
     assert unit["ProtectHome"] == "no"
     paths = unit["ReadWritePaths"].split()
-    assert "/run" in paths and "/etc/apparmor.d" in paths and "/dev" in paths
-    assert "-/etc/netns" in paths and "-/etc/wireguard" in paths
+    assert "/run" in paths and "/dev" in paths
+    # optional at start (226/NAMESPACE otherwise); /etc is read-only to the helper, so its own directories are made
+    # before it starts (ExecStartPre "+": outside the sandbox)
+    assert "-/etc/netns" in paths and "-/etc/wireguard" in paths and "-/etc/apparmor.d" in paths
+    assert unit["ExecStartPre"] == "+/bin/mkdir -p /etc/netns /etc/wireguard"
     assert unit["KillMode"] == "process"
 
 

@@ -574,6 +574,8 @@ async def _run_page(
             "--use-mock-keychain",  # macOS: no keychain prompt (as basic on Linux; other OSes ignore it)
             "--disable-background-networking",
             "--disable-component-update",
+            # a local page: resolve no name on this host (the stock switch profiles use in proxy mode)
+            "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
             "--enable-logging=stderr",
             *extra,
             url,

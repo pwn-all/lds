@@ -131,6 +131,25 @@ def row(bid, chrome):
     )  # fmt: skip
 
 
+async def test_the_sandbox_check_starts_chromium_without_resolving_a_name(tmp_path):
+    """The doctor starts Chromium on about:blank. That start resolves no name on this host."""
+    from lds.diagnostics.service import sandbox_check
+    from tests.conftest import stand_in
+
+    args = tmp_path / "args"
+    chrome = stand_in(
+        tmp_path / "chrome",
+        "import sys\n"
+        f"open({str(args)!r}, 'w').write('\\n'.join(sys.argv[1:]))\n"
+        "print('<html></html>')\n",
+    )
+    seen = await sandbox_check(str(chrome))
+    recorded = args.read_text().splitlines()
+    assert seen["status"] == "ok"
+    assert "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1" in recorded
+    assert "--disable-background-networking" in recorded and "--disable-component-update" in recorded
+
+
 async def test_capabilities_doctor_and_default_build(container, tmp_path, monkeypatch):
     bad = row("swapped", make_build(tmp_path / "swapped", sha="ab" * 32, days=100))
     good = row("verified", make_build(tmp_path / "verified", days=100))

@@ -53,6 +53,10 @@ async def sandbox_check(chrome: str) -> dict[str, Any]:
             "--headless=new",
             f"--user-data-dir={d}",
             "--no-first-run",
+            "--disable-background-networking",
+            "--disable-component-update",
+            # about:blank only: resolve no name on this host, as a proxied profile does not
+            "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
             "--dump-dom",
             "about:blank",
             timeout=30,

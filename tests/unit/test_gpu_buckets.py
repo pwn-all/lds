@@ -503,7 +503,9 @@ async def test_the_probe_reads_the_page_and_stops_chromium(tmp_path, monkeypatch
         seen = await gpu.probe(chrome, display=True, timeout=20)
         assert time.monotonic() - t < 10  # read as soon as it is logged, then the group is stopped
         assert {k: seen[k] for k in want} == want and seen["gpu.probe"] == "display"
-        assert "--enable-logging=stderr" in args.read_text() and "--headless" not in args.read_text()
+        recorded = args.read_text()
+        assert "--enable-logging=stderr" in recorded and "--headless" not in recorded
+        assert "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1" in recorded
     monkeypatch.setattr(gpu.shutil, "which", lambda _name: None)  # no display, no xvfb-run: headless
     assert (await gpu.probe(chrome, display=False, timeout=20))["gpu.probe"] == "headless"
     assert args.read_text().startswith("--headless=new ")

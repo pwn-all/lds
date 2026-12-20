@@ -2228,6 +2228,7 @@ def test_engine_inputs_exclude_the_same_invalid_values_as_the_plan():
 
 
 def test_webkit_result_requires_a_bounded_complete_body():
+    import contextlib
     import http.client
     import socket
 
@@ -2237,7 +2238,9 @@ def test_webkit_result_requires_a_bounded_complete_body():
             conn = http.client.HTTPConnection("127.0.0.1", page.server_port, timeout=3)
             try:
                 conn.request("POST", f"/result?nonce={page.nonce}", body=b"{}", headers={"Content-Length": size})
-                conn.sock.shutdown(socket.SHUT_WR)
+                if size == "5":  # truncated body: signal EOF so rfile.read() returns early
+                    with contextlib.suppress(OSError):
+                        conn.sock.shutdown(socket.SHUT_WR)
                 status = conn.getresponse().status
                 assert status == expected
                 assert page.result == (b"{}" if expected == 204 else None)

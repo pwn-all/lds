@@ -19,6 +19,20 @@ def test_ca_is_a_ca_persisted_with_a_private_key(tmp_path):
     assert LocalCA(tmp_path).ca_cert.serial_number == ca.ca_cert.serial_number  # reload keeps the same CA
 
 
+def test_the_ca_key_is_created_private_not_narrowed_after_writing(tmp_path, monkeypatch):
+    """The key file has mode 0600 from its creation: no moment where the umask's mode lets another user read it."""
+    import os
+    from pathlib import Path
+
+    monkeypatch.setattr(Path, "chmod", lambda *_a, **_k: None)  # a later chmod would hide a broader creation mode
+    old = os.umask(0o022)
+    try:
+        LocalCA(tmp_path)
+    finally:
+        os.umask(old)
+    assert (tmp_path / "lds-tls-ca.key").stat().st_mode & 0o777 == 0o600
+
+
 def test_leaf_is_signed_by_the_ca_for_the_host(tmp_path):
     ca = LocalCA(tmp_path)
     cert_pem, _ = ca.leaf_for("example.com")

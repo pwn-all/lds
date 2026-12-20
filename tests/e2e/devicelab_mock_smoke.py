@@ -514,8 +514,13 @@ class Fake:
         if method == "DELETE" and p == "lan-capture":
             self.lan = {"active": False, "addresses": ["192.168.1.20"], "stopped": "by user"}
             return 200, {"ok": True}
-        if method == "POST" and p == "fonts":
-            return 201, {"name": "Test.ttf", "size": 1000, "families": ["Test Sans"], "faces": []}
+        if method == "POST" and p == "fonts/import":  # the files and archives as a job (fonts.import_fonts)
+            self.jobs["job-font-import"] = {
+                **self.job("job-font-import", "device_lab.import_fonts", "succeeded", {"platform": "windows"}),
+                "result": {"added": ["Test.ttf"], "present": 0, "skipped": [], "refused": {}, "platforms": {"windows": 1},
+                           "files": {"Test.ttf": {"platform": "windows", "how": "explicit"}}, "dry_run": False},
+            }
+            return 202, {"job_id": "job-font-import"}
         if method == "POST" and p == "fonts/open":
             self.jobs["job-fonts"] = {
                 **self.job("job-fonts", "device_lab.open_fonts", "succeeded", body),
@@ -776,7 +781,7 @@ def run(page: Page, base: str, fake: Fake, out: Path | None) -> None:
     expect(recommended).to_contain_text("fonts.rendering = portable")
     page.get_by_label("Microphone").select_option("none")
     page.get_by_label("GPU strings").select_option("device")
-    expect(page.get_by_text("Reported strings only (EMULATED, LDS patch)")).to_be_visible()
+    expect(page.locator("p.hint", has_text="Reported strings only")).to_be_visible()
     page.get_by_label("Noise mode").select_option("profile")
     page.get_by_role("button", name="Help: Noise mode").click()  # the mode's text is in its (?)
     expect(page.get_by_text("the report lists them as INFO")).to_be_visible()
@@ -930,7 +935,7 @@ def run(page: Page, base: str, fake: Fake, out: Path | None) -> None:
     expect(report.get_by_text("the GPU strings are reported values only")).to_be_visible()
     expect(report.get_by_text("Profile noise is on")).to_be_visible()
     gpu = report.get_by_role("row").filter(has=page.get_by_role("cell", name="gpu.webgl.unmasked_renderer", exact=True))
-    expect(gpu.get_by_text("EMULATED (LDS patch)")).to_be_visible()
+    expect(gpu.locator('[data-status="EMULATED (LDS patch)"]')).to_be_visible()  # the raw code; the label is humanised
     expect(gpu).to_contain_text("reported strings only")
     report.get_by_role("button", name=re.compile("^Info")).click()
     expect(report.get_by_role("row").filter(has_text="fingerprint.noise").locator('[data-status="INFO"]')).to_be_visible()
@@ -986,10 +991,14 @@ def run(page: Page, base: str, fake: Fake, out: Path | None) -> None:
     inbox = {"inbox_id": "0" * 8 + "-0000-4000-8000-" + "0" * 12, "device_id": "dev-android_chrome"}
     assert ("POST", "device-lab/snapshots", inbox) in fake.sent
 
-    page.get_by_label("Font file").set_input_files(
+    page.get_by_label("Platform of the imported fonts").select_option("windows")
+    page.get_by_label("Font files or archives").set_input_files(
         files=FilePayload(name="Test.ttf", mimeType="font/ttf", buffer=b"\x00\x01\x00\x00 not a real font")
     )
-    expect(page.get_by_text("Added Test.ttf")).to_be_visible()
+    expect(page.get_by_text("Fonts imported")).to_be_visible()  # the import job's result
+    expect(page.get_by_text("1 added, 0 already here (Windows 1)")).to_be_visible()
+    form = next(str(b) for m, p, b in fake.sent if m == "POST" and p == "device-lab/fonts/import")
+    assert 'filename="Test.ttf"' in form and 'name="platform"\r\n\r\nwindows' in form, form[:300]
     page.get_by_role("button", name="Delete Inter.ttf").click()
     page.get_by_role("dialog").get_by_role("button", name="Delete").click()
     expect(page.get_by_role("dialog")).to_have_count(0)

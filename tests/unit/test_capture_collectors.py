@@ -96,3 +96,22 @@ def test_every_capture_page_has_the_same_viewport_meta():
     }
     found = {name: meta.findall(html) for name, html in pages.items()}
     assert found == {name: ["width=device-width, initial-scale=1.0"] for name in pages}, found
+
+
+def test_the_built_capture_pages_are_of_the_current_collector():
+    """backend/lds/web/dist (git-ignored, `npm run build` in frontend/) serves the session's and the LAN capture
+    page: a build of older sources would measure sessions with an older collector than the devices' captures (their
+    new names unobserved, fixed probes not fixed). Skipped where the UI is not built."""
+    import pytest
+
+    version = re.search(r"COLLECTOR_VERSION = '([\d.]+)'", (ROOT / "capture/src/core/types.ts").read_text())
+    assert version, "COLLECTOR_VERSION not found in types.ts"
+    pages = [ROOT / "backend/lds/web/dist/capture.html", ROOT / "capture/dist/index.html"]
+    built = [p for p in pages if p.is_file()]
+    if not built:
+        pytest.skip("no capture page built (cd frontend && npm run build)")
+    for page in built:
+        text = page.read_text(encoding="utf-8")
+        if page.name == "index.html":  # the public page loads its script from assets/
+            text = "".join(f.read_text(encoding="utf-8") for f in (page.parent / "assets").glob("*.js"))
+        assert re.search(rf"[\"'`]{re.escape(version[1])}[\"'`]", text), f"{page} is not of collector {version[1]}: build it again"

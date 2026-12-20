@@ -283,10 +283,11 @@ def analyze(
             nav.get("pdfViewerEnabled"), False, "NATIVE (Chromium pref plugins.always_open_pdf_externally)"
         )
     headers = r.get("http_headers") or {}
+    primary = (headers.get("accept-language") or "").split(",")[0].split(";")[0].strip()
     consistency = {
-        "ua_header_matches_navigator": headers.get("user-agent") == nav.get("userAgent"),
-        "accept_language_primary": (headers.get("accept-language") or "").split(",")[0]
-        == (nav.get("languages") or [""])[0],
+        "ua_header_matches_navigator": bool(headers.get("user-agent"))
+        and headers.get("user-agent") == nav.get("userAgent"),
+        "accept_language_primary": bool(primary) and primary.casefold() == (nav.get("languages") or [""])[0].casefold(),
     }
     uad = nav.get("userAgentData") or {}
     ua = nav.get("userAgent") or ""
@@ -385,7 +386,8 @@ def srflx_check(webrtc: dict[str, Any], exits: set[str], relay: str | None) -> d
         return {**row, "result": "info", "note": why}
     if not exits:
         return {**row, "result": "unverified", "note": "no exit IP to compare with: set an IP check URL"}
-    other = [a for a in seen if a not in exits]
+    addresses = {ipaddress.ip_address(e) for e in exits if _family(e)}
+    other = [a for a in seen if not _family(a) or ipaddress.ip_address(a) not in addresses]
     if not other:
         return {**row, "result": "match", "note": "STUN sees the same addresses as sites over HTTP"}
     families = {_family(e) for e in exits}
@@ -398,17 +400,18 @@ def srflx_check(webrtc: dict[str, Any], exits: set[str], relay: str | None) -> d
     return {**row, "result": "mismatch", "note": note}
 
 
-def _webgl_limits(caps: dict[str, Any]) -> dict[str, int]:
-    """Highest value of each clamp-able limit over the WebGL1 and WebGL2 contexts ([w, h] counts its max)."""
-    out: dict[str, int] = {}
+def _webgl_limits(caps: dict[str, Any]) -> dict[str, Any]:
+    """Show disagreement across contexts or viewport axes instead of hiding the smaller limit."""
+    values: dict[str, set[int]] = {}
     for ctx in (caps.get("webgl"), caps.get("webgl2")):
         for name, v in ((ctx or {}).get("limits") or {}).items():
-            v = max(v) if isinstance(v, list) else v
-            out[name] = max(out.get(name, v), v)
-    return out
+            for x in v if isinstance(v, list) else [v]:
+                if type(x) is int:
+                    values.setdefault(name, set()).add(x)
+    return {k: min(v) if len(v) == 1 else sorted(v) for k, v in values.items()}
 
 
-def _limits_match(observed: dict[str, int | None], expected: dict[str, int]) -> bool | None:
+def _limits_match(observed: dict[str, Any], expected: dict[str, int]) -> bool | None:
     """Exact, as a clamp gives min(host, target): a lower value means the host is below the target."""
     if any(v is not None and v != expected[k] for k, v in observed.items()):
         return False
@@ -465,7 +468,9 @@ def _device_checks(env: BrowserEnvironmentConfig, params: dict[str, str], r: dic
     checks: dict[str, Any] = {}
     if env.webgl_caps:
         caps, wc, mech = env.webgl_caps, r.get("webgl_caps"), params.get("webgl_caps", "")
-        webgl2 = None if wc is None else bool(wc.get("webgl2")) or bool((wc.get("offscreen") or {}).get("webgl2"))
+        webgl2 = None
+        if isinstance(wc, dict) and "webgl2" in wc:
+            webgl2 = bool(wc["webgl2"]) or bool((wc.get("offscreen") or {}).get("webgl2"))
         checks["webgl2"] = _check(webgl2, caps.webgl2, mech, lambda o, e: None if o is None else o == e)
         for name, allowed, ctx in (
             ("webgl_extensions", caps.ext1, "webgl"),

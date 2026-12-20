@@ -116,7 +116,7 @@ class FaultRelay:
     async def start(self) -> int:
         loop = asyncio.get_running_loop()
         self._server = await asyncio.start_server(self._tcp, self.host, self.port)
-        self.port = self._server.sockets[0].getsockname()[1]
+        self.port = int(self._server.sockets[0].getsockname()[1])
         self._udp, _ = await loop.create_datagram_endpoint(
             lambda: _Udp(lambda _p, data, addr: self._later(self._up, data, addr)), local_addr=(self.host, self.port)
         )

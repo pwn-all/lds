@@ -79,7 +79,6 @@ class DiagnosticsExtension:
         """Open `page` in a new tab, wait for its POST /result, close the tab. Returns (nonce, report)."""
         nonce = secrets.token_urlsafe(16)
         fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
-        self._waiting[nonce] = fut
         origin = f"http://127.0.0.1:{self.port}"
         # queryLocalFonts() without a prompt, for this origin only (an override for this browser session); and
         # getScreenDetails() when the device's capture page had window-management granted (its screens or label)
@@ -90,23 +89,33 @@ class DiagnosticsExtension:
                 await self.host.cdp.send(
                     "Browser.setPermission", {"permission": {"name": name}, "setting": "granted", "origin": origin}
                 )
-        target = await self.host.open_page(f"{origin}/{page}?{urlencode({'nonce': nonce, **query})}")
-        press = asyncio.create_task(self._press(target)) if page == "lab.html" else None
-        # CPU throttling slows the page too
-        timeout *= max(1.0, self.host.env.cpu_throttling_rate or 1.0)
-        timeout *= max(1.0, float((getattr(self.host, "gpu_quota", None) or {}).get("rate") or 1.0))  # GPU's quota
+        self._waiting[nonce] = fut
+        target = None
+        press = None
+        completed = False
         try:
-            return nonce, await asyncio.wait_for(fut, timeout)
-        except TimeoutError as e:
-            raise LdsError("diagnostics_timeout", "the diagnostics page did not report back") from e
+            target = await self.host.open_page(f"{origin}/{page}?{urlencode({'nonce': nonce, **query})}")
+            press = asyncio.create_task(self._press(target)) if page == "lab.html" else None
+            # CPU throttling slows the page too
+            timeout *= max(1.0, self.host.env.cpu_throttling_rate or 1.0)
+            timeout *= max(1.0, float((getattr(self.host, "gpu_quota", None) or {}).get("rate") or 1.0))  # GPU's quota
+            try:
+                report = await asyncio.wait_for(fut, timeout)
+            except TimeoutError as e:
+                raise LdsError("diagnostics_timeout", "the diagnostics page did not report back") from e
+            completed = True
+            return nonce, report
         finally:
             if press is not None:
                 press.cancel()
             self._waiting.pop(nonce, None)
-            await self._capture_permission(origin, "prompt")  # the next run's scan sees the stock prompt state
-            with contextlib.suppress(Exception):
-                await self.host.cdp.send("Target.closeTarget", {"targetId": target})
-            self.host.supervisor.forget(target)
+            if not completed or page != "diag.html":
+                self._headers.pop(nonce, None)
+            await self._capture_permission(origin, "prompt")  # the next run sees the stock prompt state
+            if target is not None:
+                with contextlib.suppress(Exception):
+                    await self.host.cdp.send("Target.closeTarget", {"targetId": target})
+                self.host.supervisor.forget(target)
 
     async def _capture_permission(self, origin: str, setting: str) -> None:
         """Camera and microphone for the verify page's origin: granted only once its scan has run (POST /capture),
@@ -245,12 +254,12 @@ class DiagnosticsExtension:
             elif method == "POST" and url.path == "/result" and nonce in self._waiting:
                 length = int(headers.get("content-length", "0"))
                 fut = self._waiting[nonce]
-                if length > MAX_BODY:
+                if not 0 <= length <= MAX_BODY:
                     if not fut.done():  # fail now instead of waiting for the timeout
                         fut.set_exception(LdsError("result_too_large", f"the page's result exceeds {MAX_BODY} bytes"))
                     await self._reply(writer, 413, b"too large")
                     return
-                data = json.loads(await reader.readexactly(length))
+                data = json.loads(await asyncio.wait_for(reader.readexactly(length), 30))
                 if not fut.done() and isinstance(data, dict):
                     if isinstance(data.get("error"), str) and len(data) == 1:  # the page reports its own failure
                         fut.set_exception(LdsError("page_failed", f"the page failed: {data['error'][:500]}"))
@@ -259,7 +268,7 @@ class DiagnosticsExtension:
                 await self._reply(writer, 204, b"")
             else:
                 await self._reply(writer, 404, b"not found")
-        except (asyncio.IncompleteReadError, TimeoutError, ValueError, ConnectionError):
+        except (asyncio.IncompleteReadError, TimeoutError, ValueError, RecursionError, ConnectionError):
             pass
         finally:
             writer.close()

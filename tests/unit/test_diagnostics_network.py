@@ -220,3 +220,74 @@ async def test_profile_diagnostics_flag_a_srflx_other_than_the_exit(api, contain
     assert a["network"]["webrtc_srflx"]["result"] == "mismatch" and "webrtc_srflx" in a["network_mismatches"]
     exits = {x["address"]: x["exit"] for x in a["webrtc"]["exposed_addresses"]}
     assert exits == {"203.0.113.5": False, "198.51.100.7": True}
+
+
+def test_ipv6_spelling_does_not_change_the_stun_exit():
+    from lds.diagnostics.service import srflx_check
+
+    ice = {"candidates": [{"type": "srflx", "address": "2001:0DB8:0:0:0:0:0:5"}]}
+    assert srflx_check(ice, {"2001:db8::5"}, None)["result"] == "match"
+
+
+def test_diagnostics_need_both_http_and_page_values():
+    from lds.diagnostics.service import analyze
+    from lds.schemas.environment import BrowserEnvironmentConfig
+
+    env = BrowserEnvironmentConfig()
+    missing = analyze(env, {}, {})["consistency"]
+    assert not missing["ua_header_matches_navigator"] and not missing["accept_language_primary"]
+    page = {"navigator": {"userAgent": "UA", "languages": ["en-US"]},
+            "http_headers": {"user-agent": "UA", "accept-language": "en-us;q=1, en;q=0.9"}}
+    checked = analyze(env, {}, page)["consistency"]
+    assert checked["ua_header_matches_navigator"] and checked["accept_language_primary"]
+
+
+def test_webgl_limits_must_match_in_both_contexts():
+    from lds.diagnostics.service import _device_checks
+    from lds.schemas.environment import BrowserEnvironmentConfig
+
+    env = BrowserEnvironmentConfig(webgl_caps={"limits": {"MAX_TEXTURE_SIZE": 8192}})
+    caps = {"webgl": {"limits": {"MAX_TEXTURE_SIZE": 4096}}, "webgl2": {"limits": {"MAX_TEXTURE_SIZE": 8192}}}
+    result = _device_checks(env, {}, {"webgl_caps": caps})
+    assert result["webgl_limits"]["result"] == "mismatch"
+    assert result["webgl_limits"]["observed"]["MAX_TEXTURE_SIZE"] == [4096, 8192]
+    env.webgl_caps.webgl2 = False
+    assert _device_checks(env, {}, {"webgl_caps": {}})["webgl2"]["result"] == "unverified"
+
+
+async def test_failed_diagnostic_tabs_leave_no_pending_report():
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from lds.diagnostics.browser import DiagnosticsExtension
+    from lds.schemas.environment import BrowserEnvironmentConfig
+
+    ext = DiagnosticsExtension()
+
+    async def fail(url):
+        ext._headers[next(iter(ext._waiting))] = {"user-agent": "UA"}
+        raise RuntimeError("closed tab")
+
+    ext.host = SimpleNamespace(env=BrowserEnvironmentConfig(), cdp=AsyncMock(), open_page=fail)
+    with pytest.raises(RuntimeError, match="closed tab"):
+        await ext._collect("diag.html", {}, 1)
+    assert not ext._waiting and not ext._headers
+
+
+async def test_negative_diagnostic_body_size_fails_the_waiter():
+    import asyncio
+    from unittest.mock import AsyncMock, Mock
+
+    from lds.diagnostics.browser import DiagnosticsExtension, LdsError
+
+    ext = DiagnosticsExtension()
+    waiting = asyncio.get_running_loop().create_future()
+    ext._waiting["test"] = waiting
+    reader = asyncio.StreamReader()
+    reader.feed_data(b"POST /result?nonce=test HTTP/1.1\r\nContent-Length: -1\r\n\r\n{}")
+    reader.feed_eof()
+    writer = Mock(drain=AsyncMock())
+    await ext._handle(reader, writer)
+    assert writer.write.call_args.args[0].startswith(b"HTTP/1.1 413")
+    with pytest.raises(LdsError, match="exceeds"):
+        waiting.result()

@@ -533,6 +533,15 @@ def report_row(planned: ExpectedRow, route: Route | str, echo_url: str, env: dic
                        if "error" in d)  # fmt: skip
     if errors:
         why = f"the echo {echo_url} was not read ({errors})"
+    elif observed == expected and not all(isinstance(expected.get(k), str) and expected[k] for k in FIELDS):
+        return ReportRow(
+            **{**base, "requested": requested},
+            observed=observed,
+            mechanism=MECHANISM,
+            accuracy=ACCURACY,
+            result="INFO",
+            reason=f"the echo did not report a complete TLS and HTTP/2 fingerprint; {limits}",
+        )
     elif observed != expected:
         diff = [k for k in FIELDS if observed.get(k) != expected.get(k)]
         why = f"the echo saw another {', '.join(diff)} through the session than curl_cffi sends for the profile"

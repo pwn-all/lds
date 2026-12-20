@@ -822,3 +822,22 @@ def test_a_quic_hello_from_before_the_connection_began_is_not_its_own():
     arrived = recent._seen["198.51.100.7"][0]
     assert recent.get("198.51.100.7", since=arrived + 0.5) is None
     assert recent.get("198.51.100.7", since=arrived) == {"ja4": "q13d0313h3"}
+
+
+def test_http2_padding_follows_the_header_block():
+    sent = bytearray()
+    headers = bytes([2, 0x82, 0x87, 0x84, 0, 0])
+    stream = tls_echo._PREFACE + tls_echo._frame(1, 0x0D, 1, headers)
+    tls_echo._serve_h2(SimpleNamespace(sendall=sent.extend), io.BytesIO(stream), {}, SimpleNamespace(requests=0))
+    assert b"|m,s,p" in sent
+
+
+def test_partial_fingerprint_does_not_verify_http2(monkeypatch):
+    planned = next(x for x in _plan(True).rows if x.parameter == tls.PARAMETER)
+    route = SimpleNamespace(proxy=SimpleNamespace(impersonate="safari270"), udp_none="proxy")
+    echo = {"ja3_hash": "a", "ja4": "b", "http_version": "h2", "akamai_hash": None}
+    monkeypatch.setattr(tls, "_expected", lambda *args: echo)
+    monkeypatch.setattr(tls, "_observed", lambda *args: echo.copy())
+    assert tls.report_row(planned, route, "https://echo.example/", {}).result == "INFO"
+    echo["akamai_hash"] = "c"
+    assert tls.report_row(planned, route, "https://echo.example/", {}).result == "APPLIED"

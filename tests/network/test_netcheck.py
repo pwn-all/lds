@@ -278,6 +278,10 @@ async def test_webkit_lab_sessions_take_the_exit_zone(api, container, lab, monke
 
     monkeypatch.setattr(sessions, "_page_built", lambda: None)
     monkeypatch.setattr(sessions.webkit, "available", lambda: True)
+    async def live(sid, env, *args):
+        assert seen[-1] == ("env", env.get("timezone"))  # verify and live use the same zone
+
+    monkeypatch.setattr(container.extras["device_lab"].sessions, "_webkit_live", live)
     monkeypatch.setattr(engines, "webkit_verify", verify)
     monkeypatch.setattr(tls, "open_route", no_route)
     monkeypatch.setattr(container.browsers, "exit_timezone", exit_timezone)

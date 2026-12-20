@@ -207,7 +207,8 @@ async def test_a_phones_cameras_are_all_listed(api, container, tmp_path):
     async def listed(features: list[str]) -> list[dict]:
         build = await fake_build(container, tmp_path, features)
         body = {"name": "a", "browser_build_id": build, "camera_id": cam["id"],
-                "environment": schema_env(**ANDROID, camera_facing=facing, camera_formats=modes)}  # fmt: skip
+                "environment": schema_env(**ANDROID, camera_facing=facing, camera_formats=modes,
+                                          fonts={"families": ["DejaVu Sans"]})}  # fmt: skip
         p = (await api.post("/profiles", json=body)).json()
         spec, _ = await container.browsers._build_spec(await container.profiles.get(p["id"]))
         return next(doc_of(a.split("=", 1)[1]) for a in spec.args if a.startswith("--lds-file-cameras="))

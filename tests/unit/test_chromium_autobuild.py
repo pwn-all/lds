@@ -52,6 +52,7 @@ def build_lock(tmp_path, monkeypatch):
     """build.sh's host-wide lock in the test's own directory: a real build on this host never makes a test busy."""
     lock = tmp_path / "build.lock"
     monkeypatch.setenv("LDS_BUILD_LOCK", str(lock))
+    monkeypatch.setenv("LDS_NINJA", "/bin/false")  # these fixtures must stop before any build step
     monkeypatch.setenv("LDS_PREFLIGHT", "warn")  # fixture trees: whatever disk and memory the test host has
     return lock
 

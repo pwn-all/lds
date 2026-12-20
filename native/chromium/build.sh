@@ -42,8 +42,13 @@ trap 'rm -rf "$DL"' EXIT
 cd "$WORK"
 
 if [ ! -d "$SRC" ]; then
-  curl -fL -o "$TARBALL" "https://commondatastorage.googleapis.com/chromium-browser-official/$TARBALL"
-  echo "$TARBALL_SHA256  $TARBALL" | sha256sum -c -
+  archive="$TARBALL"
+  if [ ! -f "$archive" ]; then
+    archive="$DL/$TARBALL"
+    curl -fL -o "$archive" "https://commondatastorage.googleapis.com/chromium-browser-official/$TARBALL"
+  fi
+  echo "$TARBALL_SHA256  $archive" | sha256sum -c -
+  [ "$archive" = "$TARBALL" ] || mv "$archive" "$TARBALL"
   tar -xJf "$TARBALL"
 fi
 cd "$SRC"

@@ -296,6 +296,23 @@ def build(here: Path, *, env: dict[str, str] | None = None) -> subprocess.Comple
                           env={**os.environ, "LDS_BUILD_PINNED": "1", **(env or {})})  # fmt: skip
 
 
+def test_cached_tarball_is_verified_before_extraction(checkout):
+    here, src, _ = checkout
+    archive = Path(shutil.make_archive(str(src) + "-lite", "xztar", src.parent, src.name))
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    with (here / "VERSION").open("a") as version:
+        version.write(f"TARBALL_SHA256={digest}\n")
+    src.rename(src.with_name("original"))
+    data = archive.read_bytes()
+    archive.write_bytes(data + b"unexpected")
+    bad = build(here)
+    assert bad.returncode != 0 and "FAILED" in bad.stdout and not src.exists()
+    archive.write_bytes(data)
+    result = build(here)
+    assert result.returncode == 0, result.stderr
+    assert (src / "new.h").read_text() == "// made by 0003\n"
+
+
 def test_build_sh_rebuilds_a_changed_patch_without_extracting_the_tree_again(checkout):
     here, src, _ = checkout
     r = build(here)

@@ -49,8 +49,12 @@ LDS-Features: media_source_containers
  
 --- a/Source/WebCore/platform/graphics/gstreamer/mse/AppendPipeline.cpp
 +++ b/Source/WebCore/platform/graphics/gstreamer/mse/AppendPipeline.cpp
-@@ -122,7 +122,8 @@
-     const String& type = m_sourceBufferPrivate.type().containerType();
+@@ -119,10 +119,11 @@
+         return static_cast<AppendPipeline*>(userData)->appsrcEndOfAppendCheckerProbe(padProbeInfo);
+     }, this, nullptr);
+ 
+-    const String& type = m_sourceBufferPrivate.type().containerType();
++    auto type = m_sourceBufferPrivate.type().containerType().convertToASCIILowercase();
      GST_DEBUG_OBJECT(pipeline(), "SourceBuffer containerType: %s", type.utf8().data());
  
 -    if (type.endsWith("mp4"_s) || type.endsWith("aac"_s)) {
@@ -103,6 +107,24 @@ LDS-Features: media_source_containers
      } else {
          GST_ELEMENT_ERROR(pipeline(), STREAM, WRONG_TYPE, ("Unsupported container mimetype: %s", type.utf8().data()), (nullptr));
          return;
+@@ -1157,7 +1176,7 @@
+     ASSERT(!m_hasReceivedFirstInitializationSegment);
+     GST_DEBUG_OBJECT(pipeline(), "Creating Track object for pad %" GST_PTR_FORMAT, demuxerSrcPad);
+ 
+-    const String& type = m_sourceBufferPrivate.type().containerType();
++    auto type = m_sourceBufferPrivate.type().containerType().convertToASCIILowercase();
+     if (type.endsWith("webm"_s))
+         gst_pad_add_probe(demuxerSrcPad, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM, matroskademuxForceSegmentStartToEqualZero, nullptr, nullptr);
+ 
+@@ -1249,7 +1268,7 @@
+                 gst_pad_unlink(peer.get(), matchingTrack->entryPad.get());
+             }
+ 
+-            const String& type = m_sourceBufferPrivate.type().containerType();
++            auto type = m_sourceBufferPrivate.type().containerType().convertToASCIILowercase();
+             if (type.endsWith("webm"_s))
+                 gst_pad_add_probe(demuxerSrcPad, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM, matroskademuxForceSegmentStartToEqualZero, nullptr, nullptr);
+ 
 --- a/Source/WebCore/platform/graphics/gstreamer/mse/SourceBufferPrivateGStreamer.cpp
 +++ b/Source/WebCore/platform/graphics/gstreamer/mse/SourceBufferPrivateGStreamer.cpp
 @@ -58,10 +58,28 @@
@@ -128,8 +150,9 @@ LDS-Features: media_source_containers
 +
  bool SourceBufferPrivateGStreamer::isContentTypeSupported(const ContentType& type)
  {
-     const auto& containerType = type.containerType();
+-    const auto& containerType = type.containerType();
 -    return containerType == "audio/mpeg"_s || containerType.endsWith("mp4"_s) || containerType.endsWith("aac"_s) || containerType.endsWith("webm"_s);
++    auto containerType = type.containerType().convertToASCIILowercase();
 +    return containerType == "audio/mpeg"_s || containerType.endsWith("mp4"_s) || containerType.endsWith("aac"_s) || containerType.endsWith("webm"_s)
 +        || !ldsDemuxer(containerType).isNull();
  }
@@ -145,3 +168,15 @@ LDS-Features: media_source_containers
      static Ref<SourceBufferPrivateGStreamer> create(MediaSourcePrivateGStreamer&, const ContentType&);
      ~SourceBufferPrivateGStreamer();
  
+--- a/Source/WebCore/Modules/mediasource/MediaSource.cpp
++++ b/Source/WebCore/Modules/mediasource/MediaSource.cpp
+@@ -411,7 +411,8 @@
+ 
+ bool MediaSource::contentTypeShouldGenerateTimestamps(const ContentType& contentType)
+ {
+-    return contentType.containerType() == "audio/aac"_s || contentType.containerType() == "audio/mpeg"_s;
++    auto containerType = contentType.containerType().convertToASCIILowercase();
++    return containerType == "audio/aac"_s || containerType == "audio/mpeg"_s;
+ }
+ 
+ void MediaSource::monitorSourceBuffers()

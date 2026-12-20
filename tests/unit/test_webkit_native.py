@@ -812,6 +812,16 @@ def test_ice_addresses_keep_socket_and_tls_names_separate():
     assert "String transport;" in query
 
 
+def test_capture_fallback_uses_the_runners_utf8_labels():
+    env = webkit.device_env({"capture_devices": [("camera", "Kamera přední", "user")]})
+    assert env["LDS_CAPTURE_DEVICES"] == "camera:Kamera přední:user"
+    code = "\n".join(ADDED["0056-lds-capture-files.patch"])
+    assert 'if (const char* value = getenv("LDS_CAPTURE_DEVICES"))' in code
+    assert 'if (getenv("LDS_CAPTURE_LIST"))\n        return { };' in code
+    assert "return ldsCaptureDevices(String::fromUTF8(value));" in code
+    assert "item.splitAllowingEmptyEntries(':')" in code
+
+
 def test_safe_area_keeps_empty_fields_for_validation():
     device = {"safe_area": {"auto": [0, 0, 0, 0], "cover": [10, 0, 12, 0]}}
     assert webkit.device_env(device)["LDS_SAFE_AREA_INSETS"] == "auto:0,0,0,0;cover:10,0,12,0"

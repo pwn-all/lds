@@ -361,7 +361,9 @@ def _serve_h2(
             conn.sendall(_frame(6, 1, 0, data))  # PING ACK
         elif typ in (1, 9):  # HEADERS, then CONTINUATION until END_HEADERS
             if typ == 1:
-                part = data[1 + data[0] : len(data) - data[0]] if flags & 0x8 else data  # padding
+                if flags & 0x8 and (not data or data[0] >= len(data)):
+                    return  # invalid pad length
+                part = data[1 : len(data) - data[0]] if flags & 0x8 else data
                 block, stream_of = (part[5:] if flags & 0x20 else part), stream  # priority fields
             else:
                 block += data
@@ -389,7 +391,7 @@ def _serve_h2(
             if getattr(echo, "alt_svc", ""):
                 out += _literal("alt-svc", echo.alt_svc)
             origin = next((v for k, v in headers or [] if k == "origin"), None)
-            allowed = getattr(echo, "cors_origins", ())
+            allowed: tuple[str, ...] = getattr(echo, "cors_origins", ())
             if headers is None and len(allowed) == 1:
                 origin = allowed[0]  # no hpack, no headers read: the one page origin there is
             for k, v in _cors(echo, origin):

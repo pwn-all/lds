@@ -51,7 +51,7 @@ class ResourceScheduler:
         self._queue: list[_Item] = []
         self._seq = itertools.count()
         self._held: dict[str, str] = {}  # profile_id -> kind (slot held while running)
-        self._in_flight: dict[str, asyncio.Future[None]] = {}
+        self._pending: dict[str, asyncio.Future[None]] = {}
         self._wake = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
         self.waiting_reason: dict[str, str] = {}
@@ -71,23 +71,22 @@ class ResourceScheduler:
     def submit(
         self, profile_id: str, kind: str, priority: int, launch: Launch, ram_mb: int = 0
     ) -> asyncio.Future[None]:
-        for existing in self._queue:
-            if existing.profile_id == profile_id and not existing.future.done():
-                return existing.future
-        if (running := self._in_flight.get(profile_id)) is not None and not running.done():
-            return running
+        # Each caller may time out independently. Only cancel(profile_id) cancels a queued launch.
+        if (pending := self._pending.get(profile_id)) is not None:
+            return asyncio.shield(pending)
         fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._pending[profile_id] = fut
         heapq.heappush(self._queue, _Item((-priority, next(self._seq)), profile_id, kind, ram_mb, launch, fut))
         self._wake.set()
-        return fut
+        return asyncio.shield(fut)
 
     def cancel(self, profile_id: str) -> bool:
         for item in list(self._queue):
             if item.profile_id == profile_id:
                 self._queue.remove(item)
                 heapq.heapify(self._queue)
-                if not item.future.done():
-                    item.future.cancel()
+                self._pending.pop(profile_id, None)
+                item.future.cancel()
                 self.waiting_reason.pop(profile_id, None)
                 return True
         return False
@@ -141,7 +140,6 @@ class ResourceScheduler:
                 heapq.heapify(self._queue)
                 self.waiting_reason.pop(item.profile_id, None)
                 self._held[item.profile_id] = item.kind
-                self._in_flight[item.profile_id] = item.future
                 task = asyncio.create_task(self._run(item))
                 self._launches.add(task)
                 task.add_done_callback(self._launches.discard)
@@ -157,11 +155,15 @@ class ResourceScheduler:
             await asyncio.wait_for(item.launch(item.profile_id), self.launch_timeout_s)
             if not item.future.done():
                 item.future.set_result(None)
+        except asyncio.CancelledError:
+            self.release(item.profile_id)
+            item.future.cancel()
+            raise
         except Exception as e:  # noqa: BLE001 - the launch callback records the profile error; we only free the slot
             self.release(item.profile_id)
             if not item.future.done():
                 item.future.set_exception(e)
             log.info("launch_failed", profile=item.profile_id, error=str(e))
         finally:
-            if self._in_flight.get(item.profile_id) is item.future:
-                self._in_flight.pop(item.profile_id, None)
+            if self._pending.get(item.profile_id) is item.future:
+                self._pending.pop(item.profile_id, None)

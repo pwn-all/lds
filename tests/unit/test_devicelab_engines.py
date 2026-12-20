@@ -2206,3 +2206,24 @@ def test_engine_inputs_exclude_the_same_invalid_values_as_the_plan():
     assert selected["audio"].value("audio", "sample_rate") is None
     assert engines.webrtc_run(selected, None) == {}
     assert doc.value("audio", "sample_rate") == "48000"
+
+
+def test_webkit_result_requires_a_bounded_complete_body():
+    import http.client
+    import socket
+
+    page = engines._CapturePage()
+    try:
+        for size, expected in (("-1", 400), ("5", 400), (str(engines.MAX_BODY + 1), 413), ("2", 204)):
+            conn = http.client.HTTPConnection("127.0.0.1", page.server_port, timeout=3)
+            try:
+                conn.request("POST", f"/result?nonce={page.nonce}", body=b"{}", headers={"Content-Length": size})
+                conn.sock.shutdown(socket.SHUT_WR)
+                status = conn.getresponse().status
+                assert status == expected
+                assert page.result == (b"{}" if expected == 204 else None)
+            finally:
+                conn.close()
+    finally:
+        page.shutdown()
+        page.server_close()

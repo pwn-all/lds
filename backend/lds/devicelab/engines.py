@@ -2314,6 +2314,7 @@ WAIT = """return await new Promise((done) => { const t = setInterval(() => {
 
 class _PageHandler(BaseHTTPRequestHandler):
     server: _CapturePage
+    timeout = 30  # bound reads even when a local client stops sending
 
     def do_GET(self) -> None:
         path = urlsplit(self.path).path
@@ -2333,14 +2334,23 @@ class _PageHandler(BaseHTTPRequestHandler):
         self._reply(200, capture_page(self.server.echo), "text/html; charset=utf-8")
 
     def do_POST(self) -> None:
-        url, length = urlsplit(self.path), int(self.headers.get("Content-Length") or 0)
+        url = urlsplit(self.path)
         if url.path != "/result" or parse_qs(url.query).get("nonce") != [self.server.nonce]:
             self.send_error(404)
-        elif length > MAX_BODY:
+            return
+        sizes = self.headers.get_all("Content-Length") or []
+        if len(sizes) != 1 or not sizes[0].isascii() or not sizes[0].isdigit() or "Transfer-Encoding" in self.headers:
+            self.send_error(400)
+            return
+        if len(sizes[0]) > 10 or (length := int(sizes[0])) > MAX_BODY:
             self.send_error(413)
-        else:
-            self.server.result = self.rfile.read(length)
-            self._reply(204, b"", "text/plain")
+            return
+        body = self.rfile.read(length)
+        if not body or len(body) != length:
+            self.send_error(400)
+            return
+        self.server.result = body
+        self._reply(204, b"", "text/plain")
 
     def _reply(self, code: int, body: bytes, ctype: str) -> None:
         self.send_response(code)

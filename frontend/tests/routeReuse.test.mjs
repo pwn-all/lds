@@ -6,18 +6,26 @@ import { routeViewKey } from '../src/routeViewKey.ts'
 
 const src = (rel) => readFileSync(new URL(`../src/${rel}`, import.meta.url), 'utf8')
 
-test('routeViewKey is the :id string, otherwise unset', () => {
-  assert.equal(routeViewKey({ id: 'prof-b' }), 'prof-b')
-  assert.equal(routeViewKey({ id: '' }), undefined)
-  assert.equal(routeViewKey({}), undefined)
-  assert.equal(routeViewKey({ id: ['a', 'b'] }), undefined)
+const at = (paths, params) => ({ params, matched: paths.map((path) => ({ path })) })
+
+test('routeViewKey is the :id of the view\'s own route, otherwise unset', () => {
+  const live = at(['/', '/profiles/:id/live'], { id: 'prof-b' })
+  assert.equal(routeViewKey(live, 1), 'prof-b')
+  assert.equal(routeViewKey(at(['/', '/profiles/:id/live'], { id: '' }), 1), undefined)
+  assert.equal(routeViewKey(at(['/', '/profiles/:id/live'], { id: ['a', 'b'] }), 1), undefined)
+  assert.equal(routeViewKey(at(['/', '/profiles'], {}), 1), undefined)
+  // the Device Lab layout keeps its instance (and the lists it loaded) between two sessions; its child remounts
+  const session = at(['/', '/device-lab', '/device-lab/sessions/:id'], { id: 's2' })
+  assert.equal(routeViewKey(session, 1), undefined)
+  assert.equal(routeViewKey(session, 2), 's2')
+  assert.equal(routeViewKey(session, 3), undefined)
 })
 
 test('operator shells remount a view when its :id changes', () => {
-  for (const file of ['views/AppShell.vue', 'views/devicelab/DeviceLabLayout.vue']) {
+  for (const [file, depth] of [['views/AppShell.vue', 1], ['views/devicelab/DeviceLabLayout.vue', 2]]) {
     const text = src(file)
-    assert.match(text, /routeViewKey\(route\.params\)/)
-    assert.match(text, /<component :is="Component" :key="routeViewKey\(route\.params\)"/)
+    assert.match(text, /<RouterView v-slot="\{ Component, route: shown \}">/)
+    assert.match(text, new RegExp(`<component :is="Component" :key="routeViewKey\\(shown, ${depth}\\)"`))
   }
 })
 

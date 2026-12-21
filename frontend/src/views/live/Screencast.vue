@@ -178,6 +178,7 @@ function key(event: 'keyDown' | 'keyUp', e: KeyboardEvent): void {
 
 defineExpose({ send, reconnect: connect })
 watch(() => [props.profileId, props.path, props.targetId] as const, () => {
+  clearTimeout(retryTimer) // a retry of the previous stream would replace this one
   retries = 0
   connect()
 }, { immediate: true, flush: 'post' })

@@ -34,8 +34,8 @@ onMounted(() => lab.loadAll().catch((e: unknown) => ui.error(e, 'Could not load 
         {{ t.label }}
       </RouterLink>
     </nav>
-    <RouterView v-slot="{ Component }">
-      <component :is="Component" :key="routeViewKey(route.params)" />
+    <RouterView v-slot="{ Component, route: shown }">
+      <component :is="Component" :key="routeViewKey(shown, 2)" />
     </RouterView>
   </div>
 </template>

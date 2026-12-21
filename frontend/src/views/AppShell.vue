@@ -142,8 +142,8 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
         <ContextMenu v-if="userMenu" :x="userMenu.x" :y="userMenu.y" :items="userItems" label="Account" :anchor="userButton" @close="closeUserMenu" />
       </header>
       <main class="relative min-h-0 flex-1 overflow-auto">
-        <RouterView v-slot="{ Component }">
-          <component :is="Component" :key="routeViewKey(route.params)" />
+        <RouterView v-slot="{ Component, route: shown }">
+          <component :is="Component" :key="routeViewKey(shown, 1)" />
         </RouterView>
       </main>
     </div>

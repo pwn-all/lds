@@ -4146,6 +4146,21 @@ class _Builder:
         bucket = self._masked_bucket()[0] if self.identity() == "masked" else None
         own = gpu.bucket_caps(bucket).limits if bucket else {}
         out: dict[str, int] = {}
+        # ANGLE answers GL_MAX_VARYING_COMPONENTS as maxVaryingVectors * 4 (Context.cpp), never maxVaryingComponents
+        dv = merged.get("MAX_VARYING_VECTORS")
+        bv_vec, hv_vec = own.get("MAX_VARYING_VECTORS"), host.get("MAX_VARYING_VECTORS")
+        tv = bv_vec if isinstance(dv, int) and isinstance(bv_vec, int) and bv_vec < dv else dv
+        vec_floor = 15 if webgl2 else 8
+        if (
+            angle
+            and isinstance(tv, int)
+            and not isinstance(tv, bool)
+            and tv >= vec_floor
+            and not (isinstance(hv_vec, int) and tv > hv_vec)
+        ):
+            eff_vectors: int | None = tv
+        else:
+            eff_vectors = hv_vec if isinstance(hv_vec, int) else None
         for name, device in sorted(merged.items()):
             p, hv, bv = f"gpu.webgl.limits.{name}", host.get(name), own.get(name)
             lowered = isinstance(device, int) and isinstance(bv, int) and bv < device
@@ -4169,6 +4184,12 @@ class _Builder:
                     why = f"this renderer rasterizes at most {hv} samples{self._msaa_hint()}"
                 elif name in RAISED_MOST and self._software() and "swiftshader_limits" in self.host.features:
                     why = f"SwiftShader supports at most {hv} with its raised limits (patch 0023): {RAISED_MOST[name]}"
+                self.row("webgl", p, device, plan="UNSUPPORTED", reason=why + note, alternative=ON_DEVICE)
+            elif name == "MAX_VARYING_COMPONENTS" and angle and eff_vectors is not None and target != eff_vectors * 4:
+                why = (
+                    f"ANGLE reports MAX_VARYING_COMPONENTS as 4 * MAX_VARYING_VECTORS "
+                    f"({eff_vectors * 4} for {eff_vectors} vectors), not {target}"
+                )
                 self.row("webgl", p, device, plan="UNSUPPORTED", reason=why + note, alternative=ON_DEVICE)
             else:
                 out[name] = target

@@ -244,6 +244,28 @@ async def test_a_linux_profile_keeps_the_builds_own_set(api, container, page):
         await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})
 
 
+async def test_a_windows_profile_with_digital_goods_answers_without_ending_the_renderer(api, container, page):
+    """Edge on Windows exposes getDigitalGoodsService (DigitalGoods): patch 0040 must bind DigitalGoodsFactory for
+    desktop platforms too, or the first call ends the renderer with a bad Mojo message."""
+    builds = {b["path"]: b for b in (await api.get("/browser-builds")).json()}
+    body = {
+        "name": "api-windows-dg",
+        "environment": {"webgl": "swiftshader", **environment("windows"), "api_features": {"DigitalGoods": True}},
+        "browser_build_id": builds[str(NATIVE.resolve())]["id"],
+    }
+    p = (await api.post("/profiles", json=body)).json()
+    assert (await api.post(f"/profiles/{p['id']}/start", params={"wait": True})).json()["status"] == "RUNNING"
+    sock = container.browsers.socket_path(p["id"])
+    try:
+        assert (await control.call(sock, "navigate", {"url": page}))["ok"]
+        seen = await run(sock, PROBE)
+        assert seen["apis"]["digital_goods"] is True
+        assert seen["answers"]["digital_goods"] == "OperationError: unsupported context"
+        assert await run(sock, "1 + 1") == 2
+    finally:
+        await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})
+
+
 async def test_a_devices_own_state_of_an_api_wins_over_the_platforms(api, container, page):
     """Device Lab's api_features: a Mac's Chrome with navigator.globalPrivacyControl (field trial), without
     document.browsingTopics and WebHID; the stock switches only, and the page keeps working."""

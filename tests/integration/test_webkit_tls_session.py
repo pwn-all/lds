@@ -278,7 +278,9 @@ def test_webkit_allows_only_the_proxys_certificate_for_the_given_host(tmp_path, 
                 return tls.fingerprint(str(out.get("result") or ""))
 
             leaf = proxy.leaf_pem(LOOPBACK_NAME)
-            assert "error" in page(None) and "error" in page({"other.lds.test": leaf})
+            for trust in (None, {"other.lds.test": leaf}):  # the runner reports the failed load, runs nothing
+                with pytest.raises(RuntimeError, match=r"load failed: .*TLS certificate"):
+                    page(trust)
             assert echo.requests == 0  # WebKit refused the proxy's certificate: no request reached the proxy's outbound
             assert "error" not in page({LOOPBACK_NAME: leaf}) and echo.requests == 1
     finally:

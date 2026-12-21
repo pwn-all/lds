@@ -131,21 +131,17 @@ def test_what_has_no_bucket_says_why():
     assert gpu.bucket_for("gpu", NO_GPU)[0]["id"] == "software"
 
 
-def test_swiftshader_keeps_eight_draw_buffers_and_pixel_local_storage_planes():
-    """SwiftShader renders 8 colour attachments. Patch 0023 keeps WebGL MAX_DRAW_BUFFERS and
-    MAX_COLOR_ATTACHMENTS at 8, and the 8 pixel local storage planes that share them."""
-    t = gpu.table()
-    for key in ("swiftshader", "swiftshader_limits"):
+def test_swiftshader_reference_has_eight_draw_buffers_and_pixel_local_storage_planes():
+    """The stock and raised references used for planning agree on the shared attachment count."""
+    for key, features in (("swiftshader", []), ("swiftshader_limits", ["swiftshader_limits"])):
+        reference, table = gpu.swiftshader_caps(features), gpu.table()[key]
         for limits in ("webgl.limits", "webgl2.limits"):
-            assert t[key][limits]["MAX_DRAW_BUFFERS"] == 8, (key, limits)
-            assert t[key][limits]["MAX_COLOR_ATTACHMENTS"] == 8, (key, limits)
-    params = t["swiftshader"]["webgl.extension_parameters"]
-    assert params["webgl2.WEBGL_shader_pixel_local_storage.MAX_PIXEL_LOCAL_STORAGE_PLANES_WEBGL"] == 8
-    combined = "webgl2.WEBGL_shader_pixel_local_storage.MAX_COMBINED_DRAW_BUFFERS_AND_PIXEL_LOCAL_STORAGE_PLANES_WEBGL"
-    assert params[combined] == 8
-    stock, raised = gpu.swiftshader_caps(), gpu.swiftshader_caps(["swiftshader_limits"])
-    assert stock["webgl.limits"]["MAX_DRAW_BUFFERS"] == raised["webgl2.limits"]["MAX_DRAW_BUFFERS"] == 8
-    assert stock["webgl2.limits"]["MAX_COLOR_ATTACHMENTS"] == 8
+            for name in ("MAX_DRAW_BUFFERS", "MAX_COLOR_ATTACHMENTS"):
+                assert reference[limits][name] == table[limits][name] == 8, (key, limits, name)
+        params = reference["webgl.extension_parameters"]
+        pls = "webgl2.WEBGL_shader_pixel_local_storage."
+        assert params[pls + "MAX_PIXEL_LOCAL_STORAGE_PLANES_WEBGL"] == 8
+        assert params[pls + "MAX_COMBINED_DRAW_BUFFERS_AND_PIXEL_LOCAL_STORAGE_PLANES_WEBGL"] == 8
 
 
 def test_webgl_auto_uses_swiftshader_only_where_no_gpu_renders_webgl():

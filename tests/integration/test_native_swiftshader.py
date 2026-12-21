@@ -8,7 +8,7 @@ indices above 2^30; --lds-webgl-caps lowers them to a device's. Patch 0024: --ld
 mediump/lowp result to binary16 (feature swiftshader_fp16), exactly as a binary16 GPU's arithmetic for +, -, *;
 the stock --disable-angle-features=enablePrecisionQualifiers computes them as highp, and ANGLE then reports them so
 (feature angle_precision_highp). The GPU 2D canvas runs on SwiftShader and takes binary16; the CPU canvas
-does not. Without the switch (an inherited LDS_SWIFTSHADER_* included) everything stays stock SwiftShader.
+does not. Both modes keep eight draw buffers and eight pixel local storage planes on SwiftShader.
 Launched directly with Playwright. Runs as a regular user (sandbox).
 """
 
@@ -147,6 +147,39 @@ LIMITS = r"""() => {
     err();
     gl.drawElements(gl.TRIANGLES, 3, gl.UNSIGNED_INT, 0);
     out.element_index = { error: err(), px: px(0, 0) };
+  }
+  { // Both WebGL versions, the shader constant, and a separate pixel from every WebGL2 output.
+    const gl1 = document.createElement('canvas').getContext('webgl');
+    const db = gl1.getExtension('WEBGL_draw_buffers');
+    const pls = gl.getExtension('WEBGL_shader_pixel_local_storage');
+    out.webgl1 = db && [gl1.getParameter(db.MAX_DRAW_BUFFERS_WEBGL), gl1.getParameter(db.MAX_COLOR_ATTACHMENTS_WEBGL)];
+    out.webgl2 = [gl.getParameter(gl.MAX_DRAW_BUFFERS), gl.getParameter(gl.MAX_COLOR_ATTACHMENTS)];
+    out.planes = pls && [gl.getParameter(pls.MAX_PIXEL_LOCAL_STORAGE_PLANES_WEBGL),
+                         gl.getParameter(pls.MAX_COMBINED_DRAW_BUFFERS_AND_PIXEL_LOCAL_STORAGE_PLANES_WEBGL)];
+    gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
+    const attach = (slot, format) => {
+      gl.bindRenderbuffer(gl.RENDERBUFFER, gl.createRenderbuffer());
+      gl.renderbufferStorage(gl.RENDERBUFFER, format, 1, 1);
+      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, slot, gl.RENDERBUFFER, gl.getParameter(gl.RENDERBUFFER_BINDING));
+    };
+    const slots = Array.from({length: 8}, (_, i) => gl.COLOR_ATTACHMENT0 + i);
+    for (const slot of slots) attach(slot, gl.RGBA8);
+    attach(gl.DEPTH_STENCIL_ATTACHMENT, gl.DEPTH24_STENCIL8);
+    gl.drawBuffers(slots);
+    out.complete = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+    gl.viewport(0, 0, 1, 1);
+    gl.disable(gl.DITHER);
+    gl.enable(gl.DEPTH_TEST);
+    gl.clear(gl.DEPTH_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
+    const writes = slots.map((_, i) => `o[${i}] = vec4(${i + 1}.0, float(gl_MaxDrawBuffers), 0.0, 255.0) / 255.0;`);
+    const p = prog(FULL, `#version 300 es
+      precision highp float;
+      layout(location=0) out vec4 o[8];
+      void main() { ${writes.join('\n')} }`);
+    if (p.error) out.shaderError = p.error;
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    out.pixels = slots.map(slot => { gl.readBuffer(slot); return px(0, 0); });
+    out.drawError = err();
   }
   return out;
 }"""
@@ -295,6 +328,9 @@ def really(res: dict, lim: dict) -> None:
     n = min(lim["MAX_VERTEX_UNIFORM_BLOCKS"], lim["MAX_FRAGMENT_UNIFORM_BLOCKS"])
     assert res["uniform_blocks"] == {"blocks": n, "px": [n * (n + 1) // 2] * 2, "error": 0}, res["uniform_blocks"]
     assert res["element_index"] == {"error": 0, "px": [0, 0, 255, 255]}, res["element_index"]
+    assert res["webgl1"] == res["webgl2"] == res["planes"] == [8, 8]
+    assert res["complete"] and "shaderError" not in res and res["drawError"] == 0, res
+    assert res["pixels"] == [[i, 8, 0, 255] for i in range(1, 9)]
 
 
 @needs["swiftshader_limits"]

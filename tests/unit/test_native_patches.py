@@ -284,6 +284,15 @@ def _added(name: str) -> str:
     return "\n".join(ln for _new, added in DIFFS[name].values() for ln in added)
 
 
+def test_swiftshader_skips_only_depth_stencil_fetch_with_dynamic_rendering():
+    """The depth/stencil fetch extension would reserve two of SwiftShader's eight input attachments."""
+    patch = next(p for p in SERIES if "swiftshader_limits" in p.features)
+    renderer = patch.text.partition("+++ b/third_party/angle/src/libANGLE/renderer/vulkan/vk_renderer.cpp\n")[2]
+    updated = "\n".join(line[1:] for line in renderer.splitlines() if line.startswith((" ", "+")))
+    condition = updated.partition("&mFeatures, supportsShaderFramebufferFetchDepthStencil,")[2].partition(");")[0]
+    assert condition.strip().endswith("mFeatures.preferDynamicRendering.enabled && !isSwiftShader")
+
+
 def test_noise_key_hash_and_rates_are_the_reference_models():
     code = _added(_noise_patch()).lower()
     label = re.search(r'b"(lds-noise/[^"]+)"', inspect.getsource(M.profile_key)).group(1)

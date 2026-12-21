@@ -209,6 +209,7 @@ OWN: dict[str, Accuracy] = {
     # collector 1.11.0: layout, text and DSP output of fixed recipes
     "render.dom_rects": "class",
     "render.emoji_metrics": "class",
+    "render.form_controls": "class",  # the engine version's UA stylesheet and theme over the font set
     "fonts.preferences": "class",
     "audio.buffer_integrity": "class",
 }

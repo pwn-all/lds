@@ -66,7 +66,9 @@ export const CATALOG = {
     'mixvisit_mime',
   ],
   render: ['canvas_geometry', 'canvas_text', 'canvas_encoders', 'text_metrics', 'canvas_noise', 'canvas_cpu', 'dom_rects',
-    'emoji_metrics', 'text_scripts'],
+    'emoji_metrics', 'text_scripts',
+    // collector 1.18.0: the engine's default form controls (UA stylesheet and theme)
+    'form_controls'],
 } as const satisfies Record<Category, readonly string[]>
 
 export type Name<C extends Category> = (typeof CATALOG)[C][number]

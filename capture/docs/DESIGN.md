@@ -437,7 +437,9 @@ Conventions:
 **Universal choice.**
 - Read media features twice: `matchMedia`, and pure CSS (`@media` → computed custom property, the BrowserLeaks
   idea). Also read system colors, scrollbar width and system font keywords (CAT `media_features`,
-  `system_colors`, `scrollbar`, `apple_system_colors`).
+  `system_colors`, `scrollbar`, `apple_system_colors`), and the engine's default form controls in a blank frame: each
+  control's box and computed style, as the UA stylesheet and the platform's theme draw it (Android's chooser-only date
+  fields, a desktop OS's widths and colours; CAT `render.form_controls`, collector 1.18.0).
 - Checks:
   - CSS ≡ JS;
   - pointer and hover ≡ mobile flag and `maxTouchPoints`;

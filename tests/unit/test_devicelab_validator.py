@@ -286,6 +286,21 @@ def test_a_collector_1_14_document_has_every_adapter_per_power_preference():
     assert "type" in codes(validate_snapshot(doc), "error")
 
 
+def test_a_collector_1_18_document_has_the_default_form_controls():
+    """1.18.0 adds render.form_controls (each default form control's box and computed style in a blank frame): a 1.17.2
+    document is complete without it, a 1.18.0 one is not; it is an object."""
+    def missing(doc):  # the render names a document lacks (this fixture also lacks 1.13.3's text_scripts)
+        return [i.message for i in validate_snapshot(doc).issues if i.code == "not_collected" and i.category == "render"]
+
+    assert not any("form_controls" in m for m in missing(upgrade(load("windows_chrome_nvidia"), "1.17.2")))
+    assert any("form_controls" in m for m in missing(upgrade(load("windows_chrome_nvidia"), "1.18.0")))
+    date = {"box": [131.328, 21], "display": "inline-block", "background-color": "rgb(255, 255, 255)"}
+    doc = upgrade(load("windows_chrome_nvidia"), "1.18.0", {**SAMPLE_1_11, ("render", "form_controls"): {"date": date}})
+    assert not any("form_controls" in m for m in missing(doc)) and "type" not in codes(validate_snapshot(doc), "error")
+    obs(doc, "render", "form_controls")["value"] = [date]
+    assert "type" in codes(validate_snapshot(doc), "error")
+
+
 def test_a_collector_1_13_document_keeps_mixvisit_mime_and_the_default_camera():
     """1.13.0 adds capabilities.mixvisit_mime (MixVisit's 58 media types and its hash) and capture page 7 adds
     capabilities.camera_default (getUserMedia({video: true}) before any constraint) and the same fields on each other

@@ -294,6 +294,51 @@ export function emojiMetrics(): unknown {
   }
 }
 
+// collector 1.18.0: the engine's own form controls, each in a blank frame of its own (no page stylesheet), as its UA
+// stylesheet and theme draw them: Android's chooser-only date and time fields and mobile theme, a desktop OS's widths,
+// borders and colours
+const CONTROLS: [string, string][] = [
+  ['text', '<input type="text">'], ['date', '<input type="date">'], ['time', '<input type="time">'],
+  ['datetime-local', '<input type="datetime-local">'], ['month', '<input type="month">'], ['week', '<input type="week">'],
+  ['number', '<input type="number">'], ['search', '<input type="search">'], ['range', '<input type="range">'],
+  ['checkbox', '<input type="checkbox">'], ['radio', '<input type="radio">'], ['color', '<input type="color">'],
+  ['file', '<input type="file">'], ['select', '<select><option>Option</option></select>'],
+  ['button', '<button>Button</button>'], ['textarea', '<textarea></textarea>'],
+  ['progress', '<progress value="0.5"></progress>'], ['meter', '<meter value="0.5"></meter>'],
+]
+const CONTROL_STYLE = ['display', 'appearance', 'width', 'height', 'background-color', 'color', 'border-top-width',
+  'border-top-style', 'border-top-color', 'border-top-left-radius', 'padding-top', 'padding-left', 'font-family',
+  'font-size', 'line-height', 'vertical-align']
+
+/** {control: {box: [width, height], <computed style>}} of each control in CONTROLS, in a frame with no stylesheet. */
+export function formControls(): Json {
+  const f = document.createElement('iframe')
+  f.style.cssText = 'position:absolute;left:-9999px;top:0;width:600px;height:1200px;border:0;visibility:hidden'
+  document.body.append(f)
+  try {
+    const w = f.contentWindow!
+    const d = w.document
+    d.open()
+    d.write(`<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"></head><body>${
+      CONTROLS.map(([, html]) => `<div>${html}</div>`).join('')}</body></html>`)
+    d.close()
+    const out: Record<string, Json> = {}
+    const rows = Array.from(d.body.children)
+    CONTROLS.forEach(([name], i) => {
+      const el = rows[i]?.firstElementChild
+      if (!el) return
+      const cs = w.getComputedStyle(el)
+      const r = el.getBoundingClientRect()
+      const round = (x: number) => Math.round(x * 1000) / 1000
+      out[name] = { box: [round(r.width), round(r.height)],
+        ...Object.fromEntries(CONTROL_STYLE.map((p) => [p, cs.getPropertyValue(p)])) }
+    })
+    return out
+  } finally {
+    f.remove()
+  }
+}
+
 export function probes(): Probes<'render'> {
   return {
     canvas_geometry: probe('canvas 2D shapes → toDataURL() → SHA-256', () => exportHash(drawGeometry), 'measurement'),
@@ -339,5 +384,7 @@ export function probes(): Probes<'render'> {
       'measurement'),
     emoji_metrics: probe('measureText, a span\'s box and SVG getComputedTextLength/getBBox of 40 emoji', emojiMetrics,
       'measurement'),
+    form_controls: probe('getComputedStyle and getBoundingClientRect of 18 default form controls in a blank frame',
+      formControls, 'measurement'),
   }
 }

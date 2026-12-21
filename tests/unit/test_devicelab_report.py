@@ -251,7 +251,7 @@ def test_a_fixture_sessions_rows_and_classes_hold_behind_an_exit_that_decides_it
     assert r.env is not None
     rep = build_report(r.rows, device, r.env, VERSION, None, None)
     # MISMATCH: the host capture as its own session (no control set measured, its WebGL extension lists)
-    pinned = {"APPLIED": 78, "INFO": 17, "MISMATCH": 3, "UNSUPPORTED": 60, "NOT_REQUESTED": 9}
+    pinned = {"APPLIED": 78, "INFO": 17, "MISMATCH": 3, "UNSUPPORTED": 60, "NOT_REQUESTED": 10}  # form_controls: 1.18
     assert (len(rep["rows"]), rep["summary"]) == (sum(pinned.values()), pinned), rep["summary"]
 
     german = ["de-DE", "de", "en-US", "en"]

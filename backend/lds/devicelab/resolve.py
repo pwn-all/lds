@@ -486,6 +486,12 @@ COMPARED: dict[str, tuple[Adapter, str]] = {
         "browser",
         "the QUIC Initial is the session's stack's (Chromium's of this build), compared by JA4",
     ),
+    "render.form_controls": (
+        "browser",
+        "the default form controls are this session's engine's UA stylesheet and theme over the profile's fonts (a "
+        "mobile profile's: Blink's mobile theme, Android's chooser-only date and time fields), compared by box and "
+        "computed style",
+    ),
     "capabilities.global_keys": (
         "browser",
         "the window's, navigator's, element's, document's and computed-style keys are this session's engine version's "

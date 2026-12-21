@@ -117,6 +117,7 @@ const STABLE = [
   'fonts.families', 'fonts.coverage', 'browser.timezone', 'browser.languages', 'browser.family', 'browser.engine',
   'capabilities.video_codecs', 'capabilities.audio_codecs',
   'render.canvas_geometry', 'render.canvas_text', 'render.text_metrics', 'render.emoji_metrics', 'render.dom_rects',
+  'render.form_controls',
 ]
 
 export function analyze(x: Inputs): Analysis {

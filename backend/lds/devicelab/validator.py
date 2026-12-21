@@ -154,7 +154,18 @@ CATALOG_1_13: dict[str, dict[str, str]] = {"capabilities": {"mixvisit_mime": "di
 CATALOG_1_13_3: dict[str, dict[str, str]] = {"render": {"text_scripts": "dict"}}
 # Collector 1.14.0: every adapter and GPU a page reaches per powerPreference (a second GPU where one is reachable)
 CATALOG_1_14: dict[str, dict[str, str]] = {"gpu": {"webgpu.adapters": "dict", "webgl.power_preference": "dict"}}
-for _later in (CATALOG_1_11, CATALOG_1_11_2, CATALOG_1_12, CATALOG_1_12_1, CATALOG_1_13, CATALOG_1_13_3, CATALOG_1_14):
+# Collector 1.18.0: the engine's default form controls (box and computed style per control, no page stylesheet)
+CATALOG_1_18: dict[str, dict[str, str]] = {"render": {"form_controls": "dict"}}
+for _later in (
+    CATALOG_1_11,
+    CATALOG_1_11_2,
+    CATALOG_1_12,
+    CATALOG_1_12_1,
+    CATALOG_1_13,
+    CATALOG_1_13_3,
+    CATALOG_1_14,
+    CATALOG_1_18,
+):
     for _category, _names in _later.items():
         CATALOG[_category] |= _names
 _TYPES: dict[str, tuple[type, ...]] = {
@@ -371,6 +382,7 @@ def _structure(doc: DeviceSnapshotDoc, issues: Issues) -> None:
             or (version < (1, 13) and n in CATALOG_1_13.get(cat, {}))
             or (version < (1, 13, 3) and n in CATALOG_1_13_3.get(cat, {}))
             or (version < (1, 14) and n in CATALOG_1_14.get(cat, {}))
+            or (version < (1, 18) and n in CATALOG_1_18.get(cat, {}))
         )
 
     for cat, names in CATALOG.items():

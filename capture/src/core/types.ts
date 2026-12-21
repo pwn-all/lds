@@ -48,7 +48,7 @@ export const SCHEMA_VERSION = 1
 // 1.17.2: display.safe_area's auto reading with viewport-fit=auto set, whatever the page's own meta says (the public
 //         capture page's had cover: its earlier captures read cover's insets as auto); that page's viewport
 //         meta is the session page's
-export const COLLECTOR_VERSION = '1.17.2'
+export const COLLECTOR_VERSION = '1.18.0'
 
 export type Category = 'platform' | 'cpu' | 'gpu' | 'display' | 'audio' | 'fonts' | 'browser' | 'capabilities' | 'render'
 export const CATEGORIES: Category[] = ['platform', 'cpu', 'gpu', 'display', 'audio', 'fonts', 'browser', 'capabilities', 'render']

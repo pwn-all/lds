@@ -582,6 +582,31 @@ async def test_automatic_substitutions_keep_manual_and_pinned_families(tmp_path,
     assert "Times New Roman" not in aliases
 
 
+@pytest.mark.skipif(not shutil.which("fc-list"), reason="needs fontconfig")
+def test_script_substitutes_answer_local_only_under_the_captured_names(tmp_path):
+    directory = Path("/usr/share/fonts/truetype/liberation")
+    if not (directory / "LiberationSans-Regular.ttf").exists():
+        pytest.skip("needs fonts-liberation")
+    conf = tmp_path / "fonts.conf"
+    aliases = {"Script A": "Liberation Sans", "Script B": "Liberation Sans", "Other": "Liberation Sans"}
+    conf.write_text(emulation.fontconfig_conf(list(aliases), directory, aliases, cache=tmp_path / "cache",
+                                             library_only=True, local_aliases=["Script A", "Script B"]))
+
+    def files(full):
+        out = subprocess.check_output(["fc-list", "-f", "%{file}:%{postscriptname}\n", f":fullname={full}"],
+                                      env={"FONTCONFIG_FILE": str(conf)}, text=True)
+        return out.splitlines()
+
+    assert files("Script A") == files("Script B") == [str(directory / "LiberationSans-Regular.ttf") + ":"]
+    assert files("Other") == files("Liberation Sans") == []
+
+    doc = snap("windows_chrome_nvidia", fonts__method="probe", fonts__complete=False, fonts__families=["Arial", "Webdings"])
+    h = host(library_families={"Liberation Sans", "Noto Sans Symbols"})
+    r = resolve(LabProfileCreate(name="p", source_snapshot_id="s1"), {"s1": doc}, h)
+    assert r.env.fonts.local_aliases == ["Webdings"]
+    assert r.env.fonts.aliases["Webdings"] == "Noto Sans Symbols"
+
+
 @pytest.mark.skipif(not shutil.which("fc-pattern"), reason="needs fontconfig")
 def test_desktop_aliases_keep_the_spaces_in_the_family_name(tmp_path):
     from lds.diagnostics.service import _fonts_match

@@ -2207,6 +2207,30 @@ def default_family_rule(family: str) -> str:
     )
 
 
+def local_alias_rules(aliases: Mapping[str, str], local: Sequence[str], hidden: Sequence[str]) -> str:
+    """Give regular substitute faces the captured full names for local(). A hidden target has already lost
+    its full and PostScript names. Put a visible alias first so the font service accepts the new full names
+    (patch 0037), keeping the target behind it for CSS matching and its own name hidden from pages."""
+    by_target: dict[str, list[str]] = {}
+    for name in local:
+        if name in aliases:
+            by_target.setdefault(aliases[name], []).append(name)
+    rules = []
+    for target, names in by_target.items():
+        full = "".join(f"<string>{escape(n)}</string>" for n in names)
+        first = (
+            f'<edit name="family" mode="prepend_first"><string>{escape(names[0])}</string></edit>'
+            if target in hidden
+            else ""
+        )
+        rules.append(
+            f'  <match target="scan"><test name="family"><string>{escape(target)}</string></test>'
+            '<test name="weight"><int>80</int></test><test name="slant"><int>0</int></test>'
+            f'{first}<edit name="fullname" mode="append_last">{full}</edit></match>\n'
+        )
+    return "".join(rules)
+
+
 def fontconfig_conf(
     families: list[str] | None,
     font_dir: Path | None,
@@ -2219,6 +2243,7 @@ def fontconfig_conf(
     script_fallback: bool = False,
     default_family: str | None = None,
     reject: Sequence[Path] = (),
+    local_aliases: Sequence[str] = (),
 ) -> str:
     """Per-profile fontconfig: only the given families (fontconfig_select; `faces` pin some to the device's files).
     `library_only` (a closed set, FontSet.library_only): the font library's directory alone, none of this host's.
@@ -2252,6 +2277,7 @@ def fontconfig_conf(
         # the set's faces only: `others` are not in it (fontconfig_select)
         hide = hidden_targets(families, aliases or {}, fallback) if families is not None else []
         scan = scan_rules + (fontconfig_scan(accept_names, hide) if families is not None else "")
+        scan += local_alias_rules(aliases or {}, local_aliases, hide)
         if scan:  # the scan rules rename families in the cache: one per rule set
             cache = cache.with_name(f"{cache.name}-{hashlib.sha256(scan.encode()).hexdigest()[:16]}")
         base = (

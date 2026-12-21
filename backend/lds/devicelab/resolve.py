@@ -5064,8 +5064,20 @@ class _Builder:
             hidden += [installed[f.casefold()] for f in MAC_SAFARI_DESIGN_FACES if f.casefold() in installed]
         if hidden and ("coretext_cjk_language" if mac_safari else "coretext_pingfang_regions") in build:
             hidden += [installed[f.casefold()] for f in MAC_PINGFANG_UI_REGIONS if f.casefold() in installed]
+        # The device probe finds script and symbol fonts by local() even when its text falls back for every
+        # glyph. Keep the same regular face available under the captured name as under the CSS family alias.
+        local_aliases = []
+        if not self.webkit_session and not custom and self.val("fonts", "method") == "probe":
+            from lds.services.font_presets import LATIN_KINDS
+
+            local_aliases = [n for n, (_, kind) in chosen.items() if kind not in LATIN_KINDS and kind != "metric"]
         self.env["fonts"] = FontSet(
-            families=sorted([*have, *subs, *hidden]), aliases=subs, faces=faces, fallback=fallback, library_only=only
+            families=sorted([*have, *subs, *hidden]),
+            aliases=subs,
+            local_aliases=local_aliases,
+            faces=faces,
+            fallback=fallback,
+            library_only=only,
         ).model_dump()
         reason = f"the families on {where}" if missing or chosen else f"all families are on {where}"
         if custom and not self.cfg.fonts.families:

@@ -1384,6 +1384,7 @@ class BrowserRuntimeManager:
                 names = [*names, *windows_names(names)]
             text = emulation.fontconfig_conf(
                 names, lib, aliases, cache, faces, env_fonts.fallback, scan_rules=instances,
+                local_aliases=env_fonts.local_aliases,
                 library_only=only, script_fallback=emulation.font_platform(env) in ("mac", "win"), reject=reject,
                 # a Linux identity's: its sans-serif, as fontconfig's 49-sansserif.conf adds it
                 default_family=emulation.LAST_RESORT_FAMILY.get(emulation.font_platform(env) or "")

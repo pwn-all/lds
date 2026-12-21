@@ -786,6 +786,11 @@ MAC_CASCADE_FAMILIES = (
     "Noto Sans Zawgyi", "Noto Serif Myanmar", "Oriya MN", "STIX Two Math", "Sinhala MN", "Sinhala Sangam MN",
     "Snell Roundhand", "Songti SC", "Songti TC", "Tamil Sangam MN", "Thonburi", "Zapfino",
 )  # fmt: skip
+# Only these cascade names are outside the capture page's 554-family probe and its successors.
+MAC_UNPROBED_CASCADE = (
+    "Kannada MN", "Kefa III", "Khmer MN", "Lao MN", "Malayalam MN", "Noto Sans Oriya",
+    "Noto Sans Zawgyi", "Noto Serif Myanmar", "Oriya MN", "Sinhala MN",
+)  # fmt: skip
 # CoreText's hidden faces (a family beginning with a dot) of macOS 27.2's fallback (Chromium 0122, WebKit 0085, feature
 # coretext_hidden: the tables' faces and Safari's CJK faces of a content language): CoreText
 # draws text in them after the system font (.SF Hebrew, .ThonburiUI, ☝ in .Hiragino Kaku Gothic Interface) and after
@@ -5016,7 +5021,11 @@ class _Builder:
             mac_safari and "coretext_text" in self.host.webkit_features  # WebKit 0084's fallback walks them too
         )
         if walks and not custom:  # patch 0111's faces, as on a Mac
-            cascade = (installed[f.casefold()] for f in MAC_CASCADE_FAMILIES if f.casefold() in installed)
+            # A probed name missing on this Mac must not become visible through another release's cascade.
+            candidates = self.val("fonts", "candidates")
+            probed = self.val("fonts", "method") == "probe" and isinstance(candidates, int) and candidates >= 554
+            names = MAC_UNPROBED_CASCADE if probed else MAC_CASCADE_FAMILIES
+            cascade = (installed[f.casefold()] for f in names if f.casefold() in installed)
             have = sorted({*have, *cascade})
         if system and mac_safari and "coretext_system_font_family" in self.host.webkit_features:
             have = sorted({*have, system})  # Safari finds "System Font" by name: WebKit 0099, Helvetica's fallback
@@ -5085,10 +5094,22 @@ class _Builder:
             hidden += [installed[f.casefold()] for f in MAC_SAFARI_DESIGN_FACES if f.casefold() in installed]
         if hidden and ("coretext_cjk_language" if mac_safari else "coretext_pingfang_regions") in build:
             hidden += [installed[f.casefold()] for f in MAC_PINGFANG_UI_REGIONS if f.casefold() in installed]
+        # The device probe finds script and symbol fonts by local() even when its text falls back for every
+        # glyph. Keep the same regular face available under the captured name as under the CSS family alias.
+        local_aliases = []
+        if not self.webkit_session and not custom and self.val("fonts", "method") == "probe":
+            from lds.services.font_presets import LATIN_KINDS
+
+            local_aliases = [n for n, (_, kind) in chosen.items() if kind not in LATIN_KINDS and kind != "metric"]
         self.env["fonts"] = FontSet(
-            families=sorted([*have, *subs, *hidden]), aliases=subs, faces=faces, fallback=fallback, library_only=only
+            families=sorted([*have, *subs, *hidden]),
+            aliases=subs,
+            local_aliases=local_aliases,
+            faces=faces,
+            fallback=fallback,
+            library_only=only,
         ).model_dump()
-        reason = f"the families on {where}" if missing else f"all families are on {where}"
+        reason = f"the families on {where}" if missing or chosen else f"all families are on {where}"
         if custom and not self.cfg.fonts.families:
             reason = f"the platform's preset (lds.services.font_presets): {reason}"
         metric = {f: t for f, (t, how) in chosen.items() if how == "metric"}
@@ -5098,7 +5119,7 @@ class _Builder:
                 f"{f} → {t}" for f, t in sorted(metric.items())
             )
         if similar:
-            reason += "; measured as present through the most similar installed family of its kind, not the device's "
+            reason += "; rendered through the most similar installed family of its kind, not the device's "
             reason += "design: " + ", ".join(f"{f} → {t}" for f, t in sorted(similar.items()))
         if faces:
             pinned = len({font_key(f.family) for f in faces})
@@ -5110,7 +5131,26 @@ class _Builder:
         unlisted = {a for names in APPLE_SYSTEM_ALIASES.values() for a in names if a not in wanted}
         # no capture's probe names them (SF's own family: WebKit 0099)
         unlisted |= {f for f in [*MAC_CASCADE_FAMILIES, *stock, APPLE_SYSTEM_FONT] if f not in wanted}
-        self.row("fonts", "fonts.families", source, sorted({*have, *subs} - unlisted), key="fonts", reason=reason)
+        requested = sorted({*have, *subs} - unlisted)
+        if not self.webkit_session and self.val("fonts", "method") == "local_font_access" and not custom:
+            # queryLocalFonts lists files. With only hidden substitutes it returns an empty list and the
+            # collector switches to a candidate probe, which cannot verify the device's enumeration.
+            listed = sorted(set(have) - unlisted)
+            if not listed:
+                self.row(
+                    "fonts",
+                    "fonts.families",
+                    source,
+                    plan="UNSUPPORTED",
+                    reason=f"Local Font Access cannot enumerate any captured family on {where}. The set has only "
+                    f"rendering aliases for these families. A fallback probe cannot verify the file list. {reason}",
+                    alternative="upload the device's font files to the font library",
+                )
+                return
+            if listed != requested:
+                requested = listed
+                reason += "; Local Font Access lists only the installed families, excluding rendering aliases"
+        self.row("fonts", "fonts.families", source, requested, key="fonts", reason=reason)
 
     def _closed_fonts(self) -> bool:
         """Whether this host's engine for the session takes the profile's font set: on Linux, else as HostInfo says;
@@ -5141,7 +5181,20 @@ class _Builder:
                 alternative=ANDROID_FILES,
             )
             return
-        fs = FontSet(families=af.families, aliases=af.aliases, android=release)
+        probe = None
+        candidates = self.val("fonts", "candidates")
+        if (
+            self.cfg.fonts.source == "device"
+            and self.val("fonts", "method") == "probe"
+            and isinstance(candidates, int)
+            and candidates >= 554
+            and isinstance(source, list)
+            and source
+        ):
+            known = android_fonts.PROBED_NOTO | android_fonts.PROBED_WEIGHTS
+            probe = sorted({n for n in source if isinstance(n, str) and n in known})
+            af = android_fonts.for_probe(af, probe)
+        fs = FontSet(families=af.families, aliases=af.aliases, android=release, android_probe=probe)
         self.env["fonts"] = fs.model_dump()
         files = len({path for path, _ in af.faces})
         self.row(
@@ -5152,7 +5205,8 @@ class _Builder:
             key="fonts",
             reason=f"Android {release}'s fonts.xml: its family names and aliases, its fallback chains by language, "
             f"over the {files} font files this host has for it, each under the full and PostScript names (local()) of "
-            "the file that release installs; no other font of this host",
+            "the file that release installs; no other font of this host"
+            + ("; Noto full names and weight aliases follow the device probe" if probe is not None else ""),
         )
         if af.missing:
             self.row(

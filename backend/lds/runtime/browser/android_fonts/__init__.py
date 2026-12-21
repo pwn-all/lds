@@ -29,7 +29,7 @@ import os
 import re
 import shutil
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import escape
@@ -345,6 +345,41 @@ def resolve(release: int, cat: Catalog) -> AndroidFonts:
         missing=sorted(missing - picked),
         chain=chain,
         local=local,
+    )
+
+
+# The capture page has tried these weight aliases and Noto names since its 554-family probe. Other names
+# (including other weights) can be absent from a capture simply because the page did not try them.
+PROBED_WEIGHTS = {"sans-serif-light", "sans-serif-medium", "sans-serif-thin"}
+PROBED_NOTO = {
+    "Noto Sans " + script
+    for script in (
+        "Adlam", "Armenian", "Bengali", "CJK JP", "CJK KR", "CJK SC", "CJK TC", "Devanagari", "Ethiopic",
+        "Georgian", "Gujarati", "Gurmukhi", "Hebrew", "Kannada", "Khmer", "Lao", "Malayalam", "Myanmar",
+        "Sinhala", "Tamil", "Telugu", "Thai",
+    )
+}  # fmt: skip
+
+
+def for_probe(fonts: AndroidFonts, probe: list[str] | None) -> AndroidFonts:
+    """Refine AOSP's defaults with the device's measured names. Vendors ship different Noto versions even on
+    the same Android release. Only change the regular face's full name between the two spellings local() can
+    distinguish. Keep the PostScript names, the device's own files, and the fallback chain intact."""
+    if probe is None:
+        return fonts
+    absent = PROBED_WEIGHTS.difference(probe)
+
+    def name(full: str) -> str:
+        family = full.removesuffix(" Regular")
+        if family not in PROBED_NOTO:
+            return full
+        return family if family in probe else family + " Regular"
+
+    return replace(
+        fonts,
+        aliases={k: v for k, v in fonts.aliases.items() if k not in absent},
+        alias_weights={k: w for k, w in fonts.alias_weights.items() if k not in absent},
+        local={face: [[name(full), ps] for full, ps in pairs] for face, pairs in fonts.local.items()},
     )
 
 

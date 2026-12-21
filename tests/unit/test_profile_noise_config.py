@@ -699,6 +699,11 @@ def test_diagnostics_noise_key_names_the_binary_and_fonts(tmp_path):
     build = SimpleNamespace(version="157.0.8103.78", path=str(chrome))
     key = noise_key(build, Env(noise="profile", noise_seed=SEED, fonts={"families": ["Arial"]}))
     assert key == [["157.0.8103.78", sha], "profile", SEED, {"families": ["Arial"], "aliases": {}, "android": None}]
+    android = Env(fonts={"families": ["sans-serif"], "android": 16, "android_probe": []})
+    assert noise_key(build, android)[3]["android_probe"] == []
+    local = Env(fonts={"families": ["Webdings"], "aliases": {"Webdings": "Noto Sans Symbols"},
+                       "local_aliases": ["Webdings"]})
+    assert noise_key(build, local)[3]["local_aliases"] == ["Webdings"]
     pinned = Env(
         noise="profile",
         noise_seed=SEED,

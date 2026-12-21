@@ -589,3 +589,24 @@ def test_subgroup_bounds_keep_their_order():
     adapter = {"subgroup_min_size": 32, "subgroup_max_size": 128}
     for pair, result in (([32, 128], "APPLIED"), ([128, 32], "MISMATCH")):
         assert verdict("gpu.webgpu.subgroup_sizes", pair, **{"gpu.webgpu.adapter": adapter})["result"] == result
+
+
+def test_desktop_font_report_keeps_spacing_for_unrequested_device_families():
+    # A Windows device capture has "Yu Gothic" missing from the profile's requested set; a session
+    # leaking the Mac spelling "YuGothic" must not be filtered out as that missing device family.
+    env = BrowserEnvironmentConfig(platform="Win32", fonts={"families": ["Arial"]})
+    r = row("fonts.families", ["Arial"], source=["Arial", "Yu Gothic"])
+    d = copy.deepcopy(host_doc())
+    for o in d["observations"]:
+        if o["category"] == "fonts" and o["name"] == "method":
+            o["value"] = "probe"
+        if o["category"] == "fonts" and o["name"] == "families":
+            o["value"] = ["Arial", "YuGothic"]
+    seen = DeviceSnapshotDoc.model_validate(d)
+    rep = build_report([r], seen, env, VERSION, [["Arial"]], None)
+    assert rep["rows"][0]["result"] == "MISMATCH"
+    for o in d["observations"]:
+        if o["category"] == "fonts" and o["name"] == "families":
+            o["value"] = ["Arial", "Yu Gothic"]
+    same_spelling = DeviceSnapshotDoc.model_validate(d)
+    assert build_report([r], same_spelling, env, VERSION, [["Arial"]], None)["rows"][0]["result"] == "APPLIED"

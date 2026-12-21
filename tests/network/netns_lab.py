@@ -8,6 +8,7 @@ Chromium end-to-end checks (client configs are written to /tmp/lds-netns-lab, re
 from __future__ import annotations
 
 import base64
+import contextlib
 import datetime as dt
 import ipaddress
 import json
@@ -107,12 +108,26 @@ def pki() -> dict[str, str]:
             "cli_cert": cli_cert, "cli_key": cli_key}
 
 
+def _started(pid: int) -> str:
+    """When process `pid` started (clock ticks since boot; "" for none): with it a pid names one process for good."""
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[19]
+    except (OSError, IndexError):
+        return ""
+
+
+def _record(name: str, pid: int) -> None:  # turnserver's own --pidfile is another file: it has only the pid
+    (OUT / f"{name}.pid").write_text(f"{pid} {_started(pid)}")
+
+
 def down() -> None:
     for pidfile in OUT.glob("*.pid") if OUT.exists() else []:
-        try:
-            os.kill(int(pidfile.read_text()), 9)
-        except (ProcessLookupError, ValueError):
-            pass
+        pid, _, started = pidfile.read_text().partition(" ")
+        # root kills here: never a process that got the pid of an earlier lab's
+        if pid.isdigit() and started and _started(int(pid)) == started:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(int(pid), 9)
+        pidfile.unlink(missing_ok=True)
     sh("ip", "netns", "del", SRV, check=False)
     sh("ip", "link", "del", HOST_IF, check=False)
     (OUT / "lab.json").unlink(missing_ok=True)  # browser tests skip on it; a stale one made them fail after the root lane
@@ -121,7 +136,7 @@ def down() -> None:
 def _spawn_in_srv(name: str, *argv: str) -> None:
     log = (OUT / f"{name}.log").open("ab")
     p = subprocess.Popen(["ip", "netns", "exec", SRV, *argv], stdout=log, stderr=log, start_new_session=True)
-    (OUT / f"{name}.pid").write_text(str(p.pid))
+    _record(name, p.pid)
 
 
 def up() -> dict[str, object]:
@@ -183,7 +198,7 @@ def up() -> dict[str, object]:
     log = (OUT / "echo-host.log").open("ab")
     p = subprocess.Popen([sys.executable, "-c", ECHO, HOST_IP, "7001"], stdout=log, stderr=log,
                          start_new_session=True)
-    (OUT / "echo-host.pid").write_text(str(p.pid))
+    _record("echo-host", p.pid)
     time.sleep(0.5)
     for f in OUT.iterdir():
         if f.is_file() and f.suffix in {".conf", ".ovpn"}:
@@ -210,7 +225,7 @@ def coturn() -> dict[str, str]:
     _spawn_in_srv("turn", "turnserver", "-n", "--listening-ip", WG_SRV, "--relay-ip", WG_SRV, "--listening-port", "3478",
                   "--tls-listening-port", "5349", "--cert", str(cert), "--pkey", str(key), "--min-port", "49160",
                   "--max-port", "49260", "--lt-cred-mech", "--user", "lds:pw", "--realm", "lds.test", "--no-udp",
-                  "--no-dtls", "--no-cli", "--userdb", str(OUT / "turn.db"), "--pidfile", str(OUT / "turn.pid"),
+                  "--no-dtls", "--no-cli", "--userdb", str(OUT / "turn.db"), "--pidfile", str(OUT / "turnserver"),
                   "--log-file", "stdout", "--simple-log", "--verbose")  # fmt: skip
     return {"wg_turn": f"{WG_SRV}:3478:5349", "turn_ca": str(cert), "turn_log": str(OUT / "turn.log")}
 

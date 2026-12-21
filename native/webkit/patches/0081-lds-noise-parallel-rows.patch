@@ -299,3 +299,44 @@ LDS-Features: noise_parallel_rows
      const uint8_t* const lo = pairs.lo.data();
      const int r = bgra ? 2 : 0, b = 2 - r;
      auto at = [&](int x, int y) -> uint32_t {
+--- a/Source/WebCore/html/canvas/WebGL2RenderingContext.cpp
++++ b/Source/WebCore/html/canvas/WebGL2RenderingContext.cpp
+@@ -791,6 +791,9 @@
+         return;
+     }
+ 
++    if (!m_readFramebufferBinding)
++        m_defaultReadBufferNone = (src == GraphicsContextGL::NONE);
++
+     protect(graphicsContextGL())->readBuffer(src);
+ }
+ 
+--- a/Source/WebCore/html/canvas/WebGLRenderingContextBase.cpp
++++ b/Source/WebCore/html/canvas/WebGLRenderingContextBase.cpp
+@@ -578,6 +578,7 @@
+     m_stencilMask = 0xFFFFFFFF;
+ 
+     m_rasterizerDiscardEnabled = false;
++    m_defaultReadBufferNone = false;
+ 
+     m_clearColor[0] = m_clearColor[1] = m_clearColor[2] = m_clearColor[3] = 0;
+     m_scissorEnabled = false;
+@@ -3077,7 +3078,7 @@
+     const int fromY = clip(y, size.height()), toY = clip(int64_t { y } + height, size.height());
+     const bool noise = ldsNoiseKey(LDSNoiseSurface::WebGL) && format == GraphicsContextGL::RGBA && type == GraphicsContextGL::UNSIGNED_BYTE
+         && !getFramebufferBinding(isWebGL2() ? GraphicsContextGL::READ_FRAMEBUFFER : GraphicsContextGL::FRAMEBUFFER) && fromX < toX && fromY < toY
+-        && (!isWebGL2() || graphicsContextGL()->getInteger(GraphicsContextGL::READ_BUFFER) != GraphicsContextGL::NONE);
++        && !m_defaultReadBufferNone;
+     const bool shared = pixels.isShared();
+     const LDSNoiseRule rule = ldsNoisePixelRule(LDSNoiseRule::WebGL); // patch 0080
+     if (!noise || (!shared && !x && !y && width == size.width() && height == size.height())) {
+--- a/Source/WebCore/html/canvas/WebGLRenderingContextBase.h
++++ b/Source/WebCore/html/canvas/WebGLRenderingContextBase.h
+@@ -720,6 +720,7 @@
+     GCGLboolean m_depthMask;
+ 
+     bool m_rasterizerDiscardEnabled { false };
++    bool m_defaultReadBufferNone { false }; // Local Device Studio: cached default-framebuffer READ_BUFFER == NONE
+ 
+     bool m_isDepthStencilSupported;
+ 

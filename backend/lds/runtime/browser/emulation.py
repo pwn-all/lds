@@ -1188,6 +1188,7 @@ BUILD_ONLY_FEATURES = frozenset(
         "coretext_symbols",  # patch 0113: the cascade's .Apple Symbols Fallback as Apple Symbols and Zapf Dingbats
         "coretext_glyph_bounds",  # patch 0119 with --lds-font-platform=mac: outline bounds from CoreText's 64 px path
         "coretext_weights",  # patch 0120 with --lds-font-platform=mac: a fallback face by CoreText's weight traits
+        "coretext_miss_cache",  # patch 0135: remember absent PostScript names during CoreText fallback
         "coretext_emoji_large",  # patch 0121 with --lds-font-platform=mac: an emoji beyond 256 px as Skia measures it
         "coretext_hidden",  # patch 0122 with --lds-font-platform=mac: CoreText's hidden faces, no page names them
         "coretext_times",  # patch 0122: a missing Times stays absent even when Times New Roman is present

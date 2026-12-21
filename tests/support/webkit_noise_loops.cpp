@@ -30,18 +30,20 @@ static bool ldsTestSupports(const char* feature)
 #define __builtin_cpu_init() (void)0
 #define __builtin_cpu_supports(feature) ldsTestSupports(feature)
 #include <thread>
-namespace WebCore {
-// Patch 0081's helpers (the engine's: WTF's ParallelHelperPool) as 3 threads that all run the task with this one.
-template<typename Task>
-void ldsNoiseInParallel(const Task& task)
-{
-    std::vector<std::thread> helpers;
-    for (int i = 0; i < 3; ++i)
-        helpers.emplace_back([&task] { task(); });
-    task();
-    for (std::thread& helper : helpers)
-        helper.join();
-}
+#include <utility>
+inline constexpr const char* operator""_s(const char* s, size_t) { return s; }
+namespace WTF {
+inline int numberOfProcessorCores() { return 4; }
+struct Thread {
+    void detach() { }
+    Thread* operator->() { return this; }
+    template<typename Fn>
+    static Thread create(const char*, Fn&& fn)
+    {
+        std::thread(std::forward<Fn>(fn)).detach();
+        return { };
+    }
+};
 }
 #include "LDSNoise.h"
 
@@ -89,6 +91,33 @@ int main(int argc, char** argv)
         }
         same &= !std::memcmp(inPlace.data(), src.data(), offset); // nothing outside the rect is written
         std::printf(same ? "same %zu\n" : "different\n", changed);
+        return 0;
+    }
+    // argv: concurrent 2d|webgl rgba|bgra w h. Two caller threads run ldsNoiseRect back-to-back to exercise the
+    // WorkerPool's reuse and inline-fallback path under concurrent callers.
+    if (argc == 6 && !std::strcmp(argv[1], "concurrent")) {
+        const LDSNoiseRule rule = std::strcmp(argv[2], "webgl") ? LDSNoiseRule::Canvas2D : LDSNoiseRule::WebGL;
+        const bool bgra = !std::strcmp(argv[3], "bgra");
+        const int w = std::atoi(argv[4]), h = std::atoi(argv[5]);
+        const size_t stride = size_t { 4 } * w;
+        std::vector<uint8_t> src(stride * h);
+        if (std::fread(src.data(), 1, src.size(), stdin) != src.size())
+            return 2;
+        std::vector<uint8_t> want(src);
+        ldsNoiseRectRows(rule, want.data(), stride, w, h, bgra, 0, w, 0, h, want.data(), stride, nullptr, nullptr);
+        std::atomic<bool> ok { true };
+        auto runCaller = [&] {
+            for (int r = 0; r < 10; ++r) {
+                std::vector<uint8_t> buf(src);
+                ldsNoiseRect(rule, buf.data(), stride, w, h, bgra, 0, w, 0, h, buf.data(), stride);
+                if (buf != want)
+                    ok.store(false, std::memory_order_relaxed);
+            }
+        };
+        std::thread other(runCaller);
+        runCaller();
+        other.join();
+        std::printf(ok.load() ? "same\n" : "different\n");
         return 0;
     }
     if (argc != 9)

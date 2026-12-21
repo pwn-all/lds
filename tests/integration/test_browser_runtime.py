@@ -85,15 +85,22 @@ def _thread_cpus(tid: int) -> frozenset[int] | None:
         return None
 
 
-@pytest.mark.skipif(not cpu_affinity.supported() or len(cpu_affinity.host_cpus()) < 3, reason="no CPU affinity")
+@pytest.mark.skipif(
+    not cpu_affinity.supported() or len(cpu_affinity.host_cpus()) <= cpu_affinity.MIN_CORES,
+    reason="no CPU affinity",
+)
 async def test_cpu_cores_hold_every_chromium_process_to_that_many_cpus(api, container):
-    """resource_limits.cpu_cores is the browser's affinity: every Chromium process runs on 2 CPUs, the page
-    is told 2 (no hardware_concurrency set: Windows' own count is the host's), and SwiftShader's workers start on them
-    (patch 0093: in a Windows job they never started and WebGL hung; on Linux they left for CPUs 0 and 1)."""
+    """resource_limits.cpu_cores is the browser's affinity. A request of 1 or 2 is raised to MIN_CORES
+    (fewer hangs the browser on Windows): every Chromium process runs on that many CPUs, the page is told
+    that count when the profile sets none (Windows' own count is the host's), and SwiftShader's workers
+    start on them (patch 0093: in a Windows job they never started and WebGL hung; on Linux they left for
+    CPUs 0 and 1)."""
+    held = cpu_affinity.cores(2, None, len(cpu_affinity.host_cpus()))
+    assert held == cpu_affinity.MIN_CORES
     pid = await start(api, {"name": "cores", "environment": {"headless": True, "webgl": "swiftshader"},
                             "resource_limits": {"cpu_cores": 2}})  # fmt: skip
     try:
-        assert await call(container, pid, "evaluate", expression="navigator.hardwareConcurrency") == 2
+        assert await call(container, pid, "evaluate", expression="navigator.hardwareConcurrency") == held
         drawn = ("(() => { const g = document.createElement('canvas').getContext('webgl'); g.clearColor(1, 0, 0, 1);"
                  " g.clear(g.COLOR_BUFFER_BIT); const px = new Uint8Array(4);"
                  " g.readPixels(0, 0, 1, 1, g.RGBA, g.UNSIGNED_BYTE, px); return [...px]; })()")  # fmt: skip
@@ -105,7 +112,7 @@ async def test_cpu_cores_hold_every_chromium_process_to_that_many_cpus(api, cont
                     and not any(a.startswith("--type=") for a in p.info["cmdline"]))  # fmt: skip
         procs = [main, *main.children(recursive=True)]  # the browser, its zygotes, GPU and network, renderers
         cpus = set(main.cpu_affinity())
-        assert len(cpus) == 2 and len(procs) > 2 and all(set(p.cpu_affinity()) == cpus for p in procs)
+        assert len(cpus) == held and len(procs) > 2 and all(set(p.cpu_affinity()) == cpus for p in procs)
         if hasattr(os, "sched_getaffinity"):  # Linux: every thread too, SwiftShader's workers included
             threads = {t.id for p in procs for t in p.threads()}
             assert {frozenset(cpus)} == {a for t in threads if (a := _thread_cpus(t)) is not None}

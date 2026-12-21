@@ -238,6 +238,23 @@ def test_form_controls_have_safaris_style_sheet(url):
     assert stock != out and stock[3] != 16, stock
 
 
+@needs_webkit
+def test_month_and_week_fall_back_to_text_on_mac(url):
+    script = """
+      const fields = ['text', 'month', 'week'].map(type => {
+        const e = document.createElement('input'); e.type = type; document.body.append(e);
+        const {width, height} = e.getBoundingClientRect();
+        return [e.type, width, height];
+      });
+      return JSON.stringify(fields);
+    """
+    text, month, week = page(url, script, device={"render_theme": "mac"})
+    assert text[0] == "text" and month == week == text
+    if not webkit.MAC:
+        _, month, week = page(url, script, device={"render_theme": "ios"})
+        assert (month[0], week[0]) == ("month", "week")
+
+
 # The probe's default controls (engines.PROBE's `form`), and a text field whose page sets its padding.
 METRICS = """
   const field = document.createElement('input'), box = document.createElement('input');

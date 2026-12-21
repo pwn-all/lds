@@ -940,6 +940,9 @@ def device_switches(device: dict[str, Any], have: Collection[str] = ()) -> tuple
         )
         if isinstance(device.get(key), bool)
     }
+    # UnifiedWebPreferences.yaml:4330,4363 enables month and week on iOS and GTK only.
+    if device.get("render_theme") == "mac":
+        prefs.update(InputTypeMonth=False, InputTypeWeek=False)
     if device.get("device_orientation") in ("ios", "w3c"):
         features.add("device_orientation")
         if device["device_orientation"] == "ios":

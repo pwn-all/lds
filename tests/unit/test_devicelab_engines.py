@@ -1324,7 +1324,8 @@ def test_a_mac_capture_removes_the_touch_api_and_keeps_the_desktop_shape():
                  webkit.MANAGED_MEDIA_SOURCE: True}  # fmt: skip
     assert webkit.device_switches(device) == (
         {"device_orientation", "encrypted_media"},
-        {webkit.SCREEN_ORIENTATION: True, **mac_prefs, **STORAGE, **NO_WEBTRANSPORT},
+        {"InputTypeMonth": False, "InputTypeWeek": False, webkit.SCREEN_ORIENTATION: True,
+         **mac_prefs, **STORAGE, **NO_WEBTRANSPORT},
     )
 
 

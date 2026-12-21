@@ -33,7 +33,107 @@ LDS-Features: noise_parallel_rows
  #if USE(SKIA)
  WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
  #include <skia/core/SkImage.h>
-@@ -635,13 +644,54 @@
+@@ -313,8 +322,8 @@
+         const __m512i v = _mm512_loadu_si512(row + 4 * x);
+         const __m512i at = _mm512_and_si512(_mm512_srli_epi16(v, 3), low4), b = _mm512_shuffle_epi8(bit, _mm512_and_si512(v, low3));
+         const __mmask64 high = _mm512_movepi8_mask(v); // c >= 128: the tables' second halves
+-        const __m512i second = _mm512_mask_blend_epi8(high, _mm512_shuffle_epi8(second0, at), _mm512_shuffle_epi8(second1, at));
+-        const __m512i two = _mm512_mask_blend_epi8(high, _mm512_shuffle_epi8(two0, at), _mm512_shuffle_epi8(two1, at));
++        const __m512i second = _mm512_mask_shuffle_epi8(_mm512_shuffle_epi8(second0, at), high, second1, at);
++        const __m512i two = _mm512_mask_shuffle_epi8(_mm512_shuffle_epi8(two0, at), high, two1, at);
+         _mm512_storeu_si512(out + 4 * x, _mm512_mask_sub_epi8(v, _mm512_mask_test_epi8_mask(colours, second, b), v, one)); // c - 1
+         _mm512_storeu_si512(paired + 4 * x, _mm512_maskz_mov_epi8(_mm512_mask_test_epi8_mask(colours, two, b), one));
+     }
+@@ -592,6 +601,79 @@
+     attr inline void name##ApplyCopy(const uint8_t* in, uint8_t* out, int w, int r, int, uint64_t keyPx, uint64_t select, const uint64_t* up, const uint64_t* mid, const uint64_t* down, const uint32_t* l, const uint8_t* c, const uint8_t* p) { r ? applyRow<vector, true>(in, out, w, 2, 0, keyPx, select, up, mid, down, l, c, p) : applyRow<vector, true>(in, out, w, 0, 2, keyPx, select, up, mid, down, l, c, p); }
+ LDS_NOISE_LOOPS(baseline, , false)
+ #if CPU(X86_64)
++// 2x-unrolled AVX-512 applyRow (16 pixels per iteration): interleaves two independent 8-pixel ZMM
++// SplitMix64 chains to hide vpmullq latency and applies channel updates with byte-masked blends.
++template<bool copy, bool bgra>
++__attribute__((target("avx512f,avx512bw,avx512dq,avx512vl"))) inline void applyRowAvx512(const uint8_t* __restrict in, uint8_t* __restrict out, int n, uint64_t keyPx, uint64_t select, const uint64_t* __restrict up, const uint64_t* __restrict mid, const uint64_t* __restrict down, const uint32_t* __restrict lsb, const uint8_t* __restrict canon, const uint8_t* __restrict pairs)
++{
++    const __m512i c1 = _mm512_set1_epi64(static_cast<long long>(0x9e3779b97f4a7c15ull));
++    const __m512i m1 = _mm512_set1_epi64(static_cast<long long>(0xbf58476d1ce4e5b9ull));
++    const __m512i m2 = _mm512_set1_epi64(static_cast<long long>(0x94d049bb133111ebull));
++    const __m512i vKey = _mm512_set1_epi64(static_cast<long long>(keyPx));
++    const __m512i vSel = _mm512_set1_epi64(static_cast<long long>(select << 8));
++    const __m512i vBit2 = _mm512_set1_epi64(4);
++    const __m256i vMask24 = _mm256_set1_epi32(0x00FFFFFF);
++    const __m256i vBgraShuf = _mm256_broadcastsi128_si256(_mm_setr_epi8(2, 1, 0, -1, 6, 5, 4, -1, 10, 9, 8, -1, 14, 13, 12, -1));
++    int x = 0;
++    for (; x + 16 <= n; x += 16) {
++        const __m256i c0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(canon + 4 * x));
++        const __m256i c1v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(canon + 4 * (x + 8)));
++        const __m256i rgb0 = bgra ? _mm256_shuffle_epi8(c0, vBgraShuf) : _mm256_and_si256(c0, vMask24);
++        const __m256i rgb1 = bgra ? _mm256_shuffle_epi8(c1v, vBgraShuf) : _mm256_and_si256(c1v, vMask24);
++        __m512i a0 = _mm512_add_epi64(_mm512_cvtepu32_epi64(rgb0), c1);
++        __m512i a1 = _mm512_add_epi64(_mm512_cvtepu32_epi64(rgb1), c1);
++        __m512i t0 = _mm512_add_epi64(_mm512_loadu_si512(mid + x), _mm512_loadu_si512(mid + x + 2));
++        __m512i t1 = _mm512_add_epi64(_mm512_loadu_si512(mid + x + 8), _mm512_loadu_si512(mid + x + 10));
++        t0 = _mm512_add_epi64(t0, _mm512_loadu_si512(up + x + 1));
++        t1 = _mm512_add_epi64(t1, _mm512_loadu_si512(up + x + 9));
++        t0 = _mm512_add_epi64(t0, _mm512_loadu_si512(down + x + 1));
++        t1 = _mm512_add_epi64(t1, _mm512_loadu_si512(down + x + 9));
++        a0 = _mm512_mullo_epi64(_mm512_xor_si512(a0, _mm512_srli_epi64(a0, 30)), m1);
++        a1 = _mm512_mullo_epi64(_mm512_xor_si512(a1, _mm512_srli_epi64(a1, 30)), m1);
++        a0 = _mm512_mullo_epi64(_mm512_xor_si512(a0, _mm512_srli_epi64(a0, 27)), m2);
++        a1 = _mm512_mullo_epi64(_mm512_xor_si512(a1, _mm512_srli_epi64(a1, 27)), m2);
++        a0 = _mm512_xor_si512(a0, _mm512_srli_epi64(a0, 31));
++        a1 = _mm512_xor_si512(a1, _mm512_srli_epi64(a1, 31));
++        __m512i h0 = _mm512_add_epi64(_mm512_ternarylogic_epi64(vKey, a0, t0, 0x96), c1);
++        __m512i h1 = _mm512_add_epi64(_mm512_ternarylogic_epi64(vKey, a1, t1, 0x96), c1);
++        h0 = _mm512_mullo_epi64(_mm512_xor_si512(h0, _mm512_srli_epi64(h0, 30)), m1);
++        h1 = _mm512_mullo_epi64(_mm512_xor_si512(h1, _mm512_srli_epi64(h1, 30)), m1);
++        h0 = _mm512_mullo_epi64(_mm512_xor_si512(h0, _mm512_srli_epi64(h0, 27)), m2);
++        h1 = _mm512_mullo_epi64(_mm512_xor_si512(h1, _mm512_srli_epi64(h1, 27)), m2);
++        h0 = _mm512_xor_si512(h0, _mm512_srli_epi64(h0, 31));
++        h1 = _mm512_xor_si512(h1, _mm512_srli_epi64(h1, 31));
++        const __mmask8 sel0 = _mm512_testn_epi64_mask(h0, vSel);
++        const __mmask8 sel1 = _mm512_testn_epi64_mask(h1, vSel);
++        const __mmask8 add0 = _mm512_test_epi64_mask(h0, vBit2);
++        const __mmask8 add1 = _mm512_test_epi64_mask(h1, vBit2);
++        const __m256i p0 = _mm256_maskz_and_epi32(sel0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(lsb + x)), _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pairs + 4 * x)));
++        const __m256i p1 = _mm256_maskz_and_epi32(sel1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(lsb + x + 8)), _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pairs + 4 * (x + 8))));
++        const __mmask32 bm0 = _mm256_test_epi8_mask(p0, p0);
++        const __mmask32 bm1 = _mm256_test_epi8_mask(p1, p1);
++        const __m256i np0 = _mm256_mask_add_epi32(c0, add0, c0, p0);
++        const __m256i np1 = _mm256_mask_add_epi32(c1v, add1, c1v, p1);
++        const __m256i o0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>((copy ? in : out) + 4 * x));
++        const __m256i o1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>((copy ? in : out) + 4 * (x + 8)));
++        _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + 4 * x), _mm256_mask_mov_epi8(o0, bm0, np0));
++        _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + 4 * (x + 8)), _mm256_mask_mov_epi8(o1, bm1, np1));
++    }
++    const int r = bgra ? 2 : 0, b = 2 - r;
++    for (; x < n; ++x) {
++        const uint32_t o = load((copy ? in : out) + 4 * x), c = load(canon + 4 * x);
++        store(out + 4 * x, apply(o, c, load(pairs + 4 * x), hash(c, r, b, keyPx, mid[x + 2] + mid[x] + down[x + 1] + up[x + 1]), select, lsb[x]));
++    }
++}
++
++__attribute__((target("avx512f,avx512bw,avx512dq,avx512vl"))) inline void applyAvx512(const uint8_t* in, uint8_t* out, int w, int r, int, uint64_t keyPx, uint64_t select, const uint64_t* up, const uint64_t* mid, const uint64_t* down, const uint32_t* l, const uint8_t* c, const uint8_t* p)
++{
++    r ? applyRowAvx512<false, true>(in, out, w, keyPx, select, up, mid, down, l, c, p) : applyRowAvx512<false, false>(in, out, w, keyPx, select, up, mid, down, l, c, p);
++}
++
++__attribute__((target("avx512f,avx512bw,avx512dq,avx512vl"))) inline void applyCopyAvx512(const uint8_t* in, uint8_t* out, int w, int r, int, uint64_t keyPx, uint64_t select, const uint64_t* up, const uint64_t* mid, const uint64_t* down, const uint32_t* l, const uint8_t* c, const uint8_t* p)
++{
++    r ? applyRowAvx512<true, true>(in, out, w, keyPx, select, up, mid, down, l, c, p) : applyRowAvx512<true, false>(in, out, w, keyPx, select, up, mid, down, l, c, p);
++}
++
+ LDS_NOISE_LOOPS(avx2, __attribute__((target("avx2"))), true)
+ LDS_NOISE_LOOPS(avx512, __attribute__((target("avx512f,avx512bw,avx512dq,avx512vl"))), true)
+ #endif
+@@ -605,7 +687,7 @@
+         switch (ldsNoiseIsa()) {
+ #if CPU(X86_64)
+         case 2:
+-            return RowLoops { { avx512Gate2D, avx512GateWebGL }, avx512Need, avx512Terms, { avx512Apply, avx512ApplyCopy }, 16, audioRowAvx512, canonicalRowAvx512 };
++            return RowLoops { { avx512Gate2D, avx512GateWebGL }, avx512Need, avx512Terms, { applyAvx512, applyCopyAvx512 }, 16, audioRowAvx512, canonicalRowAvx512 };
+         case 1:
+             return RowLoops { { avx2Gate2D, avx2GateWebGL }, avx2Need, avx2Terms, { avx2Apply, avx2ApplyCopy }, 4, audioRowAvx2, canonicalRowAvx2 };
+ #endif
+@@ -635,13 +717,54 @@
      }
  }
  
@@ -93,7 +193,7 @@ LDS-Features: noise_parallel_rows
  {
      const std::optional<uint64_t> key = ldsNoiseKey();
      if (!key || y0 >= y1 || x0 >= x1)
-@@ -656,37 +706,40 @@
+@@ -656,37 +779,40 @@
      // the terms of rows y-1..y+1 wherever a gated pixel reads them. Rows with many gated pixels get
      // their terms and hashes in straight loops over the row, the others only where needed; the
      // result is the same, since each term and hash is a function of the pixels alone.
@@ -150,32 +250,77 @@ LDS-Features: noise_parallel_rows
                  for (size_t i = 0; i < size_t { 4 } * w; i += 64)
                      __builtin_prefetch(src + (y + 1) * stride + i);
              }
-@@ -696,8 +749,8 @@
+@@ -696,18 +822,23 @@
      auto fillGate = [&](int y) {
          if (y < y0 || y >= y1)
              return;
 -        uint8_t* g = bytes.data() + slot(y) * wp + 1;
 -        counts[slot(y)] = gateRowFunction(pixels(y - 1), pixels(y), pixels(y + 1), w, g, lsbs.data() + slot(y) * wp);
+-        std::fill(g, g + x0, 0);
+-        std::fill(g + x1, g + w, 0);
 +        uint8_t* g = bytes + slot(y) * wp + 1;
 +        counts[slot(y)] = gateRowFunction(pixels(y - 1), pixels(y), pixels(y + 1), w, g, lsbs + slot(y) * wp);
-         std::fill(g, g + x0, 0);
-         std::fill(g + x1, g + w, 0);
++        if (x0 > 0)
++            std::fill(g, g + x0, 0);
++        if (x1 < w)
++            std::fill(g + x1, g + w, 0);
      };
-@@ -724,9 +777,9 @@
-         const uint64_t* up = y > 0 ? terms(y - 1) : outside;
-         const uint64_t* mid = terms(y);
-         const uint64_t* down = y + 1 < h ? terms(y + 1) : outside;
+     auto fillTerms = [&](int y) {
+         if (y < 0 || y >= h)
+             return;
++        const int csum = count(y - 1) + count(y) + count(y + 1);
++        if (!csum)
++            return;
+         const uint8_t* row = pixels(y);
+         uint64_t* t = terms(y);
+         t[0] = t[w + 1] = outside[0];
+-        if ((count(y - 1) + count(y) + count(y + 1)) * rowLoops.dense >= w || rowLoops.need(gate(y - 1), gate(y), gate(y + 1), w, need) * rowLoops.dense >= w)
++        if (csum * rowLoops.dense >= w || rowLoops.need(gate(y - 1), gate(y), gate(y + 1), w, need) * rowLoops.dense >= w)
+             rowLoops.terms(row, w, r, b, t);
+         else
+             lds_noise::forEachSet(need, w, [&](int x) LDS_INLINE { t[x + 1] = lds_noise::term(lds_noise::load(row + 4 * x), r, b); });
+@@ -721,25 +852,218 @@
+         fillTerms(y + 1);
+         const uint8_t* in = src + y * stride + size_t { 4 } * x0;
+         uint8_t* out = dst + (y - y0) * dstStride;
+-        const uint64_t* up = y > 0 ? terms(y - 1) : outside;
+-        const uint64_t* mid = terms(y);
+-        const uint64_t* down = y + 1 < h ? terms(y + 1) : outside;
 -        const uint32_t* lsb = lsbs.data() + slot(y) * wp;
-+        const uint32_t* lsb = lsbs + slot(y) * wp;
-         const uint8_t* canonRow = pixels(y);
+-        const uint8_t* canonRow = pixels(y);
 -        const uint8_t* pairedRow = paired.data() + size_t(y & 7) * 4 * w;
-+        const uint8_t* pairedRow = paired + size_t(y & 7) * 4 * w;
-         if (count(y) * rowLoops.dense >= w) {
+-        if (count(y) * rowLoops.dense >= w) {
++        const int cy = count(y);
++        if (cy * rowLoops.dense >= w) {
++            const uint64_t* up = y > 0 ? terms(y - 1) : outside;
++            const uint64_t* mid = terms(y);
++            const uint64_t* down = y + 1 < h ? terms(y + 1) : outside;
++            const uint32_t* lsb = lsbs + slot(y) * wp;
++            const uint8_t* canonRow = pixels(y);
++            const uint8_t* pairedRow = paired + size_t(y & 7) * 4 * w;
              // Every pixel of the row is written.
              rowLoops.apply[out != in](out != in ? in : nullptr, out, x1 - x0, r, b, keyPx, select, up + x0, mid + x0, down + x0, lsb + x0, canonRow + size_t { 4 } * x0, pairedRow + size_t { 4 } * x0);
-@@ -739,7 +792,191 @@
-                 lds_noise::store(p, lds_noise::apply(o, c, lds_noise::load(pairedRow + size_t { 4 } * x), lds_noise::hash(c, r, b, keyPx, mid[x + 2] + mid[x] + down[x + 1] + up[x + 1]), select, lsb[x]));
-             });
+         } else {
+             if (out != in)
+                 memcpy(out, in, size_t { 4 } * (x1 - x0));
+-            lds_noise::forEachSet(gate(y), w, [&](int x) LDS_INLINE {
+-                uint8_t* p = out + size_t { 4 } * (x - x0);
+-                const uint32_t o = lds_noise::load(p), c = lds_noise::load(canonRow + size_t { 4 } * x);
+-                lds_noise::store(p, lds_noise::apply(o, c, lds_noise::load(pairedRow + size_t { 4 } * x), lds_noise::hash(c, r, b, keyPx, mid[x + 2] + mid[x] + down[x + 1] + up[x + 1]), select, lsb[x]));
+-            });
++            if (cy) {
++                const uint64_t* up = y > 0 ? terms(y - 1) : outside;
++                const uint64_t* mid = terms(y);
++                const uint64_t* down = y + 1 < h ? terms(y + 1) : outside;
++                const uint32_t* lsb = lsbs + slot(y) * wp;
++                const uint8_t* canonRow = pixels(y);
++                const uint8_t* pairedRow = paired + size_t(y & 7) * 4 * w;
++                lds_noise::forEachSet(gate(y), w, [&](int x) LDS_INLINE {
++                    uint8_t* p = out + size_t { 4 } * (x - x0);
++                    const uint32_t o = lds_noise::load(p), c = lds_noise::load(canonRow + size_t { 4 } * x);
++                    lds_noise::store(p, lds_noise::apply(o, c, lds_noise::load(pairedRow + size_t { 4 } * x), lds_noise::hash(c, r, b, keyPx, mid[x + 2] + mid[x] + down[x + 1] + up[x + 1]), select, lsb[x]));
++                });
++            }
          }
 +        if (clearBase)
 +            memset(clearBase + y * stride, 0, size_t { 4 } * w);
@@ -365,7 +510,7 @@ LDS-Features: noise_parallel_rows
  }
  
  // ldsNoiseRect over whole rows, written to the same rows of `dst` (same layout; may be `src`).
-@@ -758,7 +995,7 @@
+@@ -758,7 +1082,7 @@
  {
      using namespace lds_noise;
      const uint64_t keyPx = ldsNoiseMix(key ^ 0x706978656c730000u); // "pixels"

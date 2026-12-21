@@ -1865,11 +1865,30 @@ def mac_stock_families(pdoc: DeviceSnapshotDoc | None) -> list[str]:
     return [*emulation.coretext_names()["unprobed"], *until]
 
 
+def android_desktop(doc: DeviceSnapshotDoc) -> bool:
+    """Chrome's desktop site override sends Linux x86-64 in the UA and Client Hints. Blink keeps Android's
+    navigator.platform. Require the same snapshot's measured touch and ARM NaN before inferring its CPU."""
+    if os_name(doc) != "linux" or doc.value("browser", "engine") != "blink":
+        return False
+
+    def captured(category: str, name: str) -> Any:
+        obs = doc.obs(category, name)
+        return obs.value if obs and obs.status == "available" else None
+
+    return (
+        captured("platform", "navigator_platform") == "Linux armv81"
+        and captured("platform", "architecture") == "x86"
+        and captured("platform", "mobile") is False
+        and "X11; Linux x86_64" in (captured("platform", "user_agent") or "")
+        and (captured("browser", "max_touch_points") or 0) > 0
+        and captured("cpu", "nan_sign") == 127
+    )
+
+
 def doc_arch(doc: DeviceSnapshotDoc) -> str:
-    """A snapshot's CPU architecture as emulation.raster_arch tells it from an identity: arm for Android, iOS, an
-    "arm" architecture and macOS without "x86" (Apple Silicon), else x86."""
-    osn, arch = os_name(doc), doc.value("platform", "architecture")
-    return "arm" if osn in ("android", "ios") or arch == "arm" or (osn == "macos" and arch != "x86") else "x86"
+    """The snapshot's CPU architecture, accounting for Android's desktop site override."""
+    arm = chrome_ranges.arm_cpu(os_name(doc), doc.value("platform", "architecture"))
+    return "arm" if arm or android_desktop(doc) else "x86"
 
 
 # what a GPU's strings say about the CPU it comes with (Apple GPUs only in Apple silicon; Adreno, Mali,
@@ -2323,9 +2342,11 @@ class _Builder:
             self.env["host_classes"] = sorted(self.host_classes)
         if self.cls in CLASS_ENV:
             self.env |= CLASS_ENV[self.cls]
-        elif self.cls == "device" and self.class_doc and (pdoc := self.docs.get("platform")):
-            cdoc = self.docs[self.class_doc]
-            if (arch := doc_arch(cdoc)) != doc_arch(pdoc):  # another device's architecture: its class
+        elif self.cls == "device" and (cdoc := self.docs.get("cpu")):
+            if android_desktop(cdoc):  # the Linux Client Hints would select x86 and glibc at launch
+                self.env |= CLASS_ENV["arm64"]
+                self.env["libm"] = "bionic"
+            elif self.class_doc and (pdoc := self.docs.get("platform")) and (arch := doc_arch(cdoc)) != doc_arch(pdoc):
                 apple = os_name(cdoc) == "macos"
                 self.env |= CLASS_ENV["x64-ml3" if arch == "x86" else "arm64-apple" if apple else "arm64"]
         if self.cls != "device":
@@ -5063,7 +5084,7 @@ class _Builder:
 
     def _android_class_mismatch(self, parameter: str, source: Any) -> str | None:
         """Why an Android class row cannot be the capture's: this build's Chrome 157+ output is another value."""
-        if self.val("platform", "os_family") != "android":
+        if self.val("platform", "os_family") != "android" and self.env.get("libm") != "bionic":
             return None
         want = ANDROID_CLASS_OUTPUT.get(parameter)
         if want is None or source is None or source == want:
@@ -5098,7 +5119,7 @@ class _Builder:
 
         if key == "fonts":
             return key if "fonts" in self.env else ""  # fonts() ran first: the font set it applies
-        ident = {k: self.env[k] for k in ("user_agent", "client_hints", "platform") if k in self.env}
+        ident = {k: self.env[k] for k in ("user_agent", "client_hints", "platform", "libm") if k in self.env}
         env = BrowserEnvironmentConfig.model_validate(ident)
         has = {
             "raster_arch": emulation.raster_arch,

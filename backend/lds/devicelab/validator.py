@@ -31,7 +31,7 @@ if TYPE_CHECKING:
     from lds.devicelab.resolve import HostInfo
 
 VALIDATOR_VERSION = "3"  # nested observations and iPadOS screen orientation
-PROFILE_VALIDATOR_VERSION = "4"
+PROFILE_VALIDATOR_VERSION = "5"
 
 # Parameter catalog v1: category -> name -> value type. Unknown names are only checked structurally.
 CATALOG: dict[str, dict[str, str]] = {

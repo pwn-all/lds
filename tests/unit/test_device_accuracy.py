@@ -447,3 +447,25 @@ def test_a_noised_capture_is_marked_in_the_snapshot_plan_and_report() -> None:
     assert r.env is not None
     out = build_report(r.rows, copy.deepcopy(doc), r.env, "157.0.8103.78", None, None)["rows"]
     assert next(x for x in out if x["parameter"] == "audio.compressor_sum")["result"] == "INFO"
+
+
+def test_an_android_libm_hash_this_chromium_does_not_produce_is_unsupported() -> None:
+    """An earlier Chromium generation's DOMMatrix hash is not this build's Android class."""
+    from lds.devicelab.resolve import ANDROID_CLASS_REASON, ANDROID_LIBM_TRIG
+
+    every = ("raster_arch", "libm_bionic", "libm_bionic_math", "font_platform", "audio_arch", "default_nan")
+    same = rows_of(resolve(profile(), {"s1": snap("android_chrome")}, host(features=every)))
+    assert same["cpu.libm_trig"].plan == "APPLY" and same["cpu.libm_trig"].source == ANDROID_LIBM_TRIG
+    other = snap("android_chrome", cpu__libm_trig="a26caf3ddee271ff3627b9366b8f14c74add270ce5783507ce47e18925264ef2")
+    row = rows_of(resolve(profile(), {"s1": other}, host(features=every)))["cpu.libm_trig"]
+    assert (row.plan, row.reason) == ("UNSUPPORTED", ANDROID_CLASS_REASON)
+    # a Chrome 157+ capture with another hash is not an earlier generation's: it stays APPLY, its MISMATCH shown
+    ua = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Mobile Safari/537.36"
+    newer = snap("android_chrome", cpu__libm_trig="a26caf3ddee271ff3627b9366b8f14c74add270ce5783507ce47e18925264ef2",
+                 platform__user_agent=ua, browser__version="158.0.7790.12")  # fmt: skip
+    assert rows_of(resolve(profile(), {"s1": newer}, host(features=every)))["cpu.libm_trig"].plan == "APPLY"
+    # Samsung Internet's own version (29) is not its Chromium's: the User-Agent's Chrome/136 is
+    samsung = ua.replace("Chrome/158.0.0.0", "SamsungBrowser/29.0 Chrome/136.0.0.0")
+    sam = snap("android_chrome", cpu__libm_trig="a26caf3ddee271ff3627b9366b8f14c74add270ce5783507ce47e18925264ef2",
+               platform__user_agent=samsung, browser__version="29.0")  # fmt: skip
+    assert rows_of(resolve(profile(), {"s1": sam}, host(features=every)))["cpu.libm_trig"].plan == "UNSUPPORTED"

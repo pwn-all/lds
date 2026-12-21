@@ -1053,6 +1053,39 @@ def test_a_macs_text_rows_are_plausible_and_name_what_coretext_does_here():
     assert rows_of(win)["render.emoji_metrics"].plan != "APPLY"  # CoreText's rules are a Mac's only
 
 
+def test_an_android_capture_whose_fonts_are_not_aosp_leaves_text_metrics_unsupported():
+    """OEM Android fonts are not in the open library: the AOSP widths this host draws are not the device's."""
+    from lds.devicelab.resolve import AOSP_TEXT_SCRIPTS, AOSP_TEXT_WIDTH, OEM_ANDROID_TEXT
+
+    aosp = {f: [w, 14, 3, -1, w] for f, w in AOSP_TEXT_WIDTH.items()}
+    scripts = {f: [*runs, 19.921875] for f, runs in AOSP_TEXT_SCRIPTS.items()}
+    host_fp = host(("font_platform",), android_fonts={14: android_fonts.resolve(14, CATALOG)})
+    same = resolve(LabProfileCreate(name="p", source_snapshot_id="s1"),
+                   {"s1": snap("android_chrome", render__text_metrics=aosp)}, host_fp)  # fmt: skip
+    assert rows(same)["render.text_metrics"].plan == "APPLY"
+    oem = {**aosp, "sans-serif": [235.94534301757812, 14, 3, -1, 235.02346801757812],
+           "system-ui": [235.94534301757812, 14, 3, -1, 235.02346801757812],
+           "cursive": [208.3354034423828, 14, 5, 0, 207.4135284423828]}  # fmt: skip
+    by = rows(resolve(LabProfileCreate(name="p", source_snapshot_id="s1"),
+                      {"s1": snap("android_chrome", render__text_metrics=oem)}, host_fp))  # fmt: skip
+    assert (by["render.text_metrics"].plan, by["render.text_metrics"].reason) == ("UNSUPPORTED", OEM_ANDROID_TEXT)
+    assert by["fonts.platform"].plan == "APPLY"
+    # Script runs: Latin/digits/Cyrillic of sans-serif, and cursive's Cyrillic fallback.
+    oem_scripts = {**scripts, "sans-serif": [122.2265625, 35.625, 26.484375, 16.000030517578125, 19.921875],
+                   "cursive": [95.96817016601562, 33.02406311035156, 26.78125, 16.000030517578125, 19.921875]}
+    doc = json.loads((FIXTURES / "android_chrome.json").read_text())
+    doc["observations"] += [{"category": "render", "name": "text_scripts", "value": oem_scripts, "status": "available",
+                             "source": "", "method": "measurement", "note": ""}]  # fmt: skip
+    by = rows(resolve(LabProfileCreate(name="p", source_snapshot_id="s1"),
+                      {"s1": DeviceSnapshotDoc.model_validate(doc)}, host_fp))  # fmt: skip
+    assert (by["render.text_scripts"].plan, by["render.text_scripts"].reason) == ("UNSUPPORTED", OEM_ANDROID_TEXT)
+    # The same emoji-advance shift on every family is still the AOSP Latin fonts.
+    shifted = {f: [w + 0.078125, 15, 4, -1, w] for f, w in AOSP_TEXT_WIDTH.items()}
+    by = rows(resolve(LabProfileCreate(name="p", source_snapshot_id="s1"),
+                      {"s1": snap("android_chrome", render__text_metrics=shifted)}, host_fp))  # fmt: skip
+    assert by["render.text_metrics"].plan == "APPLY"
+
+
 def test_an_identity_of_this_hosts_os_resolves_against_this_hosts_fonts(monkeypatch):
     """A Windows identity without a font set on a Windows host (Windows Server: Gulim's GulimChe, no Meiryo nor Yu Mincho)
     takes Chrome's list members and standard families from the host's fonts, as Chrome for Testing there."""

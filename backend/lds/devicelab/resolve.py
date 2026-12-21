@@ -317,6 +317,10 @@ PERMISSIONS_REASON = (
     "for every site (Default/Preferences), as Vanadium's defaults (sensors, background sync) or the user's choice; "
     "camera and microphone are granted by the session's verify as the device's page was; the rest are Chromium's"
 )
+STORAGE_ACCESS_FIRST_PARTY = (
+    "Chromium answers permissions.query({name: 'storage-access'}) granted on a first-party page, whatever the "
+    "content setting; a capture that saw prompt there is another browser's answer, which this build does not expose"
+)
 V8_STACK_KB = emulation.V8_STACK_KB
 V8_DEPTH = 13890  # calibrated: Mac Chrome's depth then gives a page's plain recursion counter 3977, a Mac's own
 JS_STACK_REASON = (
@@ -613,6 +617,49 @@ SAFARI_PROTECTION = (
 SAFARI_PROTECTION_NOISE = (
     "the device's Safari noises canvas, WebGL and audio readouts itself (advanced fingerprinting protection, which "
     "the session runs: WebKit 0087), so the profile's static noise is not added on top"
+)
+# Android Chrome 157 and later, and this Chromium with --lds-libm=bionic / --lds-audio-arch=arm64: the capture
+# page's DOMMatrix hash and offline-audio class. Earlier Chromium generations hashed other values.
+ANDROID_LIBM_TRIG = "0034022d2e80cc68180b5d4b2fc48b262bbc3af6f29bccf0ad2f67516c1b2247"
+ANDROID_AUDIO_HASH = "d784a99ef161fcadb4f60739c1e8ac187c899b078fc097ac3904efbe7e0bddfe"
+ANDROID_AUDIO_COMPRESSOR = 124.08075415677013
+ANDROID_AUDIO_MASKED = "8619e0cc4817531cf67ba603e4a5feedab22356d39509558174b8f2f1109612c"
+ANDROID_CLASS_OUTPUT = {
+    "cpu.libm_trig": ANDROID_LIBM_TRIG,
+    "audio.offline_render_hash": ANDROID_AUDIO_HASH,
+    "audio.compressor_sum": ANDROID_AUDIO_COMPRESSOR,
+    "audio.offline_render_masked": ANDROID_AUDIO_MASKED,
+}
+ANDROID_CLASS_REASON = (
+    "this Chromium with the Android class (--lds-libm=bionic, --lds-audio-arch=arm64) produces the Chrome 157 and "
+    "later Android value; the capture's is an earlier Chromium generation's"
+)
+# AOSP Android 16/17 canvas probe at 16 px (Roboto, Noto Serif, Droid Sans Mono, Dancing Script, Noto CJK, emoji).
+# Script runs are Latin, digits, Cyrillic, Han; the emoji run is left out (its advance is the emoji font's).
+AOSP_TEXT_WIDTH = {
+    "serif": 252.26565551757812,
+    "sans-serif": 237.89846801757812,
+    "monospace": 275.9609680175781,
+    "system-ui": 237.89846801757812,
+    "cursive": 208.0821990966797,
+    "fantasy": 252.26565551757812,
+}
+AOSP_TEXT_SCRIPTS = {
+    "serif": (134.1953125, 35.78125, 29.7421875, 16.000030517578125),
+    "sans-serif": (123.3515625, 35.96875, 26.78125, 16.000030517578125),
+    "monospace": (144.0234375, 38.40625, 19.203125, 16.000030517578125),
+    "system-ui": (123.3515625, 35.96875, 26.78125, 16.000030517578125),
+    "cursive": (95.96817016601562, 33.02406311035156, 26.528045654296875, 16.000030517578125),
+    "fantasy": (134.1953125, 35.78125, 29.7421875, 16.000030517578125),
+}
+OEM_ANDROID_TEXT = (
+    "the capture's generic-family widths are not AOSP Android's (the fonts.xml files this library draws: Roboto, "
+    "Noto Serif, Droid Sans Mono, Dancing Script and their fallbacks); the device's own font files are not in the "
+    "library"
+)
+CAMERA_OLD_CHROME = (
+    "Chrome {major}'s getUserMedia selection over these camera modes is not this Chromium build's (Chrome 157 and "
+    "later captures of the same selection match)"
 )
 APPLIED_REASON = {
     "raster_arch": "the device class's CPU raster code paths (--lds-raster-arch, patch 0031); the session's value is "
@@ -2440,6 +2487,17 @@ class _Builder:
         blocked = sorted(k for k, v in own.items() if v == "denied")
         if blocked:
             self.env["blocked_permissions"] = blocked
+        # First-party storage-access query is granted on this Chromium; prompt cannot be applied.
+        if own.get("storage-access") == "prompt":
+            own = {k: v for k, v in own.items() if k != "storage-access"}
+            self.row(
+                "browser",
+                "capabilities.permissions.storage_access",
+                "prompt",
+                plan="UNSUPPORTED",
+                reason=STORAGE_ACCESS_FIRST_PARTY,
+                alternative=ON_DEVICE,
+            )
         self.row("browser", "capabilities.permissions", seen, own, key="blocked_permissions", reason=PERMISSIONS_REASON)
 
     def _trust_anchor_ids(self) -> None:
@@ -3147,19 +3205,30 @@ class _Builder:
             self.row("browser", "capabilities.media_devices", devices, plan="NOT_REQUESTED", reason=why)
         # the cameras' modes (capture page 6): a Chromium file camera's formats (0067); WebKit takes them from the doc
         modes = camera_modes(v("camera_modes"), self.val("platform", "os_family"), v("camera_default"))
+        android = self.val("platform", "os_family") == "android"
+        major = self._chrome_major()
+        old_chrome = bool(android and isinstance(major, int) and 140 <= major < 157)
+        old_why = CAMERA_OLD_CHROME.format(major=major) if old_chrome else ""
         if modes:
             self.env["camera_formats"] = {label: m["modes"] for label, m in list(modes.items())[:16]}
-            self.row("browser", "capabilities.camera_modes", {k: m["modes"] for k, m in modes.items()},
-                     self.env["camera_formats"], key="camera_formats", reason=CAMERA_MODES_REASON)  # fmt: skip
+            listed = {k: m["modes"] for k, m in modes.items()}
+            if old_chrome:
+                self.row("browser", "capabilities.camera_modes", listed, plan="UNSUPPORTED", reason=old_why,
+                         alternative=ON_DEVICE)  # fmt: skip
+            else:
+                self.row("browser", "capabilities.camera_modes", listed, self.env["camera_formats"],
+                         key="camera_formats", reason=CAMERA_MODES_REASON)  # fmt: skip
         # a phone captured upright: its frames came turned, which a build without patch 0110 does not do
         upright = isinstance(v("camera_default"), dict) and _portrait(v("camera_default"))
-        android = self.val("platform", "os_family") == "android"
         unturned = upright and android and "camera_rotation" not in self.host.features
         # page 7: getUserMedia({video: true}) (Chrome's 640x480 among the modes above) and the ImageCapture state
         if (first := camera_default_view(v("camera_default"))) is not None and modes:
             if unturned:
                 self.row("browser", "capabilities.camera_default", first, plan="UNSUPPORTED", reason=CAMERA_UNTURNED,
                          alternative=BUILD_ALT)  # fmt: skip
+            elif old_chrome:
+                self.row("browser", "capabilities.camera_default", first, plan="UNSUPPORTED", reason=old_why,
+                         alternative=ON_DEVICE)  # fmt: skip
             else:
                 self.row("browser", "capabilities.camera_default", first, first, key="camera_formats",
                          reason=CAMERA_DEFAULT_REASON)  # fmt: skip
@@ -3168,6 +3237,9 @@ class _Builder:
             if unturned:
                 self.row("browser", "capabilities.camera_answers", answers, plan="UNSUPPORTED",
                          reason=CAMERA_UNTURNED, alternative=BUILD_ALT)  # fmt: skip
+            elif old_chrome:
+                self.row("browser", "capabilities.camera_answers", answers, plan="UNSUPPORTED", reason=old_why,
+                         alternative=ON_DEVICE)  # fmt: skip
             else:
                 self.row("browser", "capabilities.camera_answers", answers, answers, key="camera_formats",
                          reason=CAMERA_ANSWERS_REASON)  # fmt: skip
@@ -4331,11 +4403,17 @@ class _Builder:
         ok: dict[str, list[int]] = {}
         above: dict[str, Any] = {}
         one = "webgl_caps_samples_one" in self.host.features  # a device's 1 listed where a format multisamples
+        # Patch 0020 lists no count above the applied MAX_SAMPLES, as every later Chrome does.
+        max_samples = (caps.get("limits") or {}).get("MAX_SAMPLES")
+        if not isinstance(max_samples, int):
+            merged = merge_limits(*(self.val("gpu", f"{c}.limits") for c in ("webgl", "webgl2")))
+            max_samples = merged.get("MAX_SAMPLES") if isinstance(merged, dict) else None
         for fmt, counts in sorted(dev.items()):
             own = host.get(fmt) if isinstance(host, dict) else None
             if fmt not in SAMPLE_FORMATS or not isinstance(counts, list) or not all(isinstance(c, int) for c in counts):
                 continue
-            if isinstance(own, list) and not set(counts) <= {*own, *([1] if one and own else [])}:
+            over_max = isinstance(max_samples, int) and any(c > max_samples for c in counts)
+            if over_max or (isinstance(own, list) and not set(counts) <= {*own, *([1] if one and own else [])}):
                 above[fmt] = counts
             else:
                 ok[fmt] = counts
@@ -4348,6 +4426,13 @@ class _Builder:
             self.row("webgl", "gpu.webgl2.samples", dev, ok, key="webgl_caps", reason=why)
         if above:
             why = "this renderer has fewer samples" + self._msaa_hint()
+            if isinstance(max_samples, int) and any(
+                isinstance(c, list) and any(isinstance(n, int) and n > max_samples for n in c) for c in above.values()
+            ):
+                why = (
+                    f"a count above the device's MAX_SAMPLES ({max_samples}); ANGLE lists none above it "
+                    "(patch 0020), as Chrome 157 and later"
+                )
             self.row("webgl", "gpu.webgl2.samples.above_host", above, plan="UNSUPPORTED", reason=why,
                      alternative=ON_DEVICE)  # fmt: skip
 
@@ -4723,6 +4808,14 @@ class _Builder:
                 and (self._gpu_canvas_text())
             ):
                 self.row(a, p, source, plan="UNSUPPORTED", reason=GPU_CANVAS_TEXT, alternative=ON_DEVICE)
+            elif (
+                key == "font_platform"
+                and p in ("render.text_metrics", "render.text_scripts")
+                and (self._oem_android_text())
+            ):
+                self.row(a, p, source, plan="UNSUPPORTED", reason=OEM_ANDROID_TEXT, alternative=ON_DEVICE)
+            elif key in ("libm", "audio_arch") and (why_class := self._android_class_mismatch(p, source)):
+                self.row(a, p, source, plan="UNSUPPORTED", reason=why_class, alternative=ON_DEVICE)
             elif key:  # mechanisms() makes it UNSUPPORTED on a build or host without the key's mechanism
                 self.row(a, p, source, source, key=key, reason=reason)
             else:
@@ -4803,6 +4896,61 @@ class _Builder:
             if missing := emulation.cpu_missing(arch, needs):
                 why += f"; {arch} needs {', '.join(missing)}, which this CPU lacks"
         return why
+
+    def _oem_android_text(self) -> bool:
+        """The capture's Android canvas probe is not the AOSP class this library draws (an OEM font or fallback)."""
+        if self.val("platform", "os_family") != "android":
+            return False
+        scripts = self.val("render", "text_scripts")
+        if isinstance(scripts, dict) and scripts:
+            for family, runs in AOSP_TEXT_SCRIPTS.items():
+                got = scripts.get(family)
+                if not isinstance(got, list) or len(got) < 4:
+                    return False
+                if tuple(got[:4]) != runs:
+                    return True
+            return False
+        metrics = self.val("render", "text_metrics")
+        if not isinstance(metrics, dict):
+            return False
+        sans = metrics.get("sans-serif")
+        if not isinstance(sans, list) or not sans or not isinstance(sans[0], int | float):
+            return False
+        if not 230 < float(sans[0]) < 245:  # not the 16 px Android probe (a synthetic fixture)
+            return False
+        deltas = []
+        for family, width in AOSP_TEXT_WIDTH.items():
+            got = metrics.get(family)
+            if not isinstance(got, list) or not got or not isinstance(got[0], int | float):
+                return False
+            deltas.append(float(got[0]) - width)
+        if all(abs(d) < 1e-6 for d in deltas):
+            return False
+        # The same small shift on every family is the emoji advance, not another Latin font.
+        uniform = all(abs(d - deltas[0]) < 1e-4 for d in deltas) and abs(deltas[0]) <= 0.12
+        return not uniform
+
+    def _android_class_mismatch(self, parameter: str, source: Any) -> str | None:
+        """Why an Android class row cannot be the capture's: this build's Chrome 157+ output is another value."""
+        if self.val("platform", "os_family") != "android":
+            return None
+        want = ANDROID_CLASS_OUTPUT.get(parameter)
+        if want is None or source is None or source == want:
+            return None
+        # only an earlier generation's: a Chrome 157+ capture with another value stays APPLY, its MISMATCH shown
+        major = self._chrome_major()
+        return ANDROID_CLASS_REASON if isinstance(major, int) and major < 157 else None
+
+    def _chrome_major(self) -> int | None:
+        """The captured Chromium major, from the User-Agent's Chrome/ (Samsung Internet's browser.version is its
+        own, 29 on Chromium 136), else browser.version."""
+        ua = self.val("platform", "user_agent")
+        if isinstance(ua, str) and (m := re.search(r"Chrome/(\d+)", ua)):
+            return int(m.group(1))
+        ver = self.val("browser", "version")
+        if isinstance(ver, str) and ver[:1].isdigit():
+            return int(ver.split(".", 1)[0])
+        return None
 
     def _applied_by(self, parameter: str) -> str:
         """The env key (APPLIED_BY) that applies the device class to `parameter`, when the identity has one: CPU

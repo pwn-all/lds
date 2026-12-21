@@ -273,3 +273,19 @@ def test_hevc_is_decoded_by_this_builds_ffmpeg_for_a_device_whose_chrome_has_it(
 
     soft = predicted_media_caps(["hevc"], {}, deny, build_codecs({"hevc_software"}))["hevc"]
     assert soft == {"supported": True, "smooth": True, "power_efficient": False, "hardware": False}
+
+
+def test_a_first_party_storage_access_prompt_is_unsupported():
+    """Chromium grants storage-access on a first-party page; a capture's prompt is not applied."""
+    from lds.devicelab.resolve import STORAGE_ACCESS_FIRST_PARTY
+
+    doc = fixture("android_chrome")
+    for o in doc["observations"]:
+        if (o["category"], o["name"]) == ("capabilities", "permissions"):
+            o["value"] = {**o["value"], "storage-access": "prompt"}
+    r, rows = plan(doc)
+    row = rows["capabilities.permissions"]
+    assert row.plan == "APPLY" and "storage-access" not in row.requested
+    prompt = rows["capabilities.permissions.storage_access"]
+    assert (prompt.plan, prompt.source, prompt.reason) == ("UNSUPPORTED", "prompt", STORAGE_ACCESS_FIRST_PARTY)
+    assert r.env is not None and "storage-access" not in (r.env.blocked_permissions or [])

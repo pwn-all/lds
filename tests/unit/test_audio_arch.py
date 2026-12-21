@@ -177,3 +177,29 @@ def test_mac_and_windows_rows_are_applied_but_plausible():
     win = rows_of(resolve(profile(), {"s1": snap("windows_chrome_nvidia")}, host(features=tuple(AUDIO))))
     row = win["audio.offline_render_hash"]
     assert (row.plan, row.accuracy) == ("APPLY", "plausible") and "UCRT" in row.reason
+
+
+def test_an_android_audio_hash_this_chromium_does_not_produce_is_unsupported():
+    """An earlier Chromium generation's offline audio is not this build's Android class."""
+    from lds.devicelab.resolve import ANDROID_AUDIO_HASH, ANDROID_AUDIO_MASKED, ANDROID_CLASS_REASON
+
+    same = rows_of(resolve(profile(), {"s1": snap("android_chrome")}, host(features=tuple(AUDIO))))
+    assert same["audio.offline_render_hash"].plan == "APPLY"
+    assert same["audio.offline_render_hash"].source == ANDROID_AUDIO_HASH
+    other = snap(
+        "android_chrome",
+        audio__offline_render_hash="3806457b7d9a838b66ba5e1801ea54e5b3c96850888ca4ff7aefc34433fd454a",
+        audio__compressor_sum=124.08075643483608,
+        audio__offline_render_masked="71416a11b1be48938537ae4ab772b6c7066a63d454a477662e3d2fb7b9f0d0d4",
+    )
+    by = rows_of(resolve(profile(), {"s1": other}, host(features=tuple(AUDIO))))
+    assert (by["audio.offline_render_hash"].plan, by["audio.offline_render_hash"].reason) == (
+        "UNSUPPORTED",
+        ANDROID_CLASS_REASON,
+    )
+    assert (by["audio.compressor_sum"].plan, by["audio.compressor_sum"].reason) == ("UNSUPPORTED", ANDROID_CLASS_REASON)
+    assert by["audio.offline_render_masked"].source != ANDROID_AUDIO_MASKED
+    assert (by["audio.offline_render_masked"].plan, by["audio.offline_render_masked"].reason) == (
+        "UNSUPPORTED",
+        ANDROID_CLASS_REASON,
+    )

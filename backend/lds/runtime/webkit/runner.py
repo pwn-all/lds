@@ -501,8 +501,13 @@ def main() -> None:
 
     # settle_ms lets a dynamic page (a fingerprinting test) finish computing after load before we read/screenshot it
     settle_ms = int(req.get("settle_ms", 0))
-    done = {"fired": False}
+    done = {"fired": False, "failed": None}
     serving = action == "serve"
+
+    def on_failed(wv, event, uri, error) -> bool:
+        if not done["fired"]:  # FINISHED follows: the page the script would run on is not the one requested
+            done["failed"] = f"load failed: {uri}: {error.message}"
+        return False
 
     def on_load(wv, event):
         if event != WebKit2.LoadEvent.FINISHED:
@@ -512,13 +517,17 @@ def main() -> None:
         if done["fired"]:
             return
         done["fired"] = True  # a page can fire FINISHED more than once (subframes); act once
-        if serving:
+        if done["failed"] and not serving:
+            out.update(ok=False, error=done["failed"])
+            Gtk.main_quit()
+        elif serving:
             serve(Gdk, GLib, Gtk, WebKit2, view, emit, png)
         elif settle_ms > 0:
             GLib.timeout_add(settle_ms, act)
         else:
             act()
 
+    view.connect("load-failed", on_failed)
     view.connect("load-changed", on_load)
 
     def timed_out() -> bool:

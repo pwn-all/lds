@@ -72,11 +72,12 @@ def header() -> str:
     text = "\n".join(series_file(NOISE_H)) + "\n"
     for include in ('#include "ImageBuffer.h"\n', '#include "PixelBuffer.h"\n', "#include <wtf/DataLog.h>\n",
                     '#include "ImageUtilities.h"\n', '#include "NativeImage.h"\n', "#include <wtf/NumberOfCores.h>\n",
-                    "#include <wtf/ParallelHelperPool.h>\n"):  # fmt: skip
+                    "#include <wtf/ParallelHelperPool.h>\n", "#include <wtf/Threading.h>\n"):  # fmt: skip
         text = text.replace(include, "")
-    pool = text.find("template<typename Task>\ninline void ldsNoiseInParallel(")  # 0081: the harness has its own threads
-    if pool >= 0:
-        text = text[:pool] + text[text.index("\n}\n", pool) + 3 :]
+    if "ParallelHelperPool" in text:
+        pool = text.find("template<typename Task>\ninline void ldsNoiseInParallel(")
+        if pool >= 0:
+            text = text[:pool] + text[text.index("\n}\n", pool) + 3 :]
     skia = text.find("#if USE(SKIA)\n")  # the includes: Skia's pixmaps are only for the export helpers
     if skia >= 0 and skia < text.index("namespace WebCore"):
         text = text[:skia] + text[text.index("#endif\n", skia) + len("#endif\n") :]
@@ -225,6 +226,12 @@ def test_chunks_on_threads_equal_one_pass(loops):
                    if band == 1 else bytes((rnd.randrange(256), rnd.randrange(256), rnd.randrange(256), 255)) if band == 2
                    else bytes((60, 30, 20, rnd.choice((255, 255, 128)))))  # fmt: skip
     for isa, rule, order in itertools.product(range(cpu_isa() + 1), M.S, ("rgba", "bgra")):  # every variant here
-        for x0, x1, y0, y1 in ((0, w, 0, h), (40, 690, 3, 517), (0, w, 100, 520)):
+        for x0, x1, y0, y1 in ((0, w, 0, h), (40, 690, 3, 517), (0, w, 100, 520), (1, w - 1, 1, 30)):
             out = run(loops, isa, ["chunks", rule, order, w, h, x0, x1, y0, y1], bytes(px)).split()
             assert out[0] == b"same" and int(out[1]) > 100, (isa, rule, order, x0, x1, y0, y1, out)
+    # Concurrent callers and repeated back-to-back calls share the atomic WorkerPool cleanly
+    for rule in M.S:
+        assert run(loops, cpu_isa(), ["concurrent", rule, "rgba", w, h], bytes(px)).strip() == b"same"
+    # Thread-local RowScratch reuse across growing, shrinking, and >4096 widths
+    for rule, order in itertools.product(M.S, ("rgba", "bgra")):
+        assert run(loops, cpu_isa(), ["reuse", rule, order], b"").strip() == b"same"

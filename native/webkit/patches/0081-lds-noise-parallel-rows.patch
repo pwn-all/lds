@@ -11,17 +11,64 @@ LDS-Features: noise_parallel_rows
  #include <bit>
  #include <cstdint>
  #include <cstdlib>
-@@ -45,6 +46,8 @@
+@@ -43,8 +44,11 @@
+ #include <optional>
+ #include <span>
  #include <string_view>
++#include <utility>
  #include <vector>
  #include <wtf/DataLog.h>
 +#include <wtf/NumberOfCores.h>
-+#include <wtf/ParallelHelperPool.h>
++#include <wtf/Threading.h>
  #if CPU(X86_64)
  #include <immintrin.h>
  #elif CPU(ARM64)
-@@ -637,11 +640,9 @@
+@@ -635,13 +639,54 @@
+     }
+ }
  
++inline const LDSNoisePairs& pairsFor(uint64_t key)
++{
++    static const uint64_t cachedKey = key;
++    static const LDSNoisePairs cached(cachedKey);
++    if (key == cachedKey) [[likely]]
++        return cached;
++    static thread_local std::optional<std::pair<uint64_t, LDSNoisePairs>> other;
++    if (!other || other->first != key)
++        other.emplace(key, LDSNoisePairs(key));
++    return other->second;
++}
++
++struct RowScratch {
++    size_t wp { 0 };
++    int w { 0 };
++    std::vector<uint8_t> bytes;
++    std::vector<uint32_t> lsbs;
++    std::vector<uint64_t> words;
++    std::vector<uint8_t> zeros;
++    std::vector<uint8_t> canon;
++    std::vector<uint8_t> paired;
++
++    void prepare(int width)
++    {
++        const size_t needWp = (size_t(width) + 16) & ~size_t { 7 };
++        if (needWp > wp) {
++            wp = needWp;
++            bytes.assign(6 * wp, 0);
++            lsbs.resize(4 * wp);
++            words.resize(4 * (wp + 2));
++            std::fill(words.data() + 3 * (wp + 2), words.data() + 4 * (wp + 2), ldsNoiseMix(0x1000000 | 1 << 25));
++        } else
++            memset(bytes.data(), 0, 6 * needWp);
++        if (width > w) {
++            w = width;
++            zeros.assign(size_t { 4 } * w, 0);
++            canon.resize(size_t { 32 } * w);
++            paired.resize(size_t { 32 } * w);
++        }
++    }
++};
++
  } // namespace lds_noise
  
 -// Applies the pixel rule to rows [y0, y1) of a w x h bitmap of 8-bit RGBA (BGRA when `bgra`)
@@ -30,37 +77,185 @@ LDS-Features: noise_parallel_rows
 -// Positions outside the bitmap count as non-opaque.
 -inline void ldsNoiseRect(LDSNoiseRule rule, const uint8_t* src, size_t stride, int w, int h, bool bgra, int x0, int x1, int y0, int y1, uint8_t* dst, size_t dstStride)
 +// ldsNoiseRect on one thread (below). Patch 0081: rows y0 - 1 and y1 are read from `above` and
-+// `below` where those are given (copies of them: the rows another thread may be writing).
-+inline void ldsNoiseRectRows(LDSNoiseRule rule, const uint8_t* src, size_t stride, int w, int h, bool bgra, int x0, int x1, int y0, int y1, uint8_t* dst, size_t dstStride, const uint8_t* above, const uint8_t* below)
++// `below` where those are given (copies of them: the rows another thread may be writing); when
++// `clearBase` is given (separate from `dst`), each read row is zeroed after its last read.
++inline void ldsNoiseRectRows(LDSNoiseRule rule, const uint8_t* src, size_t stride, int w, int h, bool bgra, int x0, int x1, int y0, int y1, uint8_t* dst, size_t dstStride, const uint8_t* above, const uint8_t* below, uint8_t* clearBase = nullptr)
  {
      const std::optional<uint64_t> key = ldsNoiseKey();
      if (!key || y0 >= y1 || x0 >= x1)
-@@ -682,7 +683,7 @@
-             return zeros.data();
-         uint8_t* c = canon.data() + size_t(y & 7) * 4 * w;
+@@ -656,37 +701,40 @@
+     // the terms of rows y-1..y+1 wherever a gated pixel reads them. Rows with many gated pixels get
+     // their terms and hashes in straight loops over the row, the others only where needed; the
+     // result is the same, since each term and hash is a function of the pixels alone.
+-    const LDSNoisePairs pairs(*key); // 256 hashes: cheap enough for each call (a readPixels rect)
++    const LDSNoisePairs& pairs = lds_noise::pairsFor(*key);
+     const size_t wp = (size_t(w) + 16) & ~size_t { 7 }; // [-1, w] and zeros to a multiple of 8
+-    std::vector<uint8_t> bytes(6 * wp, 0); // 4 rolling gates, no gate (zeros), need
+-    std::vector<uint32_t> lsbs(4 * wp); // CH of the 4 rolling gates
+-    std::vector<uint64_t> words(4 * (wp + 2)); // 3 rolling term rows, outside
+-    std::vector<uint8_t> zeros(size_t { 4 } * w, 0);
+-    std::vector<uint8_t> canon(size_t { 32 } * w); // 8 rolling canonical rows
+-    std::vector<uint8_t> paired(size_t { 32 } * w); // and canonicalRow's paired of each
++    static thread_local lds_noise::RowScratch tlsScratch;
++    lds_noise::RowScratch localScratch;
++    lds_noise::RowScratch& scratch = w <= 4096 ? tlsScratch : localScratch;
++    scratch.prepare(w);
++    uint8_t* const bytes = scratch.bytes.data(); // 4 rolling gates, no gate (zeros), need
++    uint32_t* const lsbs = scratch.lsbs.data(); // CH of the 4 rolling gates
++    uint64_t* const words = scratch.words.data(); // 3 rolling term rows, outside
++    const uint8_t* const zeros = scratch.zeros.data();
++    uint8_t* const canon = scratch.canon.data(); // 8 rolling canonical rows
++    uint8_t* const paired = scratch.paired.data(); // and canonicalRow's paired of each
+     int canonOf[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+     auto slot = [&](int y) { return (y - y0) & 3; };
+     auto gate = [&](int y) -> const uint8_t* {
+-        return bytes.data() + (y < y0 || y >= y1 ? 4 : slot(y)) * wp + 1;
++        return bytes + (y < y0 || y >= y1 ? 4 : slot(y)) * wp + 1;
+     };
+-    uint8_t* const need = bytes.data() + 5 * wp;
+-    auto terms = [&](int y) { return words.data() + ((y - y0 + 3) % 3) * (wp + 2); };
+-    uint64_t* const outside = words.data() + 3 * (wp + 2);
+-    std::fill(outside, outside + wp + 2, ldsNoiseMix(0x1000000 | 1 << 25));
++    uint8_t* const need = bytes + 5 * wp;
++    auto terms = [&](int y) { return words + ((y - y0 + 3) % 3) * (wp + 2); };
++    const uint64_t* const outside = words + 3 * (scratch.wp + 2);
+     int counts[4] = { }; // gated pixels per gate slot (rows outside [y0, y1) have none)
+     auto count = [&](int y) { return y < y0 || y >= y1 ? 0 : counts[slot(y)]; };
+     // Row y in canonical form (zeros outside the bitmap), from the pixels before any change: a
+     // change keeps the canonical form anyway.
+     auto pixels = [&](int y) -> const uint8_t* {
+         if (y < 0 || y >= h)
+-            return zeros.data();
+-        uint8_t* c = canon.data() + size_t(y & 7) * 4 * w;
++            return zeros;
++        uint8_t* c = canon + size_t(y & 7) * 4 * w;
          if (canonOf[y & 7] != y) {
 -            rowLoops.canonical(src + y * stride, w, pairs, c, paired.data() + size_t(y & 7) * 4 * w);
-+            rowLoops.canonical(y == y0 - 1 && above ? above : y == y1 && below ? below : src + y * stride, w, pairs, c, paired.data() + size_t(y & 7) * 4 * w);
++            rowLoops.canonical(y == y0 - 1 && above ? above : y == y1 && below ? below : src + y * stride, w, pairs, c, paired + size_t(y & 7) * 4 * w);
              canonOf[y & 7] = y;
              // The next row's bytes on their way while the rows above are worked on: this pass alone
              // touches new memory and has little work to hide it behind (4096² in place: 1.3 to 1.15 ns).
-@@ -742,6 +743,56 @@
+-            if (y + 1 < h) {
++            if (y + 1 < y1) {
+                 for (size_t i = 0; i < size_t { 4 } * w; i += 64)
+                     __builtin_prefetch(src + (y + 1) * stride + i);
+             }
+@@ -696,8 +744,8 @@
+     auto fillGate = [&](int y) {
+         if (y < y0 || y >= y1)
+             return;
+-        uint8_t* g = bytes.data() + slot(y) * wp + 1;
+-        counts[slot(y)] = gateRowFunction(pixels(y - 1), pixels(y), pixels(y + 1), w, g, lsbs.data() + slot(y) * wp);
++        uint8_t* g = bytes + slot(y) * wp + 1;
++        counts[slot(y)] = gateRowFunction(pixels(y - 1), pixels(y), pixels(y + 1), w, g, lsbs + slot(y) * wp);
+         std::fill(g, g + x0, 0);
+         std::fill(g + x1, g + w, 0);
+     };
+@@ -724,9 +772,9 @@
+         const uint64_t* up = y > 0 ? terms(y - 1) : outside;
+         const uint64_t* mid = terms(y);
+         const uint64_t* down = y + 1 < h ? terms(y + 1) : outside;
+-        const uint32_t* lsb = lsbs.data() + slot(y) * wp;
++        const uint32_t* lsb = lsbs + slot(y) * wp;
+         const uint8_t* canonRow = pixels(y);
+-        const uint8_t* pairedRow = paired.data() + size_t(y & 7) * 4 * w;
++        const uint8_t* pairedRow = paired + size_t(y & 7) * 4 * w;
+         if (count(y) * rowLoops.dense >= w) {
+             // Every pixel of the row is written.
+             rowLoops.apply[out != in](out != in ? in : nullptr, out, x1 - x0, r, b, keyPx, select, up + x0, mid + x0, down + x0, lsb + x0, canonRow + size_t { 4 } * x0, pairedRow + size_t { 4 } * x0);
+@@ -739,9 +787,138 @@
+                 lds_noise::store(p, lds_noise::apply(o, c, lds_noise::load(pairedRow + size_t { 4 } * x), lds_noise::hash(c, r, b, keyPx, mid[x + 2] + mid[x] + down[x + 1] + up[x + 1]), select, lsb[x]));
+             });
+         }
++        if (clearBase)
++            memset(clearBase + y * stride, 0, size_t { 4 } * w);
++    }
++    if (clearBase) {
++        for (const int y : { y0 - 1, y1 }) {
++            if (y >= 0 && y < h && !(y < y0 ? above : below))
++                memset(clearBase + y * stride, 0, size_t { 4 } * w);
++        }
      }
  }
  
-+// Patch 0081: runs `task` on this thread and on those of up to 3 helper threads (a WTF
-+// ParallelHelperPool, as JSC's GC markers) that are free; it returns when every run has returned.
-+// A helper that has not started yet never makes the caller wait: on a busy host the caller does the
-+// work alone, about as fast as before.
++namespace lds_noise {
++
++inline int helperCount()
++{
++    static const int count = std::clamp(WTF::numberOfProcessorCores() - 1, 0, 3);
++    return count;
++}
++
++// Persistent pool of up to 3 helper threads coordinated with atomics (no mutex contention between
++// callers and waking helpers). Only one caller uses the helpers at a time; a concurrent caller runs
++// its task inline. A helper that has not started before the caller finishes never delays it.
++class WorkerPool {
++public:
++    explicit WorkerPool(int workers)
++        : m_workers(workers)
++    {
++        for (int i = 0; i < workers; ++i) {
++            WTF::Thread::create("LDSNoise"_s, [this] {
++                uint32_t seen = 0;
++                for (;;) {
++                    uint32_t epoch = m_epoch.load(std::memory_order_acquire);
++                    while (!(epoch & 1) || epoch == seen) {
++                        m_epoch.wait(epoch, std::memory_order_acquire);
++                        epoch = m_epoch.load(std::memory_order_acquire);
++                    }
++                    seen = epoch;
++                    m_active.fetch_add(1, std::memory_order_seq_cst);
++                    if (m_epoch.load(std::memory_order_seq_cst) == epoch)
++                        m_fn(m_ctx);
++                    if (m_active.fetch_sub(1, std::memory_order_acq_rel) == 1)
++                        m_active.notify_one();
++                }
++            })->detach();
++        }
++    }
++
++    void run(void (*fn)(void*), void* ctx)
++    {
++        if (m_workers <= 0 || m_busy.exchange(true, std::memory_order_acquire)) {
++            fn(ctx);
++            return;
++        }
++        m_fn = fn;
++        m_ctx = ctx;
++        const uint32_t epoch = m_epoch.load(std::memory_order_relaxed) + 1;
++        m_epoch.store(epoch, std::memory_order_release);
++        m_epoch.notify_all();
++        fn(ctx);
++        m_epoch.store(epoch + 1, std::memory_order_seq_cst);
++        for (uint32_t active; (active = m_active.load(std::memory_order_seq_cst)) != 0;)
++            m_active.wait(active, std::memory_order_acquire);
++        m_busy.store(false, std::memory_order_release);
++    }
++
++private:
++    int m_workers { 0 };
++    void (*m_fn)(void*) { nullptr };
++    void* m_ctx { nullptr };
++    alignas(64) std::atomic<bool> m_busy { false };
++    alignas(64) std::atomic<uint32_t> m_epoch { 0 };
++    alignas(64) std::atomic<uint32_t> m_active { 0 };
++};
++
++inline WorkerPool& workerPool()
++{
++    static WorkerPool* pool = new WorkerPool(helperCount());
++    return *pool;
++}
++
++} // namespace lds_noise
++
++// Patch 0081: runs `task` on this thread and on those of up to 3 helper threads that are free; it
++// returns when every run has returned. A helper that has not started yet never makes the caller
++// wait: on a busy host the caller does the work alone, about as fast as before.
 +template<typename Task>
 +inline void ldsNoiseInParallel(const Task& task)
 +{
-+    static ParallelHelperPool& helpers = []() -> ParallelHelperPool& {
-+        Ref pool = ParallelHelperPool::create("LDSNoise"_s);
-+        pool->ensureThreads(std::clamp(WTF::numberOfProcessorCores() - 1, 0, 3));
-+        return pool.leakRef();
-+    }();
-+    ParallelHelperClient(&helpers).runFunctionInParallel(task);
++    lds_noise::workerPool().run([](void* ctx) { (*static_cast<const Task*>(ctx))(); }, const_cast<Task*>(&task));
 +}
 +
 +// Applies the pixel rule to rows [y0, y1) of a w x h bitmap of 8-bit RGBA (BGRA when `bgra`)
@@ -74,26 +269,32 @@ LDS-Features: noise_parallel_rows
 +// read, 0.3-0.45 with AVX-512 on 4). A chunk also reads the row above and below it, which the
 +// neighbouring chunk may be writing in place: those rows are copied before any chunk starts, so no
 +// thread reads bytes another writes (a change keeps the canonical form the rules read anyway).
-+inline void ldsNoiseRect(LDSNoiseRule rule, const uint8_t* src, size_t stride, int w, int h, bool bgra, int x0, int x1, int y0, int y1, uint8_t* dst, size_t dstStride)
++inline void ldsNoiseRect(LDSNoiseRule rule, const uint8_t* src, size_t stride, int w, int h, bool bgra, int x0, int x1, int y0, int y1, uint8_t* dst, size_t dstStride, uint8_t* clearBase = nullptr)
 +{
 +    const int rows = y1 - y0, step = std::max((rows + 15) / 16, ((1 << 17) + x1 - x0 - 1) / std::max(x1 - x0, 1));
-+    if (!ldsNoiseKey() || x0 >= x1 || rows <= step)
-+        return ldsNoiseRectRows(rule, src, stride, w, h, bgra, x0, x1, y0, y1, dst, dstStride, nullptr, nullptr);
++    if (!ldsNoiseKey() || x0 >= x1 || rows <= step || lds_noise::helperCount() <= 0)
++        return ldsNoiseRectRows(rule, src, stride, w, h, bgra, x0, x1, y0, y1, dst, dstStride, nullptr, nullptr, clearBase);
 +    const int chunks = (rows + step - 1) / step;
 +    const size_t rowBytes = size_t { 4 } * w;
-+    std::vector<uint8_t> edges(2 * rowBytes * (chunks - 1)); // rows b - 1 and b of each boundary b
++    const size_t edgeBytes = 2 * rowBytes * (chunks - 1); // rows b - 1 and b of each boundary b
++    static thread_local std::vector<uint8_t> tlsEdges;
++    std::vector<uint8_t> localEdges;
++    std::vector<uint8_t>& edges = edgeBytes <= (size_t { 1 } << 20) ? tlsEdges : localEdges;
++    if (edges.size() < edgeBytes)
++        edges.resize(edgeBytes);
++    uint8_t* const edgesData = edges.data();
 +    for (int c = 1; c < chunks; ++c) {
 +        const int b = y0 + c * step;
-+        memcpy(edges.data() + 2 * rowBytes * (c - 1), src + (b - 1) * stride, rowBytes);
-+        memcpy(edges.data() + 2 * rowBytes * (c - 1) + rowBytes, src + b * stride, rowBytes);
++        memcpy(edgesData + 2 * rowBytes * (c - 1), src + (b - 1) * stride, rowBytes);
++        memcpy(edgesData + 2 * rowBytes * (c - 1) + rowBytes, src + b * stride, rowBytes);
 +    }
 +    std::atomic<int> next { 0 };
 +    ldsNoiseInParallel([&] {
 +        for (int c; (c = next.fetch_add(1, std::memory_order_relaxed)) < chunks;) {
 +            const int ya = y0 + c * step, yb = std::min(ya + step, y1);
-+            const uint8_t* above = c ? edges.data() + 2 * rowBytes * (c - 1) : nullptr;
-+            const uint8_t* below = c + 1 < chunks ? edges.data() + 2 * rowBytes * c + rowBytes : nullptr;
-+            ldsNoiseRectRows(rule, src, stride, w, h, bgra, x0, x1, ya, yb, dst + size_t(ya - y0) * dstStride, dstStride, above, below);
++            const uint8_t* above = c ? edgesData + 2 * rowBytes * (c - 1) : nullptr;
++            const uint8_t* below = c + 1 < chunks ? edgesData + 2 * rowBytes * c + rowBytes : nullptr;
++            ldsNoiseRectRows(rule, src, stride, w, h, bgra, x0, x1, ya, yb, dst + size_t(ya - y0) * dstStride, dstStride, above, below, clearBase);
 +        }
 +    });
 +}
@@ -101,3 +302,93 @@ LDS-Features: noise_parallel_rows
  // ldsNoiseRect over whole rows, written to the same rows of `dst` (same layout; may be `src`).
  inline void ldsNoiseRows(LDSNoiseRule rule, const uint8_t* src, uint8_t* dst, size_t stride, int w, int h, bool bgra, int y0, int y1)
  {
+@@ -758,7 +935,7 @@
+ {
+     using namespace lds_noise;
+     const uint64_t keyPx = ldsNoiseMix(key ^ 0x706978656c730000u); // "pixels"
+-    const LDSNoisePairs pairs(key);
++    const LDSNoisePairs& pairs = lds_noise::pairsFor(key);
+     const uint8_t* const lo = pairs.lo.data();
+     const int r = bgra ? 2 : 0, b = 2 - r;
+     auto at = [&](int x, int y) -> uint32_t {
+--- a/Source/WebCore/html/canvas/WebGL2RenderingContext.cpp
++++ b/Source/WebCore/html/canvas/WebGL2RenderingContext.cpp
+@@ -791,6 +791,9 @@
+         return;
+     }
+ 
++    if (!m_readFramebufferBinding)
++        m_defaultReadBufferNone = (src == GraphicsContextGL::NONE);
++
+     protect(graphicsContextGL())->readBuffer(src);
+ }
+ 
+--- a/Source/WebCore/html/canvas/WebGLRenderingContextBase.cpp
++++ b/Source/WebCore/html/canvas/WebGLRenderingContextBase.cpp
+@@ -578,6 +578,7 @@
+     m_stencilMask = 0xFFFFFFFF;
+ 
+     m_rasterizerDiscardEnabled = false;
++    m_defaultReadBufferNone = false;
+ 
+     m_clearColor[0] = m_clearColor[1] = m_clearColor[2] = m_clearColor[3] = 0;
+     m_scissorEnabled = false;
+@@ -3077,7 +3078,7 @@
+     const int fromY = clip(y, size.height()), toY = clip(int64_t { y } + height, size.height());
+     const bool noise = ldsNoiseKey(LDSNoiseSurface::WebGL) && format == GraphicsContextGL::RGBA && type == GraphicsContextGL::UNSIGNED_BYTE
+         && !getFramebufferBinding(isWebGL2() ? GraphicsContextGL::READ_FRAMEBUFFER : GraphicsContextGL::FRAMEBUFFER) && fromX < toX && fromY < toY
+-        && (!isWebGL2() || graphicsContextGL()->getInteger(GraphicsContextGL::READ_BUFFER) != GraphicsContextGL::NONE);
++        && !m_defaultReadBufferNone;
+     const bool shared = pixels.isShared();
+     const LDSNoiseRule rule = ldsNoisePixelRule(LDSNoiseRule::WebGL); // patch 0080
+     if (!noise || (!shared && !x && !y && width == size.width() && height == size.height())) {
+@@ -3090,15 +3091,17 @@
+     }
+     // Columns fromX..toX - 1 of rows fromY..toY - 1 go to the page, read with 1 more pixel on every
+     // side (clipped to the drawing buffer): every pixel ldsNoiseRect reads. The rows are read in
+-    // strips through a buffer this thread keeps, at most 4 MiB (as large as the largest strip), so
+-    // that repeated reads do not pay for fresh pages; each strip reads 1 row more above and below
+-    // than it writes, so the result is that of one read. The buffer is all zero between reads, so a
+-    // read that fails gives zeros, never an earlier read's pixels.
++    // strips through a buffer this thread keeps, at most 16 MiB (as large as the largest strip), so
++    // that repeated reads do not pay for fresh pages and large partial reads need fewer GPU IPC
++    // round-trips; each strip reads 1 row more above and below than it writes, so the result is
++    // that of one read. The buffer is all zero between reads (cleared row by row while in cache by
++    // ldsNoiseRect for non-shared targets), so a read that fails gives zeros, never an earlier
++    // read's pixels.
+     WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN // the rows of a destination whose bounds readPixels validated
+     const size_t rowBytes = packSizes->alignedRowBytes;
+     const int areaX = clip(int64_t { x } - 1, size.width()), areaWidth = clip(int64_t { x } + width + 1, size.width()) - areaX;
+     const size_t stride = size_t { 4 } * areaWidth, run = size_t { 4 } * (toX - fromX);
+-    const int strip = static_cast<int>(std::max<size_t>((size_t { 4 } << 20) / stride, 3)) - 2;
++    const int strip = static_cast<int>(std::max<size_t>((size_t { 16 } << 20) / stride, 3)) - 2;
+     static thread_local std::vector<uint8_t> area;
+     area.resize(std::max(area.size(), stride * (std::min(toY - fromY, strip) + 2)));
+     uint8_t* inside = data.data() + static_cast<size_t>(fromY - int64_t { y }) * rowBytes + static_cast<size_t>(fromX - int64_t { x }) * 4;
+@@ -3107,14 +3110,14 @@
+         graphicsContextGL()->readPixels({ areaX, areaY, areaWidth, areaHeight }, GraphicsContextGL::RGBA, GraphicsContextGL::UNSIGNED_BYTE, std::span { area.data(), stride * areaHeight }, 4, 0, false);
+         uint8_t* out = inside + static_cast<size_t>(stripY - fromY) * rowBytes;
+         if (!shared)
+-            ldsNoiseRect(rule, area.data(), stride, areaWidth, areaHeight, /* bgra */ false, fromX - areaX, toX - areaX, stripY - areaY, endY - areaY, out, rowBytes);
++            ldsNoiseRect(rule, area.data(), stride, areaWidth, areaHeight, /* bgra */ false, fromX - areaX, toX - areaX, stripY - areaY, endY - areaY, out, rowBytes, area.data());
+         else {
+             uint8_t* rows = area.data() + static_cast<size_t>(stripY - areaY) * stride + size_t { 4 } * (fromX - areaX);
+             ldsNoiseRect(rule, area.data(), stride, areaWidth, areaHeight, /* bgra */ false, fromX - areaX, toX - areaX, stripY - areaY, endY - areaY, rows, stride); // in place
+             for (int row = 0; row < endY - stripY; ++row)
+                 memcpy(out + row * rowBytes, rows + row * stride, run);
++            memset(area.data(), 0, stride * areaHeight);
+         }
+-        memset(area.data(), 0, stride * areaHeight);
+     }
+     WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
+ }
+--- a/Source/WebCore/html/canvas/WebGLRenderingContextBase.h
++++ b/Source/WebCore/html/canvas/WebGLRenderingContextBase.h
+@@ -720,6 +720,7 @@
+     GCGLboolean m_depthMask;
+ 
+     bool m_rasterizerDiscardEnabled { false };
++    bool m_defaultReadBufferNone { false }; // Local Device Studio: cached default-framebuffer READ_BUFFER == NONE
+ 
+     bool m_isDepthStencilSupported;
+ 

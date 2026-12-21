@@ -196,11 +196,12 @@ FRAMES = """new Promise(r => { let n = 0; for (const h of ['127.0.0.1', 'localho
 @pytest.mark.parametrize("automation", [False, True])
 async def test_webdriver_follows_the_automation_channel(api, container, lab, automation):
     """LDS's own control pipe is not automation, so without the CDP relay a page, a same-site iframe and a
-    cross-site OOPIF read navigator.webdriver false; with it (cdp_enabled) true, as the WebDriver spec requires.
+    cross-site OOPIF read navigator.webdriver false. With the relay and stealth off they read true, as the
+    WebDriver spec requires. Stealth is the default with the relay and keeps webdriver false.
     Diagnostics compare it with the run's channel."""
     await lab.start_ip_echo()
     port = lab.endpoints["http_ip_echo"][1]
-    pid = await start(api, {}, automation={"cdp_enabled": automation})
+    pid = await start(api, {}, automation={"cdp_enabled": automation, "stealth": False})
     assert (await call(container, pid, "navigate", url=f"http://127.0.0.1:{port}/"))["ok"]
     await call(container, pid, "evaluate", expression=FRAMES.replace("PORT", str(port)))
     seen = await call(

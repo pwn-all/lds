@@ -161,14 +161,30 @@ async def test_date_field_theme_and_scrollbars_in_page_and_oopif(api, container,
           const s = getComputedStyle(i)
           const box = document.createElement('div'); box.style.cssText = 'width:100px;height:100px;overflow:scroll'
           document.body.append(box)
-          return {date: [s.display, s.width, s.backgroundColor], scrollbar: box.offsetWidth - box.clientWidth}
+          return {display: s.display, width: s.width, background: s.backgroundColor, box: s.boxSizing,
+                  border: [s.borderLeftWidth, s.borderRightWidth],
+                  padding: [s.paddingLeft, s.paddingRight],
+                  scrollbar: box.offsetWidth - box.clientWidth}
         })()"""
         page, frame = await frames(sock, f"http://127.0.0.1:{port}/", probe)
-        # The frame has no doctype. In quirks mode the width includes borders and padding.
-        # Chromium 159 draws date fields with the same UA rules on Android and desktop.
-        for seen, width in ((page, "120.328px"), (frame, "125.328px")):
-            assert seen["date"] == ["inline-block", width, "rgb(255, 255, 255)"], seen
-            assert seen["scrollbar"] == (0 if mobile else 15), seen
+        # Chromium 159 draws date fields with the multiple-fields rules on Android and desktop:
+        # inline-block on a white field. The pixel width is the fields' text, so it follows the
+        # profile's fonts and is not a constant. The frame has no doctype: in quirks mode its
+        # used width includes the borders and padding the standards-mode page leaves out.
+        def px(value: str) -> float:
+            assert value.endswith("px"), value
+            return float(value[:-2])
+
+        for seen in (page, frame):
+            assert seen["display"] == "inline-block" and seen["background"] == "rgb(255, 255, 255)", seen
+            assert px(seen["width"]) > 0, seen
+        if mobile:  # overlay scrollbars: no gutter in either frame
+            assert page["scrollbar"] == frame["scrollbar"] == 0, (page, frame)
+        else:  # the platform's classic scrollbar, the same width in the cross-site frame
+            assert page["scrollbar"] == frame["scrollbar"] > 0, (page, frame)
+        assert page["box"] == "content-box" and frame["box"] == "border-box", (page, frame)
+        extra = sum(px(part) for part in (*frame["border"], *frame["padding"]))
+        assert abs(px(frame["width"]) - px(page["width"]) - extra) < 0.05, (page, frame)
     finally:
         await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})
 

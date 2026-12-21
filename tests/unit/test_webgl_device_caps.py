@@ -250,6 +250,21 @@ def test_sa10_context_limit_and_hardware_decoding():
     assert rows["capabilities.media_decoding"].plan == "UNSUPPORTED" and r.env.media_hw is None
 
 
+def test_sample_counts_above_max_samples_are_not_applied():
+    """Chrome 149 listed 16 and 8 with MAX_SAMPLES 4; patch 0020 lists none above MAX_SAMPLES."""
+    limits = {**PIXEL_LIMITS2, "MAX_SAMPLES": 4}
+    doc = pixel(**{"gpu:webgl2.limits": limits, "gpu:webgl.limits": {**PIXEL_LIMITS},
+                   "gpu:webgl2.samples": {"RGBA8": [16, 8, 4], "RGBA16F": [4]}})  # fmt: skip
+    host_has = no_gpu()
+    host_has["webgl2.samples"] = {**host_has.get("webgl2.samples", {}), "RGBA8": [16, 8, 4], "RGBA16F": [4]}
+    host_has["webgl2.limits"] = {**host_has.get("webgl2.limits", {}), "MAX_SAMPLES": 16}
+    r, rows = plan(doc, host(host_has))
+    assert rows["gpu.webgl.limits.MAX_SAMPLES"].requested == 4
+    above = rows["gpu.webgl2.samples.above_host"]
+    assert above.plan == "UNSUPPORTED" and above.source == {"RGBA8": [16, 8, 4]} and "MAX_SAMPLES" in above.reason
+    assert r.env is not None and r.env.webgl_caps.samples == {"RGBA16F": [4]}
+
+
 def test_the_report_checks_each_row_against_the_session():
     r, _ = plan(pixel(), host(no_gpu()))
     same = pixel(**{"gpu:webgl2.samples": {**PIXEL_SAMPLES, "RGBA8": [4]}})  # what the session can show

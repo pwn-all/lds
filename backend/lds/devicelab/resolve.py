@@ -4377,11 +4377,17 @@ class _Builder:
         ok: dict[str, list[int]] = {}
         above: dict[str, Any] = {}
         one = "webgl_caps_samples_one" in self.host.features  # a device's 1 listed where a format multisamples
+        # Patch 0020 lists no count above the applied MAX_SAMPLES, as every later Chrome does.
+        max_samples = (caps.get("limits") or {}).get("MAX_SAMPLES")
+        if not isinstance(max_samples, int):
+            merged = merge_limits(*(self.val("gpu", f"{c}.limits") for c in ("webgl", "webgl2")))
+            max_samples = merged.get("MAX_SAMPLES") if isinstance(merged, dict) else None
         for fmt, counts in sorted(dev.items()):
             own = host.get(fmt) if isinstance(host, dict) else None
             if fmt not in SAMPLE_FORMATS or not isinstance(counts, list) or not all(isinstance(c, int) for c in counts):
                 continue
-            if isinstance(own, list) and not set(counts) <= {*own, *([1] if one and own else [])}:
+            over_max = isinstance(max_samples, int) and any(c > max_samples for c in counts)
+            if over_max or (isinstance(own, list) and not set(counts) <= {*own, *([1] if one and own else [])}):
                 above[fmt] = counts
             else:
                 ok[fmt] = counts
@@ -4394,6 +4400,13 @@ class _Builder:
             self.row("webgl", "gpu.webgl2.samples", dev, ok, key="webgl_caps", reason=why)
         if above:
             why = "this renderer has fewer samples" + self._msaa_hint()
+            if isinstance(max_samples, int) and any(
+                isinstance(c, list) and any(isinstance(n, int) and n > max_samples for n in c) for c in above.values()
+            ):
+                why = (
+                    f"a count above the device's MAX_SAMPLES ({max_samples}); ANGLE lists none above it "
+                    "(patch 0020), as Chrome 157 and later"
+                )
             self.row("webgl", "gpu.webgl2.samples.above_host", above, plan="UNSUPPORTED", reason=why,
                      alternative=ON_DEVICE)  # fmt: skip
 

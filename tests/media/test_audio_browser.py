@@ -80,7 +80,7 @@ async def test_named_microphone_and_speakers_carry_a_tone(api, container, lab):
         if "audio_devices" in await build_features(container):
             # Patch 0066 loops a rendered WAV in-engine without VirtualAudio; with no audio_output set,
             # AudioContext uses the host's output (or Chromium's 44100 Hz stereo fallback without a sound device).
-            assert got["output"][0] >= 8000 and got["output"][1] >= 2, got
+            assert got["output"] in ([48000, 2], [44100, 2]), got  # a sound device's, or Chromium's fallback
             assert status is None, status
         else:
             assert got["output"] == [48000, 2], got  # a mono microphone does not make the speakers mono

@@ -154,10 +154,15 @@ HEADLESS_FALLBACK = (
 
 def with_fonts(resolved: dict[str, Any], r: Any) -> dict[str, Any]:
     """A session's stored plan with the font rows and font set of the plan `r` (Sessions._replan_fonts)."""
-    fonts = [x.model_dump(mode="json") for x in r.rows if x.parameter.startswith("fonts.")]
+
+    # A fetch can supply Noto 3D Emoji and make the two text comparisons applicable.
+    def font_row(p: str) -> bool:
+        return p.startswith("fonts.") or p in ("render.text_metrics", "render.text_scripts")
+
+    fonts = [x.model_dump(mode="json") for x in r.rows if font_row(x.parameter)]
     return {
         **resolved,
-        "rows": [x for x in resolved["rows"] if not x["parameter"].startswith("fonts.")] + fonts,
+        "rows": [x for x in resolved["rows"] if not font_row(x["parameter"])] + fonts,
         "env": {**resolved["env"], "fonts": r.env.fonts.model_dump(mode="json", exclude_none=True)},
     }
 

@@ -34,6 +34,8 @@ from lds.platform import fontconfig
 FONT_EXTS = {".ttf", ".otf", ".ttc"}
 MAGIC = (b"\x00\x01\x00\x00", b"OTTO", b"ttcf", b"true")  # TrueType, OpenType/CFF, collection, Apple TrueType
 MAX_FONT = 64 << 20
+# A profile-specific alternate with the same family and PostScript names as NotoColorEmoji.ttf.
+ANDROID_EMOJI_3D = "Noto-3D-192.ttf"
 # The library's files LDS put there itself (`lds fonts fetch`, `lds fonts import-system`): name -> {origin, sha256,
 # size, mtime_ns}. Every other file is a user's upload, which a fetch never replaces (a device's own adb pull).
 ORIGIN_FILE = ".lds-origin.json"
@@ -181,12 +183,12 @@ class FontLibrary:
                 )
         return out
 
-    async def add(self, filename: str, data: bytes) -> dict[str, Any]:
+    async def add(self, filename: str, data: bytes, *, limit: int = MAX_FONT) -> dict[str, Any]:
         safe = _font_name(Path(filename).name)
         if Path(safe).suffix.lower() not in FONT_EXTS:
             raise LdsError("font_type", f"{safe}: fonts are .ttf, .otf or .ttc files", status=415)
-        if len(data) > MAX_FONT:
-            raise LdsError("too_large", f"font files are limited to {MAX_FONT >> 20} MiB", status=413)
+        if len(data) > limit:
+            raise LdsError("too_large", f"font files are limited to {limit >> 20} MiB", status=413)
         if not data.startswith(MAGIC):
             raise LdsError("font_type", f"{safe} is not a TrueType/OpenType font", status=415)
         fd, tmp_name = tempfile.mkstemp(prefix=".upload-", suffix=Path(safe).suffix, dir=self.dir)
@@ -970,6 +972,8 @@ def _intrinsic(path: str, _mtime_ns: int, _size: int) -> str | None:
         return None
     if "Microsoft supplied font" in text:  # Windows' own files (144 of Windows Server 2025's 145): a Mac's Verdana not
         return "windows"
+    if vendor == b"GOOG":  # Noto 3D Emoji stores bitmaps in sbix too
+        tables.discard(b"sbix")
     if tables & _APPLE_TABLES or vendor == b"APPL" or re.search(r"\bApple (Inc|Computer)", text):
         return "macos"
     return None
@@ -1059,8 +1063,15 @@ def foreign_files(directory: Path | None, platform: str | None) -> list[Path]:
     for n, (plat, _how) in tagged.items():
         if plat == platform and fetched:
             own |= families(n)
-    return [directory / n for n, (plat, _how) in tagged.items()
-            if (plat and plat != platform) or (not plat and n in fetched and families(n) & own)]  # fmt: skip
+    # The 3D face would win by fontversion on desktops. Only an Android profile that selected
+    # it by measurement gets it, through android_fonts.resolve's explicit file pick.
+    return [
+        directory / n
+        for n, (plat, _how) in tagged.items()
+        if (plat and plat != platform)
+        or (n in fetched and n == ANDROID_EMOJI_3D)
+        or (not plat and n in fetched and families(n) & own)
+    ]
 
 
 # The coverage probe's letters (capture/src/core/collect/fonts.ts SCRIPTS: test_the_script_letters_are_the_probes)

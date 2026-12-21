@@ -41,6 +41,7 @@ VERSION = {"notosanshebrew": "1.04", "notosanskhmer": "1.901"}
 LICENSE_NAMES = ("NOTICE", "LICENSE", "LICENSE_OFL", "OFL.txt", "LICENSE.txt")
 EMOJI_TAG = "v2.051"  # googlefonts/noto-emoji's newest release with fonts/ (2025-09-15)
 EMOJI = f"https://raw.githubusercontent.com/googlefonts/noto-emoji/{EMOJI_TAG}/fonts"
+EMOJI_3D_TAG = "v2026-09-24-unicode18_0"
 # earlier pins of a file name (lds.devicelab.open_fonts.fetch swaps such a library file for the new one): CBDT emoji
 REPLACES = {"NotoColorEmoji.ttf": {"replaces": ["72a635cb3d2f3524c51620cdde406b217204e8a6a06c6a096ff8ed4b5fd6e27b"]}}
 GOOGLE_FONTS = "https://raw.githubusercontent.com/google/fonts/5026800714d07231937d92eb4cceabf06e05d74e/ofl"
@@ -127,6 +128,15 @@ def main() -> None:
         files.append({"name": name, "url": f"{EMOJI}/{source}", "sha256": sha(data), "size": len(data),
                       "license": key, "sets": ["android", "emoji", "desktop"], **REPLACES.get(name, {})})  # fmt: skip
         names.discard(name)
+    # Chrome can get the complete 3D font (including flags) from Google Play services. The raw
+    # GitHub URL holds only a Git LFS pointer. The 3D release has the same OFL as the 2D fonts.
+    name = "Noto-3D-192.ttf"
+    path = f"googlefonts/noto-emoji/{EMOJI_3D_TAG}/3D/fonts"
+    assert get(f"https://raw.githubusercontent.com/{path}/LICENSE") == lic
+    url = f"https://media.githubusercontent.com/media/{path}/{name}"
+    data = get(url)
+    files.append({"name": name, "url": url, "sha256": sha(data), "size": len(data), "license": key,
+                  "sets": ["android"]})  # fmt: skip
     for family, file, name in (("notosans", "NotoSans[wdth,wght].ttf", "NotoSans-VF.ttf"),
                                ("notosans", "NotoSans-Italic[wdth,wght].ttf", "NotoSans-Italic-VF.ttf"),
                                ("notosansmono", "NotoSansMono[wdth,wght].ttf", "NotoSansMono-VF.ttf")):  # fmt: skip

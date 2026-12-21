@@ -18,9 +18,9 @@ from typing import Any, TypeGuard
 
 from pydantic import JsonValue, ValidationError
 
-from lds.devicelab import noise
+from lds.devicelab import noise, open_fonts
 from lds.devicelab.calibrate import control_medians
-from lds.devicelab.fonts import identity_platform
+from lds.devicelab.fonts import ANDROID_EMOJI_3D, identity_platform
 from lds.devicelab.schemas import (
     CATEGORIES,
     CPU_CLASS_OS,
@@ -652,6 +652,11 @@ AOSP_TEXT_SCRIPTS = {
     "cursive": (95.96817016601562, 33.02406311035156, 26.528045654296875, 16.000030517578125),
     "fantasy": (134.1953125, 35.78125, 29.7421875, 16.000030517578125),
 }
+MISSING_ANDROID_EMOJI_3D = (
+    "the capture measures Noto 3D Emoji (40 px advance and a uniform 38 px ink box at 32 px). "
+    "The font library lacks the pinned Noto-3D-192.ttf. AOSP's COLRv1 fallback measures U+1F603 "
+    "at 19.921875 px instead of 20 px in the 16 px text probe"
+)
 OEM_ANDROID_TEXT = (
     "the capture's generic-family widths are not AOSP Android's (the fonts.xml files this library draws: Roboto, "
     "Noto Serif, Droid Sans Mono, Dancing Script and their fallbacks); the device's own font files are not in the "
@@ -2334,6 +2339,7 @@ class _Builder:
         self.class_doc = "cpu" if "cpu" in self.cfg.sources and "cpu" in docs else None
         self.platform: str | None = None  # the profile's platform; resolve() sets it with foreign_host
         self.foreign_host = False  # this host runs another platform than the profile's: none of its own values
+        self.missing_emoji_3d = False
 
     def cpu_class(self) -> None:
         """The CPU class's env, before the adapters' rows: the classes left to this host, an
@@ -4968,6 +4974,11 @@ class _Builder:
                 and (self._oem_android_text())
             ):
                 self.row(a, p, source, plan="UNSUPPORTED", reason=OEM_ANDROID_TEXT, alternative=ON_DEVICE)
+            elif (
+                key == "font_platform" and p in ("render.text_metrics", "render.text_scripts") and self.missing_emoji_3d
+            ):
+                self.row(a, p, source, plan="UNSUPPORTED", reason=MISSING_ANDROID_EMOJI_3D,
+                         alternative="lds fonts fetch android")  # fmt: skip
             elif key in ("libm", "audio_arch") and (why_class := self._android_class_mismatch(p, source)):
                 self.row(a, p, source, plan="UNSUPPORTED", reason=why_class, alternative=ON_DEVICE)
             elif key:  # mechanisms() makes it UNSUPPORTED on a build or host without the key's mechanism
@@ -5050,6 +5061,29 @@ class _Builder:
             if missing := emulation.cpu_missing(arch, needs):
                 why += f"; {arch} needs {', '.join(missing)}, which this CPU lacks"
         return why
+
+    def _android_emoji_3d(self) -> bool:
+        """Chrome's GMS Core font query can return Noto 3D (compat=none). Identify it by the
+        measured bitmap boxes across faces, variation selectors and flags, independent of version."""
+        if self.cfg.fonts.source != "device" or self.val("browser", "engine") != "blink":
+            return False
+        emoji = self.val("render", "emoji_metrics")
+        if not isinstance(emoji, dict) or not {"😃", "☺️", "❤️", "🇪🇺"}.issubset(emoji):
+            return False
+        # The cat + silhouette ZWJ sequence renders as two glyphs on Android.
+        if any(
+            not isinstance(m, dict) or m.get("canvas") != [40, 0, 38, 30, 8, 30, 8]
+            for s, m in emoji.items()
+            if s != "🐱\u200d👤"
+        ):
+            return False
+        scripts = self.val("render", "text_scripts")
+        return scripts is None or (
+            isinstance(scripts, dict)
+            and all(
+                isinstance(run := scripts.get(f), list) and len(run) == 5 and run[4] == 20 for f in AOSP_TEXT_SCRIPTS
+            )
+        )
 
     def _oem_android_text(self) -> bool:
         """The capture's Android canvas probe is not the AOSP class this library draws (an OEM font or fallback)."""
@@ -5501,7 +5535,10 @@ class _Builder:
             known = android_fonts.PROBED_NOTO | android_fonts.PROBED_WEIGHTS
             probe = sorted({n for n in source if isinstance(n, str) and n in known})
             af = android_fonts.for_probe(af, probe)
-        fs = FontSet(families=af.families, aliases=af.aliases, android=release, android_probe=probe)
+        emoji_3d = self._android_emoji_3d()
+        self.missing_emoji_3d = emoji_3d and self.host.font_hashes.get(open_fonts.emoji_3d_sha256()) != ANDROID_EMOJI_3D
+        fs = FontSet(families=af.families, aliases=af.aliases, android=release, android_probe=probe,
+                     android_emoji_3d=emoji_3d and not self.missing_emoji_3d)  # fmt: skip
         self.env["fonts"] = fs.model_dump()
         files = len({path for path, _ in af.faces})
         self.row(
@@ -5513,7 +5550,8 @@ class _Builder:
             reason=f"Android {release}'s fonts.xml: its family names and aliases, its fallback chains by language, "
             f"over the {files} font files this host has for it, each under the full and PostScript names (local()) of "
             "the file that release installs; no other font of this host"
-            + ("; Noto full names and weight aliases follow the device probe" if probe is not None else ""),
+            + ("; Noto full names and weight aliases follow the device probe" if probe is not None else "")
+            + ("; Noto 3D Emoji fallback matched by the device's emoji measurements" if fs.android_emoji_3d else ""),
         )
         if af.missing:
             self.row(

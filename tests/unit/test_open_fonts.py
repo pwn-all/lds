@@ -31,7 +31,8 @@ def test_the_manifest_pins_every_fonts_xml_file_from_an_official_source():
     assert every - android == set(doc["not_available"]) and len(doc["not_available"]) <= 3, every - android
     for f in entries:
         assert fonts._NAME.fullmatch(f["name"]) and f["name"].lower().endswith(tuple(fonts.FONT_EXTS)), f["name"]
-        assert HEX.match(f["sha256"]) and 0 < f["size"] <= fonts.MAX_FONT, f["name"]
+        limit = fonts.MAX_IMPORT_FONT if f["name"] == fonts.ANDROID_EMOJI_3D else fonts.MAX_FONT
+        assert HEX.match(f["sha256"]) and 0 < f["size"] <= limit, f["name"]
         assert set(f["sets"]) <= set(open_fonts.SETS) and f["license"] in doc["licenses"], f["name"]
         assert httpx.URL(f["url"]).host in open_fonts.HOSTS and f["url"].startswith("https://"), f["url"]
         assert ("member" in f) == ("archive_sha256" in f) and ("member" not in f or HEX.match(f["archive_sha256"]))
@@ -60,6 +61,26 @@ def _tar(files: dict[str, bytes]) -> bytes:
 
 def sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def test_fetched_3d_emoji_is_private_to_the_android_fallback(tmp_path, monkeypatch):
+    name = fonts.ANDROID_EMOJI_3D
+    pin = next(f for f in open_fonts.selected(["android"]) if f["name"] == name)
+    assert pin["sets"] == ["android"] and pin["url"].endswith("/3D/fonts/" + name)
+    assert open_fonts.emoji_3d_sha256() == pin["sha256"]
+    # Noto 3D's sbix bitmap table used to classify it as a Mac font.
+    monkeypatch.setattr(fonts, "_sfnt_marks", lambda _: ({b"sbix"}, b"GOOG", ""))
+    lib = FontLibrary(tmp_path)
+    path = lib.dir / name
+    path.write_bytes(b"font")
+    lib.mark(name, "fetched")
+    assert fonts.intrinsic_platform(path) is None
+    for platform in fonts.PLATFORMS:
+        assert fonts.foreign_files(lib.dir, platform) == [path]
+    with pytest.raises(LdsError, match="missing or changed"):
+        open_fonts.emoji_3d_path(lib.dir)
+    monkeypatch.setitem(pin, "sha256", sha(b"font"))
+    assert open_fonts.emoji_3d_path(lib.dir) == path
 
 
 def test_a_download_is_taken_only_with_its_pinned_sha256():

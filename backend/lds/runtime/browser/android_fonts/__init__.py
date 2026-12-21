@@ -277,7 +277,7 @@ def _devices_own(font: Font, pick: tuple[str, int], cat: Catalog) -> bool:
     return bool(faces) and not any((full, f["ps"]) in aosp for f in faces for full in f["full"])
 
 
-def resolve(release: int, cat: Catalog) -> AndroidFonts:
+def resolve(release: int, cat: Catalog, *, emoji_3d: Path | None = None) -> AndroidFonts:
     """Which file renders each fonts.xml font here, and under which names (pure: `cat` from catalog())."""
     families, aliases = parse(release)
     device = device_names(release)
@@ -304,7 +304,9 @@ def resolve(release: int, cat: Catalog) -> AndroidFonts:
             name = fam.names[0] if fam.names else f"{i:02x}{'-' + sub if sub else ''}##fallback"
             got = False
             for f in fonts:
-                pick = _pick(f, cat)
+                # Chrome's GMS Core override for Noto Color Emoji. The complete 3D font
+                # includes flags. Keep fonts.xml's family order and local() names.
+                pick = (str(emoji_3d), 0) if emoji_3d and f.file == "NotoColorEmoji.ttf" else _pick(f, cat)
                 if pick is None:
                     missing.add(f.file)
                     continue

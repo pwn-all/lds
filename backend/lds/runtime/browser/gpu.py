@@ -490,13 +490,13 @@ def doctor_check(
 async def probe(
     chrome: Path, display: bool, timeout: float = 45, how: str | None = None, env: dict[str, str] | None = None
 ) -> dict[str, Any] | None:
-    """Run the build once as a profile runs (headed: on the display, else on xvfb-run; headless only without both,
-    where Chromium 158 fell back to SwiftShader by itself and 159 offers no WebGL: either is no hardware; `how` names
-    one of these for a launch context, `env` a Linux desktop session's display variables) and read what WebGL a page
-    gets, with the capture page's WebGL and WebGPU values Device Lab weighs a host GPU by where that page is built
-    (CAPS_PAGE). None: no page reported."""
+    """Run the build once as a profile runs (headed: on the display, else on an LDS-managed Xvfb; headless only
+    without both, where Chromium 158 fell back to SwiftShader by itself and 159 offers no WebGL: either is no hardware;
+    `how` names one of these for a launch context, `env` a Linux desktop session's display variables) and read what
+    WebGL a page gets, with the capture page's WebGL and WebGPU values Device Lab weighs a host GPU by where that page
+    is built (CAPS_PAGE). None: no page reported."""
     how = how or ("display" if display else "xvfb")
-    if how == "xvfb" and not shutil.which("xvfb-run"):
+    if how == "xvfb" and not shutil.which("Xvfb"):
         how = "headless"
     got = await _run_page(chrome, PROBE_PAGE, [], how, _LINE, timeout, env)
     if got is None:
@@ -563,7 +563,7 @@ async def _run_page(
     timeout: float,
     shown: dict[str, str] | None = None,
 ) -> dict[str, Any] | None:
-    """The JSON object a page logs after `line`'s mark, with a fresh profile: on the display, xvfb-run or headless."""
+    """The JSON object a page logs after `line`'s mark, with a fresh profile: on the display, Xvfb or headless."""
     # a GPU process may still write its cache while the directory goes: that must not fail the probe
     with tempfile.TemporaryDirectory(prefix="lds-gpu-", ignore_cleanup_errors=True) as d:
         argv = [
@@ -581,38 +581,58 @@ async def _run_page(
             *extra,
             url,
         ]
-        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": d, "TMPDIR": d}  # xvfb-run's auth dir too
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": d, "TMPDIR": d}
         if sys.platform == "win32":  # the system's own, as a profile's (Winsock needs SystemRoot)
             from lds.runtime.browser.manager import _WIN_PASS_ENV
 
             env |= {k: os.environ[k] for k in _WIN_PASS_ENV if k in os.environ} | {"TEMP": d, "TMP": d}
-        if how == "display":
-            passed = ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR")
-            env |= {k: v for k in passed if (v := (shown or os.environ).get(k))}
-        elif how == "xvfb":
-            argv = ["xvfb-run", "-a", "-s", "-screen 0 1920x1080x24", *argv]
-        else:
-            argv = [argv[0], "--headless=new", *argv[1:]]
+        vdisp = None
+        proc = None
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *argv,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.PIPE,
-                env=env,
-                start_new_session=True,
-                limit=1 << 20,  # Chromium's stderr lines can be long
-            )
-        except OSError:  # not executable (any more): nothing to record
-            return None
-        try:
-            return await asyncio.wait_for(_report(proc, line), timeout)
-        except (TimeoutError, ValueError):  # ValueError: a line over the limit
-            return None
+            if how == "display":
+                passed = ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR")
+                env |= {k: v for k in passed if (v := (shown or os.environ).get(k))}
+            elif how == "xvfb":
+                xvfb = shutil.which("Xvfb")
+                if not xvfb:
+                    return None
+                from lds.core.errors import LdsError
+                from lds.runtime.display import VirtualDisplay
+
+                # -displayfd picks a free display atomically: concurrent probes (multiple builds on startup)
+                # cannot collide on :99 as `xvfb-run -a` does.
+                vdisp = VirtualDisplay(xvfb, 1920, 1080, Path(d))
+                try:
+                    env |= await vdisp.start()
+                except LdsError:
+                    return None
+            else:
+                argv = [argv[0], "--headless=new", *argv[1:]]
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *argv,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.PIPE,
+                    env=env,
+                    start_new_session=True,
+                    limit=1 << 20,  # Chromium's stderr lines can be long
+                )
+            except OSError:  # not executable (any more): nothing to record
+                return None
+            try:
+                return await asyncio.wait_for(_report(proc, line), timeout)
+            except (TimeoutError, ValueError):  # ValueError: a line over the limit
+                return None
         finally:
             try:
-                await _stop(proc, str(chrome))
+                if proc is not None:
+                    await _stop(proc, str(chrome))
             finally:
-                _sweep(d)
+                try:
+                    if vdisp is not None:
+                        await vdisp.stop()
+                finally:
+                    _sweep(d)
 
 
 async def _report(proc: asyncio.subprocess.Process, line: re.Pattern[str]) -> dict[str, Any] | None:

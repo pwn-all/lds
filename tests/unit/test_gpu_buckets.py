@@ -531,6 +531,26 @@ async def test_the_probe_reads_the_page_and_stops_chromium(tmp_path, monkeypatch
     assert await gpu.probe(chrome, display=True, timeout=20) is None
 
 
+@pytest.mark.skipif(not gpu.shutil.which("Xvfb"), reason="Xvfb not installed")
+async def test_concurrent_xvfb_probes_do_not_collide(tmp_path, monkeypatch):
+    """Multiple builds probing simultaneously on Xvfb (as at startup) each get an atomic -displayfd display and
+    cannot race on :99 as `xvfb-run -a` does."""
+    monkeypatch.setattr(gpu, "CAPS_PAGE", tmp_path / "missing.html")
+    body = """import json, os, sys, time
+disp = os.environ.get("DISPLAY", "")
+auth = os.environ.get("XAUTHORITY", "")
+assert disp.startswith(":") and auth and os.path.isfile(auth), (disp, auth)
+time.sleep(0.2)
+sys.stderr.write('LDS-GPU-PROBE' + json.dumps({"vendor": "V", "renderer": disp, "sampled": [255, 0, 0, 255]}) + '", source: x\\n')
+sys.stderr.flush()
+"""
+    chrome = stand_in(tmp_path / "chrome", body)
+    results = await asyncio.gather(*(gpu.probe(chrome, display=False, timeout=20) for _ in range(4)))
+    assert all(r is not None and r["gpu.probe"] == "xvfb" for r in results), results
+    displays = [r["gpu.unmasked_renderer"] for r in results if r is not None]
+    assert len(set(displays)) == 4, displays
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="process groups are POSIX's (Windows: the tree, killed at once)")
 async def test_the_probe_stops_a_group_member_that_outlives_chromium(tmp_path):
     """A group member that ignores SIGTERM and outlives the leader is killed too."""

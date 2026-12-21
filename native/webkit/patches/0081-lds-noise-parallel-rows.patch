@@ -11,8 +11,11 @@ LDS-Features: noise_parallel_rows
  #include <bit>
  #include <cstdint>
  #include <cstdlib>
-@@ -45,6 +46,8 @@
+@@ -43,8 +44,11 @@
+ #include <optional>
+ #include <span>
  #include <string_view>
++#include <utility>
  #include <vector>
  #include <wtf/DataLog.h>
 +#include <wtf/NumberOfCores.h>
@@ -20,8 +23,52 @@ LDS-Features: noise_parallel_rows
  #if CPU(X86_64)
  #include <immintrin.h>
  #elif CPU(ARM64)
-@@ -637,11 +640,9 @@
+@@ -635,13 +639,53 @@
+     }
+ }
  
++inline const LDSNoisePairs& pairsFor(uint64_t key)
++{
++    static const uint64_t cachedKey = key;
++    static const LDSNoisePairs cached(cachedKey);
++    if (key == cachedKey) [[likely]]
++        return cached;
++    static thread_local std::optional<std::pair<uint64_t, LDSNoisePairs>> other;
++    if (!other || other->first != key)
++        other.emplace(key, LDSNoisePairs(key));
++    return other->second;
++}
++
++struct RowScratch {
++    size_t wp { 0 };
++    int w { 0 };
++    std::vector<uint8_t> bytes;
++    std::vector<uint32_t> lsbs;
++    std::vector<uint64_t> words;
++    std::vector<uint8_t> zeros;
++    std::vector<uint8_t> canon;
++    std::vector<uint8_t> paired;
++
++    void prepare(int width)
++    {
++        const size_t needWp = (size_t(width) + 16) & ~size_t { 7 };
++        if (needWp > wp) {
++            wp = needWp;
++            bytes.assign(6 * wp, 0);
++            lsbs.resize(4 * wp);
++            words.resize(4 * (wp + 2));
++            std::fill(words.data() + 3 * (wp + 2), words.data() + 4 * (wp + 2), ldsNoiseMix(0x1000000 | 1 << 25));
++        } else
++            memset(bytes.data(), 0, 6 * needWp);
++        if (width > w) {
++            w = width;
++            zeros.assign(size_t { 4 } * w, 0);
++            canon.resize(size_t { 32 } * w);
++            paired.resize(size_t { 32 } * w);
++        }
++    }
++};
++
  } // namespace lds_noise
  
 -// Applies the pixel rule to rows [y0, y1) of a w x h bitmap of 8-bit RGBA (BGRA when `bgra`)
@@ -35,16 +82,87 @@ LDS-Features: noise_parallel_rows
  {
      const std::optional<uint64_t> key = ldsNoiseKey();
      if (!key || y0 >= y1 || x0 >= x1)
-@@ -682,7 +683,7 @@
-             return zeros.data();
-         uint8_t* c = canon.data() + size_t(y & 7) * 4 * w;
+@@ -656,37 +700,40 @@
+     // the terms of rows y-1..y+1 wherever a gated pixel reads them. Rows with many gated pixels get
+     // their terms and hashes in straight loops over the row, the others only where needed; the
+     // result is the same, since each term and hash is a function of the pixels alone.
+-    const LDSNoisePairs pairs(*key); // 256 hashes: cheap enough for each call (a readPixels rect)
++    const LDSNoisePairs& pairs = lds_noise::pairsFor(*key);
+     const size_t wp = (size_t(w) + 16) & ~size_t { 7 }; // [-1, w] and zeros to a multiple of 8
+-    std::vector<uint8_t> bytes(6 * wp, 0); // 4 rolling gates, no gate (zeros), need
+-    std::vector<uint32_t> lsbs(4 * wp); // CH of the 4 rolling gates
+-    std::vector<uint64_t> words(4 * (wp + 2)); // 3 rolling term rows, outside
+-    std::vector<uint8_t> zeros(size_t { 4 } * w, 0);
+-    std::vector<uint8_t> canon(size_t { 32 } * w); // 8 rolling canonical rows
+-    std::vector<uint8_t> paired(size_t { 32 } * w); // and canonicalRow's paired of each
++    static thread_local lds_noise::RowScratch tlsScratch;
++    lds_noise::RowScratch localScratch;
++    lds_noise::RowScratch& scratch = w <= 4096 ? tlsScratch : localScratch;
++    scratch.prepare(w);
++    uint8_t* const bytes = scratch.bytes.data(); // 4 rolling gates, no gate (zeros), need
++    uint32_t* const lsbs = scratch.lsbs.data(); // CH of the 4 rolling gates
++    uint64_t* const words = scratch.words.data(); // 3 rolling term rows, outside
++    const uint8_t* const zeros = scratch.zeros.data();
++    uint8_t* const canon = scratch.canon.data(); // 8 rolling canonical rows
++    uint8_t* const paired = scratch.paired.data(); // and canonicalRow's paired of each
+     int canonOf[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+     auto slot = [&](int y) { return (y - y0) & 3; };
+     auto gate = [&](int y) -> const uint8_t* {
+-        return bytes.data() + (y < y0 || y >= y1 ? 4 : slot(y)) * wp + 1;
++        return bytes + (y < y0 || y >= y1 ? 4 : slot(y)) * wp + 1;
+     };
+-    uint8_t* const need = bytes.data() + 5 * wp;
+-    auto terms = [&](int y) { return words.data() + ((y - y0 + 3) % 3) * (wp + 2); };
+-    uint64_t* const outside = words.data() + 3 * (wp + 2);
+-    std::fill(outside, outside + wp + 2, ldsNoiseMix(0x1000000 | 1 << 25));
++    uint8_t* const need = bytes + 5 * wp;
++    auto terms = [&](int y) { return words + ((y - y0 + 3) % 3) * (wp + 2); };
++    const uint64_t* const outside = words + 3 * (scratch.wp + 2);
+     int counts[4] = { }; // gated pixels per gate slot (rows outside [y0, y1) have none)
+     auto count = [&](int y) { return y < y0 || y >= y1 ? 0 : counts[slot(y)]; };
+     // Row y in canonical form (zeros outside the bitmap), from the pixels before any change: a
+     // change keeps the canonical form anyway.
+     auto pixels = [&](int y) -> const uint8_t* {
+         if (y < 0 || y >= h)
+-            return zeros.data();
+-        uint8_t* c = canon.data() + size_t(y & 7) * 4 * w;
++            return zeros;
++        uint8_t* c = canon + size_t(y & 7) * 4 * w;
          if (canonOf[y & 7] != y) {
 -            rowLoops.canonical(src + y * stride, w, pairs, c, paired.data() + size_t(y & 7) * 4 * w);
-+            rowLoops.canonical(y == y0 - 1 && above ? above : y == y1 && below ? below : src + y * stride, w, pairs, c, paired.data() + size_t(y & 7) * 4 * w);
++            rowLoops.canonical(y == y0 - 1 && above ? above : y == y1 && below ? below : src + y * stride, w, pairs, c, paired + size_t(y & 7) * 4 * w);
              canonOf[y & 7] = y;
              // The next row's bytes on their way while the rows above are worked on: this pass alone
              // touches new memory and has little work to hide it behind (4096² in place: 1.3 to 1.15 ns).
-@@ -742,6 +743,121 @@
+-            if (y + 1 < h) {
++            if (y + 1 < y1) {
+                 for (size_t i = 0; i < size_t { 4 } * w; i += 64)
+                     __builtin_prefetch(src + (y + 1) * stride + i);
+             }
+@@ -696,8 +743,8 @@
+     auto fillGate = [&](int y) {
+         if (y < y0 || y >= y1)
+             return;
+-        uint8_t* g = bytes.data() + slot(y) * wp + 1;
+-        counts[slot(y)] = gateRowFunction(pixels(y - 1), pixels(y), pixels(y + 1), w, g, lsbs.data() + slot(y) * wp);
++        uint8_t* g = bytes + slot(y) * wp + 1;
++        counts[slot(y)] = gateRowFunction(pixels(y - 1), pixels(y), pixels(y + 1), w, g, lsbs + slot(y) * wp);
+         std::fill(g, g + x0, 0);
+         std::fill(g + x1, g + w, 0);
+     };
+@@ -724,9 +771,9 @@
+         const uint64_t* up = y > 0 ? terms(y - 1) : outside;
+         const uint64_t* mid = terms(y);
+         const uint64_t* down = y + 1 < h ? terms(y + 1) : outside;
+-        const uint32_t* lsb = lsbs.data() + slot(y) * wp;
++        const uint32_t* lsb = lsbs + slot(y) * wp;
+         const uint8_t* canonRow = pixels(y);
+-        const uint8_t* pairedRow = paired.data() + size_t(y & 7) * 4 * w;
++        const uint8_t* pairedRow = paired + size_t(y & 7) * 4 * w;
+         if (count(y) * rowLoops.dense >= w) {
+             // Every pixel of the row is written.
+             rowLoops.apply[out != in](out != in ? in : nullptr, out, x1 - x0, r, b, keyPx, select, up + x0, mid + x0, down + x0, lsb + x0, canonRow + size_t { 4 } * x0, pairedRow + size_t { 4 } * x0);
+@@ -742,6 +789,127 @@
      }
  }
  
@@ -146,18 +264,24 @@ LDS-Features: noise_parallel_rows
 +        return ldsNoiseRectRows(rule, src, stride, w, h, bgra, x0, x1, y0, y1, dst, dstStride, nullptr, nullptr);
 +    const int chunks = (rows + step - 1) / step;
 +    const size_t rowBytes = size_t { 4 } * w;
-+    std::vector<uint8_t> edges(2 * rowBytes * (chunks - 1)); // rows b - 1 and b of each boundary b
++    const size_t edgeBytes = 2 * rowBytes * (chunks - 1); // rows b - 1 and b of each boundary b
++    static thread_local std::vector<uint8_t> tlsEdges;
++    std::vector<uint8_t> localEdges;
++    std::vector<uint8_t>& edges = edgeBytes <= (size_t { 1 } << 20) ? tlsEdges : localEdges;
++    if (edges.size() < edgeBytes)
++        edges.resize(edgeBytes);
++    uint8_t* const edgesData = edges.data();
 +    for (int c = 1; c < chunks; ++c) {
 +        const int b = y0 + c * step;
-+        memcpy(edges.data() + 2 * rowBytes * (c - 1), src + (b - 1) * stride, rowBytes);
-+        memcpy(edges.data() + 2 * rowBytes * (c - 1) + rowBytes, src + b * stride, rowBytes);
++        memcpy(edgesData + 2 * rowBytes * (c - 1), src + (b - 1) * stride, rowBytes);
++        memcpy(edgesData + 2 * rowBytes * (c - 1) + rowBytes, src + b * stride, rowBytes);
 +    }
 +    std::atomic<int> next { 0 };
 +    ldsNoiseInParallel([&] {
 +        for (int c; (c = next.fetch_add(1, std::memory_order_relaxed)) < chunks;) {
 +            const int ya = y0 + c * step, yb = std::min(ya + step, y1);
-+            const uint8_t* above = c ? edges.data() + 2 * rowBytes * (c - 1) : nullptr;
-+            const uint8_t* below = c + 1 < chunks ? edges.data() + 2 * rowBytes * c + rowBytes : nullptr;
++            const uint8_t* above = c ? edgesData + 2 * rowBytes * (c - 1) : nullptr;
++            const uint8_t* below = c + 1 < chunks ? edgesData + 2 * rowBytes * c + rowBytes : nullptr;
 +            ldsNoiseRectRows(rule, src, stride, w, h, bgra, x0, x1, ya, yb, dst + size_t(ya - y0) * dstStride, dstStride, above, below);
 +        }
 +    });
@@ -166,3 +290,12 @@ LDS-Features: noise_parallel_rows
  // ldsNoiseRect over whole rows, written to the same rows of `dst` (same layout; may be `src`).
  inline void ldsNoiseRows(LDSNoiseRule rule, const uint8_t* src, uint8_t* dst, size_t stride, int w, int h, bool bgra, int y0, int y1)
  {
+@@ -758,7 +926,7 @@
+ {
+     using namespace lds_noise;
+     const uint64_t keyPx = ldsNoiseMix(key ^ 0x706978656c730000u); // "pixels"
+-    const LDSNoisePairs pairs(key);
++    const LDSNoisePairs& pairs = lds_noise::pairsFor(key);
+     const uint8_t* const lo = pairs.lo.data();
+     const int r = bgra ? 2 : 0, b = 2 - r;
+     auto at = [&](int x, int y) -> uint32_t {

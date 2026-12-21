@@ -120,6 +120,35 @@ int main(int argc, char** argv)
         std::printf(ok.load() ? "same\n" : "different\n");
         return 0;
     }
+    // argv: reuse 2d|webgl rgba|bgra. Exercises thread-local RowScratch reuse across growing, shrinking,
+    // and >4096 widths against one-pass ldsNoiseRectRows.
+    if (argc == 4 && !std::strcmp(argv[1], "reuse")) {
+        const LDSNoiseRule rule = std::strcmp(argv[2], "webgl") ? LDSNoiseRule::Canvas2D : LDSNoiseRule::WebGL;
+        const bool bgra = !std::strcmp(argv[3], "bgra");
+        const int dims[][2] = { { 1000, 320 }, { 333, 900 }, { 4100, 80 }, { 700, 450 } };
+        for (const auto& d : dims) {
+            const int w = d[0], h = d[1];
+            const size_t stride = size_t { 4 } * w;
+            std::vector<uint8_t> src(stride * h);
+            for (int y = 0; y < h; ++y)
+                for (int x = 0; x < w; ++x) {
+                    const size_t i = y * stride + size_t { 4 } * x;
+                    src[i] = static_cast<uint8_t>((x * 5 + y * 3) & 0xFF);
+                    src[i + 1] = static_cast<uint8_t>((x * 11 ^ y * 7) & 0xFF);
+                    src[i + 2] = static_cast<uint8_t>((x + y * 13) & 0xFF);
+                    src[i + 3] = (x % 37 == 5) ? 128 : 255;
+                }
+            std::vector<uint8_t> one(src), par(src);
+            ldsNoiseRectRows(rule, one.data(), stride, w, h, bgra, 0, w, 0, h, one.data(), stride, nullptr, nullptr);
+            ldsNoiseRect(rule, par.data(), stride, w, h, bgra, 0, w, 0, h, par.data(), stride);
+            if (par != one) {
+                std::printf("different %dx%d\n", w, h);
+                return 0;
+            }
+        }
+        std::printf("same\n");
+        return 0;
+    }
     if (argc != 9)
         return 2;
     const LDSNoiseRule rule = std::strcmp(argv[1], "webgl") ? LDSNoiseRule::Canvas2D : LDSNoiseRule::WebGL;

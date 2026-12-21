@@ -232,3 +232,6 @@ def test_chunks_on_threads_equal_one_pass(loops):
     # Concurrent callers and repeated back-to-back calls share the atomic WorkerPool cleanly
     for rule in M.S:
         assert run(loops, cpu_isa(), ["concurrent", rule, "rgba", w, h], bytes(px)).strip() == b"same"
+    # Thread-local RowScratch reuse across growing, shrinking, and >4096 widths
+    for rule, order in itertools.product(M.S, ("rgba", "bgra")):
+        assert run(loops, cpu_isa(), ["reuse", rule, order], b"").strip() == b"same"

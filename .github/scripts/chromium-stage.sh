@@ -15,6 +15,20 @@ MIN_LEFT="${LDS_STAGE_MIN_LEFT:-600}"
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 source "$REPO/native/chromium/VERSION"
 note() { echo "::notice::stage $STAGE: $*"; }
+# A failed build's cause as annotations, which a reader without access to the job's log still sees (a step shows at
+# most 10): Ninja's first failed steps with their output, then the disks, the memory and any kernel OOM kill. Each is
+# one annotation, its lines joined with %0A (workflow command escaping).
+annotate() { sed -e 's/%/%25/g' -e 's/\r/%0D/g' | awk -v h="$1" 'BEGIN {printf "::error::%s", h} {printf "%%0A%s", $0} END {print ""}'; }
+fail_report() {
+  local log="$RUNNER_TEMP/build.log"
+  if grep -q '^FAILED: ' "$log" 2>/dev/null; then
+    grep -m 3 -A 30 '^FAILED: ' "$log" | head -n 90 | annotate "stage $STAGE: first failed Ninja steps" || true
+  else
+    tail -n 40 "$log" 2>/dev/null | annotate "stage $STAGE: end of the build log" || true
+  fi
+  { df -h / /mnt 2>/dev/null; free -m; sudo dmesg 2>/dev/null | grep -i -E 'out of memory|oom-kill|killed process' | tail -n 5; } \
+    | annotate "stage $STAGE: disks, memory and OOM kills" || true
+}
 
 # The work tree is always mounted at /lds-work so build.ninja and .ninja_deps keep the same canonical paths across
 # single-disk (/) and dual-disk (/mnt) runners; storage lives on the filesystem with the most free space.
@@ -76,12 +90,12 @@ fi
 if [ "$rc" -eq 124 ] && [ "$FINAL" != true ]; then
   if [ "$elapsed" -lt $(( left - 5 )) ]; then
     echo "::error::stage $STAGE: build.sh exited with 124 after ${elapsed}s (budget was ${left}s; not a timeout)"
-    tail -n 40 "$RUNNER_TEMP/build.log" | sed 's/^/::error::/' || true
+    fail_report
     exit 1
   fi
   if [ ! -f "$SRC/.lds-patches" ] || [ ! -f "$SRC/out/lds/build.ninja" ] || [ ! -s "$SRC/out/lds/.ninja_log" ]; then
     echo "::error::stage $STAGE: time budget used up before Ninja produced a resumable tree"
-    tail -n 40 "$RUNNER_TEMP/build.log" | sed 's/^/::error::/' || true
+    fail_report
     exit 1
   fi
   # Ninja stopped on SIGINT with its log and deps saved: the next stage goes on from here.
@@ -103,5 +117,5 @@ if [ "$rc" -eq 124 ] && [ "$FINAL" != true ]; then
   exit 0
 fi
 echo "::error::stage $STAGE: build.sh exited with $rc"
-tail -n 40 "$RUNNER_TEMP/build.log" | sed 's/^/::error::/' || true
+fail_report
 exit 1

@@ -1284,7 +1284,7 @@ def test_an_iphone_capture_gives_the_webkit_session_its_screen_window_and_event_
     assert webkit.device_switches(device) == (
         {"device_orientation", "orientation_events", "encrypted_media"},
         {webkit.ORIENTATION_PERMISSION: True, webkit.SCREEN_ORIENTATION: True, **IPHONE_PREFS, **STORAGE,
-         **NO_WEBTRANSPORT},
+         "InputTypeMonth": True, "InputTypeWeek": True, "DateTimeInputsEditableComponents": False, **NO_WEBTRANSPORT},
     )
     rows = {x.parameter: x for x in plan(iphone_doc()).rows}
     for k in engines.DEVICE_APIS:  # not captured: iOS Safari's, from WebKit's build conditions

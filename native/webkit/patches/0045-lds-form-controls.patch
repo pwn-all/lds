@@ -11,7 +11,7 @@ LDS-Features: form_control_metrics
  #include "LDSApple.h"
  #include "MediaControlTextTrackContainerElement.h"
  #include "Page.h"
-@@ -46,11 +47,13 @@
+@@ -46,11 +47,19 @@
  #include "StyleComputedStyle+GettersInlines.h"
  #include "StyleComputedStyle+InitialInlines.h"
  #include "StyleComputedStyle+SettersInlines.h"
@@ -21,11 +21,17 @@ LDS-Features: form_control_metrics
  #include "TimeRanges.h"
  #include "UserAgentScripts.h"
  #include "UserAgentStyleSheets.h"
++#include "DateComponents.h"
 +#include "HTMLButtonElement.h"
++#include "LocalizedStrings.h"
++#include "PlatformLocale.h"
++#include "RenderBlock.h"
++#include <unicode/udat.h>
++#include <wtf/DateMath.h>
  #include <wtf/text/Base64.h>
  
  #if PLATFORM(WIN)
-@@ -332,10 +335,85 @@
+@@ -332,10 +341,210 @@
      return RenderTheme::isControlStyled(style);
  }
  
@@ -65,6 +71,126 @@ LDS-Features: form_control_metrics
 +    ldsApplyPaddingIfNotExplicitlySet(style, { along, across, along, across });
 +}
 +
++// RenderThemeCocoa.mm:3233-3236,3298-3331,3371-3374,5385-5394. Use the control label
++// unless the author chose a color. On macOS ButtonText carries the system button label alpha.
++static void ldsAdjustButtonText(Style::ComputedStyle& style, const Element* element)
++{
++    auto platform = ldsRenderTheme();
++    if (platform == LDSApplePlatform::None || !element || style.hasExplicitlySetColor())
++        return;
++    if (platform == LDSApplePlatform::IOS) {
++        if (RefPtr input = dynamicDowncast<HTMLInputElement>(element); input && input->isSubmitButton())
++            return;
++        if (RefPtr button = dynamicDowncast<HTMLButtonElement>(element); button && button->isExplicitlySetSubmitButton())
++            return;
++    }
++    auto label = platform == LDSApplePlatform::Mac ? CSSValueButtontext : CSSValueAppleSystemLabel;
++    auto options = protect(element->document())->styleColorOptions(&style);
++    style.setColor(RenderTheme::singleton().systemColor(element->isDisabledFormControl() ? CSSValueAppleSystemTertiaryLabel : label, options));
++}
++
++// LocalizedDateCache.mm:101-161,171-360. Measure the widest local label with the control's
++// font, using ICU for Cocoa's medium date, short time and full month/year formats.
++static float ldsDateWidth(const Style::ComputedStyle& style, DateComponentsType type)
++{
++    auto measure = [&](const String& text) {
++        return style.fontCascade().width(RenderBlock::constructTextRun(text, style));
++    };
++    auto locale = Locale::createDefault();
++    std::array<float, 10> digits;
++    for (unsigned i = 0; i < digits.size(); ++i)
++        digits[i] = measure(locale->convertToLocalizedNumber(String::number(i)));
++    auto widest = [&](int start, int end) {
++        auto widths = std::span { digits }.subspan(start, end - start);
++        return start + static_cast<int>(std::ranges::max_element(widths) - widths.begin());
++    };
++    int unit = widest(0, 10);
++    int year = widest(1, 10) * 1000 + unit * 111;
++    if (type == DateComponentsType::Week) {
++        int tens = widest(1, 5);
++        int week = digits[5] + digits[0] > digits[tens] + digits[unit] ? 50 : tens * 10 + unit;
++        // LocalizedStrings.cpp:1583-1588. The GTK port has no INPUT_TYPE_WEEK_PICKER.
++        return measure(WEB_UI_FORMAT_STRING("Week %1$d, %2$d", "Week of year input type label with week number and year", week, year));
++    }
++
++    bool month = type == DateComponentsType::Month;
++    bool time = type == DateComponentsType::Time || type == DateComponentsType::DateTimeLocal;
++    auto pattern = month ? locale->monthFormat() : String { };
++    auto chars = StringView(pattern).upconvertedCharacters();
++    UErrorCode status = U_ZERO_ERROR;
++    auto* formatter = udat_open(month ? UDAT_PATTERN : time ? UDAT_SHORT : UDAT_NONE,
++        month ? UDAT_PATTERN : type == DateComponentsType::Time ? UDAT_NONE : UDAT_MEDIUM,
++        defaultLanguage().utf8().data(), u"GMT", 3, chars.get(), pattern.length(), &status);
++    if (U_FAILURE(status))
++        return 0;
++
++    int minute = widest(0, 6) * 10 + unit;
++    auto width = [&](int m, int day, int hour) {
++        auto date = dateToDaysFrom1970(year, m, day) * msPerDay + hour * msPerHour + minute * msPerMinute;
++        std::array<char16_t, 128> label;
++        UErrorCode error = U_ZERO_ERROR;
++        auto length = udat_format(formatter, date, label.data(), label.size(), nullptr, &error);
++        return U_SUCCESS(error) ? measure(String(std::span { label }.first(length))) : 0.f;
++    };
++    int hour = 0;
++    float best = 0;
++    if (time) {
++        for (int h = 0; h < 24; ++h) {
++            auto candidate = width(0, 1, h);
++            if (candidate > best) {
++                best = candidate;
++                hour = h;
++            }
++        }
++    }
++    if (type != DateComponentsType::Time) {
++        best = 0;
++        int day = month ? 1 : widest(1, 3) * 10 + unit;
++        for (int m = 0; m < 12; ++m)
++            best = std::max(best, width(m, m == 1 && day == 29 ? 20 + widest(0, 9) : day, hour));
++    }
++    udat_close(formatter);
++    return best;
++}
++
++// RenderThemeCocoa.mm:3150-3162,3182-3213,3366-3399. The menu button's minimum
++// height is 20/11 em (at least 15 px). Date inputs reserve the rounded-up label width.
++static void ldsAdjustIOSMenuButton(Style::ComputedStyle& style, const Element* element, const HTMLInputElement* input)
++{
++    if (input || is<HTMLSelectElement>(element)) {
++        auto inlinePadding = ldsEmPadding(style, 0.5f);
++        Style::PaddingEdge none = 0_css_px;
++        bool horizontal = style.writingMode().isHorizontal();
++        ldsApplyPaddingIfNotExplicitlySet(style, { horizontal ? none : inlinePadding, horizontal ? inlinePadding : none, horizontal ? none : inlinePadding, horizontal ? inlinePadding : none });
++    }
++    constexpr int menuListMinHeight = 15;
++    auto minimumHeight = style.logicalHeight().isAuto() ? std::max(menuListMinHeight, static_cast<int>(20.f / 11 * style.fontDescription().unzoomedComputedSize())) : menuListMinHeight;
++    style.setLogicalMinHeight(Style::MinimumSize::Fixed { static_cast<float>(minimumHeight) });
++    if (!input)
++        return;
++    if (auto fixed = style.logicalWidth().tryFixed(); fixed && fixed->isPositive())
++        return;
++    // LocalizedDateCache.mm:85-99. Reuse the measurement while the font and locale match.
++    struct WidthCache {
++        std::optional<FontCascade> font;
++        String language;
++        std::array<float, static_cast<size_t>(DateComponentsType::Week) + 1> widths { };
++    };
++    static NeverDestroyed<WidthCache> cache;
++    if (cache->font != style.fontCascade() || cache->language != defaultLanguage()) {
++        cache->font = style.fontCascade();
++        cache->language = defaultLanguage();
++        cache->widths.fill(0);
++    }
++    auto& width = cache->widths[static_cast<size_t>(input->dateType())];
++    if (!width)
++        width = ldsDateWidth(style, input->dateType());
++    if (width > 0) {
++        style.setLogicalMinWidth(Style::MinimumSize::Fixed { std::ceil(width) / style.usedZoomForLength().value });
++        style.setBoxSizing(BoxSizing::ContentBox);
++    }
++}
++
 +void RenderThemeAdwaita::adjustTextFieldStyle(Style::ComputedStyle& style, const Element* element) const
  {
 -    if (!style.hasExplicitlySetBorderRadius())
@@ -78,6 +204,11 @@ LDS-Features: form_control_metrics
 +    if (platform == LDSApplePlatform::None)
 +        return;
 +    RefPtr input = style.usedAppearance() == StyleAppearance::TextField ? dynamicDowncast<HTMLInputElement>(element) : nullptr;
++    // RenderTheme.cpp:420-425. On iOS date and time controls use MenulistButton.
++    if (platform == LDSApplePlatform::IOS && input && input->dateType() != DateComponentsType::Invalid) {
++        ldsAdjustButtonText(style, element);
++        return ldsAdjustIOSMenuButton(style, element, input.get());
++    }
 +    if (input && input->hasDataList()) {
 +        // iOS: 1 px around the list button; macOS pads the inner elements instead.
 +        if (platform == LDSApplePlatform::IOS)
@@ -113,53 +244,19 @@ LDS-Features: form_control_metrics
  }
  
  void RenderThemeAdwaita::adjustTextAreaStyle(Style::ComputedStyle& style, const Element* element) const
-@@ -348,10 +426,45 @@
-     adjustTextFieldStyle(style, element);
- }
- 
-+// RenderThemeCocoa.mm:3233-3236,3298-3331,3371-3374,5385-5394. Use the control label
-+// unless the author chose a color. On macOS ButtonText carries the system button label alpha.
-+static void ldsAdjustButtonText(Style::ComputedStyle& style, const Element* element)
-+{
-+    auto platform = ldsRenderTheme();
-+    if (platform == LDSApplePlatform::None || !element || style.hasExplicitlySetColor())
-+        return;
-+    if (platform == LDSApplePlatform::IOS) {
-+        if (RefPtr input = dynamicDowncast<HTMLInputElement>(element); input && input->isSubmitButton())
-+            return;
-+        if (RefPtr button = dynamicDowncast<HTMLButtonElement>(element); button && button->isExplicitlySetSubmitButton())
-+            return;
-+    }
-+    auto label = platform == LDSApplePlatform::Mac ? CSSValueButtontext : CSSValueAppleSystemLabel;
-+    auto options = protect(element->document())->styleColorOptions(&style);
-+    style.setColor(RenderTheme::singleton().systemColor(element->isDisabledFormControl() ? CSSValueAppleSystemTertiaryLabel : label, options));
-+}
-+
+@@ -351,7 +560,11 @@
  void RenderThemeAdwaita::adjustMenuListStyle(Style::ComputedStyle& style, const Element* element) const
  {
      RenderTheme::adjustMenuListStyle(style, element);
 +    ldsAdjustButtonText(style, element);
      style.setLineHeight(Style::ComputedStyle::initialLineHeight());
 +
-+    // LDS device-lab (0045): a select on iOS is menulist-button, RenderThemeCocoa::adjustMenuListButtonStyleForVectorBasedControls
-+    // (l. 3367): "padding: 0 0.5em" (applyCommonButtonPaddingToStyleForVectorBasedControls, l. 3141) and at least
-+    // 20/11 em tall (menuListBaseHeight / menuListBaseFontSize), never under 15 px. macOS keeps the style sheet's
-+    // padding (adjustMenuListStyleForVectorBasedControls, l. 3221).
-+    if (ldsRenderTheme() != LDSApplePlatform::IOS)
-+        return;
-+    if (is<HTMLSelectElement>(element)) {
-+        auto inlinePadding = ldsEmPadding(style, 0.5f);
-+        Style::PaddingEdge none = 0_css_px;
-+        bool horizontal = style.writingMode().isHorizontal();
-+        ldsApplyPaddingIfNotExplicitlySet(style, { horizontal ? none : inlinePadding, horizontal ? inlinePadding : none, horizontal ? none : inlinePadding, horizontal ? inlinePadding : none });
-+    }
-+    constexpr int menuListMinHeight = 15;
-+    auto minimumHeight = style.logicalHeight().isAuto() ? std::max(menuListMinHeight, static_cast<int>(20.f / 11 * style.fontDescription().unzoomedComputedSize())) : menuListMinHeight;
-+    style.setLogicalMinHeight(Style::MinimumSize::Fixed { static_cast<float>(minimumHeight) });
++    if (ldsRenderTheme() == LDSApplePlatform::IOS)
++        ldsAdjustIOSMenuButton(style, element, nullptr);
  }
  
  void RenderThemeAdwaita::adjustMenuListButtonStyle(Style::ComputedStyle& style, const Element* element) const
-@@ -359,11 +472,69 @@
+@@ -359,11 +572,69 @@
      adjustMenuListStyle(style, element);
  }
  
@@ -229,7 +326,7 @@ LDS-Features: form_control_metrics
      auto zoomedArrowSize = menuListButtonArrowSize * style.usedZoom();
  
      return {
-@@ -381,6 +552,11 @@
+@@ -381,6 +652,11 @@
  
  IntRect RenderThemeAdwaita::progressBarRectForBounds(const RenderProgress& renderer, const IntRect& bounds) const
  {
@@ -241,7 +338,7 @@ LDS-Features: form_control_metrics
      bool isHorizontal = renderer.isHorizontalWritingMode();
      return { bounds.x(), bounds.y(), isHorizontal ? bounds.width() : progressBarSize, isHorizontal ? progressBarSize : bounds.height() };
  }
-@@ -391,6 +567,18 @@
+@@ -391,6 +667,18 @@
      if (appearance != StyleAppearance::SliderThumbHorizontal && appearance != StyleAppearance::SliderThumbVertical)
          return;
  
@@ -260,7 +357,7 @@ LDS-Features: form_control_metrics
      style.setWidth(Style::PreferredSize::Fixed { static_cast<float>(sliderThumbSize) });
      style.setHeight(Style::PreferredSize::Fixed { static_cast<float>(sliderThumbSize) });
  }
-@@ -422,8 +610,9 @@
+@@ -422,8 +710,9 @@
      case StyleAppearance::Radio: {
          auto buttonSizeWidth = zoomedSize.width();
          auto buttonSizeHeight = zoomedSize.height();
@@ -272,7 +369,7 @@ LDS-Features: form_control_metrics
          if (buttonSizeWidth.isSizingKeywordOrAuto())
              buttonSizeWidth = buttonSize * zoomFactor;
          if (buttonSizeHeight.isSizingKeywordOrAuto())
-@@ -446,8 +635,12 @@
+@@ -446,8 +735,12 @@
      return RenderTheme::controlSize(appearance, fontCascade, zoomedSize, zoomFactor);
  }
  

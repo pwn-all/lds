@@ -250,9 +250,8 @@ def test_month_and_week_fall_back_to_text_on_mac(url):
     """
     text, month, week = page(url, script, device={"render_theme": "mac"})
     assert text[0] == "text" and month == week == text
-    if not webkit.MAC:
-        _, month, week = page(url, script, device={"render_theme": "ios"})
-        assert (month[0], week[0]) == ("month", "week")
+    _, month, week = page(url, script, device={"render_theme": "ios"})
+    assert (month[0], week[0]) == ("month", "week")
 
 
 # The probe's default controls (engines.PROBE's `form`), and a text field whose page sets its padding.
@@ -267,6 +266,13 @@ METRICS = """
     document.body.append(e);
     return e;
   });
+  const dates = ['date', 'time', 'datetime-local', 'month', 'week'].map(type => {
+    const e = document.createElement('input'); e.type = type; document.body.append(e);
+    const st = getComputedStyle(e);
+    const values = [st.color, st.borderTopLeftRadius, st.paddingTop, st.paddingLeft, st.height, st.width, st.minWidth];
+    e.style.fontSize = '22px';
+    return [...values, st.minWidth, st.minHeight];
+  });
   button.textContent = 'Button'; select.add(new Option('Option'));
   const styled = document.createElement('button'); styled.style.color = 'purple'; document.body.append(styled);
   box.type = 'checkbox'; range.type = 'range'; document.body.append(field, box, range, select, button, bar, own);
@@ -276,7 +282,7 @@ METRICS = """
     checkbox_width: Math.round(box.getBoundingClientRect().width), range_height: tall(range),
     progress_height: tall(bar), select_padding_left: getComputedStyle(select).paddingLeft, select_height: tall(select),
     button_padding_left: getComputedStyle(button).paddingLeft, button_height: tall(button),
-    widths: [field, fields[0], fields[1]].map(e => e.getBoundingClientRect().width),
+    dates, widths: [field, fields[0], fields[1]].map(e => e.getBoundingClientRect().width),
     radii: [field, ...fields, own, button].map(e => getComputedStyle(e).borderTopLeftRadius),
     colors: [button, select, styled].map(e => getComputedStyle(e).color),
     select_border: getComputedStyle(select).borderTopColor, own_padding: getComputedStyle(own).paddingLeft});
@@ -295,6 +301,12 @@ def test_form_controls_have_safaris_metrics(url):
         assert {k: out[k] for k in engines.APPLE_FORM[plat]} == engines.APPLE_FORM[plat], (plat, out)
         assert out["own_padding"] == "3px", out
         assert len(set(out["widths"])) == 1, out
+        for color, radius, top, left, height, width, minimum, larger, taller in out["dates"]:
+            assert (color, radius, left) == ("rgb(0, 0, 0)", "0px", "5px"), out
+            assert top == ("0px" if plat == "ios" else "2px"), out
+            if plat == "ios":
+                assert (height, taller) == ("20px", "40px"), out
+                assert width == minimum and int(larger.removesuffix("px")) > int(width.removesuffix("px")) > 0, out
         label = "rgb(0, 0, 0)" if plat == "ios" else "rgba(0, 0, 0, 0.847)"
         assert out["colors"] == [label, label, "rgb(128, 0, 128)"], out
         assert out["select_border"] == ("rgb(255, 255, 255)" if plat == "ios" else label), out

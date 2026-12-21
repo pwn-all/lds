@@ -31,17 +31,15 @@ LDS-Features: form_control_metrics
  #include <wtf/text/Base64.h>
  
  #if PLATFORM(WIN)
-@@ -332,10 +341,210 @@
+@@ -332,10 +341,208 @@
      return RenderTheme::isControlStyled(style);
  }
  
 -void RenderThemeAdwaita::adjustTextFieldStyle(Style::ComputedStyle& style, const Element*) const
-+// LDS device-lab (native/webkit 0045): with LDS_RENDER_THEME (ios, mac) the form controls are laid out
-+// with Safari 27.2's metrics, those of WebKit 626.1.6 (Safari 27.2's source) with FormControlRefreshEnabled (on in
-+// Safari 26 and later on iOS and macOS): RenderThemeCocoa.mm's *ForVectorBasedControls, RenderThemeIOS.mm and
-+// RenderThemeMac.mm (line numbers of 626.1.6). Painting stays Adwaita's.
++// LDS_RENDER_THEME uses Cocoa's refreshed control metrics. Source lines refer to
++// WebKit's webkitgtk-2.54.5 tag. Painting stays with Adwaita.
 +
-+// RenderThemeCocoa.mm applyPaddingIfNotExplicitlySet (l. 2351): the page's own padding wins.
++// RenderThemeCocoa.mm applyPaddingIfNotExplicitlySet (l. 2362): the page's own padding wins.
 +static void ldsApplyPaddingIfNotExplicitlySet(Style::ComputedStyle& style, const Style::PaddingBox& box)
 +{
 +    if (!style.hasExplicitlySetPaddingLeft())
@@ -54,13 +52,13 @@ LDS-Features: form_control_metrics
 +        style.setPaddingBottom(Style::PaddingEdge { box.bottom() });
 +}
 +
-+// Style::emToPxZoomed<int> of 626 (StyleLengthResolution.h): em of the used font size, whole pixels, unzoomed again.
++// Style::emToPx<int> (StyleLengthResolution.h): em of the used font size, whole pixels, unzoomed again.
 +static Style::PaddingEdge ldsEmPadding(const Style::ComputedStyle& style, float em)
 +{
 +    return Style::PaddingEdge::Fixed { static_cast<float>(Style::roundForImpreciseConversion<int>(em * style.computedFontSize())) / style.usedZoomForLength().value };
 +}
 +
-+// RenderThemeCocoa.mm applyEmPadding (l. 2784) with standardTextControlInlinePaddingEm 0.5 and BlockPaddingEm 0.25.
++// RenderThemeCocoa.mm applyEmPadding (l. 2797) with standardTextControlInlinePaddingEm 0.5 and BlockPaddingEm 0.25.
 +static void ldsApplyTextControlPadding(Style::ComputedStyle& style)
 +{
 +    auto inlinePadding = ldsEmPadding(style, 0.5f);
@@ -198,7 +196,7 @@ LDS-Features: form_control_metrics
 +    if (ldsRenderTheme() == LDSApplePlatform::None && !style.hasExplicitlySetBorderRadius())
          style.setBorderRadius({ 5_css_px, 5_css_px });
 +
-+    // LDS device-lab (0045): RenderThemeCocoa::adjustTextFieldStyleForVectorBasedControls (l. 2834), also for text
++    // LDS device-lab (0045): RenderThemeCocoa::adjustTextFieldStyleForVectorBasedControls (l. 2843), also for text
 +    // areas and search fields (adjustTextAreaStyleForVectorBasedControls, adjustSearchFieldStyleForVectorBasedControls).
 +    auto platform = ldsRenderTheme();
 +    if (platform == LDSApplePlatform::None)
@@ -216,7 +214,7 @@ LDS-Features: form_control_metrics
 +        return;
 +    }
 +    if (input && input->isNumberField() && platform == LDSApplePlatform::Mac) {
-+        // paddingBoxForNumberField (l. 2810): 0.25em, 0.5em at the inline start.
++        // paddingBoxForNumberField (l. 2820): 0.25em, 0.5em at the inline start.
 +        Style::PaddingBox box { ldsEmPadding(style, 0.25f) };
 +        box.setStart(ldsEmPadding(style, 0.5f), style.writingMode());
 +        ldsApplyPaddingIfNotExplicitlySet(style, box);
@@ -244,7 +242,7 @@ LDS-Features: form_control_metrics
  }
  
  void RenderThemeAdwaita::adjustTextAreaStyle(Style::ComputedStyle& style, const Element* element) const
-@@ -351,7 +560,11 @@
+@@ -351,7 +558,11 @@
  void RenderThemeAdwaita::adjustMenuListStyle(Style::ComputedStyle& style, const Element* element) const
  {
      RenderTheme::adjustMenuListStyle(style, element);
@@ -256,13 +254,13 @@ LDS-Features: form_control_metrics
  }
  
  void RenderThemeAdwaita::adjustMenuListButtonStyle(Style::ComputedStyle& style, const Element* element) const
-@@ -359,11 +572,69 @@
+@@ -359,11 +570,69 @@
      adjustMenuListStyle(style, element);
  }
  
 +int RenderThemeAdwaita::minimumMenuListSize(const Style::ComputedStyle& style) const
 +{
-+    // LDS device-lab (0045), macOS: RenderThemeMac::minimumMenuListSize (l. 1437): menuListSizes (9, 5, 0 px) of the
++    // LDS device-lab (0045), macOS: RenderThemeMac::minimumMenuListSize (l. 1438): menuListSizes (9, 5, 0 px) of the
 +    // control size of the system font size (controlSizeForSystemFont, l. 1172; NSFont systemFontSizeForControlSize:
 +    // 13 regular, 11 small, Apple's published sizes), zoomed: what an empty select is wide.
 +    // shortcut: NSControlSizeLarge (13 px, macOS 11 and later) is not told apart, its font size is not published.
@@ -277,7 +275,7 @@ LDS-Features: form_control_metrics
 +    RenderTheme::adjustButtonStyle(style, element);
 +    ldsAdjustButtonText(style, element);
 +
-+    // LDS device-lab (0045): RenderThemeCocoa::adjustButtonStyleForVectorBasedControls (l. 3301). iOS: at least 20/11 em
++    // LDS device-lab (0045): RenderThemeCocoa::adjustButtonStyleForVectorBasedControls (l. 3304). iOS: at least 20/11 em
 +    // tall (controlBaseHeight / controlBaseFontSize), "padding: 0 1em"; macOS: "padding: 0 6px 1px" after
 +    // RenderTheme::adjustButtonStyle (its 15 px minimum height: minimumControlSize).
 +    auto platform = ldsRenderTheme();
@@ -307,7 +305,7 @@ LDS-Features: form_control_metrics
  
 +    // LDS device-lab (0045): the inner padding of Safari's select, in horizontal-tb LTR (popupInternalPaddingBox turns
 +    // it). iOS, RenderThemeIOS::platformPopupInternalPaddingBox (l. 395): 1em plus the top border, truncated, at the
-+    // end. macOS, RenderThemeMac's (l. 1363): popupButtonPadding (l. 887) of the font's control size
++    // end. macOS, RenderThemeMac's (l. 1365): popupButtonPadding (l. 887) of the font's control size
 +    // (controlSizeForFont, l. 1184: 16 px and up regular or large, 11 px small, below mini).
 +    if (auto platform = ldsRenderTheme(); platform != LDSApplePlatform::None) {
 +        if (platform == LDSApplePlatform::IOS) {
@@ -326,23 +324,23 @@ LDS-Features: form_control_metrics
      auto zoomedArrowSize = menuListButtonArrowSize * style.usedZoom();
  
      return {
-@@ -381,6 +652,11 @@
+@@ -381,6 +650,11 @@
  
  IntRect RenderThemeAdwaita::progressBarRectForBounds(const RenderProgress& renderer, const IntRect& bounds) const
  {
 +    // LDS device-lab (0045): Safari lays a progress element out at its style sheet's box (1em by 10em): RenderTheme's own
-+    // progressBarRectForBounds on iOS, and RenderThemeMac's (l. 1298) creates no control part with
-+    // FormControlRefreshEnabled (canCreateControlPartForRendererForVectorBasedControls, RenderThemeCocoa.mm l. 1522).
++    // progressBarRectForBounds on iOS, and RenderThemeMac's (l. 1300) creates no control part with
++    // FormControlRefreshEnabled (canCreateControlPartForRendererForVectorBasedControls, RenderThemeCocoa.mm l. 1525).
 +    if (ldsRenderTheme() != LDSApplePlatform::None)
 +        return bounds;
      bool isHorizontal = renderer.isHorizontalWritingMode();
      return { bounds.x(), bounds.y(), isHorizontal ? bounds.width() : progressBarSize, isHorizontal ? progressBarSize : bounds.height() };
  }
-@@ -391,6 +667,18 @@
+@@ -391,6 +665,18 @@
      if (appearance != StyleAppearance::SliderThumbHorizontal && appearance != StyleAppearance::SliderThumbVertical)
          return;
  
-+    // LDS device-lab (0045): RenderThemeCocoa::adjustSliderThumbSizeForVectorBasedControls (l. 4110): a 24x16 thumb
++    // LDS device-lab (0045): RenderThemeCocoa::adjustSliderThumbSizeForVectorBasedControls (l. 4107): a 24x16 thumb
 +    // (16x24 vertical) where the page set no size, so a range input is 16 px tall.
 +    if (ldsRenderTheme() != LDSApplePlatform::None) {
 +        if (!style.width().isSizingKeywordOrAuto() && !style.height().isAuto())
@@ -357,7 +355,7 @@ LDS-Features: form_control_metrics
      style.setWidth(Style::PreferredSize::Fixed { static_cast<float>(sliderThumbSize) });
      style.setHeight(Style::PreferredSize::Fixed { static_cast<float>(sliderThumbSize) });
  }
-@@ -422,8 +710,9 @@
+@@ -422,8 +708,9 @@
      case StyleAppearance::Radio: {
          auto buttonSizeWidth = zoomedSize.width();
          auto buttonSizeHeight = zoomedSize.height();
@@ -369,14 +367,14 @@ LDS-Features: form_control_metrics
          if (buttonSizeWidth.isSizingKeywordOrAuto())
              buttonSizeWidth = buttonSize * zoomFactor;
          if (buttonSizeHeight.isSizingKeywordOrAuto())
-@@ -446,8 +735,12 @@
+@@ -446,8 +733,12 @@
      return RenderTheme::controlSize(appearance, fontCascade, zoomedSize, zoomFactor);
  }
  
 -Style::MinimumSizePair RenderThemeAdwaita::minimumControlSize(StyleAppearance, const FontCascade&, const Style::MinimumSizePair& zoomedSize, float) const
 +Style::MinimumSizePair RenderThemeAdwaita::minimumControlSize(StyleAppearance appearance, const FontCascade&, const Style::MinimumSizePair& zoomedSize, float zoomFactor) const
  {
-+    // LDS device-lab (0045), macOS: RenderThemeMac::minimumControlSize (l. 1690): a button is at least 15 px tall.
++    // LDS device-lab (0045), macOS: RenderThemeMac::minimumControlSize (l. 1691): a button is at least 15 px tall.
 +    if (ldsRenderTheme() == LDSApplePlatform::Mac && (appearance == StyleAppearance::Button || appearance == StyleAppearance::DefaultButton || appearance == StyleAppearance::SquareButton))
 +        return { 0_css_px, Style::MinimumSize::Fixed { static_cast<float>(static_cast<int>(15 * zoomFactor)) } };
 +
@@ -447,3 +445,86 @@ LDS-Features: form_control_metrics
      void layout() override;
  #endif
  
+--- a/Source/WebCore/platform/graphics/FontCascade.cpp
++++ b/Source/WebCore/platform/graphics/FontCascade.cpp
+@@ -48,6 +48,10 @@
+ #include <wtf/text/StringBuilder.h>
+ #include <wtf/text/TextStream.h>
+ 
++#if PLATFORM(GTK) || PLATFORM(WIN)
++#include "LDSApple.h"
++#endif
++
+ namespace WebCore {
+ 
+ WTF_MAKE_TZONE_ALLOCATED_IMPL(FontCascade);
+@@ -528,6 +532,10 @@
+     // Internal fonts on macOS and iOS also have an invalid entry in the table for avgCharWidth.
+     if (primaryFontIsSystemFont())
+         return false;
++#elif PLATFORM(GTK) || PLATFORM(WIN)
++    // Cocoa's system font uses the advance of '0' (RenderTextControl.cpp:159-169).
++    if (ldsRenderTheme() != LDSApplePlatform::None && family == "system-ui"_s)
++        return false;
+ #endif
+ 
+     static constexpr SortedArraySet set { WTF::toArray<ComparableASCIILiteral>({
+--- a/Source/WebCore/rendering/RenderFileUploadControl.cpp
++++ b/Source/WebCore/rendering/RenderFileUploadControl.cpp
+@@ -48,6 +48,10 @@
+ #include <math.h>
+ #include <wtf/TZoneMallocInlines.h>
+ 
++#if PLATFORM(GTK) || PLATFORM(WIN)
++#include "LDSApple.h"
++#endif
++
+ namespace WebCore {
+ 
+ using namespace HTMLNames;
+@@ -286,7 +290,13 @@
+     const String characterAsString = span(character);
+     const FontCascade& font = style().fontCascade();
+     // FIXME: Remove the need for this const_cast by making constructTextRun take a const RenderObject*.
+-    float minDefaultLabelWidth = defaultWidthNumChars * font.width(constructTextRun(characterAsString, style(), ExpansionBehavior::allowRightOnly()));
++    auto characters = defaultWidthNumChars;
++#if PLATFORM(GTK) || PLATFORM(WIN)
++    // The iOS branch above (lines 66-72) reserves 38 digits for the default label.
++    if (ldsRenderTheme() == LDSApplePlatform::IOS)
++        characters = 38;
++#endif
++    float minDefaultLabelWidth = characters * font.width(constructTextRun(characterAsString, style(), ExpansionBehavior::allowRightOnly()));
+ 
+     const String label = theme().fileListDefaultLabel(inputElement().multiple());
+     float defaultLabelWidth = font.width(constructTextRun(label, style(), ExpansionBehavior::allowRightOnly()));
+--- a/Source/WebCore/rendering/RenderTextControlSingleLine.cpp
++++ b/Source/WebCore/rendering/RenderTextControlSingleLine.cpp
+@@ -54,6 +54,10 @@
+ #include <wtf/StackStats.h>
+ #include <wtf/TZoneMallocInlines.h>
+ 
++#if PLATFORM(GTK) || PLATFORM(WIN)
++#include "LDSApple.h"
++#endif
++
+ namespace WebCore {
+ 
+ using namespace HTMLNames;
+@@ -413,8 +417,15 @@
+     if (includesDecoration)
+         result += protect(inputElement())->decorationWidth(result);
+ 
+-    if (CheckedPtr innerTextRenderer = this->innerTextRenderer())
+-        result += innerTextRenderer->endPaddingWidthForCaret();
++    if (CheckedPtr innerTextRenderer = this->innerTextRenderer()) {
++        auto caret = innerTextRenderer->endPaddingWidthForCaret();
++#if PLATFORM(GTK) || PLATFORM(WIN)
++        // CaretRectComputation.cpp:48-56. UIKit and the redesigned Mac cursor reserve two pixels.
++        if (caret && ldsRenderTheme() != LDSApplePlatform::None)
++            caret = 2_lu;
++#endif
++        result += caret;
++    }
+ 
+     return result;
+ }

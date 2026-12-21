@@ -20,11 +20,12 @@ native/chromium/build.sh ~/chromium-build /opt/lds-chromium-159.0.8154.112
 The first argument is the work directory (sources and build tree), the second where the build is installed. Running the
 same command again after an update rebuilds only what changed.
 
-GitHub Actions runs the same recipe (`.github/workflows/chromium-linux.yml`) on every change to this directory and on
-demand (Actions → Chromium (Linux x64) → Run workflow): the build runs in stages of about 5 hours on the 4-core
-runners, then its tests run against it, and the installed build is attached to the run as the artifact
-`lds-chromium-linux-x64` (`lds-chromium-<version>-linux-x64.tar.xz` with `SHA256SUMS`). Unpack it to
-`/opt/lds-chromium-<version>`.
+GitHub Actions runs the same recipe (`.github/workflows/chromium-linux.yml`) on pushes to `main` (and `ci/**`) that
+change the Linux build inputs here, and on demand (Actions → Chromium (Linux x64) → Run workflow): the build runs in
+stages of about 5 hours on the 4-core runners, then its tests run against it, and the installed build is attached to
+the run as the artifact `lds-chromium-linux-x64` (`lds-chromium-<version>-linux-x64.tar.xz` with `SHA256SUMS`, kept
+14 days). Verify `sha256sum -c SHA256SUMS` and unpack into `/opt`
+(`sudo tar -xJf lds-chromium-<version>-linux-x64.tar.xz -C /opt`), which creates `/opt/lds-chromium-<version>`.
 
 ## Windows 11+
 

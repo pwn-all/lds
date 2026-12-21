@@ -69,6 +69,18 @@ def test_an_upright_phones_cameras_have_their_landscape_modes():
     assert rows(plain)["capabilities.camera_default"].plan == "UNSUPPORTED"  # no 0110: frames unturned
     turned = resolve(profile(), {"s1": vanadium()}, host(features=[*STOCK, "camera_formats", "camera_rotation"]))
     assert rows(turned)["capabilities.camera_default"].requested == {"width": 480, "height": 640, "frameRate": 30}
+    old = json.loads((FIXTURES / "android_chrome.json").read_text())
+    over = {(o["category"], o["name"]): o for o in json.loads((FIXTURES / "android_vanadium_surfaces.json").read_text())
+            ["observations"]}  # fmt: skip
+    old["observations"] = [over.pop((o["category"], o["name"]), o) for o in old["observations"]] + list(over.values())
+    for o in old["observations"]:
+        if (o["category"], o["name"]) == ("browser", "version"):
+            o["value"] = "149.0.7827.5"
+    planned = resolve(profile(), {"s1": DeviceSnapshotDoc.model_validate(old)},
+                      host(features=[*STOCK, "camera_formats", "camera_rotation"]))  # fmt: skip
+    cam = rows(planned)["capabilities.camera_default"]
+    assert cam.plan == "UNSUPPORTED" and "Chrome 149" in cam.reason
+    assert rows(turned)["capabilities.camera_default"].plan == "APPLY"
 
 
 def test_chrome_on_android_turns_a_phones_frames_to_its_screen():

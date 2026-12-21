@@ -657,6 +657,10 @@ OEM_ANDROID_TEXT = (
     "Noto Serif, Droid Sans Mono, Dancing Script and their fallbacks); the device's own font files are not in the "
     "library"
 )
+CAMERA_OLD_CHROME = (
+    "Chrome {major}'s getUserMedia selection over these camera modes is not this Chromium build's (Chrome 157 and "
+    "later captures of the same selection match)"
+)
 APPLIED_REASON = {
     "raster_arch": "the device class's CPU raster code paths (--lds-raster-arch, patch 0031); the session's value is "
     "compared with the device's",
@@ -3196,19 +3200,30 @@ class _Builder:
             self.row("browser", "capabilities.media_devices", devices, plan="NOT_REQUESTED", reason=why)
         # the cameras' modes (capture page 6): a Chromium file camera's formats (0067); WebKit takes them from the doc
         modes = camera_modes(v("camera_modes"), self.val("platform", "os_family"), v("camera_default"))
+        android = self.val("platform", "os_family") == "android"
+        major = self._chrome_major()
+        old_chrome = bool(android and isinstance(major, int) and 140 <= major < 157)
+        old_why = CAMERA_OLD_CHROME.format(major=major) if old_chrome else ""
         if modes:
             self.env["camera_formats"] = {label: m["modes"] for label, m in list(modes.items())[:16]}
-            self.row("browser", "capabilities.camera_modes", {k: m["modes"] for k, m in modes.items()},
-                     self.env["camera_formats"], key="camera_formats", reason=CAMERA_MODES_REASON)  # fmt: skip
+            listed = {k: m["modes"] for k, m in modes.items()}
+            if old_chrome:
+                self.row("browser", "capabilities.camera_modes", listed, plan="UNSUPPORTED", reason=old_why,
+                         alternative=ON_DEVICE)  # fmt: skip
+            else:
+                self.row("browser", "capabilities.camera_modes", listed, self.env["camera_formats"],
+                         key="camera_formats", reason=CAMERA_MODES_REASON)  # fmt: skip
         # a phone captured upright: its frames came turned, which a build without patch 0110 does not do
         upright = isinstance(v("camera_default"), dict) and _portrait(v("camera_default"))
-        android = self.val("platform", "os_family") == "android"
         unturned = upright and android and "camera_rotation" not in self.host.features
         # page 7: getUserMedia({video: true}) (Chrome's 640x480 among the modes above) and the ImageCapture state
         if (first := camera_default_view(v("camera_default"))) is not None and modes:
             if unturned:
                 self.row("browser", "capabilities.camera_default", first, plan="UNSUPPORTED", reason=CAMERA_UNTURNED,
                          alternative=BUILD_ALT)  # fmt: skip
+            elif old_chrome:
+                self.row("browser", "capabilities.camera_default", first, plan="UNSUPPORTED", reason=old_why,
+                         alternative=ON_DEVICE)  # fmt: skip
             else:
                 self.row("browser", "capabilities.camera_default", first, first, key="camera_formats",
                          reason=CAMERA_DEFAULT_REASON)  # fmt: skip
@@ -3217,6 +3232,9 @@ class _Builder:
             if unturned:
                 self.row("browser", "capabilities.camera_answers", answers, plan="UNSUPPORTED",
                          reason=CAMERA_UNTURNED, alternative=BUILD_ALT)  # fmt: skip
+            elif old_chrome:
+                self.row("browser", "capabilities.camera_answers", answers, plan="UNSUPPORTED", reason=old_why,
+                         alternative=ON_DEVICE)  # fmt: skip
             else:
                 self.row("browser", "capabilities.camera_answers", answers, answers, key="camera_formats",
                          reason=CAMERA_ANSWERS_REASON)  # fmt: skip
@@ -4881,6 +4899,16 @@ class _Builder:
         if want is None or source is None or source == want:
             return None
         return ANDROID_CLASS_REASON
+
+    def _chrome_major(self) -> int | None:
+        """The captured Chrome/Chromium major, from browser.version or the User-Agent."""
+        ver = self.val("browser", "version")
+        if isinstance(ver, str) and ver[:1].isdigit():
+            return int(ver.split(".", 1)[0])
+        ua = self.val("platform", "user_agent")
+        if isinstance(ua, str) and (m := re.search(r"Chrome/(\d+)", ua)):
+            return int(m.group(1))
+        return None
 
     def _applied_by(self, parameter: str) -> str:
         """The env key (APPLIED_BY) that applies the device class to `parameter`, when the identity has one: CPU

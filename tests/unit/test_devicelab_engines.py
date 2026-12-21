@@ -417,7 +417,10 @@ def test_safari_generic_families_and_a_closed_session_fontconfig(monkeypatch, tm
     families, conf = webkit.session_fonts({}, None, tmp_path)
     assert families == next(p["families"] for p in PRESETS if p["id"] == "macos") and "/etc/fonts" not in conf
     assert not {"DejaVu Sans", "DejaVu Sans Mono", "DejaVu Serif"} & set(families) and "Georgia" in families
-    assert '<alias binding="same"><family>Menlo</family><prefer><family>DejaVu Sans Mono</family>' in conf
+    assert (
+        '<test name="family" ignore-blanks="false"><string>Menlo</string></test>'
+        '<edit name="family" mode="prepend" binding="same"><string>DejaVu Sans Mono</string></edit>' in conf
+    )
     hidden = f'<edit name="family" mode="assign" binding="same"><string>{HIDDEN_FAMILY}</string>'
     assert f"<string>DejaVu Sans</string></test>{hidden}" in conf  # the host's own name finds nothing
     monkeypatch.setattr(webkit, "_installed_families", lambda font_dir, tmp, reject=None: set())
@@ -426,6 +429,38 @@ def test_safari_generic_families_and_a_closed_session_fontconfig(monkeypatch, tm
     r = plan(safari_doc(**{"fonts.families": ["Helvetica Neue"]}))
     fonts = next(x for x in r.rows if x.parameter == "fonts.families")
     assert fonts.plan == "UNSUPPORTED" and engines.FALLBACK_FONTS in fonts.reason
+
+
+def test_webkit_font_aliases_preserve_spacing(monkeypatch, tmp_path):
+    import shutil
+    import subprocess
+    import xml.etree.ElementTree as ET
+
+    monkeypatch.setattr(webkit, "_fc_match", lambda conf, home, generics: dict.fromkeys(generics, "Noto Sans CJK JP"))
+    env = {"platform": "MacIntel", "fonts": {"families": ["YuGothic"], "aliases": {"YuGothic": "Noto Sans CJK JP"}}}
+    _families, conf_text = webkit.session_fonts(env, None, tmp_path, apple=True)
+    rules = ET.fromstring(conf_text).findall("match[@target='pattern']")
+    matched = [
+        m
+        for m in rules
+        if m.find("test[@name='family'][@ignore-blanks='false']") is not None
+        and m.findtext("test/string") == "YuGothic"
+    ]
+    assert len(matched) == 1
+    assert matched[0].findtext("edit[@name='family'][@mode='prepend'][@binding='same']/string") == "Noto Sans CJK JP"
+    if shutil.which("fc-pattern"):
+        conf = tmp_path / "webkit.conf"
+        conf.write_text(conf_text, encoding="utf-8")
+
+        def first(name):
+            return subprocess.check_output(
+                ["fc-pattern", "-c", "-f", "%{family[0]}", name],
+                env={"FONTCONFIG_FILE": str(conf)},
+                text=True,
+            )
+
+        assert first("YUGOTHIC") == "Noto Sans CJK JP"
+        assert first("Yu Gothic") == "Yu Gothic"
 
 
 def test_a_macs_safari_session_names_faces_as_coretext_does(monkeypatch, tmp_path):

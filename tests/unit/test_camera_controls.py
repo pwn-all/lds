@@ -298,7 +298,7 @@ def test_contested_camera_ladder_plans_camera_answers_unsupported_while_keeping_
     def make_cam(ladder: list[tuple[str, int, int, int, str]]) -> tuple[dict, dict]:
         modes = {
             "main": {
-                "label": "HD User Facing (0408:403d)",
+                "label": "Test Camera (0000:0000)",
                 "settings": {"width": 1280, "height": 720, "frameRate": 30, "resizeMode": "none"},
                 "capabilities": {"width": {"min": 1, "max": 1280}, "height": {"min": 1, "max": 720},
                                  "frameRate": {"min": 0, "max": 30}},
@@ -307,10 +307,10 @@ def test_contested_camera_ladder_plans_camera_answers_unsupported_while_keeping_
                     for req, w, h, fps, rm in ladder
                 ],
             },
-            "cameras": [{"label": "HD User Facing (0408:403d)", "same_as_main": True}],
+            "cameras": [{"label": "Test Camera (0000:0000)", "same_as_main": True}],
         }
         default = {
-            "label": "HD User Facing (0408:403d)",
+            "label": "Test Camera (0000:0000)",
             "same_as_main": True,
             "settings": {"width": 640, "height": 480, "frameRate": 30, "resizeMode": "none"},
             "capabilities": modes["main"]["capabilities"],

@@ -24,7 +24,6 @@ _spec.loader.exec_module(pt)
 
 def _pristine() -> Path:
     options = [Path(p) for p in [os.environ.get("LDS_CHROMIUM_PRISTINE")] if p] or [
-        Path("/root/Projects/LDS/chromium-build/c/chromium-159.0.8154.112"),
         Path.home() / "chromium-build/pristine-tarball/chromium-159.0.8154.112",
     ]
     for root in options:

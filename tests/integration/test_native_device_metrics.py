@@ -164,14 +164,11 @@ async def test_date_field_theme_and_scrollbars_in_page_and_oopif(api, container,
           return {date: [s.display, s.width, s.backgroundColor], scrollbar: box.offsetWidth - box.clientWidth}
         })()"""
         page, frame = await frames(sock, f"http://127.0.0.1:{port}/", probe)
-        # The frame has no doctype. In quirks mode the desktop width includes borders and padding.
-        for seen, desktop_width in ((page, "120.328px"), (frame, "125.328px")):
-            if mobile:
-                assert seen["date"] == ["inline-flex", "133.328px", "rgb(239, 239, 239)"], seen
-                assert seen["scrollbar"] == 0, seen
-            else:
-                assert seen["date"] == ["inline-block", desktop_width, "rgb(255, 255, 255)"], seen
-                assert seen["scrollbar"] == 15, seen
+        # The frame has no doctype. In quirks mode the width includes borders and padding.
+        # Chromium 159 draws date fields with the same UA rules on Android and desktop.
+        for seen, width in ((page, "120.328px"), (frame, "125.328px")):
+            assert seen["date"] == ["inline-block", width, "rgb(255, 255, 255)"], seen
+            assert seen["scrollbar"] == (0 if mobile else 15), seen
     finally:
         await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})
 

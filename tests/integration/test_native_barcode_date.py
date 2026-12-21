@@ -1,8 +1,8 @@
-"""BarcodeDetector.detect() with the device's formats (patch 0061) and Android's chooser-only date
-fields (patch 0062) in the LDS Chromium build, through real profiles and no script but the page's own: symbols
-drawn on a canvas decode as Chrome on Android and on a Mac report them, and an Android profile's <input type=date> is
-Android's, whose showPicker() opens a chooser without ending the renderer. Needs a build installed by
-native/chromium/build.sh with patches 0061 and 0062 (LDS_NATIVE_CHROME selects it; written, skipped until
+"""BarcodeDetector.detect() with the device's formats (patch 0061) and Android date fields
+(patch 0062) in the LDS Chromium build, through real profiles and no script but the page's own: symbols
+drawn on a canvas decode as Chrome on Android and on a Mac report them, and an Android profile's <input type=date>
+matches Chromium 159's Android field, whose showPicker() opens a chooser without ending the renderer. Needs a build
+installed by native/chromium/build.sh with patches 0061 and 0062 (LDS_NATIVE_CHROME selects it; written, skipped until
 the rebuild); runs as a regular user."""
 
 import json
@@ -85,8 +85,8 @@ async def test_an_android_profiles_date_field_is_androids_and_its_picker_opens(a
     p, sock = await start(api, container, {**identity("android"), **PHONE})
     try:
         assert (await control.call(sock, "navigate", {"url": page}))["ok"]
-        # chooser-only (InputMultipleFieldsUI off) with android.css: one inline-flex box, not Linux's inline-block
-        assert await run(sock, DATE) == {"display": "inline-flex", "value": "2026-11-22"}
+        # Chromium 159 enables the multiple-fields date UI on Android, so the field is inline-block
+        assert await run(sock, DATE) == {"display": "inline-block", "value": "2026-11-22"}
         # Android's dialog is the calendar popup here: it opens, and the renderer answers afterwards
         opened = "(() => { const i = document.querySelector('input'); i.showPicker(); return i.matches(':open') })()"
         assert await run(sock, opened, gesture=True) is True

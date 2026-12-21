@@ -317,6 +317,10 @@ PERMISSIONS_REASON = (
     "for every site (Default/Preferences), as Vanadium's defaults (sensors, background sync) or the user's choice; "
     "camera and microphone are granted by the session's verify as the device's page was; the rest are Chromium's"
 )
+STORAGE_ACCESS_FIRST_PARTY = (
+    "Chromium answers permissions.query({name: 'storage-access'}) granted on a first-party page, whatever the "
+    "content setting; a capture that saw prompt there is another browser's answer, which this build does not expose"
+)
 V8_STACK_KB = emulation.V8_STACK_KB
 V8_DEPTH = 13890  # calibrated: Mac Chrome's depth then gives a page's plain recursion counter 3977, a Mac's own
 JS_STACK_REASON = (
@@ -2458,6 +2462,17 @@ class _Builder:
         blocked = sorted(k for k, v in own.items() if v == "denied")
         if blocked:
             self.env["blocked_permissions"] = blocked
+        # First-party storage-access query is granted on this Chromium; prompt cannot be applied.
+        if own.get("storage-access") == "prompt":
+            own = {k: v for k, v in own.items() if k != "storage-access"}
+            self.row(
+                "browser",
+                "capabilities.permissions.storage_access",
+                "prompt",
+                plan="UNSUPPORTED",
+                reason=STORAGE_ACCESS_FIRST_PARTY,
+                alternative=ON_DEVICE,
+            )
         self.row("browser", "capabilities.permissions", seen, own, key="blocked_permissions", reason=PERMISSIONS_REASON)
 
     def _trust_anchor_ids(self) -> None:

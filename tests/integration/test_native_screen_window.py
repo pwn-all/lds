@@ -450,8 +450,11 @@ async def test_a_touch_laptop_has_a_fine_pointer_and_a_touch_screen(api, contain
         report = (await api.post(f"/profiles/{p['id']}/validate")).json()
         assert (report["params"]["screen_avail"], report["accuracy"]["screen_avail"]) == ("NATIVE (LDS patch)",
                                                                                           "plausible")  # fmt: skip
-        for key in ("window", "screen_label"):  # this host's: no accuracy
-            assert report["params"][key].startswith("NONE (") and key not in report["accuracy"], (key, report)
+        # The inferred Windows frame fills the available area around the captured viewport.
+        page = await run(sock, GEOMETRY)
+        assert page["window"][:2] == [1920, 1032] and page["inner"] == [1920, 945], page
+        assert (report["params"]["window"], report["accuracy"]["window"]) == ("NATIVE", "plausible")
+        assert report["params"]["screen_label"].startswith("NONE (") and "screen_label" not in report["accuracy"]
         # without a captured layout, Windows' layout of the profile's language, never this host's
         assert report["params"]["keyboard_layout"] == "NATIVE (LDS patch)", report["params"]
         # Chrome's Windows palette (emulation.WINDOWS_SYSTEM_COLORS), never this host's

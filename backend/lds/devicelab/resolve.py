@@ -786,6 +786,11 @@ MAC_CASCADE_FAMILIES = (
     "Noto Sans Zawgyi", "Noto Serif Myanmar", "Oriya MN", "STIX Two Math", "Sinhala MN", "Sinhala Sangam MN",
     "Snell Roundhand", "Songti SC", "Songti TC", "Tamil Sangam MN", "Thonburi", "Zapfino",
 )  # fmt: skip
+# Only these cascade names are outside the capture page's 554-family probe and its successors.
+MAC_UNPROBED_CASCADE = (
+    "Kannada MN", "Kefa III", "Khmer MN", "Lao MN", "Malayalam MN", "Noto Sans Oriya",
+    "Noto Sans Zawgyi", "Noto Serif Myanmar", "Oriya MN", "Sinhala MN",
+)  # fmt: skip
 # CoreText's hidden faces (a family beginning with a dot) of macOS 27.2's fallback (Chromium 0122, WebKit 0085, feature
 # coretext_hidden: the tables' faces and Safari's CJK faces of a content language): CoreText
 # draws text in them after the system font (.SF Hebrew, .ThonburiUI, ☝ in .Hiragino Kaku Gothic Interface) and after
@@ -4995,7 +5000,11 @@ class _Builder:
             mac_safari and "coretext_text" in self.host.webkit_features  # WebKit 0084's fallback walks them too
         )
         if walks and not custom:  # patch 0111's faces, as on a Mac
-            cascade = (installed[f.casefold()] for f in MAC_CASCADE_FAMILIES if f.casefold() in installed)
+            # A probed name missing on this Mac must not become visible through another release's cascade.
+            candidates = self.val("fonts", "candidates")
+            probed = self.val("fonts", "method") == "probe" and isinstance(candidates, int) and candidates >= 554
+            names = MAC_UNPROBED_CASCADE if probed else MAC_CASCADE_FAMILIES
+            cascade = (installed[f.casefold()] for f in names if f.casefold() in installed)
             have = sorted({*have, *cascade})
         if system and mac_safari and "coretext_system_font_family" in self.host.webkit_features:
             have = sorted({*have, system})  # Safari finds "System Font" by name: WebKit 0099, Helvetica's fallback

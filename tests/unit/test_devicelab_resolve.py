@@ -875,6 +875,25 @@ def test_a_mac_chrome_identity_has_the_faces_of_coretexts_cascade_lists():
     assert "Noto Serif Myanmar" not in safari.env.fonts.families
 
 
+def test_a_mac_cascade_does_not_publish_substitutes_the_probe_found_absent():
+    from lds.devicelab.report import build_report
+
+    changes = {("platform", "os_family"): "macos", ("fonts", "method"): "probe", ("fonts", "complete"): False,
+               ("fonts", "candidates"): 554, ("fonts", "families"): ["Helvetica", "Mshtakan"]}
+    lib = ("Helvetica", "Noto Sans Armenian", "Noto Sans Kannada", "Kefa III")
+    h = host(fonts=lib, features=[*STOCK, "coretext_cascade", "font_platform"])
+    device = doc("windows_chrome_nvidia", changes)
+    r = resolve(profile(), {"s1": device}, h)
+    assert set(r.env.fonts.families) == {"Helvetica", "Mshtakan", "Kefa III"}
+    assert r.env.fonts.aliases == {"Mshtakan": "Noto Sans Armenian"}
+    row = rows(r)["fonts.families"]
+    fc = [["Helvetica"], ["Kefa III"], ["Mshtakan", "Noto Sans Armenian"]]
+    assert build_report([row], device, r.env, "159", fc, None)["rows"][0]["result"] == "APPLIED"
+    changes[("fonts", "families")].append("Noto Sans Armenian")
+    leak = doc("windows_chrome_nvidia", changes)
+    assert build_report([row], leak, r.env, "159", fc, None)["rows"][0]["result"] == "MISMATCH"
+
+
 def test_a_macs_stock_families_no_probe_names_are_in_its_set():
     """A MacBook (macOS 26.7.3) loads Noto Sans Gunjala Gondi, Masaram Gondi, Noto Serif Yezidi
     and Noto Sans Canadian Aboriginal, which the capture page's probe never tries: a macOS 26+ identity's set has

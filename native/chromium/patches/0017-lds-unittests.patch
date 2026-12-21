@@ -11,7 +11,7 @@ LDS-Features:
        "//services:services_unittests",
 --- /dev/null
 +++ b/lds/BUILD.gn
-@@ -0,0 +1,22 @@
+@@ -0,0 +1,23 @@
 +# Local Device Studio (see native/chromium in LDS): unit tests of the parsers and noise kernels
 +# the LDS patches add. The headers they test are header-only, so this target needs only their
 +# dependencies. native/chromium/build.sh builds and runs it before it installs a build. A plain
@@ -21,6 +21,7 @@ LDS-Features:
 +executable("lds_unittests") {
 +  testonly = true
 +  sources = [
++    "mobile_features_unittest.cc",
 +    "noise_unittest.cc",
 +    "run_lds_unittests.cc",
 +    "switches_unittest.cc",
@@ -643,6 +644,49 @@ LDS-Features:
 +  ASSERT_TRUE(base::WriteFile(file, R"({"lds-platform": "Win32"})"));
 +  EXPECT_TRUE(LdsExportSwitchesFile(cl));  // not a switch the file carries
 +  base::Environment::Create()->UnSetVar(kLdsSwitchesEnv);
++}
++
++}  // namespace
++}  // namespace content
+--- /dev/null
++++ b/lds/mobile_features_unittest.cc
+@@ -0,0 +1,40 @@
++// Local Device Studio: renderer overrides for --lds-mobile (patch 0012).
++
++#include "content/child/lds_mobile_features.h"
++
++#include <map>
++#include <optional>
++#include <string_view>
++
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace content {
++namespace {
++
++TEST(LdsMobileFeaturesTest, OnlyMobileOverridesTheFormControlTheme) {
++  base::CommandLine cl(base::CommandLine::NO_PROGRAM);
++  std::optional<bool> overlay;
++  std::map<std::string_view, bool> features;
++  auto apply = [&] {
++    ApplyLdsMobileFeatures(
++        cl, [&](bool enabled) { overlay = enabled; },
++        [&](std::string_view name, bool enabled) { features[name] = enabled; });
++  };
++
++  apply();
++  EXPECT_FALSE(overlay.has_value());
++  EXPECT_TRUE(features.empty());
++
++  cl.AppendSwitch("lds-mobile");
++  apply();
++  EXPECT_EQ(overlay, true);
++  const std::map<std::string_view, bool> expected = {
++      {"OrientationEvent", true},
++      {"MobileLayoutTheme", true},
++  };
++  EXPECT_EQ(features, expected);
++  EXPECT_FALSE(features.contains("InputMultipleFieldsUIWithPointerChecks"));
 +}
 +
 +}  // namespace

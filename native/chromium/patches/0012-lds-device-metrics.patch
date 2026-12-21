@@ -272,18 +272,71 @@ LDS-Features: screen viewport
    if (widget_base_->WindowScreenRect().origin() !=
 --- a/content/child/runtime_features.cc
 +++ b/content/child/runtime_features.cc
-@@ -625,6 +625,14 @@
+@@ -20,6 +20,7 @@
+ #include "cc/base/features.h"
+ #include "components/attribution_reporting/features.h"
+ #include "components/content_settings/core/common/features.h"
++#include "content/child/lds_mobile_features.h"
+ #include "content/common/content_navigation_policy.h"
+ #include "content/common/content_switches_internal.h"
+ #include "content/common/features.h"
+@@ -625,6 +626,8 @@
    if (command_line.HasSwitch("lds-webrtc-off")) {
      WebRuntimeFeatures::EnableFeatureFromString("LdsRTCPeerConnection", false);
    }
-+  // Local Device Studio: a mobile profile (--lds-mobile) has in every frame and process what
-+  // Blink's mobile emulation turns on for its main frame: overlay scrollbars,
-+  // window.orientation with orientationchange, and the mobile form-control theme.
-+  if (command_line.HasSwitch("lds-mobile")) {
-+    WebRuntimeFeatures::EnableOverlayScrollbars(true);
-+    WebRuntimeFeatures::EnableFeatureFromString("OrientationEvent", true);
-+    WebRuntimeFeatures::EnableFeatureFromString("MobileLayoutTheme", true);
-+  }
++  ApplyLdsMobileFeatures(command_line, WebRuntimeFeatures::EnableOverlayScrollbars,
++                         WebRuntimeFeatures::EnableFeatureFromString);
  
    if (command_line.HasSwitch(blink::switches::kXSLTEnabledPolicy)) {
      std::string value =
+--- /dev/null
++++ b/content/child/lds_mobile_features.h
+@@ -0,0 +1,24 @@
++// Local Device Studio: apply the profile's mobile settings in every renderer
++// before Blink parses the user agent style sheets.
++
++#ifndef CONTENT_CHILD_LDS_MOBILE_FEATURES_H_
++#define CONTENT_CHILD_LDS_MOBILE_FEATURES_H_
++
++#include "base/command_line.h"
++
++namespace content {
++
++inline void ApplyLdsMobileFeatures(const base::CommandLine& command_line,
++                                   auto set_overlay_scrollbars,
++                                   auto set_feature) {
++  if (!command_line.HasSwitch("lds-mobile")) {
++    return;
++  }
++  set_overlay_scrollbars(true);
++  set_feature("OrientationEvent", true);
++  set_feature("MobileLayoutTheme", true);
++}
++
++}  // namespace content
++
++#endif  // CONTENT_CHILD_LDS_MOBILE_FEATURES_H_
+--- a/ui/native_theme/features/native_theme_features.cc
++++ b/ui/native_theme/features/native_theme_features.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "ui/native_theme/features/native_theme_features.h"
+ 
++#include "base/command_line.h"
+ #include "base/feature_list.h"
+ #include "base/metrics/field_trial_params.h"
+ #include "build/build_config.h"
+@@ -74,6 +75,13 @@
+ }
+ 
+ bool ShouldUseOverlayScrollbar(bool os_prefers_overlay_scrollbars) {
++  // Local Device Studio: WebContents sends the web theme's scrollbar mode
++  // to every renderer. Keep it mobile so preference updates cannot restore
++  // classic scrollbars in cross-process frames without a device emulator.
++  if (base::CommandLine::InitializedForCurrentProcess() &&
++      base::CommandLine::ForCurrentProcess()->HasSwitch("lds-mobile")) {
++    return true;
++  }
+   if (!base::FeatureList::IsEnabled(features::kOverlayScrollbar)) {
+     return false;
+   }

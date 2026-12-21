@@ -1248,6 +1248,80 @@ CAMERA_ANSWERS_REASON = (
     "the phone's camera has a slower, larger size Blink preferred and cropped (Android lists each size once, at its "
     "top rate): the modes carry the camera's 4:3 size at that width"
 )
+CAMERA_CONTESTED = (
+    "another active stream held the camera open while the ladder ran (Chromium restricts "
+    "GetAvailableVideoInputDeviceFormats to the in-use format): {detail}; the session's uncontested file camera "
+    "answers by Chromium's selection over the camera's native modes (capabilities.camera_modes)"
+)
+CAMERA_CONTESTED_ALT = "capture the device again with no other tab or app using its camera"
+
+
+def _fitness_num(val: float, ideal: float) -> float:
+    return 0.0 if val == ideal else abs(val - ideal) / max(abs(val), abs(ideal))
+
+
+def camera_ladder_contested(value: Any, os_family: Any = None, default: Any = None) -> str | None:
+    """Why the captured resolution ladder contradicts Chromium's SelectSettingsVideoDeviceCapture over an uncontested
+    camera (None when consistent): another active stream held the camera open so GetDeviceFormatInUse locked
+    applyConstraints() to that one format. Checks only against native modes directly observed in the same capture
+    (resizeMode != 'crop-and-scale'), so a missing mode or selection mismatch stays visible."""
+    main = value.get("main") if isinstance(value, dict) else None
+    if not isinstance(main, dict):
+        return None
+    ladder = main.get("ladder") or []
+    if not isinstance(ladder, list) or not ladder:
+        return None
+    label = main.get("label")
+    cam = {**main, "default": default} if isinstance(default, dict) and default.get("label") in (None, label) else main
+    unturn = os_family == "android" and _portrait(cam, _frames_turned(main))
+    native: list[tuple[int, int, float]] = []
+
+    def add_native(st: Any, turn: bool = False) -> None:
+        if not isinstance(st, dict) or st.get("resizeMode") == "crop-and-scale":
+            return
+        w, h, fps = st.get("width"), st.get("height"), st.get("frameRate")
+        if _number(w) and _number(h) and _number(fps) and w > 0 and h > 0 and fps > 0:
+            iw, ih = (int(h), int(w)) if turn and h > w else (int(w), int(h))
+            mode = (iw, ih, float(fps))
+            if mode not in native:
+                native.append(mode)
+
+    add_native(main.get("settings"), unturn)
+    if "default" in cam:
+        add_native(cam["default"].get("settings"), unturn)
+    for step in ladder:
+        if isinstance(step, dict):
+            add_native(step.get("settings"))
+    if not native:
+        return None
+    for step in ladder:
+        if not isinstance(step, dict):
+            continue
+        req = str(step.get("requested") or "")
+        m = re.fullmatch(r"(\d+)x(\d+)@(\d+(?:\.\d+)?)", req)
+        st = step.get("settings")
+        if not m or not isinstance(st, dict):
+            continue
+        iw, ih, ifps = int(m.group(1)), int(m.group(2)), float(m.group(3))
+        aw, ah, afps, arm = st.get("width"), st.get("height"), st.get("frameRate"), st.get("resizeMode")
+        if not (_number(aw) and _number(ah) and _number(afps)):
+            continue
+        obs_fit = _fitness_num(float(aw), iw) + _fitness_num(float(ah), ih) + _fitness_num(float(afps), ifps)
+        for mw, mh, mfps in native:
+            out_fps = min(mfps, ifps)
+            no_re = _fitness_num(mw, iw) + _fitness_num(mh, ih) + _fitness_num(out_fps, ifps)
+            re_fit = _fitness_num(min(mw, iw), iw) + _fitness_num(min(mh, ih), ih) + _fitness_num(out_fps, ifps)
+            if min(no_re, re_fit) + 1e-6 < obs_fit:
+                return (
+                    f"{req} answered {int(aw)}x{int(ah)}@{afps:g} ({arm}) "
+                    f"despite observed native mode {mw}x{mh}@{mfps:g}"
+                )
+            if arm == "crop-and-scale" and mw == aw and mh == ah and out_fps >= afps - 1e-6 and no_re <= obs_fit + 1e-6:
+                return (
+                    f"{req} answered {int(aw)}x{int(ah)}@{afps:g} crop-and-scale "
+                    f"despite observed native mode {mw}x{mh}@{mfps:g}"
+                )
+    return None
 
 
 def camera_answers(value: Any, default: Any = None) -> dict[str, Any] | None:
@@ -3234,12 +3308,24 @@ class _Builder:
                          reason=CAMERA_DEFAULT_REASON)  # fmt: skip
         # each request's answer, native or scaled, as the session's own capture page asks it
         if (answers := camera_answers(v("camera_modes"), v("camera_default"))) is not None and modes:
+            contested = camera_ladder_contested(
+                v("camera_modes"), self.val("platform", "os_family"), v("camera_default")
+            )
             if unturned:
                 self.row("browser", "capabilities.camera_answers", answers, plan="UNSUPPORTED",
                          reason=CAMERA_UNTURNED, alternative=BUILD_ALT)  # fmt: skip
             elif old_chrome:
                 self.row("browser", "capabilities.camera_answers", answers, plan="UNSUPPORTED", reason=old_why,
                          alternative=ON_DEVICE)  # fmt: skip
+            elif contested:
+                self.row(
+                    "browser",
+                    "capabilities.camera_answers",
+                    answers,
+                    plan="UNSUPPORTED",
+                    reason=CAMERA_CONTESTED.format(detail=contested),
+                    alternative=CAMERA_CONTESTED_ALT,
+                )
             else:
                 self.row("browser", "capabilities.camera_answers", answers, answers, key="camera_formats",
                          reason=CAMERA_ANSWERS_REASON)  # fmt: skip

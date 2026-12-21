@@ -246,9 +246,8 @@ async def test_engine_output_probes_repeat_and_see_the_browsers_own_noise(lab: d
     """The canvas, text, encoder, Math, NaN and audio recipes give the same values in two fresh browsers, the
     known-answer probes read back exactly. With profile noise (patch 0007: canvas exports and offline audio)
     the exports and the audio recipes change, while both known-answer probes stay exact: getImageData is not noised
-    and the noise leaves a float32 sample with zero low mantissa bits (0.5) alone, so the probes flag the
-    multiplicative noise of Safari and Brave, not LDS's own. SB9: the noise changes only the low 8 bits of each sample,
-    so audio.offline_render_masked stays the clean render's, what Device Lab compares under profile noise."""
+    and the noise leaves the constant sample 0.5 alone. Masking the low eight mantissa bits recovers the clean
+    render on older builds. With profile_noise_v4, keyed pairs can cross the mask boundary."""
     chromium_or_skip()
     a, b = await _verify_run(lab), await _verify_run(lab)
     for cat, name in ENGINE_OUTPUT:
@@ -264,12 +263,16 @@ async def test_engine_output_probes_repeat_and_see_the_browsers_own_noise(lab: d
     noised = await _verify_run(lab, "--lds-farbling-seed=" + "5e" * 16)
     changed = ("canvas_geometry", "canvas_text", "canvas_encoders")
     for cat, name in [*(("render", n) for n in changed), ("audio", "offline_render_hash"), ("audio", "compressor_sum")]:
+        assert noised.value(cat, name) is not None, (cat, name)
         assert noised.value(cat, name) != a.value(cat, name), (cat, name)
     for cat, name in (("render", "text_metrics"), ("cpu", "math"), ("cpu", "nan_sign")):
         assert noised.value(cat, name) == a.value(cat, name), (cat, name)  # not readouts: no noise
     assert noised.value("render", "canvas_noise")["exact"] is True  # getImageData stays exact
     assert noised.value("audio", "noise")["exact"] is True  # 0.5 has no low mantissa bits to noise
-    assert noised.value("audio", "offline_render_masked") == a.value("audio", "offline_render_masked")
+    features = set(json.loads(lds_build_json(CHROME).read_text(encoding="utf-8"))["features"])
+    masked = noised.value("audio", "offline_render_masked")
+    assert re.fullmatch(r"[0-9a-f]{64}", masked)
+    assert (masked != a.value("audio", "offline_render_masked")) == ("profile_noise_v4" in features)
 
 
 async def test_cpu_raster_and_libm_probes_show_the_device_class(lab: dict[str, Any]) -> None:

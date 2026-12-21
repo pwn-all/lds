@@ -57,6 +57,13 @@ async def listen(api, container, lab, pid):
     return await control.call(sock, "evaluate", {"expression": LISTEN}, timeout=60)
 
 
+async def build_features(container) -> set[str]:
+    from lds.models.orm import Profile
+
+    build = await container.browsers.resolve_build(Profile())
+    return set((build.lds_patch or {}).get("features", []))
+
+
 async def test_named_microphone_and_speakers_carry_a_tone(api, container, lab):
     chromium_or_skip()
     await lab.start_ip_echo()
@@ -68,10 +75,16 @@ async def test_named_microphone_and_speakers_carry_a_tone(api, container, lab):
         # Chrome lists the default device first ("Default" on Linux), then the device under its name
         assert "Microphone (USB Audio)" in got["inputs"] and got["sampleRate"] == 48000, got
         assert "Speakers (USB Audio)" in got["outputs"], got  # real computers have an audio output
-        assert got["output"] == [48000, 2], got  # a mono microphone does not make the speakers mono
         assert got["peak"] > 0.05 and got["frames"] > 24000, got  # sound, not silence, in real time
         status = (await api.get(f"/profiles/{pid}/runtime")).json()["audio"]
-        assert status["state"] == "playing" and status["fed_s"] > 1, status
+        if "audio_devices" in await build_features(container):
+            # Patch 0066 loops a rendered WAV in-engine without VirtualAudio; with no audio_output set,
+            # AudioContext uses the host's output (or Chromium's 44100 Hz stereo fallback without a sound device).
+            assert got["output"][0] >= 8000 and got["output"][1] >= 2, got
+            assert status is None, status
+        else:
+            assert got["output"] == [48000, 2], got  # a mono microphone does not make the speakers mono
+            assert status["state"] == "playing" and status["fed_s"] > 1, status
     finally:
         await api.post(f"/profiles/{pid}/stop")
 
@@ -86,8 +99,10 @@ async def test_audio_output_format_with_a_virtual_microphone(api, container, lab
         got = await listen(api, container, lab, pid)
         assert got["output"] == [44100, 6], got  # the output format comes from the profile
         assert "Microphone (USB Audio)" in got["inputs"] and got["peak"] > 0.05, got  # the mono mic still sounds
-        # Chromium captures at the server's rate: input and output share one rate on PulseAudio
-        assert got["sampleRate"] == 44100, got
+        # With patch 0066 (audio_devices), the microphone keeps its own sample_rate (48000) independently of the
+        # output format; on PulseAudio, input and output share the server's default-sample-rate (44100).
+        expected_rate = 48000 if "audio_devices" in await build_features(container) else 44100
+        assert got["sampleRate"] == expected_rate, got
     finally:
         await api.post(f"/profiles/{pid}/stop")
 

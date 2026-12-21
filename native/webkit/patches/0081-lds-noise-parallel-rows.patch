@@ -11,7 +11,7 @@ LDS-Features: noise_parallel_rows
  #include <bit>
  #include <cstdint>
  #include <cstdlib>
-@@ -43,8 +44,11 @@
+@@ -43,13 +44,21 @@
  #include <optional>
  #include <span>
  #include <string_view>
@@ -23,7 +23,17 @@ LDS-Features: noise_parallel_rows
  #if CPU(X86_64)
  #include <immintrin.h>
  #elif CPU(ARM64)
-@@ -635,13 +639,54 @@
+ #include <arm_neon.h>
+ #endif
++#if defined(__linux__)
++#include <linux/futex.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++#endif
+ #if USE(SKIA)
+ WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
+ #include <skia/core/SkImage.h>
+@@ -635,13 +644,54 @@
      }
  }
  
@@ -83,7 +93,7 @@ LDS-Features: noise_parallel_rows
  {
      const std::optional<uint64_t> key = ldsNoiseKey();
      if (!key || y0 >= y1 || x0 >= x1)
-@@ -656,37 +701,40 @@
+@@ -656,37 +706,40 @@
      // the terms of rows y-1..y+1 wherever a gated pixel reads them. Rows with many gated pixels get
      // their terms and hashes in straight loops over the row, the others only where needed; the
      // result is the same, since each term and hash is a function of the pixels alone.
@@ -140,7 +150,7 @@ LDS-Features: noise_parallel_rows
                  for (size_t i = 0; i < size_t { 4 } * w; i += 64)
                      __builtin_prefetch(src + (y + 1) * stride + i);
              }
-@@ -696,8 +744,8 @@
+@@ -696,8 +749,8 @@
      auto fillGate = [&](int y) {
          if (y < y0 || y >= y1)
              return;
@@ -151,7 +161,7 @@ LDS-Features: noise_parallel_rows
          std::fill(g, g + x0, 0);
          std::fill(g + x1, g + w, 0);
      };
-@@ -724,9 +772,9 @@
+@@ -724,9 +777,9 @@
          const uint64_t* up = y > 0 ? terms(y - 1) : outside;
          const uint64_t* mid = terms(y);
          const uint64_t* down = y + 1 < h ? terms(y + 1) : outside;
@@ -163,21 +173,21 @@ LDS-Features: noise_parallel_rows
          if (count(y) * rowLoops.dense >= w) {
              // Every pixel of the row is written.
              rowLoops.apply[out != in](out != in ? in : nullptr, out, x1 - x0, r, b, keyPx, select, up + x0, mid + x0, down + x0, lsb + x0, canonRow + size_t { 4 } * x0, pairedRow + size_t { 4 } * x0);
-@@ -739,9 +787,138 @@
+@@ -739,7 +792,181 @@
                  lds_noise::store(p, lds_noise::apply(o, c, lds_noise::load(pairedRow + size_t { 4 } * x), lds_noise::hash(c, r, b, keyPx, mid[x + 2] + mid[x] + down[x + 1] + up[x + 1]), select, lsb[x]));
              });
          }
 +        if (clearBase)
 +            memset(clearBase + y * stride, 0, size_t { 4 } * w);
-+    }
+     }
 +    if (clearBase) {
 +        for (const int y : { y0 - 1, y1 }) {
 +            if (y >= 0 && y < h && !(y < y0 ? above : below))
 +                memset(clearBase + y * stride, 0, size_t { 4 } * w);
 +        }
-     }
- }
- 
++    }
++}
++
 +namespace lds_noise {
 +
 +inline int helperCount()
@@ -186,9 +196,42 @@ LDS-Features: noise_parallel_rows
 +    return count;
 +}
 +
-+// Persistent pool of up to 3 helper threads coordinated with atomics (no mutex contention between
-+// callers and waking helpers). Only one caller uses the helpers at a time; a concurrent caller runs
-+// its task inline. A helper that has not started before the caller finishes never delays it.
++inline void futexWait(std::atomic<uint32_t>& atom, uint32_t expected)
++{
++#if defined(__linux__)
++    static_assert(sizeof(std::atomic<uint32_t>) == sizeof(uint32_t));
++    syscall(SYS_futex, &atom, FUTEX_WAIT_PRIVATE, expected, nullptr, nullptr, 0);
++#else
++    atom.wait(expected, std::memory_order_acquire);
++#endif
++}
++
++inline void futexWake(std::atomic<uint32_t>& atom, int count)
++{
++#if defined(__linux__)
++    static_assert(sizeof(std::atomic<uint32_t>) == sizeof(uint32_t));
++    syscall(SYS_futex, &atom, FUTEX_WAKE_PRIVATE, count, nullptr, nullptr, 0);
++#else
++    if (count == 1)
++        atom.notify_one();
++    else
++        atom.notify_all();
++#endif
++}
++
++inline void cpuPause()
++{
++#if CPU(X86_64)
++    _mm_pause();
++#elif CPU(ARM64)
++    __asm__ __volatile__("yield");
++#endif
++}
++
++// Persistent pool of helper threads coordinated with atomics and process-private futexes on Linux
++// (avoiding libstdc++ std::atomic::wait's sched_yield spin and shared-futex mmap_lock contention).
++// Only one caller uses the helpers at a time; a concurrent caller runs its task inline. A helper
++// that has not started before the caller finishes never delays it.
 +class WorkerPool {
 +public:
 +    explicit WorkerPool(int workers)
@@ -200,15 +243,15 @@ LDS-Features: noise_parallel_rows
 +                for (;;) {
 +                    uint32_t epoch = m_epoch.load(std::memory_order_acquire);
 +                    while (!(epoch & 1) || epoch == seen) {
-+                        m_epoch.wait(epoch, std::memory_order_acquire);
++                        futexWait(m_epoch, epoch);
 +                        epoch = m_epoch.load(std::memory_order_acquire);
 +                    }
 +                    seen = epoch;
 +                    m_active.fetch_add(1, std::memory_order_seq_cst);
 +                    if (m_epoch.load(std::memory_order_seq_cst) == epoch)
 +                        m_fn(m_ctx);
-+                    if (m_active.fetch_sub(1, std::memory_order_acq_rel) == 1)
-+                        m_active.notify_one();
++                    if (m_active.fetch_sub(1, std::memory_order_acq_rel) == (kWaiterBit | 1u))
++                        futexWake(m_active, 1);
 +                }
 +            })->detach();
 +        }
@@ -224,15 +267,27 @@ LDS-Features: noise_parallel_rows
 +        m_ctx = ctx;
 +        const uint32_t epoch = m_epoch.load(std::memory_order_relaxed) + 1;
 +        m_epoch.store(epoch, std::memory_order_release);
-+        m_epoch.notify_all();
++        futexWake(m_epoch, m_workers);
 +        fn(ctx);
 +        m_epoch.store(epoch + 1, std::memory_order_seq_cst);
-+        for (uint32_t active; (active = m_active.load(std::memory_order_seq_cst)) != 0;)
-+            m_active.wait(active, std::memory_order_acquire);
++        for (int spin = 0; spin < 4096; ++spin) {
++            if ((m_active.load(std::memory_order_seq_cst) & ~kWaiterBit) == 0) {
++                m_busy.store(false, std::memory_order_release);
++                return;
++            }
++            cpuPause();
++        }
++        uint32_t active = m_active.fetch_or(kWaiterBit, std::memory_order_seq_cst) | kWaiterBit;
++        while ((active & ~kWaiterBit) != 0) {
++            futexWait(m_active, active);
++            active = m_active.load(std::memory_order_acquire);
++        }
++        m_active.fetch_and(~kWaiterBit, std::memory_order_acq_rel);
 +        m_busy.store(false, std::memory_order_release);
 +    }
 +
 +private:
++    static constexpr uint32_t kWaiterBit = 1u << 31;
 +    int m_workers { 0 };
 +    void (*m_fn)(void*) { nullptr };
 +    void* m_ctx { nullptr };
@@ -297,12 +352,10 @@ LDS-Features: noise_parallel_rows
 +            ldsNoiseRectRows(rule, src, stride, w, h, bgra, x0, x1, ya, yb, dst + size_t(ya - y0) * dstStride, dstStride, above, below, clearBase);
 +        }
 +    });
-+}
-+
+ }
+ 
  // ldsNoiseRect over whole rows, written to the same rows of `dst` (same layout; may be `src`).
- inline void ldsNoiseRows(LDSNoiseRule rule, const uint8_t* src, uint8_t* dst, size_t stride, int w, int h, bool bgra, int y0, int y1)
- {
-@@ -758,7 +935,7 @@
+@@ -758,7 +985,7 @@
  {
      using namespace lds_noise;
      const uint64_t keyPx = ldsNoiseMix(key ^ 0x706978656c730000u); // "pixels"

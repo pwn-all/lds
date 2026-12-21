@@ -99,7 +99,7 @@ async def start(api, container, env, permissions=None, **extra):
     return p, container.browsers.socket_path(p["id"])
 
 
-async def frames(sock, url):
+async def frames(sock, url, expression=PROBE):
     """Navigate, then the probe in the page and in its cross-site iframe (an OOPIF, its own target)."""
     assert (await control.call(sock, "navigate", {"url": url}))["ok"]
     for _ in range(40):
@@ -109,8 +109,8 @@ async def frames(sock, url):
             break
         await asyncio.sleep(0.25)
     assert iframe, infos  # site isolation: localhost in a 127.0.0.1 page is another site
-    page = await control.call(sock, "evaluate", {"expression": PROBE})
-    frame = await control.call(sock, "evaluate", {"target_id": iframe["targetId"], "expression": PROBE})
+    page = await control.call(sock, "evaluate", {"expression": expression})
+    frame = await control.call(sock, "evaluate", {"target_id": iframe["targetId"], "expression": expression})
     return page, frame
 
 
@@ -148,6 +148,32 @@ async def relay(live_server, container, profile_id):
             return msg["result"]
 
         yield send
+
+
+@pytest.mark.parametrize("mobile", [True, False], ids=["mobile", "desktop"])
+async def test_date_field_theme_and_scrollbars_in_page_and_oopif(api, container, port, mobile):
+    chromium_or_skip()
+    env = {"mobile": mobile, "device_scale_factor": 1, "color_scheme": "light", "locale": "en-US"}
+    p, sock = await start(api, container, env)
+    try:
+        probe = """(() => {
+          const i = document.createElement('input'); i.type = 'date'; document.body.append(i)
+          const s = getComputedStyle(i)
+          const box = document.createElement('div'); box.style.cssText = 'width:100px;height:100px;overflow:scroll'
+          document.body.append(box)
+          return {date: [s.display, s.width, s.backgroundColor], scrollbar: box.offsetWidth - box.clientWidth}
+        })()"""
+        page, frame = await frames(sock, f"http://127.0.0.1:{port}/", probe)
+        # The frame has no doctype. In quirks mode the desktop width includes borders and padding.
+        for seen, desktop_width in ((page, "120.328px"), (frame, "125.328px")):
+            if mobile:
+                assert seen["date"] == ["inline-flex", "133.328px", "rgb(239, 239, 239)"], seen
+                assert seen["scrollbar"] == 0, seen
+            else:
+                assert seen["date"] == ["inline-block", desktop_width, "rgb(255, 255, 255)"], seen
+                assert seen["scrollbar"] == 15, seen
+    finally:
+        await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})
 
 
 async def test_mobile_profile_values_are_native_in_page_and_oopif(api, container, port, live_server):

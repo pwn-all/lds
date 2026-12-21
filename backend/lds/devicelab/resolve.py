@@ -614,6 +614,29 @@ SAFARI_PROTECTION_NOISE = (
     "the device's Safari noises canvas, WebGL and audio readouts itself (advanced fingerprinting protection, which "
     "the session runs: WebKit 0087), so the profile's static noise is not added on top"
 )
+# AOSP Android 16/17 canvas probe at 16 px (Roboto, Noto Serif, Droid Sans Mono, Dancing Script, Noto CJK, emoji).
+# Script runs are Latin, digits, Cyrillic, Han; the emoji run is left out (its advance is the emoji font's).
+AOSP_TEXT_WIDTH = {
+    "serif": 252.26565551757812,
+    "sans-serif": 237.89846801757812,
+    "monospace": 275.9609680175781,
+    "system-ui": 237.89846801757812,
+    "cursive": 208.0821990966797,
+    "fantasy": 252.26565551757812,
+}
+AOSP_TEXT_SCRIPTS = {
+    "serif": (134.1953125, 35.78125, 29.7421875, 16.000030517578125),
+    "sans-serif": (123.3515625, 35.96875, 26.78125, 16.000030517578125),
+    "monospace": (144.0234375, 38.40625, 19.203125, 16.000030517578125),
+    "system-ui": (123.3515625, 35.96875, 26.78125, 16.000030517578125),
+    "cursive": (95.96817016601562, 33.02406311035156, 26.528045654296875, 16.000030517578125),
+    "fantasy": (134.1953125, 35.78125, 29.7421875, 16.000030517578125),
+}
+OEM_ANDROID_TEXT = (
+    "the capture's generic-family widths are not AOSP Android's (the fonts.xml files this library draws: Roboto, "
+    "Noto Serif, Droid Sans Mono, Dancing Script and their fallbacks); the device's own font files are not in the "
+    "library"
+)
 APPLIED_REASON = {
     "raster_arch": "the device class's CPU raster code paths (--lds-raster-arch, patch 0031); the session's value is "
     "compared with the device's",
@@ -4697,6 +4720,12 @@ class _Builder:
                 and (self._gpu_canvas_text())
             ):
                 self.row(a, p, source, plan="UNSUPPORTED", reason=GPU_CANVAS_TEXT, alternative=ON_DEVICE)
+            elif (
+                key == "font_platform"
+                and p in ("render.text_metrics", "render.text_scripts")
+                and (self._oem_android_text())
+            ):
+                self.row(a, p, source, plan="UNSUPPORTED", reason=OEM_ANDROID_TEXT, alternative=ON_DEVICE)
             elif key:  # mechanisms() makes it UNSUPPORTED on a build or host without the key's mechanism
                 self.row(a, p, source, source, key=key, reason=reason)
             else:
@@ -4777,6 +4806,39 @@ class _Builder:
             if missing := emulation.cpu_missing(arch, needs):
                 why += f"; {arch} needs {', '.join(missing)}, which this CPU lacks"
         return why
+
+    def _oem_android_text(self) -> bool:
+        """The capture's Android canvas probe is not the AOSP class this library draws (an OEM font or fallback)."""
+        if self.val("platform", "os_family") != "android":
+            return False
+        scripts = self.val("render", "text_scripts")
+        if isinstance(scripts, dict) and scripts:
+            for family, runs in AOSP_TEXT_SCRIPTS.items():
+                got = scripts.get(family)
+                if not isinstance(got, list) or len(got) < 4:
+                    return False
+                if tuple(got[:4]) != runs:
+                    return True
+            return False
+        metrics = self.val("render", "text_metrics")
+        if not isinstance(metrics, dict):
+            return False
+        sans = metrics.get("sans-serif")
+        if not isinstance(sans, list) or not sans or not isinstance(sans[0], int | float):
+            return False
+        if not 230 < float(sans[0]) < 245:  # not the 16 px Android probe (a synthetic fixture)
+            return False
+        deltas = []
+        for family, width in AOSP_TEXT_WIDTH.items():
+            got = metrics.get(family)
+            if not isinstance(got, list) or not got or not isinstance(got[0], int | float):
+                return False
+            deltas.append(float(got[0]) - width)
+        if all(abs(d) < 1e-6 for d in deltas):
+            return False
+        # The same small shift on every family is the emoji advance, not another Latin font.
+        uniform = all(abs(d - deltas[0]) < 1e-4 for d in deltas) and abs(deltas[0]) <= 0.12
+        return not uniform
 
     def _applied_by(self, parameter: str) -> str:
         """The env key (APPLIED_BY) that applies the device class to `parameter`, when the identity has one: CPU

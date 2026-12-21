@@ -4,7 +4,7 @@ http://127.0.0.1:<port>/ and http://localhost:<port>/.
 
 - device mode: no seed switch on the command line; canvas exports and offline audio identical on both sites and
   on reload (stable; equality with an unpatched build is not compared here).
-- profile mode (needs a build with feature profile_noise): the fingerprinting-style canvas toDataURL hashes and the offline
+- profile mode with noise_readback off (needs profile_noise): the canvas toDataURL hashes and the offline
   audio sum are identical on both sites, after reload and after stop/start; two profiles differ; both differ from
   device mode; getImageData equals device mode exactly; the text toDataURL keeps every non-opaque pixel of device
   mode and of getImageData, and every offline-audio sample in the summed window changes by less than 2^-15 relative (P7).
@@ -209,14 +209,16 @@ async def test_gpu_identity_refused_on_a_build_without_webgl_identity(api):
 
 @NOISE
 async def test_profile_mode_is_static_per_profile_and_differs_between_profiles(api, container, sites):
-    device = await create(api, {})
+    # New profiles default to profile noise including getImageData. Keep raw pixels as the clean reference.
+    device = await create(api, {"noise": "device", "noise_readback": False})
     await start(api, device["id"])
+    assert "--lds-farbling-seed" not in await cmdline(container, device["id"])
     base = await probe(container, device["id"], sites[0])
     await api.post(f"/profiles/{device['id']}/stop")
 
     results, samples, texts = {}, {}, {}
     for name in ("P", "Q"):
-        p = await create(api, {"noise": "profile"})
+        p = await create(api, {"noise": "profile", "noise_readback": False})
         seed = p["environment"]["noise_seed"]
         await start(api, p["id"])
         switches = await cmdline(container, p["id"])  # the value itself, or the name of a file switch

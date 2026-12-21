@@ -133,6 +133,7 @@ BY_KEY: dict[str, Accuracy] = {
     **dict.fromkeys(
         ("screen_avail", "window", "mobile_window", "screen_label", "screen_internal", "keyboard_layout"), "bit_exact"
     ),
+    **dict.fromkeys(("screen_single", "screens"), "bit_exact"),  # isExtended and the captured screen details
     **dict.fromkeys(("any_pointer", "any_hover"), "bit_exact"),
     "screen_avail_size": "plausible",  # the size the device's, availLeft/availTop 0,0
     "screen_avail_class": "plausible",  # Chrome on Android's whole screen, a Windows PC's above a 48/40 px taskbar

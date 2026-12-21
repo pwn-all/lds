@@ -274,9 +274,11 @@ def test_one_screen_or_the_devices_several_and_the_angle_at_the_start():
     getScreenDetails() (--lds-screens, display.screens); a captured angle turns --lds-screen to angle 0."""
     _, rows = plan(doc("windows_chrome_nvidia"), fonts=False)
     assert rows["display.extended"].requested is False and rows["display.extended"].plan == "APPLY"
+    assert rows["display.extended"].accuracy == "bit_exact"
     d = doc("windows_chrome_nvidia", {("display", "extended"): True}, {("display", "screens"): SCREENS})
     r, rows = plan(d, fonts=False)
     assert rows["display.extended"].requested is True and rows["display.screens"].requested == SCREENS
+    assert rows["display.extended"].accuracy == rows["display.screens"].accuracy == "bit_exact"
     # the page's dpr 1 is the plan's 1.0: compared by value, not by text (a Device Lab session's display.screens)
     assert str(rows["display.screens"].requested[0]["device_pixel_ratio"]) == "1.0"
     assert _same(rows["display.screens"], SCREENS, d, r.env, "158", None)
@@ -291,6 +293,7 @@ def test_one_screen_or_the_devices_several_and_the_angle_at_the_start():
     assert rows["display.extended"].plan == "UNSUPPORTED" and "display.screens" not in rows
     _, rows = plan(d, host(ALL - {"screens"}), fonts=False)
     assert rows["display.extended"].plan == "UNSUPPORTED"
+    assert rows["display.extended"].accuracy is None
     # the window on a monitor left of the primary: an X screen starts at 0,0, so a Linux host shows one screen at 0,0
     # with the window on it, honestly UNSUPPORTED (Xvfb gave outerWidth 0); Windows and macOS place it
     left = [{**SCREENS[0], "current": False}, {**SCREENS[0], "left": -1920, "avail_left": -1920, "primary": False}]

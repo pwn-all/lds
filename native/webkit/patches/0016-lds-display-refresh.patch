@@ -2,7 +2,7 @@ Subject: [PATCH] LDS: display refresh
 
 --- a/Source/WebKit/UIProcess/glib/DisplayVBlankMonitorTimer.cpp
 +++ b/Source/WebKit/UIProcess/glib/DisplayVBlankMonitorTimer.cpp
-@@ -29,21 +29,38 @@
+@@ -29,21 +29,46 @@
  #include <WebCore/AnimationFrameRate.h>
  #include <chrono>
  #include <thread>
@@ -11,7 +11,9 @@ Subject: [PATCH] LDS: display refresh
  namespace WebKit {
  
 +// LDS device-lab: the captured device's display rate, from LDS_DISPLAY_REFRESH_HZ (an integer 1-240; otherwise stock),
-+// with a frame interval of 1/rate s in microseconds: the stock 1000 / rate ms makes a 60 Hz timer 62.5 Hz (16 ms).
++// with a frame interval of 1/rate s in nanoseconds (the stock 1000 / rate ms makes a 60 Hz timer 62.5 Hz, 16 ms), to
++// absolute deadlines: a sleep of one interval after each frame adds the frame's own work and the thread's wakeup to
++// it, and 59 Hz ran at 58.3.
 +static unsigned ldsRefreshRate()
 +{
 +    static const unsigned rate = [] {
@@ -36,7 +38,13 @@ Subject: [PATCH] LDS: display refresh
  bool DisplayVBlankMonitorTimer::waitForVBlank() const
  {
 +    if (ldsRefreshRate()) {
-+        std::this_thread::sleep_for(std::chrono::microseconds(1000000 / m_refreshRate));
++        // one monitor per thread; a thread a whole interval behind (its monitor stopped, then started) starts from now
++        using Clock = std::chrono::steady_clock;
++        static thread_local Clock::time_point next;
++        const auto interval = std::chrono::nanoseconds(1000000000 / m_refreshRate);
++        const auto now = Clock::now();
++        next = next + interval < now ? now + interval : next + interval;
++        std::this_thread::sleep_until(next);
 +        return true;
 +    }
      std::this_thread::sleep_for(std::chrono::milliseconds(1000 / m_refreshRate));

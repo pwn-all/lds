@@ -1078,7 +1078,7 @@ def test_android_3d_emoji_selects_only_the_measured_fallback():
     from lds.devicelab.sessions import with_fonts
 
     name = fonts.ANDROID_EMOJI_3D
-    pin = next(f for f in open_fonts.selected(["android"]) if f["name"] == name)
+    pin = next(f for f in open_fonts.selected(["emoji-3d"]) if f["name"] == name)
     stock = android_fonts.resolve(14, CATALOG)
     alt = Path("/lib") / name
     changed = android_fonts.resolve(14, CATALOG, emoji_3d=alt)

@@ -123,6 +123,7 @@ Identities of another OS need that OS's fonts, which LDS does not ship:
 lds fonts import ~/Downloads/mac-fonts.zip --platform mac     # your own files: folders, files, zip or tar
 lds fonts import "C:\Windows\Fonts" --platform windows
 lds fonts fetch                                               # open fonts: Android, Noto CJK and emoji
+lds fonts fetch emoji-3d                                      # Noto 3D Emoji (218 MiB): Android captures that measured it
 lds fonts sets                                                # what the library holds per set
 ```
 

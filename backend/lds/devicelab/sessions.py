@@ -25,7 +25,14 @@ from lds.devicelab.calibrate import calibrate, control_medians
 from lds.devicelab.profiles import referenced, spec_of
 from lds.devicelab.registry import changed
 from lds.devicelab.report import GPU_THROTTLE, THROTTLE, build_report, stun_tiers
-from lds.devicelab.resolve import REDUCED_LANGUAGES, SAFARI_PROTECTION_NOISE, direct_ice, noised_surfaces, resolve
+from lds.devicelab.resolve import (
+    MISSING_ANDROID_EMOJI_3D,
+    REDUCED_LANGUAGES,
+    SAFARI_PROTECTION_NOISE,
+    direct_ice,
+    noised_surfaces,
+    resolve,
+)
 from lds.devicelab.schemas import (
     CONTROL_SET,
     GPU_SET,
@@ -560,7 +567,8 @@ class Sessions:
         the open Android set (lds.devicelab.open_fonts, AOSP's files pinned by SHA-256) into the font library first,
         as `lds fonts fetch android` does; the launch refused it otherwise (android_fonts_missing). Also when the
         session already has the fonts.xml set but the library misses a pinned file (a newer pin: Android's COLRv1
-        emoji replacing the CBDT file LDS pinned first); not for another closed set."""
+        emoji replacing the CBDT file LDS pinned first); not for another closed set. Noto 3D Emoji only for a capture
+        that measured it, and without failing the session: its text rows then say what is missing."""
         from lds.devicelab import open_fonts
 
         env = BrowserEnvironmentConfig.model_validate((ctx.params["browser"] or {}).get("environment") or {})
@@ -572,6 +580,19 @@ class Sessions:
             await ctx.progress(0.06, f"fetching Android's open fonts ({held['files'] - held['installed']} files)")
             await open_fonts.fetch(self.lab.fonts, ["android"])
             await self._replan_fonts(ctx)
+        if await self._lacks_emoji_3d(ctx):
+            await ctx.progress(0.08, "fetching Noto 3D Emoji")
+            try:
+                await open_fonts.fetch(self.lab.fonts, ["emoji-3d"])
+            except (LdsError, OSError) as e:
+                log.warning("emoji_3d_not_fetched", error=str(e))
+            else:
+                await self._replan_fonts(ctx)
+
+    async def _lacks_emoji_3d(self, ctx: JobContext) -> bool:
+        """The session's plan wants Noto 3D Emoji and the library does not have it."""
+        sess = await self.get(ctx.params["session_id"])
+        return any(r["reason"] == MISSING_ANDROID_EMOJI_3D for r in sess.profile_doc["resolved"]["rows"])
 
     async def _replan_fonts(self, ctx: JobContext) -> None:
         """The session's font rows and font set planned again with the library the fetch filled: create() planned

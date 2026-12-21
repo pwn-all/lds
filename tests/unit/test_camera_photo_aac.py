@@ -8,6 +8,7 @@ import os
 import sys
 from pathlib import Path
 
+from lds.core.errors import LdsError
 from lds.devicelab.resolve import HostInfo, camera_modes, camera_photos, mixvisit_view, resolve
 from lds.devicelab.schemas import DeviceSnapshotDoc, ExpectedRow, LabProfileCreate
 from lds.schemas.environment import BrowserEnvironmentConfig
@@ -303,7 +304,13 @@ async def test_an_android_session_on_windows_fetches_androids_open_fonts(monkeyp
     async def replan(ctx):  # the plan made before the fetch takes the fetched files (with_fonts)
         replanned.append(ctx)
 
+    lacks_3d = False
+
+    async def lacks(_ctx):
+        return lacks_3d
+
     monkeypatch.setattr(s, "_replan_fonts", replan)
+    monkeypatch.setattr(s, "_lacks_emoji_3d", lacks)
     monkeypatch.setattr(sessions.sys, "platform", "win32")
     await s._android_fonts(Ctx("Android"))
     await s._android_fonts(Ctx("macOS"))
@@ -313,9 +320,24 @@ async def test_an_android_session_on_windows_fetches_androids_open_fonts(monkeyp
     await s._android_fonts(Ctx("Android", {"families": ["sans-serif"], "android": 16}))
     await s._android_fonts(Ctx("Android", {"families": ["Roboto"]}))
     assert fetched == [["android"], ["android"]] and len(replanned) == 2
+    # Noto 3D Emoji (218 MiB) only for a capture that measured it; the session goes on when it cannot be had
+    fetched.clear(), replanned.clear()
+    lacks_3d = True
+    await s._android_fonts(Ctx("Android"))
+    assert fetched == [["android"], ["emoji-3d"]] and len(replanned) == 2
+
+    async def offline(library, sets, *_a):
+        if sets == ["emoji-3d"]:
+            raise LdsError("font_download", "HTTP 403")
+        return await fetch(library, sets)
+
+    monkeypatch.setattr(open_fonts, "fetch", offline)
+    await s._android_fonts(Ctx("Android"))
+    assert len(replanned) == 3
+    fetched.clear()
     monkeypatch.setattr(sessions.sys, "platform", "linux")
     await s._android_fonts(Ctx("Android"))
-    assert fetched == [["android"], ["android"]]
+    assert fetched == []
 
 
 def test_a_session_planned_before_the_fetch_takes_its_font_rows_again():

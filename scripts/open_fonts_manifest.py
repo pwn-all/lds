@@ -3,6 +3,7 @@
 - android: every file Android 13-16's fonts.xml names, from AOSP at TAG (platform/external/noto-fonts, roboto-fonts,
   roboto-flex-fonts, google-fonts/*, frameworks/base/data/fonts), as the device has them, and Noto Color Emoji
   (googlefonts/noto-emoji, which AOSP's source does not carry);
+- emoji-3d: Noto 3D Emoji (218 MiB), which Google Play services gives Chrome on some Android devices;
 - cjk, emoji: Noto Sans and Serif CJK and Noto Color Emoji alone (a macOS or Windows identity's CJK and emoji
   substitutes, font_presets.SIMILAR);
 - desktop: the Linux desktop preset's open families (Liberation 2.1.5, DejaVu 2.37, Noto Sans, Noto Sans Mono and Noto
@@ -136,7 +137,7 @@ def main() -> None:
     url = f"https://media.githubusercontent.com/media/{path}/{name}"
     data = get(url)
     files.append({"name": name, "url": url, "sha256": sha(data), "size": len(data), "license": key,
-                  "sets": ["android"]})  # fmt: skip
+                  "sets": ["emoji-3d"]})  # fmt: skip
     for family, file, name in (("notosans", "NotoSans[wdth,wght].ttf", "NotoSans-VF.ttf"),
                                ("notosans", "NotoSans-Italic[wdth,wght].ttf", "NotoSans-Italic-VF.ttf"),
                                ("notosansmono", "NotoSansMono[wdth,wght].ttf", "NotoSansMono-VF.ttf")):  # fmt: skip

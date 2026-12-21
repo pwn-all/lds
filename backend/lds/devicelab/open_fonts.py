@@ -16,6 +16,7 @@ import hashlib
 import io
 import json
 import tarfile
+import tempfile
 from collections import Counter
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -29,13 +30,15 @@ from lds.devicelab.fonts import ANDROID_EMOJI_3D, MAX_IMPORT_FONT, platforms
 
 MANIFEST = Path(__file__).with_name("open_fonts.json")
 SETS = {
-    "android": "Android's fonts.xml files (AOSP), with Noto Color Emoji and Noto 3D Emoji",
+    "android": "Android's fonts.xml files (AOSP), with Noto Color Emoji",
+    "emoji-3d": "Noto 3D Emoji, which some Android devices draw emoji with (a capture's emoji measurements tell)",
     "cjk": "Noto Sans and Noto Serif CJK (Chinese, Japanese, Korean)",
     "emoji": "Noto Color Emoji",
     "desktop": "the Linux desktop preset's open families: Liberation, DejaVu, Noto Sans, Sans Mono and Serif",
     "scripts": "Noto Sans Armenian, Myanmar, Syriac, Thaana, NKo, Javanese and Tifinagh: the open families macOS and "
     "Windows draw those scripts with",
 }
+DEFAULT_SETS = [s for s in SETS if s != "emoji-3d"]  # 218 MiB that few devices need
 HOSTS = ("android.googlesource.com", "raw.githubusercontent.com", "media.githubusercontent.com", "github.com")
 CONCURRENCY = 3  # AOSP's gitiles answers 429 to more
 Progress = Callable[[float, str], Awaitable[None]]
@@ -59,7 +62,7 @@ def emoji_3d_path(directory: Path) -> Path:
             if hashlib.file_digest(f, "sha256").hexdigest() == emoji_3d_sha256():
                 return path
     raise LdsError("android_fonts_missing", "Noto 3D Emoji is missing or changed",
-                   hint="Run `lds fonts fetch android` to install the pinned font.")  # fmt: skip
+                   hint="Run `lds fonts fetch emoji-3d` to install the pinned font.")  # fmt: skip
 
 
 def selected(sets: list[str]) -> list[dict[str, Any]]:
@@ -99,25 +102,43 @@ def checked(entry: dict[str, Any], raw: bytes) -> bytes:
             data = base64.b64decode(b"".join(raw.split()), validate=True)
         except ValueError as e:
             raise LdsError("font_checksum", f"{name}: {entry['url']} gave no base64 file", status=502) from e
-    if hashlib.sha256(data).hexdigest() != entry["sha256"]:
-        raise LdsError("font_checksum", f"{name}: SHA-256 {hashlib.sha256(data).hexdigest()} from {entry['url']}, "
-                       f"not the pinned {entry['sha256']}", status=502)  # fmt: skip
+    _pinned(entry, hashlib.sha256(data).hexdigest())
     return data
 
 
-async def _get(client: httpx.AsyncClient, url: str) -> bytes:
-    """The URL's body, from an official source only; gitiles' 429 (and a 5xx) waits as it says, then again."""
+def _pinned(entry: dict[str, Any], sha256: str) -> None:
+    if sha256 != entry["sha256"]:
+        raise LdsError("font_checksum", f"{entry.get('name') or entry['url']}: SHA-256 {sha256} from {entry['url']}, "
+                       f"not the pinned {entry['sha256']}", status=502)  # fmt: skip
+
+
+async def _body(r: httpx.Response, dest: Path | None) -> bytes:
+    """The response's body: returned, or written to `dest` as it arrives (up to MAX_IMPORT_FONT bytes)."""
+    if dest is None:
+        return await r.aread()
+    size = 0
+    with dest.open("wb") as f:
+        async for chunk in r.aiter_bytes(1 << 20):
+            size += len(chunk)
+            if size > MAX_IMPORT_FONT:
+                raise LdsError("too_large", f"font files are limited to {MAX_IMPORT_FONT >> 20} MiB", status=413)
+            f.write(chunk)
+    return b""
+
+
+async def _get(client: httpx.AsyncClient, url: str, dest: Path | None = None) -> bytes:
+    """The URL's body (_body), from an official source only; gitiles' 429 (and a 5xx) waits as it says, then again."""
     if httpx.URL(url).host not in HOSTS or not url.startswith("https://"):
         raise LdsError("font_source", f"{url} is not an official font source", status=502)
     for attempt in range(10):
         try:
-            r = await client.get(url)
+            async with client.stream("GET", url) as r:
+                if r.status_code == 200:
+                    return await _body(r, dest)
         except httpx.TransportError as e:
             if attempt == 9:
                 raise LdsError("font_download", f"{url}: {e}", status=502) from e
         else:
-            if r.status_code == 200:
-                return r.content
             if r.status_code not in (429, 500, 502, 503, 504) or attempt == 9:
                 raise LdsError("font_download", f"{url}: HTTP {r.status_code}", status=502)
             wait = r.headers.get("Retry-After", "")
@@ -173,15 +194,28 @@ async def fetch(library: Any, sets: list[str], progress: Progress | None = None,
             shared[url] = asyncio.ensure_future(once())
         return await shared[url]
 
-    async def one(entry: dict[str, Any]) -> None:
+    async def download(entry: dict[str, Any], folder: Path) -> Path:
+        """The entry's checked file in `folder`; one that is the URL's whole body never is in memory (228 MB)."""
+        path = folder / entry["name"]
+        if "member" in entry or "encoding" in entry:
+            path.write_bytes(checked(entry, await raw(entry["url"])))
+            return path
+        async with gate:
+            await _get(http, entry["url"], path)
+        with path.open("rb") as f:
+            _pinned(entry, (await asyncio.to_thread(hashlib.file_digest, f, "sha256")).hexdigest())
+        return path
+
+    async def one(entry: dict[str, Any], folder: Path) -> None:
         # the pinned bytes the library holds under another name (an earlier fetch's "X (1)") move to fonts.xml's name
         copy = have.get(entry["sha256"])
-        data = (library.dir / copy).read_bytes() if copy else checked(entry, await raw(entry["url"]))
+        source = library.dir / copy if copy else await download(entry, folder)
         # a file of this name LDS put here itself (an earlier pin, another release's copy) gives the name to this one
         if entry["name"] in mine:
             library.delete(entry["name"])
-        # Pinned downloads can be as large as imported files (Noto 3D Emoji), unlike individual uploads.
-        name = (await library.add(entry["name"], data, limit=MAX_IMPORT_FONT))["name"]
+        name = (await library.add_file(source, entry["name"]))["name"]
+        if not copy:
+            source.unlink()
         await asyncio.to_thread(library.mark, name, "fetched")
         if copy and copy in mine and copy not in named:
             library.delete(copy)
@@ -190,7 +224,8 @@ async def fetch(library: Any, sets: list[str], progress: Progress | None = None,
             await progress(0.95 * len(added) / max(len(todo), 1), f"{len(added)}/{len(todo)} {entry['name']}")
 
     try:
-        await asyncio.gather(*(one(f) for f in todo))
+        with tempfile.TemporaryDirectory(prefix=".fetch-", dir=library.dir) as tmp:
+            await asyncio.gather(*(one(f, Path(tmp)) for f in todo))
         folder = ensure_private_dir(library.dir / "licenses")
         for key in keys:
             target = folder / key

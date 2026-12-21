@@ -65,18 +65,25 @@ def sha(data: bytes) -> str:
 
 def test_fetched_3d_emoji_is_private_to_the_android_fallback(tmp_path, monkeypatch):
     name = fonts.ANDROID_EMOJI_3D
-    pin = next(f for f in open_fonts.selected(["android"]) if f["name"] == name)
-    assert pin["sets"] == ["android"] and pin["url"].endswith("/3D/fonts/" + name)
+    [pin] = open_fonts.selected(["emoji-3d"])  # its own set: no other set and no default fetch brings 218 MiB
+    assert "emoji-3d" not in open_fonts.DEFAULT_SETS and pin["sets"] == ["emoji-3d"]
+    assert pin["name"] == name and pin["url"].endswith("/3D/fonts/" + name)
     assert open_fonts.emoji_3d_sha256() == pin["sha256"]
     # Noto 3D's sbix bitmap table used to classify it as a Mac font.
     monkeypatch.setattr(fonts, "_sfnt_marks", lambda _: ({b"sbix"}, b"GOOG", ""))
     lib = FontLibrary(tmp_path)
     path = lib.dir / name
     path.write_bytes(b"font")
-    lib.mark(name, "fetched")
     assert fonts.intrinsic_platform(path) is None
-    for platform in fonts.PLATFORMS:
-        assert fonts.foreign_files(lib.dir, platform) == [path]
+    monkeypatch.setitem(pin, "size", 5)
+    copy = lib.dir / "Noto-3D-192 (1).ttf"
+    copy.write_bytes(b"font2")  # a copy beside another file of that name
+    for origin in (None, "imported", "fetched"):  # whatever put it there, and without a record of it
+        if origin:
+            lib.mark(name, origin)
+        for platform in fonts.PLATFORMS:
+            assert fonts.foreign_files(lib.dir, platform) == [copy, path], (origin, platform)
+    copy.unlink()
     with pytest.raises(LdsError, match="missing or changed"):
         open_fonts.emoji_3d_path(lib.dir)
     monkeypatch.setitem(pin, "sha256", sha(b"font"))

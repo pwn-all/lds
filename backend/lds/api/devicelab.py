@@ -271,7 +271,7 @@ async def upload_font(c: C, u: User, file: UploadFile) -> dict[str, Any]:
 
 
 class OpenFontSets(Strict):
-    sets: list[str] = Field(default_factory=lambda: list(open_fonts.SETS), min_length=1, max_length=8)
+    sets: list[str] = Field(default_factory=lambda: list(open_fonts.DEFAULT_SETS), min_length=1, max_length=8)
 
 
 @router.get("/fonts/open")

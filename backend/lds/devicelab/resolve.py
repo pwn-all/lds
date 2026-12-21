@@ -4978,7 +4978,7 @@ class _Builder:
                 key == "font_platform" and p in ("render.text_metrics", "render.text_scripts") and self.missing_emoji_3d
             ):
                 self.row(a, p, source, plan="UNSUPPORTED", reason=MISSING_ANDROID_EMOJI_3D,
-                         alternative="lds fonts fetch android")  # fmt: skip
+                         alternative="lds fonts fetch emoji-3d")  # fmt: skip
             elif key in ("libm", "audio_arch") and (why_class := self._android_class_mismatch(p, source)):
                 self.row(a, p, source, plan="UNSUPPORTED", reason=why_class, alternative=ON_DEVICE)
             elif key:  # mechanisms() makes it UNSUPPORTED on a build or host without the key's mechanism

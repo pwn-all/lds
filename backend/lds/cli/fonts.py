@@ -26,7 +26,8 @@ def add_parsers(sub: Any) -> None:
     fsub = f.add_subparsers(dest="action", required=True)
     fsub.add_parser("sets", help="the sets, their size and how much of each the library holds")
     fetch = fsub.add_parser("fetch", help="download sets from their official sources (SHA-256 checked) and wait")
-    fetch.add_argument("sets", nargs="*", help="android, cjk, emoji, desktop, scripts (default: all)")
+    fetch.add_argument("sets", nargs="*", help="android, cjk, emoji, desktop, scripts, emoji-3d (default: all but the "
+                       "last, 218 MiB)")  # fmt: skip
     fetch.add_argument("--no-wait", action="store_true", help="print the job id and return")
     imp = fsub.add_parser("import-system", help="copy this machine's own font files into the library (a licensed "
                           "Mac or Windows PC: the fonts of a device of its OS for every host)")  # fmt: skip

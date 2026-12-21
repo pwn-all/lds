@@ -183,12 +183,12 @@ class FontLibrary:
                 )
         return out
 
-    async def add(self, filename: str, data: bytes, *, limit: int = MAX_FONT) -> dict[str, Any]:
+    async def add(self, filename: str, data: bytes) -> dict[str, Any]:
         safe = _font_name(Path(filename).name)
         if Path(safe).suffix.lower() not in FONT_EXTS:
             raise LdsError("font_type", f"{safe}: fonts are .ttf, .otf or .ttc files", status=415)
-        if len(data) > limit:
-            raise LdsError("too_large", f"font files are limited to {limit >> 20} MiB", status=413)
+        if len(data) > MAX_FONT:
+            raise LdsError("too_large", f"font files are limited to {MAX_FONT >> 20} MiB", status=413)
         if not data.startswith(MAGIC):
             raise LdsError("font_type", f"{safe} is not a TrueType/OpenType font", status=415)
         fd, tmp_name = tempfile.mkstemp(prefix=".upload-", suffix=Path(safe).suffix, dir=self.dir)
@@ -232,14 +232,15 @@ class FontLibrary:
             record[name] = {"origin": origin, "sha256": sha, "size": st.st_size, "mtime_ns": st.st_mtime_ns}
             _write_origins(self.dir, record)
 
-    async def add_file(self, source: Path) -> dict[str, Any]:
-        """A font file of this machine copied into the library (`lds fonts import-system`): add()'s checks but the
-        size limit, which guards uploads (Apple Color Emoji is 192 MB)."""
+    async def add_file(self, source: Path, name: str | None = None) -> dict[str, Any]:
+        """A font file of this machine copied into the library (`lds fonts import-system`, a download of open_fonts),
+        as `name` (its own without one): add()'s checks but the size limit, which guards uploads (Apple Color Emoji is
+        192 MB)."""
         with source.open("rb") as f:
             head = f.read(4)
         if source.suffix.lower() not in FONT_EXTS or not head.startswith(MAGIC):
             raise LdsError("font_type", f"{source.name} is not a TrueType/OpenType font", status=415)
-        safe = _font_name(source.name)
+        safe = _font_name(name or source.name)
         fd, tmp_name = tempfile.mkstemp(prefix=".import-", suffix=Path(safe).suffix, dir=self.dir)
         os.close(fd)
         tmp = Path(tmp_name)
@@ -1050,6 +1051,8 @@ def foreign_files(directory: Path | None, platform: str | None) -> list[Path]:
     draws
     in Times Bold). A user's file of no OS stays everyone's (a copy of a Mac's Hiragino whose import record did not
     survive is still the Mac's face). None: the OS is unknown, nothing is left out. Blocking."""
+    from lds.devicelab import open_fonts  # not at the top: it imports this module
+
     if directory is None or platform is None or not directory.is_dir():
         return []
     tagged = platforms(directory)
@@ -1059,17 +1062,19 @@ def foreign_files(directory: Path | None, platform: str | None) -> list[Path]:
         st = (directory / name).stat()
         return _families(str(directory / name), st.st_mtime_ns, st.st_size)
 
+    emoji_3d = {f["size"] for f in open_fonts.manifest()["fonts"] if f["name"] == ANDROID_EMOJI_3D}
     own: set[str] = set()
     for n, (plat, _how) in tagged.items():
         if plat == platform and fetched:
             own |= families(n)
-    # The 3D face would win by fontversion on desktops. Only an Android profile that selected
-    # it by measurement gets it, through android_fonts.resolve's explicit file pick.
+    # Noto 3D Emoji, whatever put it there, is named "Noto Color Emoji" and would win by fontversion. Only an Android
+    # profile that selected it by measurement gets it, through android_fonts.resolve's explicit file pick.
     return [
         directory / n
         for n, (plat, _how) in tagged.items()
         if (plat and plat != platform)
-        or (n in fetched and n == ANDROID_EMOJI_3D)
+        or n == ANDROID_EMOJI_3D
+        or (directory / n).stat().st_size in emoji_3d
         or (not plat and n in fetched and families(n) & own)
     ]
 

@@ -491,9 +491,10 @@ async def probe(
     chrome: Path, display: bool, timeout: float = 45, how: str | None = None, env: dict[str, str] | None = None
 ) -> dict[str, Any] | None:
     """Run the build once as a profile runs (headed: on the display, else on xvfb-run; headless only without both,
-    where Chromium falls back to SwiftShader by itself; `how` names one of these for a launch context, `env` a Linux
-    desktop session's display variables) and read what WebGL a page gets, with the capture page's WebGL and WebGPU
-    values Device Lab weighs a host GPU by where that page is built (CAPS_PAGE). None: no page reported."""
+    where Chromium 158 fell back to SwiftShader by itself and 159 offers no WebGL: either is no hardware; `how` names
+    one of these for a launch context, `env` a Linux desktop session's display variables) and read what WebGL a page
+    gets, with the capture page's WebGL and WebGPU values Device Lab weighs a host GPU by where that page is built
+    (CAPS_PAGE). None: no page reported."""
     how = how or ("display" if display else "xvfb")
     if how == "xvfb" and not shutil.which("xvfb-run"):
         how = "headless"

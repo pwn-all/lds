@@ -32,7 +32,7 @@ import pytest
 from lds.platform import fontconfig
 from lds.runtime.browser import emulation
 from lds.runtime.browser.discovery import candidate_paths, lds_patch_info
-from tests.conftest import NATIVE_CHROME, chromium_or_skip
+from tests.conftest import NATIVE_CHROME, SESSION_GPU_FLAGS, chromium_or_skip
 from tests.integration.test_native_profile_noise import LIB
 from tests.support import lds_noise_model as M
 
@@ -78,7 +78,7 @@ def decoded(png: str) -> bytes:
 async def probe(chrome: Path, seed: str | None, *args: str, env: dict[str, str] | None = None) -> dict:
     from playwright.async_api import async_playwright
 
-    flags = [*args, *([f"--lds-farbling-seed={seed}"] if seed else [])]
+    flags = [*SESSION_GPU_FLAGS, *args, *([f"--lds-farbling-seed={seed}"] if seed else [])]
     async with async_playwright() as pw:
         browser = await pw.chromium.launch(executable_path=str(chrome), headless=True, args=flags,
                                            env={**os.environ, **env} if env else None)  # fmt: skip

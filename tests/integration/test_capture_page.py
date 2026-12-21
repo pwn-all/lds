@@ -29,7 +29,7 @@ from lds.devicelab.resolve import COMPARED_VIEW
 from lds.devicelab.schemas import CONTROL_SET, DeviceSnapshotDoc
 from lds.devicelab.validator import validate_snapshot
 from lds.diagnostics.testlab import self_signed, server_ssl
-from tests.conftest import NATIVE_CHROME, chromium_or_skip, lds_build_json
+from tests.conftest import NATIVE_CHROME, SESSION_GPU_FLAGS, chromium_or_skip, lds_build_json
 from tests.support.capture_catalog import capture_catalog
 
 PAGE = Path(__file__).resolve().parents[2] / "backend/lds/web/dist/capture.html"
@@ -189,7 +189,7 @@ async def test_verify_mode_posts_a_valid_snapshot(lab: dict[str, Any]) -> None:
     from playwright.async_api import async_playwright
 
     async with async_playwright() as pw:
-        browser = await pw.chromium.launch(executable_path=str(CHROME), headless=True)
+        browser = await pw.chromium.launch(executable_path=str(CHROME), headless=True, args=SESSION_GPU_FLAGS)
         ctx = await browser.new_context()
         await ctx.grant_permissions(["local-fonts"], origin=lab["origin"])  # what LDS grants in a session
         page = await ctx.new_page()
@@ -231,7 +231,7 @@ async def _verify_run(lab: dict[str, Any], *args: str, init: str = "") -> Device
     from playwright.async_api import async_playwright
 
     async with async_playwright() as pw:
-        browser = await pw.chromium.launch(executable_path=str(CHROME), headless=True, args=list(args))
+        browser = await pw.chromium.launch(executable_path=str(CHROME), headless=True, args=[*SESSION_GPU_FLAGS, *args])
         page = await browser.new_page()
         if init:
             await page.add_init_script(init)
@@ -382,7 +382,7 @@ async def test_file_mode_exports_a_valid_snapshot() -> None:
     from playwright.async_api import async_playwright
 
     async with async_playwright() as pw:
-        browser = await pw.chromium.launch(executable_path=str(CHROME), headless=True)
+        browser = await pw.chromium.launch(executable_path=str(CHROME), headless=True, args=SESSION_GPU_FLAGS)
         page = await browser.new_page(accept_downloads=True)
         errors: list[str] = []
         page.on("pageerror", lambda e: errors.append(str(e)))
@@ -432,7 +432,7 @@ async def test_full_and_quick_modes_measure_the_same(lab: dict[str, Any]) -> Non
 
     medians: dict[str, dict[str, float]] = {}
     async with async_playwright() as pw:
-        browser = await pw.chromium.launch(executable_path=str(CHROME), headless=True)
+        browser = await pw.chromium.launch(executable_path=str(CHROME), headless=True, args=SESSION_GPU_FLAGS)
         page = await browser.new_page(accept_downloads=True)
         await page.goto(PAGE.as_uri())
         await page.get_by_role("button", name="I agree, continue").click()
@@ -501,7 +501,7 @@ async def test_lan_mode_sends_to_lds_under_the_lan_csp() -> None:
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
         async with async_playwright() as pw:
-            browser = await pw.chromium.launch(executable_path=str(CHROME), headless=True)
+            browser = await pw.chromium.launch(executable_path=str(CHROME), headless=True, args=SESSION_GPU_FLAGS)
             page = await (await browser.new_context(ignore_https_errors=True)).new_page()
             errors: list[str] = []
             page.on("pageerror", lambda e: errors.append(str(e)))
@@ -537,7 +537,7 @@ async def test_the_webkit_verify_server_serves_the_service_worker() -> None:
     srv = _CapturePage()
     try:
         async with async_playwright() as pw:
-            browser = await pw.chromium.launch(executable_path=str(CHROME), headless=True)
+            browser = await pw.chromium.launch(executable_path=str(CHROME), headless=True, args=SESSION_GPU_FLAGS)
             page = await browser.new_page()
             await page.goto(srv.url(()))
             await page.locator("#lds-done").wait_for(timeout=120_000)

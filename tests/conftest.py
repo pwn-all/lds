@@ -54,15 +54,17 @@ def lds_build_json(chrome: str | Path) -> Path:
 
 def _session_gpu_flags() -> list[str]:
     """SwiftShader for tests that launch a build themselves on Windows without an interactive desktop (a service, an
-    SSH session), as on a host without a GPU: their numbers are SwiftShader's on every host. LDS itself probes each
+    SSH session), as on a host without a GPU: their numbers are SwiftShader's on every host; elsewhere Chromium's own
+    fallback to it where the host has no usable GPU (an opt-in from Chromium 159 on). LDS itself probes each
     launch context and renders on its GPU where that has one (gpu.webgl_backend); in session 0 the
     GPU process once lost its context at start now and then (3 of 120 runs, then 0 of 20)."""
-    if sys.platform != "win32":
-        return []
+    if sys.platform != "win32":  # Chromium's own software fallback, as a session's (emulation: WebGL gpu or auto)
+        return ["--enable-unsafe-swiftshader"]
     from lds.platform import windows
 
-    return [] if windows.interactive_desktop() else ["--use-angle=swiftshader", "--enable-unsafe-swiftshader",
-                                                      "--disable-features=SkiaGraphite"]  # fmt: skip
+    if windows.interactive_desktop():
+        return ["--enable-unsafe-swiftshader"]
+    return ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--disable-features=SkiaGraphite"]
 
 
 SESSION_GPU_FLAGS = _session_gpu_flags()
@@ -74,8 +76,8 @@ def _session_headless_flags() -> list[str]:
     seen with Chrome for Testing 158) and --dump-dom never returns. An LDS session survives it (the service
     has restarted by its first navigation); here it runs unsandboxed. The build must not be one the sandbox cannot read
     (its install directory's ACL), which hid this."""
-    if sys.platform != "win32":
-        return []
+    if sys.platform != "win32":  # Chromium's own software fallback, as a session's (emulation: WebGL gpu or auto)
+        return ["--enable-unsafe-swiftshader"]
     from lds.platform import windows
 
     return [] if windows.interactive_desktop() else ["--disable-features=NetworkServiceSandbox"]

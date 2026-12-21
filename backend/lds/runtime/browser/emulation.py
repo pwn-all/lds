@@ -1272,6 +1272,10 @@ def chromium_flags(env: BrowserEnvironmentConfig, features: Iterable[str] = ()) 
         ]
     if env.webgl == "swiftshader":
         flags += ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"]
+    elif env.webgl in ("gpu", "auto"):
+        # this host's GPU, and SwiftShader where Chromium cannot use one: from 159 Chromium falls back to software
+        # WebGL only with this switch (before, by itself), else a page gets no WebGL context at all
+        flags.append("--enable-unsafe-swiftshader")
     elif env.webgl == "disabled":
         flags += ["--disable-webgl", "--disable-webgl2"]
     if env.webgl_caps and not env.webgl_caps.webgl2 and env.webgl != "disabled":

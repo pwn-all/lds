@@ -22,7 +22,7 @@ import pytest
 
 from lds.runtime import control
 from lds.services.consistency import host_has_global_ipv6  # bound before conftest pins it for validation tests
-from tests.conftest import NATIVE_CHROME, chromium_or_skip, lds_build_json
+from tests.conftest import NATIVE_CHROME, SESSION_GPU_FLAGS, chromium_or_skip, lds_build_json
 
 NATIVE = Path(os.environ.get("LDS_NATIVE_CHROME", NATIVE_CHROME))
 
@@ -107,7 +107,7 @@ async def launch(pw, *args: str, env: dict[str, str] | None = None):
     return await pw.chromium.launch(
         executable_path=str(NATIVE),
         headless=True,
-        args=["--host-resolver-rules=MAP *.test 127.0.0.1", *args],
+        args=["--host-resolver-rules=MAP *.test 127.0.0.1", *SESSION_GPU_FLAGS, *args],
         env=env,
     )
 

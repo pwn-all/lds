@@ -70,7 +70,7 @@ def test_sa2_limits_above_stock_swiftshader_are_applied_with_its_raised_limits()
 
     # limits at or below stock SwiftShader's: its own limits, no switch
     low = BrowserEnvironmentConfig(webgl_caps={"limits": {"MAX_TEXTURE_SIZE": 4096, "MAX_ELEMENT_INDEX": 2**24}})
-    assert not gpu.raises_limits(low.webgl_caps) and flags(low) == [f for f in flags(low) if "swiftshader" not in f]
+    assert not gpu.raises_limits(low.webgl_caps) and not any(f.startswith("--lds-swiftshader") for f in flags(low))
     # the masked software bucket reports Intel's 16384: real on SwiftShader with the raised limits
     assert gpu.raises_limits(gpu.bucket_caps(gpu.table()["software"]))
 

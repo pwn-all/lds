@@ -132,7 +132,7 @@ async def test_new_profiles_get_webgl_and_a_generalised_gpu_on_this_machine(api,
     assert rep["analysis"]["checks"]["webgl_identity"]["result"] == "match", rep["analysis"]["checks"]
     await api.post(f"/profiles/{q['id']}/stop")
     seen, line = await page(api, container, sites, q["id"])
-    assert "swiftshader" not in line and "--lds-webgl-identity" in line, line
+    assert "--use-angle=swiftshader" not in line and "--lds-webgl-identity" in line, line  # the GPU's (simulated)
     assert seen and seen["dbg"] and seen["unmasked"] == bucket["strings"], seen
     lowered_to(seen, bucket)
 
@@ -186,5 +186,5 @@ async def test_webgl_on_the_macs_gpu_samples_its_textures(api, container, sites)
     got = await call(container, p["id"], "evaluate", expression=TEXTURE)
     line = await cmdline(container, p["id"])
     await api.post(f"/profiles/{p['id']}/stop")
-    assert "swiftshader" not in line, line  # WebGL auto on this Mac's GPU
+    assert "--use-angle=swiftshader" not in line, line  # WebGL auto on this Mac's GPU
     assert got == {"webgl": [255, 0, 0, 255], "webgl2": [255, 0, 0, 255]}, got

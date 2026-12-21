@@ -135,7 +135,7 @@ def test_webgl_auto_uses_swiftshader_only_where_no_gpu_renders_webgl():
     assert Env().webgl == "auto"  # every profile; stored "gpu" profiles are migrated
     assert gpu.webgl_backend("auto", NO_GPU) == "swiftshader"
     assert gpu.webgl_backend("auto", AMPERE) == "gpu"
-    assert gpu.webgl_backend("auto", None) == "gpu"  # not checked yet: no switch, stock
+    assert gpu.webgl_backend("auto", None) == "gpu"  # not checked yet: the host GPU, Chromium's own fallback
     for explicit in ("gpu", "swiftshader", "disabled"):
         assert gpu.webgl_backend(explicit, NO_GPU) == explicit
     flags = emulation.chromium_flags(gpu.resolve(Env(), NO_GPU))
@@ -144,7 +144,12 @@ def test_webgl_auto_uses_swiftshader_only_where_no_gpu_renders_webgl():
     assert any(f.startswith("--disable-features=") and "SkiaGraphite" in f.split("=", 1)[1].split(",") for f in flags)
     for baseline in (AMPERE, None):
         own = emulation.chromium_flags(gpu.resolve(Env(), baseline))
-        assert not any("swiftshader" in f or "SkiaGraphite" in f for f in own)
+        assert not any(f.startswith("--use-angle") or "SkiaGraphite" in f for f in own)
+        # the host's GPU, and SwiftShader only where Chromium cannot use one: from 159 an opt-in, without it a page
+        # on a host without a usable GPU gets no WebGL context at all
+        assert "--enable-unsafe-swiftshader" in own
+    assert "--enable-unsafe-swiftshader" in emulation.chromium_flags(gpu.resolve(Env(webgl="gpu"), NO_GPU))
+    assert "--enable-unsafe-swiftshader" not in emulation.chromium_flags(gpu.resolve(Env(webgl="disabled"), None))
 
 
 def test_the_bucket_reaches_patches_0005_and_0006_only_with_what_the_build_lists(linux_gpu_host):
@@ -627,7 +632,7 @@ async def test_registration_probes_each_build_once_and_a_launch_waits_for_it(
     container.browsers.gpu.update(build_id, {"gpu.sha256": "old"}, here)
     monkeypatch.setattr(gpu, "probe", lambda path, display, timeout=45, **_where: _ampere(calls, path))
     spec, _ = await container.browsers._build_spec(await container.profiles.get(p["id"]))
-    assert not any("swiftshader" in a for a in spec.args)
+    assert not any(a.startswith("--use-angle") for a in spec.args)  # the GPU; SwiftShader only as Chromium's fallback
     assert identity(spec.args)["unmasked_renderer"].startswith("ANGLE (NVIDIA Corporation, NVIDIA GeForce RTX 3060")
 
 
@@ -647,7 +652,7 @@ async def test_a_failed_probe_neither_fails_a_launch_nor_reruns_at_every_launch(
     p = await container.profiles.get((await api.post("/profiles", json=body)).json()["id"])
     for _ in range(2):  # starts without a baseline: masked removes WEBGL_debug_renderer_info, auto keeps the GPU
         spec, _ = await container.browsers._build_spec(p)
-        assert identity(spec.args) == {"masked": True} and not any("swiftshader" in a for a in spec.args)
+        assert identity(spec.args) == {"masked": True} and not any(a.startswith("--use-angle") for a in spec.args)
     assert len(calls) == 1
     await container.browsers.refresh_builds()  # a refresh tries again
     await asyncio.gather(*container.browsers._probes.values())

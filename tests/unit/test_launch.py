@@ -690,6 +690,7 @@ USES = {
     "webauthn_answers": _has("lds-webauthn"),
     # the device's codecs, media answers, display, system colors, wheel and platform UI (patch 0049)
     "codecs_deny": lambda r: r.switches.get("lds-codecs-deny") == "ac3",
+    "media_containers": lambda r: r.switches.get("lds-media-containers") == "audio/3gpp",
     "hevc_software": lambda r: r.switches.get("lds-hevc-decoder") == "software",  # an Android identity
     "media_caps": _has("lds-media-caps"),
     "webrtc_codecs": _has("lds-webrtc-codecs"),  # patch 0087: the device's WebRTC video codecs
@@ -754,7 +755,8 @@ async def test_launch_uses_every_feature_of_the_rm_build(api, container, tmp_pat
         "screen_avail": {"x": 0, "y": 0, "width": 412, "height": 890}, "screen_label": "Built-in screen",
         "screen_internal": True, "camera_facing": {"LDS Cam": "user"},
         "speech_voices": [{"name": "English United States", "lang": "en-US"}],
-        "codecs_deny": ["ac3"], "system_colors": {"light": {"highlight": "b3d7ffff"}}, "wheel_delta": 100,
+        "codecs_deny": ["ac3"], "media_containers": ["audio/3gpp"],
+        "system_colors": {"light": {"highlight": "b3d7ffff"}}, "wheel_delta": 100,
         "webrtc_codecs": {"send": [["VP8", ""]], "receive": [["VP8", ""], ["VP9", "profile-id=0"]]},
     }  # fmt: skip
     no_gpu = {"gpu.hardware": False, "gpu.unmasked_vendor": None, "gpu.unmasked_renderer": None}

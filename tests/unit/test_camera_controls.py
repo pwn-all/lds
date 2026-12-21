@@ -286,3 +286,73 @@ def test_a_session_compares_no_default_open_the_devices_capture_has_not():
     with_default = camera_answers(IPHONE, {"settings": {"width": 1280, "height": 720, "frameRate": 30}})
     row = ExpectedRow(adapter="browser", parameter="capabilities.camera_answers", requested=with_default, plan="APPLY")
     assert report.observed(session, row)["default"] == [640, 480, 30, None]  # compared: a difference to show
+
+
+def test_contested_camera_ladder_plans_camera_answers_unsupported_while_keeping_modes():
+    """When another active stream held the camera open during capture, Chromium locked applyConstraints() to the in-use
+    format (either staying at 640x480 for 1280x720 requests or cropping 1280x720 to 640x480 despite native 640x480@30).
+    Those answers are impossible for an uncontested camera, so camera_answers is planned UNSUPPORTED while camera_modes
+    and camera_default still apply; an uncontested ladder stays APPLY."""
+    from lds.devicelab.resolve import camera_ladder_contested
+
+    def make_cam(ladder: list[tuple[str, int, int, int, str]]) -> tuple[dict, dict]:
+        modes = {
+            "main": {
+                "label": "HD User Facing (0408:403d)",
+                "settings": {"width": 1280, "height": 720, "frameRate": 30, "resizeMode": "none"},
+                "capabilities": {"width": {"min": 1, "max": 1280}, "height": {"min": 1, "max": 720},
+                                 "frameRate": {"min": 0, "max": 30}},
+                "ladder": [
+                    {"requested": req, "settings": {"width": w, "height": h, "frameRate": fps, "resizeMode": rm}}
+                    for req, w, h, fps, rm in ladder
+                ],
+            },
+            "cameras": [{"label": "HD User Facing (0408:403d)", "same_as_main": True}],
+        }
+        default = {
+            "label": "HD User Facing (0408:403d)",
+            "same_as_main": True,
+            "settings": {"width": 640, "height": 480, "frameRate": 30, "resizeMode": "none"},
+            "capabilities": modes["main"]["capabilities"],
+        }
+        return modes, default
+
+    normal = make_cam([
+        ("640x480@60", 640, 480, 30, "none"), ("1280x720@60", 1280, 720, 30, "none"),
+        ("1920x1080@60", 1280, 720, 30, "none"), ("2560x1440@60", 1280, 720, 30, "none"),
+        ("3840x2160@60", 1280, 720, 30, "none"),
+    ])
+    locked_low = make_cam([
+        ("640x480@60", 640, 480, 30, "none"), ("1280x720@60", 640, 480, 30, "none"),
+        ("1920x1080@60", 640, 480, 30, "none"), ("2560x1440@60", 640, 480, 30, "none"),
+        ("3840x2160@60", 640, 480, 30, "none"),
+    ])
+    locked_high = make_cam([
+        ("640x480@60", 640, 480, 30, "crop-and-scale"), ("1280x720@60", 1280, 720, 30, "none"),
+        ("1920x1080@60", 1280, 720, 30, "none"), ("2560x1440@60", 1280, 720, 30, "none"),
+        ("3840x2160@60", 1280, 720, 30, "none"),
+    ])
+    assert camera_ladder_contested(normal[0], "windows", normal[1]) is None
+    assert camera_ladder_contested(PIXEL_MODES, "android", PIXEL_DEFAULT) is None
+    assert "1280x720@60" in (camera_ladder_contested(locked_low[0], "windows", locked_low[1]) or "")
+    assert "640x480@60" in (camera_ladder_contested(locked_high[0], "windows", locked_high[1]) or "")
+
+    feats = ["user_agent", "client_hints", "camera_formats"]
+    build = {"id": "b1", "version": "159.0.8154.112", "major": 159, "features": feats}
+    host = HostInfo("linux", build, True, {"Arial"}, None)
+    for (modes, default), expect_plan in ((normal, "APPLY"), (locked_low, "UNSUPPORTED"), (locked_high, "UNSUPPORTED")):
+        doc = json.loads((FIXTURES / "windows_chrome_nvidia.json").read_text())
+        doc["observations"] = [o for o in doc["observations"] if o["name"] not in ("camera_modes", "camera_default")]
+        doc["observations"] += [
+            {"category": "capabilities", "name": n, "status": "available", "method": "measurement", "source": "",
+             "value": v, "note": ""}
+            for n, v in (("camera_modes", modes), ("camera_default", default))
+        ]
+        r = resolve(LabProfileCreate(name="p", source_snapshot_id="s1"),
+                    {"s1": DeviceSnapshotDoc.model_validate(doc)}, host)
+        by_param = {row.parameter: row for row in r.rows}
+        assert by_param["capabilities.camera_modes"].plan == "APPLY"
+        assert by_param["capabilities.camera_default"].plan == "APPLY"
+        assert by_param["capabilities.camera_answers"].plan == expect_plan
+        if expect_plan == "UNSUPPORTED":
+            assert "in-use format" in by_param["capabilities.camera_answers"].reason

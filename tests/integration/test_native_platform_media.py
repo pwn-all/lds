@@ -355,3 +355,29 @@ async def test_a_mac_plays_hevc_with_this_builds_ffmpeg_and_linux_keeps_its_own(
                 await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})
     finally:
         server.shutdown()
+
+
+AUDIO_3GPP_PROBE = """(() => {
+  const a = new Audio(), v = document.createElement('video'), t = 'audio/3gpp'
+  return {
+    audio: a.canPlayType(t), video: v.canPlayType(t),
+    aac: a.canPlayType('audio/3gpp; codecs="mp4a.40.2"'),
+    mse: MediaSource.isTypeSupported(t), recorder: MediaRecorder.isTypeSupported(t),
+  }
+})()"""
+
+
+@pytest.mark.skipif("media_containers" not in MANIFEST.get("features", []), reason="no LDS Chromium build with 0134")
+async def test_audio_3gpp_is_answered_only_with_media_containers(api, container):
+    """Patch 0134: --lds-media-containers=audio/3gpp makes <audio>/<video>.canPlayType('audio/3gpp') answer 'maybe'
+    while MediaSource and MediaRecorder stay false; without it Chromium keeps ''."""
+    for env, want in (
+        ({**identity("windows"), "media_containers": ["audio/3gpp"]}, ("maybe", "maybe", "probably")),
+        (identity("windows"), ("", "", "")),
+    ):
+        p, sock = await start(api, container, env)
+        try:
+            seen = await run(sock, AUDIO_3GPP_PROBE)
+            assert seen == {"audio": want[0], "video": want[1], "aac": want[2], "mse": False, "recorder": False}, seen
+        finally:
+            await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})

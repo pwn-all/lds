@@ -131,9 +131,11 @@ class DiagnosticsExtension:
         """A press in the capture page's corner, as the person's tap on the device (its browser.tap): a
         phone profile's browser makes the mouse a finger (patch 0042), a desktop's stays a mouse. Waits until
         /lab.html is complete (module script and pointerdown listener registered), brings the tab to the front,
-        and retries pressing until the page reports sticky user activation (navigator.userActivation.hasBeenActive),
-        so a press dropped before first paint or under load never leaves audio.output_latency or browser.tap
-        unobserved."""
+        and retries pressing until the page saw its pointerdown and reports sticky user activation
+        (navigator.userActivation.hasBeenActive), so a press dropped before first paint or under load never leaves
+        audio.output_latency or browser.tap unobserved. Activation alone is not enough: a phone's first touch the
+        browser dropped before the page's first frame leaves the next press a move, whose end activates the page
+        with no pointerdown (browser.tap records the first pointerdown)."""
         found = None
         for _ in range(150):  # 15 s at most for the page's document
             await asyncio.sleep(0.1)
@@ -154,8 +156,9 @@ class DiagnosticsExtension:
         await asyncio.sleep(0.2)  # let the first paint commit before dispatching input
         with contextlib.suppress(CdpError, CdpClosed, TimeoutError):
             await self.host.cdp.send("Page.bringToFront", {}, found[1])
+        world = await self._press_world(found[1])
         active = "Boolean(navigator.userActivation && navigator.userActivation.hasBeenActive)"
-        for _ in range(60):  # retry until sticky activation lands (cancelled once /result arrives)
+        for _ in range(60):  # retry until the press lands (cancelled once /result arrives)
             found = self.host.supervisor.page_session(target)
             if found is None:
                 return
@@ -164,11 +167,34 @@ class DiagnosticsExtension:
                     params = {"type": kind, "x": 2, "y": 2, "button": "left", "clickCount": 1}
                     await self.host.cdp.send("Input.dispatchMouseEvent", params, found[1])
             await asyncio.sleep(0.25)
-            with contextlib.suppress(CdpError, CdpClosed, TimeoutError):
-                params = {"expression": active, "returnByValue": True}
+            params = {"expression": active, "returnByValue": True}
+            if world is not None:
+                params |= {"expression": f"pressed && {active}", "contextId": world}
+            try:
                 got = await self.host.cdp.send("Runtime.evaluate", params, found[1])
-                if (got or {}).get("result", {}).get("value") is True:
-                    return
+            except (CdpError, CdpClosed, TimeoutError):
+                world = None  # the page's document was replaced: its activation, as before
+                continue
+            if (got or {}).get("result", {}).get("value") is True:
+                return
+
+    async def _press_world(self, session: str) -> int | None:
+        """An isolated world on the capture page's frame that notes the page's pointerdown, once the page has drawn
+        two frames (a touch before its first frame is dropped): the page's scripts do not see it, nor a global of it
+        (the page lists its window's own keys). None where CDP makes none (the press then waits for activation)."""
+        arm = (
+            "var pressed = false; addEventListener('pointerdown', () => { pressed = true }, true);"
+            " Promise.race([new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))),"
+            " new Promise((r) => setTimeout(r, 2000))]).then(() => 1)"
+        )
+        with contextlib.suppress(CdpError, CdpClosed, TimeoutError, KeyError, TypeError, ValueError):
+            tree = await self.host.cdp.send("Page.getFrameTree", {}, session)
+            params = {"frameId": tree["frameTree"]["frame"]["id"], "worldName": "lds-press"}
+            world = int((await self.host.cdp.send("Page.createIsolatedWorld", params, session))["executionContextId"])
+            params = {"expression": arm, "contextId": world, "awaitPromise": True, "returnByValue": True}
+            await self.host.cdp.send("Runtime.evaluate", params, session)
+            return world
+        return None
 
     async def run(self, params: dict[str, Any]) -> dict[str, Any]:
         query = {"stun": str(params["stun"])} if params.get("stun") else {}

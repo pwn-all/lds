@@ -284,8 +284,10 @@ async def test_profiles_with_the_hosts_identity_show_the_linux_desktop_fonts_whe
     font set that keeps its identity its own families plus the Linux desktop ones the font library has, through the
     profile's fontconfig; nothing is stored in the profile. Another identity, an own set, a host that has the set, a
     library without them and a host family name no set can hold keep the host's fonts as they are."""
+    import shutil
     import subprocess
     import sys
+    import xml.etree.ElementTree as ET
 
     from lds.services import font_presets
     from tests.unit.test_profile_noise_config import _fake_build
@@ -331,11 +333,22 @@ async def test_profiles_with_the_hosts_identity_show_the_linux_desktop_fonts_whe
         win = await fontconfig({"name": "win", "template_id": "desktop-windows"})
     hidden = '</string></test><edit name="family" mode="assign" binding="same"><string>LDS Hidden Family</string>'
     assert win
-    conf = tmp_path / "windows.conf"
-    conf.write_text(win)
-    resolved = subprocess.check_output(["fc-pattern", "-c", "-f", "%{family[0]}", "Arial"],
-                                       env={"FONTCONFIG_FILE": str(conf)}, text=True)
-    assert resolved == "Liberation Sans"
+    rules = ET.fromstring(win).findall("match[@target='pattern']")
+    aliases = {
+        m.findtext("test/string"): m.findtext("edit/string")
+        for m in rules
+        if m.find("edit[@mode='prepend']") is not None
+    }
+    assert aliases.get("Arial") == "Liberation Sans", win
+    if shutil.which("fc-pattern"):
+        conf = tmp_path / "windows.conf"
+        conf.write_text(win)
+        resolved = subprocess.check_output(
+            ["fc-pattern", "-c", "-f", "%{family[0]}", "Arial"],
+            env={"FONTCONFIG_FILE": str(conf)},
+            text=True,
+        )
+        assert resolved == "Liberation Sans"
     assert f"<string>Liberation Sans{hidden}" in win, win
     assert all(
         f'<patelt name="family"><string>{f}</string></patelt>' not in win or f"<string>{f}{hidden}" in win

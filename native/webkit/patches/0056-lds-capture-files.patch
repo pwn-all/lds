@@ -12,7 +12,16 @@ Subject: [PATCH] LDS: capture files
  #include <algorithm>
  #include <wtf/text/MakeString.h>
  #include <wtf/text/StringView.h>
-@@ -147,8 +149,66 @@
+@@ -132,7 +134,7 @@
+     uint32_t index = 0;
+     for (auto item : value.split(';')) {
+         Vector<StringView> parts;
+-        for (auto part : item.split(':'))
++        for (auto part : item.splitAllowingEmptyEntries(':'))
+             parts.append(part);
+         if (parts.size() < 2 || parts[1].isEmpty())
+             continue;
+@@ -147,10 +149,70 @@
      return result;
  }
  
@@ -20,7 +29,7 @@ Subject: [PATCH] LDS: capture files
 +// "microphone", "label": the device's own (UTF-8), "facing": "user" or "environment", "file": an absolute MJPEG
 +// path}], the same mock devices as LDS_CAPTURE_DEVICES with any label; a camera with a file plays it in a loop
 +// (MockRealtimeVideoSource) instead of the test pattern: a photo (one frame) or a video. Read in every process (the
-+// environment), so the camera's file needs no IPC. Malformed: null, and LDS_CAPTURE_DEVICES applies.
++// environment), so the camera's file needs no IPC. Malformed: use LDS_CAPTURE_DEVICES or no devices.
 +struct LDSCaptureList {
 +    Vector<MockMediaDevice> devices;
 +    HashMap<String, String> files; // persistent ID -> MJPEG file
@@ -74,11 +83,17 @@ Subject: [PATCH] LDS: capture files
 +
  static inline Vector<MockMediaDevice> defaultDevices()
  {
+-    if (const char* value = getenv("LDS_CAPTURE_DEVICES"); value && *value)
+-        return ldsCaptureDevices(StringView::fromLatin1(value));
 +    if (auto& list = ldsCaptureList())
 +        return list->devices;
-     if (const char* value = getenv("LDS_CAPTURE_DEVICES"); value && *value)
-         return ldsCaptureDevices(StringView::fromLatin1(value));
++    if (const char* value = getenv("LDS_CAPTURE_DEVICES"))
++        return ldsCaptureDevices(String::fromUTF8(value));
++    if (getenv("LDS_CAPTURE_LIST"))
++        return { };
      return stockDefaultDevices();
+ }
+ 
 --- a/Source/WebCore/platform/mock/MockRealtimeMediaSourceCenter.h
 +++ b/Source/WebCore/platform/mock/MockRealtimeMediaSourceCenter.h
 @@ -62,6 +62,8 @@

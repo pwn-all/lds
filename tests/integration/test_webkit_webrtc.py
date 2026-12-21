@@ -374,6 +374,8 @@ async def test_turn_over_tcp_and_tls_goes_through_the_profiles_network(
     assert isinstance(route, tls.Route), route
     target_port = tls_port if transport == "tls" else port
     url = f"turns:{host}:{tls_port}" if transport == "tls" else f"turn:{host}:{port}?transport=tcp"
+    if transport == "tcp" and kind == "http" and sys.platform != "darwin":
+        url = url.replace("?transport=", "?TRANSPORT=")
     found: dict[int, set[str]] = {}
     off: set[str] = set()
     targets = {(ip, target_port) for ip in relay_ips}
@@ -505,3 +507,72 @@ async def test_a_pages_stun_shows_the_exit_where_the_proxy_does_not_carry_it(api
         assert srflx == {expected} and expected == stun_host, (lines, expected)  # what the server saw: the proxy
         assert lab.stats.stun_from and {port for _h, port in lab.stats.stun_from} <= set(lab.stats.udp_relay_ports)
         assert stats["stun_tier2"] >= 1 and "tier 2" in reason, (stats, reason)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="GTK relay environment")
+async def test_empty_relay_does_not_offer_interface_candidates(monkeypatch):
+    webkit_or_fail()
+    launch = webkit._launch
+
+    def empty_relay(*args, **kwargs):
+        session = launch(*args, **kwargs)
+        session.procenv["LDS_WEBRTC_UDP_RELAY"] = ""
+        return session
+
+    monkeypatch.setattr(webkit, "_launch", empty_relay)
+    script = """
+      const pc = new RTCPeerConnection(), lines = [];
+      pc.onicecandidate = e => { if (e.candidate?.candidate) lines.push(e.candidate.candidate); };
+      pc.createDataChannel('test');
+      await pc.setLocalDescription(await pc.createOffer());
+      await new Promise(done => setTimeout(done, 3000));
+      pc.close();
+      return JSON.stringify(lines);
+    """
+    out = await asyncio.to_thread(webkit.run, {}, "about:blank", action="call_async", script=script,
+                                  build_features=("webrtc",), webrtc_relay=1)
+    assert json.loads(out["result"]) == []
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="GTK Rice relay")
+async def test_ipv6_ice_uses_the_loopback_relay():
+    """Record the relay protocol only. No request is forwarded to a STUN or TURN server."""
+    webkit_or_fail()
+    host = "2001:db8::2"
+    packed = ipaddress.ip_address(host).packed
+    requests = []
+
+    class Relay(asyncio.DatagramProtocol):
+        def connection_made(self, transport):
+            self.transport = transport
+
+        def datagram_received(self, data, addr):
+            requests.append(data)
+            if data.startswith(b"\x00\x00\xfc"):
+                self.transport.sendto(b"\x00\x00\xfc\x01\x00\x00", addr)
+
+    relay, _ = await asyncio.get_running_loop().create_datagram_endpoint(Relay, local_addr=("127.0.0.1", 0))
+    script = """
+      const pc = new RTCPeerConnection({iceServers: [
+        {urls: 'stun:[2001:db8::2]:3478'},
+        {urls: 'turns:[2001:db8::2]:5349', username: 'u', credential: 'p'}]});
+      const hosts = [];
+      pc.onicecandidate = e => {
+        const line = e.candidate?.candidate;
+        if (line?.includes(' typ host')) hosts.push(line.split(' ')[4]);
+      };
+      pc.createDataChannel('test');
+      await pc.setLocalDescription(await pc.createOffer());
+      await new Promise(done => setTimeout(done, 3000));
+      pc.close();
+      return JSON.stringify(hosts);
+    """
+    try:
+        out = await asyncio.to_thread(webkit.run, {}, "about:blank", action="call_async", script=script,
+                                      build_features=("webrtc",), webrtc_relay=relay.get_extra_info("sockname")[1])
+    finally:
+        relay.close()
+    hosts = json.loads(out["result"])
+    assert len(hosts) == 1 and hosts[0].endswith(".local")
+    assert any(d.startswith(b"\x00\x00\x00\x04" + packed + (3478).to_bytes(2, "big")) for d in requests)
+    assert b"\x00\x00\xfc\x04" + packed + (5349).to_bytes(2, "big") + bytes([len(host)]) + host.encode() in requests

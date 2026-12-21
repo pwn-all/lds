@@ -781,3 +781,60 @@ def test_librice_requires_usable_declarations_before_accepting_the_cache(tmp_pat
     assert stamp.exists() == (invalid is None)
     if invalid:
         assert "librice header check failed" in result.stderr
+
+
+def test_relay_environment_and_lookup_socket_contract():
+    """Only an absent variable allows direct ICE. DNS replies must come from the relay socket."""
+    network = "\n".join(ADDED["0009-lds-webrtc-network.patch"])
+    cocoa = (NATIVE / "mac/patches/0017-lds-webrtc-relay-cocoa.patch").read_text()
+    for source in (network, cocoa):
+        parser = source.split('getenv("LDS_WEBRTC_UDP_RELAY");', 1)[1]
+        assert parser.splitlines()[1].lstrip("+ ") == "if (!value)"
+        assert "value_or(0)" in parser.split("}();", 1)[0]
+    assert "return value != nullptr;" in network
+    lookup = network.split("ldsRelayLookup(", 1)[1].split("ldsAddRelaySocket(", 1)[0]
+    assert "if (!relay ||" in lookup
+    assert lookup.index("g_socket_connect(") < lookup.index("g_socket_send(") < lookup.index("g_socket_receive(")
+
+
+def test_ice_addresses_keep_socket_and_tls_names_separate():
+    """The socket needs IPv6 brackets, the TLS verifier needs the bare literal and each endpoint keeps its name."""
+    stun = "\n".join(ADDED["0009-lds-webrtc-network.patch"])
+    assert "host.contains(':') && !host.startsWith('[')" in stun
+    assert """makeString('[', host, "]:"_s, port)""" in stun
+    tls = "\n".join(ADDED["0083-lds-webrtc-turn-tls.patch"])
+    assert "bracketed ? host.substring(1, host.length() - 2) : host" in tls
+    assert "ldsTlsNames.add(" in tls and "ldsTlsNames.set(" not in tls
+    assert "if (!entry.isNewEntry && entry.iterator->value != name)\n            return;" in tls
+    assert "ldsTlsNames.get(to).isolatedCopy()" in tls
+    query = "\n".join(ADDED["0065-lds-turn-url-query.patch"])
+    assert query.count('equalIgnoringASCIICase(key, "transport"_s)') == 3
+    assert "String transport;" in query
+
+
+def test_capture_fallback_uses_the_runners_utf8_labels():
+    env = webkit.device_env({"capture_devices": [("camera", "Kamera přední", "user")]})
+    assert env["LDS_CAPTURE_DEVICES"] == "camera:Kamera přední:user"
+    code = "\n".join(ADDED["0056-lds-capture-files.patch"])
+    assert 'if (const char* value = getenv("LDS_CAPTURE_DEVICES"))' in code
+    assert 'if (getenv("LDS_CAPTURE_LIST"))\n        return { };' in code
+    assert "return ldsCaptureDevices(String::fromUTF8(value));" in code
+    assert "item.splitAllowingEmptyEntries(':')" in code
+
+
+def test_safe_area_keeps_empty_fields_for_validation():
+    device = {"safe_area": {"auto": [0, 0, 0, 0], "cover": [10, 0, 12, 0]}}
+    assert webkit.device_env(device)["LDS_SAFE_AREA_INSETS"] == "auto:0,0,0,0;cover:10,0,12,0"
+    code = "\n".join(ADDED["0015-lds-mobile-viewport.patch"])
+    assert "group.substring(colon + 1).splitAllowingEmptyEntries(',')" in code
+    assert "StringView::fromLatin1(value).splitAllowingEmptyEntries(';')" in code
+
+
+def test_rice_bases_match_both_address_families():
+    code = "\n".join(ADDED["0082-lds-webrtc-tcp.patch"])
+    assert "if (riceAddresses.isEmpty())\n        return FALSE;" in code
+    assert "gatheredAddresses.add({ ldsWithHost(ldsPlaceholderHost6, address), RTCIceProtocol::Udp }" in code
+    assert "for (auto host : { ldsPlaceholderHost, ldsPlaceholderHost6 })" in code
+    assert "rice_address_get_family(address.get()) != rice_address_get_family(server.get())" in code
+    for peer in ("from", "data->to"):
+        assert f"ldsWithHost({peer}.startsWith('[') ? ldsPlaceholderHost6 : ldsPlaceholderHost," in code

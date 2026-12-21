@@ -475,13 +475,15 @@ def test_a_macs_mediasource_containers_append_and_play(tmp_path):
     (tmp_path / "index.html").write_text("<!doctype html><title>mse</title>")
     server = ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(SimpleHTTPRequestHandler, directory=tmp_path))
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    script = "const C = " + json.dumps([c[:2] for c in MSE_FILES]) + """, out = [];
+    cases = [c[:2] for c in MSE_FILES] + [("Video/QuickTime", "v.mov"), ("Audio/AAC", "a.aac")]
+    script = "const C = " + json.dumps(cases) + """, out = [];
       for (const [type, file] of C) {
         const r = {type, supported: MediaSource.isTypeSupported(type)}, v = document.createElement('video'), ms = new MediaSource();
         v.muted = true; document.body.append(v); v.src = URL.createObjectURL(ms);
         await new Promise((res) => ms.addEventListener('sourceopen', res, {once: true}));
         try {
           const sb = ms.addSourceBuffer(type), data = await (await fetch(file)).arrayBuffer();
+          r.mode = sb.mode;
           r.append = await new Promise((res) => { sb.onupdateend = () => res('updateend'); sb.onerror = () => res('error'); sb.appendBuffer(data); });
           r.end = sb.buffered.length ? sb.buffered.end(0) : 0; r.tracks = v.audioTracks.length + v.videoTracks.length;
           ms.endOfStream(); await v.play(); await new Promise((res) => setTimeout(res, 800)); r.played = v.currentTime > 0.3;
@@ -498,8 +500,11 @@ def test_a_macs_mediasource_containers_append_and_play(tmp_path):
     finally:
         server.shutdown()
         server.server_close()
+    assert [r["type"] for r in got] == [mime for mime, _ in cases]
     for r in got:
         assert r["supported"] and r.get("append") == "updateend" and r["end"] > 1.5 and r["tracks"] and r["played"], r
+        if r["type"].lower() == "audio/aac":
+            assert r["mode"] == "sequence"
     assert stock is False
 
 

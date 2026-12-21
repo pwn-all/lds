@@ -784,3 +784,50 @@ def test_a_webkit_verify_applies_safaris_platform_surfaces():
               "css.system_colors", "fonts.system_font_sizes", "css.form_controls", "capabilities.video_codecs",
               "capabilities.audio_codecs"):  # fmt: skip
         assert rows[p]["result"] == "APPLIED", rows[p]
+
+
+@needs_webkit
+def test_storage_quota_boundaries(url):
+    needs("storage_languages")
+    # Make the first request before estimate() caches usage. A one-byte quota cannot fit a database.
+    script = """
+      const result = await new Promise(resolve => {
+        const request = indexedDB.open('test');
+        request.onerror = () => resolve(request.error.name);
+        request.onsuccess = () => resolve('opened');
+      });
+      return JSON.stringify(result);
+    """
+    assert page(url, script, device={"storage_api": True, "storage_quota": 1}) == "QuotaExceededError"
+    maximum = (1 << 64) - 1
+    out = page(url, LANGUAGE, device={"storage_api": True, "storage_quota": maximum})
+    assert float(out["quota"]) == float(maximum)
+
+
+@needs_webkit
+def test_invalid_capture_list_offers_no_stock_devices(url):
+    needs("capture_files")
+    needs("camera_modes")
+    for width in (640.5, (1 << 32) + 640, -1):
+        device = {"capture_devices": [("camera", "Front", "user")], "camera_modes": [{"modes": [[width, 480, 30]]}]}
+        assert page(url, DEVICES, device=device)["before"] == []
+
+
+@needs_webkit
+def test_microphones_in_one_group_share_the_output_group_and_keep_distinct_ids(url):
+    needs("capture_groups")
+    devices = [("microphone", "Left", ""), ("microphone", "Right", ""), ("speaker", "Stereo", "")]
+    device = {"capture_devices": devices, "capture_groups": {label: 0 for _, label, _ in devices}}
+    script = """
+      const open = id => navigator.mediaDevices.getUserMedia({audio: id ? {deviceId: {exact: id}} : true});
+      (await open()).getTracks().forEach(t => t.stop());
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const byName = name => devices.find(d => d.label === name);
+      const [left, right, speaker] = ['Left', 'Right', 'Stereo'].map(byName);
+      const track = (await open(right.deviceId)).getAudioTracks()[0];
+      const group = track.getSettings().groupId;
+      track.stop();
+      return JSON.stringify([left.deviceId !== right.deviceId, !!group,
+                              [left, right, speaker].every(d => d.groupId === group)]);
+    """
+    assert page(url, script, device=device, permissions={"microphone": "granted"}) == [True, True, True]

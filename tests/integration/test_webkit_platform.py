@@ -7,6 +7,7 @@ markers in the library, or lds-webkit.json's features for Apple's ICU): they are
 new patch and run on any LDS prefix."""
 
 import json
+import math
 import re
 import shutil
 import subprocess
@@ -238,20 +239,59 @@ def test_form_controls_have_safaris_style_sheet(url):
     assert stock != out and stock[3] != 16, stock
 
 
+@needs_webkit
+def test_month_and_week_fall_back_to_text_on_mac(url):
+    script = """
+      const fields = ['text', 'month', 'week'].map(type => {
+        const e = document.createElement('input'); e.type = type; document.body.append(e);
+        const {width, height} = e.getBoundingClientRect();
+        return [e.type, width, height];
+      });
+      return JSON.stringify(fields);
+    """
+    text, month, week = page(url, script, device={"render_theme": "mac"})
+    assert text[0] == "text" and month == week == text
+    _, month, week = page(url, script, device={"render_theme": "ios"})
+    assert (month[0], week[0]) == ("month", "week")
+
+
 # The probe's default controls (engines.PROBE's `form`), and a text field whose page sets its padding.
 METRICS = """
   const field = document.createElement('input'), box = document.createElement('input');
   const range = document.createElement('input'), select = document.createElement('select');
   const button = document.createElement('button'), bar = document.createElement('progress');
-  const own = document.createElement('input'); own.style.padding = '3px';
+  const own = document.createElement('input'); own.style.cssText = 'padding:3px;border-radius:7px';
+  const fields = ['number', 'search', 'textarea'].map(type => {
+    const e = document.createElement(type === 'textarea' ? type : 'input');
+    if (type !== 'textarea') e.type = type;
+    document.body.append(e);
+    return e;
+  });
+  const dates = ['date', 'time', 'datetime-local', 'month', 'week'].map(type => {
+    const e = document.createElement('input'); e.type = type; document.body.append(e);
+    const st = getComputedStyle(e);
+    const values = [st.color, st.borderTopLeftRadius, st.paddingTop, st.paddingLeft, st.height, st.width, st.minWidth];
+    e.style.fontSize = '22px';
+    return [...values, st.minWidth, st.minHeight];
+  });
+  button.textContent = 'Button'; select.add(new Option('Option'));
+  const styled = document.createElement('button'); styled.style.color = 'purple'; document.body.append(styled);
   box.type = 'checkbox'; range.type = 'range'; document.body.append(field, box, range, select, button, bar, own);
   const fcs = getComputedStyle(field), tall = (e) => Math.round(e.getBoundingClientRect().height);
+  const file = document.createElement('input'); file.type = 'file'; document.body.append(file);
+  const ctx = document.createElement('canvas').getContext('2d');
+  ctx.font = fcs.fontSize + ' ' + fcs.fontFamily;
+  const zero = ctx.measureText('0').width;
   return JSON.stringify({input_font_size: fcs.fontSize, input_border_top: fcs.borderTopWidth,
     input_padding_left: fcs.paddingLeft, input_padding_top: fcs.paddingTop,
     checkbox_width: Math.round(box.getBoundingClientRect().width), range_height: tall(range),
     progress_height: tall(bar), select_padding_left: getComputedStyle(select).paddingLeft, select_height: tall(select),
     button_padding_left: getComputedStyle(button).paddingLeft, button_height: tall(button),
-    own_padding: getComputedStyle(own).paddingLeft});
+    zero, text_width: parseFloat(fcs.width), file_width: file.getBoundingClientRect().width,
+    dates, widths: [field, fields[0], fields[1]].map(e => e.getBoundingClientRect().width),
+    radii: [field, ...fields, own, button].map(e => getComputedStyle(e).borderTopLeftRadius),
+    colors: [button, select, styled].map(e => getComputedStyle(e).color),
+    select_border: getComputedStyle(select).borderTopColor, own_padding: getComputedStyle(own).paddingLeft});
 """
 
 
@@ -266,6 +306,21 @@ def test_form_controls_have_safaris_metrics(url):
         out = page(url, METRICS, device={"apple_css": plat, "render_theme": plat})
         assert {k: out[k] for k in engines.APPLE_FORM[plat]} == engines.APPLE_FORM[plat], (plat, out)
         assert out["own_padding"] == "3px", out
+        assert len(set(out["widths"])) == 1, out
+        # The system font uses '0' for each character and adds room for the caret in a single-line input.
+        assert out["text_width"] == pytest.approx(20 * out["zero"] + 2, abs=1 / 64), out
+        assert out["file_width"] == math.ceil((38 if plat == "ios" else 34) * out["zero"]), out
+        for color, radius, top, left, height, width, minimum, larger, taller in out["dates"]:
+            assert (color, radius, left) == ("rgb(0, 0, 0)", "0px", "5px"), out
+            assert top == ("0px" if plat == "ios" else "2px"), out
+            if plat == "ios":
+                assert (height, taller) == ("20px", "40px"), out
+                assert width == minimum and int(larger.removesuffix("px")) > int(width.removesuffix("px")) > 0, out
+        label = "rgb(0, 0, 0)" if plat == "ios" else "rgba(0, 0, 0, 0.847)"
+        assert out["colors"] == [label, label, "rgb(128, 0, 128)"], out
+        assert out["select_border"] == ("rgb(255, 255, 255)" if plat == "ios" else label), out
+        radius = "10px" if plat == "ios" else "0px"
+        assert out["radii"] == ["0px"] * 4 + ["7px", radius], out
     stock = page(url, METRICS)
     if webkit.MAC:  # the Cocoa port: Safari on macOS's own controls without the parameter
         assert {k: stock[k] for k in engines.APPLE_FORM["mac"]} == engines.APPLE_FORM["mac"], stock

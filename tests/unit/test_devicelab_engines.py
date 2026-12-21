@@ -1284,7 +1284,7 @@ def test_an_iphone_capture_gives_the_webkit_session_its_screen_window_and_event_
     assert webkit.device_switches(device) == (
         {"device_orientation", "orientation_events", "encrypted_media"},
         {webkit.ORIENTATION_PERMISSION: True, webkit.SCREEN_ORIENTATION: True, **IPHONE_PREFS, **STORAGE,
-         **NO_WEBTRANSPORT},
+         "InputTypeMonth": True, "InputTypeWeek": True, "DateTimeInputsEditableComponents": False, **NO_WEBTRANSPORT},
     )
     rows = {x.parameter: x for x in plan(iphone_doc()).rows}
     for k in engines.DEVICE_APIS:  # not captured: iOS Safari's, from WebKit's build conditions
@@ -1324,7 +1324,8 @@ def test_a_mac_capture_removes_the_touch_api_and_keeps_the_desktop_shape():
                  webkit.MANAGED_MEDIA_SOURCE: True}  # fmt: skip
     assert webkit.device_switches(device) == (
         {"device_orientation", "encrypted_media"},
-        {webkit.SCREEN_ORIENTATION: True, **mac_prefs, **STORAGE, **NO_WEBTRANSPORT},
+        {"InputTypeMonth": False, "InputTypeWeek": False, webkit.SCREEN_ORIENTATION: True,
+         **mac_prefs, **STORAGE, **NO_WEBTRANSPORT},
     )
 
 

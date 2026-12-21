@@ -44,7 +44,7 @@ from pydantic import ValidationError
 from lds.core.errors import LdsError
 from lds.devicelab import noise, tls
 from lds.devicelab.calibrate import control_medians
-from lds.devicelab.report import THROTTLE, compared_row, settle, throttle_row
+from lds.devicelab.report import TEXT_CONTROLS, THROTTLE, compared_row, settle, throttle_row
 from lds.devicelab.report import observed as report_observed
 from lds.devicelab.resolve import (
     APPLE_SYSTEM_ALIASES,
@@ -2209,7 +2209,26 @@ def _engine_output(
         return ReportRow(**base, observed=seen, mechanism=how, accuracy=acc, result=result, reason=why)
     if planned.reason == COMPARED_REASON and isinstance(captured, DeviceSnapshotDoc):
         e = env or {}
-        row = compared_row(planned, seen, e.get("timezone"), bool(e.get("follow_exit", True)), e.get("languages"))
+        missing = set[str]()
+        if planned.parameter == "render.form_controls" and not webkit.MAC:
+            from lds.devicelab.fonts import env_platform
+
+            fonts = e.get("fonts") or {}
+            aliases = fonts.get("aliases") or {}
+            families = [f for f in fonts.get("families") or [] if f not in aliases]
+            if (
+                env_platform(e) == "macos"
+                and webkit.apple_system_family([*families, *aliases.values()]) == "sans-serif"
+            ):
+                missing = TEXT_CONTROLS
+        row = compared_row(
+            planned,
+            seen,
+            e.get("timezone"),
+            bool(e.get("follow_exit", True)),
+            e.get("languages"),
+            missing_fonts=missing,
+        )
     elif planned.reason == COMPARED_REASON:  # no document: nothing compared
         why = f"not compared: the capture page did not run on WebKit ({captured})"
         row = ReportRow(**planned.model_dump(exclude={"plan", "reason"}), result="INFO", reason=why)

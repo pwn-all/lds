@@ -610,3 +610,60 @@ def test_desktop_font_report_keeps_spacing_for_unrequested_device_families():
             o["value"] = ["Arial", "Yu Gothic"]
     same_spelling = DeviceSnapshotDoc.model_validate(d)
     assert build_report([r], same_spelling, env, VERSION, [["Arial"]], None)["rows"][0]["result"] == "APPLIED"
+
+
+def form_doc(controls, major=157):
+    doc = upgrade(host_doc(), "1.18.0", {("render", "form_controls"): controls})
+    next(o for o in doc["observations"] if o["name"] == "user_agent")["value"] = f"Android Chrome/{major}.0.0.0"
+    return DeviceSnapshotDoc.model_validate(doc)
+
+
+def test_form_control_styles_and_fixed_boxes_are_checked_even_without_the_system_font(monkeypatch):
+    from lds.devicelab import engines
+    from lds.runtime import webkit
+
+    monkeypatch.setattr(webkit, "MAC", False)
+    source = {"text": {"width": "83px"}, "month": {"line-height": "14px"}, "button": {"color": "purple"}}
+    planned = row("render.form_controls", None, "INFO", source=source, reason=COMPARED_REASON)
+
+    def compare(seen, family="Fallback"):
+        env = {"platform": "MacIntel", "fonts": {"families": [family]}}
+        return engines._engine_output(planned, form_doc(seen), env=env)
+
+    assert compare(source).result == "APPLIED"
+    sizes = {**source, "text": {"width": "92px"}, "month": {"line-height": "15px"}}
+    missing = compare(sizes)
+    assert missing.result == "UNSUPPORTED" and all(k in missing.reason for k in ("font", "text", "month"))
+    assert compare(sizes, "System Font").result == "MISMATCH"
+    wrong = compare({**sizes, "button": {"color": "orange"}})
+    assert wrong.result == "MISMATCH" and all(k in wrong.reason for k in ("button", "color", "purple", "orange"))
+    for control in ("radio", "range", "progress", "checkbox", "meter", "color"):
+        planned.source = {control: {"box": [9, 8]}}
+        wrong = compare({control: {"box": [7, 6]}})
+        assert wrong.result == "MISMATCH" and all(k in wrong.reason for k in (control, "box", "[9, 8]", "[7, 6]"))
+
+
+def test_form_controls_compare_chromium_majors_only_on_a_difference():
+    source = {"radio": {"width": "7px"}}
+    changed = {"radio": {"width": "8px"}}
+
+    def compare(major, observed):
+        prof = LabProfileCreate(name="p", source_snapshot_id="s1")
+        plan = resolve(prof, {"s1": form_doc(source, major)}, patched_host())
+        report = build_report(plan.rows, form_doc(observed), plan.env, VERSION, None, None)
+        return by_param(report)["render.form_controls"]
+
+    assert compare(157, changed)["result"] == "MISMATCH"
+    assert compare(148, source)["result"] == "APPLIED"
+    old = compare(148, changed)
+    assert old["result"] == "UNSUPPORTED" and all(v in old["reason"] for v in ("148", "157"))
+
+
+def test_chromium_control_uses_the_sessions_real_font_families():
+    source = {"search": {"height": "12px", "font-family": "Arial"}}
+    seen = form_doc({"search": {"height": "13px", "font-family": "Arial"}})
+    planned = row("render.form_controls", None, "INFO", source=source, reason=COMPARED_REASON)
+    env = BrowserEnvironmentConfig(platform="Win32")
+    for available, result in ((["Arimo"], "UNSUPPORTED"), (["Arial"], "MISMATCH")):
+        report = build_report([planned], seen, env, VERSION, [available], None)
+        assert report["rows"][0]["result"] == result

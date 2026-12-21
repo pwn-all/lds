@@ -96,7 +96,7 @@ LDS-Features: battery_status connection
        NetConnectionTypeToWebConnectionType(type), max_bandwidth_mbps);
 --- /dev/null
 +++ b/lds/battery_connection_unittest.cc
-@@ -0,0 +1,77 @@
+@@ -0,0 +1,82 @@
 +// Local Device Studio (see native/chromium in LDS), chain C: patch 0045's parsers and battery
 +// model (services/device/battery/lds_battery.h, content/renderer/lds_connection.h) and their rows
 +// in the startup check.
@@ -126,9 +126,14 @@ LDS-Features: battery_status connection
 +  // the next update comes when the reported percent changes: 61.5 % is a 0.05 h away from 62 %
 +  EXPECT_NEAR(*LdsBatteryNextChange(b, 0), 0.05, 1e-5);
 +  EXPECT_EQ(LdsBatteryAt(b, 0.06).level, 0.61);
-+  // it stops at the floor, and then nothing changes any more
++  // it stops at the floor, and then nothing changes any more; the time stays that level's
 +  EXPECT_EQ(LdsBatteryAt(b, 100).level, kLdsBatteryFloor);
++  EXPECT_EQ(LdsBatteryAt(b, 100).discharging_time, std::floor(kLdsBatteryFloor / 0.1 * 3600));
 +  EXPECT_FALSE(LdsBatteryNextChange(b, 100));
++  // a phone that started at 5 % shows a finite time, as a real one does
++  const LdsBattery low = *LdsParseBattery("0.05,0,0.08,1");
++  EXPECT_EQ(LdsBatteryAt(low, 0).level, 0.05);
++  EXPECT_EQ(LdsBatteryAt(low, 0).discharging_time, std::floor(0.05 / 0.08 * 3600));
 +  // without the battery's current (TIMES 0) the times stay Infinity, as Chrome on Android shows
 +  const LdsBattery android = *LdsParseBattery("0.3,0,0.08,0");
 +  EXPECT_EQ(LdsBatteryAt(android, 1).discharging_time, kInf);
@@ -265,7 +270,7 @@ LDS-Features: battery_status connection
  
 --- /dev/null
 +++ b/services/device/battery/lds_battery.h
-@@ -0,0 +1,98 @@
+@@ -0,0 +1,99 @@
 +// Local Device Studio (see native/chromium in LDS), patch 0045 (feature battery_status):
 +// --lds-battery=LEVEL,CHARGING,RATE,TIMES, the battery of a profile's device in place of this
 +// machine's (UPower is never asked). LEVEL in [0.01, 1] when the browser started; CHARGING 0 or 1;
@@ -273,7 +278,9 @@ LDS-Features: battery_status connection
 +// that stays; TIMES 1 when chargingTime/dischargingTime are estimated from the rate (a laptop,
 +// many phones), 0 when they stay Infinity until the battery is full (Chrome on Android without
 +// the battery's current). The level moves in whole percent steps, as the OS reports it: full
-+// while charging, it stays at 1 (chargingTime 0); discharging, it stops at kLdsBatteryFloor.
++// while charging, it stays at 1 (chargingTime 0); discharging, it stops at kLdsBatteryFloor (or
++// the start level below it), where dischargingTime keeps the estimate of that level: a phone at
++// 5 % still shows a finite time.
 +// Header-only: the startup check (content/app/lds_switches_c.inc) refuses what LdsParseBattery
 +// does not accept, and lds_unittests checks the model.
 +
@@ -340,9 +347,8 @@ LDS-Features: battery_status connection
 +  s.charging_time = full ? 0 : !b.charging || !b.times || b.rate == 0
 +                                   ? kInf
 +                                   : std::ceil((1 - exact) / b.rate * 3600);
-+  s.discharging_time = b.charging || !b.times || b.rate == 0 || exact <= kLdsBatteryFloor
-+                           ? kInf
-+                           : std::floor(exact / b.rate * 3600);
++  s.discharging_time =
++      b.charging || !b.times || b.rate == 0 ? kInf : std::floor(exact / b.rate * 3600);
 +  return s;
 +}
 +

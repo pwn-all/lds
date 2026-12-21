@@ -1,7 +1,7 @@
-"""LDS Chromium 158's own handshakes (the TLS/HTTP rows): the TLS ClientHello on TCP and the QUIC Initial, as a
-site's echo sees them (lds.diagnostics.tls_echo's JA4), recorded for the builds installed on Linux, Windows
-and macOS, all equal; the TCP one is real Chrome 157's and 158's on devices (MacBook Air, Samsung
-A37, Pixel 9a, the capture page's echo). A Brave or Samsung Internet identity leaves out Trust Anchor IDs (0xca34,
+"""LDS Chromium's own handshakes (the TLS/HTTP rows): the TLS ClientHello on TCP and the QUIC Initial, as a
+site's echo sees them (lds.diagnostics.tls_echo's JA4), recorded for the 158 builds installed on Linux, Windows
+and macOS, all equal, and the same from 159 on Linux; the TCP one is real Chrome 157's to 159's on devices (MacBook
+Air, Samsung A37, Pixel 9a, the capture page's echo), the QUIC one Chrome 159's on a Pixel 9a. A Brave or Samsung Internet identity leaves out Trust Anchor IDs (0xca34,
 emulation.NO_TRUST_ANCHOR_IDS): Brave 158's own JA4. Launched directly against a loopback listener that answers
 nothing, so a later build that changes them fails here before a site sees it.
 
@@ -23,9 +23,9 @@ from tests.integration.test_native_switches import FEATURES, NATIVE
 
 pytestmark = [pytest.mark.chromium, pytest.mark.skipif(not FEATURES, reason="no LDS Chromium build")]
 
-CHROME_158 = "t13d1517h2_8daaf6152771_cb7bf5808d99"  # Chrome 157 and 158 on real devices, and LDS 158 on 3 OSes
+CHROME = "t13d1517h2_8daaf6152771_cb7bf5808d99"  # Chrome 157 to 159 on real devices, LDS 158 on 3 OSes, 159
 BRAVE_158 = "t13d1516h2_8daaf6152771_806a8c22fdea"  # Brave 158 on a Mac (no 0xca34)
-QUIC_158 = "q13d0312h3_55b375c5d22e_178839b6cec1"  # LDS 158 on Linux, Windows and macOS (no device's QUIC captured)
+QUIC = "q13d0312h3_55b375c5d22e_178839b6cec1"  # Chrome 159 on a Pixel 9a, LDS 158 on 3 OSes, 159
 
 
 def hellos(*args: str) -> tuple[str, str]:
@@ -77,9 +77,9 @@ def hellos(*args: str) -> tuple[str, str]:
     return tls_echo.ja4(tls_echo.parse_client_hello(got["tls"])), fp.get("ja4", "")  # type: ignore[arg-type]
 
 
-def test_the_builds_tls_and_quic_hellos_are_chromes_158():
+def test_the_builds_tls_and_quic_hellos_are_chromes():
     tcp, quic = hellos()
-    assert (tcp, quic) == (CHROME_158, QUIC_158)
+    assert (tcp, quic) == (CHROME, QUIC)
 
 
 def test_a_brave_identity_sends_brave_158s_hello():

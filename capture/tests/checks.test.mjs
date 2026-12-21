@@ -110,3 +110,30 @@ test('device emulation on a desktop: an x86 Android platform warns, a desktop GP
   assert.equal(status(a, 'ua_platform'), 'warn')
   assert.equal(status(a, 'ua_gpu'), 'fail')
 })
+
+test('Firefox compares its short appVersion with the user agent platform', () => {
+  const check = (platform, app_version) => {
+    const ua = `Mozilla/5.0 (${platform}; rv:162.0) Gecko/20100101 Firefox/162.0`
+    return status(run([o('platform.user_agent', ua), o('browser.navigator_extras', { app_version })]), 'ua_strings')
+  }
+  for (const [platform, name] of [
+    ['X11; Linux x86_64', 'X11'], ['X11; Ubuntu; Linux x86_64', 'X11; Ubuntu'],
+    ['Windows NT 10.0; Win64; x64', 'Windows'], ['Macintosh; Intel Mac OS X 10.15', 'Macintosh'],
+    ['Android 15; Mobile', 'Android 15'],
+  ]) assert.equal(check(platform, `5.0 (${name})`), 'pass', platform)
+  assert.equal(check('X11; Ubuntu; Linux x86_64', '5.0 (X11)'), 'pass')  // Ubuntu's token in the user agent only
+  assert.equal(check('X11; Linux x86_64', '5.0 (Windows)'), 'fail')
+  assert.equal(check('Android 15; Mobile', '5.0 (Android 14)'), 'fail')
+  assert.equal(status(run(windows([o('browser.navigator_extras', { app_version: '5.0 (Windows)' })])), 'ua_strings'), 'fail')
+})
+
+test('unspecified Do Not Track agrees only with an absent header', () => {
+  const check = (do_not_track, header) => status(run([o('browser.navigator_extras', { do_not_track })], {
+    server: { headers: header ? [['DNT', header]] : [] },
+  }), 'headers')
+  assert.equal(check('unspecified'), 'pass')
+  assert.equal(check('unspecified', '1'), 'fail')
+  assert.equal(check('1'), 'fail')
+  assert.equal(check('1', '1'), 'pass')
+  assert.equal(check('0', '1'), 'fail')
+})

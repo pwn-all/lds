@@ -12,21 +12,25 @@ Incolumitas and the network fingerprints read and how they judge, with sources).
 |---|---|---|
 | How the page knows | no `<meta name="lds-capture-server">`: no request is made to find out | the server writes the meta into `index.html` |
 | Browser surfaces, runs, realms, verdict, exports | yes | yes |
-| Requests | none (the page's own files only); WebRTC public address through a public STUN server only when the visitor ticks it, with a (!) saying that server sees the IP | the page's server only: `/api/net`, the echo, its own STUN; `/api/submit` only on "Send to server" with a token |
+| Requests | none (the page's own files only); WebRTC public address through a public STUN server only when the visitor ticks it, with a (!) saying that server sees the IP | the page's server only: `/api/net`, the echo, its own STUN; `/api/submit` on "Send to server" with a token or `/api/autosave` when the operator enables `--autosave` |
 | TLS (JA3, JA4, every field in order), HTTP/2 (Akamai), header order, TCP SYN (p0f signature), QUIC Initial | "needs your own server" | the echo (`tls_echo.py`, its own TLS termination on its port) |
 | p0f (OS, link/MTU, distance, uptime) | — | p0f's API socket, when p0f runs |
 | WebRTC public address | opt-in public STUN | own STUN responder (RFC 8489 Binding) |
 
 ### Collection
 
-The collectors are LDS Device Lab's (`src/core`, collector 1.14.0; LDS's frontend and its capture page build from
-this directory): platform and UA-CH, CPU and math, GPU (WebGL, WebGL2, WebGPU per power preference), display and
-media queries, audio (offline renders, noise, latency), fonts (probe or Local Font Access) and text metrics, browser
+lds-capture 1.1.0 uses collector 1.18.0 in `src/core`. It measures platform and UA-CH, CPU and math, GPU
+(WebGL, WebGL2, WebGPU per power preference), display and media queries, audio (offline renders, noise, latency), fonts (probe or Local Font Access) and text metrics, browser
 (languages, time zone and its engine data, inputs, headless inputs, worker scopes, iframe parity, navigator extras),
 capabilities (APIs, codecs, MediaCapabilities, EME, WebRTC ICE and codecs, sensors, battery, connection, media
 devices, speech voices, permissions, Intl output, system colors, MixVisit's media types), render (canvas geometry
-and text, encoders, DOMRect, emoji, per-script text runs, canvas noise). Every name is always reported, with a
-status when it could not be read. Optional: benchmarks, camera and microphone modes, every installed font.
+and text, encoders, DOMRect, emoji, per-script text runs, canvas noise and default form controls).
+Every name has a status, including when the browser cannot report a value. Benchmarks, camera and microphone
+modes and the full list of installed fonts are optional.
+
+`render.form_controls` measures the box and computed style of 18 controls in one 600 × 1200 CSS pixel frame
+with no page stylesheet. The frame uses 100% text size adjustment where supported. If a control is missing or
+the text field has no layout, the observation is unavailable. Changes count as measurement variation.
 
 ### Three runs: AVG ± threshold
 
@@ -96,9 +100,10 @@ the TCP/p0f and WebRTC rows differ by design, so those warn rather than fail.
 The stable ID hashes (cyrb53, 53 bits, no secure context needed) the canonical JSON of the stable components (OS,
 architecture, CPU count and memory, math, GPU strings, WebGL extensions, limits and precision, screen, colour depth,
 DPR, gamut, audio rate, channels and render hash, fonts, coverage, time zone, languages, browser family and engine,
-codecs, canvas, text metrics, emoji, DOMRect) that did not change between the runs; the components left out are
-named next to it. Version numbers and window sizes are not in it. Per-surface and per-value hashes are shown as
-CreepJS shows them. Nothing is stored or sent.
+codecs, canvas, text metrics, emoji, DOMRect and default form controls) that stayed the same across runs.
+The page lists excluded components next to the ID and displays hashes for each surface and value. The ID
+excludes version numbers and window sizes. The report includes the ID whenever you send a capture or the
+server saves it automatically.
 
 ### Exports
 
@@ -107,6 +112,8 @@ CreepJS shows them. Nothing is stored or sent.
 - **Export JSON**: `lds-capture.report` v1: the three runs, the realms, the server's view and the analysis.
 - **Send to server** (server mode only, off until pressed, needs a token): `{snapshot, report}`, which LDS imports as a
   capture run.
+- **Autosave** sends the snapshot and report automatically to `/api/autosave` without a token. The page shows
+  the storage notice on opening.
 
 ### What is not done (and why)
 

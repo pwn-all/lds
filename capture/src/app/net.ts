@@ -37,25 +37,31 @@ export interface StunResult {
 export async function stun(server: string, ms = 6000): Promise<StunResult> {
   const out: StunResult = { server, public: [], types: [], error: '' }
   if (typeof RTCPeerConnection !== 'function') return { ...out, error: 'RTCPeerConnection is not exposed' }
-  const pc = new RTCPeerConnection({ iceServers: [{ urls: server }] })
+  let pc: RTCPeerConnection | undefined
+  let timer: ReturnType<typeof setTimeout> | undefined
   try {
-    pc.createDataChannel('stun')
-    const done = new Promise<void>((resolve) => {
-      pc.onicecandidate = (e) => {
-        if (!e.candidate) return resolve()
+    const peer = new RTCPeerConnection({ iceServers: [{ urls: server }] })
+    pc = peer
+    peer.createDataChannel('stun')
+    await new Promise<void>((resolve, reject) => {
+      peer.onicecandidate = (e) => {
+        if (!e.candidate || e.candidate.candidate === '') return resolve()
         const parts = e.candidate.candidate.split(' ')
         const type = parts[parts.indexOf('typ') + 1] ?? '?'
         if (!out.types.includes(type)) out.types.push(type)
         if (type === 'srflx' && parts[4] && !out.public.includes(parts[4])) out.public.push(parts[4])
       }
-      setTimeout(resolve, ms)
+      timer = setTimeout(resolve, ms)
+      peer.createOffer().then((offer) => peer.setLocalDescription(offer)).catch(reject)
     })
-    await pc.setLocalDescription(await pc.createOffer())
-    await done
   } catch (e) {
     out.error = e instanceof Error ? e.message : String(e)
   } finally {
-    pc.close()
+    clearTimeout(timer)
+    if (pc) {
+      pc.onicecandidate = null
+      pc.close()
+    }
   }
   if (!out.public.length && !out.error) out.error = 'no answer from the STUN server (UDP blocked, or a browser setting hides it)'
   return out

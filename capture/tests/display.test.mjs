@@ -41,3 +41,17 @@ for (const own of ['width=device-width, initial-scale=1.0', 'width=device-width,
     assert.deepEqual(seen.map((c) => c.match(/viewport-fit=\w+/g)), [['viewport-fit=auto'], ['viewport-fit=cover']])
   })
 }
+
+test('safe_area restores the viewport when the page stops drawing during cover', async () => {
+  const { safeArea } = await import('../src/core/collect/display.ts')
+  const { observe, probe } = await import('../src/core/collect/catalog.ts')
+  const own = 'width=device-width, initial-scale=1.0'
+  const { meta, seen } = page(own)
+  globalThis.requestAnimationFrame = (f) => {
+    if (meta.content.includes('viewport-fit=auto')) f(performance.now())
+  }
+  const o = await observe('display', 'safe_area', probe('insets', safeArea))
+  assert.deepEqual([o.status, o.note], ['error', 'Error: requestAnimationFrame did not fire (page hidden?)'])
+  assert.deepEqual(seen, [own + ', viewport-fit=auto'])
+  assert.equal(meta.content, own)
+})

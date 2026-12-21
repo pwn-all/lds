@@ -458,7 +458,7 @@ export function analyze(x: Inputs): Analysis {
     const ne = rec('browser.navigator_extras')
     const secure = obs.get('platform.ua_data')?.status === 'available' // Client Hints go to secure origins only
     const chPlat = hdr('sec-ch-ua-platform').replace(/"/g, '')
-    const dnt = typeof ne?.do_not_track === 'string' ? ne.do_not_track : null
+    const dnt = typeof ne?.do_not_track === 'string' && ne.do_not_track !== 'unspecified' ? ne.do_not_track : null
     const google = Array.isArray(uad?.brands) && (uad!.brands as Record<string, Json>[]).some((b) => b.brand === 'Google Chrome')
     const [st, text] = judge([
       hdr('user-agent') && ua && hdr('user-agent') !== ua && ['fail', 'the User-Agent header differs from navigator.userAgent'],
@@ -643,13 +643,13 @@ const fmtOff = (m: number) => `${m <= 0 ? '+' : '-'}${String(Math.floor(Math.abs
 
 /** FingerprintJS-like: one hash of the stable components only, without those that changed between runs. */
 export function stableId(observations: Observation[], runs: RunsSummary | null): StableId {
-  const noise = new Set(runs?.noise ?? [])
+  const changed = new Set([...(runs?.noise ?? []), ...(runs?.varying ?? []), ...(runs?.statusChanged ?? [])])
   const picked: Record<string, Json> = {}
   const excluded: string[] = []
   for (const k of STABLE) {
     const o = observations.find((x) => `${x.category}.${x.name}` === k)
     if (!o || o.status !== 'available') continue
-    if (noise.has(k)) excluded.push(k)
+    if (changed.has(k)) excluded.push(k)
     else picked[k] = o.value
   }
   return { id: hash53(stableJson(picked)), components: Object.keys(picked), excluded }
@@ -754,6 +754,10 @@ export function moreSignals(c: Ctx): Signal[] {
   // ---- user agent strings and Client Hints --------------------------------------------------------------------
   const vendor = typeof v('platform.vendor') === 'string' ? String(v('platform.vendor')) : ''
   const appVersion = typeof ne?.app_version === 'string' ? ne.app_version : ''
+  const firefoxPlatform = /Gecko\/\d+ Firefox\//.test(ua)
+    ? /^Mozilla\/5\.0 \((X11(?:; Ubuntu)?|Windows|Macintosh|Android [\d.]+)\b/.exec(ua)?.[1] : undefined
+  // a distribution's token in the user agent (Ubuntu's) may or may not reach appVersion: either is Firefox's
+  const expectedVersions = firefoxPlatform ? [`5.0 (${firefoxPlatform})`, `5.0 (${firefoxPlatform.split(';')[0]})`] : [ua.slice(8)]
   const productSub = typeof v('browser.product_sub') === 'string' ? String(v('browser.product_sub')) : ''
   const fvl = Array.isArray(c.he.fullVersionList) ? (c.he.fullVersionList as Rec[]) : []
   // the engine's version (Chromium's; the user agent's Chrome/ major) and every real brand's: uaFullVersion is the
@@ -769,14 +773,14 @@ export function moreSignals(c: Ctx): Signal[] {
   add('ua_strings', 'consistency', judge([
     vendor && chromium && vendor !== 'Google Inc.' && ['fail', `navigator.vendor "${vendor}" (Chromium: "Google Inc.")`],
     vendor && webkit && vendor !== 'Apple Computer, Inc.' && ['fail', `navigator.vendor "${vendor}" (Safari: "Apple Computer, Inc.")`],
-    appVersion && ua.startsWith('Mozilla/') && appVersion !== ua.slice(8) && ['fail', 'navigator.appVersion is not the user agent after "Mozilla/"'],
+    appVersion && ua.startsWith('Mozilla/') && !expectedVersions.includes(appVersion) && ['fail', 'navigator.appVersion disagrees with the user agent'],
     productSub && (chromium || webkit) && productSub !== '20030107' && ['fail', `productSub ${productSub} (Chromium and Safari: 20030107)`],
     full && major && Number(full.split('.')[0]) !== major && ['fail', `full version ${full} under a ${major} user agent`],
     typeof c.he.uaFullVersion === 'string' && c.he.uaFullVersion && brandVersions.length && !brandVersions.includes(c.he.uaFullVersion) && ['fail', `uaFullVersion ${c.he.uaFullVersion}, fullVersionList ${brandVersions.join(', ')}`],
     pvBad && ['warn', `${chPlat} platformVersion ${pv} is no release's`],
   ], [vendor, full, pv && `${chPlat} ${pv}`].filter(Boolean).join(', ') || 'consistent'),
   'navigator strings agree with the user agent',
-  'navigator.vendor names the engine ("Google Inc." in Chromium, "Apple Computer, Inc." in Safari); appVersion is the user agent after "Mozilla/"; productSub is 20030107; the Client Hints\' full version carries the user agent\'s major, and platformVersion follows each OS\'s numbering (Windows 1–10 for Windows 10, 13 and above for Windows 11; macOS 10–15 and 26 on). CreepJS calls a mismatch "trash".')
+  'navigator.vendor names the engine ("Google Inc." in Chromium, "Apple Computer, Inc." in Safari). Firefox reports the version and platform in appVersion. Chromium and Safari report the user agent after "Mozilla/" and productSub 20030107. The Client Hints\' full version carries the user agent\'s major, and platformVersion follows each OS\'s numbering (Windows 1–10 for Windows 10, 13 and above for Windows 11; macOS 10–15 and 26 on).')
 
   const keys = asRec(v('capabilities.global_keys'))?.window
   const safariVer = webkit ? Number(/Version\/(\d+(?:\.\d+)?)/.exec(ua)?.[1] ?? 0) : 0

@@ -25,3 +25,9 @@ test('values, undefined, null, readings and throws map to their statuses', async
   assert.equal(thrown.status, 'error')
   assert.equal(thrown.note.length, 500) // the backend's Observation.note limit
 })
+
+test('a thrown value with no string conversion stays inside its probe', async () => {
+  const o = await observe('render', 'form_controls', probe('frame', () => { throw Object.create(null) }))
+  assert.deepEqual(o, { category: 'render', name: 'form_controls', value: null, status: 'error', source: 'frame',
+    method: 'api', note: 'Could not describe the thrown value' })
+})

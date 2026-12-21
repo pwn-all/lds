@@ -75,7 +75,7 @@ function maxContexts(): unknown {
     }
     return none('unavailable', 'no context was lost with 33 active')
   } finally {
-    for (const gl of made) gl.getExtension('WEBGL_lose_context')?.loseContext()
+    for (const gl of made) if (!gl.isContextLost()) gl.getExtension('WEBGL_lose_context')?.loseContext()
   }
 }
 

@@ -123,7 +123,11 @@ export async function observe(category: Category, name: string, p: Probe, timeou
 }
 
 export function errText(e: unknown): string {
-  return e instanceof Error ? `${e.name}: ${e.message}` : String(e)
+  try {
+    return e instanceof Error ? `${e.name}: ${e.message}` : String(e)
+  } catch {
+    return 'Could not describe the thrown value'
+  }
 }
 
 export function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {

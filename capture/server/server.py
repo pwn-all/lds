@@ -200,6 +200,7 @@ class State:
         self.behind_proxy = a.behind_proxy
         self.p0f = a.p0f_socket
         self.autosave = a.autosave
+        self.rate = (a.rate, RATE[1]) if a.rate else RATE
         self.inbox, self.compare_inbox = self.home / "inbox", self.home / "inbox-compare"
         for d in (self.home, self.inbox, self.compare_inbox):
             d.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -223,6 +224,26 @@ class State:
         self.csp = csp(self.echo_origin)
         self.hits: dict[str, deque[float]] = defaultdict(deque)
         self.lock = threading.Lock()
+        self.save_lock = threading.Lock()
+
+    def save(self, inbox: Path, doc: dict[str, Any]) -> str | None:
+        """Check both limits against the final record and publish it before the next writer checks."""
+        doc["received_at"] = datetime.now(UTC).isoformat()
+        with self.save_lock:
+            data = json.dumps(doc).encode()
+            if sum(1 for _ in inbox.glob("*.json")) >= MAX_RUNS or shutil.disk_usage(inbox).free < MIN_FREE + len(data):
+                return None
+            rid = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ") + "-" + secrets.token_hex(4)
+            tmp = inbox / f".{rid}.tmp"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(data)
+                tmp.replace(inbox / f"{rid}.json")
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
+            return rid
 
     def compare_tokens(self) -> list[str]:
         try:
@@ -237,7 +258,7 @@ class State:
         ]
 
     def allowed(self, client: str) -> bool:
-        limit, window = RATE
+        limit, window = self.rate
         now = time.monotonic()
         with self.lock:
             q = self.hits[client]
@@ -285,7 +306,8 @@ def handler(st: State) -> type[BaseHTTPRequestHandler]:
             for k, v in {**COMMON, **(extra or {})}.items():
                 self.send_header(k, v)
             self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(body)))
+            if code != 204:
+                self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             if self.command != "HEAD":
                 self.wfile.write(body)
@@ -306,6 +328,9 @@ def handler(st: State) -> type[BaseHTTPRequestHandler]:
                         "Permissions-Policy": PERMISSIONS,
                     },
                 )
+                return
+            if path == "/favicon.ico":
+                self.send(204, b"", TYPES[".ico"])
                 return
             if path == "/api/net":
                 self.net()
@@ -334,10 +359,11 @@ def handler(st: State) -> type[BaseHTTPRequestHandler]:
 
         def net(self) -> None:
             ip = self.client()
+            private = {"authorization", "proxy-authorization", "cookie"}
             out: dict[str, Any] = {
                 "ip": ip,
                 "http_version": self.request_version,
-                "headers": [[k, v] for k, v in self.headers.items()],
+                "headers": [[k, "" if k.lower() in private else v] for k, v in self.headers.items()],
                 "p0f": None,
                 "p0f_note": "p0f does not run on this server",
             }
@@ -388,20 +414,10 @@ def handler(st: State) -> type[BaseHTTPRequestHandler]:
             if not valid_run(doc):
                 self.json(422, {"error": "not a capture run"})
                 return
-            if sum(1 for _ in inbox.glob("*.json")) >= MAX_RUNS or shutil.disk_usage(inbox).free < MIN_FREE + length:
+            rid = st.save(inbox, doc)
+            if rid is None:
                 self.json(507, {"error": "inbox full"})
                 return
-            rid = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ") + "-" + secrets.token_hex(4)
-            doc["received_at"] = datetime.now(UTC).isoformat()
-            tmp = inbox / f".{rid}.tmp"
-            try:
-                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                with os.fdopen(fd, "w") as f:
-                    json.dump(doc, f)
-                tmp.replace(inbox / f"{rid}.json")
-            except BaseException:
-                tmp.unlink(missing_ok=True)
-                raise
             self.log_message("saved run %s (%d bytes)", rid, length)
             self.json(201, {"id": rid})
 
@@ -427,6 +443,13 @@ def start_echo(a: argparse.Namespace) -> Any:
     # JA4T is under the FoxIO License (no hosted service): the SYN's raw fields and its p0f signature only
     echo.syns.put = lambda key, value: put(key, {k: v for k, v in value.items() if k != "ja4t"})
     return echo
+
+
+def _positive(v: str) -> int:
+    n = int(v)
+    if n < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return n
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -464,6 +487,13 @@ def main(argv: list[str] | None = None) -> int:
         default=os.environ.get("LDS_CAPTURE_AUTOSAVE") == "1",
         help="store every capture without a token and show the page's 'data is stored' banner "
         "(env LDS_CAPTURE_AUTOSAVE=1; default off)",
+    )
+    p.add_argument(
+        "--rate",
+        type=_positive,
+        default=0,
+        help=f"submissions per client address (IPv6: per /64) per hour (default {RATE[0]}): raise it when many "
+        "devices share one network's address",
     )
     a = p.parse_args(argv)
     if (a.echo_port or a.stun_port) and not ORIGIN.match(a.origin):

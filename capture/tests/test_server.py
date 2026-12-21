@@ -32,16 +32,20 @@ def fixture(name: str) -> bytes:
     return bytes.fromhex((FIX / name).read_text().replace("\n", ""))
 
 
-def akamai(preface: bytes) -> str:
+def first_http2(preface: bytes) -> dict:
     sent = bytearray()
     tls_echo._serve_h2(SimpleNamespace(sendall=sent.extend), io.BytesIO(preface), {}, SimpleNamespace(requests=0))
     p = 0
     while p < len(sent):
         size = int.from_bytes(sent[p : p + 3], "big")
         if sent[p + 3] == 0:
-            return json.loads(bytes(sent[p + 9 : p + 9 + size]))["http2"]["akamai_fingerprint"]
+            return json.loads(bytes(sent[p + 9 : p + 9 + size]))["http2"]
         p += 9 + size
     raise AssertionError("no DATA frame")
+
+
+def akamai(preface: bytes) -> str:
+    return first_http2(preface)["akamai_fingerprint"]
 
 
 class Parsers(unittest.TestCase):
@@ -65,6 +69,17 @@ class Parsers(unittest.TestCase):
             akamai(fixture("chromium158_h2_preface.hex")), "1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p"
         )
         self.assertEqual(akamai(fixture("safari270_h2_preface.hex")), "2:0;3:100;4:2097152;9:1|10420225|0|m,s,a,p")
+
+    def test_padded_headers_keep_the_first_header_and_ignore_padding(self) -> None:
+        prefix = tls_echo._PREFACE
+        block = bytes([0x82, 0x87, 0x84])
+        valid = tls_echo._frame(1, 0x0D, 1, bytes([2]) + block + bytes(2))
+        self.assertEqual(akamai(prefix + valid), "|00|0|m,s,p")
+        for data in (b"", bytes([1])):
+            echo = SimpleNamespace(requests=0)
+            bad = tls_echo._frame(1, 0x0D, 1, data)
+            tls_echo._serve_h2(SimpleNamespace(sendall=lambda _: None), io.BytesIO(prefix + bad), {}, echo)
+            self.assertEqual(echo.requests, 0)
 
     def test_a_second_request_on_the_connection_keeps_the_pseudo_header_order(self) -> None:
         """Without hpack (the standard library only), Chrome's second request names :authority by the dynamic table
@@ -99,6 +114,14 @@ class Parsers(unittest.TestCase):
             )
         self.assertIn(b"https://cap.example", bytes(sent))
         self.assertNotIn("access-control-allow-origin", dict(tls_echo._cors(echo, "https://evil.example")))
+
+    def test_echo_preserves_header_order_without_credentials(self) -> None:
+        fields = [("user-agent", "browser"), ("cookie", "sample"), ("authorization", "sample")]
+        decoder = SimpleNamespace(decode=lambda _: fields)
+        with mock.patch.object(tls_echo, "_decoder", return_value=decoder):
+            headers = first_http2(fixture("chromium158_h2_preface.hex"))["headers"]
+        self.assertEqual(headers, [["user-agent", "browser"], ["cookie", ""], ["authorization", ""]])
+        self.assertEqual(tls_echo._header("Proxy-Authorization", "sample"), ["Proxy-Authorization", ""])
 
     def test_loopback_origins_reach_the_echo(self) -> None:
         """--loopback-origins: LDS's Device Lab verify page on the visitor's own loopback reads the echo too (without
@@ -273,6 +296,12 @@ class Http(unittest.TestCase):
         self.assertIn("script-src 'self'", h["Content-Security-Policy"])
         self.assertIn("frame-ancestors 'none'", h["Content-Security-Policy"])
 
+    def test_favicon_has_no_content(self) -> None:
+        code, headers, body = self.get("/favicon.ico")
+        self.assertEqual((code, body), (204, b""))
+        self.assertNotIn("Content-Length", headers)
+        self.assertEqual(self.get("/missing.ico")[0], 404)
+
     def test_static_files_only_inside_dist(self) -> None:
         code, h, _ = self.get("/realm-probe.js")
         self.assertEqual(code, 200)
@@ -289,6 +318,25 @@ class Http(unittest.TestCase):
         self.assertEqual((code, net["ip"]), (200, "127.0.0.1"))
         self.assertEqual(net["headers"][0][0], "Accept-Encoding")  # urllib's own order
         self.assertEqual(net["p0f"]["os"], "Windows")
+
+    def test_net_keeps_header_names_without_credential_values(self) -> None:
+        fields = {"Cookie": "sample", "Authorization": "sample", "Proxy-Authorization": "sample"}
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}/api/net", headers=fields)
+        with urllib.request.urlopen(req, timeout=5) as r:  # noqa: S310
+            headers = dict(json.load(r)["headers"])
+            self.assertEqual(r.headers["Cache-Control"], "no-store")
+        self.assertEqual([headers[k] for k in fields], ["", "", ""])
+
+    def test_free_space_covers_the_stored_document_including_the_receipt_time(self) -> None:
+        run = {"snapshot": {"format": "lds.device-snapshot", "observations": []}}
+        free = server.MIN_FREE + len(json.dumps(run).encode())
+        with mock.patch.object(server.shutil, "disk_usage", return_value=SimpleNamespace(free=free)):
+            self.assertEqual(self.post(run, self.token), 507)
+
+    def test_body_limit_applies_before_storage(self) -> None:
+        run = {"snapshot": {"format": "lds.device-snapshot", "observations": []}}
+        with mock.patch.object(server, "MAX_BODY", len(json.dumps(run).encode()) - 1):
+            self.assertEqual(self.post(run, self.token), 413)
 
     def test_submit_needs_a_token_and_a_capture_run(self) -> None:
         run = {"snapshot": {"format": "lds.device-snapshot", "observations": []}}
@@ -323,6 +371,19 @@ class Http(unittest.TestCase):
         (self.home / "compare-tokens").unlink()
 
 
+class Proxy(unittest.TestCase):
+    def test_only_a_configured_loopback_proxy_supplies_the_client_address(self) -> None:
+        headers = {"X-Forwarded-For": "192.0.2.1, 192.0.2.2"}
+        for enabled, peer, want in (
+            (True, "127.0.0.1", "192.0.2.2"),
+            (True, "192.0.2.3", "192.0.2.3"),
+            (False, "127.0.0.1", "127.0.0.1"),
+        ):
+            handler = server.handler(SimpleNamespace(behind_proxy=enabled))
+            request = SimpleNamespace(client_address=(peer, 1234), headers=headers)
+            self.assertEqual(handler.client(request), want)
+
+
 class Autosave(unittest.TestCase):
     """--autosave: every capture is stored without a token, and the page is told so."""
 
@@ -351,8 +412,54 @@ class Autosave(unittest.TestCase):
             )
             with urllib.request.urlopen(req, timeout=5) as r:  # noqa: S310
                 self.assertEqual(r.status, 201)
-            self.assertEqual(len(list((Path(t) / "home" / "inbox").glob("*.json"))), 1)
+            inbox = Path(t) / "home" / "inbox"
+            self.assertEqual(inbox.stat().st_mode & 0o777, 0o700)
+            saved = list(inbox.glob("*.json"))
+            self.assertEqual(len(saved), 1)
+            self.assertEqual(saved[0].stat().st_mode & 0o777, 0o600)
+            self.assertEqual(json.loads(saved[0].read_bytes())["snapshot"], json.loads(run)["snapshot"])
 
+
+class Rate(unittest.TestCase):
+    """--rate: the submissions one client address may store per hour (devices behind one network address share it)."""
+
+    def post_many(self, extra: list[str], n: int) -> list[int]:
+        with tempfile.TemporaryDirectory() as t:
+            dist = Path(t) / "dist"
+            dist.mkdir()
+            (dist / "index.html").write_text("<html><head></head><body></body></html>")
+            port = free_port()
+            argv = ["--home", f"{t}/home", "--dist", str(dist), "--port", str(port), "--autosave", *extra]
+            threading.Thread(target=server.main, args=(argv,), daemon=True).start()
+            for _ in range(100):
+                try:
+                    socket.create_connection(("127.0.0.1", port), 0.2).close()
+                    break
+                except OSError:
+                    time.sleep(0.05)
+            run = json.dumps({"snapshot": {"format": "lds.device-snapshot", "observations": []}}).encode()
+            codes = []
+            for _ in range(n):
+                req = urllib.request.Request(f"http://127.0.0.1:{port}/api/autosave", data=run, method="POST",
+                                             headers={"Content-Type": "application/json"})  # fmt: skip
+                try:
+                    with urllib.request.urlopen(req, timeout=5) as r:  # noqa: S310
+                        codes.append(r.status)
+                except urllib.error.HTTPError as e:
+                    codes.append(e.code)
+            return codes
+
+    def test_the_default_allows_30_per_hour(self) -> None:
+        codes = self.post_many([], 31)
+        self.assertEqual(codes[:30], [201] * 30)
+        self.assertEqual(codes[30], 429)
+
+    def test_a_raised_rate_admits_more(self) -> None:
+        self.assertEqual(self.post_many(["--rate", "40"], 40), [201] * 40)
+
+    def test_the_rate_must_be_positive(self) -> None:
+        with self.assertRaises(SystemExit):
+            server.main(["--home", "/nonexistent", "--rate", "0"])
 
 if __name__ == "__main__":
     unittest.main()

@@ -142,6 +142,11 @@ export async function checkRealms(net?: string): Promise<LieSummary> {
     const fw = blank.contentWindow as unknown as ProbeWindow
     await step('frame', () => inWindow(fw, opts))
     await step('frame_nested', async () => {
+      // Firefox resolves the nested frame's CSP 'self' against its parent's URL.
+      // Give the parent the page URL after checking its initial about:blank realm.
+      fw.document.open()
+      fw.document.write('<!doctype html><body>')
+      fw.document.close()
       const inner = await frame(undefined, fw.document)
       return inWindow(inner.contentWindow as unknown as ProbeWindow, opts)
     })

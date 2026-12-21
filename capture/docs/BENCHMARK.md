@@ -155,7 +155,9 @@ here; they are left out of every count above.
 ### Visitor ID across visits
 
 FingerprintJS's open-source library hashes its sources (fonts, canvas, audio, screen, plugins …) and keeps nothing in the
-browser; lds-capture computes a stable ID from 37 components and drops any that changed between its three runs.
+browser; the benchmark used 37 candidate components for the lds-capture stable ID.
+With default form controls included, lds-capture 1.1.0 uses up to 38 components and omits any that changed
+between its three runs.
 Same browser and profile, three visits with the browser restarted between them, then an incognito context:
 
 | Browser | Visit 1 | Visit 2 (restart) | Visit 3 (restart) | Incognito context | Window resized | Language changed |

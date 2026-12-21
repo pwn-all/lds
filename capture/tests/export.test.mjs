@@ -14,9 +14,10 @@ test('export for LDS is a copy of run 1', () => {
 })
 
 test('the submission is a capture run that LDS imports by its snapshot', () => {
-  const r = { docs: [snap(8)], runs: { rows: [] }, analysis: {}, realms: [], lies: {}, mode: 'server', startedAt: '', finishedAt: '', server: null, serverError: '', stun: null, cdp: 0, exportNoise: null }
+  const r = { docs: [snap(8)], runs: { rows: [] }, analysis: { stableId: { id: 'example' } }, realms: [], lies: {}, mode: 'server', startedAt: '', finishedAt: '', server: null, serverError: '', stun: null, cdp: 0, exportNoise: null }
   const s = submission(r)
   assert.equal(s.snapshot.format, 'lds.device-snapshot')
   assert.equal(s.report.format, 'lds-capture.report')
   assert.equal(s.report.runs.docs.length, 1)
+  assert.equal(s.report.analysis.stableId.id, 'example')
 })

@@ -24,11 +24,17 @@ const server = mode.mode === 'server' ? mode.server : null
 
 // ---- theme: the system's, or the visitor's choice (kept in this browser only) -----------------------------------
 type Theme = 'auto' | 'light' | 'dark'
-const theme = ref<Theme>((localStorage.getItem('lds-capture-theme') as Theme | null) ?? 'auto')
+const theme = ref<Theme>('auto')
+try {
+  const savedTheme = localStorage.getItem('lds-capture-theme')
+  if (savedTheme === 'light' || savedTheme === 'dark') theme.value = savedTheme
+} catch { /* storage can be disabled */ }
 watchEffect(() => {
   document.documentElement.dataset.theme = theme.value
-  if (theme.value === 'auto') localStorage.removeItem('lds-capture-theme')
-  else localStorage.setItem('lds-capture-theme', theme.value)
+  try {
+    if (theme.value === 'auto') localStorage.removeItem('lds-capture-theme')
+    else localStorage.setItem('lds-capture-theme', theme.value)
+  } catch { /* keep the theme for this visit */ }
 })
 const nextTheme = () => (theme.value = theme.value === 'auto' ? 'dark' : theme.value === 'dark' ? 'light' : 'auto')
 
@@ -36,7 +42,17 @@ const nextTheme = () => (theme.value = theme.value === 'auto' ? 'dark' : theme.v
 const ua = navigator.userAgent
 const os = uaOs(ua, navigator.maxTouchPoints)
 const PLATFORM: Record<string, DeviceHint['platform']> = { windows: 'windows', macos: 'macos', ios: /iPad|Macintosh/.test(ua) ? 'ipados' : 'ios', android: 'android', linux: 'linux', chromeos: 'chromeos' }
-const browserName = /Edg\//.test(ua) ? 'Edge' : /OPR\//.test(ua) ? 'Opera' : /Chrome\//.test(ua) ? 'Chrome' : /Safari\//.test(ua) ? 'Safari' : 'Browser'
+const browserName = ([
+  [/(?:Firefox|FxiOS)\//, 'Firefox'],
+  [/(?:Edg|EdgA|EdgiOS|Edge)\//, 'Edge'],
+  [/(?:OPR|OPiOS|Opera)\//, 'Opera'],
+  [/SamsungBrowser\//, 'Samsung Internet'],
+  [/Vivaldi\//, 'Vivaldi'],
+  [/YaBrowser\//, 'Yandex Browser'],
+  [/Chromium\//, 'Chromium'],
+  [/(?:Chrome|CriOS)\//, 'Chrome'],
+  [/Safari\//, 'Safari'],
+] as const).find(([pattern]) => pattern.test(ua))?.[1] ?? 'Browser'
 // every installed font is on wherever the browser has Local Font Access (desktop Chromium); the switch is hidden elsewhere
 const lfaSupported = hasLocalFontAccess()
 const opts = reactive({ benchmarks: true, media: true, lfa: lfaSupported, publicStun: false })
@@ -76,14 +92,14 @@ async function addLateFonts(): Promise<void> {
   await autoSave(result.value, savedId)
 }
 function autoStart(): void {
-  if (autoStarted || phase.value === 'running') return
-  autoStarted = true
-  void start()
+  if (!autoStarted) void start()
 }
 // iOS gives motion and orientation events only after DeviceMotionEvent/DeviceOrientationEvent.requestPermission(), which
 // works only inside a user gesture: the first tap anywhere (closing the banner, say) asks, then the capture starts. A
 // click, not pointerdown: a touch's pointerdown gives no user activation, the click after it does.
 function firstGesture(): void {
+  removeEventListener('click', firstGesture, true)
+  removeEventListener('keydown', firstGesture, true)
   const ask = (c: unknown) => (c as { requestPermission?: () => Promise<string> } | undefined)?.requestPermission?.().catch(() => 'denied')
   void ask((window as unknown as Record<string, unknown>).DeviceMotionEvent)
   void ask((window as unknown as Record<string, unknown>).DeviceOrientationEvent)
@@ -112,6 +128,8 @@ async function autoSave(r: CaptureResult, replaces = ''): Promise<void> {
 }
 
 async function start(): Promise<void> {
+  if (phase.value === 'running') return // the first click can also reach the Capture button
+  autoStarted = true
   const localFonts = opts.lfa && lfaSupported ? requestLocalFonts() : null // inside the click: the permission needs it
   phase.value = 'running'
   error.value = ''
@@ -122,11 +140,11 @@ async function start(): Promise<void> {
       benchmarks: opts.benchmarks, media: opts.media, localFonts, publicStun: opts.publicStun && !server,
       device: { ...device, name: device.name.trim() || 'Device' }, cpuModel: '',
     }, (p) => (progress.value = p))
-    phase.value = 'done'
     if (autosave) {
       await autoSave(result.value)
       await addLateFonts()
     }
+    phase.value = 'done'
   } catch (e) {
     error.value = e instanceof Error ? e.message : String(e)
     phase.value = 'error'
@@ -240,12 +258,9 @@ const seconds = computed(() => (result.value ? Math.round((Date.parse(result.val
     <div class="wrap topbar-in">
       <span class="brand">LDS Capture</span>
       <span class="chip" :data-kind="server ? 'accent' : ''">{{ server ? 'Server mode' : 'Static mode' }}</span>
-      <Tip
-        label="mode"
-        :text="server
-          ? 'This page came from its own lds-capture server: besides the browser\'s values it shows what the server saw of the connection (TLS, HTTP/2, header order, TCP/p0f, the STUN address). Nothing is stored unless you send it with a token.'
-          : 'Everything runs in this browser and nothing is sent anywhere. Network checks (TLS, HTTP/2, TCP/p0f, the public address) need your own lds-capture server.'"
-      />
+      <Tip v-if="autosave" label="mode" text="This server automatically saves each capture, including the report, stable ID and connection details." />
+      <Tip v-else-if="server" label="mode" text="This page shows what the server saw of the connection. No capture is stored unless you send it with a token." />
+      <Tip v-else label="mode" text="Your capture stays in this browser. If you enable public STUN, that service sees your IP address." />
       <span class="grow" />
       <button type="button" class="btn btn-text" :aria-label="`Theme: ${theme}`" @click="nextTheme">
         {{ theme === 'auto' ? 'Auto' : theme === 'dark' ? 'Dark' : 'Light' }}
@@ -257,14 +272,14 @@ const seconds = computed(() => (result.value ? Math.round((Date.parse(result.val
     <section class="card hero" aria-labelledby="h-capture">
       <div class="row">
         <h1 id="h-capture">Browser fingerprint</h1>
-        <Tip label="what this page does" text="It reads what any website can read about this browser and device (navigator, screen, GPU, canvas, fonts, audio, voices, media, time zone, workers), three times over, and checks whether it all fits together, as CreepJS, FingerprintJS, Pixelscan and iphey do. It shows every signal and why it counts. No analytics, no cookies, no third-party requests." />
+        <Tip label="what this page does" text="The page reads browser and device details three times and checks whether they agree. You can inspect each signal and see why it counts. No analytics or cookies." />
       </div>
       <p class="muted">Capture runs the collection {{ RUNS }} times and compares the runs.</p>
       <div class="row actions">
         <button type="button" class="btn btn-filled btn-lg" :disabled="phase === 'running'" @click="start">
           {{ phase === 'running' ? 'Capturing…' : phase === 'done' ? 'Capture again' : 'Capture' }}
         </button>
-        <OptionsPanel :opts="opts" :device="device" :lfa-supported="lfaSupported" :static-mode="!server" :disabled="phase === 'running'" :stun-host="PUBLIC_STUN.replace('stun:', '')" />
+        <OptionsPanel :opts="opts" :device="device" :lfa-supported="lfaSupported" :static-mode="!server" :autosave="autosave" :disabled="phase === 'running'" :stun-host="PUBLIC_STUN.replace('stun:', '')" />
       </div>
       <div v-if="phase === 'running' && progress" class="stack-sm" role="status" aria-live="polite">
         <div class="bar" role="progressbar" aria-label="Capture progress" :aria-valuenow="Math.round(progress.share * 100)" aria-valuemin="0" aria-valuemax="100">
@@ -294,7 +309,7 @@ const seconds = computed(() => (result.value ? Math.round((Date.parse(result.val
           <span class="muted small">Stable ID</span>
           <code class="mono id">{{ result.analysis.stableId.id }}</code>
           <button type="button" class="btn btn-text small" @click="copyId">{{ copied ? 'Copied' : 'Copy' }}</button>
-          <Tip label="stable ID" :text="`A hash of ${result.analysis.stableId.components.length} components that do not change between visits (GPU, screen, fonts, audio, canvas, math, time zone, languages), as FingerprintJS's visitor ID. Components that changed between the runs are left out${result.analysis.stableId.excluded.length ? ': ' + result.analysis.stableId.excluded.join(', ') : ''}. Computed here; never sent.`" />
+          <Tip label="stable ID" :text="`A hash of ${result.analysis.stableId.components.length} components that agreed across runs, such as screen size, fonts and default form controls.${result.analysis.stableId.excluded.length ? ' Excluded because they changed: ' + result.analysis.stableId.excluded.join(', ') + '.' : ''} The page computes this ID locally and includes it in the report when a capture is saved or sent.`" />
         </div>
         <div class="row actions">
           <button type="button" class="btn btn-tonal" @click="exportLds">Export for LDS</button>
@@ -396,7 +411,7 @@ const seconds = computed(() => (result.value ? Math.round((Date.parse(result.val
           <h2 id="h-net">Connection</h2>
           <Tip label="connection" text="TLS (JA3, JA4), HTTP/2 (Akamai), HTTP header order, the TCP SYN (p0f) and the public address only a server sees. GitHub Pages cannot show them; your own lds-capture server can." />
         </div>
-        <p v-if="!server" class="note">These checks need your own server. <span class="muted">This static page sends nothing.</span></p>
+        <p v-if="!server" class="note">These checks need your own server. <span class="muted">Your capture stays in this browser.</span></p>
         <dl v-else class="facts">
           <template v-if="result.server">
             <dt>Address</dt><dd class="mono">{{ result.server.ip }}</dd>
@@ -436,12 +451,12 @@ const seconds = computed(() => (result.value ? Math.round((Date.parse(result.val
 
     <p v-if="saved" class="small muted" role="status">{{ saved }}</p>
     <footer class="muted small foot">
-      lds-capture · collector {{ COLLECTOR_VERSION }} · no analytics, no cookies<template v-if="!server">, nothing leaves this page</template>
+      lds-capture · collector {{ COLLECTOR_VERSION }} · no analytics, no cookies<template v-if="!server">, no capture uploads</template>
     </footer>
   </main>
 
   <aside v-if="banner" class="banner" role="region" aria-label="Notice">
-    <p>This page is for authorized persons only. All data collected on this page is stored. If you don't know what this is, please leave.</p>
+    <p>This page is for authorized persons only. All data collected on this page is stored automatically on this server. Your browser may ask for camera and microphone access on opening the page. If you don't know what this is, please leave.</p>
     <button type="button" class="btn btn-filled" @click="banner = false">Close</button>
   </aside>
 </template>

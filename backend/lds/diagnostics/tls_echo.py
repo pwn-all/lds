@@ -334,6 +334,11 @@ def _cors(echo: Any, origin: str | None) -> list[tuple[str, str]]:
     return out
 
 
+def _header(name: str, value: str) -> list[str]:
+    """Preserve name and order without returning credentials in the capture."""
+    return [name, "" if name.lower() in {"authorization", "proxy-authorization", "cookie"} else value]
+
+
 def _serve_h2(
     conn: ssl.SSLSocket,
     f: Any,
@@ -372,7 +377,7 @@ def _serve_h2(
             headers = None
             if decoder is not None:
                 with contextlib.suppress(Exception):  # a malformed block: no list, the fingerprint still answers
-                    headers = [[str(k), str(v)] for k, v in decoder.decode(block)]
+                    headers = [_header(str(k), str(v)) for k, v in decoder.decode(block)]
             # the decoded names when there are (a pseudo-header the connection indexed earlier is in the dynamic
             # table, which the static-table reading cannot name: Chrome's :authority on a second request)
             order = ",".join(k[1] for k, _ in headers if k.startswith(":")) if headers else ""
@@ -629,7 +634,7 @@ class TlsEcho:
                 headers = []
                 while (line := f.readline()) not in (b"\r\n", b"\n", b""):
                     k, _, v = line.decode("latin-1").rstrip("\r\n").partition(":")
-                    headers.append([k, v.strip()])
+                    headers.append(_header(k, v.strip()))
                 self.requests += 1
                 extra = {**self._extra(peer, began), "http1": {"headers": headers}} if self.cors_origins else None
                 body = _body({**fp, "http_version": "HTTP/1.1"}, None, extra)

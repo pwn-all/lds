@@ -294,7 +294,7 @@ export function emojiMetrics(): unknown {
   }
 }
 
-// collector 1.18.0: the engine's own form controls, each in a blank frame of its own (no page stylesheet), as its UA
+// collector 1.18.0: the engine's own form controls in a blank frame (no page stylesheet), as its UA
 // stylesheet and theme draw them: Android's chooser-only date and time fields and mobile theme, a desktop OS's widths,
 // borders and colours
 const CONTROLS: [string, string][] = [
@@ -311,28 +311,30 @@ const CONTROL_STYLE = ['display', 'appearance', 'width', 'height', 'background-c
   'font-size', 'line-height', 'vertical-align']
 
 /** {control: {box: [width, height], <computed style>}} of each control in CONTROLS, in a frame with no stylesheet. */
-export function formControls(): Json {
+export function formControls(): unknown {
   const f = document.createElement('iframe')
-  f.style.cssText = 'position:absolute;left:-9999px;top:0;width:600px;height:1200px;border:0;visibility:hidden'
+  f.style.cssText = 'position:fixed;left:0;top:0;display:block;width:600px;height:1200px;border:0;visibility:hidden'
   document.body.append(f)
   try {
     const w = f.contentWindow!
     const d = w.document
     d.open()
-    d.write(`<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"></head><body>${
+    d.write(`<!doctype html><html style="-webkit-text-size-adjust:100%;text-size-adjust:100%"><head><meta name="viewport" content="width=device-width, initial-scale=1"></head><body>${
       CONTROLS.map(([, html]) => `<div>${html}</div>`).join('')}</body></html>`)
     d.close()
     const out: Record<string, Json> = {}
     const rows = Array.from(d.body.children)
-    CONTROLS.forEach(([name], i) => {
+    for (const [i, [name]] of CONTROLS.entries()) {
       const el = rows[i]?.firstElementChild
-      if (!el) return
+      if (!el) return none('unavailable', `missing ${name} control`)
       const cs = w.getComputedStyle(el)
       const r = el.getBoundingClientRect()
+      if (name === 'text' && (!r.width || !r.height)) return none('unavailable', 'no form control layout')
       const round = (x: number) => Math.round(x * 1000) / 1000
-      out[name] = { box: [round(r.width), round(r.height)],
-        ...Object.fromEntries(CONTROL_STYLE.map((p) => [p, cs.getPropertyValue(p)])) }
-    })
+      const style = Object.fromEntries(CONTROL_STYLE.map((p) => [p, cs.getPropertyValue(p)]))
+      if (!style.appearance) style.appearance = cs.getPropertyValue('-webkit-appearance')
+      out[name] = { box: [round(r.width), round(r.height)], ...style }
+    }
     return out
   } finally {
     f.remove()

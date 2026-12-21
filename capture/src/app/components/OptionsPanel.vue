@@ -12,7 +12,7 @@ export interface CaptureOpts {
   lfa: boolean
   publicStun: boolean
 }
-const props = defineProps<{ opts: CaptureOpts; device: DeviceHint; lfaSupported: boolean; staticMode: boolean; disabled: boolean; stunHost: string }>()
+const props = defineProps<{ opts: CaptureOpts; device: DeviceHint; lfaSupported: boolean; staticMode: boolean; autosave: boolean; disabled: boolean; stunHost: string }>()
 
 type Key = keyof CaptureOpts
 interface Row { key: Key; chip: string; title: string; line: string; tip: string; warn?: boolean; icon: string }
@@ -26,8 +26,9 @@ const ICON = {
 const rows = computed<Row[]>(() => [
   { key: 'benchmarks', chip: 'Benchmarks', icon: ICON.speed, title: 'Benchmarks', line: 'CPU, JavaScript, GPU and audio timings',
     tip: "Timings in each run, compared with real devices of the same class, and for LDS's performance profile. About ten seconds per run on a phone." },
-  { key: 'media', chip: 'Camera & mic', icon: ICON.camera, title: 'Camera and microphone', line: 'Names, facing and modes; asked once',
-    tip: 'At the end of the capture the browser asks once for the camera and microphone; the page then records their names, which way the cameras face, their controls, formats, resolutions and frame rates (no image or sound is kept). The camera checks need it; switch it off and nothing is asked.' },
+  { key: 'media', chip: 'Camera & mic', icon: ICON.camera, title: 'Camera and microphone', line: 'Names, facing and modes',
+    tip: (props.autosave ? 'This page requests access on opening. ' : '') +
+      'With this option on, the capture requests access to check camera and microphone names, controls, formats, resolutions and frame rates. No image or sound is kept.' },
   ...(props.lfaSupported ? [{ key: 'lfa' as Key, chip: 'All fonts', icon: ICON.font, title: 'Every installed font', line: 'The full list through Local Font Access',
     tip: 'The browser asks for Local Font Access when the capture starts; the page then has the complete list of installed fonts instead of a probe of known names.' }] : []),
   ...(props.staticMode ? [{ key: 'publicStun' as Key, chip: 'Public STUN', icon: ICON.public, title: 'Public address through WebRTC', line: 'One request to a public STUN server', warn: true,

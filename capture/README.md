@@ -32,7 +32,8 @@ page of LDS (Local Device Studio) and exports snapshots its Device Lab imports.
 </tr>
 </table>
 
-- **No analytics, no cookies, no third-party requests.** Nothing is sent anywhere unless you press *Send to server*.
+- **No analytics or cookies.** Server mode can save captures automatically when the operator enables `--autosave`.
+  In static mode, the optional public STUN check shares your IP address with a third party.
 - **Standard web APIs only**, the same in every browser: no plug-ins, no WebAssembly blobs, no tracking libraries.
 - **Every verdict is explainable**: the value that was read, the rule it was held to, and why the rule exists.
 
@@ -41,7 +42,7 @@ page of LDS (Local Device Studio) and exports snapshots its Device Lab imports.
 ### 1. GitHub Pages: nothing to install
 
 Open **<https://pwn-all.github.io/lds-capture/>** and press *Capture*. The static page runs every browser-side check in
-full (consistency, hardware, tampering, automation, noise, WebRTC's local candidates) and sends nothing anywhere.
+full (consistency, hardware, tampering, automation, noise, WebRTC's local candidates) and keeps the capture in your browser.
 
 Your own copy: fork the repository and choose **Settings → Pages → Deploy from a branch → `gh-pages`, `/ (root)`**.
 The `gh-pages` branch is the built page; to build it yourself, `npm ci && npm run build` (Node.js 20+) writes
@@ -144,6 +145,10 @@ browser.
 
 ## What it checks
 
+lds-capture 1.1.0 uses collector 1.18.0. The new `render.form_controls` measurement records the box size and
+computed style of 18 default controls in a blank frame, isolated from the page's styles. You can inspect it under
+**Surfaces → render**. If it changes across runs, it drops out of the stable ID without a noise warning.
+
 | Area | What is compared |
 |---|---|
 | Consistency | User agent ↔ Client Hints ↔ `navigator.platform` ↔ navigator strings ↔ the JavaScript engine and its API set ↔ features of the claimed version ↔ CPU architecture ↔ GPU (renderer, shader backend, limits) ↔ fonts (system font, family count, Windows 11 and Office families) ↔ system font keywords and colors ↔ speech voices ↔ codecs and content protection ↔ permissions ↔ time zone ↔ languages ↔ screen, window and input; CSS media queries against JavaScript; workers and frames against the page |
@@ -199,16 +204,14 @@ version in the file), exactly what LDS's Device Lab imports: **Device Lab → Im
 
 ## Privacy
 
-- The page reads what any site can read. It keeps no image, sound or location; camera and microphone are opened
-  only to read their names, controls and formats, after the browser has asked you (switch *Camera and microphone* off
-  in Options and nothing is asked). Where the browser has Local Font Access (desktop Chromium), *Every installed font*
-  is on: the browser asks once, when Capture is pressed, and the complete font list joins the capture.
-- Static mode makes no request beyond the page's own files. A public STUN server is used only if you tick it (a
-  third party then sees your IP address).
-- Server mode talks only to its own server. Nothing is stored unless you press *Send to server* with a token —
-  unless the server's operator started it with `--autosave`, in which case the page says so in a banner before
-  anything runs.
-- The stable ID is computed in the page and never sent on its own.
+- The camera and microphone checks read device names, controls and formats. The page keeps no image or sound.
+  Desktop browsers that support Local Font Access can include a full list of installed fonts with your permission.
+- Static mode keeps captures in your browser. If you enable the public STUN check, that service sees your IP address.
+- Server mode uses the page's own server for network checks. By default, the server stores a capture only when
+  you press *Send to server* with a token. The report includes the stable ID computed in your browser.
+- With `--autosave`, a banner announces automatic storage. The page requests camera and microphone access on
+  opening and starts a capture on the first tap or keypress, or after eight seconds. It sends the snapshot and
+  report automatically. If you grant font access later, the page can save an updated copy.
 
 ## Server reference
 
@@ -233,8 +236,9 @@ names). `install.sh` and the Docker image run it with these flags; it runs by ha
 | `--stun-port` | off | the STUN responder's UDP port |
 | `--p0f-socket PATH` | off | p0f's API socket (`p0f -s PATH`) |
 | `--autosave` (or `LDS_CAPTURE_AUTOSAVE=1`) | **off** | a collection page: every capture is stored without a token, the page asks for the camera on open, starts a capture by itself and shows a bottom banner saying that everything is stored |
+| `--rate N` | 30 | submissions one client address (IPv6: per /64) may store per hour; raise it when many devices share one network's address |
 
-Server-side limits: 4 MiB per submission, 30 submissions per client address (IPv6: per /64) per hour, 5000 runs per
+Server-side limits: 4 MiB per submission, 30 submissions per client address (IPv6: per /64) per hour (`--rate`), 5000 runs per
 inbox, and nothing is written when the disk would keep less than 512 MiB free. Short-lived tokens are lines `<token> <expiry, unix seconds>` in `<home>/compare-tokens`, read on every
 request (delete a line to revoke); their runs go to `inbox-compare/`.
 

@@ -157,6 +157,19 @@ def test_android_desktop_site_keeps_linux_hints_and_arm_code_paths(x86_host):
     assert rows(r)["audio.offline_render_hash"].plan == "APPLY"
 
 
+def test_android_desktop_site_uses_the_captured_browsers_android_icu():
+    snapshots = {"s1": desktop_tablet(), "s2": doc(LINUX)}
+    h = host(features=[*STOCK, "icu_android"])
+    r = resolve(profile(), snapshots, h)
+    assert "--lds-icu-data=android" in emulation.native_flags(r.env, h.features)
+    intl = rows(r)["capabilities.intl"]
+    assert intl.plan == "APPLY" and intl.requested == snapshots["s1"].value("capabilities", "intl")
+    older = resolve(profile(), snapshots, host())
+    assert rows(older)["capabilities.intl"].plan == "UNSUPPORTED"
+    linux = resolve(profile(sources={"capabilities": "s2"}), snapshots, h)
+    assert linux.env.icu_data is None
+
+
 def test_android_desktop_site_does_not_excuse_x86_profiles():
     tablet = desktop_tablet()
     declared = desktop_tablet()

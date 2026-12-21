@@ -3574,7 +3574,9 @@ class _Builder:
             why = HEAP_REASON + ("" if heap is not None else f"; {NOT_CAPTURED_SC8}")
             self.row("browser", "capabilities.js_heap", heap, plan="NOT_REQUESTED", reason=why)
         icu = v("intl")
-        android = emulation.android(env)
+        # A desktop site still uses the Android browser's ICU locale data.
+        capabilities = self.docs.get("capabilities")
+        android = emulation.android(env) or (capabilities is not None and android_desktop(capabilities))
         edge = (
             self.val("browser", "family") == "edge"
             and self.val("browser", "engine") == "blink"

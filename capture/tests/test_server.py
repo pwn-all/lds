@@ -384,6 +384,110 @@ class Proxy(unittest.TestCase):
             self.assertEqual(handler.client(request), want)
 
 
+RUN = json.dumps({"snapshot": {"format": "lds.device-snapshot", "observations": []}}).encode()
+
+
+class Requests(unittest.TestCase):
+    """What a client can send, byte for byte, to a server behind a proxy."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        dist = Path(tmp.name) / "dist"
+        dist.mkdir()
+        (dist / "index.html").write_text("<html><head></head><body></body></html>")
+        a = SimpleNamespace(home=f"{tmp.name}/home", dist=str(dist), behind_proxy=True, p0f_socket="", autosave=True,
+                            rate=1000, echo_port=0, stun_port=0, origin="")  # fmt: skip
+        self.st = server.State(a)
+        self.srv = server.Server(("127.0.0.1", 0), server.handler(self.st))
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.addCleanup(self.srv.server_close)
+        self.addCleanup(self.srv.shutdown)
+
+    def head(self, path: str = "/api/autosave", length: object = len(RUN), more: str = "") -> bytes:
+        size = "" if length is None else f"Content-Length: {length}\r\n"
+        text = f"POST {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n{size}{more}\r\n"
+        return text.encode("latin-1")
+
+    def talk(self, data: bytes) -> list[int]:
+        """The status codes of everything the server answers to `data` before it closes the connection."""
+        with socket.create_connection(self.srv.server_address, 5) as s:
+            s.sendall(data)
+            s.shutdown(socket.SHUT_WR)
+            out = b""
+            while part := s.recv(65536):
+                out += part
+        return [int(x[:3]) for x in out.split(b"HTTP/1.1 ")[1:]]
+
+    def stored(self) -> int:
+        return len(list(self.st.inbox.glob("*.json")))
+
+    def test_a_refused_body_is_never_the_next_request(self) -> None:
+        inner = b"GET /api/net HTTP/1.1\r\nHost: x\r\n\r\n"
+        after = self.head() + RUN
+        n = len(inner)
+        self.assertEqual(self.talk(self.head("/api/submit", n) + inner + after), [401, 201])
+        self.assertEqual(self.talk(self.head("/nothing", n) + inner + after), [404, 201])
+        self.assertEqual(self.talk(self.head(length=n).replace(b"json", b"text") + inner + after), [415, 201])
+        # a length that is missing, doubled, not a number or over the limit: the answer ends the connection
+        self.assertEqual(self.talk(self.head(length=None) + inner), [411])
+        self.assertEqual(self.talk(self.head(length=n, more="Content-Length: 0\r\n") + inner), [411])
+        self.assertEqual(self.talk(self.head(length="+3") + inner), [411])
+        self.assertEqual(self.talk(self.head(length=server.MAX_BODY + 1) + inner), [413])
+        chunked = self.head(length=n, more="Transfer-Encoding: chunked\r\n")
+        self.assertEqual(self.talk(chunked + inner), [411])
+        self.assertEqual(self.talk(b"GET / HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" % n + inner), [200])
+
+    def test_malformed_requests_get_an_answer(self) -> None:
+        bad = self.head("/api/submit", more="Authorization: Bearer \xe9" + "x" * 40 + "\r\n")
+        self.assertEqual(self.talk(bad + RUN), [401])
+        self.assertEqual(self.talk(self.head(more="X-Forwarded-For: a:b\r\n") + RUN), [400])
+        for path in (b"/a\0b.js", b"/" + b"a" * 300 + b".js"):
+            self.assertEqual(self.talk(b"GET " + path + b" HTTP/1.1\r\nHost: x\r\n\r\n"), [404])
+
+    def test_only_json_numbers_are_stored(self) -> None:
+        for value in (b"NaN", b"-Infinity", b"1e999"):
+            body = RUN.replace(b"[]", b"[" + value + b"]")
+            self.assertEqual(self.talk(self.head(length=len(body)) + body), [400])
+        self.assertEqual(self.stored(), 0)
+
+    def test_a_slow_body_and_a_busy_server(self) -> None:
+        with mock.patch.object(server, "BODY_TIME", 0.3), socket.create_connection(self.srv.server_address, 5) as s:
+            start = time.monotonic()
+            s.sendall(self.head() + RUN[:5])
+            self.assertEqual(s.recv(100), b"")
+            self.assertLess(time.monotonic() - start, 3)
+        for _ in range(server.WORKERS):  # also: the slow body gave its worker back
+            self.assertTrue(self.st.workers.acquire(timeout=1))
+        with mock.patch.object(server, "WAIT", 0.1):
+            self.assertEqual(self.talk(self.head() + RUN), [503])
+        self.st.workers.release()
+        self.assertEqual(self.talk(self.head() + RUN), [201])
+
+    def test_connections_and_counted_clients_are_bounded(self) -> None:
+        for _ in range(server.MAX_CONNECTIONS):
+            self.srv.slots.acquire()
+        self.assertEqual(self.talk(b""), [])
+        with socket.create_connection(self.srv.server_address, 5) as s:
+            self.assertEqual(s.recv(100), b"")  # closed unanswered
+        self.srv.slots.release()
+        self.assertEqual(self.talk(self.head() + RUN), [201])
+        with mock.patch.object(server, "MAX_CLIENTS", 3):
+            for client in "abcad":
+                self.assertTrue(self.st.allowed(client))
+            self.assertEqual(list(self.st.hits), ["c", "a", "d"])  # the longest silent one went
+        self.st.rate = (1, 3600)
+        self.assertFalse(self.st.allowed("a"))
+        self.st.rate = (1, 0)
+        self.assertTrue(self.st.allowed("a"))
+        self.assertEqual(list(self.st.hits), ["a"])  # the others' window is over
+
+    def test_an_ipv6_client_is_its_64(self) -> None:
+        for address in ("2001:db8::1", "2001:db8::2", "::ffff:192.0.2.1", "192.0.2.1"):
+            self.assertEqual(self.talk(self.head(more=f"X-Forwarded-For: {address}\r\n") + RUN), [201])
+        self.assertEqual({k: len(v) for k, v in self.st.hits.items()}, {"20010db800000000": 2, "192.0.2.1": 2})
+
+
 class Autosave(unittest.TestCase):
     """--autosave: every capture is stored without a token, and the page is told so."""
 

@@ -203,6 +203,11 @@ async def evaluate(
     from playwright.async_api import async_playwright
 
     environment = {**os.environ, **(env or {}), **({"DISPLAY": display} if display else {})}
+    if processes and sys.platform.startswith("linux"):
+        # A zygote child rewrites /proc/<pid>/cmdline into the zygote's argv and environment.
+        # A short environment cuts that title off, and switches at the end of it (Chromium writes
+        # the title from the sorted switch map) vanish from the listing the child still received.
+        environment["LDS_CMDLINE_PAD"] = "x" * 16384
     async with async_playwright() as pw:
         browser = await pw.chromium.launch(
             executable_path=str(NATIVE), headless=display is None, args=[*SESSION_GPU_FLAGS, *args], env=environment

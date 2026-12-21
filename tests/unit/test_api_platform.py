@@ -2,10 +2,11 @@
 0040): build.sh's table, the launch switches, the validator's rows and the Device Lab plan and report, on
 synthetic tables and snapshots. The real browser proves them in tests/integration/test_native_api_platform.py."""
 
-import importlib.util
 import json
 import os
 import re
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -19,10 +20,7 @@ from lds.services.consistency import NATIVE, PATCHED, UNSUPPORTED, Context, vali
 from tests.unit.test_device_accuracy import FEATURES, profile, rows_of, snap
 
 REPO = Path(__file__).resolve().parents[2]
-spec = importlib.util.spec_from_file_location("patchtool", REPO / "native/chromium/patchtool.py")
-assert spec and spec.loader
-patchtool = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(patchtool)
+PATCHTOOL = REPO / "native/chromium/patchtool.py"
 
 # A table as build.sh writes it (the real one of Chromium 157 is larger: patchtool.blink_features of the tree)
 TABLE = {
@@ -64,16 +62,20 @@ def test_the_table_lists_per_platform_the_features_stable_there_whose_status_dif
         {"name": "MacWin", "status": {"Mac": "stable", "Win": "stable"}},
         {"name": "NoStatus"},
     ]
-    src = tmp_path / patchtool.RUNTIME_FEATURES
+    src = tmp_path / "third_party/blink/renderer/platform/runtime_enabled_features.json5"
     src.parent.mkdir(parents=True)
     src.write_text(json.dumps({"parameters": {}, "data": features}))
-    assert patchtool.blink_features(tmp_path) == {
+    before = sys.modules.get("json5"), sys.path.copy()
+    # Run the build command in its own interpreter so the stand-in never shadows Chromium's parser.
+    output = subprocess.check_output([sys.executable, PATCHTOOL, "blink-features", tmp_path])
+    assert json.loads(output) == {
         "Android": ["AndroidOnly", "Everywhere"],
         "ChromeOS": ["Everywhere", "NotAndroid"],
         "Linux": ["Everywhere", "NotAndroid"],
         "Mac": ["Everywhere", "MacWin", "NotAndroid"],
         "Win": ["Everywhere", "MacWin", "NotAndroid"],
     }
+    assert (sys.modules.get("json5"), sys.path) == before
 
 
 def _pristine(path: str) -> str:

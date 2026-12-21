@@ -161,7 +161,9 @@ async def test_date_field_theme_and_scrollbars_in_page_and_oopif(api, container,
           const s = getComputedStyle(i)
           const box = document.createElement('div'); box.style.cssText = 'width:100px;height:100px;overflow:scroll'
           document.body.append(box)
-          return {display: s.display, width: s.width, background: s.backgroundColor, box: s.boxSizing,
+          const tick = type => { const c = document.createElement('input'); c.type = type
+            document.body.append(c); return [c.offsetWidth, c.offsetHeight] }
+          return {ticks: [...tick('checkbox'), ...tick('radio')], display: s.display, width: s.width, background: s.backgroundColor, box: s.boxSizing,
                   border: [s.borderLeftWidth, s.borderRightWidth],
                   padding: [s.paddingLeft, s.paddingRight],
                   scrollbar: box.offsetWidth - box.clientWidth}
@@ -182,6 +184,8 @@ async def test_date_field_theme_and_scrollbars_in_page_and_oopif(api, container,
             assert page["scrollbar"] == frame["scrollbar"] == 0, (page, frame)
         else:  # the platform's classic scrollbar, the same width in the cross-site frame
             assert page["scrollbar"] == frame["scrollbar"] > 0, (page, frame)
+        # Android's checkbox and radio button are 16 px, the desktop's 13 px
+        assert page["ticks"] == frame["ticks"] == [16 if mobile else 13] * 4, (page, frame)
         assert page["box"] == "content-box" and frame["box"] == "border-box", (page, frame)
         extra = sum(px(part) for part in (*frame["border"], *frame["padding"]))
         assert abs(px(frame["width"]) - px(page["width"]) - extra) < 0.05, (page, frame)

@@ -584,7 +584,11 @@ def noise_key(build: Any, env: BrowserEnvironmentConfig) -> list[Any]:
     fonts = env.fonts.model_dump(mode="json") if env.fonts else None
     if fonts:
         del fonts["auto_substitute"]  # the resolved aliases determine which fonts render
-        for empty in ("faces", "fallback", "library_only"):  # retain existing baselines without pins, fallback, ...
+        # Keep existing baselines for profiles without these settings. An empty Android probe differs
+        # from no probe, since it excludes the measured weight aliases.
+        if fonts["android_probe"] is None:
+            del fonts["android_probe"]
+        for empty in ("faces", "fallback", "library_only", "local_aliases"):
             if not fonts[empty]:
                 del fonts[empty]
     ident = [build.version, sha or build.path] if build else None

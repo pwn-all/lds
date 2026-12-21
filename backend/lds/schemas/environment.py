@@ -589,6 +589,10 @@ class FontSet(Strict):
     aliases: dict[str, str] = Field(default_factory=dict, max_length=2000)
     # Captured aliases also used as local() names for a substitute's regular face.
     local_aliases: list[str] = Field(default_factory=list, max_length=2000)
+    # Family names the Windows probe missed even though their base family matched (patch 0104).
+    windows_suffix_exclusions: list[Annotated[str, Field(pattern=r"^[A-Za-z0-9 -]{1,64}$")]] = Field(
+        default_factory=list, max_length=32
+    )
     auto_substitute: bool = False
     # The Android release whose fonts.xml builds the profile's closed fontconfig (lds.runtime.browser.android_fonts:
     # its families, aliases and fallback chains); `families` and `aliases` are then the names it gives pages.

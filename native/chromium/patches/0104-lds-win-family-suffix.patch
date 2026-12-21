@@ -1,13 +1,21 @@
-LDS-Features: font_family_suffix_win
+LDS-Features: font_family_suffix_win font_suffix_exclusions
 --- a/lds/font_fallback_unittest.cc
 +++ b/lds/font_fallback_unittest.cc
-@@ -128,6 +128,26 @@
+@@ -128,6 +128,34 @@
    EXPECT_STREQ(PickWin(0x3042, kWin11, {"Yu Gothic", "MS PGothic"}), "Yu Gothic");  // あ
  }
  
 +// Patch 0104: Chrome on Windows' family words (font_cache_skia_win.cc), the weight's before the
 +// stretch's, ASCII case ignored; a name that is only the word has none.
 +TEST(LdsFontFallbackTest, WindowsFamilySuffix) {
++  EXPECT_EQ(content::lds::LdsSwitchProblem("lds-font-suffix-exclusions", "A Light,B Narrow"),
++            nullptr);
++  EXPECT_NE(content::lds::LdsSwitchProblem("lds-font-suffix-exclusions", "A Light,"),
++            nullptr);
++  const std::string excluded[] = {"Roboto Condensed"};
++  EXPECT_FALSE(LdsWindowsFamilySuffix("ROBOTO condensed", excluded));
++  EXPECT_EQ(LdsWindowsFamilySuffix("Roboto Condensed")->family, "Roboto");
++  EXPECT_EQ(LdsWindowsFamilySuffix("Arial Narrow", excluded)->stretch, 75.0f);
 +  const auto heavy = LdsWindowsFamilySuffix("Franklin Gothic Heavy");
 +  ASSERT_TRUE(heavy);
 +  EXPECT_EQ(heavy->family, "Franklin Gothic");
@@ -38,15 +46,16 @@ LDS-Features: font_family_suffix_win
  #include <vector>
  
  #include "base/base64.h"
-@@ -26,6 +27,7 @@
+@@ -26,6 +27,8 @@
  #include "base/functional/function_ref.h"
  #include "base/json/json_reader.h"
  #include "base/no_destructor.h"
++#include "base/strings/string_split.h"
 +#include "base/strings/string_util.h"
  #include "base/values.h"
  #include <unicode/uchar.h>
  #include <unicode/uscript.h>
-@@ -394,6 +396,48 @@
+@@ -394,6 +397,63 @@
    return out;
  }
  
@@ -62,7 +71,22 @@ LDS-Features: font_family_suffix_win
 +  float stretch = 0;
 +};
 +
-+inline std::optional<WindowsFamilySuffix> LdsWindowsFamilySuffix(std::string_view family) {
++// A probe can find the base family without finding this name. Only suppress the
++// synthetic match, after the ordinary family lookup has failed.
++inline const std::vector<std::string>& LdsSuffixExclusions() {
++  static const base::NoDestructor<std::vector<std::string>> names(base::SplitString(
++      base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII("lds-font-suffix-exclusions"),
++      ",", base::KEEP_WHITESPACE, base::SPLIT_WANT_NONEMPTY));
++  return *names;
++}
++
++inline std::optional<WindowsFamilySuffix> LdsWindowsFamilySuffix(
++    std::string_view family, base::span<const std::string> excluded = {}) {
++  if (std::ranges::any_of(excluded, [&](const std::string& name) {
++        return base::EqualsCaseInsensitiveASCII(family, name);
++      })) {
++    return std::nullopt;
++  }
 +  static constexpr std::pair<std::string_view, int> kWeights[] = {
 +      {" thin", 100},      {" extralight", 200}, {" ultralight", 200}, {" light", 300},
 +      {" regular", 400},   {" medium", 500},     {" demibold", 600},   {" semibold", 600},
@@ -117,7 +141,7 @@ LDS-Features: font_family_suffix_win
 +      alternate_name != AlternateFontName::kLocalUniqueFace &&
 +      alternate_name != AlternateFontName::kLastResort) {
 +    if (const std::optional<lds::WindowsFamilySuffix> suffix =
-+            lds::LdsWindowsFamilySuffix(creation_params.Family().Utf8())) {
++            lds::LdsWindowsFamilySuffix(creation_params.Family().Utf8(), lds::LdsSuffixExclusions())) {
 +      FontDescription adjusted = font_description;
 +      if (suffix->weight) {
 +        adjusted.SetWeight(FontSelectionValue(suffix->weight));
@@ -132,3 +156,26 @@ LDS-Features: font_family_suffix_win
    if (!typeface)
      return nullptr;
  
+--- a/content/app/lds_switches_c.inc
++++ b/content/app/lds_switches_c.inc
+@@ -241,6 +241,20 @@
+      .problem = [](std::string_view v) -> const char* {
+        return media::LdsParseVideoDevices(v) ? nullptr : "not empty or 1..16 paths /dev/videoN";
+      }},
++    // patch 0104: names absent from the Windows device's family probe
++    {.name = "lds-font-suffix-exclusions",
++     .problem = [](std::string_view v) -> const char* {
++       const auto names = base::SplitStringPiece(v, ",", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL);
++       if (names.empty() || names.size() > 32 || std::ranges::any_of(names, [](std::string_view n) {
++             return n.empty() || n.size() > 64 || !std::ranges::all_of(n, [](char c) {
++               return base::IsAsciiAlphaNumeric(c) || c == ' ' || c == '-';
++             });
++           })) {
++         return "expected 1..32 comma-separated ASCII family names";
++       }
++       return nullptr;
++     },
++     .needs = "lds-font-platform"},
+     // patch 0053 (font_fallback): an Android profile's fonts.xml families for the character
+     // fallback, base64 JSON (third_party/blink/public/common/lds_font_fallback.h)
+     {.name = "lds-font-fallback",

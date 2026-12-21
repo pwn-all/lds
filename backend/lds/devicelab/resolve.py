@@ -5245,14 +5245,19 @@ class _Builder:
         # The device probe finds script and symbol fonts by local() even when its text falls back for every
         # glyph. Keep the same regular face available under the captured name as under the CSS family alias.
         local_aliases = []
+        exclusions = []
         if not self.webkit_session and not custom and self.val("fonts", "method") == "probe":
-            from lds.services.font_presets import LATIN_KINDS
+            from lds.services.font_presets import LATIN_KINDS, windows_suffix_exclusions
 
+            candidates = self.val("fonts", "candidates")
+            if osn == "windows" and isinstance(candidates, int) and candidates >= 595:
+                exclusions = windows_suffix_exclusions(wanted)
             local_aliases = [n for n, (_, kind) in chosen.items() if kind not in LATIN_KINDS and kind != "metric"]
         self.env["fonts"] = FontSet(
             families=sorted([*have, *subs, *hidden]),
             aliases=subs,
             local_aliases=local_aliases,
+            windows_suffix_exclusions=exclusions,
             faces=faces,
             fallback=fallback,
             library_only=only,

@@ -641,7 +641,7 @@ def pointer_settings(env: BrowserEnvironmentConfig) -> str | None:
 # Features a launch uses only when a profile asks for them: --lds-font-render=system (win-0033,
 # mac-0033: this host's own text stack) and --lds-noise-surfaces; the launch hands them to native_flags with
 # NATIVE_FEATURES (a build without them keeps the portable stack, or the plan is refused)
-GATED_FEATURES = frozenset({"font_render_system", "noise_surfaces"})
+GATED_FEATURES = frozenset({"font_render_system", "noise_surfaces", "font_suffix_exclusions"})
 NATIVE_FEATURES = frozenset(
     {
         "user_agent",
@@ -1887,6 +1887,8 @@ def native_flags(env: BrowserEnvironmentConfig, features: frozenset[str], camera
         flags.append("--lds-font-render=system")
     elif (fp := font_platform(env)) and "font_platform" in features and env.font_render == "portable":
         flags.append(f"--lds-font-platform={fp}")
+        if fp == "win" and "font_suffix_exclusions" in features and env.fonts and env.fonts.windows_suffix_exclusions:
+            flags.append("--lds-font-suffix-exclusions=" + ",".join(env.fonts.windows_suffix_exclusions))
         if (sf := system_fonts(env)) and "system_fonts" in features:  # patch 0033: font: menu, status-bar...
             flags.append(f"--lds-system-fonts={system_fonts_switch(sf)}")
     aa = audio_arch(env)

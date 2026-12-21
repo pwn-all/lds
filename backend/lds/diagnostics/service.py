@@ -596,7 +596,7 @@ def noise_key(build: Any, env: BrowserEnvironmentConfig) -> list[Any]:
         # from no probe, since it excludes the measured weight aliases.
         if fonts["android_probe"] is None:
             del fonts["android_probe"]
-        for empty in ("faces", "fallback", "library_only", "local_aliases"):
+        for empty in ("faces", "fallback", "library_only", "local_aliases", "windows_suffix_exclusions"):
             if not fonts[empty]:
                 del fonts[empty]
     ident = [build.version, sha or build.path] if build else None

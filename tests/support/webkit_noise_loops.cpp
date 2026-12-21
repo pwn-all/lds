@@ -29,11 +29,12 @@ static bool ldsTestSupports(const char* feature)
 #define dataLogLn(message) std::fprintf(stderr, "%s\n", message)
 #define __builtin_cpu_init() (void)0
 #define __builtin_cpu_supports(feature) ldsTestSupports(feature)
+#include <chrono>
 #include <thread>
 #include <utility>
 inline constexpr const char* operator""_s(const char* s, size_t) { return s; }
 namespace WTF {
-inline int numberOfProcessorCores() { return 4; }
+inline int numberOfProcessorCores() { return 8; }
 struct Thread {
     void detach() { }
     Thread* operator->() { return this; }
@@ -117,16 +118,18 @@ int main(int argc, char** argv)
         std::vector<uint8_t> want(src);
         ldsNoiseRectRows(rule, want.data(), stride, w, h, bgra, 0, w, 0, h, want.data(), stride, nullptr, nullptr);
         std::atomic<bool> ok { true };
-        auto runCaller = [&] {
-            for (int r = 0; r < 10; ++r) {
+        auto runCaller = [&](bool pauseBetween) {
+            for (int r = 0; r < 20; ++r) {
+                if (pauseBetween && (r & 3) == 0)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 std::vector<uint8_t> buf(src);
                 ldsNoiseRect(rule, buf.data(), stride, w, h, bgra, 0, w, 0, h, buf.data(), stride);
                 if (buf != want)
                     ok.store(false, std::memory_order_relaxed);
             }
         };
-        std::thread other(runCaller);
-        runCaller();
+        std::thread other(runCaller, false);
+        runCaller(true);
         other.join();
         std::printf(ok.load() ? "same\n" : "different\n");
         return 0;

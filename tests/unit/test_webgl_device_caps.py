@@ -305,3 +305,19 @@ def test_gpu_cgroup_share(tmp_path):
 def test_the_gpu_row_is_a_throttle_row():
     row = ExpectedRow(adapter="performance", parameter=GPU_THROTTLE, requested=1.0, plan="UNSUPPORTED")
     assert throttle_row(row, None).result == "UNSUPPORTED"
+
+
+def test_max_varying_components_must_match_four_times_vectors():
+    """ANGLE reports GL_MAX_VARYING_COMPONENTS as 4 * maxVaryingVectors (Context.cpp), never caps.maxVaryingComponents:
+    a captured value that differs (such as a farbled 119 for 30 vectors) must be UNSUPPORTED rather than MISMATCH."""
+    r_ok, rows_ok = plan(pixel(), host(no_gpu()))
+    assert rows_ok["gpu.webgl.limits.MAX_VARYING_COMPONENTS"].plan == "APPLY"
+    assert r_ok.env.webgl_caps.limits["MAX_VARYING_COMPONENTS"] == 120
+
+    farbled = pixel(**{"gpu:webgl2.limits": {**PIXEL_LIMITS2, "MAX_VARYING_COMPONENTS": 119}})
+    r_bad, rows_bad = plan(farbled, host(no_gpu()))
+    row = rows_bad["gpu.webgl.limits.MAX_VARYING_COMPONENTS"]
+    assert row.plan == "UNSUPPORTED"
+    assert "4 * MAX_VARYING_VECTORS (120 for 30 vectors), not 119" in row.reason
+    assert "MAX_VARYING_COMPONENTS" not in r_bad.env.webgl_caps.limits
+    assert rows_bad["gpu.webgl.limits.MAX_VARYING_VECTORS"].plan == "APPLY"

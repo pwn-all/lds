@@ -364,6 +364,50 @@ def test_a_crashed_web_process_ends_the_run_with_the_reason(monkeypatch):
 
 
 @needs_webkit
+@pytest.mark.parametrize(
+    ("path", "title"),
+    [("/redirect", "end"), ("/later", "end"), ("/download", "download"), ("/file", None), ("/refused", None)],
+)
+def test_a_load_the_page_replaces_is_not_a_failed_load(path, title):
+    """A script that navigates on before the load is over ends on the page it goes to, a download leaves the page;
+    no page at all (the address is a file, nothing listens there) is an error."""
+    pages = {
+        "/redirect": "<title>start</title><img src=/slow><script>location.href = '/end'</script>",
+        "/later": "<title>start</title><img src=/slow><script>setTimeout(() => location.href = '/end', 50)</script>",
+        "/download": "<title>download</title><img src=/slow><script>location.href = '/file'</script>",
+        "/end": "<title>end</title>",
+    }
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path == "/slow":
+                time.sleep(1)
+            body = pages.get(self.path, "").encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html" if self.path in pages else "application/octet-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            with contextlib.suppress(ConnectionError):
+                self.wfile.write(body)
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        port = 1 if path == "/refused" else server.server_port
+        try:
+            url = f"http://127.0.0.1:{port}{path}"
+            if title is None:
+                with pytest.raises(RuntimeError, match="load failed: "):
+                    webkit.run({}, url, script="document.title", timeout_ms=15000)
+            else:
+                assert webkit.run({}, url, script="document.title", timeout_ms=15000)["result"] == title
+        finally:
+            server.shutdown()
+
+
+@needs_webkit
 def test_webkit_touch_pointer_and_hover_are_engine_parameters():
     """native/webkit 0007: an iPhone's maxTouchPoints, touch events and coarse pointer without hover on the page,
     and no maxTouchPoints in a worker (as in Safari); without the parameters the engine's own mouse values stay."""

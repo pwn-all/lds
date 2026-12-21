@@ -431,9 +431,8 @@ class Session:
         self.spin(timeout, lambda: self.state["loaded"] > seen or self.state["error"])
         if self.state["crashed"]:
             raise RuntimeError(f"web process crashed: {self.state['crashed']}")
-        if self.state["error"]:  # runner.py's: a failed load (a refused certificate) runs the script on what shows
-            sys.stderr.write(f"{self.state['error']}\n")
-            return
+        if self.state["error"]:  # as runner.py: no script on what shows after a failed load (a refused certificate)
+            raise RuntimeError(self.state["error"])
         if self.state["loaded"] == seen:
             raise RuntimeError("timed out")
 
@@ -502,6 +501,12 @@ _S: list = []  # the run's Session: the delegates' methods answer for it (one pe
 _CLASSES: dict = {}
 
 
+def _load_failed(error) -> None:
+    """Not for a load the page replaced by its own navigation (NSURLErrorCancelled): that one finishes or fails."""
+    if (str(error.domain()), int(error.code())) != ("NSURLErrorDomain", -999):
+        _S[0].state["error"] = f"load failed: {error.localizedDescription()}"
+
+
 def _classes() -> dict:
     """The Objective-C delegate classes (defined once per process), with the protocols PyObjC takes the blocks'
     signatures from; WebKit's private delegate calls get their signatures here."""
@@ -541,10 +546,10 @@ def _classes() -> dict:
             _S[0].state["loaded"] += 1
 
         def webView_didFailNavigation_withError_(self, view, nav, error) -> None:
-            _S[0].state["error"] = f"load failed: {error.localizedDescription()}"
+            _load_failed(error)
 
         def webView_didFailProvisionalNavigation_withError_(self, view, nav, error) -> None:
-            _S[0].state["error"] = f"load failed: {error.localizedDescription()}"
+            _load_failed(error)
 
         def webViewWebContentProcessDidTerminate_(self, view) -> None:
             _S[0].state["crashed"] = _S[0].state["crashed"] or "crashed"

@@ -501,21 +501,45 @@ def main() -> None:
 
     # settle_ms lets a dynamic page (a fingerprinting test) finish computing after load before we read/screenshot it
     settle_ms = int(req.get("settle_ms", 0))
-    done = {"fired": False, "failed": None}
+    done = {"fired": False, "committed": False, "failed": None, "interrupted": None}
     serving = action == "serve"
 
-    def on_failed(wv, event, uri, error) -> bool:
-        if not done["fired"]:  # FINISHED follows: the page the script would run on is not the one requested
-            done["failed"] = f"load failed: {uri}: {error.message}"
+    def on_failed(wv, event, uri, error) -> bool:  # FINISHED follows
+        if done["fired"]:
+            return False
+        why = f"load failed: {uri}: {error.message}"
+        if error.matches(WebKit2.network_error_quark(), WebKit2.NetworkError.CANCELLED) or error.matches(
+            WebKit2.policy_error_quark(), WebKit2.PolicyError.FRAME_LOAD_INTERRUPTED_BY_POLICY_CHANGE
+        ):
+            done["interrupted"] = why  # by the page's own navigation or download
+        else:
+            done["failed"] = why  # the page the script would run on is not the one requested
+        return False
+
+    def interrupted(why) -> bool:
+        """The page navigated on (the next FINISHED acts), or stays: a download, or no page at all."""
+        if not done["fired"] and not view.is_loading():
+            if not done["committed"]:
+                done["failed"] = why
+            finished()
         return False
 
     def on_load(wv, event):
+        if event == WebKit2.LoadEvent.COMMITTED:
+            done["committed"] = True
         if event != WebKit2.LoadEvent.FINISHED:
             return
         if serving:
             emit({"type": "url", "url": wv.get_uri()})
         if done["fired"]:
             return
+        why, done["interrupted"] = done["interrupted"], None
+        if why and not done["failed"]:
+            GLib.timeout_add(500, interrupted, why)
+            return
+        finished()
+
+    def finished() -> None:
         done["fired"] = True  # a page can fire FINISHED more than once (subframes); act once
         if done["failed"] and not serving:
             out.update(ok=False, error=done["failed"])

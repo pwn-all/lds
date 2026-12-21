@@ -229,6 +229,12 @@ def test_chunks_on_threads_equal_one_pass(loops):
         for x0, x1, y0, y1 in ((0, w, 0, h), (40, 690, 3, 517), (0, w, 100, 520), (1, w - 1, 1, 30)):
             out = run(loops, isa, ["chunks", rule, order, w, h, x0, x1, y0, y1], bytes(px)).split()
             assert out[0] == b"same" and int(out[1]) > 100, (isa, rule, order, x0, x1, y0, y1, out)
+    # 1000x1000 splits into 16 row chunks (63/55 rows) across up to 6 threads
+    big_w, big_h = 1000, 1000
+    big_px = bytes(((x * 7 + y * 13) & 0xFF) if c < 3 else 255 for y in range(big_h) for x in range(big_w) for c in range(4))
+    for x0, x1, y0, y1 in ((0, big_w, 0, big_h), (1, big_w - 1, 1, big_h - 1)):
+        out = run(loops, cpu_isa(), ["chunks", "webgl", "rgba", big_w, big_h, x0, x1, y0, y1], big_px).split()
+        assert out[0] == b"same" and int(out[1]) > 1000, (x0, x1, y0, y1, out)
     # Concurrent callers and repeated back-to-back calls share the atomic WorkerPool cleanly
     for rule in M.S:
         assert run(loops, cpu_isa(), ["concurrent", rule, "rgba", w, h], bytes(px)).strip() == b"same"

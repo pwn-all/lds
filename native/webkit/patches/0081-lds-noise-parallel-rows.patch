@@ -173,7 +173,7 @@ LDS-Features: noise_parallel_rows
          if (count(y) * rowLoops.dense >= w) {
              // Every pixel of the row is written.
              rowLoops.apply[out != in](out != in ? in : nullptr, out, x1 - x0, r, b, keyPx, select, up + x0, mid + x0, down + x0, lsb + x0, canonRow + size_t { 4 } * x0, pairedRow + size_t { 4 } * x0);
-@@ -739,7 +792,181 @@
+@@ -739,7 +792,191 @@
                  lds_noise::store(p, lds_noise::apply(o, c, lds_noise::load(pairedRow + size_t { 4 } * x), lds_noise::hash(c, r, b, keyPx, mid[x + 2] + mid[x] + down[x + 1] + up[x + 1]), select, lsb[x]));
              });
          }
@@ -192,7 +192,14 @@ LDS-Features: noise_parallel_rows
 +
 +inline int helperCount()
 +{
-+    static const int count = std::clamp(WTF::numberOfProcessorCores() - 1, 0, 3);
++    static const int count = [] {
++        const int cores = WTF::numberOfProcessorCores();
++        if (cores <= 1)
++            return 0;
++        if (cores <= 4)
++            return cores - 1;
++        return std::min(cores - 2, 5);
++    }();
 +    return count;
 +}
 +
@@ -326,8 +333,11 @@ LDS-Features: noise_parallel_rows
 +// thread reads bytes another writes (a change keeps the canonical form the rules read anyway).
 +inline void ldsNoiseRect(LDSNoiseRule rule, const uint8_t* src, size_t stride, int w, int h, bool bgra, int x0, int x1, int y0, int y1, uint8_t* dst, size_t dstStride, uint8_t* clearBase = nullptr)
 +{
-+    const int rows = y1 - y0, step = std::max((rows + 15) / 16, ((1 << 17) + x1 - x0 - 1) / std::max(x1 - x0, 1));
-+    if (!ldsNoiseKey() || x0 >= x1 || rows <= step || lds_noise::helperCount() <= 0)
++    const int cols = x1 - x0, rows = y1 - y0;
++    if (!ldsNoiseKey() || cols <= 0 || rows <= 0 || int64_t { cols } * rows < (int64_t { 1 } << 18) || lds_noise::helperCount() <= 0)
++        return ldsNoiseRectRows(rule, src, stride, w, h, bgra, x0, x1, y0, y1, dst, dstStride, nullptr, nullptr, clearBase);
++    const int step = std::max((rows + 15) / 16, ((1 << 15) + cols - 1) / cols);
++    if (rows <= step)
 +        return ldsNoiseRectRows(rule, src, stride, w, h, bgra, x0, x1, y0, y1, dst, dstStride, nullptr, nullptr, clearBase);
 +    const int chunks = (rows + step - 1) / step;
 +    const size_t rowBytes = size_t { 4 } * w;
@@ -355,7 +365,7 @@ LDS-Features: noise_parallel_rows
  }
  
  // ldsNoiseRect over whole rows, written to the same rows of `dst` (same layout; may be `src`).
-@@ -758,7 +985,7 @@
+@@ -758,7 +995,7 @@
  {
      using namespace lds_noise;
      const uint64_t keyPx = ldsNoiseMix(key ^ 0x706978656c730000u); // "pixels"

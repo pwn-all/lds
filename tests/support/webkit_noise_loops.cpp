@@ -34,7 +34,7 @@ static bool ldsTestSupports(const char* feature)
 #include <utility>
 inline constexpr const char* operator""_s(const char* s, size_t) { return s; }
 namespace WTF {
-inline int numberOfProcessorCores() { return 4; }
+inline int numberOfProcessorCores() { return 8; }
 struct Thread {
     void detach() { }
     Thread* operator->() { return this; }

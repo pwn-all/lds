@@ -129,12 +129,11 @@ class DiagnosticsExtension:
 
     async def _press(self, target: str) -> None:
         """A press in the capture page's corner, as the person's tap on the device (its browser.tap): a
-        phone profile's browser makes the mouse a finger (patch 0042), a desktop's stays a mouse. A second after the
-        page itself is there: a cold session's tab can still show about:blank a second after its navigation, the
-        press then goes to that document, and the page's AudioContext never runs (audio.output_latency "nothing
-        observed").
-        The document complete, not interactive: its module script (the pointerdown listener) runs after interactive,
-        and on a busy Mac host the press can come before it (browser.tap "nothing observed")."""
+        phone profile's browser makes the mouse a finger (patch 0042), a desktop's stays a mouse. Waits until
+        /lab.html is complete (module script and pointerdown listener registered), brings the tab to the front,
+        and retries pressing until the page reports sticky user activation (navigator.userActivation.hasBeenActive),
+        so a press dropped before first paint or under load never leaves audio.output_latency or browser.tap
+        unobserved."""
         found = None
         for _ in range(150):  # 15 s at most for the page's document
             await asyncio.sleep(0.1)
@@ -148,13 +147,28 @@ class DiagnosticsExtension:
                 path, _, state = str(((got or {}).get("result") or {}).get("value") or "").partition(" ")
                 if path.endswith("/lab.html") and state == "complete":
                     break
+        else:
+            return
         if found is None:
             return
-        await asyncio.sleep(1.0)
-        for kind in ("mousePressed", "mouseReleased"):
+        await asyncio.sleep(0.2)  # let the first paint commit before dispatching input
+        with contextlib.suppress(CdpError, CdpClosed, TimeoutError):
+            await self.host.cdp.send("Page.bringToFront", {}, found[1])
+        active = "Boolean(navigator.userActivation && navigator.userActivation.hasBeenActive)"
+        for _ in range(60):  # retry until sticky activation lands (cancelled once /result arrives)
+            found = self.host.supervisor.page_session(target)
+            if found is None:
+                return
+            for kind in ("mousePressed", "mouseReleased"):
+                with contextlib.suppress(CdpError, CdpClosed, TimeoutError):
+                    params = {"type": kind, "x": 2, "y": 2, "button": "left", "clickCount": 1}
+                    await self.host.cdp.send("Input.dispatchMouseEvent", params, found[1])
+            await asyncio.sleep(0.25)
             with contextlib.suppress(CdpError, CdpClosed, TimeoutError):
-                params = {"type": kind, "x": 2, "y": 2, "button": "left", "clickCount": 1}
-                await self.host.cdp.send("Input.dispatchMouseEvent", params, found[1])
+                params = {"expression": active, "returnByValue": True}
+                got = await self.host.cdp.send("Runtime.evaluate", params, found[1])
+                if (got or {}).get("result", {}).get("value") is True:
+                    return
 
     async def run(self, params: dict[str, Any]) -> dict[str, Any]:
         query = {"stun": str(params["stun"])} if params.get("stun") else {}

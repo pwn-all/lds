@@ -5067,7 +5067,7 @@ class _Builder:
         self.env["fonts"] = FontSet(
             families=sorted([*have, *subs, *hidden]), aliases=subs, faces=faces, fallback=fallback, library_only=only
         ).model_dump()
-        reason = f"the families on {where}" if missing else f"all families are on {where}"
+        reason = f"the families on {where}" if missing or chosen else f"all families are on {where}"
         if custom and not self.cfg.fonts.families:
             reason = f"the platform's preset (lds.services.font_presets): {reason}"
         metric = {f: t for f, (t, how) in chosen.items() if how == "metric"}
@@ -5077,7 +5077,7 @@ class _Builder:
                 f"{f} → {t}" for f, t in sorted(metric.items())
             )
         if similar:
-            reason += "; measured as present through the most similar installed family of its kind, not the device's "
+            reason += "; rendered through the most similar installed family of its kind, not the device's "
             reason += "design: " + ", ".join(f"{f} → {t}" for f, t in sorted(similar.items()))
         if faces:
             pinned = len({font_key(f.family) for f in faces})
@@ -5089,7 +5089,26 @@ class _Builder:
         unlisted = {a for names in APPLE_SYSTEM_ALIASES.values() for a in names if a not in wanted}
         # no capture's probe names them (SF's own family: WebKit 0099)
         unlisted |= {f for f in [*MAC_CASCADE_FAMILIES, *stock, APPLE_SYSTEM_FONT] if f not in wanted}
-        self.row("fonts", "fonts.families", source, sorted({*have, *subs} - unlisted), key="fonts", reason=reason)
+        requested = sorted({*have, *subs} - unlisted)
+        if not self.webkit_session and self.val("fonts", "method") == "local_font_access" and not custom:
+            # queryLocalFonts lists files. With only hidden substitutes it returns an empty list and the
+            # collector switches to a candidate probe, which cannot verify the device's enumeration.
+            listed = sorted(set(have) - unlisted)
+            if not listed:
+                self.row(
+                    "fonts",
+                    "fonts.families",
+                    source,
+                    plan="UNSUPPORTED",
+                    reason=f"Local Font Access cannot enumerate any captured family on {where}. The set has only "
+                    f"rendering aliases for these families. A fallback probe cannot verify the file list. {reason}",
+                    alternative="upload the device's font files to the font library",
+                )
+                return
+            if listed != requested:
+                requested = listed
+                reason += "; Local Font Access lists only the installed families, excluding rendering aliases"
+        self.row("fonts", "fonts.families", source, requested, key="fonts", reason=reason)
 
     def _closed_fonts(self) -> bool:
         """Whether this host's engine for the session takes the profile's font set: on Linux, else as HostInfo says;

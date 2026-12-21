@@ -144,6 +144,21 @@ def test_device_memory_follows_what_chrome_reports():
     assert r.env.device_memory is None
 
 
+def test_local_font_access_needs_files_under_the_captured_names():
+    changes = {("fonts", "families"): ["Arial", "Courier New"], ("fonts", "method"): "local_font_access"}
+    device = doc("windows_chrome_nvidia", changes)
+    lib = ("Liberation Sans", "Liberation Mono")
+    r = resolve(profile(), {"s1": device}, host(fonts=lib))
+    assert r.env.fonts.aliases == {"Arial": "Liberation Sans", "Courier New": "Liberation Mono"}
+    row = rows(r)["fonts.families"]
+    assert row.plan == "UNSUPPORTED" and "Local Font Access" in row.reason and "font library" in row.reason
+    mixed = rows(resolve(profile(), {"s1": device}, host(fonts=(*lib, "Arial"))))["fonts.families"]
+    assert mixed.plan == "APPLY" and mixed.requested == ["Arial"] and "rendering aliases" in mixed.reason
+    changes.update({("fonts", "method"): "probe", ("fonts", "complete"): False})
+    probe = rows(resolve(profile(), {"s1": doc("windows_chrome_nvidia", changes)}, host(fonts=lib)))["fonts.families"]
+    assert probe.plan == "APPLY" and probe.requested == ["Arial", "Courier New"]
+
+
 def test_fonts_intersection_and_empty_set_guard():
     r = resolve(profile(), {"s1": doc("windows_chrome_nvidia")}, host(fonts=("arial", "Verdana", "DejaVu Sans")))
     assert {"Verdana", "arial"} <= set(r.env.fonts.families)  # host spelling

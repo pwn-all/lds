@@ -134,7 +134,9 @@ class DiagnosticsExtension:
         press then goes to that document, and the page's AudioContext never runs (audio.output_latency "nothing
         observed").
         The document complete, not interactive: its module script (the pointerdown listener) runs after interactive,
-        and on a busy Mac host the press can come before it (browser.tap "nothing observed")."""
+        and on a busy Mac host the press can come before it (browser.tap "nothing observed").
+        A press the page did not record is sent again: with a phone's touches the input acknowledgement does not
+        wait for the page (patch 0042)."""
         found = None
         for _ in range(150):  # 15 s at most for the page's document
             await asyncio.sleep(0.1)
@@ -151,10 +153,28 @@ class DiagnosticsExtension:
         if found is None:
             return
         await asyncio.sleep(1.0)
-        for kind in ("mousePressed", "mouseReleased"):
+        seen = (
+            "(() => { if (!window.__ldsTapArm) { window.__ldsTapArm = 1;"
+            " addEventListener('pointerdown', () => { window.__ldsTapSeen = 1; }, true); }"
+            " return window.__ldsTapSeen ? 1 : 0; })()"
+        )
+        for _ in range(4):
             with contextlib.suppress(CdpError, CdpClosed, TimeoutError):
-                params = {"type": kind, "x": 2, "y": 2, "button": "left", "clickCount": 1}
-                await self.host.cdp.send("Input.dispatchMouseEvent", params, found[1])
+                await self.host.cdp.send("Runtime.evaluate", {"expression": seen, "returnByValue": True}, found[1])
+            for kind in ("mousePressed", "mouseReleased"):
+                with contextlib.suppress(CdpError, CdpClosed, TimeoutError):
+                    params = {"type": kind, "x": 2, "y": 2, "button": "left", "clickCount": 1}
+                    await self.host.cdp.send("Input.dispatchMouseEvent", params, found[1])
+            for _ in range(10):
+                landed = 0
+                with contextlib.suppress(CdpError, CdpClosed, TimeoutError):
+                    got = await self.host.cdp.send(
+                        "Runtime.evaluate", {"expression": seen, "returnByValue": True}, found[1]
+                    )
+                    landed = int(((got or {}).get("result") or {}).get("value") or 0)
+                if landed:
+                    return
+                await asyncio.sleep(0.05)
 
     async def run(self, params: dict[str, Any]) -> dict[str, Any]:
         query = {"stun": str(params["stun"])} if params.get("stun") else {}

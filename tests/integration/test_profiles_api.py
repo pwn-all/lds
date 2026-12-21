@@ -284,6 +284,7 @@ async def test_profiles_with_the_hosts_identity_show_the_linux_desktop_fonts_whe
     font set that keeps its identity its own families plus the Linux desktop ones the font library has, through the
     profile's fontconfig; nothing is stored in the profile. Another identity, an own set, a host that has the set, a
     library without them and a host family name no set can hold keep the host's fonts as they are."""
+    import subprocess
     import sys
 
     from lds.services import font_presets
@@ -329,7 +330,12 @@ async def test_profiles_with_the_hosts_identity_show_the_linux_desktop_fonts_whe
         inventory.setattr("lds.devicelab.fonts.parse_families", lambda _text: host | {"Liberation Sans"})
         win = await fontconfig({"name": "win", "template_id": "desktop-windows"})
     hidden = '</string></test><edit name="family" mode="assign" binding="same"><string>LDS Hidden Family</string>'
-    assert win and "<alias><family>Arial</family><prefer><family>Liberation Sans</family></prefer></alias>" in win
+    assert win
+    conf = tmp_path / "windows.conf"
+    conf.write_text(win)
+    resolved = subprocess.check_output(["fc-pattern", "-c", "-f", "%{family[0]}", "Arial"],
+                                       env={"FONTCONFIG_FILE": str(conf)}, text=True)
+    assert resolved == "Liberation Sans"
     assert f"<string>Liberation Sans{hidden}" in win, win
     assert all(
         f'<patelt name="family"><string>{f}</string></patelt>' not in win or f"<string>{f}{hidden}" in win

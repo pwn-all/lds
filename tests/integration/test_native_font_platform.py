@@ -239,6 +239,28 @@ async def test_metric_family_substitutions_follow_the_profile_platform(port, tmp
         assert requested == mono and sans != mono
 
 
+async def test_a_mac_without_times_does_not_find_times_new_roman_by_that_name(port, tmp_path):  # noqa: F811
+    from lds.runtime.browser.emulation import fontconfig_conf
+
+    needs("coretext_times")
+    if not all((LIBERATION / f"Liberation{f}-Regular.ttf").is_file() for f in ("Serif", "Mono")):
+        pytest.skip("needs fonts-liberation")
+    aliases = {"Times New Roman": "Liberation Serif"}
+    names = ["Times New Roman", "Liberation Mono"]
+    conf = tmp_path / "fonts.conf"
+    conf.write_text(fontconfig_conf(names, LIBERATION, aliases, cache=tmp_path / "cache", library_only=True,
+                                    script_fallback=True))
+    measure = """(() => {
+      const ctx = document.createElement('canvas').getContext('2d');
+      return ['Times', 'Times New Roman', 'Liberation Mono'].map(name => {
+        ctx.font = '24px "' + name + '", "Liberation Mono"';
+        return ctx.measureText('WWWWWWWW').width;
+      });
+    })()"""
+    times, roman, mono = await evaluate(port, measure, "--lds-font-platform=mac", env={"FONTCONFIG_FILE": str(conf)})
+    assert times == mono != roman
+
+
 async def test_a_substitute_is_not_found_under_its_own_name(port, tmp_path):  # noqa: F811
     """A device family rendered with a substitute (the profile's alias Arial -> Liberation Sans) while the substitute
     itself, asked for by name, is absent (emulation.fontconfig_hidden; Skia's own-name match, patch 0037)."""

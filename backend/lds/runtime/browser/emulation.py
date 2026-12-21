@@ -1188,6 +1188,7 @@ BUILD_ONLY_FEATURES = frozenset(
         "coretext_weights",  # patch 0120 with --lds-font-platform=mac: a fallback face by CoreText's weight traits
         "coretext_emoji_large",  # patch 0121 with --lds-font-platform=mac: an emoji beyond 256 px as Skia measures it
         "coretext_hidden",  # patch 0122 with --lds-font-platform=mac: CoreText's hidden faces, no page names them
+        "coretext_times",  # patch 0122: a missing Times stays absent even when Times New Roman is present
         "coretext_optical_size_css",  # patch 0123 with --lds-font-platform=mac: opsz is the CSS size, not 2x's
         # patch 0124 with --lds-font-platform=mac: a face after the system font at its request's specified size (one
         # per size, as Chrome on macOS makes it each time) and a variable font's advances as CoreText's (no rounding)

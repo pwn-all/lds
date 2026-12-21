@@ -226,7 +226,7 @@ def test_chunks_on_threads_equal_one_pass(loops):
                    if band == 1 else bytes((rnd.randrange(256), rnd.randrange(256), rnd.randrange(256), 255)) if band == 2
                    else bytes((60, 30, 20, rnd.choice((255, 255, 128)))))  # fmt: skip
     for isa, rule, order in itertools.product(range(cpu_isa() + 1), M.S, ("rgba", "bgra")):  # every variant here
-        for x0, x1, y0, y1 in ((0, w, 0, h), (40, 690, 3, 517), (0, w, 100, 520)):
+        for x0, x1, y0, y1 in ((0, w, 0, h), (40, 690, 3, 517), (0, w, 100, 520), (1, w - 1, 1, 30)):
             out = run(loops, isa, ["chunks", rule, order, w, h, x0, x1, y0, y1], bytes(px)).split()
             assert out[0] == b"same" and int(out[1]) > 100, (isa, rule, order, x0, x1, y0, y1, out)
     # Concurrent callers and repeated back-to-back calls share the atomic WorkerPool cleanly

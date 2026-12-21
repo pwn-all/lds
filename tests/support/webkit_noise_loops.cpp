@@ -78,11 +78,22 @@ int main(int argc, char** argv)
         std::vector<uint8_t> src(stride * h);
         if (std::fread(src.data(), 1, src.size(), stdin) != src.size())
             return 2;
-        std::vector<uint8_t> one(run * (y1 - y0)), chunked(one.size()), inPlace(src);
-        ldsNoiseRectRows(rule, src.data(), stride, w, h, bgra, x0, x1, y0, y1, one.data(), run, nullptr, nullptr);
+        std::vector<uint8_t> one(run * (y1 - y0)), chunked(one.size()), clearedOut(one.size()), inPlace(src);
+        std::vector<uint8_t> srcOne(src), srcCleared(src);
+        ldsNoiseRectRows(rule, srcOne.data(), stride, w, h, bgra, x0, x1, y0, y1, one.data(), run, nullptr, nullptr, srcOne.data());
         ldsNoiseRect(rule, src.data(), stride, w, h, bgra, x0, x1, y0, y1, chunked.data(), run);
+        ldsNoiseRect(rule, srcCleared.data(), stride, w, h, bgra, x0, x1, y0, y1, clearedOut.data(), run, srcCleared.data());
         ldsNoiseRect(rule, inPlace.data(), stride, w, h, bgra, x0, x1, y0, y1, inPlace.data() + offset, stride);
-        bool same = chunked == one;
+        bool same = chunked == one && clearedOut == one && srcCleared == srcOne;
+        const int clearStart = std::max(y0 - 1, 0), clearEnd = std::min(y1 + 1, h);
+        for (int y = 0; y < h; ++y) {
+            if (y >= clearStart && y < clearEnd) {
+                for (size_t i = 0; i < stride; ++i)
+                    same &= srcCleared[y * stride + i] == 0;
+            } else {
+                same &= !std::memcmp(srcCleared.data() + y * stride, src.data() + y * stride, stride);
+            }
+        }
         size_t changed = 0;
         for (int y = y0; y < y1; ++y) {
             same &= !std::memcmp(inPlace.data() + y * stride + size_t { 4 } * x0, one.data() + (y - y0) * run, run);

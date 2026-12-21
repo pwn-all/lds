@@ -23,7 +23,7 @@ LDS-Features: noise_parallel_rows
  #if CPU(X86_64)
  #include <immintrin.h>
  #elif CPU(ARM64)
-@@ -635,13 +639,53 @@
+@@ -635,13 +639,54 @@
      }
  }
  
@@ -77,12 +77,13 @@ LDS-Features: noise_parallel_rows
 -// Positions outside the bitmap count as non-opaque.
 -inline void ldsNoiseRect(LDSNoiseRule rule, const uint8_t* src, size_t stride, int w, int h, bool bgra, int x0, int x1, int y0, int y1, uint8_t* dst, size_t dstStride)
 +// ldsNoiseRect on one thread (below). Patch 0081: rows y0 - 1 and y1 are read from `above` and
-+// `below` where those are given (copies of them: the rows another thread may be writing).
-+inline void ldsNoiseRectRows(LDSNoiseRule rule, const uint8_t* src, size_t stride, int w, int h, bool bgra, int x0, int x1, int y0, int y1, uint8_t* dst, size_t dstStride, const uint8_t* above, const uint8_t* below)
++// `below` where those are given (copies of them: the rows another thread may be writing); when
++// `clearBase` is given (separate from `dst`), each read row is zeroed after its last read.
++inline void ldsNoiseRectRows(LDSNoiseRule rule, const uint8_t* src, size_t stride, int w, int h, bool bgra, int x0, int x1, int y0, int y1, uint8_t* dst, size_t dstStride, const uint8_t* above, const uint8_t* below, uint8_t* clearBase = nullptr)
  {
      const std::optional<uint64_t> key = ldsNoiseKey();
      if (!key || y0 >= y1 || x0 >= x1)
-@@ -656,37 +700,40 @@
+@@ -656,37 +701,40 @@
      // the terms of rows y-1..y+1 wherever a gated pixel reads them. Rows with many gated pixels get
      // their terms and hashes in straight loops over the row, the others only where needed; the
      // result is the same, since each term and hash is a function of the pixels alone.
@@ -139,7 +140,7 @@ LDS-Features: noise_parallel_rows
                  for (size_t i = 0; i < size_t { 4 } * w; i += 64)
                      __builtin_prefetch(src + (y + 1) * stride + i);
              }
-@@ -696,8 +743,8 @@
+@@ -696,8 +744,8 @@
      auto fillGate = [&](int y) {
          if (y < y0 || y >= y1)
              return;
@@ -150,7 +151,7 @@ LDS-Features: noise_parallel_rows
          std::fill(g, g + x0, 0);
          std::fill(g + x1, g + w, 0);
      };
-@@ -724,9 +771,9 @@
+@@ -724,9 +772,9 @@
          const uint64_t* up = y > 0 ? terms(y - 1) : outside;
          const uint64_t* mid = terms(y);
          const uint64_t* down = y + 1 < h ? terms(y + 1) : outside;
@@ -162,7 +163,18 @@ LDS-Features: noise_parallel_rows
          if (count(y) * rowLoops.dense >= w) {
              // Every pixel of the row is written.
              rowLoops.apply[out != in](out != in ? in : nullptr, out, x1 - x0, r, b, keyPx, select, up + x0, mid + x0, down + x0, lsb + x0, canonRow + size_t { 4 } * x0, pairedRow + size_t { 4 } * x0);
-@@ -742,6 +789,127 @@
+@@ -739,9 +787,138 @@
+                 lds_noise::store(p, lds_noise::apply(o, c, lds_noise::load(pairedRow + size_t { 4 } * x), lds_noise::hash(c, r, b, keyPx, mid[x + 2] + mid[x] + down[x + 1] + up[x + 1]), select, lsb[x]));
+             });
+         }
++        if (clearBase)
++            memset(clearBase + y * stride, 0, size_t { 4 } * w);
++    }
++    if (clearBase) {
++        for (const int y : { y0 - 1, y1 }) {
++            if (y >= 0 && y < h && !(y < y0 ? above : below))
++                memset(clearBase + y * stride, 0, size_t { 4 } * w);
++        }
      }
  }
  
@@ -257,11 +269,11 @@ LDS-Features: noise_parallel_rows
 +// read, 0.3-0.45 with AVX-512 on 4). A chunk also reads the row above and below it, which the
 +// neighbouring chunk may be writing in place: those rows are copied before any chunk starts, so no
 +// thread reads bytes another writes (a change keeps the canonical form the rules read anyway).
-+inline void ldsNoiseRect(LDSNoiseRule rule, const uint8_t* src, size_t stride, int w, int h, bool bgra, int x0, int x1, int y0, int y1, uint8_t* dst, size_t dstStride)
++inline void ldsNoiseRect(LDSNoiseRule rule, const uint8_t* src, size_t stride, int w, int h, bool bgra, int x0, int x1, int y0, int y1, uint8_t* dst, size_t dstStride, uint8_t* clearBase = nullptr)
 +{
 +    const int rows = y1 - y0, step = std::max((rows + 15) / 16, ((1 << 17) + x1 - x0 - 1) / std::max(x1 - x0, 1));
 +    if (!ldsNoiseKey() || x0 >= x1 || rows <= step || lds_noise::helperCount() <= 0)
-+        return ldsNoiseRectRows(rule, src, stride, w, h, bgra, x0, x1, y0, y1, dst, dstStride, nullptr, nullptr);
++        return ldsNoiseRectRows(rule, src, stride, w, h, bgra, x0, x1, y0, y1, dst, dstStride, nullptr, nullptr, clearBase);
 +    const int chunks = (rows + step - 1) / step;
 +    const size_t rowBytes = size_t { 4 } * w;
 +    const size_t edgeBytes = 2 * rowBytes * (chunks - 1); // rows b - 1 and b of each boundary b
@@ -282,7 +294,7 @@ LDS-Features: noise_parallel_rows
 +            const int ya = y0 + c * step, yb = std::min(ya + step, y1);
 +            const uint8_t* above = c ? edgesData + 2 * rowBytes * (c - 1) : nullptr;
 +            const uint8_t* below = c + 1 < chunks ? edgesData + 2 * rowBytes * c + rowBytes : nullptr;
-+            ldsNoiseRectRows(rule, src, stride, w, h, bgra, x0, x1, ya, yb, dst + size_t(ya - y0) * dstStride, dstStride, above, below);
++            ldsNoiseRectRows(rule, src, stride, w, h, bgra, x0, x1, ya, yb, dst + size_t(ya - y0) * dstStride, dstStride, above, below, clearBase);
 +        }
 +    });
 +}
@@ -290,7 +302,7 @@ LDS-Features: noise_parallel_rows
  // ldsNoiseRect over whole rows, written to the same rows of `dst` (same layout; may be `src`).
  inline void ldsNoiseRows(LDSNoiseRule rule, const uint8_t* src, uint8_t* dst, size_t stride, int w, int h, bool bgra, int y0, int y1)
  {
-@@ -758,7 +926,7 @@
+@@ -758,7 +935,7 @@
  {
      using namespace lds_noise;
      const uint64_t keyPx = ldsNoiseMix(key ^ 0x706978656c730000u); // "pixels"
@@ -330,6 +342,46 @@ LDS-Features: noise_parallel_rows
      const bool shared = pixels.isShared();
      const LDSNoiseRule rule = ldsNoisePixelRule(LDSNoiseRule::WebGL); // patch 0080
      if (!noise || (!shared && !x && !y && width == size.width() && height == size.height())) {
+@@ -3090,15 +3091,17 @@
+     }
+     // Columns fromX..toX - 1 of rows fromY..toY - 1 go to the page, read with 1 more pixel on every
+     // side (clipped to the drawing buffer): every pixel ldsNoiseRect reads. The rows are read in
+-    // strips through a buffer this thread keeps, at most 4 MiB (as large as the largest strip), so
+-    // that repeated reads do not pay for fresh pages; each strip reads 1 row more above and below
+-    // than it writes, so the result is that of one read. The buffer is all zero between reads, so a
+-    // read that fails gives zeros, never an earlier read's pixels.
++    // strips through a buffer this thread keeps, at most 16 MiB (as large as the largest strip), so
++    // that repeated reads do not pay for fresh pages and large partial reads need fewer GPU IPC
++    // round-trips; each strip reads 1 row more above and below than it writes, so the result is
++    // that of one read. The buffer is all zero between reads (cleared row by row while in cache by
++    // ldsNoiseRect for non-shared targets), so a read that fails gives zeros, never an earlier
++    // read's pixels.
+     WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN // the rows of a destination whose bounds readPixels validated
+     const size_t rowBytes = packSizes->alignedRowBytes;
+     const int areaX = clip(int64_t { x } - 1, size.width()), areaWidth = clip(int64_t { x } + width + 1, size.width()) - areaX;
+     const size_t stride = size_t { 4 } * areaWidth, run = size_t { 4 } * (toX - fromX);
+-    const int strip = static_cast<int>(std::max<size_t>((size_t { 4 } << 20) / stride, 3)) - 2;
++    const int strip = static_cast<int>(std::max<size_t>((size_t { 16 } << 20) / stride, 3)) - 2;
+     static thread_local std::vector<uint8_t> area;
+     area.resize(std::max(area.size(), stride * (std::min(toY - fromY, strip) + 2)));
+     uint8_t* inside = data.data() + static_cast<size_t>(fromY - int64_t { y }) * rowBytes + static_cast<size_t>(fromX - int64_t { x }) * 4;
+@@ -3107,14 +3110,14 @@
+         graphicsContextGL()->readPixels({ areaX, areaY, areaWidth, areaHeight }, GraphicsContextGL::RGBA, GraphicsContextGL::UNSIGNED_BYTE, std::span { area.data(), stride * areaHeight }, 4, 0, false);
+         uint8_t* out = inside + static_cast<size_t>(stripY - fromY) * rowBytes;
+         if (!shared)
+-            ldsNoiseRect(rule, area.data(), stride, areaWidth, areaHeight, /* bgra */ false, fromX - areaX, toX - areaX, stripY - areaY, endY - areaY, out, rowBytes);
++            ldsNoiseRect(rule, area.data(), stride, areaWidth, areaHeight, /* bgra */ false, fromX - areaX, toX - areaX, stripY - areaY, endY - areaY, out, rowBytes, area.data());
+         else {
+             uint8_t* rows = area.data() + static_cast<size_t>(stripY - areaY) * stride + size_t { 4 } * (fromX - areaX);
+             ldsNoiseRect(rule, area.data(), stride, areaWidth, areaHeight, /* bgra */ false, fromX - areaX, toX - areaX, stripY - areaY, endY - areaY, rows, stride); // in place
+             for (int row = 0; row < endY - stripY; ++row)
+                 memcpy(out + row * rowBytes, rows + row * stride, run);
++            memset(area.data(), 0, stride * areaHeight);
+         }
+-        memset(area.data(), 0, stride * areaHeight);
+     }
+     WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
+ }
 --- a/Source/WebCore/html/canvas/WebGLRenderingContextBase.h
 +++ b/Source/WebCore/html/canvas/WebGLRenderingContextBase.h
 @@ -720,6 +720,7 @@

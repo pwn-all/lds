@@ -87,7 +87,7 @@ def ref_of(snapshot: str, role: str, name: str) -> int:
 
 async def test_the_agent_drives_the_stand_page(api, container, stand):
     chromium_or_skip()
-    pid = await started(api, automation={"cdp_enabled": True})
+    pid = await started(api, automation={"cdp_enabled": True, "stealth": False})
     tool = tools(api, pid)
     assert (await tool("navigate", url=stand))["status"] == "loaded"
     assert (await tool("wait", target={"css": "#buy"}))["status"] == "done"

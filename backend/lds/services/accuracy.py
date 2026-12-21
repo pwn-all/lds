@@ -188,7 +188,7 @@ BY_KEY: dict[str, Accuracy] = {
     "xr_modes_class": "plausible",
     "physical_memory": "plausible",  # V8's heap formula of the platform for the device's memory
     "physical_memory_class": "plausible",  # from navigator.deviceMemory, at most 8 GiB
-    "icu_data": "class",  # the very ICU data Chrome on Android ships, of this build's Chromium version
+    "icu_data": "class",  # the locale data for this browser class from the build's Chromium version
     "icu_data_class": "class",
     "window_chrome": "class",  # window.chrome as Chrome on Android: loadTimes and csi, no chrome.app
 }

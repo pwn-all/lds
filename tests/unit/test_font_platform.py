@@ -607,6 +607,25 @@ def test_script_substitutes_answer_local_only_under_the_captured_names(tmp_path)
     assert r.env.fonts.aliases["Webdings"] == "Noto Sans Symbols"
 
 
+def test_windows_suffix_lookup_respects_negative_family_probes():
+    h = host(library_families={"Liberation Sans", "Roboto"})
+    cfg = LabProfileCreate(name="p", source_snapshot_id="s1")
+    features = frozenset({"font_platform", "font_suffix_exclusions"})
+
+    def profile(method="probe", count=595, extra=()):
+        doc = snap("windows_chrome_nvidia", fonts__method=method, fonts__candidates=count,
+                   fonts__families=["Arial", "Arial Narrow", "Roboto", *extra])
+        return resolve(cfg, {"s1": doc}, h).env
+
+    e = profile()
+    flag = "--lds-font-suffix-exclusions=Arial Black,Roboto Condensed"
+    assert flag in emulation.native_flags(e, features)
+    assert flag not in emulation.native_flags(e, features - {"font_suffix_exclusions"})
+    assert profile(extra=["Roboto Condensed"]).fonts.windows_suffix_exclusions == ["Arial Black"]
+    assert profile("local_font_access").fonts.windows_suffix_exclusions == []
+    assert profile(count=100).fonts.windows_suffix_exclusions == []
+
+
 def test_diagnostics_lfa_check_ignores_hidden_local_aliases():
     from lds.diagnostics.service import _fonts_match
 

@@ -9,7 +9,7 @@ LDS-Features: codecs_deny media_caps display_color system_colors wheel barcode_f
  #include "base/compiler_specific.h"
  #include "base/containers/span.h"
  #include "base/debug/alias.h"
-@@ -167,6 +168,16 @@
+@@ -167,6 +168,21 @@
    debug::Alias(tmp_buffer);
  #endif
    data_path = data_path.AppendASCII(kIcuDataFileName);
@@ -18,9 +18,14 @@ LDS-Features: codecs_deny media_caps display_color system_colors wheel barcode_f
 +  // Chrome on Android ships (third_party/icu/android/icudtl.dat: its locales, collation and break
 +  // dictionaries, for Intl), installed next to this one by native/chromium/build.sh. The zygote
 +  // gets the switch too (zygote_communication_linux.cc): renderers keep the zygote's ICU.
-+  if (CommandLine::InitializedForCurrentProcess() &&
-+      CommandLine::ForCurrentProcess()->GetSwitchValueASCII("lds-icu-data") == "android") {
-+    data_path = data_path.DirName().AppendASCII("icudtl-android.dat");
++  if (CommandLine::InitializedForCurrentProcess()) {
++    const std::string data = CommandLine::ForCurrentProcess()->GetSwitchValueASCII("lds-icu-data");
++    if (data == "android") {
++      data_path = data_path.DirName().AppendASCII("icudtl-android.dat");
++    } else if (data == "edge") {
++      // The Linux build generates the extended locale set from this tree's ICU sources.
++      data_path = data_path.DirName().AppendASCII("icudtl-edge.dat");
++    }
 +  }
 +#endif
  
@@ -131,7 +136,7 @@ LDS-Features: codecs_deny media_caps display_color system_colors wheel barcode_f
 +    // patch 0049 (icu_android): Chrome on Android's ICU data (base/i18n/icu_util.cc)
 +    {.name = "lds-icu-data",
 +     .problem = [](std::string_view v) -> const char* {
-+       return v == "android" ? nullptr : "not android";
++       return v == "android" || v == "edge" ? nullptr : "expected android or edge";
 +     }},
 +    // patch 0049 (frame_rate): the display's frame rate exactly
 +    // (components/viz/common/frame_sinks/delay_based_time_source.cc)
@@ -252,7 +257,7 @@ LDS-Features: codecs_deny media_caps display_color system_colors wheel barcode_f
    params->allow_atomics_wait = true;
 --- /dev/null
 +++ b/lds/platform_media_unittest.cc
-@@ -0,0 +1,102 @@
+@@ -0,0 +1,103 @@
 +// Local Device Studio (see native/chromium in LDS), chain C: patch 0049's parsers (media/base/
 +// lds_media.h, third_party/blink/public/common/lds_system_colors.h, services/shape_detection/
 +// lds_barcode_formats.h) and its rows in the startup check.
@@ -346,6 +351,7 @@ LDS-Features: codecs_deny media_caps display_color system_colors wheel barcode_f
 +           {"lds-xr", "immersive-vr,immersive-ar", "inline"},
 +           {"lds-physical-memory", "8192", "128"},
 +           {"lds-icu-data", "android", "common"},
++           {"lds-icu-data", "edge", "other"},
 +           {"lds-frame-rate", "120", "241"},
 +       }) {
 +    EXPECT_TRUE(Ok(name, good)) << name << "=" << good;
@@ -919,3 +925,71 @@ LDS-Features: codecs_deny media_caps display_color system_colors wheel barcode_f
    webkit_event.tilt_x = event.pointer_details().tilt_x;
    webkit_event.tilt_y = event.pointer_details().tilt_y;
    webkit_event.force = event.pointer_details().force;
+--- /dev/null
++++ b/lds/icu_desktop.py
+@@ -0,0 +1,65 @@
++"""Build an extended desktop locale set for --lds-icu-data=edge from Chromium's ICU sources on Linux."""
++
++import json
++import os
++from pathlib import Path
++import re
++import shutil
++import subprocess
++import sys
++import tempfile
++
++
++def desktop_filter(common):
++    # The resource trees have independent language filters. A locale in the main index
++    # can still lack a calendar, and collation has its own index and binary rules.
++    languages = set("as az be bs chr cy eu ga gd gl hy is ka kk km kok ky lb lo mi mk mn mt "
++                    "ne nn or pa qu sd si sq tk tt ug uz".split())
++    for tree, omit in (("coll", {"uz"}), ("curr", set()), ("region", {"uz"}),
++                       ("unit", set()), ("zone", {"ka", "kk", "si", "sq"})):
++        group = common["featureFilters"][tree + "_tree"]
++        if "unionOf" in group:
++            group = next(g for g in group["unionOf"] if g.get("filterType") == "language")
++        group["includelist"] = sorted(set(group["includelist"]) | (languages - omit))
++
++    calendars = set("chr eu hy ky lb ne nn qu si sq tk ug uz".split())
++    names = set("gl lb ne nn sq ug".split())
++    for rule in common["resourceFilters"]:
++        files = rule.get("files", {}).get("includelist")
++        if files and rule["categories"] == ["locales_tree"] and "-/*" in rule["rules"]:
++            files[:] = [f for f in files if f not in calendars]
++    # Keep full display names for these languages instead of the self-name alone.
++    common["resourceFilters"] = [
++        rule for rule in common["resourceFilters"]
++        if not (rule["categories"] == ["lang_tree"] and "-/*" in rule["rules"]
++                and names.intersection(rule.get("files", {}).get("includelist", [])))
++    ]
++    return common
++
++
++def build(icu, output, jobs):
++    common = (icu / "filters/common.json").read_text(encoding="utf-8")
++    filters = desktop_filter(json.loads(re.sub(r"(?m)^\s*//.*$", "", common)))
++    with tempfile.TemporaryDirectory(dir=output.parent.resolve()) as tmp:
++        work = Path(tmp)
++        # As in ICU's scripts/make_data_all.sh, omit the two pseudo-locales. Work on
++        # a private copy so neither the source tree nor the stock data changes.
++        src = work / "source"
++        shutil.copytree(icu / "source", src, ignore=shutil.ignore_patterns("en_XA*", "ar_XB*"))
++        # Chromium strips these unused test inputs, which configure still opens with tests off.
++        for name in ("Makefile.in", "pkgdataMakefile.in"):
++            (src / "test/testdata" / name).touch()
++        config = work / "desktop.json"
++        config.write_text(json.dumps(filters), encoding="utf-8")
++        out = work / "out"
++        out.mkdir()
++        env = dict(os.environ, ICU_DATA_FILTER_FILE=str(config), CFLAGS="-O0", CXXFLAGS="-O0")
++        subprocess.run(["../source/runConfigureICU", "Linux/gcc", "--disable-tests", "--disable-samples",
++                        "--disable-extras", "--enable-rpath", f"--prefix={out}"], cwd=out, env=env, check=True)
++        subprocess.run(["make", "-j", jobs], cwd=out, env=env, check=True)
++        (archive,) = (out / "data/out/tmp").glob("icudt*l.dat")
++        archive.replace(output)
++
++
++if __name__ == "__main__":
++    build(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3])

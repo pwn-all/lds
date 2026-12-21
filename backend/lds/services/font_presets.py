@@ -436,6 +436,24 @@ WINDOWS_NAME_GROUPS = (
 )  # fmt: skip
 
 
+# The pairs in the capture page's 595-family probe for which patch 0104 could find a missing
+# name by stripping a DirectWrite weight or stretch. File inventories do not probe CSS names.
+WINDOWS_SUFFIX_CANDIDATES = (
+    "Arial Black", "Arial Narrow", "Franklin Gothic Medium", "Calibri Light", "Candara Light", "Corbel Light",
+    "Microsoft JhengHei Light", "Microsoft JhengHei UI Light", "Microsoft YaHei Light", "Microsoft YaHei UI Light",
+    "Segoe UI Black", "Segoe UI Light", "Segoe UI Semibold", "Yu Gothic Light", "Yu Gothic Medium",
+    "Yu Gothic UI Light", "Yu Gothic UI Semibold", "Avenir Next Condensed", "PT Sans Narrow", "DejaVu Sans Condensed",
+    "DejaVu Serif Condensed", "Liberation Sans Narrow", "Ubuntu Condensed", "Nimbus Sans Narrow", "Roboto Condensed",
+)  # fmt: skip
+
+
+def windows_suffix_exclusions(families: Iterable[str]) -> list[str]:
+    have = {f.casefold() for f in families}
+    return [
+        n for n in WINDOWS_SUFFIX_CANDIDATES if n.casefold() not in have and n.rpartition(" ")[0].casefold() in have
+    ]
+
+
 def windows_names(families: Iterable[str]) -> list[str]:
     """The names of WINDOWS_NAME_GROUPS that `families` lack and a family of theirs shares files with."""
     have = {font_key(f) for f in families}

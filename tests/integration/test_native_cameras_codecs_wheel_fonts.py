@@ -665,6 +665,26 @@ async def test_a_windows_identity_finds_a_family_by_its_weight_or_stretch_word_a
     assert own["heavy"] == own["narrow"] == own["fallback"], own
 
 
+async def test_a_windows_probe_can_exclude_a_synthetic_stretch_name(media, tmp_path):
+    needs("font_suffix_exclusions")
+    from lds.runtime.browser import emulation
+
+    if not (LIBERATION / "LiberationSans-Regular.ttf").is_file():
+        pytest.skip("needs fonts-liberation")
+    aliases = {"Roboto": "Liberation Sans", "Times New Roman": "Liberation Serif"}
+    conf = tmp_path / "fonts.conf"
+    conf.write_text(emulation.fontconfig_conf(list(aliases), LIBERATION, aliases, cache=tmp_path / "cache",
+                                             library_only=True))
+    script = """(() => {
+      const c = document.createElement('canvas').getContext('2d');
+      const w = name => { c.font = `32px "${name}", "Times New Roman"`; return c.measureText('WimW').width };
+      return {base: w("Roboto"), condensed: w("ROBOTO condensed"), fallback: w("LDS No Such Font")};
+    })()"""
+    win = await evaluate(media, script, "--lds-font-platform=win", "--lds-font-suffix-exclusions=Roboto Condensed",
+                         env={"FONTCONFIG_FILE": str(conf)})
+    assert win["condensed"] == win["fallback"] != win["base"], win
+
+
 HINT_RELIANT = """(() => {
   const c = document.createElement('canvas').getContext('2d');
   c.font = '32px "PMingLiU-ExtB"';

@@ -3553,12 +3553,32 @@ class _Builder:
             why = HEAP_REASON + ("" if heap is not None else f"; {NOT_CAPTURED_SC8}")
             self.row("browser", "capabilities.js_heap", heap, plan="NOT_REQUESTED", reason=why)
         icu = v("intl")
-        if emulation.android(env):
+        android = emulation.android(env)
+        edge = (
+            self.val("browser", "family") == "edge"
+            and self.val("browser", "engine") == "blink"
+            and not (android or env.mobile)
+        )
+        if android:
             self.env["icu_data"] = "android"
-        if isinstance(icu, dict):
-            self.row("browser", "capabilities.intl", icu, icu, key="icu_data", reason=ICU_REASON)
-        else:
+        elif edge and "icu_edge" in feats:
+            self.env["icu_data"] = "edge"
+        if not isinstance(icu, dict):
             self.row("browser", "capabilities.intl", None, plan="NOT_REQUESTED", reason=NOT_CAPTURED_SC8)
+        elif edge and "icu_edge" not in feats:
+            self.row(
+                "browser",
+                "capabilities.intl",
+                icu,
+                icu,
+                plan="UNSUPPORTED",
+                reason="This build lacks the Edge desktop ICU data set (icu_edge). Its default ICU omits "
+                "Cherokee and Quechua calendars and Cherokee, Konkani and Lao collation.",
+                alternative="use a build with the extended desktop ICU data set",
+            )
+        else:
+            why = "Edge desktop locale coverage from this build's ICU sources (patch 0049)" if edge else ICU_REASON
+            self.row("browser", "capabilities.intl", icu, icu, key="icu_data", reason=why)
         # the wheel: one notch the person scrolled during the capture
         w = v("wheel")
         d = w.get("delta_y") if isinstance(w, dict) else None
@@ -5356,14 +5376,19 @@ class _Builder:
         # The device probe finds script and symbol fonts by local() even when its text falls back for every
         # glyph. Keep the same regular face available under the captured name as under the CSS family alias.
         local_aliases = []
+        exclusions = []
         if not self.webkit_session and not custom and self.val("fonts", "method") == "probe":
-            from lds.services.font_presets import LATIN_KINDS
+            from lds.services.font_presets import LATIN_KINDS, windows_suffix_exclusions
 
+            candidates = self.val("fonts", "candidates")
+            if osn == "windows" and isinstance(candidates, int) and candidates >= 595:
+                exclusions = windows_suffix_exclusions(wanted)
             local_aliases = [n for n, (_, kind) in chosen.items() if kind not in LATIN_KINDS and kind != "metric"]
         self.env["fonts"] = FontSet(
             families=sorted([*have, *subs, *hidden]),
             aliases=subs,
             local_aliases=local_aliases,
+            windows_suffix_exclusions=exclusions,
             faces=faces,
             fallback=fallback,
             library_only=only,

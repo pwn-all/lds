@@ -154,6 +154,12 @@ if [ -e lds/BUILD.gn ]; then
 fi
 [ "$STAGE" = install ] || exit 0
 
+# Patch 0049 builds the extended desktop ICU archive from the same release as the browser.
+# Only the Linux recipe installs it. Advertise the feature after a successful install.
+if [ -f lds/icu_desktop.py ]; then
+  python3 lds/icu_desktop.py third_party/icu "$DL/icudtl-edge.dat" "$JOBS"
+fi
+
 # Install: the binary, its resources and the metadata LDS checks before using native parameters.
 install -d "$DEST/locales"
 for f in chrome chrome_crashpad_handler chrome_sandbox icudtl.dat v8_context_snapshot.bin snapshot_blob.bin \
@@ -169,6 +175,10 @@ install -m 644 "$OUT"/locales/*.pak "$DEST/locales/"
 # first line ("LDS-Features: ..."); LDS enables a native parameter only when its feature is listed.
 SHA=$(sha256sum "$DEST/chrome" | cut -d' ' -f1)
 PATCHES="" FEATURES=""
+if [ -f "$DL/icudtl-edge.dat" ]; then
+  install -m 644 "$DL/icudtl-edge.dat" "$DEST/icudtl-edge.dat"
+  FEATURES+='"icu_edge", '
+fi
 while read -r sum name; do
   PATCHES+="{\"name\":\"$name\",\"sha256\":\"$sum\"},"
   for f in $(sed -n '1s/^LDS-Features://p' "$HERE/patches/$name" 2>/dev/null); do FEATURES+="\"$f\", "; done

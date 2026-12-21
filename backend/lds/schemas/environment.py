@@ -589,6 +589,10 @@ class FontSet(Strict):
     aliases: dict[str, str] = Field(default_factory=dict, max_length=2000)
     # Captured aliases also used as local() names for a substitute's regular face.
     local_aliases: list[str] = Field(default_factory=list, max_length=2000)
+    # Family names the Windows probe missed even though their base family matched (patch 0104).
+    windows_suffix_exclusions: list[Annotated[str, Field(pattern=r"^[A-Za-z0-9 -]{1,64}$")]] = Field(
+        default_factory=list, max_length=32
+    )
     auto_substitute: bool = False
     # The Android release whose fonts.xml builds the profile's closed fontconfig (lds.runtime.browser.android_fonts:
     # its families, aliases and fallback chains); `families` and `aliases` are then the names it gives pages.
@@ -795,9 +799,9 @@ class BrowserEnvironmentConfig(Strict):
     # come from a capture only (no class value: this build's own). editing: Blink's editing behaviour (selection and
     # caret movement) of a platform; scrollbars "overlay": they take no room (a Mac with a trackpad; a phone always);
     # wheel_delta: pixels one wheel notch scrolls (WheelEvent.deltaY; 100 on Windows); physical_memory: the device's
-    # memory in MiB, which V8 sizes its heap from (performance.memory.jsHeapSizeLimit); icu_data "android": Chrome on
-    # Android's ICU data (Intl locales, collation, word breaks); codecs_deny: media::GetCodecName names the device
-    # lacks; media_caps: by codec name.
+    # memory in MiB, which V8 sizes its heap from (performance.memory.jsHeapSizeLimit). icu_data selects the build's
+    # default, Android or extended desktop locale set. codecs_deny lists media::GetCodecName names the device lacks.
+    # media_caps is keyed by codec name.
     display_color: DisplayColor | None = None
     system_colors: dict[Literal["light", "dark"], dict[str, str]] | None = None
     # Patch 0033 (--lds-system-fonts, with Windows' text): font: menu, status-bar, small-caption... as the device's
@@ -811,7 +815,7 @@ class BrowserEnvironmentConfig(Strict):
     barcode_formats: list[BarcodeFormat] | None = Field(default=None, max_length=14)
     xr_modes: list[Literal["immersive-vr", "immersive-ar"]] | None = Field(default=None, max_length=2)
     physical_memory: int | None = Field(default=None, ge=256, le=1048576)
-    icu_data: Literal["android", "common"] | None = None
+    icu_data: Literal["android", "common", "edge"] | None = None
     codecs_deny: list[str] | None = Field(default=None, max_length=32)
     # Extra MimeUtil containers registered by the device's browser (patch 0134, --lds-media-containers): e.g.
     # audio/3gpp on Edge on Windows. None: upstream Chromium's container list.

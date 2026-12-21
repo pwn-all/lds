@@ -260,7 +260,15 @@ METRICS = """
   const field = document.createElement('input'), box = document.createElement('input');
   const range = document.createElement('input'), select = document.createElement('select');
   const button = document.createElement('button'), bar = document.createElement('progress');
-  const own = document.createElement('input'); own.style.padding = '3px';
+  const own = document.createElement('input'); own.style.cssText = 'padding:3px;border-radius:7px';
+  const fields = ['number', 'search', 'textarea'].map(type => {
+    const e = document.createElement(type === 'textarea' ? type : 'input');
+    if (type !== 'textarea') e.type = type;
+    document.body.append(e);
+    return e;
+  });
+  button.textContent = 'Button'; select.add(new Option('Option'));
+  const styled = document.createElement('button'); styled.style.color = 'purple'; document.body.append(styled);
   box.type = 'checkbox'; range.type = 'range'; document.body.append(field, box, range, select, button, bar, own);
   const fcs = getComputedStyle(field), tall = (e) => Math.round(e.getBoundingClientRect().height);
   return JSON.stringify({input_font_size: fcs.fontSize, input_border_top: fcs.borderTopWidth,
@@ -268,7 +276,10 @@ METRICS = """
     checkbox_width: Math.round(box.getBoundingClientRect().width), range_height: tall(range),
     progress_height: tall(bar), select_padding_left: getComputedStyle(select).paddingLeft, select_height: tall(select),
     button_padding_left: getComputedStyle(button).paddingLeft, button_height: tall(button),
-    own_padding: getComputedStyle(own).paddingLeft});
+    widths: [field, fields[0], fields[1]].map(e => e.getBoundingClientRect().width),
+    radii: [field, ...fields, own, button].map(e => getComputedStyle(e).borderTopLeftRadius),
+    colors: [button, select, styled].map(e => getComputedStyle(e).color),
+    select_border: getComputedStyle(select).borderTopColor, own_padding: getComputedStyle(own).paddingLeft});
 """
 
 
@@ -283,6 +294,12 @@ def test_form_controls_have_safaris_metrics(url):
         out = page(url, METRICS, device={"apple_css": plat, "render_theme": plat})
         assert {k: out[k] for k in engines.APPLE_FORM[plat]} == engines.APPLE_FORM[plat], (plat, out)
         assert out["own_padding"] == "3px", out
+        assert len(set(out["widths"])) == 1, out
+        label = "rgb(0, 0, 0)" if plat == "ios" else "rgba(0, 0, 0, 0.847)"
+        assert out["colors"] == [label, label, "rgb(128, 0, 128)"], out
+        assert out["select_border"] == ("rgb(255, 255, 255)" if plat == "ios" else label), out
+        radius = "10px" if plat == "ios" else "0px"
+        assert out["radii"] == ["0px"] * 4 + ["7px", radius], out
     stock = page(url, METRICS)
     if webkit.MAC:  # the Cocoa port: Safari on macOS's own controls without the parameter
         assert {k: stock[k] for k in engines.APPLE_FORM["mac"]} == engines.APPLE_FORM["mac"], stock

@@ -699,7 +699,7 @@ async def test_profile_noise_without_the_patch_does_not_start(api, container, mo
     ).status_code == 200
     build = {"id": "b1", "version": "157.0.8103.78", "major": 157, "features": ["webgl_caps", "webgl_identity"]}
 
-    async def no_noise(build_id=None):
+    async def no_noise(build_id=None, probe=False, env=None):  # host_info's signature: a headless start plans again
         return HostInfo("linux", build, True, set())
 
     monkeypatch.setattr(container.extras["device_lab"], "host_info", no_noise)
@@ -718,7 +718,7 @@ async def test_gpu_identity_without_the_patch_does_not_start(api, container, mon
     ).status_code == 200
     build = {"id": "b1", "version": "157.0.8103.78", "major": 157, "features": ["webgl_caps", "profile_noise"]}
 
-    async def no_identity(build_id=None):
+    async def no_identity(build_id=None, probe=False, env=None):
         return HostInfo("linux", build, True, set())
 
     monkeypatch.setattr(container.extras["device_lab"], "host_info", no_identity)

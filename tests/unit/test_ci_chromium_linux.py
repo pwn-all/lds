@@ -90,7 +90,15 @@ def test_workflow_and_action_correctness_and_docs():
     assert "apt-get update" in check_run and check_run.index("apt-get update") < check_run.index("apt-get install")
     test_run = next(s["run"] for s in test_job["steps"] if s.get("name") == "Chromium tests")
     assert "apt-get update" in test_run and test_run.index("apt-get update") < test_run.index("apt-get install")
-    for pkg in ("xvfb", "fonts-dejavu-core", "fonts-liberation", "fonts-noto-core", "fonts-noto-color-emoji"):
+    for pkg in (
+        "xvfb",
+        "pulseaudio",
+        "fontconfig",
+        "fonts-dejavu-core",
+        "fonts-liberation",
+        "fonts-noto-core",
+        "fonts-noto-color-emoji",
+    ):  # pulseaudio and fc-list: the Device Lab and audio tests skip without them
         assert pkg in test_run
     assert "xvfb-run" not in test_run
 

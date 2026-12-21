@@ -541,16 +541,30 @@ LDS-Features: noise_parallel_rows
  
      m_clearColor[0] = m_clearColor[1] = m_clearColor[2] = m_clearColor[3] = 0;
      m_scissorEnabled = false;
-@@ -3077,7 +3078,7 @@
+@@ -3066,9 +3067,10 @@
+     // buffer) instead of the requested one, so a read of any part agrees with a read of the whole
+     // and with toDataURL(). Destination pixels outside the drawing buffer, and row padding, stay as
+     // they are (validateReadPixelsDimensions() has rejected pack states whose rows overlap); a read
+-    // buffer of NONE is left to the original call. A SharedArrayBuffer destination, which a worker
+-    // can read during the call, only ever receives final values: the rule is applied in a buffer of
+-    // this thread, then copied.
++    // buffer of NONE is left to the original call, which fails, except on an antialiased context,
++    // where WebKit still reads the resolved drawing buffer. A SharedArrayBuffer destination, which a
++    // worker can read during the call, only ever receives final values: the rule is applied in a
++    // buffer of this thread, then copied.
+     const IntSize size { drawingBufferWidth(), drawingBufferHeight() };
+     auto clip = [](int64_t v, int limit) {
+         return static_cast<int>(std::clamp<int64_t>(v, 0, limit));
+@@ -3077,7 +3079,7 @@
      const int fromY = clip(y, size.height()), toY = clip(int64_t { y } + height, size.height());
      const bool noise = ldsNoiseKey(LDSNoiseSurface::WebGL) && format == GraphicsContextGL::RGBA && type == GraphicsContextGL::UNSIGNED_BYTE
          && !getFramebufferBinding(isWebGL2() ? GraphicsContextGL::READ_FRAMEBUFFER : GraphicsContextGL::FRAMEBUFFER) && fromX < toX && fromY < toY
 -        && (!isWebGL2() || graphicsContextGL()->getInteger(GraphicsContextGL::READ_BUFFER) != GraphicsContextGL::NONE);
-+        && !m_defaultReadBufferNone;
++        && (!m_defaultReadBufferNone || graphicsContextGL()->contextAttributes().antialias);
      const bool shared = pixels.isShared();
      const LDSNoiseRule rule = ldsNoisePixelRule(LDSNoiseRule::WebGL); // patch 0080
      if (!noise || (!shared && !x && !y && width == size.width() && height == size.height())) {
-@@ -3090,15 +3091,17 @@
+@@ -3090,15 +3092,17 @@
      }
      // Columns fromX..toX - 1 of rows fromY..toY - 1 go to the page, read with 1 more pixel on every
      // side (clipped to the drawing buffer): every pixel ldsNoiseRect reads. The rows are read in
@@ -573,7 +587,7 @@ LDS-Features: noise_parallel_rows
      static thread_local std::vector<uint8_t> area;
      area.resize(std::max(area.size(), stride * (std::min(toY - fromY, strip) + 2)));
      uint8_t* inside = data.data() + static_cast<size_t>(fromY - int64_t { y }) * rowBytes + static_cast<size_t>(fromX - int64_t { x }) * 4;
-@@ -3107,14 +3110,14 @@
+@@ -3107,14 +3111,14 @@
          graphicsContextGL()->readPixels({ areaX, areaY, areaWidth, areaHeight }, GraphicsContextGL::RGBA, GraphicsContextGL::UNSIGNED_BYTE, std::span { area.data(), stride * areaHeight }, 4, 0, false);
          uint8_t* out = inside + static_cast<size_t>(stripY - fromY) * rowBytes;
          if (!shared)

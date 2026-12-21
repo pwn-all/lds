@@ -119,9 +119,9 @@ function glReads(gl) {  // default-framebuffer reads of a 64x64 WebGL canvas
   r.unpacked = b64(unpacked);
   r.gaps = packed.reduce((n, v) => n + (v === 0x77), 0) - unpacked.reduce((n, v) => n + (v === 0x77), 0);
   if (webgl2) {  // a read buffer of NONE (antialiased: WebKit reads the resolve target), skip pixels without a row length
-    const fail = () => { const p = new Uint8Array(128).fill(0x77); gl.readPixels(2, 3, 4, 4, gl.RGBA, gl.UNSIGNED_BYTE, p); return [b64(p), gl.getError()]; };
-    gl.readBuffer(gl.NONE); r.failed = [fail()]; gl.readBuffer(gl.BACK);
-    gl.pixelStorei(gl.PACK_SKIP_PIXELS, 1); r.failed.push(fail()); gl.pixelStorei(gl.PACK_SKIP_PIXELS, 0);
+    const sub = () => { const p = new Uint8Array(39 * 30 * 4 + 8).fill(0x77); gl.readPixels(10, 20, 39, 30, gl.RGBA, gl.UNSIGNED_BYTE, p); return [b64(p), gl.getError()]; };
+    gl.readBuffer(gl.NONE); r.none = sub(); gl.readBuffer(gl.BACK);
+    gl.pixelStorei(gl.PACK_SKIP_PIXELS, 1); r.failed = sub(); gl.pixelStorei(gl.PACK_SKIP_PIXELS, 0);
   }
   return r;
 }
@@ -298,8 +298,11 @@ def check_reads(r: dict, name: str) -> None:
     assert unb64(r["sub"]) == area(10, 20, 39, 30) == unb64(r["unpacked"]), name
     assert unb64(r["one"]) == area(33, 17, 1, 1), name
     assert r["gaps"] > 0 and r["pack"][0] == 8 and r["pack"][2] == 0, (name, r["pack"])
-    if "failed" in r:  # skip pixels without a row length: INVALID_OPERATION, the destination untouched
-        assert r["failed"][1] == [base64.b64encode(b"\x77" * 128).decode(), 0x0502], (name, r["failed"])
+    if "failed" in r:
+        # an antialiased context reads the resolved drawing buffer for a read buffer of NONE too: the same pixels
+        assert r["none"][1] == 0 and unb64(r["none"][0]) == area(10, 20, 39, 30) + b"\x77" * 8, name
+        # skip pixels without a row length: INVALID_OPERATION, the destination untouched
+        assert r["failed"][1] == 0x0502 and unb64(r["failed"][0]) == b"\x77" * (39 * 30 * 4 + 8), name
     oob, ow = unb64(r["oob"]), w + 6
     for j in range(h + 5):
         for i in range(ow):
@@ -355,8 +358,6 @@ def check_against_model(res: dict, seed: str, base: dict) -> None:
         assert px == R.noise_pixels(unb64(b["px"]), w, h, seed, "webgl"), name
         assert opaque(px) == opaque(M.flip_rows(want, w, h)), name  # readPixels flipped = toDataURL
         check_reads(r, name)
-        # a read buffer of NONE and pack parameters WebKit rejects: exactly as in device mode
-        assert r.get("failed") == b.get("failed"), name
         check_change(decoded(b["png"]), want, w, h, "webgl", name, seed)
     assert res["audio"]["data"] == R.noise_audio(base["audio"]["data"], seed)
     assert res["audio"]["copy"] == res["audio"]["data"]

@@ -432,15 +432,16 @@ def _fonts_match(env: BrowserEnvironmentConfig, r: dict[str, Any]) -> Any:
     among its candidates. Without the profile's fontconfig list (r["fontconfig"]) the requested names are used."""
     assert env.fonts is not None
     f, fc = r.get("fonts") or {}, r.get("fontconfig")
-    aliased = {_font_key(a): _font_key(t) for a, t in env.fonts.aliases.items()}
-    wanted = {_font_key(x) for x in env.fonts.families}
-    fonts = [[_font_key(n) for n in names] for names in fc] if fc else [[w] for w in wanted]
+    key = str.casefold if emulation.font_platform(env) in ("mac", "win") else _font_key
+    aliased = {key(a): key(t) for a, t in env.fonts.aliases.items()}
+    wanted = {key(x) for x in env.fonts.families}
+    fonts = [[key(n) for n in names] for names in fc] if fc else [[w] for w in wanted]
     # an alias renders as its target, so a page sees it wherever the target font is found
     fonts = [[*names, *(a for a, t in aliased.items() if t in names)] for names in fonts]
     if emulation.font_platform(env) == "win":  # the launch takes their files' other names too where a file has them
         from lds.services.font_presets import windows_names  # not at the top: it imports the runtime
 
-        others = {_font_key(x) for x in windows_names(env.fonts.families)}
+        others = {key(x) for x in windows_names(env.fonts.families)}
         wanted |= others & {n for names in fonts for n in names}
     allowed = [names for names in fonts if wanted & set(names)]
     names = {n for font in allowed for n in font}
@@ -450,7 +451,7 @@ def _fonts_match(env: BrowserEnvironmentConfig, r: dict[str, Any]) -> Any:
         # a substitute the set does not name (an alias's target): unlisted with patch 0037's hidden_substitutes_listed
         optional = visible - wanted
     else:
-        visible = names & {_font_key(c) for c in f.get("candidates") or []}
+        visible = names & {key(c) for c in f.get("candidates") or []}
     # CoreText's hidden faces (".SF Hebrew": a Mac identity's set where the build draws them) are no family a page
     # finds: the build refuses a name beginning with a dot (Chromium 0122, WebKit 0085), as Chrome and Safari
     visible = {n for n in visible if not n.startswith(".")}
@@ -458,7 +459,7 @@ def _fonts_match(env: BrowserEnvironmentConfig, r: dict[str, Any]) -> Any:
     def same(o: list[str] | None, _e: Any) -> bool | None:
         if o is None or not visible:
             return None  # no observation, or a probe whose candidates include none of the families
-        seen = {_font_key(x) for x in o}
+        seen = {key(x) for x in o}
         if env.fonts is not None and env.fonts.android:  # local() also finds full names fonts.xml does not give
             return wanted <= names and seen >= visible - optional
         return wanted <= names and visible - optional <= seen <= visible

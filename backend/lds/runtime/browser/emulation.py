@@ -2235,8 +2235,13 @@ def fontconfig_conf(
     # accept the families and the fonts aliases resolve to (else a substitution would be rejected and fall back), and
     # the hidden fallback fonts
     accept_names = list(dict.fromkeys([*(families or []), *(aliases or {}).values(), *fallback]))
+    # <alias> ignores blanks, so a Windows profile with "Yu Gothic" also answered the Mac name "YuGothic".
+    # Match the spelling as DirectWrite and CoreText do, keeping the target before the original name.
     alias = "".join(
-        f"  <alias><family>{escape(a)}</family><prefer><family>{escape(t)}</family></prefer></alias>\n"
+        f'  <match target="pattern"><test name="family" ignore-blanks="false"><string>{escape(a)}</string></test>'
+        f'<edit name="family" mode="prepend"><string>{escape(t)}</string></edit></match>\n'
+        if script_fallback
+        else f"  <alias><family>{escape(a)}</family><prefer><family>{escape(t)}</family></prefer></alias>\n"
         for a, t in (aliases or {}).items()
     )
     library = f"  <dir>{escape(str(font_dir))}</dir>\n" if font_dir else ""

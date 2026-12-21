@@ -576,9 +576,30 @@ async def test_automatic_substitutions_keep_manual_and_pinned_families(tmp_path,
         mgr, tmp_path / "p", env(font_platform="mac"), font_set, procenv
     )
     assert substitutions == {"Arial": "Liberation Sans", "No Known Match": "Liberation Sans"}  # measured as present
-    text = Path(conf).read_text()
-    assert "<family>courier new</family><prefer><family>Liberation Sans</family>" in text
-    assert "<family>Times New Roman</family><prefer>" not in text
+    rules = ET.parse(conf).findall("match[@target='pattern']")
+    aliases = {m.findtext("test/string"): m.findtext("edit/string") for m in rules if m.find("edit[@mode='prepend']") is not None}
+    assert aliases["courier new"] == "Liberation Sans"
+    assert "Times New Roman" not in aliases
+
+
+@pytest.mark.skipif(not shutil.which("fc-pattern"), reason="needs fontconfig")
+def test_desktop_aliases_keep_the_spaces_in_the_family_name(tmp_path):
+    from lds.diagnostics.service import _fonts_match
+
+    fs = FontSet(families=["Yu Gothic"], aliases={"Yu Gothic": "Noto Sans CJK JP"})
+    conf = tmp_path / "fonts.conf"
+    conf.write_text(emulation.fontconfig_conf(fs.families, None, fs.aliases, cache=tmp_path / "c", script_fallback=True))
+
+    def first(name):
+        return subprocess.check_output(["fc-pattern", "-c", "-f", "%{family[0]}", name],
+                                       env={"FONTCONFIG_FILE": str(conf)}, text=True)
+
+    assert first("YU GOTHIC") == "Noto Sans CJK JP"
+    assert first("YuGothic") == "YuGothic"
+    probe = {"method": "probe", "candidates": ["Yu Gothic", "YuGothic"]}
+    same = _fonts_match(env(fonts=fs, font_platform="win"), {"fonts": probe, "fontconfig": [["Noto Sans CJK JP"]]})
+    assert same(["Yu Gothic"], None) is True
+    assert same(["Yu Gothic", "YuGothic"], None) is False
 
 
 @pytest.mark.skipif(not shutil.which("fc-list"), reason="needs fontconfig")

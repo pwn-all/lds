@@ -15,8 +15,10 @@ function frame({ appearance = '', width = 182.1254, blocked = false } = {}) {
     open() {}, close() {},
     write(html) {
       if (blocked) throw new TypeError('write refused')
+      this.html = html
       this.body = { children: Array.from(html.matchAll(/<div>/g), () => ({ firstElementChild: element })) }
     },
+    documentElement: { style: { set: {}, setProperty(k, v) { this.set[k] = v } } },
   }
   const style = { appearance, '-webkit-appearance': 'textfield', 'font-size': '13px' }
   const f = {
@@ -27,6 +29,14 @@ function frame({ appearance = '', width = 182.1254, blocked = false } = {}) {
   globalThis.document = { createElement: () => f, body: { append() {} } }
   return f
 }
+
+test('the frame turns text autosizing off through the CSSOM, which a strict CSP allows', async () => {
+  const f = frame()
+  await read()
+  const doc = f.contentWindow.document
+  assert.doesNotMatch(doc.html, /style=/)
+  assert.deepEqual(doc.documentElement.style.set, { '-webkit-text-size-adjust': '100%', 'text-size-adjust': '100%' })
+})
 
 test('form controls use the standard appearance or the prefixed value when needed', async () => {
   for (const appearance of ['', 'auto']) {

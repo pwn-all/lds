@@ -319,9 +319,12 @@ export function formControls(): unknown {
     const w = f.contentWindow!
     const d = w.document
     d.open()
-    d.write(`<!doctype html><html style="-webkit-text-size-adjust:100%;text-size-adjust:100%"><head><meta name="viewport" content="width=device-width, initial-scale=1"></head><body>${
+    d.write(`<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"></head><body>${
       CONTROLS.map(([, html]) => `<div>${html}</div>`).join('')}</body></html>`)
     d.close()
+    // through the CSSOM, not a style attribute: a CSP without 'unsafe-inline' (LDS's LAN page) refuses the attribute
+    d.documentElement.style.setProperty('-webkit-text-size-adjust', '100%')
+    d.documentElement.style.setProperty('text-size-adjust', '100%')
     const out: Record<string, Json> = {}
     const rows = Array.from(d.body.children)
     for (const [i, [name]] of CONTROLS.entries()) {

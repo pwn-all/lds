@@ -82,6 +82,18 @@ def caps_switch(env: BrowserEnvironmentConfig, features=ANGLE) -> dict:
     return json.loads(base64.b64decode(sw.partition("=")[2]))
 
 
+def test_a_devices_eight_draw_buffers_are_applied_on_swiftshader():
+    """A capture with MAX_DRAW_BUFFERS 8 (almost every GPU) is applied on SwiftShader: patch 0023 keeps
+    the 8 attachments SwiftShader renders, and --lds-webgl-caps can lower them."""
+    doc = DeviceSnapshotDoc.model_validate(json.loads((FIXTURES / "capture-host.json").read_text()))
+    r, rows = plan(doc, host(no_gpu(), features=[*ANGLE, "swiftshader_limits", "webgl_caps_pls_reported"]))
+    for name in ("MAX_DRAW_BUFFERS", "MAX_COLOR_ATTACHMENTS"):
+        row = rows[f"gpu.webgl.limits.{name}"]
+        assert (row.plan, row.requested) == ("APPLY", 8), row
+        assert r.env.webgl_caps.limits[name] == 8
+    assert SOFT["webgl.limits"]["MAX_DRAW_BUFFERS"] == SOFT["webgl2.limits"]["MAX_COLOR_ATTACHMENTS"] == 8
+
+
 def test_sa1_every_limit_precision_and_sample_count_the_host_can_lower_to():
     r, rows = plan(pixel(), host(no_gpu()))
     caps = r.env.webgl_caps

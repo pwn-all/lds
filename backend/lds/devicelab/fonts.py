@@ -954,10 +954,12 @@ def make_readable(path: Path) -> str | None:
     the SHA-256 the file had when rewritten, else None."""
     if HOST_PLATFORM == "macos":
         return None
-    data = path.read_bytes()
     try:
+        if b"hvgl" not in _sfnt_marks(path)[0]:  # its table directory only: the file can be 200 MB
+            return None
+        data = path.read_bytes()
         out = hvgl_readable(data)
-    except struct.error:
+    except (struct.error, IndexError):
         return None
     if out is None:
         return None

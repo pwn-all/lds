@@ -52,11 +52,12 @@ async def test_a_missing_family_uses_the_selected_font_for_rendering(api, contai
             await dialog.get_by_role("button", name="Set substitution").click()
             await expect(dialog.get_by_text(f"{wanted} → Liberation Sans")).to_be_visible()
             await dialog.get_by_role("button", name=f"Remove substitution for {wanted}").click()
-            # without it the automatic rule covers the family (a similar one, 99c18f4): nothing is missing
-            await expect(dialog.get_by_text("Every configured family has a font or a substitution.")).to_be_visible()
+            # without the manual substitution, an unknown Latin family has no stand-in of its kind in this set
+            await expect(dialog.get_by_text("1 of 2 families need a font")).to_be_visible()
             await dialog.get_by_label("Requested family").fill(wanted.lower())
             await dialog.get_by_label("Render with").select_option("Liberation Sans")
             await dialog.get_by_role("button", name="Set substitution").click()
+            await expect(dialog.get_by_text("Every configured family has a font or a substitution.")).to_be_visible()
         await dialog.get_by_role("button", name="Create profile").click()
         await expect(page.get_by_text("Saved Font QA")).to_be_visible()
         await ui.close()

@@ -3,6 +3,7 @@ reproduced through Chromium's own prefs, features and content settings, and an u
 
 import base64
 import json
+import re
 
 from lds.devicelab.resolve import camera_modes, resolve
 from lds.devicelab.schemas import DeviceSnapshotDoc
@@ -76,6 +77,8 @@ def test_an_upright_phones_cameras_have_their_landscape_modes():
     for o in old["observations"]:
         if (o["category"], o["name"]) == ("browser", "version"):
             o["value"] = "149.0.7827.5"
+        if (o["category"], o["name"]) == ("platform", "user_agent"):
+            o["value"] = re.sub(r"Chrome/[\d.]+", "Chrome/149.0.0.0", o["value"])
     planned = resolve(profile(), {"s1": DeviceSnapshotDoc.model_validate(old)},
                       host(features=[*STOCK, "camera_formats", "camera_rotation"]))  # fmt: skip
     cam = rows(planned)["capabilities.camera_default"]

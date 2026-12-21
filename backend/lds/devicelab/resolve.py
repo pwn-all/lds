@@ -4937,16 +4937,19 @@ class _Builder:
         want = ANDROID_CLASS_OUTPUT.get(parameter)
         if want is None or source is None or source == want:
             return None
-        return ANDROID_CLASS_REASON
+        # only an earlier generation's: a Chrome 157+ capture with another value stays APPLY, its MISMATCH shown
+        major = self._chrome_major()
+        return ANDROID_CLASS_REASON if isinstance(major, int) and major < 157 else None
 
     def _chrome_major(self) -> int | None:
-        """The captured Chrome/Chromium major, from browser.version or the User-Agent."""
-        ver = self.val("browser", "version")
-        if isinstance(ver, str) and ver[:1].isdigit():
-            return int(ver.split(".", 1)[0])
+        """The captured Chromium major, from the User-Agent's Chrome/ (Samsung Internet's browser.version is its
+        own, 29 on Chromium 136), else browser.version."""
         ua = self.val("platform", "user_agent")
         if isinstance(ua, str) and (m := re.search(r"Chrome/(\d+)", ua)):
             return int(m.group(1))
+        ver = self.val("browser", "version")
+        if isinstance(ver, str) and ver[:1].isdigit():
+            return int(ver.split(".", 1)[0])
         return None
 
     def _applied_by(self, parameter: str) -> str:

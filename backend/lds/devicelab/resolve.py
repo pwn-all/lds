@@ -490,12 +490,7 @@ COMPARED: dict[str, tuple[Adapter, str]] = {
         "browser",
         "the QUIC Initial is the session's stack's (Chromium's of this build), compared by JA4",
     ),
-    "render.form_controls": (
-        "browser",
-        "the default form controls are this session's engine's UA stylesheet and theme over the profile's fonts (a "
-        "mobile profile's: Blink's mobile theme, Android's chooser-only date and time fields), compared by box and "
-        "computed style",
-    ),
+    "render.form_controls": ("browser", "default control boxes and computed styles"),
     "capabilities.global_keys": (
         "browser",
         "the window's, navigator's, element's, document's and computed-style keys are this session's engine version's "
@@ -597,6 +592,7 @@ COMPARED_VIEW: dict[str, Callable[[Any], Any]] = {
     "render.canvas_noise": _without("changed"),
     "audio.noise": _without("max_deviation"),
 }
+FORM_VERSION = "default controls were captured on Chrome "
 COMPARED_REASON = "LDS applies nothing to it: the session's own value is compared with the device's"
 # render.canvas_text of an Android identity (its text compared strictly, no FONT_PLAUSIBLE) whose device drew its 2D
 # canvas on its GPU: the capture's canvas_geometry is not its own CPU canvas's (canvas_cpu, willReadFrequently), which
@@ -4985,7 +4981,12 @@ class _Builder:
                 self.row(a, p, source, source, key=key, reason=reason)
             else:
                 off = p == "browser.tls_hello" and self.env.get("tls_trust_anchor_ids") is False
-                self.row(a, p, source, plan="INFO", reason=TLS_HELLO_SWITCHED if off else COMPARED_REASON)
+                reason = TLS_HELLO_SWITCHED if off else COMPARED_REASON
+                if p == "render.form_controls" and not self.webkit_session and self.val("browser", "engine") == "blink":
+                    captured, running = self._chrome_major(), (self.host.build or {}).get("major")
+                    if captured and running and captured != running:
+                        reason = f"{FORM_VERSION}{captured}, the session runs Chromium {running}"
+                self.row(a, p, source, plan="INFO", reason=reason)
         protection = self.safari_protection()
         for p, (a, surface) in BROWSER_NOISE.items():
             if a != adapter:

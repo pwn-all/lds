@@ -17,6 +17,7 @@ from lds.devicelab.resolve import (
     COMPARED,
     COMPARED_REASON,
     COMPARED_VIEW,
+    FORM_VERSION,
     GPU_CANVAS,
     MASKED,
     MATH_SLACK,
@@ -506,6 +507,11 @@ def build_report(
             row.accuracy == "plausible"
             and row.reason.startswith((APPLIED_REASON["audio_arch"], APPLIED_REASON["font_platform"]))
         )
+        if row.parameter == "render.form_controls" and (
+            row.reason == COMPARED_REASON or row.reason.startswith(FORM_VERSION)
+        ):
+            out.append(compared_row(row, seen, missing_fonts=_missing_control_fonts(row.source, env, fontconfig)))
+            continue
         if row.reason in (COMPARED_REASON, TLS_HELLO_SWITCHED) or (row.plan == "APPLY" and plausible):
             out.append(compared_row(row, seen, env.timezone, env.follow_exit, env.languages))
             continue
@@ -550,15 +556,59 @@ def build_report(
     }
 
 
+TEXT_CONTROLS = {"text", "number", "search", "date", "time", "datetime-local", "month", "week",
+                 "file", "select", "button", "textarea"}  # fmt: skip
+FONT_METRICS = {"box", "width", "height", "line-height", "font-family"}
+
+
+def _missing_control_fonts(source: Any, env: BrowserEnvironmentConfig, fontconfig: list[list[str]] | None) -> set[str]:
+    """Use real family names, excluding substitutes. Android resolves its own aliases through fonts.xml."""
+    fonts = env.fonts
+    have = {_key(f) for group in fontconfig or [] for f in group}
+    if fonts and fontconfig is None:
+        have = {_key(f) for f in fonts.families if f not in fonts.aliases} | {_key(f) for f in fonts.aliases.values()}
+    platform = emulation.font_platform(env)
+    missing = set()
+    for control, style in _dict(source).items():
+        family = str(_dict(style).get("font-family", "")).strip('"')
+        if platform == "android" and family in ("Arial", "sans-serif", "monospace"):
+            family = "Droid Sans Mono" if family == "monospace" else "Roboto"
+        if family and (fontconfig is not None or fonts or platform) and _key(family) not in have:
+            missing.add(control)
+    return missing
+
+
+def _control_difference(want: Any, got: Any, missing_fonts: set[str]) -> tuple[ReportResult, str]:
+    if not isinstance(want, dict) or not isinstance(got, dict):
+        return "MISMATCH", f"controls on device {want!r}, in session {got!r}"
+    dependent = []
+    for name in sorted(want.keys() | got.keys()):
+        before, after = want.get(name), got.get(name)
+        if before == after and name in want and name in got:
+            continue
+        if not isinstance(before, dict) or not isinstance(after, dict):
+            return "MISMATCH", f"{name} control on device {before!r}, in session {after!r}"
+        for prop in sorted(before.keys() | after.keys()):
+            metric = name in TEXT_CONTROLS and name in missing_fonts and prop in FONT_METRICS
+            if prop in before and prop in after and (before[prop] == after[prop] or metric):
+                continue
+            return "MISMATCH", f"{name} {prop} on device {before.get(prop)!r}, in session {after.get(prop)!r}"
+        dependent.append(name)
+    controls = ", ".join(dependent)
+    return "UNSUPPORTED", f"the device font decides the metrics of {controls} and is unavailable in the session"
+
+
 def compared_row(
     row: ExpectedRow,
     seen: Any,
     zone: str | None = None,
     follow_exit: bool = True,
     languages: list[str] | None = None,
+    *,
+    missing_fonts: set[str] | None = None,
 ) -> ReportRow:
     """The engine's own output on a capture recipe (resolve.COMPARED) against the device's: APPLIED when equal (LDS
-    changes nothing: mechanism OWN, its accuracy), UNSUPPORTED with the reason when not. `zone`, `follow_exit` and
+    changes nothing: mechanism OWN, its accuracy). Form controls flag mismatches. `zone`, `follow_exit` and
     `languages`: the session's environment's (the zone it started with, whether the exit decided it, its languages),
     for browser.timezone_engine and browser.iframe_parity."""
     # drawn as the device's GPU class (resolve.GPU_CANVAS), a Mac's, Windows' WebAudio class (resolve.AUDIO_PLAUSIBLE)
@@ -590,7 +640,15 @@ def compared_row(
         same = TLS_HELLO_EQUAL if row.reason == TLS_HELLO_SWITCHED else OWN_EQUAL
         why = "; ".join(x for x in (note, same) if x)
         return ReportRow(**base, observed=seen, mechanism=OWN, accuracy=acc, result="APPLIED", reason=why)
-    why = "; ".join(x for x in (note, COMPARED[row.parameter][1]) if x)
+    if row.parameter == "render.form_controls":
+        if row.reason.startswith(FORM_VERSION):
+            why = row.reason
+        else:
+            result, why = _control_difference(want, got, missing_fonts or set())
+            if result == "MISMATCH":
+                return ReportRow(**base, observed=seen, mechanism=OWN, result=result, reason=why)
+    else:
+        why = "; ".join(x for x in (note, COMPARED[row.parameter][1]) if x)
     if note:
         why += f": {got} where {want}"
     return ReportRow(**base, observed=seen, mechanism="UNSUPPORTED", result="UNSUPPORTED", reason=why,

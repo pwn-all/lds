@@ -193,11 +193,11 @@ class Helper:
                 raise LdsError("namespace_conflict", "another profile uses the same namespace name", status=409)
             ns = names["ns"]
             ops.delete_ns(ns)
-            ops.create_ns(ns, dns)
             sess = Session(profile_id, uid, kind, names)
-            state = self.cfg.state_dir / ns
+            state = self.cfg.state_dir / ns  # recorded first: a helper that dies here reaps the namespace at start
             state.mkdir(parents=True, exist_ok=True, mode=0o700)
             try:
+                ops.create_ns(ns, dns)  # a failure halfway (no nft) must not leave it without its rules
                 if kind == "wireguard":
                     sess.info = self._wireguard(sess, p.get("wireguard") or {}, state)
                 elif kind == "openvpn":

@@ -340,6 +340,37 @@ async def test_concurrent_uploads_with_one_name_keep_both_files(tmp_path):
     assert {(lib.dir / first["name"]).read_bytes(), (lib.dir / second["name"]).read_bytes()} == {a, b}
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="lds-helper's network namespaces are Linux's")
+def test_a_namespace_whose_rules_failed_is_removed(tmp_path, monkeypatch):
+    """`ip netns add` succeeded, nft did not (not installed, refused): no namespace stays without its kill switch, and
+    while it is being made the state directory names it, so the next helper reaps it after a crash."""
+    from lds.core.errors import LdsError
+    from lds.helper import ops
+    from lds.helper.server import Helper, HelperConfig
+
+    h = Helper(HelperConfig(state_dir=tmp_path / "state"))
+    live, recorded = set(), []
+
+    def run(*argv, check=True, input_=None):
+        if argv[1:3] == ("netns", "add"):
+            live.add(argv[3])
+            recorded.append((h.cfg.state_dir / argv[3]).is_dir())
+        elif argv[1:3] == ("netns", "del"):
+            live.discard(argv[3])
+        elif "-f" in argv:
+            raise LdsError("tool_missing", "nft is not installed")
+        return ""
+
+    monkeypatch.setattr(ops, "run", run)
+    monkeypatch.setattr(ops, "tool", lambda name: name)
+    monkeypatch.setattr(ops, "ns_exists", lambda ns: ns in live)
+    monkeypatch.setattr(ops, "NETNS_DIR", tmp_path / "netns")
+    with pytest.raises(LdsError, match="nft is not installed"):
+        h.netns_prepare(0, 0, {"profile_id": "00000000-0000-4000-8000-000000000001", "kind": "none"})
+    assert recorded == [True] and not live and not h.sessions
+    assert not list((tmp_path / "netns").iterdir()) and not list(h.cfg.state_dir.iterdir())
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="lds-helper and its network namespaces are Linux's")
 def test_helper_never_connects_the_udp_relay_to_this_hosts_network(tmp_path):
     """The relay address comes from the proxy; as root the helper refuses loopback, private and link-local ones

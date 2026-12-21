@@ -1,0 +1,134 @@
+LDS-Features: coretext_miss_cache
+--- a/lds/font_fallback_unittest.cc
++++ b/lds/font_fallback_unittest.cc
+@@ -11,6 +11,7 @@
+ #include "base/strings/string_util.h"
+ #include "content/app/lds_switches.h"
+ #include "testing/gtest/include/gtest/gtest.h"
++#include "third_party/blink/public/common/lds_coretext_misses.h"
+ #include "third_party/blink/public/common/lds_font_fallback.h"
+ 
+ namespace blink::lds {
+@@ -349,6 +350,29 @@
+   EXPECT_EQ(LdsCoreTextWalkedWeight(950), 900);
+ }
+ 
++TEST(LdsFontFallbackTest, CascadeSkipsOnlyMissingPostScriptNamesUntilInvalidated) {
++  CoreTextMisses misses;
++  const auto faces = LdsCoreTextFaces("Helvetica");
++  ASSERT_GE(faces.size(), 2u);
++  int calls = 0;
++  auto missing = [&]() -> const int* {
++    ++calls;
++    return nullptr;
++  };
++  for (int i = 0; i < 100; ++i) {
++    EXPECT_EQ(misses.Find(faces[0], missing), nullptr);
++  }
++  EXPECT_EQ(calls, 1);
++
++  // A different face of the family can match, and can vary with size.
++  const int small = 12;
++  const int large = 24;
++  EXPECT_EQ(misses.Find(faces[1], [&] { return &small; }), &small);
++  EXPECT_EQ(misses.Find(faces[1], [&] { return &large; }), &large);
++  misses.Clear();
++  EXPECT_EQ(misses.Find(faces[0], [&] { return &small; }), &small);
++}
++
+ TEST(LdsFontFallbackTest, TheSwitchIsChecked) {
+   EXPECT_EQ(content::lds::LdsSwitchProblem("lds-font-fallback", base::Base64Encode(kChain)),
+             nullptr);
+--- /dev/null
++++ b/third_party/blink/public/common/lds_coretext_misses.h
+@@ -0,0 +1,44 @@
++// Local Device Studio: PostScript names absent from a CoreText cascade (patch 0120).
++#ifndef THIRD_PARTY_BLINK_PUBLIC_COMMON_LDS_CORETEXT_MISSES_H_
++#define THIRD_PARTY_BLINK_PUBLIC_COMMON_LDS_CORETEXT_MISSES_H_
++
++#include <bitset>
++
++#include "third_party/blink/public/common/lds_font_fallback.h"
++
++namespace blink::lds {
++
++// One bit per entry in kLdsCoreTextFaces, per thread like Blink's FontCache.
++// A missing name otherwise costs a synchronous font service call and two
++// fontconfig searches on every character that walks past it. Only remember
++// failed name lookups, never a family mismatch or a missing glyph. A hit
++// still needs the font for the current description (size, synthesis, etc.).
++class CoreTextMisses {
++ public:
++  template <typename Lookup>
++  auto Find(const LdsCoreTextFaceWeight& face, Lookup lookup) {
++    const size_t index = &face - kLdsCoreTextFaces;
++    if (missing_.test(index)) {
++      return decltype(lookup()){};
++    }
++    auto data = lookup();
++    if (!data) {
++      missing_.set(index);
++    }
++    return data;
++  }
++
++  void Clear() { missing_.reset(); }
++
++ private:
++  std::bitset<std::size(kLdsCoreTextFaces)> missing_;
++};
++
++inline CoreTextMisses& LdsCoreTextMisses() {
++  thread_local CoreTextMisses misses;
++  return misses;
++}
++
++}  // namespace blink::lds
++
++#endif  // THIRD_PARTY_BLINK_PUBLIC_COMMON_LDS_CORETEXT_MISSES_H_
+--- a/third_party/blink/renderer/platform/fonts/font_cache.cc
++++ b/third_party/blink/renderer/platform/fonts/font_cache.cc
+@@ -47,6 +47,7 @@
+ #include "build/build_config.h"
+ #include "skia/ext/font_utils.h"
+ #include "third_party/blink/public/common/features.h"
++#include "third_party/blink/public/common/lds_coretext_misses.h"
+ #include "third_party/blink/public/platform/platform.h"
+ #include "third_party/blink/public/platform/web_font_prewarmer.h"
+ #include "third_party/blink/renderer/platform/font_family_names.h"
+@@ -274,6 +275,7 @@
+   unavailable_font_families_.clear();
+ #endif
+ 
++  lds::LdsCoreTextMisses().Clear();
+   for (const auto& client : font_cache_clients_) {
+     client->FontCacheInvalidated();
+   }
+--- a/third_party/blink/renderer/platform/fonts/linux/font_cache_linux.cc
++++ b/third_party/blink/renderer/platform/fonts/linux/font_cache_linux.cc
+@@ -26,6 +26,7 @@
+ 
+ #include "base/auto_reset.h"
+ #include "build/build_config.h"
++#include "third_party/blink/public/common/lds_coretext_misses.h"
+ #include "third_party/blink/public/common/lds_font_fallback.h"
+ #include "third_party/blink/public/platform/linux/web_sandbox_support.h"
+ #include "third_party/blink/public/platform/platform.h"
+@@ -201,11 +202,12 @@
+     return by_family();
+   }
+   auto face = [&](const lds::LdsCoreTextFaceWeight& f) {
+-    return own(LdsEmboldenedAfter(
+-        cache, description, primary,
+-        cache.GetFontData(description, AtomicString::FromUtf8(f.postscript_name),
+-                          AlternateFontName::kLocalUniqueFace),
+-        f.postscript_name, AlternateFontName::kLocalUniqueFace));
++    const SimpleFontData* data = lds::LdsCoreTextMisses().Find(f, [&] {
++      return cache.GetFontData(description, AtomicString::FromUtf8(f.postscript_name),
++                               AlternateFontName::kLocalUniqueFace);
++    });
++    return own(LdsEmboldenedAfter(cache, description, primary, data, f.postscript_name,
++                                  AlternateFontName::kLocalUniqueFace));
+   };
+   const float primary_weight = LdsCoreTextWeight(*primary_face);
+   const bool italic = primary_face->isItalic() || primary.PlatformData().SyntheticItalic();

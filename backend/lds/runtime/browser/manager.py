@@ -1071,6 +1071,10 @@ class BrowserRuntimeManager:
                 prefs.setdefault("media", {})["audio_input"] = {"user_preference_ranking": ranking}
             outputs = [] if phone else [named(cfg.speakers_label)]
             latency = cfg.microphone_latency if "audio_device_groups" in build_features else None
+            if live and output is None:
+                # no output format of the profile's: the one its PulseAudio server gave (VirtualAudio, the
+                # microphone's rate in stereo), not this host's default output (Chromium's 44100 without one)
+                output = {"sample_rate": cfg.sample_rate, "channels": 2}
             args.append(audio_devices_switch(inputs, outputs, cfg.sample_rate, cfg.channels,
                                              default_named=ch_platform in {"macOS", "Windows"},
                                              live=str(ring) if ring else None, output=output,

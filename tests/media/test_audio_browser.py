@@ -77,9 +77,13 @@ async def test_named_microphone_and_speakers_carry_a_tone(api, container, lab):
         assert "Speakers (USB Audio)" in got["outputs"], got  # real computers have an audio output
         assert got["peak"] > 0.05 and got["frames"] > 24000, got  # sound, not silence, in real time
         status = (await api.get(f"/profiles/{pid}/runtime")).json()["audio"]
-        if "audio_devices" in await build_features(container):
-            # Patch 0066 loops a rendered WAV in-engine without VirtualAudio; with no audio_output set,
-            # AudioContext uses the host's output (or Chromium's 44100 Hz stereo fallback without a sound device).
+        features = await build_features(container)
+        if {"audio_devices", "audio_live"} <= features:
+            # Patch 0066 loops a rendered WAV in-engine without VirtualAudio; with no audio_output set, 0068 gives
+            # the engine the format the profile's PulseAudio server had, not this host's default output
+            assert got["output"] == [48000, 2], got  # a mono microphone does not make the speakers mono
+            assert status is None, status
+        elif "audio_devices" in features:  # 0066 alone: AudioContext uses this host's output
             assert got["output"] in ([48000, 2], [44100, 2]), got  # a sound device's, or Chromium's fallback
             assert status is None, status
         else:

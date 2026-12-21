@@ -395,3 +395,20 @@ async def test_a_stream_microphone_and_the_output_format_need_no_pulseaudio(api,
     assert (devices["inputs"], devices["outputs"], devices["output"], audio) == ([], ["Speakers"], out, None)
     devices, audio = await spec(["audio_devices"], stream)  # 0066 alone: PulseAudio for the stream
     assert devices is None and audio["microphone_source"]["kind"] == "stream" and "ring" not in audio
+
+
+async def test_a_virtual_microphone_without_an_output_format_gets_its_pulseaudio_one(api, container, tmp_path):
+    """Patch 0068 and no audio_output: the engine gets the format the profile's PulseAudio server had (the
+    microphone's rate in stereo), not this host's default output (Chromium's 44100 Hz without a sound device)."""
+    from tests.conftest import schema_env
+    from tests.network.test_network_protections import fake_build
+
+    tone = {"microphone": "virtual", "microphone_source": {"kind": "tone", "frequency": 440}}
+    for rate in (48000, 44100):
+        build = await fake_build(container, tmp_path, ["audio_devices", "audio_live"])
+        body = {"name": "s", "browser_build_id": build, "media": {**tone, "sample_rate": rate},
+                "environment": schema_env(**WINDOWS)}  # fmt: skip
+        p = (await api.post("/profiles", json=body)).json()
+        s, _ = await container.browsers._build_spec(await container.profiles.get(p["id"]))
+        devices = next(doc_of(a.split("=", 1)[1]) for a in s.args if a.startswith("--lds-audio-devices="))
+        assert devices["output"] == {"sample_rate": rate, "channels": 2}, devices

@@ -1197,6 +1197,18 @@ def session_fonts(
         return (f'  <alias binding="same"><family>{escape(name)}</family><prefer><family>{escape(target)}</family>'
                 "</prefer></alias>\n")  # fmt: skip
 
+    apple_keywords = {*APPLE_SYSTEM_FAMILIES, *APPLE_DESIGN_FAMILIES}
+
+    def family_alias(name: str, target: str) -> str:
+        # <alias> ignores blanks, so a Mac alias for "YuGothic" would also answer "Yu Gothic".
+        if name in apple_keywords:
+            return alias(name, target)
+        return (
+            f'  <match target="pattern"><test name="family" ignore-blanks="false"><string>{escape(name)}</string>'
+            f'</test><edit name="family" mode="prepend" binding="same"><string>{escape(target)}</string></edit>'
+            "</match>\n"
+        )
+
     # a face only under the set's names it has, as the device's own text stack; a hidden one not under its full name;
     # a Mac's Safari also under the localized and full names CoreText indexes
     mac = apple and env_platform(env) == "macos" and not env.get("mobile")
@@ -1209,7 +1221,7 @@ def session_fonts(
         + scan
         + reject_files(reject)
         + fontconfig_hidden(families, aliases, fallback)
-        + "".join(alias(a, t) for a, t in aliases.items())
+        + "".join(family_alias(a, t) for a, t in aliases.items())
         + "".join(alias(g, t) for g, t in generics.items())
         + fontconfig_select(accept, faces)
         + "</fontconfig>\n"

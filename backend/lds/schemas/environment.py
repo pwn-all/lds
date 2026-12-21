@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -587,10 +587,14 @@ class FontSet(Strict):
     # alias family -> an installed family it renders as, like the device's own fontconfig (e.g. Android resolves
     # "Arial" to Roboto). Keys are also listed in `families`; values must be an installed family.
     aliases: dict[str, str] = Field(default_factory=dict, max_length=2000)
+    # Captured aliases also used as local() names for a substitute's regular face.
+    local_aliases: list[str] = Field(default_factory=list, max_length=2000)
     auto_substitute: bool = False
     # The Android release whose fonts.xml builds the profile's closed fontconfig (lds.runtime.browser.android_fonts:
     # its families, aliases and fallback chains); `families` and `aliases` are then the names it gives pages.
     android: int | None = Field(default=None, ge=13, le=99)
+    # Known Android weight aliases and local names found by a device probe (None: the release defaults).
+    android_probe: list[Annotated[str, Field(max_length=128)]] | None = Field(default=None, max_length=128)
     # The device's faces of some `families` (Device Lab, from the snapshot's font files the library has byte for
     # byte): such a family offers only these faces, each the library file with its SHA-256 (PostScript name and file
     # in the fontconfig); the other families are accepted whole. Ignored for a family not in `families`.
@@ -602,7 +606,7 @@ class FontSet(Strict):
     # families, their substitutes and every fallback font, emoji too, are the same on every host with that library
     library_only: bool = False
 
-    @field_validator("families", "fallback")
+    @field_validator("families", "fallback", "local_aliases")
     @classmethod
     def _families(cls, v: list[str]) -> list[str]:
         if any(not _FONT_FAMILY.match(f) or f != f.strip() for f in v):

@@ -144,6 +144,21 @@ def test_device_memory_follows_what_chrome_reports():
     assert r.env.device_memory is None
 
 
+def test_local_font_access_needs_files_under_the_captured_names():
+    changes = {("fonts", "families"): ["Arial", "Courier New"], ("fonts", "method"): "local_font_access"}
+    device = doc("windows_chrome_nvidia", changes)
+    lib = ("Liberation Sans", "Liberation Mono")
+    r = resolve(profile(), {"s1": device}, host(fonts=lib))
+    assert r.env.fonts.aliases == {"Arial": "Liberation Sans", "Courier New": "Liberation Mono"}
+    row = rows(r)["fonts.families"]
+    assert row.plan == "UNSUPPORTED" and "Local Font Access" in row.reason and "font library" in row.reason
+    mixed = rows(resolve(profile(), {"s1": device}, host(fonts=(*lib, "Arial"))))["fonts.families"]
+    assert mixed.plan == "APPLY" and mixed.requested == ["Arial"] and "rendering aliases" in mixed.reason
+    changes.update({("fonts", "method"): "probe", ("fonts", "complete"): False})
+    probe = rows(resolve(profile(), {"s1": doc("windows_chrome_nvidia", changes)}, host(fonts=lib)))["fonts.families"]
+    assert probe.plan == "APPLY" and probe.requested == ["Arial", "Courier New"]
+
+
 def test_fonts_intersection_and_empty_set_guard():
     r = resolve(profile(), {"s1": doc("windows_chrome_nvidia")}, host(fonts=("arial", "Verdana", "DejaVu Sans")))
     assert {"Verdana", "arial"} <= set(r.env.fonts.families)  # host spelling
@@ -858,6 +873,25 @@ def test_a_mac_chrome_identity_has_the_faces_of_coretexts_cascade_lists():
     safari = resolve(profile(), {"s1": doc("macos_safari_m1", {("fonts", "families"): mac_fonts})},
                      host(fonts=lib, features=[*STOCK, "coretext_cascade"]))  # fmt: skip
     assert "Noto Serif Myanmar" not in safari.env.fonts.families
+
+
+def test_a_mac_cascade_does_not_publish_substitutes_the_probe_found_absent():
+    from lds.devicelab.report import build_report
+
+    changes = {("platform", "os_family"): "macos", ("fonts", "method"): "probe", ("fonts", "complete"): False,
+               ("fonts", "candidates"): 554, ("fonts", "families"): ["Helvetica", "Mshtakan"]}
+    lib = ("Helvetica", "Noto Sans Armenian", "Noto Sans Kannada", "Kefa III")
+    h = host(fonts=lib, features=[*STOCK, "coretext_cascade", "font_platform"])
+    device = doc("windows_chrome_nvidia", changes)
+    r = resolve(profile(), {"s1": device}, h)
+    assert set(r.env.fonts.families) == {"Helvetica", "Mshtakan", "Kefa III"}
+    assert r.env.fonts.aliases == {"Mshtakan": "Noto Sans Armenian"}
+    row = rows(r)["fonts.families"]
+    fc = [["Helvetica"], ["Kefa III"], ["Mshtakan", "Noto Sans Armenian"]]
+    assert build_report([row], device, r.env, "159", fc, None)["rows"][0]["result"] == "APPLIED"
+    changes[("fonts", "families")].append("Noto Sans Armenian")
+    leak = doc("windows_chrome_nvidia", changes)
+    assert build_report([row], leak, r.env, "159", fc, None)["rows"][0]["result"] == "MISMATCH"
 
 
 def test_a_macs_stock_families_no_probe_names_are_in_its_set():

@@ -1310,7 +1310,7 @@ class BrowserRuntimeManager:
         fallback: str | None = None
         if env_fonts.android:
             cat = await asyncio.to_thread(android_fonts.catalog, env_fonts.android, lib)
-            af = android_fonts.resolve(env_fonts.android, cat)
+            af = android_fonts.for_probe(android_fonts.resolve(env_fonts.android, cat), env_fonts.android_probe)
             text = await asyncio.to_thread(android_fonts.fontconfig, af, fc_root)
             fallback = android_fonts.fallback_switch(af) if af.chain else None
             manifest.unlink(missing_ok=True)
@@ -1384,6 +1384,7 @@ class BrowserRuntimeManager:
                 names = [*names, *windows_names(names)]
             text = emulation.fontconfig_conf(
                 names, lib, aliases, cache, faces, env_fonts.fallback, scan_rules=instances,
+                local_aliases=env_fonts.local_aliases,
                 library_only=only, script_fallback=emulation.font_platform(env) in ("mac", "win"), reject=reject,
                 # a Linux identity's: its sans-serif, as fontconfig's 49-sansserif.conf adds it
                 default_family=emulation.LAST_RESORT_FAMILY.get(emulation.font_platform(env) or "")

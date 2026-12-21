@@ -432,25 +432,34 @@ def _fonts_match(env: BrowserEnvironmentConfig, r: dict[str, Any]) -> Any:
     among its candidates. Without the profile's fontconfig list (r["fontconfig"]) the requested names are used."""
     assert env.fonts is not None
     f, fc = r.get("fonts") or {}, r.get("fontconfig")
-    aliased = {_font_key(a): _font_key(t) for a, t in env.fonts.aliases.items()}
-    wanted = {_font_key(x) for x in env.fonts.families}
-    fonts = [[_font_key(n) for n in names] for names in fc] if fc else [[w] for w in wanted]
+    key = str.casefold if emulation.font_platform(env) in ("mac", "win") else _font_key
+    aliased = {key(a): key(t) for a, t in env.fonts.aliases.items()}
+    wanted = {key(x) for x in env.fonts.families}
+    fonts = [[key(n) for n in names] for names in fc] if fc else [[w] for w in wanted]
     # an alias renders as its target, so a page sees it wherever the target font is found
     fonts = [[*names, *(a for a, t in aliased.items() if t in names)] for names in fonts]
     if emulation.font_platform(env) == "win":  # the launch takes their files' other names too where a file has them
         from lds.services.font_presets import windows_names  # not at the top: it imports the runtime
 
-        others = {_font_key(x) for x in windows_names(env.fonts.families)}
+        others = {key(x) for x in windows_names(env.fonts.families)}
         wanted |= others & {n for names in fonts for n in names}
     allowed = [names for names in fonts if wanted & set(names)]
     names = {n for font in allowed for n in font}
     optional: set[str] = set()
     if f.get("method") == "local_font_access":
-        visible = {font[0] for font in allowed}
+        # local_alias_rules prepends a visible alias onto a hidden substitute's regular face for local()
+        # while keeping its PostScript name deleted, so queryLocalFonts() still skips the face.
+        local = {key(a) for a in env.fonts.local_aliases}
+        visible = {
+            t
+            if font[0] in local and (t := aliased.get(font[0])) is not None and t not in wanted and t in font[1:]
+            else font[0]
+            for font in allowed
+        }
         # a substitute the set does not name (an alias's target): unlisted with patch 0037's hidden_substitutes_listed
         optional = visible - wanted
     else:
-        visible = names & {_font_key(c) for c in f.get("candidates") or []}
+        visible = names & {key(c) for c in f.get("candidates") or []}
     # CoreText's hidden faces (".SF Hebrew": a Mac identity's set where the build draws them) are no family a page
     # finds: the build refuses a name beginning with a dot (Chromium 0122, WebKit 0085), as Chrome and Safari
     visible = {n for n in visible if not n.startswith(".")}
@@ -458,7 +467,7 @@ def _fonts_match(env: BrowserEnvironmentConfig, r: dict[str, Any]) -> Any:
     def same(o: list[str] | None, _e: Any) -> bool | None:
         if o is None or not visible:
             return None  # no observation, or a probe whose candidates include none of the families
-        seen = {_font_key(x) for x in o}
+        seen = {key(x) for x in o}
         if env.fonts is not None and env.fonts.android:  # local() also finds full names fonts.xml does not give
             return wanted <= names and seen >= visible - optional
         return wanted <= names and visible - optional <= seen <= visible
@@ -583,7 +592,11 @@ def noise_key(build: Any, env: BrowserEnvironmentConfig) -> list[Any]:
     fonts = env.fonts.model_dump(mode="json") if env.fonts else None
     if fonts:
         del fonts["auto_substitute"]  # the resolved aliases determine which fonts render
-        for empty in ("faces", "fallback", "library_only"):  # retain existing baselines without pins, fallback, ...
+        # Keep existing baselines for profiles without these settings. An empty Android probe differs
+        # from no probe, since it excludes the measured weight aliases.
+        if fonts["android_probe"] is None:
+            del fonts["android_probe"]
+        for empty in ("faces", "fallback", "library_only", "local_aliases"):
             if not fonts[empty]:
                 del fonts[empty]
     ident = [build.version, sha or build.path] if build else None

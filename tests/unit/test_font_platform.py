@@ -346,6 +346,29 @@ def test_device_lab_applies_the_android_release_fonts_xml_and_checks_the_session
     assert report["fonts.families"]["result"] == report["fonts.coverage"]["result"] == "MISMATCH"
 
 
+def test_android_device_names_refine_the_release_without_changing_its_fallback():
+    cat = {
+        **CATALOG,
+        "/lib/NotoSansTelugu-VF.ttf": [face("Noto Sans Telugu")],
+        "/lib/NotoSansGujarati-Regular.ttf": [face("Noto Sans Gujarati")],
+    }
+    stock = android_fonts.resolve(16, cat)
+    doc = snap("android_chrome", platform__os_version="16.0.0", fonts__candidates=554,
+               fonts__families=["Roboto", "Noto Sans Telugu", "sans-serif-light"])  # fmt: skip
+    r = resolve(LabProfileCreate(name="p", source_snapshot_id="s1"), {"s1": doc},
+                host(("font_platform",), android_fonts={16: stock}))  # fmt: skip
+    fs = r.env.fonts
+    assert fs.android_probe == ["Noto Sans Telugu", "sans-serif-light"]
+    af = android_fonts.for_probe(stock, fs.android_probe)
+    assert fs.families == af.families == rows(r)["fonts.families"].requested
+    assert "sans-serif-medium" not in fs.aliases and "sans-serif-thin" not in af.alias_weights
+    assert af.alias_weights["sans-serif-light"] == 300 and "sans-serif-black" in af.aliases
+    assert af.local[("/lib/NotoSansTelugu-VF.ttf", 0)] == [["Noto Sans Telugu", "NotoSansTelugu-Regular"]]
+    assert af.local[("/lib/NotoSansGujarati-Regular.ttf", 0)] == [["Noto Sans Gujarati Regular", "NotoSansGujarati"]]
+    assert af.chain == stock.chain and af.faces == stock.faces
+    assert "sans-serif-medium" in stock.aliases and stock == android_fonts.resolve(16, cat)
+
+
 def test_device_lab_checks_desktop_font_files_against_the_library():
     faces = [{"family": "Arial", "style": "Regular", "postscript_name": "ArialMT", "sha256": "a" * 64},
              {"family": "Calibri", "style": "Regular", "postscript_name": "Calibri", "sha256": "b" * 64},
@@ -553,9 +576,83 @@ async def test_automatic_substitutions_keep_manual_and_pinned_families(tmp_path,
         mgr, tmp_path / "p", env(font_platform="mac"), font_set, procenv
     )
     assert substitutions == {"Arial": "Liberation Sans", "No Known Match": "Liberation Sans"}  # measured as present
-    text = Path(conf).read_text()
-    assert "<family>courier new</family><prefer><family>Liberation Sans</family>" in text
-    assert "<family>Times New Roman</family><prefer>" not in text
+    rules = ET.parse(conf).findall("match[@target='pattern']")
+    aliases = {m.findtext("test/string"): m.findtext("edit/string") for m in rules if m.find("edit[@mode='prepend']") is not None}
+    assert aliases["courier new"] == "Liberation Sans"
+    assert "Times New Roman" not in aliases
+
+
+@pytest.mark.skipif(not shutil.which("fc-list"), reason="needs fontconfig")
+def test_script_substitutes_answer_local_only_under_the_captured_names(tmp_path):
+    directory = Path("/usr/share/fonts/truetype/liberation")
+    if not (directory / "LiberationSans-Regular.ttf").exists():
+        pytest.skip("needs fonts-liberation")
+    conf = tmp_path / "fonts.conf"
+    aliases = {"Script A": "Liberation Sans", "Script B": "Liberation Sans", "Other": "Liberation Sans"}
+    conf.write_text(emulation.fontconfig_conf(list(aliases), directory, aliases, cache=tmp_path / "cache",
+                                             library_only=True, local_aliases=["Script A", "Script B"]))
+
+    def files(full):
+        out = subprocess.check_output(["fc-list", "-f", "%{file}:%{postscriptname}\n", f":fullname={full}"],
+                                      env={"FONTCONFIG_FILE": str(conf)}, text=True)
+        return out.splitlines()
+
+    assert files("Script A") == files("Script B") == [str(directory / "LiberationSans-Regular.ttf") + ":"]
+    assert files("Other") == files("Liberation Sans") == []
+
+    doc = snap("windows_chrome_nvidia", fonts__method="probe", fonts__complete=False, fonts__families=["Arial", "Webdings"])
+    h = host(library_families={"Liberation Sans", "Noto Sans Symbols"})
+    r = resolve(LabProfileCreate(name="p", source_snapshot_id="s1"), {"s1": doc}, h)
+    assert r.env.fonts.local_aliases == ["Webdings"]
+    assert r.env.fonts.aliases["Webdings"] == "Noto Sans Symbols"
+
+
+def test_diagnostics_lfa_check_ignores_hidden_local_aliases():
+    from lds.diagnostics.service import _fonts_match
+
+    fs = FontSet(
+        families=["Liberation Sans", "Webdings"],
+        aliases={"Webdings": "Noto Sans Symbols"},
+        local_aliases=["Webdings"],
+    )
+    e = env(fonts=fs, font_platform="win")
+    fc = [["Liberation Sans"], ["Webdings", "Noto Sans Symbols"]]
+    same = _fonts_match(e, {"fonts": {"method": "local_font_access"}, "fontconfig": fc})
+    assert same(["Liberation Sans"], None) is True
+    assert same(["Liberation Sans", "Webdings"], None) is False
+    assert same([], None) is False
+
+    all_aliased = FontSet(
+        families=["Arial", "Webdings"],
+        aliases={"Arial": "Liberation Sans", "Webdings": "Noto Sans Symbols"},
+        local_aliases=["Webdings"],
+    )
+    same_all = _fonts_match(
+        env(fonts=all_aliased, font_platform="win"),
+        {"fonts": {"method": "local_font_access"}, "fontconfig": [["Liberation Sans"], ["Webdings", "Noto Sans Symbols"]]},
+    )
+    assert same_all([], None) is True
+    assert same_all(["Webdings"], None) is False
+
+
+@pytest.mark.skipif(not shutil.which("fc-pattern"), reason="needs fontconfig")
+def test_desktop_aliases_keep_the_spaces_in_the_family_name(tmp_path):
+    from lds.diagnostics.service import _fonts_match
+
+    fs = FontSet(families=["Yu Gothic"], aliases={"Yu Gothic": "Noto Sans CJK JP"})
+    conf = tmp_path / "fonts.conf"
+    conf.write_text(emulation.fontconfig_conf(fs.families, None, fs.aliases, cache=tmp_path / "c", script_fallback=True))
+
+    def first(name):
+        return subprocess.check_output(["fc-pattern", "-c", "-f", "%{family[0]}", name],
+                                       env={"FONTCONFIG_FILE": str(conf)}, text=True)
+
+    assert first("YU GOTHIC") == "Noto Sans CJK JP"
+    assert first("YuGothic") == "YuGothic"
+    probe = {"method": "probe", "candidates": ["Yu Gothic", "YuGothic"]}
+    same = _fonts_match(env(fonts=fs, font_platform="win"), {"fonts": probe, "fontconfig": [["Noto Sans CJK JP"]]})
+    assert same(["Yu Gothic"], None) is True
+    assert same(["Yu Gothic", "YuGothic"], None) is False
 
 
 @pytest.mark.skipif(not shutil.which("fc-list"), reason="needs fontconfig")

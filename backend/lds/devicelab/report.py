@@ -41,6 +41,7 @@ from lds.devicelab.resolve import (
 )
 from lds.devicelab.schemas import CATEGORIES, DeviceSnapshotDoc, ExpectedRow, ReportResult, ReportRow
 from lds.diagnostics.service import ICU_LEGACY, _fonts_match
+from lds.runtime.browser import emulation
 from lds.schemas.environment import BrowserEnvironmentConfig, expand_version
 from lds.services import accuracy, apple_names
 
@@ -236,6 +237,10 @@ def _key(name: Any) -> str:
     return "".join(str(name).split()).casefold()  # fontconfig compares family names ignoring case and blanks
 
 
+def _casefold(name: Any) -> str:
+    return str(name).casefold()
+
+
 def _same(
     row: ExpectedRow,
     seen: Any,
@@ -253,9 +258,15 @@ def _same(
         return isinstance(row.source, list) and {_key(x) for x in seen} == {_key(x) for x in row.source}
     if p == "fonts.families" and env.fonts is not None and isinstance(seen, list) and isinstance(req, list):
         # a family of the device's own the set left out that this host draws anyway is the device's, no mismatch (on
-        # Windows: Arial Narrow, which Chrome there finds too, absent from its fontconfig)
-        extra = {_key(x) for x in row.source} - {_key(x) for x in req} if isinstance(row.source, list) else set()
-        seen = [x for x in seen if _key(x) not in extra]
+        # Windows: Arial Narrow, which Chrome there finds too, absent from its fontconfig); keep original spacing on
+        # Mac and Windows so "YuGothic" does not pass for an unrequested "Yu Gothic"
+        fk = _casefold if emulation.font_platform(env) in ("mac", "win") else _key
+        extra = {fk(x) for x in row.source} - {fk(x) for x in req} if isinstance(row.source, list) else set()
+        seen = [x for x in seen if fk(x) not in extra]
+        # A hidden substitute is in fc-list for rendering, but must not match a page's request by its own name.
+        hidden = {_key(t) for t in env.fonts.aliases.values()} - {_key(n) for n in env.fonts.families}
+        if any(_key(x) in hidden for x in seen):
+            return False
         # a width probe only finds names it tries: those it saw and the requested ones
         probe = {"method": doc.value("fonts", "method"), "candidates": [*seen, *req]}
         return _fonts_match(env, {"fonts": probe, "fontconfig": fontconfig})(seen, None) is True

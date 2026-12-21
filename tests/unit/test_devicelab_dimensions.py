@@ -125,6 +125,69 @@ def test_cpu_class_device_explicit_and_saved(x86_host, monkeypatch):
     assert rows(r)["cpu.nan_sign"].source == 127 and not errors(r)
 
 
+def desktop_tablet(changes=None):
+    return doc(ANDROID, {
+        ("platform", "os_family"): "linux",
+        ("platform", "user_agent"): "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/150.0.0.0 Safari/537.36",
+        ("platform", "architecture"): "x86",
+        ("platform", "bitness"): "64",
+        ("platform", "mobile"): False,
+        ("platform", "model"): "",
+        ("platform", "os_version"): "",
+        ("platform", "form_factors"): ["Desktop"],
+        ("gpu", "webgl.unmasked_renderer"): "Adreno (TM) 640",
+        ("cpu", "libm_trig"): "a" * 64,
+        **(changes or {}),
+    })
+
+
+def test_android_desktop_site_keeps_linux_hints_and_arm_code_paths(x86_host):
+    h = host(features=STOCK + CLASS)
+    snapshots = {"s1": desktop_tablet()}
+    assert validate_profile(profile(), snapshots, h).status != "INVALID"
+    r = resolve(profile(), snapshots, h)
+    env = r.env
+    assert "X11; Linux x86_64" in env.user_agent and env.platform == "Linux armv81"
+    ch = env.client_hints
+    assert (ch.platform, ch.architecture, ch.bitness, ch.mobile) == ("Linux", "x86", "64", False)
+    assert env.webgl_identity.unmasked_renderer == "Adreno (TM) 640"
+    flags = emulation.native_flags(env, frozenset(h.features))
+    assert {"--lds-raster-arch=arm64", "--lds-audio-arch=arm64", "--lds-arm-default-nan", "--lds-libm=bionic"} <= set(flags)
+    assert rows(r)["cpu.libm_trig"].plan == "UNSUPPORTED" and "earlier Chromium" in rows(r)["cpu.libm_trig"].reason
+    assert rows(r)["audio.offline_render_hash"].plan == "APPLY"
+
+
+def test_android_desktop_site_uses_the_captured_browsers_android_icu():
+    snapshots = {"s1": desktop_tablet(), "s2": doc(LINUX)}
+    h = host(features=[*STOCK, "icu_android"])
+    r = resolve(profile(), snapshots, h)
+    assert "--lds-icu-data=android" in emulation.native_flags(r.env, h.features)
+    intl = rows(r)["capabilities.intl"]
+    assert intl.plan == "APPLY" and intl.requested == snapshots["s1"].value("capabilities", "intl")
+    older = resolve(profile(), snapshots, host())
+    assert rows(older)["capabilities.intl"].plan == "UNSUPPORTED"
+    linux = resolve(profile(sources={"capabilities": "s2"}), snapshots, h)
+    assert linux.env.icu_data is None
+
+
+def test_android_desktop_site_does_not_excuse_x86_profiles():
+    tablet = desktop_tablet()
+    declared = desktop_tablet()
+    declared.obs("platform", "navigator_platform").status = "user_declared"
+    for cfg, snapshot in [
+        ({"cpu": {"cpu_class": "x64-ml3"}}, tablet),
+        ({"sources": {"cpu": "s2"}}, tablet),
+        ({"sources": {"platform": "s2"}}, tablet),
+        ({}, desktop_tablet({("platform", "navigator_platform"): "Linux x86_64"})),
+        ({}, desktop_tablet({("browser", "max_touch_points"): 0})),
+        ({}, desktop_tablet({("cpu", "nan_sign"): 255})),
+        ({}, declared),
+    ]:
+        rep = validate_profile(profile(**cfg), {"s1": snapshot, "s2": doc(LINUX)}, host())
+        issue = next(i for i in rep.issues if i.code == "gpu_cpu_mismatch")
+        assert rep.status == "INVALID" and issue.severity == "error" and "x86 CPU" in issue.message
+
+
 def test_cpu_class_host_and_surface_host_leave_switches_out(x86_host):
     feats = STOCK + CLASS
     r = resolve(profile(cpu={"cpu_class": "host"}), {"s1": doc(LINUX)}, host(features=feats))
@@ -300,7 +363,7 @@ def test_the_host_gpu_renders_another_platforms_webgl_only_when_chosen():
 def test_validation_refuses_and_stored_os_reads_raw_documents():
     rep = validate_profile(profile(sources={"audio": "s2"}), {"s1": doc(WIN), "s2": doc(ANDROID)}, host())
     assert rep.status == "INVALID" and "foreign_platform" in {i.code for i in rep.issues}
-    assert rep.validator_version == "4"  # a lab profile's: LabProfiles.revalidate_stale redoes older ones at start
+    assert rep.validator_version == "5"  # a lab profile's: LabProfiles.revalidate_stale redoes older ones at start
     raw = json.loads((FIXTURES / "macos_safari_m1.json").read_text())
     assert stored_os(raw) == "macos" and stored_os({}) is None and stored_os(None) is None
 

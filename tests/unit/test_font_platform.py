@@ -1072,6 +1072,55 @@ def test_a_macs_text_rows_are_plausible_and_name_what_coretext_does_here():
     assert rows_of(win)["render.emoji_metrics"].plan != "APPLY"  # CoreText's rules are a Mac's only
 
 
+def test_android_3d_emoji_selects_only_the_measured_fallback():
+    from lds.devicelab import fonts, open_fonts
+    from lds.devicelab.resolve import AOSP_TEXT_SCRIPTS, MISSING_ANDROID_EMOJI_3D
+    from lds.devicelab.sessions import with_fonts
+
+    name = fonts.ANDROID_EMOJI_3D
+    pin = next(f for f in open_fonts.selected(["android"]) if f["name"] == name)
+    stock = android_fonts.resolve(14, CATALOG)
+    alt = Path("/lib") / name
+    changed = android_fonts.resolve(14, CATALOG, emoji_3d=alt)
+    original = ("/lib/NotoColorEmoji.ttf", 0)
+    expected = dict(stock.faces)
+    expected[str(alt), 0] = expected.pop(original)
+    assert changed.faces == expected and changed.chain == stock.chain
+    assert changed.local[str(alt), 0] == stock.local[original]
+    assert changed.missing == stock.missing
+
+    profile = LabProfileCreate(name="p", source_snapshot_id="s1")
+    boxes = {s: {"canvas": [40, 0, 38, 30, 8, 30, 8]} for s in ("😃", "☺️", "❤️", "🇪🇺")}
+    scripts = {f: [*runs, 20] for f, runs in AOSP_TEXT_SCRIPTS.items()}
+
+    def plan(emoji, widths, installed=True):
+        doc = json.loads((FIXTURES / "android_chrome.json").read_text())
+        for key, data in (("emoji_metrics", emoji), ("text_scripts", widths)):
+            doc["observations"].append({"category": "render", "name": key, "value": data, "status": "available",
+                                        "source": "", "method": "measurement", "note": ""})  # fmt: skip
+        h = host(("font_platform",), android_fonts={14: stock}, font_hashes={pin["sha256"]: name} if installed else {})
+        return resolve(profile, {"s1": DeviceSnapshotDoc.model_validate(doc)}, h)
+
+    matched = plan(boxes, scripts)
+    assert matched.env.fonts.android_emoji_3d
+    missing = plan(boxes, scripts, installed=False)
+    assert not missing.env.fonts.android_emoji_3d
+    refreshed = {r["parameter"]: r for r in with_fonts(missing.to_dict(), matched)["rows"]}
+    text = {"render.text_metrics", "render.text_scripts"}
+    assert {p for p, r in rows(missing).items() if r.reason == MISSING_ANDROID_EMOJI_3D} == text
+    for p in text:
+        assert rows(missing)[p].plan == "UNSUPPORTED"
+        assert rows(matched)[p].plan == refreshed[p]["plan"] == "APPLY"
+    for other, widths in (
+        ({"😃": boxes["😃"]}, scripts),
+        ({**boxes, "❤️": {"canvas": [39.84375, -2, 37, 28, 6, 30, 8]}}, scripts),
+        ({**boxes, "😃": {"canvas": [40, 0, 38, 31, 8, 30, 8]}}, scripts),
+        (boxes, {f: [*runs, 19.921875] for f, runs in AOSP_TEXT_SCRIPTS.items()}),
+    ):
+        assert not plan(other, widths).env.fonts.android_emoji_3d
+        assert all(rows(plan(other, widths, installed=False))[p].plan == "APPLY" for p in text)
+
+
 def test_an_android_capture_whose_fonts_are_not_aosp_leaves_text_metrics_unsupported():
     """OEM Android fonts are not in the open library: the AOSP widths this host draws are not the device's."""
     from lds.devicelab.resolve import AOSP_TEXT_SCRIPTS, AOSP_TEXT_WIDTH, OEM_ANDROID_TEXT

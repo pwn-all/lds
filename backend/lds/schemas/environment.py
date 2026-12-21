@@ -599,6 +599,8 @@ class FontSet(Strict):
     android: int | None = Field(default=None, ge=13, le=99)
     # Known Android weight aliases and local names found by a device probe (None: the release defaults).
     android_probe: list[Annotated[str, Field(max_length=128)]] | None = Field(default=None, max_length=128)
+    # Google Play services' 3D Noto emoji fallback, when measured on the device.
+    android_emoji_3d: bool = False
     # The device's faces of some `families` (Device Lab, from the snapshot's font files the library has byte for
     # byte): such a family offers only these faces, each the library file with its SHA-256 (PostScript name and file
     # in the fontconfig); the other families are accepted whole. Ignored for a family not in `families`.

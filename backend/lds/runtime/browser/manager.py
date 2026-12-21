@@ -1310,7 +1310,13 @@ class BrowserRuntimeManager:
         fallback: str | None = None
         if env_fonts.android:
             cat = await asyncio.to_thread(android_fonts.catalog, env_fonts.android, lib)
-            af = android_fonts.for_probe(android_fonts.resolve(env_fonts.android, cat), env_fonts.android_probe)
+            emoji = None
+            if env_fonts.android_emoji_3d:
+                from lds.devicelab.open_fonts import emoji_3d_path
+
+                emoji = await asyncio.to_thread(emoji_3d_path, library)
+            af = android_fonts.resolve(env_fonts.android, cat, emoji_3d=emoji)
+            af = android_fonts.for_probe(af, env_fonts.android_probe)
             text = await asyncio.to_thread(android_fonts.fontconfig, af, fc_root)
             fallback = android_fonts.fallback_switch(af) if af.chain else None
             manifest.unlink(missing_ok=True)

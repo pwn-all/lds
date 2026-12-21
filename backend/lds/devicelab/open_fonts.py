@@ -25,18 +25,18 @@ import httpx
 
 from lds.core.errors import LdsError
 from lds.core.paths import ensure_private_dir
-from lds.devicelab.fonts import platforms
+from lds.devicelab.fonts import ANDROID_EMOJI_3D, MAX_IMPORT_FONT, platforms
 
 MANIFEST = Path(__file__).with_name("open_fonts.json")
 SETS = {
-    "android": "every file Android 13-16's fonts.xml names (AOSP), with Noto Color Emoji",
+    "android": "Android's fonts.xml files (AOSP), with Noto Color Emoji and Noto 3D Emoji",
     "cjk": "Noto Sans and Noto Serif CJK (Chinese, Japanese, Korean)",
     "emoji": "Noto Color Emoji",
     "desktop": "the Linux desktop preset's open families: Liberation, DejaVu, Noto Sans, Sans Mono and Serif",
     "scripts": "Noto Sans Armenian, Myanmar, Syriac, Thaana, NKo, Javanese and Tifinagh: the open families macOS and "
     "Windows draw those scripts with",
 }
-HOSTS = ("android.googlesource.com", "raw.githubusercontent.com", "github.com")  # the official sources only
+HOSTS = ("android.googlesource.com", "raw.githubusercontent.com", "media.githubusercontent.com", "github.com")
 CONCURRENCY = 3  # AOSP's gitiles answers 429 to more
 Progress = Callable[[float, str], Awaitable[None]]
 
@@ -45,6 +45,21 @@ Progress = Callable[[float, str], Awaitable[None]]
 def manifest() -> dict[str, Any]:
     doc: dict[str, Any] = json.loads(MANIFEST.read_text(encoding="utf-8"))
     return doc
+
+
+def emoji_3d_sha256() -> str:
+    return next(str(f["sha256"]) for f in manifest()["fonts"] if f["name"] == ANDROID_EMOJI_3D)
+
+
+def emoji_3d_path(directory: Path) -> Path:
+    """Recheck just this file at launch. A user's different file of that name stays untouched."""
+    path = directory / ANDROID_EMOJI_3D
+    if path.is_file() and not path.is_symlink():
+        with path.open("rb") as f:
+            if hashlib.file_digest(f, "sha256").hexdigest() == emoji_3d_sha256():
+                return path
+    raise LdsError("android_fonts_missing", "Noto 3D Emoji is missing or changed",
+                   hint="Run `lds fonts fetch android` to install the pinned font.")  # fmt: skip
 
 
 def selected(sets: list[str]) -> list[dict[str, Any]]:
@@ -122,7 +137,10 @@ async def fetch(library: Any, sets: list[str], progress: Progress | None = None,
 
     def held(name: str) -> str | None:  # the SHA-256 of the library's file of that name
         p = library.dir / name
-        return hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else None
+        if not p.is_file():
+            return None
+        with p.open("rb") as f:
+            return hashlib.file_digest(f, "sha256").hexdigest()
 
     named = {f["name"]: await asyncio.to_thread(held, f["name"]) for f in fonts}
     tagged = await asyncio.to_thread(platforms, library.dir)
@@ -162,7 +180,8 @@ async def fetch(library: Any, sets: list[str], progress: Progress | None = None,
         # a file of this name LDS put here itself (an earlier pin, another release's copy) gives the name to this one
         if entry["name"] in mine:
             library.delete(entry["name"])
-        name = (await library.add(entry["name"], data))["name"]
+        # Pinned downloads can be as large as imported files (Noto 3D Emoji), unlike individual uploads.
+        name = (await library.add(entry["name"], data, limit=MAX_IMPORT_FONT))["name"]
         await asyncio.to_thread(library.mark, name, "fetched")
         if copy and copy in mine and copy not in named:
             library.delete(copy)

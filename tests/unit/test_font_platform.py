@@ -346,6 +346,29 @@ def test_device_lab_applies_the_android_release_fonts_xml_and_checks_the_session
     assert report["fonts.families"]["result"] == report["fonts.coverage"]["result"] == "MISMATCH"
 
 
+def test_android_device_names_refine_the_release_without_changing_its_fallback():
+    cat = {
+        **CATALOG,
+        "/lib/NotoSansTelugu-VF.ttf": [face("Noto Sans Telugu")],
+        "/lib/NotoSansGujarati-Regular.ttf": [face("Noto Sans Gujarati")],
+    }
+    stock = android_fonts.resolve(16, cat)
+    doc = snap("android_chrome", platform__os_version="16.0.0", fonts__candidates=554,
+               fonts__families=["Roboto", "Noto Sans Telugu", "sans-serif-light"])  # fmt: skip
+    r = resolve(LabProfileCreate(name="p", source_snapshot_id="s1"), {"s1": doc},
+                host(("font_platform",), android_fonts={16: stock}))  # fmt: skip
+    fs = r.env.fonts
+    assert fs.android_probe == ["Noto Sans Telugu", "sans-serif-light"]
+    af = android_fonts.for_probe(stock, fs.android_probe)
+    assert fs.families == af.families == rows(r)["fonts.families"].requested
+    assert "sans-serif-medium" not in fs.aliases and "sans-serif-thin" not in af.alias_weights
+    assert af.alias_weights["sans-serif-light"] == 300 and "sans-serif-black" in af.aliases
+    assert af.local[("/lib/NotoSansTelugu-VF.ttf", 0)] == [["Noto Sans Telugu", "NotoSansTelugu-Regular"]]
+    assert af.local[("/lib/NotoSansGujarati-Regular.ttf", 0)] == [["Noto Sans Gujarati Regular", "NotoSansGujarati"]]
+    assert af.chain == stock.chain and af.faces == stock.faces
+    assert "sans-serif-medium" in stock.aliases and stock == android_fonts.resolve(16, cat)
+
+
 def test_device_lab_checks_desktop_font_files_against_the_library():
     faces = [{"family": "Arial", "style": "Regular", "postscript_name": "ArialMT", "sha256": "a" * 64},
              {"family": "Calibri", "style": "Regular", "postscript_name": "Calibri", "sha256": "b" * 64},

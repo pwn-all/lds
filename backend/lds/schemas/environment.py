@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -591,6 +591,8 @@ class FontSet(Strict):
     # The Android release whose fonts.xml builds the profile's closed fontconfig (lds.runtime.browser.android_fonts:
     # its families, aliases and fallback chains); `families` and `aliases` are then the names it gives pages.
     android: int | None = Field(default=None, ge=13, le=99)
+    # Known Android weight aliases and local names found by a device probe (None: the release defaults).
+    android_probe: list[Annotated[str, Field(max_length=128)]] | None = Field(default=None, max_length=128)
     # The device's faces of some `families` (Device Lab, from the snapshot's font files the library has byte for
     # byte): such a family offers only these faces, each the library file with its SHA-256 (PostScript name and file
     # in the fontconfig); the other families are accepted whole. Ignored for a family not in `families`.

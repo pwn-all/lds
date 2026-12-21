@@ -5120,7 +5120,20 @@ class _Builder:
                 alternative=ANDROID_FILES,
             )
             return
-        fs = FontSet(families=af.families, aliases=af.aliases, android=release)
+        probe = None
+        candidates = self.val("fonts", "candidates")
+        if (
+            self.cfg.fonts.source == "device"
+            and self.val("fonts", "method") == "probe"
+            and isinstance(candidates, int)
+            and candidates >= 554
+            and isinstance(source, list)
+            and source
+        ):
+            known = android_fonts.PROBED_NOTO | android_fonts.PROBED_WEIGHTS
+            probe = sorted({n for n in source if isinstance(n, str) and n in known})
+            af = android_fonts.for_probe(af, probe)
+        fs = FontSet(families=af.families, aliases=af.aliases, android=release, android_probe=probe)
         self.env["fonts"] = fs.model_dump()
         files = len({path for path, _ in af.faces})
         self.row(
@@ -5131,7 +5144,8 @@ class _Builder:
             key="fonts",
             reason=f"Android {release}'s fonts.xml: its family names and aliases, its fallback chains by language, "
             f"over the {files} font files this host has for it, each under the full and PostScript names (local()) of "
-            "the file that release installs; no other font of this host",
+            "the file that release installs; no other font of this host"
+            + ("; Noto full names and weight aliases follow the device probe" if probe is not None else ""),
         )
         if af.missing:
             self.row(

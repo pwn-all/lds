@@ -42,6 +42,8 @@ export const useJobs = defineStore('jobs', () => {
 
   onEvent((e) => {
     if (e.type === 'ws.resync') return void load().catch(() => undefined)
+    // Queued cancel publishes job.cancel with only the id; a running cancel later publishes job.cancelled.
+    if (e.type === 'job.cancel') return void fetchOne(e.id).catch(() => undefined)
     if (!e.type.startsWith('job.') || !('kind' in e)) return
     const status = EVENT_STATUS[e.type]
     if (!status) return

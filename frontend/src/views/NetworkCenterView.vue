@@ -54,8 +54,11 @@ async function loadStatus(): Promise<void> {
   status.value = null
   if (!id) return
   try {
-    status.value = await api<NetworkStatus>(`networks/${encodeURIComponent(id)}/status`)
+    const row = await api<NetworkStatus>(`networks/${encodeURIComponent(id)}/status`)
+    if (id !== selectedId.value) return
+    status.value = row
   } catch (e) {
+    if (id !== selectedId.value) return
     ui.error(e, 'Network status')
   }
 }

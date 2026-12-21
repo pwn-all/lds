@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onMounted } from 'vue'
 import { useRoute } from 'vue-router'
+import { routeViewKey } from '../../routeViewKey'
 import { useDeviceLab } from '../../stores/deviceLab'
 import { useUi } from '../../stores/ui'
 
@@ -33,6 +34,8 @@ onMounted(() => lab.loadAll().catch((e: unknown) => ui.error(e, 'Could not load 
         {{ t.label }}
       </RouterLink>
     </nav>
-    <RouterView />
+    <RouterView v-slot="{ Component, route: shown }">
+      <component :is="Component" :key="routeViewKey(shown, 2)" />
+    </RouterView>
   </div>
 </template>

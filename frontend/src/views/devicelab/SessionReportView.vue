@@ -34,7 +34,9 @@ const missing = ref(false) // 404: deleted, or a stale link
 async function load(): Promise<void> {
   const asked = props.id
   try {
-    s.value = await api<LabSession>(`device-lab/sessions/${encodeURIComponent(asked)}`)
+    const row = await api<LabSession>(`device-lab/sessions/${encodeURIComponent(asked)}`)
+    if (asked !== props.id) return
+    s.value = row
     missing.value = false
   } catch (e) {
     if (asked !== props.id) return
@@ -43,7 +45,11 @@ async function load(): Promise<void> {
     missing.value = true
   }
 }
-watch(() => props.id, load, { immediate: true })
+watch(() => props.id, () => {
+  s.value = null
+  missing.value = false
+  void load()
+}, { immediate: true })
 onLabChange(['session'], () => void load())
 const { active, track } = useSessionJobs(() => void load())
 // The requested value only where LDS asked the browser for it; UNSUPPORTED/NOT_REQUESTED rows and INFO rows without a
@@ -132,7 +138,7 @@ function calibrate(body: { target_snapshot_id: string | null; save_to_profile: b
         </InfoTip>
       </template>
       <div class="flex h-[70vh]">
-        <Screencast :path="`device-lab/sessions/${encodeURIComponent(s.id)}/screencast`" :target-id="null" :touch="touchDevice" />
+        <Screencast :key="s.id" :path="`device-lab/sessions/${encodeURIComponent(s.id)}/screencast`" :target-id="null" :touch="touchDevice" />
       </div>
     </Section>
 

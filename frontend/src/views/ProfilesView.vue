@@ -308,6 +308,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
     />
     <ProfileEditor
       v-if="editorOpen"
+      :key="editorId ?? `new:${editorTemplate ?? ''}`"
       :profile-id="editorId"
       :template-id="editorTemplate"
       @close="closeEditor"

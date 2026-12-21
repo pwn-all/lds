@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { routeViewKey } from '../routeViewKey'
 import { wsState } from '../api/events'
 import ContextMenu from '../components/ContextMenu.vue'
 import Icon from '../components/Icon.vue'
@@ -141,7 +142,9 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
         <ContextMenu v-if="userMenu" :x="userMenu.x" :y="userMenu.y" :items="userItems" label="Account" :anchor="userButton" @close="closeUserMenu" />
       </header>
       <main class="relative min-h-0 flex-1 overflow-auto">
-        <RouterView />
+        <RouterView v-slot="{ Component, route: shown }">
+          <component :is="Component" :key="routeViewKey(shown, 1)" />
+        </RouterView>
       </main>
     </div>
 

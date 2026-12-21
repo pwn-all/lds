@@ -238,8 +238,9 @@ names). `install.sh` and the Docker image run it with these flags; it runs by ha
 | `--autosave` (or `LDS_CAPTURE_AUTOSAVE=1`) | **off** | a collection page: every capture is stored without a token, the page asks for the camera on open, starts a capture by itself and shows a bottom banner saying that everything is stored |
 | `--rate N` | 30 | submissions one client address (IPv6: per /64) may store per hour; raise it when many devices share one network's address |
 
-Server-side limits: 4 MiB per submission, 30 submissions per client address (IPv6: per /64) per hour (`--rate`), 5000 runs per
-inbox, and nothing is written when the disk would keep less than 512 MiB free. Short-lived tokens are lines `<token> <expiry, unix seconds>` in `<home>/compare-tokens`, read on every
+Server-side limits: 4 MiB and 60 seconds per submission, 30 submissions per client address (IPv6: per /64) per hour
+(`--rate`), 8 submissions handled at a time (then 503), 256 connections, 5000 runs per inbox, and nothing is written when
+the disk would keep less than 512 MiB free. Short-lived tokens are lines `<token> <expiry, unix seconds>` in `<home>/compare-tokens`, read on every
 request (delete a line to revoke); their runs go to `inbox-compare/`.
 
 ## FAQ and limits

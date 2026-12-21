@@ -526,9 +526,9 @@ def physical_memory(env: BrowserEnvironmentConfig) -> int | None:
 
 
 def icu_data(env: BrowserEnvironmentConfig) -> str | None:
-    """Chrome on Android's ICU data for an Android profile (None, or "common": this build's own)."""
+    """Patch 0049's data set for the profile. None selects this build's default."""
     i = env.icu_data or ("android" if android(env) else None)
-    return i if i == "android" else None
+    return i if i in ("android", "edge") else None
 
 
 def media_caps(env: BrowserEnvironmentConfig) -> dict[str, MediaCap] | None:
@@ -589,8 +589,8 @@ def platform_media_flags(env: BrowserEnvironmentConfig, features: frozenset[str]
         flags.append(f"--lds-xr={','.join(x) or 'none'}")
     if (m := physical_memory(env)) and "physical_memory" in features:
         flags.append(f"--lds-physical-memory={m}")
-    if icu_data(env) and "icu_android" in features:
-        flags.append("--lds-icu-data=android")
+    if (data := icu_data(env)) and f"icu_{data}" in features:
+        flags.append(f"--lds-icu-data={data}")
     if (fps := frame_rate(env)) and "frame_rate" in features:  # exactly (patch 0016's --lds-max-fps lowers only)
         flags.append(f"--lds-frame-rate={min(fps, 240)}")
     return flags
@@ -638,10 +638,9 @@ def pointer_settings(env: BrowserEnvironmentConfig) -> str | None:
 
 # Build features (native/chromium, lds-build.json "features") the backend uses: a parameter or protection reaches the
 # browser only when the build lists its feature. Every feature a build lists is here or in BUILD_ONLY_FEATURES.
-# Features a launch uses only when a profile asks for them: --lds-font-render=system (win-0033,
-# mac-0033: this host's own text stack) and --lds-noise-surfaces; the launch hands them to native_flags with
-# NATIVE_FEATURES (a build without them keeps the portable stack, or the plan is refused)
-GATED_FEATURES = frozenset({"font_render_system", "noise_surfaces", "font_suffix_exclusions"})
+# Optional settings that a launch passes to native_flags alongside NATIVE_FEATURES only on a
+# supporting build, including the extended desktop ICU archive installed by the Linux recipe.
+GATED_FEATURES = frozenset({"font_render_system", "noise_surfaces", "font_suffix_exclusions", "icu_edge"})
 NATIVE_FEATURES = frozenset(
     {
         "user_agent",

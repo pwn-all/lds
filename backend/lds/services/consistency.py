@@ -452,6 +452,7 @@ def _platform_media_status(env: BrowserEnvironmentConfig, patched: set[str]) -> 
         return (PATCHED if feature in patched else UNSUPPORTED) if applies else NATIVE
 
     wheel = emulation.wheel_delta(env)
+    data = emulation.icu_data(env)
     return {
         "codecs_deny": need("codecs_deny", bool(env.codecs_deny)),
         "media_caps": need("media_caps", emulation.media_caps(env) is not None),
@@ -464,7 +465,7 @@ def _platform_media_status(env: BrowserEnvironmentConfig, patched: set[str]) -> 
         "barcode_formats": need("barcode_formats", emulation.barcode_formats(env) is not None),
         "xr_modes": need("webxr", emulation.xr_modes(env) is not None),
         "physical_memory": need("physical_memory", emulation.physical_memory(env) is not None),
-        "icu_data": need("icu_android", emulation.icu_data(env) is not None),
+        "icu_data": need(f"icu_{data}", data is not None),
         # an Android profile's window.chrome without chrome.app (patch 0049 with --lds-api-platform)
         "window_chrome": need("window_chrome", emulation.android(env)) if api_platform(env) else NATIVE,
         "editing": NATIVE,  # stock --blink-settings editingBehaviorType

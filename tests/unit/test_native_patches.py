@@ -245,6 +245,7 @@ GATED = {
     "lds-font-render": "font_render_system",
     "lds-noise-surfaces": "noise_surfaces",
     "lds-font-suffix-exclusions": "font_suffix_exclusions",
+    "lds-icu-data": "icu_edge",  # the extended desktop archive installed by the Linux recipe
 }
 PENDING: dict[str, str] = {}
 

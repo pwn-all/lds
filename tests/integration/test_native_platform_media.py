@@ -206,6 +206,20 @@ async def test_a_phone_has_its_codecs_media_answers_display_and_androids_platfor
         await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})
 
 
+@pytest.mark.skipif("icu_edge" not in MANIFEST.get("features", []), reason="needs the extended desktop ICU data")
+async def test_extended_desktop_icu_has_distinct_date_and_collation_locales(api, container, page):
+    p, sock = await start(api, container, {**identity("windows"), "icu_data": "edge"})
+    try:
+        assert (await control.call(sock, "navigate", {"url": page}))["ok"]
+        seen = await run(sock, """(() => {
+          const locales = ["chr", "kok", "lo", "qu", "ast", "haw", "uz"];
+          return [Intl.DateTimeFormat.supportedLocalesOf(locales), Intl.Collator.supportedLocalesOf(locales)];
+        })()""")
+        assert seen == [["chr", "kok", "qu", "uz"], ["chr", "kok", "lo"]]
+    finally:
+        await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})
+
+
 async def test_a_windows_pc_scrolls_100_px_a_notch_and_edits_as_windows(api, container, page):
     small = {"screen": {"width": 1280, "height": 800}, "viewport": {"width": 800, "height": 500}}
     p, sock = await start(api, container, {**identity("windows"), **small, "device_memory": 8, "max_fps": 120})

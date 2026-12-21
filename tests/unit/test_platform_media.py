@@ -89,6 +89,31 @@ def test_a_macs_wheel_is_macos_notch_model():
     assert r.env is not None and r.env.wheel_delta is None and rows["capabilities.wheel"].plan == "INFO"
 
 
+def test_extended_desktop_icu_is_selected_only_for_edge_on_a_build_that_installs_it():
+    doc = fixture("windows_chrome_nvidia")
+    features = ALL | {"icu_edge"}
+    for family in ("chrome", "opera", "edge"):
+        for o in doc["observations"]:
+            if (o["category"], o["name"]) == ("browser", "family"):
+                o["value"] = family
+            if (o["category"], o["name"]) == ("capabilities", "intl") and family == "edge":
+                o["value"] = {"date_locales": ["chr", "kok", "qu"], "collator_locales": ["chr", "kok", "lo"]}
+        current, rows = plan(doc, features)
+        old, previous = plan(doc, ALL - {"icu_edge"})
+        row = rows["capabilities.intl"]
+        assert row.plan == "APPLY" and row.accuracy == "class"
+        assert "lds-icu-data" not in switches(old.env)
+        if family == "edge":
+            assert row.mechanism == PATCHED and row.requested["date_locales"] == ["chr", "kok", "qu"]
+            assert switches(current.env, features)["lds-icu-data"] == "edge"
+            assert "lds-icu-data" not in switches(current.env, ALL - {"icu_edge"})
+            assert previous["capabilities.intl"].plan == "UNSUPPORTED"
+            assert "icu_edge" in previous["capabilities.intl"].reason
+        else:
+            assert previous["capabilities.intl"].plan == "APPLY"
+            assert "lds-icu-data" not in switches(current.env, features)
+
+
 def test_captured_values_reach_their_switches():
     colors = {"light": {"highlight": "b3d7ffff"}, "dark": {"highlight": "3f638bff"}}
     e = env(**WINDOWS, codecs_deny=["av1", "flac"], system_colors=colors, wheel_delta=120, xr_modes=["immersive-vr"],

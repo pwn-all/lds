@@ -799,9 +799,9 @@ class BrowserEnvironmentConfig(Strict):
     # come from a capture only (no class value: this build's own). editing: Blink's editing behaviour (selection and
     # caret movement) of a platform; scrollbars "overlay": they take no room (a Mac with a trackpad; a phone always);
     # wheel_delta: pixels one wheel notch scrolls (WheelEvent.deltaY; 100 on Windows); physical_memory: the device's
-    # memory in MiB, which V8 sizes its heap from (performance.memory.jsHeapSizeLimit); icu_data "android": Chrome on
-    # Android's ICU data (Intl locales, collation, word breaks); codecs_deny: media::GetCodecName names the device
-    # lacks; media_caps: by codec name.
+    # memory in MiB, which V8 sizes its heap from (performance.memory.jsHeapSizeLimit). icu_data selects the build's
+    # default, Android or extended desktop locale set. codecs_deny lists media::GetCodecName names the device lacks.
+    # media_caps is keyed by codec name.
     display_color: DisplayColor | None = None
     system_colors: dict[Literal["light", "dark"], dict[str, str]] | None = None
     # Patch 0033 (--lds-system-fonts, with Windows' text): font: menu, status-bar, small-caption... as the device's
@@ -815,7 +815,7 @@ class BrowserEnvironmentConfig(Strict):
     barcode_formats: list[BarcodeFormat] | None = Field(default=None, max_length=14)
     xr_modes: list[Literal["immersive-vr", "immersive-ar"]] | None = Field(default=None, max_length=2)
     physical_memory: int | None = Field(default=None, ge=256, le=1048576)
-    icu_data: Literal["android", "common"] | None = None
+    icu_data: Literal["android", "common", "edge"] | None = None
     codecs_deny: list[str] | None = Field(default=None, max_length=32)
     media_caps: dict[str, MediaCap] | None = Field(default=None, max_length=16)
     # The device's WebRTC video codecs (a capture's RTCRtpSender/RTCRtpReceiver.getCapabilities('video') without RTX,

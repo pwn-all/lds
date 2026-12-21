@@ -618,6 +618,22 @@ SAFARI_PROTECTION_NOISE = (
     "the device's Safari noises canvas, WebGL and audio readouts itself (advanced fingerprinting protection, which "
     "the session runs: WebKit 0087), so the profile's static noise is not added on top"
 )
+# Android Chrome 157 and later, and this Chromium with --lds-libm=bionic / --lds-audio-arch=arm64: the capture
+# page's DOMMatrix hash and offline-audio class. Earlier Chromium generations hashed other values.
+ANDROID_LIBM_TRIG = "0034022d2e80cc68180b5d4b2fc48b262bbc3af6f29bccf0ad2f67516c1b2247"
+ANDROID_AUDIO_HASH = "d784a99ef161fcadb4f60739c1e8ac187c899b078fc097ac3904efbe7e0bddfe"
+ANDROID_AUDIO_COMPRESSOR = 124.08075415677013
+ANDROID_AUDIO_MASKED = "8619e0cc4817531cf67ba603e4a5feedab22356d39509558174b8f2f1109612c"
+ANDROID_CLASS_OUTPUT = {
+    "cpu.libm_trig": ANDROID_LIBM_TRIG,
+    "audio.offline_render_hash": ANDROID_AUDIO_HASH,
+    "audio.compressor_sum": ANDROID_AUDIO_COMPRESSOR,
+    "audio.offline_render_masked": ANDROID_AUDIO_MASKED,
+}
+ANDROID_CLASS_REASON = (
+    "this Chromium with the Android class (--lds-libm=bionic, --lds-audio-arch=arm64) produces the Chrome 157 and "
+    "later Android value; the capture's is an earlier Chromium generation's"
+)
 # AOSP Android 16/17 canvas probe at 16 px (Roboto, Noto Serif, Droid Sans Mono, Dancing Script, Noto CJK, emoji).
 # Script runs are Latin, digits, Cyrillic, Han; the emoji run is left out (its advance is the emoji font's).
 AOSP_TEXT_WIDTH = {
@@ -4741,6 +4757,8 @@ class _Builder:
                 and (self._oem_android_text())
             ):
                 self.row(a, p, source, plan="UNSUPPORTED", reason=OEM_ANDROID_TEXT, alternative=ON_DEVICE)
+            elif key in ("libm", "audio_arch") and (why_class := self._android_class_mismatch(p, source)):
+                self.row(a, p, source, plan="UNSUPPORTED", reason=why_class, alternative=ON_DEVICE)
             elif key:  # mechanisms() makes it UNSUPPORTED on a build or host without the key's mechanism
                 self.row(a, p, source, source, key=key, reason=reason)
             else:
@@ -4854,6 +4872,15 @@ class _Builder:
         # The same small shift on every family is the emoji advance, not another Latin font.
         uniform = all(abs(d - deltas[0]) < 1e-4 for d in deltas) and abs(deltas[0]) <= 0.12
         return not uniform
+
+    def _android_class_mismatch(self, parameter: str, source: Any) -> str | None:
+        """Why an Android class row cannot be the capture's: this build's Chrome 157+ output is another value."""
+        if self.val("platform", "os_family") != "android":
+            return None
+        want = ANDROID_CLASS_OUTPUT.get(parameter)
+        if want is None or source is None or source == want:
+            return None
+        return ANDROID_CLASS_REASON
 
     def _applied_by(self, parameter: str) -> str:
         """The env key (APPLIED_BY) that applies the device class to `parameter`, when the identity has one: CPU

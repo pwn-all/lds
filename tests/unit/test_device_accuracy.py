@@ -447,3 +447,15 @@ def test_a_noised_capture_is_marked_in_the_snapshot_plan_and_report() -> None:
     assert r.env is not None
     out = build_report(r.rows, copy.deepcopy(doc), r.env, "157.0.8103.78", None, None)["rows"]
     assert next(x for x in out if x["parameter"] == "audio.compressor_sum")["result"] == "INFO"
+
+
+def test_an_android_libm_hash_this_chromium_does_not_produce_is_unsupported() -> None:
+    """An earlier Chromium generation's DOMMatrix hash is not this build's Android class."""
+    from lds.devicelab.resolve import ANDROID_CLASS_REASON, ANDROID_LIBM_TRIG
+
+    every = ("raster_arch", "libm_bionic", "libm_bionic_math", "font_platform", "audio_arch", "default_nan")
+    same = rows_of(resolve(profile(), {"s1": snap("android_chrome")}, host(features=every)))
+    assert same["cpu.libm_trig"].plan == "APPLY" and same["cpu.libm_trig"].source == ANDROID_LIBM_TRIG
+    other = snap("android_chrome", cpu__libm_trig="a26caf3ddee271ff3627b9366b8f14c74add270ce5783507ce47e18925264ef2")
+    row = rows_of(resolve(profile(), {"s1": other}, host(features=every)))["cpu.libm_trig"]
+    assert (row.plan, row.reason) == ("UNSUPPORTED", ANDROID_CLASS_REASON)

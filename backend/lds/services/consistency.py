@@ -454,6 +454,7 @@ def _platform_media_status(env: BrowserEnvironmentConfig, patched: set[str]) -> 
     wheel = emulation.wheel_delta(env)
     return {
         "codecs_deny": need("codecs_deny", bool(env.codecs_deny)),
+        "media_containers": need("media_containers", bool(env.media_containers)),
         "media_caps": need("media_caps", emulation.media_caps(env) is not None),
         "display_color": need("display_color", emulation.display_color(env) is not None),
         "system_colors": need("system_colors", True) if emulation.system_colors(env) else HOST_OWN["system_colors"],

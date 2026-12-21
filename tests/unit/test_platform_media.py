@@ -289,3 +289,74 @@ def test_a_first_party_storage_access_prompt_is_unsupported():
     prompt = rows["capabilities.permissions.storage_access"]
     assert (prompt.plan, prompt.source, prompt.reason) == ("UNSUPPORTED", "prompt", STORAGE_ACCESS_FIRST_PARTY)
     assert r.env is not None and "storage-access" not in (r.env.blocked_permissions or [])
+
+
+def test_media_containers_enables_audio_3gpp_for_identities_that_support_it():
+    """Patch 0134 (--lds-media-containers=audio/3gpp): a Chromium-based browser that answers canPlayType('audio/3gpp')
+    (e.g. Edge on Windows) gets the switch on builds with media_containers, plans UNSUPPORTED on builds without it
+    (never passing an unknown switch), and leaves Chrome captures without audio/3gpp unchanged."""
+    from lds.devicelab.resolve import media_containers_of
+
+    with pytest.raises(ValidationError):
+        env(media_containers=[])
+    with pytest.raises(ValidationError):
+        env(media_containers=["audio/3gpp", "audio/3gpp"])
+    with pytest.raises(ValidationError):
+        env(media_containers=["video/3gpp"])
+
+    e = env(**WINDOWS, media_containers=["audio/3gpp"])
+    assert switches(e)["lds-media-containers"] == "audio/3gpp"
+    assert "lds-media-containers" not in switches(e, ALL - {"media_containers"})
+    def c(feats):
+        return Context("chromium", "process", "159.0.8154.112", build_patch={"features": sorted(feats)})
+
+    assert validate(e, c(ALL)).params["media_containers"] == PATCHED
+    assert validate(e, c(ALL - {"media_containers"})).params["media_containers"] == UNSUPPORTED
+
+    edge_mime = {
+        "hash": "243faca5408e3fb5",
+        "kept": ["audio/mpeg", "audio/3gpp", "video/3gpp"],
+        "answers": {
+            "audio/mpeg": {"audioSupport": "probably", "videoSupport": "probably",
+                           "mediaSourceSupport": True, "mediaRecorderSupport": False},
+            "audio/3gpp": {"audioSupport": "maybe", "videoSupport": "maybe",
+                           "mediaSourceSupport": False, "mediaRecorderSupport": False},
+            "video/3gpp": {"audioSupport": "maybe", "videoSupport": "maybe",
+                           "mediaSourceSupport": False, "mediaRecorderSupport": False},
+        },
+    }
+    chrome_mime = {
+        "hash": "c9955faf2f6aa901",
+        "kept": ["audio/mpeg", "video/3gpp"],
+        "answers": {
+            **edge_mime["answers"],
+            "audio/3gpp": {"audioSupport": "", "videoSupport": "",
+                           "mediaSourceSupport": False, "mediaRecorderSupport": False},
+        },
+    }
+    assert media_containers_of(edge_mime) == ["audio/3gpp"]
+    assert media_containers_of(chrome_mime) == []
+
+    doc = fixture("windows_chrome_nvidia")
+    doc["observations"] = [o for o in doc["observations"] if o["name"] != "mixvisit_mime"] + [
+        {"category": "capabilities", "name": "mixvisit_mime", "status": "available", "method": "api",
+         "source": "", "value": edge_mime, "note": ""}
+    ]
+    r_with, rows_with = plan(doc, ALL)
+    assert r_with.env is not None and r_with.env.media_containers == ["audio/3gpp"]
+    assert rows_with["capabilities.mixvisit_mime"].plan == "APPLY"
+    assert rows_with["capabilities.mixvisit_mime"].mechanism == PATCHED
+
+    r_old, rows_old = plan(doc, ALL - {"media_containers"})
+    assert r_old.env is not None and r_old.env.media_containers is None
+    assert rows_old["capabilities.mixvisit_mime"].plan == "UNSUPPORTED"
+    assert "media_containers" in rows_old["capabilities.mixvisit_mime"].reason
+
+    doc_chrome = fixture("windows_chrome_nvidia")
+    doc_chrome["observations"] = [o for o in doc_chrome["observations"] if o["name"] != "mixvisit_mime"] + [
+        {"category": "capabilities", "name": "mixvisit_mime", "status": "available", "method": "api",
+         "source": "", "value": chrome_mime, "note": ""}
+    ]
+    r_ch, rows_ch = plan(doc_chrome, ALL - {"media_containers"})
+    assert r_ch.env is not None and r_ch.env.media_containers is None
+    assert rows_ch["capabilities.mixvisit_mime"].plan == "APPLY"

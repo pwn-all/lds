@@ -570,6 +570,8 @@ def platform_media_flags(env: BrowserEnvironmentConfig, features: frozenset[str]
     flags = []
     if env.codecs_deny and "codecs_deny" in features:
         flags.append(f"--lds-codecs-deny={','.join(env.codecs_deny)}")
+    if env.media_containers and "media_containers" in features:
+        flags.append(f"--lds-media-containers={','.join(env.media_containers)}")
     if hevc_software(env) and "hevc_software" in features:
         flags.append("--lds-hevc-decoder=software")
     if env.webrtc_codecs is not None and "webrtc_codecs" in features:  # patch 0087
@@ -741,6 +743,7 @@ NATIVE_FEATURES = frozenset(
         "webauthn_answers",  # patch 0048: --lds-webauthn
         # patch 0049
         "codecs_deny",  # --lds-codecs-deny: the codecs the device lacks
+        "media_containers",  # patch 0134: --lds-media-containers, extra MimeUtil containers (audio/3gpp)
         "media_caps",  # --lds-media-caps: MediaCapabilities and WebCodecs hardware answers
         "webrtc_codecs",  # patch 0087: --lds-webrtc-codecs, WebRTC's video codecs lowered to the device's
         "hevc_software",  # patch 0058: --lds-hevc-decoder=software (FFmpeg's HEVC decoder in the build)

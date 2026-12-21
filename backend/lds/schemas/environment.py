@@ -813,6 +813,9 @@ class BrowserEnvironmentConfig(Strict):
     physical_memory: int | None = Field(default=None, ge=256, le=1048576)
     icu_data: Literal["android", "common"] | None = None
     codecs_deny: list[str] | None = Field(default=None, max_length=32)
+    # Extra MimeUtil containers registered by the device's browser (patch 0134, --lds-media-containers): e.g.
+    # audio/3gpp on Edge on Windows. None: upstream Chromium's container list.
+    media_containers: list[Literal["audio/3gpp"]] | None = Field(default=None, max_length=8)
     media_caps: dict[str, MediaCap] | None = Field(default=None, max_length=16)
     # The device's WebRTC video codecs (a capture's RTCRtpSender/RTCRtpReceiver.getCapabilities('video') without RTX,
     # RED and FEC): {"send": [[name, fmtp], ...], "receive": [...]}. Patch 0087 (--lds-webrtc-codecs) offers only this
@@ -1122,11 +1125,18 @@ class BrowserEnvironmentConfig(Strict):
                 raise ValueError("system_colors: at most 64 lowercase CSS keywords per scheme, each RRGGBBAA hex")
         return v
 
-    @field_validator("barcode_formats", "xr_modes", "codecs_deny")
+    @field_validator("barcode_formats", "xr_modes", "codecs_deny", "media_containers")
     @classmethod
     def _distinct(cls, v: list[str] | None) -> list[str] | None:
         if v is not None and len(set(v)) != len(v):
             raise ValueError("the list must not repeat a name")
+        return v
+
+    @field_validator("media_containers")
+    @classmethod
+    def _media_containers(cls, v: list[str] | None) -> list[str] | None:
+        if v is not None and not v:
+            raise ValueError("media_containers: at least one container name when set")
         return v
 
     @field_validator("codecs_deny")

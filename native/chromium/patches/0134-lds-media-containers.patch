@@ -1,0 +1,105 @@
+LDS-Features: media_containers
+--- a/content/app/lds_switches_c.inc
++++ b/content/app/lds_switches_c.inc
+@@ -381,6 +381,12 @@
+        return Size(v) ? nullptr : "not WxH with sides 1..16384";
+      },
+      .needs = "lds-mobile"},
++    // patch 0134 (media_containers): extra MimeUtil containers the device's browser registers,
++    // MIME[,MIME...] (media/base/lds_media.h, media/base/mime_util_internal.cc)
++    {.name = "lds-media-containers",
++     .problem = [](std::string_view v) -> const char* {
++       return media::lds::ParseMediaContainers(v) ? nullptr : "not supported container names";
++     }},
+ };
+ 
+ }  // namespace content::lds
+--- a/lds/platform_media_unittest.cc
++++ b/lds/platform_media_unittest.cc
+@@ -98,5 +98,16 @@
+   }
+ }
+ 
++TEST(LdsPlatformMediaTest, MediaContainers) {
++  const auto c = media::lds::ParseMediaContainers("audio/3gpp");
++  ASSERT_TRUE(c);
++  EXPECT_TRUE(c->contains("audio/3gpp") && !c->contains("video/3gpp"));
++  EXPECT_TRUE(Ok("lds-media-containers", "audio/3gpp"));
++  for (const char* v : {"", "audio/3gpp,", "audio/3gpp,audio/3gpp", "video/3gpp", "AUDIO/3GPP"}) {
++    EXPECT_FALSE(media::lds::ParseMediaContainers(v)) << v;
++    EXPECT_FALSE(Ok("lds-media-containers", v)) << v;
++  }
++}
++
+ }  // namespace
+ }  // namespace content
+--- a/media/base/lds_media.h
++++ b/media/base/lds_media.h
+@@ -21,6 +21,11 @@
+ // HEVC is not one of Chrome's own software codecs: WebCodecs "prefer-software" still refuses it.
+ // Without the switch HEVC is this Linux build's own (a hardware decoder, or none).
+ //
++// --lds-media-containers=MIME[,MIME...] (patch 0134, feature media_containers): extra media
++// containers the device's browser registers in MimeUtil (audio/3gpp: Edge on Windows answers
++// "maybe" to canPlayType("audio/3gpp") on <audio> and <video>, while MediaSource and
++// MediaRecorder stay false).
++//
+ // Header-only: the startup check (content/app/lds_switches_c.inc) refuses what these parsers do
+ // not accept.
+ 
+@@ -73,6 +78,33 @@
+   return on;
+ }
+ 
++inline std::optional<base::flat_set<std::string>> ParseMediaContainers(std::string_view v) {
++  base::flat_set<std::string> names;
++  for (std::string_view s :
++       base::SplitStringPiece(v, ",", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL)) {
++    if (s != "audio/3gpp" || !names.emplace(s).second) {
++      return std::nullopt;
++    }
++  }
++  if (names.empty()) {
++    return std::nullopt;
++  }
++  return names;
++}
++
++inline bool MediaContainerEnabled(const std::string& mime_type) {
++  static const base::NoDestructor<base::flat_set<std::string>> containers([] {
++    if (!base::CommandLine::InitializedForCurrentProcess() ||
++        !base::CommandLine::ForCurrentProcess()->HasSwitch("lds-media-containers")) {
++      return base::flat_set<std::string>();
++    }
++    return ParseMediaContainers(base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
++                                    "lds-media-containers"))
++        .value_or(base::flat_set<std::string>());
++  }());
++  return containers->contains(mime_type);
++}
++
+ inline bool CodecDenied(const std::string& name) {
+   static const base::NoDestructor<base::flat_set<std::string>> denied([] {
+     if (!base::CommandLine::InitializedForCurrentProcess() ||
+--- a/media/base/mime_util_internal.cc
++++ b/media/base/mime_util_internal.cc
+@@ -13,6 +13,7 @@
+ #include "base/strings/string_split.h"
+ #include "base/strings/string_util.h"
+ #include "build/build_config.h"
++#include "media/base/lds_media.h"
+ #include "media/base/media.h"
+ #include "media/base/media_client.h"
+ #include "media/base/media_switches.h"
+@@ -426,6 +427,11 @@
+   CodecSet video_3gpp_codecs(aac);
+   video_3gpp_codecs.emplace(H264);
+   AddContainerWithCodecs("video/3gpp", video_3gpp_codecs);
++  // Local Device Studio (--lds-media-containers, patch 0134): extra containers the device's
++  // browser registers in MimeUtil (audio/3gpp on Edge on Windows).
++  if (media::lds::MediaContainerEnabled("audio/3gpp") && !media::lds::CodecDenied("aac")) {
++    AddContainerWithCodecs("audio/3gpp", aac);
++  }
+ 
+ #if BUILDFLAG(ENABLE_HLS_DEMUXER)
+   CodecSet hls_codecs{

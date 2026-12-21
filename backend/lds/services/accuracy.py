@@ -167,6 +167,7 @@ BY_KEY: dict[str, Accuracy] = {
     # patch 0049
     # the codecs the device lacks answer no everywhere a page asks and do not play (patch 0051; without it plausible)
     "codecs_deny": "bit_exact",
+    "media_containers": "bit_exact",  # patch 0134: extra MimeUtil containers registered by the device's browser
     "media_caps": "plausible",  # the device's answers per codec, alike at every resolution; decoded in software
     "media_caps_class": "plausible",  # the class's hardware decoders (H.264, VP9)
     "display_color": "bit_exact",  # the captured gamut and HDR in every media query

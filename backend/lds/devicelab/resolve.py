@@ -1088,9 +1088,9 @@ CAMERA_PHOTO_REASON = (
     "shows them; the settings are those the device had then, not live"
 )
 MIXVISIT_REASON = (
-    "MixVisit's 58 MIME types (their hash): canPlayType, MediaSource and MediaRecorder answers, which the "
-    "device's codecs (patches 0049, 0051, 0058) and its MediaRecorder AAC (Chrome's platform encoder on macOS, "
-    "Windows and Android; this Linux build's FFmpeg one, patch 0097) decide"
+    "the 58 MIME types (their hash): canPlayType, MediaSource and MediaRecorder answers, which the device's codecs "
+    "(patches 0049, 0051, 0058), extra MimeUtil containers (patch 0134, audio/3gpp) and MediaRecorder AAC (Chrome's "
+    "platform encoder on macOS, Windows and Android; this Linux build's FFmpeg one, patch 0097) decide"
 )
 
 
@@ -1494,6 +1494,26 @@ def microphone_view(value: Any) -> dict[str, Any] | None:
     if not isinstance(caps, dict) or not isinstance(caps.get("echoCancellation"), list):
         return None
     return {"channelCount": caps.get("channelCount"), "echoCancellation": caps["echoCancellation"]}
+
+
+# Extra MimeUtil containers a Chromium-based browser registers beyond upstream Chromium (patch 0134)
+EXTRA_MEDIA_CONTAINERS = ("audio/3gpp",)
+
+
+def media_containers_of(value: Any) -> list[str]:
+    """Extra MimeUtil containers supported by canPlayType in capabilities.mixvisit_mime (e.g. audio/3gpp on Edge on
+    Windows; MediaSource and MediaRecorder stay false)."""
+    if not isinstance(value, dict):
+        return []
+    answers = value.get("answers")
+    if isinstance(answers, dict):
+        return [
+            c
+            for c in EXTRA_MEDIA_CONTAINERS
+            if isinstance(a := answers.get(c), dict) and (a.get("audioSupport") or a.get("videoSupport"))
+        ]
+    kept = value.get("kept")
+    return [c for c in EXTRA_MEDIA_CONTAINERS if isinstance(kept, list) and c in kept]
 
 
 def mixvisit_view(value: Any) -> dict[str, Any] | None:
@@ -3335,8 +3355,13 @@ class _Builder:
             self.env["camera_photo"] = dict(list(want.items())[:16])
             self.row("browser", "capabilities.camera_photo", photos, self.env["camera_photo"], key="camera_photo",
                      reason=CAMERA_PHOTO_REASON)  # fmt: skip
-        if (mime := mixvisit_view(v("mixvisit_mime"))) is not None:  # MixVisit's Mime Types hash
-            self.row("browser", "capabilities.mixvisit_mime", mime, mime, key="codecs_deny", reason=MIXVISIT_REASON)
+        if (mime := mixvisit_view(v("mixvisit_mime"))) is not None:  # MIME types hash
+            if containers := media_containers_of(v("mixvisit_mime")):
+                self.env["media_containers"] = containers
+                self.row("browser", "capabilities.mixvisit_mime", mime, mime, key="media_containers",
+                         reason=MIXVISIT_REASON)  # fmt: skip
+            else:
+                self.row("browser", "capabilities.mixvisit_mime", mime, mime, key="codecs_deny", reason=MIXVISIT_REASON)
         # voices: the device's list in its order
         voices = voices_view(v("speech_voices"))
         missing = NOT_CAPTURED_SC5

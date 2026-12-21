@@ -283,8 +283,10 @@ async def test_a_phone_class_on_swiftshader_raises_limits_rounds_mediump_and_dra
     features = (await container.extras["device_lab"].host_info()).features
     if not {"swiftshader_limits", "swiftshader_fp16"} <= features:
         pytest.skip("the default Chromium build lacks LDS patches 0023 and 0024")
-    # SwiftShader asked for: "auto" is the host's GPU where there is one (an Apple Silicon Mac)
-    cfg = {"browser": {"timezone": "UTC"}, "webgl": {"backend": "swiftshader"}}
+    # SwiftShader asked for: "auto" is the host's GPU where there is one (an Apple Silicon Mac). The raster is left
+    # to this host: Chromium then draws the 2D canvas on SwiftShader at the class's binary16 (GPU_CANVAS); a device
+    # class draws it on the CPU in that class's code paths (test_swiftshader_class.py, SB8)
+    cfg = {"browser": {"timezone": "UTC"}, "webgl": {"backend": "swiftshader"}, "cpu": {"cpu_class": "host"}}
     p = await lab_profile(api, phone_device(), configuration_settings=cfg)
     s = await session(api, container, p["id"])
     got = rows(s)
@@ -371,9 +373,16 @@ GPU_MATH = {"sin": -21.6, "cos": -21.5, "tan": -17.2, "asin": -22.9, "acos": -22
 def drawing_device() -> dict:
     """A device class from the host's real capture with an OpenGL ES GPU's identity and translated shaders
     and a GPU's drawing traits: dithered low-bit targets, 8-bit truncated filtering weights, few-ulp math. The
-    shader hashes are a placeholder: the check is the language."""
+    shader hashes are a placeholder: the check is the language. A Mali comes only with an ARM CPU (the profile check
+    gpu_cpu_mismatch): the identity is an arm64 Linux's (UA-CH architecture, navigator.platform, user agent)."""
     d = host_device()
     d["device"] = {**d["device"], "name": "GPU drawing class test device", "description": "derived from capture-host.json"}
+    arm = {"architecture": "arm", "navigator_platform": "Linux aarch64"}
+    for o in d["observations"]:
+        if o["category"] == "platform" and o["name"] in arm:
+            o["value"] = arm[o["name"]]
+        elif (o["category"], o["name"]) == ("platform", "user_agent"):
+            o["value"] = o["value"].replace("Linux x86_64", "Linux aarch64")
     values = {
         "webgl.unmasked_vendor": "Google Inc. (ARM)",
         "webgl.unmasked_renderer": ESSL_RENDERER,
@@ -394,7 +403,10 @@ async def test_translated_shaders_and_gpu_drawing_traits_are_applied_and_measure
     await need_patched_build(container)
     if not {"angle_shader_output", "swiftshader_render"} <= (await container.extras["device_lab"].host_info()).features:
         pytest.skip("the default Chromium build lacks LDS patches 0026 and 0027")
-    cfg = {"browser": {"timezone": "UTC"}, "webgl": {"identity": "device", "backend": "swiftshader"}}
+    # the CPU class stays this host's: the arm64 identity's own class would draw the 2D canvas and audio unlike
+    # the x86 capture it is derived from
+    cfg = {"browser": {"timezone": "UTC"}, "webgl": {"identity": "device", "backend": "swiftshader"},
+           "cpu": {"cpu_class": "host"}}  # fmt: skip
     p = await lab_profile(api, drawing_device(), configuration_settings=cfg)
     s = await session(api, container, p["id"])
     got = rows(s)

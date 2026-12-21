@@ -447,7 +447,15 @@ def _fonts_match(env: BrowserEnvironmentConfig, r: dict[str, Any]) -> Any:
     names = {n for font in allowed for n in font}
     optional: set[str] = set()
     if f.get("method") == "local_font_access":
-        visible = {font[0] for font in allowed}
+        # local_alias_rules prepends a visible alias onto a hidden substitute's regular face for local()
+        # while keeping its PostScript name deleted, so queryLocalFonts() still skips the face.
+        local = {key(a) for a in env.fonts.local_aliases}
+        visible = {
+            t
+            if font[0] in local and (t := aliased.get(font[0])) is not None and t not in wanted and t in font[1:]
+            else font[0]
+            for font in allowed
+        }
         # a substitute the set does not name (an alias's target): unlisted with patch 0037's hidden_substitutes_listed
         optional = visible - wanted
     else:

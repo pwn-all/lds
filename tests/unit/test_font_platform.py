@@ -607,6 +607,34 @@ def test_script_substitutes_answer_local_only_under_the_captured_names(tmp_path)
     assert r.env.fonts.aliases["Webdings"] == "Noto Sans Symbols"
 
 
+def test_diagnostics_lfa_check_ignores_hidden_local_aliases():
+    from lds.diagnostics.service import _fonts_match
+
+    fs = FontSet(
+        families=["Liberation Sans", "Webdings"],
+        aliases={"Webdings": "Noto Sans Symbols"},
+        local_aliases=["Webdings"],
+    )
+    e = env(fonts=fs, font_platform="win")
+    fc = [["Liberation Sans"], ["Webdings", "Noto Sans Symbols"]]
+    same = _fonts_match(e, {"fonts": {"method": "local_font_access"}, "fontconfig": fc})
+    assert same(["Liberation Sans"], None) is True
+    assert same(["Liberation Sans", "Webdings"], None) is False
+    assert same([], None) is False
+
+    all_aliased = FontSet(
+        families=["Arial", "Webdings"],
+        aliases={"Arial": "Liberation Sans", "Webdings": "Noto Sans Symbols"},
+        local_aliases=["Webdings"],
+    )
+    same_all = _fonts_match(
+        env(fonts=all_aliased, font_platform="win"),
+        {"fonts": {"method": "local_font_access"}, "fontconfig": [["Liberation Sans"], ["Webdings", "Noto Sans Symbols"]]},
+    )
+    assert same_all([], None) is True
+    assert same_all(["Webdings"], None) is False
+
+
 @pytest.mark.skipif(not shutil.which("fc-pattern"), reason="needs fontconfig")
 def test_desktop_aliases_keep_the_spaces_in_the_family_name(tmp_path):
     from lds.diagnostics.service import _fonts_match

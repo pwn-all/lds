@@ -7,6 +7,7 @@ import pytest
 from lds.devicelab import engines
 from tests.integration import test_webkit_safari_apis
 from tests.integration.test_webkit_safari_apis import apple_pay_page, needs, needs_webkit, page
+from tests.integration.test_webkit_safari_gpu import BOTH
 from tests.unit.test_devicelab_engines import docs_of, iphone_doc, safari_doc, with_values
 
 url = test_webkit_safari_apis.url
@@ -392,3 +393,54 @@ def test_safari_272_runtime(url):
         assert got["time"] == "शाम 5:05" and got["nan"] == ["7fc00000"] * 4 and got["png"] is True
     assert [old[k] for k in ("relaxed", "memories", "type", "svg")] == [False, [True, False, False], [True] * 3, False]
     assert [new[k] for k in ("relaxed", "memories", "type", "svg")] == [True, [True] * 3, [False] * 3, True]
+
+
+def test_zip_iteration_order_and_undefined_inputs(url):
+    script = """
+    async function run() {
+        const log = [];
+        const row = Iterator.zipKeyed({a:[1], get b(){log.push("b");}}, {
+            mode:"longest", padding:{get b(){log.push("padding");}}
+        }).next().value;
+        log.push(Object.keys(row), row.a);
+        function* outer() {
+            try {
+                yield {next(){return {done:false}}, return(){log.push("inner"); return {}}};
+                yield null;
+            } finally { log.push("outer"); }
+        }
+        try { Iterator.zip(outer()); } catch (e) { log.push(e.name); }
+        const longer = {
+            next(){return {done:false, get value(){log.push("value"); throw Error();}}},
+            return(){log.push("return"); return {}}
+        };
+        try { Iterator.zip([[],longer], {mode:"strict"}).next(); } catch(e) { log.push(e.name); }
+        return log;
+    }
+    """
+    expected = ["b", ["a"], 1, "inner", "outer", "TypeError", "return", "TypeError"]
+    assert page(url, script + BOTH, device=identity()) == [expected] * 2
+
+
+def test_hindi_day_period_preserves_literal(url):
+    script = """
+    async function run() {
+        const format = new Intl.DateTimeFormat("hi-Latn", {dateStyle:"long", timeStyle:"short", timeZone:"UTC"});
+        return format.format(Date.UTC(2024,8,9,12,5));
+    }
+    """
+    assert page(url, script + BOTH, device=identity()) == ["9 September, 2024, 12:05 dopahar par"] * 2
+
+
+def test_cfb_errors_depend_on_operation(url):
+    script = """
+    async function run() {
+        const bytes = new Uint8Array(16);
+        return Promise.all([
+            crypto.subtle.digest("AES-CFB-8", bytes).catch(String),
+            crypto.subtle.importKey("raw", bytes, "aes-cfb-8", false, ["encrypt"]).catch(String)
+        ]);
+    }
+    """
+    expected = ["NotSupportedError: The operation is not supported.", "NotSupportedError: AES-CFB support is deprecated"]
+    assert page(url, script + BOTH, device=identity()) == [expected] * 2

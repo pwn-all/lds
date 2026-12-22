@@ -644,7 +644,9 @@ def pointer_settings(env: BrowserEnvironmentConfig) -> str | None:
 # browser only when the build lists its feature. Every feature a build lists is here or in BUILD_ONLY_FEATURES.
 # Optional settings that a launch passes to native_flags alongside NATIVE_FEATURES only on a
 # supporting build, including the extended desktop ICU archive installed by the Linux recipe.
-GATED_FEATURES = frozenset({"font_render_system", "noise_surfaces", "font_suffix_exclusions", "icu_edge"})
+GATED_FEATURES = frozenset(
+    {"font_render_system", "noise_surfaces", "font_suffix_exclusions", "icu_edge", "ice_ports", "href_translate"}
+)
 NATIVE_FEATURES = frozenset(
     {
         "user_agent",
@@ -1780,6 +1782,12 @@ def native_flags(env: BrowserEnvironmentConfig, features: frozenset[str], camera
         if env.client_hints and env.client_hints.brand and "ch_brand" in features:  # patch 0060: its brand's lists
             meta["brand"] = env.client_hints.brand
         flags.append("--lds-ua-metadata=" + base64.b64encode(json.dumps(meta).encode()).decode())
+    if "ice_ports" in features and (os_name := chrome_ranges.target_os(env)):
+        ports = "high" if os_name in ("macos", "windows", "ios") else "linux"
+        flags.append(f"--lds-ice-ports={ports}")
+    brands = env.client_hints.brands if env.client_hints else None
+    if "href_translate" in features and (google_chrome(env) or any(b.brand == "Google Chrome" for b in brands or [])):
+        flags.append("--lds-href-translate")
     if env.platform and "platform" in features:
         flags.append(f"--lds-platform={env.platform}")
     if env.vendor and "vendor" in features:

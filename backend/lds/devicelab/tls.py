@@ -291,7 +291,8 @@ async def _netns_route(
         route.udp_socket = str(udp_sock)
 
         async def open_session() -> PlainUdpSession:
-            return await PlainUdpSession.open(await asyncio.to_thread(tls_proxy.namespace_udp_socket, udp_sock))
+            sock = await asyncio.to_thread(tls_proxy.namespace_udp_socket, udp_sock)
+            return await PlainUdpSession.open(sock, apple=True)
 
         async def resolve(name: str) -> list[str]:
             return await asyncio.to_thread(tls_proxy.namespace_resolve, udp_sock, name)
@@ -409,7 +410,7 @@ async def _udp(
                 return sorted({str(a[4][0]) for a in await loop.getaddrinfo(name, None, family=socket.AF_INET)})
             return []
 
-        await route._start_udp(PlainUdpSession.open, resolve, UDP_DIRECT, **kw)
+        await route._start_udp(lambda: PlainUdpSession.open(apple=True), resolve, UDP_DIRECT, **kw)
         return
 
     async def via_proxy(name: str) -> list[str]:

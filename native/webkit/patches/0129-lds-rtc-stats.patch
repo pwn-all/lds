@@ -1,0 +1,126 @@
+Subject: [PATCH] LDS: rtc stats
+
+--- a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerStatsCollector.cpp
++++ b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerStatsCollector.cpp
+@@ -26,6 +26,8 @@
+ #include "GStreamerWebRTCUtils.h"
+ #include "JSDOMMapLike.h"
+ #include "JSRTCStatsReport.h"
++#include "LDSSafariRTC.h"
++#include <wtf/CryptographicallyRandomNumber.h>
+ 
+ #define GST_USE_UNSTABLE_API
+ #include <gst/webrtc/webrtc.h>
+@@ -438,7 +440,81 @@
+         : adapter(adapter) { }
+ 
+     DOMMapAdapter* adapter;
++    HashMap<String, String> identifiers;
+ };
++
++static String ldsStatField(const GstStructure* stats, const char* key)
++{
++    return String::fromUTF8(gst_structure_get_string(stats, key));
++}
++
++// libwebrtc names records by transport, direction, kind and SSRC. Replace
++// the references in the same pass as the map keys. In particular, never
++// expose GStreamer's candidate IDs, which contain the address and port.
++static void ldsStatIdentifiers(const GstStructure* report, HashMap<String, String>& ids)
++{
++    static const unsigned salt = cryptographicallyRandomNumber<unsigned>();
++    auto token = [](const String& raw) {
++        return String::number(pairIntHash(salt, raw.hash()));
++    };
++    // Gst object names include process-wide counters. Number the transports
++    // within this connection, starting at the first bundled m-line.
++    HashMap<String, String> transports;
++    gstStructureForeach(report, [&](auto, const auto value) -> bool {
++        if (GST_VALUE_HOLDS_STRUCTURE(value)) {
++            auto raw = ldsStatField(gst_value_get_structure(value), "id");
++            if (raw.startsWith("transport-stats_"_s))
++                transports.add(raw, makeString('T', transports.size(), '1'));
++        }
++        return true;
++    });
++    auto transport = [&](const String& raw) -> String {
++        if (!raw.isEmpty()) {
++            if (auto id = transports.getOptional(raw))
++                return *id;
++        }
++        return "T01"_s;
++    };
++    gstStructureForeach(report, [&](auto, const auto value) -> bool {
++        if (!GST_VALUE_HOLDS_STRUCTURE(value))
++            return true;
++        auto* stats = gst_value_get_structure(value);
++        auto raw = ldsStatField(stats, "id");
++        if (raw.isEmpty())
++            return true;
++        auto kind = ldsStatField(stats, "kind") == "audio"_s ? 'A' : 'V';
++        auto ssrc = gstStructureGet<unsigned>(stats, "ssrc"_s).value_or(0);
++        auto channel = transport(ldsStatField(stats, "transport-id"));
++        String id;
++        if (raw == "peer-connection-stats"_s)
++            id = "P"_s;
++        else if (raw.startsWith("transport-stats_"_s))
++            id = transport(raw);
++        else if (raw.startsWith("ice-candidate-pair"_s))
++            id = makeString("CP"_s, token(ldsStatField(stats, "local-candidate-id")), '_', token(ldsStatField(stats, "remote-candidate-id")));
++        else if (raw.startsWith("ice-candidate-"_s))
++            id = makeString('I', token(raw));
++        else if (raw.startsWith("rtp-inbound-"_s))
++            id = makeString('I', channel, kind, ssrc);
++        else if (raw.startsWith("rtp-outbound-"_s))
++            id = makeString('O', channel, kind, ssrc);
++        else if (raw.startsWith("rtp-remote-inbound-"_s))
++            id = makeString("RI"_s, kind, ssrc);
++        else if (raw.startsWith("rtp-remote-outbound-"_s))
++            id = makeString("RO"_s, kind, ssrc);
++        else if (raw.startsWith("codec-stats-"_s)) {
++            auto pt = gstStructureGet<unsigned>(stats, "payload-type"_s);
++            id = makeString(raw.contains("sink"_s) ? "CO"_s : "CI"_s, channel, '_', pt ? String::number(*pt) : token(raw));
++        } else if (raw.startsWith("track-"_s))
++            id = makeString('S', kind, token(raw));
++        else if (auto fingerprint = ldsStatField(stats, "fingerprint"); !fingerprint.isEmpty())
++            id = makeString("CF"_s, fingerprint);
++        else
++            id = token(raw);
++        ids.set(raw, id);
++        return true;
++    });
++}
+ 
+ static gboolean fillReportCallback(const GValue* value, Ref<ReportHolder>& reportHolder)
+ {
+@@ -449,6 +525,21 @@
+ 
+     if (!reportHolder->adapter) [[unlikely]]
+         return TRUE;
++
++    GUniquePtr<GstStructure> mapped;
++    if (!reportHolder->identifiers.isEmpty()) {
++        mapped.reset(gst_structure_copy(structure));
++        for (auto key : { "id", "transport-id", "codec-id", "local-id", "remote-id", "selected-candidate-pair-id", "local-candidate-id", "remote-candidate-id" }) {
++            auto raw = ldsStatField(structure, key);
++            if (raw.isEmpty())
++                continue;
++            if (auto id = reportHolder->identifiers.getOptional(raw))
++                gst_structure_set(mapped.get(), key, G_TYPE_STRING, id->utf8().data(), nullptr);
++            else
++                gst_structure_remove_field(mapped.get(), key);
++        }
++        structure = mapped.get();
++    }
+ 
+     auto& report = *reportHolder->adapter;
+ 
+@@ -627,6 +718,8 @@
+         }
+         auto report = RTCStatsReport::create([stats = WTF::move(stats)](auto& mapAdapter) mutable {
+             auto holder = adoptRef(*new ReportHolder(&mapAdapter));
++            if (LDSSafariRTC::enabled())
++                ldsStatIdentifiers(stats.get(), holder->identifiers);
+             gstStructureForeach(stats.get(), [&](auto, const auto value) -> bool {
+                 return fillReportCallback(value, holder);
+             });

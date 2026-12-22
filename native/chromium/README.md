@@ -68,3 +68,10 @@ native/chromium/mac/build.sh ~/cr 6 ~/Library/Application\ Support/LDS/lds-chrom
 
 Another location: `chromium_path` in the configuration or `LDS_CHROMIUM`. Settings → Browser builds → Refresh picks up
 a new build; `lds doctor` shows which build is in use.
+
+## Chrome identities
+
+Patch 0136 sets `--lds-ice-ports=high` for Apple and Windows devices and `--lds-ice-ports=linux` for Android
+and Linux. It applies to ephemeral P2P UDP binds, including sockets behind the relay. Explicit port policies
+take precedence. For Google Chrome identities `--lds-href-translate` exposes the anchor attribute in Blink.
+It leaves the browser's translation service and API key checks unchanged.

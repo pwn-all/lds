@@ -1,0 +1,100 @@
+LDS-Features: href_translate ice_ports
+--- a/content/app/lds_switches_c.inc
++++ b/content/app/lds_switches_c.inc
+@@ -401,6 +401,12 @@
+      .problem = [](std::string_view v) -> const char* {
+        return media::lds::ParseMediaContainers(v) ? nullptr : "not supported container names";
+      }},
++    // Local Device Studio (0136): Blink's anchor attribute and ICE's UDP port range.
++    {.name = "lds-href-translate", .problem = NoValue},
++    {.name = "lds-ice-ports",
++     .problem = [](std::string_view v) -> const char* {
++       return v == "high" || v == "linux" ? nullptr : "expected high or linux";
++     }},
+ };
+ 
+ }  // namespace content::lds
+--- a/third_party/blink/renderer/core/exported/web_view_impl.cc
++++ b/third_party/blink/renderer/core/exported/web_view_impl.cc
+@@ -2003,8 +2003,8 @@
+   }
+ #endif
+ 
+-  RuntimeEnabledFeatures::SetTranslateServiceEnabled(
+-      prefs.translate_service_available);
++  RuntimeEnabledFeatures::SetTranslateServiceEnabled(prefs.translate_service_available ||
++      base::CommandLine::ForCurrentProcess()->HasSwitch("lds-href-translate"));
+ 
+ #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_ANDROID)
+   if (web_view_impl->GetPage()) {
+--- a/services/network/p2p/socket_udp.cc
++++ b/services/network/p2p/socket_udp.cc
+@@ -200,6 +200,13 @@
+   socket->UseNonBlockingIO();
+ #endif
+ 
++  const auto range = base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
++      "lds-ice-ports");
++  if (range == "high") {
++    socket->SetIcePortRange(49152, 65535);
++  } else if (range == "linux") {
++    socket->SetIcePortRange(32768, 60999);
++  }
+   return base::WrapUnique(socket);
+ }
+ 
+--- a/net/socket/udp_server_socket.h
++++ b/net/socket/udp_server_socket.h
+@@ -28,6 +28,11 @@
+   UDPServerSocket& operator=(const UDPServerSocket&) = delete;
+ 
+   ~UDPServerSocket() override;
++
++  void SetIcePortRange(uint16_t low, uint16_t high) {
++    ice_low_ = low;
++    ice_high_ = high;
++  }
+ 
+   // Implement DatagramServerSocket:
+   int Listen(const IPEndPoint& address) override;
+@@ -64,6 +69,8 @@
+ 
+  private:
+   UDPSocket socket_;
++  uint16_t ice_low_ = 0;
++  uint16_t ice_high_ = 0;
+   bool allow_address_reuse_ = false;
+   bool allow_broadcast_ = false;
+   bool allow_address_sharing_for_multicast_ = false;
+--- a/net/socket/udp_server_socket.cc
++++ b/net/socket/udp_server_socket.cc
+@@ -6,7 +6,9 @@
+ 
+ #include <utility>
+ 
++#include "base/rand_util.h"
+ #include "build/build_config.h"
++#include "net/base/ip_endpoint.h"
+ #include "net/base/net_errors.h"
+ 
+ namespace net {
+@@ -46,6 +48,19 @@
+     }
+   }
+ 
++  // The P2P factory alone requests a range. A specific port (enterprise WebRTC
++  // port policy) still wins. The kernel's own choice (IP_LOCAL_PORT_RANGE too)
++  // never leaves ip_local_port_range, whose top may be below the range's.
++  if (ice_low_ && !address.port()) {
++    for (int attempt = 0; attempt < 64; ++attempt) {
++      rv = socket_.Bind(IPEndPoint(
++          address.address(), base::RandIntInclusive(ice_low_, ice_high_)));
++      if (rv != ERR_ADDRESS_IN_USE && rv != ERR_ACCESS_DENIED) {
++        return rv;
++      }
++    }
++    return rv;
++  }
+   return socket_.Bind(address);
+ }
+ 

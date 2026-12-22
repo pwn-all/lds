@@ -55,6 +55,9 @@ CAMERA_FRAMES = "built without mac 0029 and 0031: a camera's file or ring gives 
 SKIA_TEXT = "the Skia ports' CoreText emulation (0084-0107, USE(SKIA)): Cocoa draws text with CoreText, as Safari"
 NOT_IPHONE = "built without mac 0022 (an iPhone's surface on Cocoa: macOS compiles it for iOS only)"
 NOT_BUILT = {
+    "ice_ports": "Cocoa uses the native macOS ephemeral range",
+    "safari_rtc": "Cocoa uses libwebrtc directly",
+    "safari_rtc_codecs": "The codec filter uses GStreamer transceivers",
     "gamepad": "built without mac 0023: Cocoa's Gamepad API would list this Mac's own controllers (GameController)",
     "speech_synthesis": "Cocoa's speechSynthesis lists this Mac's voices (AVSpeechSynthesizer); 0041 is " + GTK_ONLY,
     "encrypted_media": "Cocoa's EME is this Mac's FairPlay (AVFoundation); 0034 is " + GTK_ONLY,

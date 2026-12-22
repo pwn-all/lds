@@ -521,3 +521,43 @@ async def test_a_pages_stun_to_a_port_the_proxy_drops_gets_a_real_mapping(api, c
     assert {int(c["port"]) for c in srflx} <= set(lab.stats.udp_relay_ports), (cands, lab.stats.udp_relay_ports)
     assert relay["stun_tier2"] >= 1 and relay["stun_tier3"] == 0, relay
     assert lab.stats.stun_from and all(port in lab.stats.udp_relay_ports for _, port in lab.stats.stun_from)
+
+
+@pytest.mark.parametrize(("platform", "low", "high"), [
+    ("Windows", 49152, 65535), ("macOS", 49152, 65535), ("Linux", 32768, 60999), ("Android", 32768, 60999)])
+async def test_chrome_anchor_and_udp_ports(api, container, lab, platform, low, high):
+    import json
+
+    chromium_or_skip()
+    if not {"ice_ports", "href_translate", "webrtc_mdns_direct"} <= build_features():
+        pytest.skip("requires Chromium patches 0092 and 0136")
+    await lab.start_ip_echo()
+    mobile = platform == "Android"
+    env = {"follow_exit": False, "mobile": mobile,
+           "client_hints": {"brand": "Google Chrome", "platform": platform, "mobile": mobile}}
+    profile = (await api.post("/profiles", json={"name": "Chrome ICE", "environment": env})).json()
+    path = f"/profiles/{profile['id']}"
+    assert (await api.post(path + "/start", params={"wait": True})).json()["status"] == "RUNNING"
+    try:
+        sock = container.browsers.socket_path(profile["id"])
+        address = "http://{}:{}/".format(*lab.endpoints["http_ip_echo"])
+        assert (await control.call(sock, "navigate", {"url": address}))["ok"]
+        probe = """(async () => {
+          const f = document.body.appendChild(document.createElement('iframe'));
+          const attrs = [window, f.contentWindow].map(w => {
+            const a = w.document.createElement('a');
+            a.hrefTranslate = 'fr';
+            return [Object.hasOwn(w.HTMLAnchorElement.prototype, 'hrefTranslate'), a.getAttribute('hreftranslate')];
+          });
+          const ice = await Promise.all(Array.from({length: 8}, async () => JSON.parse(await ICE_PROBE)));
+          return JSON.stringify({attrs, ice});
+        })()""".replace("ICE_PROBE", ICE_STATS)
+        out = await control.call(sock, "evaluate", {"expression": probe}, timeout=30)
+        got = json.loads(out if isinstance(out, str) else out["result"])
+    finally:
+        await api.post(path + "/stop")
+    assert got["attrs"] == [[True, "fr"], [True, "fr"]]
+    for ice in got["ice"]:
+        hosts = [int(line.split()[5]) for line in ice["lines"] if " typ host" in line and " udp " in line.lower()]
+        stats = [c["port"] for c in ice["local"] if c["type"] == "host" and c["protocol"] == "udp"]
+        assert hosts and stats and all(low <= port <= high for port in hosts + stats), ice

@@ -31,7 +31,7 @@ type DeepProbe = [Category, string, Probe]
 
 /** Every deep observation, in the order they run: timings while the page is quiet, then the rest; last those that start
  *  the system's services (encoders, a call, built-in models). */
-export function deepProbes(o: DeepOptions): DeepProbe[] {
+export function deepProbes(o: DeepOptions, parts?: DeepParts): DeepProbe[] {
   const api = (source: string, read: () => unknown, ms = 15000) => probe(source, read, 'api', ms)
   const measure = (source: string, read: () => unknown, ms = 15000) => probe(source, read, 'measurement', ms)
   return [
@@ -73,7 +73,7 @@ export function deepProbes(o: DeepOptions): DeepProbe[] {
     ['capabilities', 'web_crypto', api('crypto.subtle: algorithms and refusals', webCrypto, 25000)],
     ['capabilities', 'quirks', api('platform answers', quirks, 20000)],
     ['capabilities', 'eme_policy', api('requestMediaKeySystemAccess(), getStatusForPolicy()', emePolicy, 60000)],
-    ['capabilities', 'media_grid', api('MediaCapabilities and WebCodecs per codec, size and rate', mediaGrid, 25000)],
+    ['capabilities', 'media_grid', api('MediaCapabilities and WebCodecs per codec, size and rate', () => mediaGrid(parts), 25000)],
     ['capabilities', 'rtc_offer', api('RTCPeerConnection.createOffer() without its ids, candidates without addresses', rtcOffer)],
     ['capabilities', 'rtc_ports', measure('local ports of WebRTC host candidates', rtcPorts, 20000)],
     ['capabilities', 'motion_samples', measure('devicemotion, deviceorientation: every sample of 1.5 s', () => motionSamples())],
@@ -90,15 +90,25 @@ export function deepProbes(o: DeepOptions): DeepProbe[] {
 const ONCE = new Set(['browser.request_headers', 'capabilities.media_devices_before', 'capabilities.eme_policy', 'capabilities.media_grid', 'capabilities.ai_availability', 'cpu.instruction_set'])
 const failed = (v: Json) => v !== null && typeof v === 'object' && !Array.isArray(v) && typeof v.error === 'string'
 
+/** A measurement of many questions, any of which may end the page: what an earlier page got, and which ones ended it. */
+export interface DeepParts {
+  had: Record<string, string>
+  died: string[]
+  start(key: string): Promise<void>
+  done(key: string, value: string): Promise<void>
+}
+
 /** Where each step is written down, so that a page that dies in one can go on after it (app/resume.ts). */
 export interface DeepSteps {
   start(category: Category, name: string): Promise<void>
   done(o: Observation): Promise<void>
+  /** the questions of the one measurement that writes down each of them (media_grid) */
+  parts?: DeepParts
 }
 
 /** `had`: what the page read before it died and was opened again. */
 export async function collectDeep(o: DeepOptions, onProgress: (label: string, share: number) => void, steps?: DeepSteps | null, had: Observation[] = []): Promise<Observation[]> {
-  const all = deepProbes(o)
+  const all = deepProbes(o, steps?.parts)
   const out: Observation[] = []
   for (const [category, name, p] of all) {
     const key = `${category}.${name}`

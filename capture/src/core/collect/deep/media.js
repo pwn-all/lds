@@ -131,8 +131,10 @@ export async function videoEncoder() {
 }
 
 /** MediaCapabilities and WebCodecs over a grid of codec profile, size, rate, bit depth and HDR: "sSe" letters per cell
- *  (supported, smooth, power efficient; "-" no, "x" refused), and prefer-hardware support for decode and encode. */
-export async function mediaGrid() {
+ *  (supported, smooth, power efficient; "-" no, "x" refused, "!" not asked), and prefer-hardware support for decode and encode.
+ *  Each question is written down before it is asked (`parts`, app/resume.ts): iOS ends a page that asks one too heavy for it,
+ *  and the page opened again asks the others. */
+export async function mediaGrid(parts) {
   const mc = navigator.mediaCapabilities
   if (!mc) return null
   const D = {
@@ -163,7 +165,7 @@ export async function mediaGrid() {
   ]
   const out = { sizes: S.map((s) => s.join('x')), decode: {}, encode_webrtc: {}, encode_record: {}, hw_decode: {}, hw_encode: {}, not_reached: [] }
   const t0 = performance.now()
-  const late = () => performance.now() - t0 > 12000
+  const late = () => performance.now() - t0 > 16000
   const cell = async (p) => {
     try {
       const r = await Promise.race([p(), new Promise((_, j) => setTimeout(j, 1000))])
@@ -173,24 +175,49 @@ export async function mediaGrid() {
     }
   }
   const all = (f) => Promise.all(S.map(f))
+  const died = (parts?.died ?? []).map((k) => k.split('/'))
+  /** What an earlier page got, else the answer. Not asked where that is unwise, nor by a page that ended three times. */
+  const asked = async (key, none, unwise, ask) => {
+    if (parts && key in parts.had) return parts.had[key]
+    if (unwise || died.length > 2) return none
+    await parts?.start(key)
+    const v = await ask()
+    await parts?.done(key, v)
+    return v
+  }
+  /** One row of the table: eight answers at once. Not asked where this row ended the page, or two of its kind did. */
+  const row = (kind, name, ask, gap = ' ') => {
+    const of = died.filter(([k]) => k === kind)
+    const unwise = of.length > 1 || of.some(([, n]) => n === name)
+    return asked(`${kind}/${name}`, S.map(() => '!').join(gap), unwise, async () => (await all(ask)).join(gap))
+  }
+  /** Encoders one after the other: some live in the page's own process, and eight of up to 8K at once are more memory than a
+   *  phone gives a page. A size that ended the page, and every larger one, is not asked again for any codec. */
+  const encoders = async (name, ask) => {
+    const from = Math.min(S.length, ...died.filter(([k]) => k === 'hw_encode').map(([, , i]) => Number(i)))
+    let cells = ''
+    for (let i = 0; i < S.length; i++) {
+      if (late() && !out.not_reached.includes(name)) out.not_reached.push(name)
+      cells += await asked(`hw_encode/${name}/${i}`, '!', i >= from || late(), () => ask(S[i]))
+    }
+    return cells
+  }
   for (const [name, [contentType, codec, hdr]] of Object.entries(D)) {
     if (late()) {
       out.not_reached.push(name)
       continue
     }
     const video = (s) => ({ contentType, width: s[0], height: s[1], framerate: s[2], bitrate: Math.round(s[0] * s[1] * s[2] * 0.08) })
-    out.decode[name] = (
-      await all((s) =>
-        cell(() =>
-          mc.decodingInfo({
-            type: 'media-source',
-            video: { ...video(s), ...(hdr ? { hdrMetadataType: 'smpteSt2086', colorGamut: 'rec2020', transferFunction: hdr } : {}) },
-          }),
-        ),
-      )
-    ).join(' ')
+    out.decode[name] = await row('decode', name, (s) =>
+      cell(() =>
+        mc.decodingInfo({
+          type: 'media-source',
+          video: { ...video(s), ...(hdr ? { hdrMetadataType: 'smpteSt2086', colorGamut: 'rec2020', transferFunction: hdr } : {}) },
+        }),
+      ),
+    )
     if (typeof mc.encodingInfo === 'function') {
-      out.encode_record[name] = (await all((s) => cell(() => mc.encodingInfo({ type: 'record', video: video(s) })))).join(' ')
+      out.encode_record[name] = await row('encode_record', name, (s) => cell(() => mc.encodingInfo({ type: 'record', video: video(s) })))
       const rtc = {
         h264: 'video/H264;level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640c34',
         hevc: 'video/H265',
@@ -199,29 +226,30 @@ export async function mediaGrid() {
         av1: 'video/AV1',
       }[name]
       if (rtc)
-        out.encode_webrtc[name] = (await all((s) => cell(() => mc.encodingInfo({ type: 'webrtc', video: { ...video(s), contentType: rtc } })))).join(
-          ' ',
+        out.encode_webrtc[name] = await row('encode_webrtc', name, (s) =>
+          cell(() => mc.encodingInfo({ type: 'webrtc', video: { ...video(s), contentType: rtc } })),
         )
     }
-    const wc = (K, extra) =>
-      all(async (s) => {
-        try {
-          return (
-            await Promise.race([
-              K.isConfigSupported({ codec, hardwareAcceleration: 'prefer-hardware', ...extra(s) }),
-              new Promise((_, j) => setTimeout(j, 1000)),
-            ])
-          ).supported
-            ? '1'
-            : '0'
-        } catch {
-          return 'x'
-        }
-      })
-    if (typeof VideoDecoder === 'function') out.hw_decode[name] = (await wc(VideoDecoder, (s) => ({ codedWidth: s[0], codedHeight: s[1] }))).join('')
+    const wc = async (K, extra) => {
+      try {
+        return (
+          await Promise.race([
+            K.isConfigSupported({ codec, hardwareAcceleration: 'prefer-hardware', ...extra }),
+            new Promise((_, j) => setTimeout(j, 1000)),
+          ])
+        ).supported
+          ? '1'
+          : '0'
+      } catch {
+        return 'x'
+      }
+    }
+    if (typeof VideoDecoder === 'function')
+      out.hw_decode[name] = await row('hw_decode', name, (s) => wc(VideoDecoder, { codedWidth: s[0], codedHeight: s[1] }), '')
     if (typeof VideoEncoder === 'function')
-      out.hw_encode[name] = (await wc(VideoEncoder, (s) => ({ width: s[0], height: s[1], framerate: s[2], bitrate: 8_000_000 }))).join('')
+      out.hw_encode[name] = await encoders(name, (s) => wc(VideoEncoder, { width: s[0], height: s[1], framerate: s[2], bitrate: 8_000_000 }))
   }
+  if (died.length) out.ended_page = died.map((k) => k.join('/'))
   return out
 }
 

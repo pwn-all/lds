@@ -59,7 +59,7 @@ snapshot, under names of their own: no earlier observation changes its shape or 
 | `audio.render_samples` | Samples of a compressor, filter, shaper and resampler, and of a decoded WAV | Signal processing code path; how far two devices are, not only that they differ | stable |
 | `capabilities.video_encoder` | 12 fixed frames per codec, hardware and software: configuration, sizes, first bytes, time, decoded format | The hardware encoder, or that there is none | varies |
 | `capabilities.audio_encoder` | A fixed sound per codec: support, configuration, sizes, bytes | The system's AAC encoder | varies |
-| `capabilities.media_grid` | Decoding and encoding answers for 13 codecs at 8 sizes and rates (`not_reached`: codecs a slow device had no time for) | GPU or SoC generation | stable |
+| `capabilities.media_grid` | Decoding and encoding answers for 13 codecs at 8 sizes and rates (`not_reached`: codecs a slow device had no time for; `!`: not asked, for want of time or because this question or one like it ended the page, see `ended_page`) | GPU or SoC generation | stable |
 | `capabilities.eme_policy` | Key systems by robustness and codec, HDCP versions (not on Android, where it can ask) | Hardware content protection, the display link | stable |
 | `capabilities.rtc_codecs` | Encoder and decoder names of a loopback call (only when the camera was allowed) | The codec component's own name | varies |
 

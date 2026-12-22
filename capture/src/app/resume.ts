@@ -1,7 +1,7 @@
 // A tab that dies in the hardware detail (iOS ends one that asks too much of it and opens the page again): the capture,
 // each finished measurement and the name of the one in work are kept in this browser's IndexedDB until the capture is
 // complete. The page opened again goes on after the measurement that ended it, and the capture says which one it was.
-import type { DeepSteps } from '../core/collect/deep'
+import type { DeepParts, DeepSteps } from '../core/collect/deep'
 import type { Observation } from '../core/types'
 import type { Kept } from './keep'
 import type { CaptureResult } from './session'
@@ -9,6 +9,8 @@ import type { CaptureResult } from './session'
 const DB = 'lds-capture'
 const STORE = 'deep'
 const MAX_AGE = 15 * 60000
+/** The measurements that go on after the question that ended the page, instead of being given up */
+const IN_PARTS = new Set(['capabilities.media_grid'])
 const DIED = 'the browser closed the page during this measurement'
 
 export interface Base {
@@ -60,11 +62,21 @@ function hold(ms: number): Promise<(() => void) | null> {
   })
 }
 
-function logOn(db: IDBDatabase, letGo: () => void): DeepLog {
+type Parts = Pick<DeepParts, 'had' | 'died'>
+
+function logOn(db: IDBDatabase, letGo: () => void, parts: Parts = { had: {}, died: [] }): DeepLog {
   const quiet = (p: Promise<void>) => p.catch(() => undefined) // a full or closed store must not stop the capture
   return {
     start: (category, name) => quiet(write(db, (s) => s.put([category, name], 'step'))),
-    done: (o) => quiet(write(db, (s) => (s.put(o, `value ${o.category}.${o.name}`), s.delete('step')))),
+    done: (o) => quiet(write(db, (s) => (s.put(o, `value ${o.category}.${o.name}`), s.delete('step'), s.delete('parts')))),
+    parts: {
+      ...parts,
+      start: (key) => quiet(write(db, (s) => s.put({ had: parts.had, died: parts.died, now: key }, 'parts'))),
+      done: (key, value) => {
+        parts.had[key] = value
+        return quiet(write(db, (s) => s.put({ had: parts.had, died: parts.died, now: null }, 'parts')))
+      },
+    },
     clear: async () => {
       await quiet(write(db, (s) => s.clear()))
       db.close()
@@ -101,14 +113,18 @@ export async function pendingLog(): Promise<{ pending: Pending; log: DeepLog } |
     const base = rows.find(([k]) => k === 'base')?.[1] as Base | undefined
     const letGo = base ? await hold(3000) : null
     if (!base || !letGo) return (db.close(), null)
-    const log = logOn(db, letGo)
+    const { had, died, now } = (rows.find(([k]) => k === 'parts')?.[1] ?? { had: {}, died: [], now: null }) as Parts & { now: string | null }
+    if (now) died.push(now)
+    const log = logOn(db, letGo, { had, died })
     if (Date.now() - base.at > MAX_AGE) return (await log.clear(), null)
     const observations = rows.filter(([k]) => String(k).startsWith('value ')).map(([, v]) => v as Observation)
     const step = rows.find(([k]) => k === 'step')?.[1] as [Observation['category'], string] | undefined
-    if (step) {
-      const died: Observation = { category: step[0], name: step[1], value: null, status: 'error', source: '', method: 'measurement', note: DIED }
-      observations.push(died)
-      await log.done(died) // the next page that dies must not lose this one's name
+    if (step && IN_PARTS.has(step.join('.')) && now) {
+      await write(db, (s) => s.put({ had, died, now: null }, 'parts')) // asked again, without the question that ended the page
+    } else if (step) {
+      const gone: Observation = { category: step[0], name: step[1], value: null, status: 'error', source: '', method: 'measurement', note: DIED }
+      observations.push(gone)
+      await log.done(gone) // the next page that dies must not lose this one's name
     }
     return { pending: { ...base, observations }, log }
   } catch {

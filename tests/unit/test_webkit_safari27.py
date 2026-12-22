@@ -282,3 +282,10 @@ def test_media_workers_need_build_support_and_follow_capture():
     assert "media_source_workers" not in webkit.device_switches(d, {"safari27"})[0]
     d["key_features"] = {"EnvironmentMediaWorker": False}
     assert "media_source_workers" not in webkit.device_switches(d, have)[0]
+
+
+def test_legacy_media_follows_measured_window():
+    have = {"safari27", "legacy_encrypted_media"}
+    for names in [["Array"], ["Array", "WebKitMediaKeys"]]:
+        d = device(safari_doc(), **{"browser.version": "27.2", "capabilities.global_keys": {"window": names}})
+        assert ("legacy_encrypted_media" in webkit.device_switches(d, have)[0]) is ("WebKitMediaKeys" in names)

@@ -69,6 +69,7 @@ LDS_OPTIONS=(
   -DENABLE_GAMEPAD=ON
   -DENABLE_SPEECH_SYNTHESIS=ON -DUSE_FLITE=ON  # libspiel is not packaged for Ubuntu
   -DENABLE_ENCRYPTED_MEDIA=ON
+  -DENABLE_LEGACY_ENCRYPTED_MEDIA=ON
   -DENABLE_MEDIA_SOURCE_IN_WORKERS=ON
   -DENABLE_DEVICE_ORIENTATION=ON -DENABLE_ORIENTATION_EVENTS=ON
   -DENABLE_TEXT_AUTOSIZING=ON -DENABLE_WEBKIT_OVERFLOW_SCROLLING_CSS_PROPERTY=ON
@@ -83,6 +84,7 @@ LDS_OPTIONS=(
 FEATURES=(
   "webrtc:ENABLE_WEB_RTC USE_GSTREAMER_WEBRTC USE_LIBRICE" "gamepad:ENABLE_GAMEPAD" "speech_synthesis:ENABLE_SPEECH_SYNTHESIS"
   "encrypted_media:ENABLE_ENCRYPTED_MEDIA" "device_orientation:ENABLE_DEVICE_ORIENTATION"
+  "legacy_encrypted_media:ENABLE_LEGACY_ENCRYPTED_MEDIA"
   "media_source_workers:ENABLE_MEDIA_SOURCE_IN_WORKERS"
   "orientation_events:ENABLE_ORIENTATION_EVENTS" "text_autosizing:ENABLE_TEXT_AUTOSIZING"
   "overflow_scrolling_css:ENABLE_WEBKIT_OVERFLOW_SCROLLING_CSS_PROPERTY"
@@ -675,7 +677,7 @@ cat > "$ROOT/lds-webkit.json" <<JSON
     "web_authn": "WebKitGTK has no WebAuthn transport layer: AuthenticatorManager and the local, HID, NFC and CCID services exist only for Cocoa (UIProcess/WebAuthentication/Cocoa)",
     "libwebrtc": "WebRTC is GStreamer's (webrtcbin) with WebKit's own ICE agent on librice; libwebrtc, Safari's, is not in the release tarball (Source/ThirdParty/libwebrtc)",
     "ios_touch_and_gesture_events": "ENABLE_IOS_TOUCH_EVENTS and ENABLE_IOS_GESTURE_EVENTS need Apple-internal sources that are not open source; LDS has its own GestureEvent and ongesture* handlers (patch 0013) and the GTK port's Touch Events",
-    "legacy_encrypted_media": "WebKitMediaKeys (legacy EME) has CDMs only for Cocoa (AVFoundation)"
+    "fairplay_playback": "Legacy key system queries and sessions are available without AVFoundation decryption"
   },
   "flags": {
     "cmake": $(json_list "${OPTIONS[@]}"),

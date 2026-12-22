@@ -158,3 +158,26 @@ def test_worker_media_source(url, modern):  # noqa: F811
         device=device,
     )
     assert values == ["function", True if modern else None, "function" if modern else "undefined", "closed", True]
+
+
+def test_legacy_media_keys(url):  # noqa: F811
+    needs("legacy_encrypted_media", "0165")
+    got = page(
+        url,
+        """
+        const v = document.createElement('video');
+        const keys = new WebKitMediaKeys('com.apple.fps.1_0');
+        v.webkitSetMediaKeys(keys);
+        const systems = ['', 'com.apple.fps','com.apple.fps.1_0','com.apple.fps.2_0','com.apple.fps.3_0,1','com.apple.fps.4_0'];
+        return JSON.stringify([v.webkitKeys === keys, 'onwebkitneedkey' in Element.prototype,
+            MediaError.MEDIA_ERR_ENCRYPTED,MediaError.prototype.MEDIA_ERR_ENCRYPTED,
+            systems.map(k => WebKitMediaKeys.isTypeSupported(k)), systems.map(k => {
+                try { return new WebKitMediaKeys(k).keySystem === k; } catch (e) { return e.name; }
+            })]);
+        """,
+        device=profile(True),
+    )
+    assert got == [
+        True, True, 5, 5, [False, True, True, True, True, False],
+        ["InvalidAccessError", True, True, True, True, "NotSupportedError"],
+    ]

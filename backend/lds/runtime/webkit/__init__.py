@@ -151,6 +151,7 @@ BUILD_SWITCHES = {
     "gamepad": ("Gamepads",),
     "speech_synthesis": ("SpeechSynthesisAPI",),
     "encrypted_media": ("EncryptedMediaAPI",),
+    "legacy_encrypted_media": ("LegacyEncryptedMediaAPI",),
     "media_source_workers": ("MediaSourceInWorker",),
     "device_orientation": ("DeviceOrientationEvent",),  # 0008: also DeviceMotionEvent and the window handlers
     "orientation_events": ("LdsOrientationEvents",),  # 0008: window.orientation, onorientationchange
@@ -217,6 +218,8 @@ KEY_FEATURES = (
     ("window", "Notification", "Notifications"),
     ("window", "PushManager", "PushAPI"),
     ("window", "MediaSourceHandle", "EnvironmentMediaWorker"),
+    ("window", "WebKitMediaKeys", "EnvironmentLegacyKeys"),
+    ("HTMLMediaElement", "webkitKeys", "EnvironmentLegacyKeys"),
     ("window", "ManagedMediaSource", "ManagedMediaSource"),
     ("window", "webkitSpeechRecognition", "SpeechRecognition"),
     ("window", "MediaSource", "MediaSource"),
@@ -1167,6 +1170,7 @@ def _safari_features(device: dict[str, Any]) -> dict[str, bool]:
             MediaSessionCoordinator=platform == "mac",
             MediaSessionPlaylist=modern and platform == "mac",
             EnvironmentMediaWorker=True,
+            EnvironmentLegacyKeys=True,
             NativeBrowserReadonly=not modern,
             NativeTouchGeometry=platform == "ios",
             NativeTouchGesture=platform == "ios",
@@ -1262,6 +1266,8 @@ def device_switches(device: dict[str, Any], have: Collection[str] = ()) -> tuple
         selected = {k: bool(on) for k, on in (device.get("key_features") or {}).items() if k in known}
     if "media_source_workers" in have and selected.get("EnvironmentMediaWorker"):
         features.add("media_source_workers")
+    if "legacy_encrypted_media" in have and selected.get("EnvironmentLegacyKeys"):
+        features.add("legacy_encrypted_media")
     for name, enabled in selected.items():
         if not name.startswith(("Native", "Environment")):
             prefs[name] = enabled

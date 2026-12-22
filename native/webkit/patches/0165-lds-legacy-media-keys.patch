@@ -1,0 +1,80 @@
+Subject: [PATCH] LDS: support legacy MediaKeys queries on the GTK media port
+
+--- a/Source/WebCore/Modules/encryptedmedia/legacy/LegacyCDMPrivateMediaPlayer.cpp
++++ b/Source/WebCore/Modules/encryptedmedia/legacy/LegacyCDMPrivateMediaPlayer.cpp
+@@ -31,6 +31,7 @@
+ #include "LegacyCDM.h"
+ #include "LegacyCDMSession.h"
+ #include "ContentType.h"
++#include <wtf/text/StringToIntegerConversion.h>
+ #include "MediaPlayer.h"
+ #include <wtf/TZoneMallocInlines.h>
+ 
+@@ -42,19 +43,55 @@ namespace WebCore {
+ 
+ WTF_MAKE_TZONE_ALLOCATED_IMPL(CDMPrivateMediaPlayer);
+ 
++#if PLATFORM(GTK)
++static std::optional<PlatformMediaDecodingType> ldsLegacyKeySystem(const String& key)
++{
++    if (equalLettersIgnoringASCIICase(key, "com.apple.fps"_s) || equalIgnoringASCIICase(key, "com.apple.fps.1_0"_s) || equalLettersIgnoringASCIICase(key, "org.w3c.clearkey"_s))
++        return PlatformMediaDecodingType::FileOrHLS;
++    if (!key.startsWith("com.apple.fps.2_"_s) && !key.startsWith("com.apple.fps.3_"_s))
++        return std::nullopt;
++    auto versions = StringView(key).substring("com.apple.fps.2_"_s.length());
++    if (versions.isEmpty())
++        return std::nullopt;
++    for (auto part : versions.splitAllowingEmptyEntries(',')) {
++        if (!part.containsOnly<isASCIIDigit>() || !parseInteger<int>(part))
++            return std::nullopt;
++    }
++    return PlatformMediaDecodingType::MediaSource;
++}
++#endif
++
+ bool CDMPrivateMediaPlayer::supportsKeySystem(const String& keySystem)
+ {
++#if PLATFORM(GTK)
++    return ldsLegacyKeySystem(keySystem).has_value();
++#else
+     return MediaPlayer::supportsKeySystem(keySystem, emptyString());
++#endif
+ }
+ 
+ bool CDMPrivateMediaPlayer::supportsKeySystemAndMimeType(const String& keySystem, const String& mimeType)
+ {
++#if PLATFORM(GTK)
++    auto platform = ldsLegacyKeySystem(keySystem);
++    if (!platform)
++        return false;
++    if (mimeType.isEmpty() || (*platform == PlatformMediaDecodingType::MediaSource && equalLettersIgnoringASCIICase(mimeType, "keyrelease"_s)))
++        return true;
++    if (equalLettersIgnoringASCIICase(keySystem, "org.w3c.clearkey"_s))
++        return equalLettersIgnoringASCIICase(mimeType, "application/x-mpegurl"_s);
++    ContentType type { mimeType };
++    if (type.containerType().isEmpty())
++        return false;
++    return MediaPlayer::supportsType({ .platformType = *platform, .type = WTF::move(type) }) != MediaPlayer::SupportsType::IsNotSupported;
++#else
+     return MediaPlayer::supportsKeySystem(keySystem, mimeType);
++#endif
+ }
+ 
+ bool CDMPrivateMediaPlayer::supportsMIMEType(const String& mimeType) const
+ {
+-    return MediaPlayer::supportsKeySystem(m_cdm->keySystem(), mimeType);
++    return supportsKeySystemAndMimeType(m_cdm->keySystem(), mimeType);
+ }
+ 
+ RefPtr<LegacyCDMSession> CDMPrivateMediaPlayer::createSession(LegacyCDMSessionClient& client)
+--- a/Source/WebCore/html/MediaError.idl
++++ b/Source/WebCore/html/MediaError.idl
+@@ -31,7 +31,7 @@
+       const unsigned short MEDIA_ERR_NETWORK = 2;
+       const unsigned short MEDIA_ERR_DECODE = 3;
+       const unsigned short MEDIA_ERR_SRC_NOT_SUPPORTED = 4;
+-      [Conditional=LEGACY_ENCRYPTED_MEDIA] const unsigned short MEDIA_ERR_ENCRYPTED = 5;
++      [Conditional=LEGACY_ENCRYPTED_MEDIA, EnabledBySetting=LegacyEncryptedMediaAPIEnabled] const unsigned short MEDIA_ERR_ENCRYPTED = 5;
+       readonly attribute unsigned short code;
+       readonly attribute DOMString message;
+ };

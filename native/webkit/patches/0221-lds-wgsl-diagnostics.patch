@@ -1,0 +1,450 @@
+Subject: [PATCH] LDS: check Safari shader modules in the GPU process
+
+LDS-Features: safari_messages
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUAdapterImpl.cpp
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUAdapterImpl.cpp
+@@ -31,6 +31,9 @@
+ #include "WebGPUConvertToBackingContext.h"
+ #include "WebGPUDeviceImpl.h"
+ #if USE(DAWN)
++#if PLATFORM(GTK)
++#include "LDSSafari.h"
++#endif
+ #include "WebGPUInternalError.h"
+ #include "WebGPUOutOfMemoryError.h"
+ #include "WebGPUValidationError.h"
+@@ -299,6 +302,10 @@ static std::optional<Error> dawnError(WGPUErrorType type, const String& message)
+ 
+ void DawnDeviceEvents::uncapturedError(WGPUErrorType type, String&& message)
+ {
++#if PLATFORM(GTK)
++    if (ldsSafari())
++        message = safariGPUMessage(WTF::move(message));
++#endif
+     m_errors.append({ type, WTF::move(message) });
+     if (m_errorHandler)
+         whenUncapturedError(std::exchange(m_errorHandler, { }));
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUDeviceImpl.cpp
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUDeviceImpl.cpp
+@@ -37,6 +37,14 @@
+ #include "WebGPUCommandEncoderDescriptor.h"
+ #include "WebGPUCommandEncoderImpl.h"
+ #if USE(DAWN)
++#if PLATFORM(GTK)
++#include "../../../../WebGPU/WGSL/WGSLCheck.h"
++#include "LDSSafari.h"
++#include "WebGPUCompilationInfo.h"
++#include "WebGPUCompilationMessage.h"
++#include "WebGPUCompilationMessageType.h"
++#include <wtf/StringPrintStream.h>
++#endif
+ #include "WebGPUCommandBufferImpl.h"
+ #include "WebGPUComputePassEncoderImpl.h"
+ #include "WebGPURenderPassEncoderImpl.h"
+@@ -282,8 +290,80 @@ RefPtr<BindGroup> DeviceImpl::createBindGroup(const BindGroupDescriptor& descrip
+     return BindGroupImpl::create(adoptWebGPU(wgpuDeviceCreateBindGroup(m_backing.get(), &backingDescriptor)), convertToBackingContext);
+ }
+ 
++#if PLATFORM(GTK)
++// Pass local errors through the device's own scope stack. Dawn adds its
++// backtrace even to injected validation errors without an API context.
++static constexpr auto validationPrefix = "WebKit validation\n"_s;
++static constexpr auto validationEnd = "\nEnd WebKit validation"_s;
++
++static void reportValidation(WGPUDevice device, const String& message)
++{
++    auto text = makeString(validationPrefix, message, validationEnd).utf8();
++    wgpuDeviceInjectError(device, WGPUErrorType_Validation, dawnStringView(text));
++}
++
++String safariGPUMessage(String&& message)
++{
++    if (message.startsWith(validationPrefix)) {
++        auto end = message.reverseFind(validationEnd);
++        if (end != notFound && end >= validationPrefix.length())
++            return message.substring(validationPrefix.length(), end - validationPrefix.length());
++    }
++    return WTF::move(message);
++}
++
++static Ref<CompilationInfo> checkShader(DeviceImpl& device, const String& source, String& validation)
++{
++    HashSet<String> enabled;
++    for (auto& name : device.features().features())
++        enabled.add(name);
++    auto& limits = device.limits();
++    auto result = WGSL::staticCheck(source, std::nullopt, WGSL::Configuration {
++        .maxBuffersPlusVertexBuffersForVertexStage = limits.maxBindGroupsPlusVertexBuffers(),
++        .maxBuffersForFragmentStage = limits.maxBindGroups(),
++        .maxBuffersForComputeStage = limits.maxBindGroups(),
++        .maximumCombinedWorkgroupVariablesSize = limits.maxComputeWorkgroupStorageSize(),
++        .supportedFeatures = WTF::move(enabled)
++    });
++
++    // ShaderModule.mm reports errors before warnings. Cocoa's WebCore
++    // adds one to the column only. Release the AST before starting Tint.
++    Vector<Ref<CompilationMessage>> messages;
++    auto append = [&](const WGSL::CompilationMessage& m, CompilationMessageType type) {
++        messages.append(CompilationMessage::create(m.message(), type, m.lineNumber(), m.lineOffset() + 1, m.offset(), m.length()));
++    };
++    if (auto* failure = std::get_if<WGSL::FailedCheck>(&result)) {
++        StringPrintStream stream;
++        stream.print(String::number(failure->errors.size()), " error", failure->errors.size() != 1 ? "s" : "", " generated while compiling the shader:"_s);
++        for (auto& error : failure->errors) {
++            stream.print("\n"_s, error);
++            append(error, CompilationMessageType::Error);
++        }
++        validation = stream.toString();
++    }
++    WTF::switchOn(result, [&](auto& check) {
++        for (auto& warning : check.warnings)
++            append(warning, CompilationMessageType::Warning);
++    });
++    return CompilationInfo::create(WTF::move(messages));
++}
++#endif
++
+ RefPtr<ShaderModule> DeviceImpl::createShaderModule(const ShaderModuleDescriptor& descriptor)
+ {
++#if PLATFORM(GTK)
++    RefPtr<CompilationInfo> info;
++    if (ldsSafari()) {
++        String validation;
++        info = checkShader(*this, descriptor.code, validation);
++        if (!validation.isNull()) {
++            reportValidation(m_backing.get(), validation);
++            Ref module = ShaderModuleImpl::create(nullptr, m_convertToBackingContext);
++            module->setCompilationInfo(info.releaseNonNull());
++            return module;
++        }
++    }
++#endif
+     auto label = descriptor.label.utf8();
+     auto code = descriptor.code.utf8();
+     WGPUShaderSourceWGSL wgsl {
+@@ -294,7 +374,26 @@ RefPtr<ShaderModule> DeviceImpl::createShaderModule(const ShaderModuleDescriptor
+         .nextInChain = &wgsl.chain,
+         .label = dawnStringView(label),
+     };
+-    return ShaderModuleImpl::create(adoptWebGPU(wgpuDeviceCreateShaderModule(m_backing.get(), &backingDescriptor)), m_convertToBackingContext);
++#if PLATFORM(GTK)
++    // A disagreement with Tint leaves an error module for later pipeline
++    // validation. Only WebKit's diagnostics belong to createShaderModule.
++    if (info)
++        wgpuDevicePushErrorScope(m_backing.get(), WGPUErrorFilter_Validation);
++#endif
++    Ref module = ShaderModuleImpl::create(adoptWebGPU(wgpuDeviceCreateShaderModule(m_backing.get(), &backingDescriptor)), m_convertToBackingContext);
++#if PLATFORM(GTK)
++    if (info) {
++        wgpuDevicePopErrorScope(m_backing.get(), WGPUPopErrorScopeCallbackInfo {
++            .nextInChain = nullptr,
++            .mode = WGPUCallbackMode_AllowSpontaneous,
++            .callback = [](WGPUPopErrorScopeStatus, WGPUErrorType, WGPUStringView, void*, void*) { },
++            .userdata1 = nullptr,
++            .userdata2 = nullptr,
++        });
++        module->setCompilationInfo(info.releaseNonNull());
++    }
++#endif
++    return module;
+ }
+ 
+ static std::optional<CString> dawnEntryPoint(const String& entryPoint)
+@@ -347,6 +446,12 @@ static auto convertToBacking(const ComputePipelineDescriptor& descriptor, Conver
+ RefPtr<ComputePipeline> DeviceImpl::createComputePipeline(const ComputePipelineDescriptor& descriptor)
+ {
+     return convertToBacking(descriptor, m_convertToBackingContext, [backing = m_backing, &convertToBackingContext = m_convertToBackingContext.get()](const WGPUComputePipelineDescriptor& backingDescriptor) {
++#if PLATFORM(GTK)
++        if (!backingDescriptor.compute.module) {
++            reportValidation(backing.get(), "createComputePipeline failed"_s);
++            return ComputePipelineImpl::create(adoptWebGPU(wgpuDeviceCreateErrorComputePipeline(backing.get(), backingDescriptor.label)), convertToBackingContext);
++        }
++#endif
+         return ComputePipelineImpl::create(adoptWebGPU(wgpuDeviceCreateComputePipeline(backing.get(), &backingDescriptor)), convertToBackingContext);
+     });
+ }
+@@ -488,6 +593,12 @@ static auto convertToBacking(const RenderPipelineDescriptor& descriptor, Convert
+ RefPtr<RenderPipeline> DeviceImpl::createRenderPipeline(const RenderPipelineDescriptor& descriptor)
+ {
+     return convertToBacking(descriptor, m_convertToBackingContext, [backing = m_backing.copyRef(), &convertToBackingContext = m_convertToBackingContext.get()](const WGPURenderPipelineDescriptor& backingDescriptor) {
++#if PLATFORM(GTK)
++        if (!backingDescriptor.vertex.module || (backingDescriptor.fragment && !backingDescriptor.fragment->module)) {
++            reportValidation(backing.get(), !backingDescriptor.vertex.module ? "Vertex module is not valid"_s : "Fragment module is invalid"_s);
++            return RenderPipelineImpl::create(adoptWebGPU(wgpuDeviceCreateErrorRenderPipeline(backing.get(), backingDescriptor.label)), convertToBackingContext);
++        }
++#endif
+         return RenderPipelineImpl::create(adoptWebGPU(wgpuDeviceCreateRenderPipeline(backing.get(), &backingDescriptor)), convertToBackingContext);
+     });
+ }
+@@ -495,13 +606,23 @@ RefPtr<RenderPipeline> DeviceImpl::createRenderPipeline(const RenderPipelineDesc
+ void DeviceImpl::createComputePipelineAsync(const ComputePipelineDescriptor& descriptor, CompletionHandler<void(RefPtr<ComputePipeline>&&, String&&)>&& callback)
+ {
+     convertToBacking(descriptor, m_convertToBackingContext, [backing = m_backing.copyRef(), convertToBackingContext = m_convertToBackingContext.copyRef(), callback = WTF::move(callback)](const WGPUComputePipelineDescriptor& backingDescriptor) mutable {
++#if PLATFORM(GTK)
++        if (!backingDescriptor.compute.module) {
++            callback(nullptr, ""_s);
++            return;
++        }
++#endif
+         using Handler = Function<void(WGPUCreatePipelineAsyncStatus, WGPUComputePipeline, String&&)>;
+         auto* handler = new Handler([convertToBackingContext, callback = WTF::move(callback)](WGPUCreatePipelineAsyncStatus status, WGPUComputePipeline pipeline, String&& message) mutable {
+             convertToBackingContext->dawnDidCall();
+             if (status == WGPUCreatePipelineAsyncStatus_Success)
+                 callback(ComputePipelineImpl::create(adoptWebGPU(pipeline), convertToBackingContext), ""_s);
+             else
+-                callback(nullptr, WTF::move(message));
++                callback(nullptr,
++#if PLATFORM(GTK)
++                    ldsSafari() ? "Compute library failed creation"_s :
++#endif
++                    WTF::move(message));
+         });
+         WGPUCreateComputePipelineAsyncCallbackInfo callbackInfo {
+             .nextInChain = nullptr,
+@@ -521,13 +642,23 @@ void DeviceImpl::createComputePipelineAsync(const ComputePipelineDescriptor& des
+ void DeviceImpl::createRenderPipelineAsync(const RenderPipelineDescriptor& descriptor, CompletionHandler<void(RefPtr<RenderPipeline>&&, String&&)>&& callback)
+ {
+     convertToBacking(descriptor, m_convertToBackingContext, [backing = m_backing.copyRef(), convertToBackingContext = m_convertToBackingContext.copyRef(), callback = WTF::move(callback)](const WGPURenderPipelineDescriptor& backingDescriptor) mutable {
++#if PLATFORM(GTK)
++        if (!backingDescriptor.vertex.module || (backingDescriptor.fragment && !backingDescriptor.fragment->module)) {
++            callback(nullptr, !backingDescriptor.vertex.module ? "Vertex module is not valid"_s : "Fragment module is invalid"_s);
++            return;
++        }
++#endif
+         using Handler = Function<void(WGPUCreatePipelineAsyncStatus, WGPURenderPipeline, String&&)>;
+         auto* handler = new Handler([convertToBackingContext, callback = WTF::move(callback)](WGPUCreatePipelineAsyncStatus status, WGPURenderPipeline pipeline, String&& message) mutable {
+             convertToBackingContext->dawnDidCall();
+             if (status == WGPUCreatePipelineAsyncStatus_Success)
+                 callback(RenderPipelineImpl::create(adoptWebGPU(pipeline), convertToBackingContext), ""_s);
+             else
+-                callback(nullptr, WTF::move(message));
++                callback(nullptr,
++#if PLATFORM(GTK)
++                    ldsSafari() ? "Render library failed creation"_s :
++#endif
++                    WTF::move(message));
+         });
+         WGPUCreateRenderPipelineAsyncCallbackInfo callbackInfo {
+             .nextInChain = nullptr,
+@@ -599,6 +730,10 @@ void DeviceImpl::popErrorScope(CompletionHandler<void(bool, std::optional<Error>
+             callback(false, std::nullopt);
+             return;
+         }
++#if PLATFORM(GTK)
++        if (ldsSafari())
++            message = safariGPUMessage(WTF::move(message));
++#endif
+         std::optional<Error> error;
+         switch (type) {
+         case WGPUErrorType_Validation:
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUDeviceImpl.h
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUDeviceImpl.h
+@@ -47,8 +47,11 @@ class ConvertToBackingContext;
+ enum class DeviceLostReason : uint8_t;
+ 
+ #if USE(DAWN)
+-// LDS (0068): what Dawn reports of a device through the callbacks of its descriptor (AdapterImpl::requestDevice),
+-// kept until WebCore asks for it (resolveUncapturedErrorEvent, resolveDeviceLostPromise); on the GPU's thread
++#if PLATFORM(GTK)
++String safariGPUMessage(String&&);
++#endif
++
++// LDS (0068): retain device events until WebCore requests them on the GPU thread.
+ class DawnDeviceEvents : public RefCounted<DawnDeviceEvents> {
+ public:
+     static Ref<DawnDeviceEvents> create() { return adoptRef(*new DawnDeviceEvents); }
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUShaderModuleImpl.cpp
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUShaderModuleImpl.cpp
+@@ -68,9 +68,22 @@ static CompilationMessageType NODELETE convertFromBacking(WGPUCompilationMessage
+ }
+ 
+ #if USE(DAWN)
++#if PLATFORM(GTK)
++void ShaderModuleImpl::setCompilationInfo(Ref<CompilationInfo>&& info)
++{
++    m_compilationInfo = WTF::move(info);
++}
++#endif
++
+ // LDS (0068): Dawn's messages (Tint's; line positions already 1-based), in the GPU's event pump
+ void ShaderModuleImpl::compilationInfo(CompletionHandler<void(Ref<CompilationInfo>&&)>&& callback)
+ {
++#if PLATFORM(GTK)
++    if (m_compilationInfo) {
++        callback(Ref { *m_compilationInfo });
++        return;
++    }
++#endif
+     Ref convertToBackingContext = m_convertToBackingContext;
+     using Handler = Function<void(const WGPUCompilationInfo*)>;
+     auto* handler = new Handler([convertToBackingContext, callback = WTF::move(callback)](const WGPUCompilationInfo* compilationInfo) mutable {
+@@ -124,6 +137,8 @@ void ShaderModuleImpl::compilationInfo(CompletionHandler<void(Ref<CompilationInf
+ 
+ void ShaderModuleImpl::setLabelInternal(const String& label)
+ {
++    if (!m_backing)
++        return;
+     wgpuShaderModuleSetLabel(m_backing.get(), label.utf8().data());
+ }
+ 
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUShaderModuleImpl.h
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUShaderModuleImpl.h
+@@ -48,6 +48,10 @@ public:
+ 
+     virtual ~ShaderModuleImpl();
+ 
++#if USE(DAWN) && PLATFORM(GTK)
++    void setCompilationInfo(Ref<CompilationInfo>&&);
++#endif
++
+ private:
+     friend class DowncastConvertToBackingContext;
+ 
+@@ -65,6 +69,9 @@ private:
+ 
+     void setLabelInternal(const String&) final;
+ 
++#if USE(DAWN) && PLATFORM(GTK)
++    RefPtr<CompilationInfo> m_compilationInfo;
++#endif
+     WebGPUPtr<WGPUShaderModule> m_backing;
+     const Ref<ConvertToBackingContext> m_convertToBackingContext;
+ };
+--- a/Source/WebGPU/WGSL/WGSL.h
++++ b/Source/WebGPU/WGSL/WGSL.h
+@@ -25,7 +25,7 @@
+ 
+ #pragma once
+ 
+-#include "CompilationMessage.h"
++#include "WGSLCheck.h"
+ #include "CompilationScope.h"
+ #include "ConstantValue.h"
+ #include "WGSLEnums.h"
+@@ -42,46 +42,6 @@
+ 
+ namespace WGSL {
+ 
+-//
+-// Step 1
+-//
+-
+-class ShaderModule;
+-class CompilationScope;
+-
+-namespace AST {
+-class Expression;
+-}
+-
+-struct SuccessfulCheck {
+-    SuccessfulCheck() = delete;
+-    SuccessfulCheck(SuccessfulCheck&&);
+-    SuccessfulCheck(Vector<Warning>&&, UniqueRef<ShaderModule>&&);
+-    ~SuccessfulCheck();
+-    Vector<Warning> warnings;
+-    UniqueRef<ShaderModule> ast;
+-};
+-
+-struct FailedCheck {
+-    Vector<Error> errors;
+-    Vector<Warning> warnings;
+-};
+-
+-struct SourceMap {
+-    // I don't know what goes in here.
+-    // https://sourcemaps.info/spec.html
+-};
+-
+-struct Configuration {
+-    uint32_t maxBuffersPlusVertexBuffersForVertexStage = 8;
+-    uint32_t maxBuffersForFragmentStage = 8;
+-    uint32_t maxBuffersForComputeStage = 8;
+-    uint32_t maximumCombinedWorkgroupVariablesSize = 16384;
+-    const HashSet<String> supportedFeatures = { };
+-};
+-
+-Variant<SuccessfulCheck, FailedCheck> staticCheck(const String& wgsl, const std::optional<SourceMap>&, const Configuration&);
+-
+ //
+ // Step 2
+ //
+--- /dev/null
++++ b/Source/WebGPU/WGSL/WGSLCheck.h
+@@ -0,0 +1,77 @@
++/*
++ * Copyright (c) 2021-2024 Apple Inc. All rights reserved.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY APPLE INC. ``AS IS'' AND ANY
++ * EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL APPLE INC. OR
++ * CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
++ * EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
++ * PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
++ * PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
++ * OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#pragma once
++
++#include "CompilationMessage.h"
++#include <wtf/HashSet.h>
++#include <wtf/UniqueRef.h>
++#include <wtf/Variant.h>
++#include <wtf/Vector.h>
++#include <wtf/text/StringHash.h>
++
++namespace WGSL {
++
++//
++// Step 1
++//
++
++class ShaderModule;
++class CompilationScope;
++
++namespace AST {
++class Expression;
++}
++
++struct SuccessfulCheck {
++    SuccessfulCheck() = delete;
++    SuccessfulCheck(SuccessfulCheck&&);
++    SuccessfulCheck(Vector<Warning>&&, UniqueRef<ShaderModule>&&);
++    ~SuccessfulCheck();
++    Vector<Warning> warnings;
++    UniqueRef<ShaderModule> ast;
++};
++
++struct FailedCheck {
++    Vector<Error> errors;
++    Vector<Warning> warnings;
++};
++
++struct SourceMap {
++    // I don't know what goes in here.
++    // https://sourcemaps.info/spec.html
++};
++
++struct Configuration {
++    uint32_t maxBuffersPlusVertexBuffersForVertexStage = 8;
++    uint32_t maxBuffersForFragmentStage = 8;
++    uint32_t maxBuffersForComputeStage = 8;
++    uint32_t maximumCombinedWorkgroupVariablesSize = 16384;
++    const HashSet<String> supportedFeatures = { };
++};
++
++Variant<SuccessfulCheck, FailedCheck> staticCheck(const String& wgsl, const std::optional<SourceMap>&, const Configuration&);
++
++} // namespace WGSL

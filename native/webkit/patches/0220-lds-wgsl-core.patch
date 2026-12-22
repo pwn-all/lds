@@ -1,0 +1,974 @@
+Subject: [PATCH] LDS: link WebKit's WGSL checker and update shader validation
+
+--- a/Source/CMakeLists.txt
++++ b/Source/CMakeLists.txt
+@@ -76,8 +76,13 @@ if (ENABLE_WEBDRIVER)
+     add_subdirectory(WebDriver)
+ endif ()
+ 
+-if (ENABLE_WEBGPU)
++if (ENABLE_WEBGPU OR (PORT STREQUAL "GTK" AND USE_DAWN))
+     add_subdirectory(WebGPU)
++    if (TARGET WebKit AND PORT STREQUAL "GTK" AND USE_DAWN)
++        # Keep WGSLCore's private compiler headers (including config.h) out of WebKit.
++        add_dependencies(WebKit WGSLCore)
++        target_link_libraries(WebKit PRIVATE "$<TARGET_FILE:WGSLCore>")
++    endif ()
+ endif ()
+ 
+ WEBKIT_INCLUDE_CONFIG_FILES_IF_EXISTS()
+--- a/Source/WebGPU/WGSL/AST/ASTVariableQualifier.h
++++ b/Source/WebGPU/WGSL/AST/ASTVariableQualifier.h
+@@ -41,15 +41,22 @@ public:
+     AddressSpace addressSpace() const { return m_addressSpace; }
+     AccessMode accessMode() const { return m_accessMode; }
+ 
++    // True when the source spelled the access mode out rather than leaving it to the address
++    // space's default. Such a name has to resolve to the predeclared enumerant, so a
++    // module-scope declaration of the same name hides it and makes the qualifier invalid.
++    bool hasExplicitAccessMode() const { return m_hasExplicitAccessMode; }
++
+ private:
+-    VariableQualifier(SourceSpan span, AddressSpace addressSpace, AccessMode accessMode)
++    VariableQualifier(SourceSpan span, AddressSpace addressSpace, AccessMode accessMode, bool hasExplicitAccessMode = false)
+         : Node(span)
+         , m_addressSpace(addressSpace)
+         , m_accessMode(accessMode)
++        , m_hasExplicitAccessMode(hasExplicitAccessMode)
+     { }
+ 
+     AddressSpace m_addressSpace;
+     AccessMode m_accessMode;
++    bool m_hasExplicitAccessMode;
+ };
+ 
+ } // namespace WGSL::AST
+--- a/Source/WebGPU/WGSL/ConstantFunctions.h
++++ b/Source/WebGPU/WGSL/ConstantFunctions.h
+@@ -517,6 +517,13 @@ CONSTANT_FUNCTION(Add)
+     }
+ 
+     return constantBinaryOperation<Constraints::Number>(arguments, [&]<typename T>(T left, T right) -> ConstantResult {
++        if constexpr (std::is_same_v<T, int64_t>) {
++            // i32 and u32 wrap on overflow, but AbstractInt has no width to wrap to.
++            T result;
++            if (__builtin_add_overflow(left, right, &result)) [[unlikely]]
++                return makeUnexpected("addition overflow"_s);
++            return { { result } };
++        }
+         auto result = static_cast<T>(left + right);
+         if constexpr (std::is_floating_point_v<T> || std::is_same_v<T, half>) {
+             if (!std::isfinite(static_cast<double>(result)))
+@@ -547,6 +554,13 @@ CONSTANT_FUNCTION(Minus)
+     }
+ 
+     return constantBinaryOperation<Constraints::Number>(arguments, [&]<typename T>(T left, T right) -> ConstantResult {
++        if constexpr (std::is_same_v<T, int64_t>) {
++            // i32 and u32 wrap on overflow, but AbstractInt has no width to wrap to.
++            T result;
++            if (__builtin_sub_overflow(left, right, &result)) [[unlikely]]
++                return makeUnexpected("subtraction overflow"_s);
++            return { { result } };
++        }
+         auto result = static_cast<T>(left - right);
+         if constexpr (std::is_floating_point_v<T> || std::is_same_v<T, half>) {
+             if (!std::isfinite(static_cast<double>(result)))
+@@ -628,6 +642,13 @@ CONSTANT_FUNCTION(Multiply)
+     }
+ 
+     return constantBinaryOperation<Constraints::Number>(arguments, [&]<typename T>(T left, T right) -> ConstantResult {
++        if constexpr (std::is_same_v<T, int64_t>) {
++            // i32 and u32 wrap on overflow, but AbstractInt has no width to wrap to.
++            T result;
++            if (__builtin_mul_overflow(left, right, &result)) [[unlikely]]
++                return makeUnexpected("multiply overflow"_s);
++            return { { result } };
++        }
+         auto result = static_cast<T>(left * right);
+         if constexpr (std::is_floating_point_v<T> || std::is_same_v<T, half>) {
+             if (!std::isfinite(static_cast<double>(result)))
+@@ -724,8 +745,19 @@ CONSTANT_FUNCTION(BitwiseShiftLeft)
+     ASSERT(arguments.size() == 2);
+     const auto& shift = [&]<typename T>(T left, uint32_t right) -> ConstantResult {
+         constexpr auto bitSize = sizeof(T) * 8;
+-        if (right >= bitSize)
+-            return makeUnexpected(makeString("shift left value must be less than the bit width of the shifted value, which is "_s, bitSize));
++        if constexpr (std::is_same_v<T, int64_t>) {
++            // https://www.w3.org/TR/WGSL/#bit-expr
++            // An abstract-int shift left is defined as e1 * 2^e2, so the only rule is that the
++            // result has to be representable. Zero shifted by any amount at all is still zero.
++            if (right >= bitSize) {
++                if (left)
++                    return makeUnexpected("shift left overflows"_s);
++                return { left };
++            }
++        } else {
++            if (right >= bitSize)
++                return makeUnexpected(makeString("shift left value must be less than the bit width of the shifted value, which is "_s, bitSize));
++        }
+ 
+         if constexpr (std::is_unsigned_v<T>) {
+             uint64_t mask = -1ull << (bitSize - right);
+@@ -967,10 +999,30 @@ CONSTANT_FUNCTION(Cross)
+         auto v1 = std::get<T>(rhs.elements[1]);
+         auto v2 = std::get<T>(rhs.elements[2]);
+ 
++        // Each product has to be representable in T on its own, so it is rounded back to T before
++        // being subtracted: half arithmetic promotes to float, which would otherwise hide a product
++        // that overflows f16 behind a difference that does not.
++        auto product = [](T left, T right) -> std::optional<T> {
++            auto result = static_cast<T>(left * right);
++            if (!std::isfinite(static_cast<double>(result)))
++                return std::nullopt;
++            return result;
++        };
++
++        std::array<std::optional<T>, 6> products {
++            product(u1, v2), product(u2, v1),
++            product(u2, v0), product(u0, v2),
++            product(u0, v1), product(u1, v0),
++        };
++        for (auto& value : products) {
++            if (!value) [[unlikely]]
++                return makeUnexpected("cross overflow"_s);
++        }
++
+         ConstantVector result(3);
+-        result.elements[0] = static_cast<T>(u1 * v2 - u2 * v1);
+-        result.elements[1] = static_cast<T>(u2 * v0 - u0 * v2);
+-        result.elements[2] = static_cast<T>(u0 * v1 - u1 * v0);
++        result.elements[0] = static_cast<T>(*products[0] - *products[1]);
++        result.elements[1] = static_cast<T>(*products[2] - *products[3]);
++        result.elements[2] = static_cast<T>(*products[4] - *products[5]);
+         return { { result } };
+     };
+ 
+@@ -1066,7 +1118,7 @@ CONSTANT_FUNCTION(Dot)
+     ConstantValue result = zeroValue(resultType);
+     for (auto& element : product.toVector().elements)
+         CALL_MOVE(result, Add, resultType,  { result, element });
+-    return { { result } };
++    return result;
+ }
+ 
+ CONSTANT_FUNCTION(Dot4U8Packed)
+@@ -1107,6 +1159,18 @@ CONSTANT_FUNCTION(Length)
+ UNARY_OPERATION(Exp, Float, WRAP_STD(exp));
+ UNARY_OPERATION(Exp2, Float, WRAP_STD(exp2));
+ 
++// https://www.w3.org/TR/WGSL/#extractBits-builtin
++// https://www.w3.org/TR/WGSL/#insertBits-builtin
++// offset + count must be at most the bit width of the operand. The sum is taken in 64 bits so that
++// two in-range u32 values cannot wrap past the limit.
++static std::optional<String> validateBitOffsetAndCount(uint64_t offset, uint64_t count)
++{
++    constexpr uint64_t bitWidth = 32;
++    if (offset + count > bitWidth)
++        return { makeString("the sum of offset ("_s, String::number(offset), ") and count ("_s, String::number(count), ") must be at most the bit width of the operand, which is "_s, String::number(bitWidth)) };
++    return std::nullopt;
++}
++
+ CONSTANT_FUNCTION(ExtractBits)
+ {
+     // We can't use a TERNARY_OPERATION here since the arguments might not all have the same type
+@@ -1115,6 +1179,8 @@ CONSTANT_FUNCTION(ExtractBits)
+     ASSERT(arguments.size() == 3);
+     auto offset = std::get<uint32_t>(arguments[1]);
+     auto count = std::get<uint32_t>(arguments[2]);
++    if (auto error = validateBitOffsetAndCount(offset, count)) [[unlikely]]
++        return makeUnexpected(*error);
+ 
+     const auto& extractBits = [&]<typename T>(T e) {
+         constexpr unsigned w = 32;
+@@ -1244,6 +1310,9 @@ CONSTANT_FUNCTION(Frexp)
+ CONSTANT_FUNCTION(InsertBits)
+ {
+     UNUSED_PARAM(resultType);
++    if (auto error = validateBitOffsetAndCount(std::get<uint32_t>(arguments[2]), std::get<uint32_t>(arguments[3]))) [[unlikely]]
++        return makeUnexpected(*error);
++
+     return scalarOrVector([&](auto eValue, auto newbitsValue, auto offset, auto count) -> ConstantValue {
+         constexpr unsigned w = 32;
+         unsigned o = std::min(std::get<uint32_t>(offset), w);
+@@ -1315,7 +1384,24 @@ UNARY_OPERATION(Log, Float, WRAP_STD(log))
+ UNARY_OPERATION(Log2, Float, WRAP_STD(log2))
+ BINARY_OPERATION(Max, Number, WRAP_STD(max))
+ BINARY_OPERATION(Min, Number, WRAP_STD(min))
+-TERNARY_OPERATION(Mix, Number, [&]<typename T>(T e1, T e2, T e3) -> T { return  e1 * (1 - e3) + e2 * e3; })
++TERNARY_OPERATION(Mix, Number, [&]<typename T>(T e1, T e2, T e3) -> ConstantResult {
++    // https://www.w3.org/TR/WGSL/#mix-builtin
++    // Every step of e1 * (1 - e3) + e2 * e3 has to be representable in T, so the steps are taken
++    // one at a time and rounded back to T: written as a single expression, half arithmetic
++    // promotes to float and an intermediate that overflows f16 would go unnoticed.
++    auto oneMinusE3 = static_cast<T>(1 - e3);
++    auto scaledE1 = static_cast<T>(e1 * oneMinusE3);
++    auto scaledE2 = static_cast<T>(e2 * e3);
++    auto result = static_cast<T>(scaledE1 + scaledE2);
++    if constexpr (std::is_floating_point_v<T> || std::is_same_v<T, half>) {
++        auto isFinite = [](T value) {
++            return std::isfinite(static_cast<double>(value));
++        };
++        if (!isFinite(oneMinusE3) || !isFinite(scaledE1) || !isFinite(scaledE2) || !isFinite(result))
++            return makeUnexpected("mix overflow"_s);
++    }
++    return { { result } };
++})
+ 
+ CONSTANT_FUNCTION(Modf)
+ {
+@@ -2057,6 +2143,47 @@ VALIDATION_FUNCTION(BitwiseShiftRight)
+     return std::nullopt;
+ }
+ 
++// Only checked when both the offset and the count are known: as const-expressions that is a
++// shader-creation error handled by constantExtractBits/constantInsertBits, and as
++// override-expressions the same call is validated again with the override values substituted in at
++// pipeline creation.
++static std::optional<String> validateBitOffsetAndCount(const std::optional<ConstantValue>& offset, const std::optional<ConstantValue>& count)
++{
++    if (!offset || !count)
++        return std::nullopt;
++    return validateBitOffsetAndCount(static_cast<uint64_t>(offset->integerValue()), static_cast<uint64_t>(count->integerValue()));
++}
++
++VALIDATION_FUNCTION(ExtractBits)
++{
++    UNUSED_PARAM(parameterTypes);
++    return validateBitOffsetAndCount(arguments[1], arguments[2]);
++}
++
++VALIDATION_FUNCTION(InsertBits)
++{
++    UNUSED_PARAM(parameterTypes);
++    return validateBitOffsetAndCount(arguments[2], arguments[3]);
++}
++
++// https://www.w3.org/TR/WGSL/#workgroupUniformLoad-builtin
++// The pointee has to be a concrete plain type with a fixed footprint and no atomics in it, which is
++// exactly what constructible means. A pointer straight at an atomic is the other overload of this
++// builtin, and is allowed.
++VALIDATION_FUNCTION(WorkgroupUniformLoad)
++{
++    UNUSED_PARAM(arguments);
++    auto* pointer = std::get_if<Types::Pointer>(parameterTypes[0]);
++    if (!pointer)
++        return std::nullopt;
++
++    auto* element = pointer->element;
++    if (std::holds_alternative<Types::Atomic>(*element) || element->isConstructible())
++        return std::nullopt;
++
++    return { makeString("the type of the argument to 'workgroupUniformLoad' must be constructible, but '"_s, *element, "' is not"_s) };
++}
++
+ // https://www.w3.org/TR/WGSL/#subgroupShuffle-builtin
+ // For subgroupShuffle{,Up,Down,Xor}, if the id/delta/mask argument is a const-expression
+ // outside the range [0, 128) it is a shader-creation error. Non-const arguments are not
+--- a/Source/WebGPU/WGSL/GlobalSorting.cpp
++++ b/Source/WebGPU/WGSL/GlobalSorting.cpp
+@@ -216,14 +216,14 @@ GraphBuilder::GraphBuilder(Graph& graph, Graph::Node& node)
+ 
+ void GraphBuilder::visit(AST::Parameter& parameter)
+ {
+-    introduceVariable(parameter.name());
+     Base::visit(parameter);
++    introduceVariable(parameter.name());
+ }
+ 
+ void GraphBuilder::visit(AST::VariableStatement& variable)
+ {
+-    introduceVariable(variable.variable().name());
+     Base::visit(variable);
++    introduceVariable(variable.variable().name());
+ }
+ 
+ void GraphBuilder::visit(AST::Expression& expression)
+--- a/Source/WebGPU/WGSL/Lexer.cpp
++++ b/Source/WebGPU/WGSL/Lexer.cpp
+@@ -85,6 +85,14 @@ static unsigned isIdentifierContinue(Latin1Character character, std::span<const
+ 
+ }
+ 
++// https://www.w3.org/TR/WGSL/#blankspace-and-line-breaks
++template <typename T>
++static bool isLineBreak(T character)
++{
++    return character == '\n' || character == '\v' || character == '\f' || character == '\r'
++        || character == u'\x85' || character == u'\U00002028' || character == u'\U00002029';
++}
++
+ template<typename CharacterType>
+ Token Lexer<CharacterType>::makeToken(TokenType type)
+ {
+@@ -583,7 +591,7 @@ bool Lexer<T>::skipLineComment()
+     ASSERT(peek(0) == '/' && peek(1) == '/');
+     // Note that in the case of \r\n this makes the comment end on the \r. It is
+     // fine, as the \n after that is simple whitespace.
+-    while (!isAtEndOfFile() && peek() != '\n') {
++    while (!isAtEndOfFile() && !isLineBreak(peek())) {
+         if (peek() == '\0')
+             return false;
+         shift();
+--- a/Source/WebGPU/WGSL/Overload.h
++++ b/Source/WebGPU/WGSL/Overload.h
+@@ -147,16 +147,11 @@ struct SelectedOverload {
+ 
+ std::optional<SelectedOverload> resolveOverloads(TypeStore&, const Vector<OverloadCandidate>&, const Vector<const Type*>& valueArguments, const Vector<const Type*>& typeArguments);
+ 
+-template<typename T>
+-static AbstractType allocateAbstractType(const T& type)
+-{
+-    return std::unique_ptr<AbstractTypeImpl>(new AbstractTypeImpl(type));
+-}
+-
+ template<typename T>
+ static AbstractType allocateAbstractType(T&& type)
+ {
+-    return std::unique_ptr<AbstractTypeImpl>(new AbstractTypeImpl(WTF::move(type)));
++    // Perfect forward so an lvalue argument is copied rather than moved.
++    return std::unique_ptr<AbstractTypeImpl>(new AbstractTypeImpl(std::forward<T>(type)));
+ }
+ 
+ } // namespace WGSL
+--- a/Source/WebGPU/WGSL/Parser.cpp
++++ b/Source/WebGPU/WGSL/Parser.cpp
+@@ -136,6 +136,15 @@ struct TemplateTypes<TT> {
+     if (m_parseDepth > 128) \
+         FAIL("maximum parser recursive depth reached"_s);
+ 
++// https://www.w3.org/TR/WGSL/#limits
++// Entered once for each type that has another type nested inside it. A leaf type such as `u32` is
++// not itself a level of nesting, so `array<u32, 1>` is nested one level deep, not two.
++#define CHECK_COMPOSITE_TYPE_NESTING() \
++    static constexpr unsigned maximumCompositeTypeNestingDepth = 15; \
++    SetForScope compositeTypeDepthScope(m_compositeTypeDepth, m_compositeTypeDepth + 1); \
++    if (m_compositeTypeDepth > maximumCompositeTypeNestingDepth) [[unlikely]] \
++        FAIL(makeString("composite type may not be nested more than "_s, String::number(maximumCompositeTypeNestingDepth), " levels"_s));
++
+ template<typename Lexer>
+ void Parser<Lexer>::splitMinusMinus()
+ {
+@@ -920,13 +929,6 @@ Result<AST::Expression::Ref> Parser<Lexer>::parseTypeName()
+ {
+     START_PARSE();
+ 
+-    auto scope = SetForScope(m_compositeTypeDepth, m_compositeTypeDepth + 1);
+-
+-    // https://www.w3.org/TR/WGSL/#limits
+-    static constexpr unsigned maximumCompositeTypeNestingDepth = 15;
+-    if (m_compositeTypeDepth > maximumCompositeTypeNestingDepth) [[unlikely]]
+-        FAIL(makeString("composite type may not be nested more than "_s, String::number(maximumCompositeTypeNestingDepth), " levels"_s));
+-
+     if (current().type == TokenType::Identifier) {
+         PARSE(name, Identifier);
+         // FIXME: <rdar://150365759> remove the special case for array
+@@ -942,6 +944,8 @@ template<typename Lexer>
+ Result<AST::Expression::Ref> Parser<Lexer>::parseTypeNameAfterIdentifier(AST::Identifier&& name, SourcePosition _startOfElementPosition) // NOLINT
+ {
+     if (current().type == TokenType::TemplateArgsLeft) {
++        CHECK_COMPOSITE_TYPE_NESTING();
++
+         CONSUME_TYPE(TemplateArgsLeft);
+         AST::Expression::List arguments;
+         do {
+@@ -966,6 +970,8 @@ Result<AST::Expression::Ref> Parser<Lexer>::parseArrayType()
+     AST::Expression::Ptr maybeElementCount = nullptr;
+ 
+     if (current().type == TokenType::TemplateArgsLeft) {
++        CHECK_COMPOSITE_TYPE_NESTING();
++
+         // We differ from the WGSL grammar here by allowing the type to be optional,
+         // which allows us to use `parseArrayType` in `parseCallExpression`.
+         consume();
+@@ -1070,7 +1076,8 @@ Result<AST::VariableQualifier::Ref> Parser<Lexer>::parseVariableQualifier()
+     CONSUME_TYPE(TemplateArgsLeft);
+     PARSE(addressSpace, AddressSpace);
+ 
+-    AccessMode accessMode;
++    AccessMode accessMode = defaultAccessModeForAddressSpace(addressSpace);
++    bool hasExplicitAccessMode = false;
+     if (current().type == TokenType::Comma) {
+         consume();
+ 
+@@ -1080,16 +1087,16 @@ Result<AST::VariableQualifier::Ref> Parser<Lexer>::parseVariableQualifier()
+ 
+             PARSE(actualAccessMode, AccessMode);
+             accessMode = actualAccessMode;
++            hasExplicitAccessMode = true;
+ 
+             if (current().type == TokenType::Comma)
+                 consume();
+         }
+-    } else
+-        accessMode = defaultAccessModeForAddressSpace(addressSpace);
++    }
+ 
+ 
+     CONSUME_TYPE(TemplateArgsRight);
+-    RETURN_ARENA_NODE(VariableQualifier, addressSpace, accessMode);
++    RETURN_ARENA_NODE(VariableQualifier, addressSpace, accessMode, hasExplicitAccessMode);
+ }
+ 
+ template<typename Lexer>
+@@ -1207,21 +1214,9 @@ Result<AST::Statement::Ref> Parser<Lexer>::parseStatement()
+         RETURN_ARENA_NODE(VariableStatement, WTF::move(variable));
+     }
+     case TokenType::Identifier: {
+-        PARSE(ident, Identifier);
+-
+-        if (current().type == TokenType::TemplateArgsLeft || current().type == TokenType::ParenLeft) {
+-            PARSE(type, TypeNameAfterIdentifier, WTF::move(ident), _startOfElementPosition);
+-            PARSE(arguments, ArgumentExpressionList);
+-            auto& call = MAKE_ARENA_NODE(CallExpression, WTF::move(type), WTF::move(arguments));
+-            CONSUME_TYPE(Semicolon);
+-            RETURN_ARENA_NODE(CallStatement, call);
+-        }
+-
+-        AST::Expression::Ref identifierExpression = MAKE_ARENA_NODE(IdentifierExpression, WTF::move(ident));
+-        PARSE(lhs, PostfixExpression, WTF::move(identifierExpression), _startOfElementPosition);
+-        PARSE(variableUpdatingStatement, VariableUpdatingStatement, WTF::move(lhs));
++        PARSE(statement, CallOrVariableUpdatingStatement);
+         CONSUME_TYPE(Semicolon);
+-        return { variableUpdatingStatement };
++        return { statement };
+     }
+     case TokenType::ParenLeft:
+     case TokenType::And:
+@@ -1246,11 +1241,9 @@ Result<AST::Statement::Ref> Parser<Lexer>::parseStatement()
+         RETURN_ARENA_NODE(DiscardStatement);
+     }
+     case TokenType::Underbar : {
+-        consume();
+-        CONSUME_TYPE(Equal);
+-        PARSE(rhs, Expression);
++        PARSE(phonyAssignment, PhonyAssignmentStatement);
+         CONSUME_TYPE(Semicolon);
+-        RETURN_ARENA_NODE(PhonyAssignmentStatement, WTF::move(rhs));
++        return { phonyAssignment };
+     }
+     case TokenType::KeywordConstAssert: {
+         PARSE(assert, ConstAssert);
+@@ -1372,9 +1365,14 @@ Result<AST::Statement::Ref> Parser<Lexer>::parseForStatement(AST::Attribute::Lis
+             break;
+         }
+         case TokenType::Identifier: {
+-            // FIXME: <rdar://150364959> this should be should also include function calls
+-            PARSE(variableUpdatingStatement, VariableUpdatingStatement);
+-            maybeInitializer = &variableUpdatingStatement.get();
++            PARSE(statement, CallOrVariableUpdatingStatement);
++            maybeInitializer = &statement.get();
++            break;
++        }
++        case TokenType::Underbar: {
++            // A phony assignment is a variable_updating_statement, so it is allowed here.
++            PARSE(phonyAssignment, PhonyAssignmentStatement);
++            maybeInitializer = &phonyAssignment.get();
+             break;
+         }
+         default:
+@@ -1390,12 +1388,16 @@ Result<AST::Statement::Ref> Parser<Lexer>::parseForStatement(AST::Attribute::Lis
+     CONSUME_TYPE(Semicolon);
+ 
+     if (current().type != TokenType::ParenRight) {
+-        // FIXME: <rdar://150364959> this should be should also include function calls
+-        if (current().type != TokenType::Identifier)
+-            FAIL("Invalid for-loop update clause"_s);
++        if (current().type == TokenType::Underbar) {
++            PARSE(phonyAssignment, PhonyAssignmentStatement);
++            maybeUpdate = &phonyAssignment.get();
++        } else {
++            if (current().type != TokenType::Identifier)
++                FAIL("Invalid for-loop update clause"_s);
+ 
+-        PARSE(variableUpdatingStatement, VariableUpdatingStatement);
+-        maybeUpdate = &variableUpdatingStatement.get();
++            PARSE(statement, CallOrVariableUpdatingStatement);
++            maybeUpdate = &statement.get();
++        }
+     }
+     CONSUME_TYPE(ParenRight);
+ 
+@@ -1417,6 +1419,11 @@ Result<AST::Statement::Ref> Parser<Lexer>::parseLoopStatement(AST::Attribute::Li
+     std::optional<AST::Continuing> maybeContinuing;
+ 
+     while (current().type != TokenType::BraceRight) {
++        if (current().type == TokenType::Semicolon) {
++            consume();
++            continue;
++        }
++
+         if (current().type != TokenType::KeywordContinuing) {
+             PARSE(statement, Statement);
+             bodyStatements.append(WTF::move(statement));
+@@ -1432,6 +1439,11 @@ Result<AST::Statement::Ref> Parser<Lexer>::parseLoopStatement(AST::Attribute::Li
+ 
+         CONSUME_TYPE(BraceLeft);
+         while (current().type != TokenType::BraceRight) {
++            if (current().type == TokenType::Semicolon) {
++                consume();
++                continue;
++            }
++
+             if (current().type != TokenType::KeywordBreak) {
+                 PARSE(statement, Statement);
+                 continuingStatements.append(statement);
+@@ -1455,6 +1467,10 @@ Result<AST::Statement::Ref> Parser<Lexer>::parseLoopStatement(AST::Attribute::Li
+         CONSUME_TYPE(BraceRight);
+ 
+         maybeContinuing = { AST::Continuing { WTF::move(continuingStatements), WTF::move(continuingAttributes), breakIf } };
++
++        // https://www.w3.org/TR/WGSL/#loop-statement
++        // The continuing block closes the loop body, so anything following it is a parse error.
++        break;
+     }
+     CONSUME_TYPE(BraceRight);
+ 
+@@ -1596,6 +1612,40 @@ Result<AST::Statement::Ref> Parser<Lexer>::parseVariableUpdatingStatement(AST::E
+ }
+ 
+ 
++template<typename Lexer>
++Result<AST::Statement::Ref> Parser<Lexer>::parseCallOrVariableUpdatingStatement()
++{
++    // A func_call_statement and a variable_updating_statement both start with an identifier, so
++    // which one this is only becomes apparent once that identifier has been consumed. Neither
++    // consumes a trailing `;`, since a for-loop's init and update clauses do not have one.
++    START_PARSE();
++
++    PARSE(ident, Identifier);
++
++    if (current().type == TokenType::TemplateArgsLeft || current().type == TokenType::ParenLeft) {
++        PARSE(type, TypeNameAfterIdentifier, WTF::move(ident), _startOfElementPosition);
++        PARSE(arguments, ArgumentExpressionList);
++        auto& call = MAKE_ARENA_NODE(CallExpression, WTF::move(type), WTF::move(arguments));
++        RETURN_ARENA_NODE(CallStatement, call);
++    }
++
++    AST::Expression::Ref identifierExpression = MAKE_ARENA_NODE(IdentifierExpression, WTF::move(ident));
++    PARSE(lhs, PostfixExpression, WTF::move(identifierExpression), _startOfElementPosition);
++    return parseVariableUpdatingStatement(WTF::move(lhs));
++}
++
++template<typename Lexer>
++Result<AST::Statement::Ref> Parser<Lexer>::parsePhonyAssignmentStatement()
++{
++    // https://www.w3.org/TR/WGSL/#recursive-descent-syntax-assignment_statement
++    START_PARSE();
++
++    CONSUME_TYPE(Underbar);
++    CONSUME_TYPE(Equal);
++    PARSE(rhs, Expression);
++    RETURN_ARENA_NODE(PhonyAssignmentStatement, WTF::move(rhs));
++}
++
+ template<typename Lexer>
+ Result<AST::Expression::Ref> Parser<Lexer>::parseShortCircuitExpression(AST::Expression::Ref&& lhs, TokenType continuingToken, AST::BinaryOperation op)
+ {
+--- a/Source/WebGPU/WGSL/ParserPrivate.h
++++ b/Source/WebGPU/WGSL/ParserPrivate.h
+@@ -99,6 +99,8 @@ public:
+     Result<AST::Statement::Ref> parseReturnStatement();
+     Result<AST::Statement::Ref> parseVariableUpdatingStatement();
+     Result<AST::Statement::Ref> parseVariableUpdatingStatement(AST::Expression::Ref&&);
++    Result<AST::Statement::Ref> parsePhonyAssignmentStatement();
++    Result<AST::Statement::Ref> parseCallOrVariableUpdatingStatement();
+     Result<AST::Expression::Ref> parseShortCircuitExpression(AST::Expression::Ref&&, TokenType, AST::BinaryOperation);
+     Result<AST::Expression::Ref> parseRelationalExpression();
+     Result<AST::Expression::Ref> parseRelationalExpressionPostUnary(AST::Expression::Ref&& lhs);
+--- a/Source/WebGPU/WGSL/Token.h
++++ b/Source/WebGPU/WGSL/Token.h
+@@ -221,6 +221,9 @@ struct Token {
+ 
+     Token& operator=(const Token& other)
+     {
++        if (type == TokenType::Identifier)
++            ident.~String();
++
+         type = other.type;
+         span = other.span;
+ 
+--- a/Source/WebGPU/WGSL/TypeCheck.cpp
++++ b/Source/WebGPU/WGSL/TypeCheck.cpp
+@@ -37,6 +37,7 @@
+ #include "Types.h"
+ #include "WGSLShaderModule.h"
+ #include <wtf/DataLog.h>
++#include <wtf/HashSet.h>
+ #include <wtf/OptionSet.h>
+ #include <wtf/SetForScope.h>
+ #include <wtf/SortedArrayMap.h>
+@@ -89,6 +90,9 @@ struct Binding {
+     const struct Type* type;
+     Evaluation evaluation;
+     std::optional<ConstantValue> constantValue;
++    // Set for a declaration in a loop body that follows a continue statement targeting that loop.
++    // A shadowing declaration is a separate binding, so it is left unmarked and stays usable.
++    bool declaredAfterContinue { false };
+ };
+ 
+ using Behavior = AST::Behavior;
+@@ -265,9 +269,21 @@ private:
+     DiscardResult m_discardResult { DiscardResult::No };
+     bool m_suppressConstantErrors { false };
+ 
++    // https://www.w3.org/TR/WGSL/#continue-statement
++    // Source offset of the earliest continue statement targeting the innermost enclosing loop, used
++    // to mark the declarations that a continue would jump over on its way to the continuing clause.
++    unsigned m_earliestContinueOffset { std::numeric_limits<unsigned>::max() };
++    bool m_declaringAfterContinue { false };
++    bool m_inContinuingClause { false };
++
+     TypeStore& m_types;
+     Vector<BreakTarget> m_breakTargetStack;
+     HashMap<String, AST::IdentifierExpression*> m_arrayCountOverrides;
++
++    // The names declared at module scope, collected before any of them is visited. Module scope has
++    // no declaration order, so a rule about what those names hide cannot be answered by the scope
++    // built up as the declarations are visited one after another.
++    HashSet<String> m_moduleScopeNames;
+ };
+ 
+ TypeChecker::TypeChecker(ShaderModule& shaderModule)
+@@ -309,12 +325,26 @@ Result<void> TypeChecker::declareBuiltins()
+             if (!elementType->isStorable()) [[unlikely]]
+                 TYPE_ERROR(type.span(), '\'', *elementType, "' cannot be used as the store type of a pointer"_s);
+ 
++            // https://www.w3.org/TR/WGSL/#ref-ptr-types
++            // A pointer's address space has to permit its store type. Textures and samplers only ever
++            // live in the handle address space, and that address space cannot be spelled, so no
++            // pointer that can be written down may point at one.
++            if (elementType->isTexture() || elementType->isSampler()) [[unlikely]]
++                TYPE_ERROR(type.span(), '\'', *elementType, "' cannot be used as the store type of a pointer in the <"_s, toString(addressSpace), "> address space"_s);
++
+             if (std::holds_alternative<Types::Atomic>(*elementType) && addressSpace != AddressSpace::Storage && addressSpace != AddressSpace::Workgroup) [[unlikely]]
+                 TYPE_ERROR(type.span(), '\'', *elementType, "' atomic variables must have <storage> or <workgroup> address space"_s);
+ 
+             if (elementType->containsRuntimeArray() && addressSpace != AddressSpace::Storage) [[unlikely]]
+                 TYPE_ERROR(type.span(), "runtime-sized arrays can only be used in the <storage> address space"_s);
+ 
++            // https://www.w3.org/TR/WGSL/#array-types
++            // An override element count survives only where the array itself could live, and a
++            // 'var<workgroup>' store type is the one such place, so its pointers are the only
++            // pointers that may point at one.
++            if (elementType->containsOverrideArray() && addressSpace != AddressSpace::Workgroup) [[unlikely]]
++                TYPE_ERROR(type.span(), "array with an 'override' element count can only be pointed to in the <workgroup> address space"_s);
++
+             AccessMode accessMode;
+             if (argumentCount > 2) {
+                 if (addressSpace != AddressSpace::Storage) [[unlikely]]
+@@ -484,6 +514,11 @@ std::optional<FailedCheck> TypeChecker::check()
+ 
+ Result<void> TypeChecker::visit(ShaderModule& shaderModule)
+ {
++    for (auto& declaration : shaderModule.declarations()) {
++        if (!is<AST::ConstAssert>(declaration))
++            m_moduleScopeNames.add(declaration.name().id());
++    }
++
+     for (auto& declaration : shaderModule.declarations())
+         CHECK(visit(declaration));
+     return { };
+@@ -610,6 +645,12 @@ Result<void> TypeChecker::visit(AST::Variable& variable)
+         if (auto* maybeQualifier = variable.maybeQualifier()) {
+             addressSpace = maybeQualifier->addressSpace();
+             accessMode = maybeQualifier->accessMode();
++
++            // https://www.w3.org/TR/WGSL/#access-mode - the access mode is named by a predeclared
++            // enumerant, so a module-scope declaration of that name hides it and leaves the
++            // qualifier naming a value that is not an access mode at all.
++            if (maybeQualifier->hasExplicitAccessMode() && m_moduleScopeNames.contains(String { toString(accessMode) })) [[unlikely]]
++                TYPE_ERROR(maybeQualifier->span(), "cannot use '"_s, toString(accessMode), "' as access mode because it is shadowed by a module-scope declaration"_s);
+         } else if (!isModuleScope()) {
+             addressSpace = AddressSpace::Function;
+             accessMode = AccessMode::ReadWrite;
+@@ -726,12 +767,18 @@ Result<void> TypeChecker::visit(AST::ConstAssert& assertion)
+ Result<void> TypeChecker::visit(AST::Function& function)
+ {
+     bool mustUse = false;
++    // AST::Function::stage() is filled in by AttributeValidator, which runs after this pass, so the
++    // stage attribute has to be read off the function directly to know whether it is an entry point.
++    bool isEntryPoint = false;
+     for (auto& attribute : function.attributes()) {
+         if (is<AST::MustUseAttribute>(attribute)) {
+             mustUse = true;
+             continue;
+         }
+ 
++        if (is<AST::StageAttribute>(attribute))
++            isEntryPoint = true;
++
+         CHECK(visit(attribute));
+     }
+ 
+@@ -768,7 +815,7 @@ Result<void> TypeChecker::visit(AST::Function& function)
+         ASSERT(!behaviors.containsAny({ Behavior::Break, Behavior::Continue }));
+     }
+ 
+-    const Type* functionType = m_types.functionType(WTF::move(parameters), m_returnType, mustUse);
++    const Type* functionType = m_types.functionType(WTF::move(parameters), m_returnType, mustUse, isEntryPoint);
+     CHECK(introduceFunction(function.name(), functionType));
+ 
+     m_returnType = nullptr;
+@@ -921,9 +968,11 @@ Result<void> TypeChecker::visit(AST::Statement& statement)
+     case AST::NodeKind::WhileStatement:
+         return visit(uncheckedDowncast<AST::WhileStatement>(statement));
+     case AST::NodeKind::BreakStatement:
+-    case AST::NodeKind::ContinueStatement:
+     case AST::NodeKind::DiscardStatement:
+         return { };
++    case AST::NodeKind::ContinueStatement:
++        m_earliestContinueOffset = std::min(m_earliestContinueOffset, statement.span().offset);
++        return { };
+     default:
+         RELEASE_ASSERT_NOT_REACHED();
+     }
+@@ -1033,7 +1082,17 @@ Result<void> TypeChecker::visit(AST::IfStatement& statement)
+ 
+ Result<void> TypeChecker::visit(AST::PhonyAssignmentStatement& statement)
+ {
+-    CHECK(infer(statement.rhs(), Evaluation::Runtime));
++    UNWRAP(type, infer(statement.rhs(), Evaluation::Runtime));
++
++    // https://www.w3.org/TR/WGSL/#phony-assignment-section
++    // Naming a variable loads from it, so its store type has to be one the load rule accepts.
++    // Textures and samplers are exempt: they are handles, and reading one never loads a value.
++    if (auto* reference = std::get_if<Types::Reference>(type)) {
++        auto* element = reference->element;
++        if (!element->isConstructible() && !element->isTexture() && !element->isSampler()) [[unlikely]]
++            TYPE_ERROR(statement.rhs().span(), "cannot assign '"_s, *element, "' to '_' because it is not constructible"_s);
++    }
++
+     return { };
+ }
+ 
+@@ -1061,6 +1120,8 @@ Result<void> TypeChecker::visit(AST::ReturnStatement& statement)
+ Result<void> TypeChecker::visit(AST::ForStatement& statement)
+ {
+     ContextScope forScope(this);
++    SetForScope earliestContinueOffset(m_earliestContinueOffset, std::numeric_limits<unsigned>::max());
++
+     if (auto* initializer = statement.maybeInitializer())
+         CHECK(visit(*initializer));
+ 
+@@ -1083,8 +1144,17 @@ Result<void> TypeChecker::visit(AST::LoopStatement& statement)
+     ContextScope loopScope(this);
+     CHECK(visitAttributes(statement.attributes()));
+ 
+-    for (auto& statement : statement.body())
+-        CHECK(visit(statement));
++    // https://www.w3.org/TR/WGSL/#continue-statement
++    // A continue must not jump over the declaration of a value that the continuing clause then
++    // reads, so every declaration following the earliest continue in this body gets marked and the
++    // continuing clause rejects the identifiers that resolve to one of them. The offset is shadowed
++    // here so that a continue inside a nested loop, which targets that loop, does not count.
++    SetForScope earliestContinueOffset(m_earliestContinueOffset, std::numeric_limits<unsigned>::max());
++
++    for (auto& bodyStatement : statement.body()) {
++        SetForScope declaringAfterContinue(m_declaringAfterContinue, is<AST::VariableStatement>(bodyStatement) && bodyStatement.span().offset > m_earliestContinueOffset);
++        CHECK(visit(bodyStatement));
++    }
+ 
+     if (auto& continuing = statement.continuing())
+         CHECK(visit(*continuing));
+@@ -1094,6 +1164,8 @@ Result<void> TypeChecker::visit(AST::LoopStatement& statement)
+ 
+ Result<void> TypeChecker::visit(AST::WhileStatement& statement)
+ {
++    SetForScope earliestContinueOffset(m_earliestContinueOffset, std::numeric_limits<unsigned>::max());
++
+     UNWRAP(testType, infer(statement.test(), Evaluation::Runtime));
+     if (!unify(m_types.boolType(), testType)) [[unlikely]]
+         TYPE_ERROR(statement.test().span(), "while condition must be bool, got "_s, *testType);
+@@ -1109,9 +1181,19 @@ Result<void> TypeChecker::visit(AST::SwitchStatement& statement)
+     if (!satisfies(valueType, Constraints::ConcreteInteger)) [[unlikely]]
+         TYPE_ERROR(statement.value().span(), "switch selector must be of type i32 or u32"_s);
+ 
++    // https://www.w3.org/TR/WGSL/#switch-statement
++    // No two case selectors in a switch may have the same value. A switch has few enough clauses
++    // that a linear scan is cheaper than building a hash table.
++    Vector<int64_t> selectorValues;
+     const auto& visitClause = [&](AST::SwitchClause& clause) -> Result<void> {
+         for (auto& selector : clause.selectors) {
+             UNWRAP(selectorType, infer(selector, Evaluation::Runtime));
++            if (auto& constantValue = selector.constantValue(); constantValue.has_value()) {
++                auto value = constantValue->integerValue();
++                if (selectorValues.contains(value)) [[unlikely]]
++                    TYPE_ERROR(selector.span(), "the case selector value '"_s, String::number(value), "' appears more than once in the switch statement"_s);
++                selectorValues.append(value);
++            }
+             if (unify(valueType, selectorType)) {
+                 // If the selectorType can satisfy the value type, we're good to go.
+                 // e.g. valueType is i32 or u32 and the selector is a literal of type AbstractInt
+@@ -1411,6 +1493,10 @@ Result<void> TypeChecker::visit(AST::IdentifierExpression& identifier)
+     if (binding->evaluation > m_maxEvaluation) [[unlikely]]
+         TYPE_ERROR(identifier.span(), "cannot use "_s, evaluationToString(binding->evaluation), " value in "_s, evaluationToString(m_maxEvaluation), " expression"_s);
+ 
++    // https://www.w3.org/TR/WGSL/#continue-statement
++    if (m_inContinuingClause && binding->declaredAfterContinue) [[unlikely]]
++        TYPE_ERROR(identifier.span(), "the 'continuing' clause cannot use '"_s, identifier.identifier(), "', which is declared after a 'continue' statement in the loop body"_s);
++
+     evaluated(binding->evaluation);
+     inferred(binding->type);
+     if (binding->constantValue.has_value())
+@@ -1530,6 +1616,10 @@ Result<void> TypeChecker::visit(AST::CallExpression& call)
+             if (m_maxEvaluation < Evaluation::Runtime) [[unlikely]]
+                 TYPE_ERROR(call.span(), "cannot call function from "_s, evaluationToString(m_maxEvaluation), " context"_s);
+ 
++            // https://www.w3.org/TR/WGSL/#function-restriction
++            if (functionType.isEntryPoint) [[unlikely]]
++                TYPE_ERROR(call.span(), "cannot call entry point '"_s, targetName, '\'');
++
+             if (numberOfArguments != numberOfParameters) [[unlikely]] {
+                 auto errorKind = numberOfArguments < numberOfParameters ? "few"_s : "many"_s;
+                 TYPE_ERROR(call.span(), "funtion call has too "_s, errorKind, " arguments: expected "_s, numberOfParameters, ", found "_s, numberOfArguments);
+@@ -1625,7 +1715,9 @@ Result<void> TypeChecker::visit(AST::CallExpression& call)
+ 
+                 auto& lastArg = call.arguments().last();
+                 auto* vectorType = std::get_if<Types::Vector>(lastArg.inferredType());
+-                if (!vectorType || vectorType->size != 2 || vectorType->element != m_types.i32Type())
++                // vec2<i32> for the 2d overloads and vec3<i32> for the 3d ones; for any other last
++                // argument this builtin has no offset to validate.
++                if (!vectorType || (vectorType->size != 2 && vectorType->size != 3) || vectorType->element != m_types.i32Type())
+                     return { };
+ 
+                 auto& maybeConstant = lastArg.constantValue();
+@@ -1633,7 +1725,7 @@ Result<void> TypeChecker::visit(AST::CallExpression& call)
+                     TYPE_ERROR(lastArg.span(), "the offset argument must be a const-expression"_s);
+ 
+                 auto& vector = std::get<ConstantVector>(*maybeConstant);
+-                for (unsigned i = 0; i < 2; ++i) {
++                for (unsigned i = 0; i < vectorType->size; ++i) {
+                     auto& i32 = std::get<int32_t>(vector.elements[i]);
+                     if (i32 < -8 || i32 > 7) [[unlikely]]
+                         TYPE_ERROR(lastArg.span(), "each component of the offset argument must be at least -8 and at most 7. offset component "_s, String::number(i), " is "_s, String::number(i32));
+@@ -2013,6 +2105,7 @@ Result<void> TypeChecker::visit(AST::ElaboratedTypeExpression& type)
+ Result<void> TypeChecker::visit(AST::Continuing& continuing)
+ {
+     ContextScope continuingScope(this);
++    SetForScope inContinuingClause(m_inContinuingClause, true);
+ 
+     CHECK(visitAttributes(continuing.attributes));
+ 
+@@ -2154,6 +2247,11 @@ Result<const Type*> TypeChecker::chooseOverload(ASCIILiteral kind, const SourceS
+         if (m_discardResult == DiscardResult::Yes && overload->mustUse) [[unlikely]]
+             TYPE_ERROR(span, "ignoring return value of builtin '"_s, target, '\'');
+ 
++        // A builtin that returns nothing, such as a barrier, cannot appear where a value is
++        // expected. This is the same rule already applied to user-declared functions above.
++        if (m_discardResult == DiscardResult::No && isPrimitive(selectedOverload->result, Types::Primitive::Void)) [[unlikely]]
++            TYPE_ERROR(span, "builtin '"_s, target, "' does not return a value"_s);
++
+         for (unsigned i = 0; i < callArguments.size(); ++i)
+             callArguments[i].m_inferredType = selectedOverload->parameters[i];
+         inferred(selectedOverload->result);
+@@ -2574,7 +2672,7 @@ Result<void> TypeChecker::introduceValue(const AST::Identifier& name, const Type
+     ASSERT(type);
+     if (shouldDumpConstantValues && value.has_value()) [[unlikely]]
+         dataLogLn("> Assigning value: ", name, " => ", value);
+-    if (!introduceVariable(name, { Binding::Value, type, evaluation, value })) [[unlikely]]
++    if (!introduceVariable(name, { Binding::Value, type, evaluation, value, m_declaringAfterContinue })) [[unlikely]]
+         TYPE_ERROR(name.span(), "redeclaration of '"_s, name, '\'');
+     return { };
+ }
+--- a/Source/WebGPU/WGSL/TypeDeclarations.rb
++++ b/Source/WebGPU/WGSL/TypeDeclarations.rb
+@@ -577,6 +577,7 @@ end
+ 
+ # 17.5.23 & 17.5.24
+ function :extractBits, {
++    validate: true,
+     must_use: true,
+     const: true,
+ 
+@@ -671,6 +672,7 @@ function :frexp, {
+ 
+ # 17.5.33
+ function :insertBits, {
++    validate: true,
+     must_use: true,
+     const: true,
+ 
+@@ -1602,6 +1604,7 @@ function :workgroupBarrier, {
+ 
+ # 17.11.4.
+ function :workgroupUniformLoad, {
++    validate: true,
+     must_use: true,
+     stage: :compute,
+ 
+--- a/Source/WebGPU/WGSL/TypeStore.cpp
++++ b/Source/WebGPU/WGSL/TypeStore.cpp
+@@ -209,9 +209,9 @@ const Type* TypeStore::textureStorageType(TextureStorage::Kind kind, TexelFormat
+     return type;
+ }
+ 
+-const Type* TypeStore::functionType(WTF::Vector<const Type*>&& parameters, const Type* result, bool mustUse)
++const Type* TypeStore::functionType(WTF::Vector<const Type*>&& parameters, const Type* result, bool mustUse, bool isEntryPoint)
+ {
+-    return allocateType<Function>(WTF::move(parameters), result, mustUse);
++    return allocateType<Function>(WTF::move(parameters), result, mustUse, isEntryPoint);
+ }
+ 
+ const Type* TypeStore::referenceType(AddressSpace addressSpace, const Type* element, AccessMode accessMode, bool isVectorComponent)
+--- a/Source/WebGPU/WGSL/TypeStore.h
++++ b/Source/WebGPU/WGSL/TypeStore.h
+@@ -97,7 +97,7 @@ public:
+     const Type* matrixType(uint8_t columns, uint8_t rows, const Type*);
+     const Type* textureType(Types::Texture::Kind, const Type*);
+     const Type* textureStorageType(Types::TextureStorage::Kind, TexelFormat, AccessMode);
+-    const Type* functionType(Vector<const Type*>&&, const Type*, bool mustUse);
++    const Type* functionType(Vector<const Type*>&&, const Type*, bool mustUse, bool isEntryPoint);
+     const Type* referenceType(AddressSpace, const Type*, AccessMode, bool isVectorComponent = false);
+     const Type* pointerType(AddressSpace, const Type*, AccessMode);
+     const Type* NODELETE atomicType(const Type*);
+--- a/Source/WebGPU/WGSL/Types.h
++++ b/Source/WebGPU/WGSL/Types.h
+@@ -72,7 +72,7 @@ namespace Types {
+     f(Void, "void") \
+     f(Bool, "bool") \
+     f(Sampler, "sampler") \
+-    f(SamplerComparison, "sampler_comparion") \
++    f(SamplerComparison, "sampler_comparison") \
+     f(TextureExternal, "texture_external") \
+     f(AccessMode, "access_mode") \
+     f(TexelFormat, "texel_format") \
+@@ -217,6 +217,8 @@ struct Function {
+     WTF::Vector<const Type*> parameters;
+     const Type* result;
+     bool mustUse;
++    // An entry point may not be the target of a function call.
++    bool isEntryPoint;
+ };
+ 
+ struct Reference {
+--- a/Source/WebGPU/WGSL/VisibilityValidator.cpp
++++ b/Source/WebGPU/WGSL/VisibilityValidator.cpp
+@@ -42,13 +42,14 @@ public:
+ 
+     void visit(AST::Function&) override;
+     void visit(AST::CallExpression&) override;
++    void visit(AST::DiscardStatement&) override;
+ 
+ private:
+     template<typename... Arguments>
+     void error(const SourceSpan&, Arguments&&...);
+ 
+     ShaderModule& m_shaderModule;
+-    ShaderStage m_stage;
++    ShaderStage m_stage { ShaderStage::Vertex };
+ };
+ 
+ VisibilityValidator::VisibilityValidator(ShaderModule& shaderModule)
+@@ -84,6 +85,12 @@ void VisibilityValidator::visit(AST::CallExpression& call)
+         error(call.span(), "built-in cannot be used by "_s, toString(m_stage), " pipeline stage"_s);
+ }
+ 
++void VisibilityValidator::visit(AST::DiscardStatement& statement)
++{
++    if (m_stage != ShaderStage::Fragment)
++        error(statement.span(), "discard statement cannot be used by "_s, toString(m_stage), " pipeline stage"_s);
++}
++
+ template<typename... Arguments>
+ void VisibilityValidator::error(const SourceSpan& span, Arguments&&... arguments)
+ {

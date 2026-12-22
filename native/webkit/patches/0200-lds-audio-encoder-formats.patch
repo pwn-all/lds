@@ -1,0 +1,42 @@
+Subject: [PATCH] LDS: Safari audio encoder configuration
+
+LDS-Features: safari_webcodecs
+--- a/Source/WebCore/platform/audio/gstreamer/AudioEncoderGStreamer.cpp
++++ b/Source/WebCore/platform/audio/gstreamer/AudioEncoderGStreamer.cpp
+@@ -25,6 +25,7 @@
+ #include "GStreamerCommon.h"
+ #include "GStreamerElementHarness.h"
+ #include "GStreamerRegistryScanner.h"
++#include "LDSSafari.h"
+ #include "PlatformRawAudioDataGStreamer.h"
+ #include <wtf/NeverDestroyed.h>
+ #include <wtf/TZoneMallocInlines.h>
+@@ -93,6 +94,28 @@ Ref<AudioEncoder::CreatePromise> GStreamerAudioEncoder::create(const String& cod
+         GST_DEBUG_CATEGORY_INIT(webkit_audio_encoder_debug, "webkitaudioencoder", 0, "WebKit WebCodecs Audio Encoder");
+     });
+ 
++    // LDS 0200. Match AudioEncoderCocoa's checkConfiguration at creation,
++    // so configure and isConfigSupported share the same asynchronous failure.
++    if (ldsSafari()) {
++        auto reject = [](ASCIILiteral reason) {
++            return CreatePromise::createAndReject(makeString("AudioEncoder initialization failed with error: "_s, reason));
++        };
++        if (codecName == "flac"_s)
++            return reject("FLAC encoding is not supported"_s);
++        if (codecName == "mp3"_s)
++            return reject("MP3 encoding is not supported"_s);
++        if (codecName == "vorbis"_s)
++            return reject("Vorbis encoding is not supported"_s);
++        if (codecName == "opus"_s) {
++            if (config.numberOfChannels > 2)
++                return reject("Opus with more than two channels is not supported"_s);
++            if (config.opusConfig && config.opusConfig->isOggBitStream)
++                return reject("Opus Ogg format is unsupported"_s);
++        }
++        if (codecName.startsWith("mp4a"_s) && config.isAacADTS.value_or(false))
++            return reject("AAC ADTS format is unsupported"_s);
++    }
++
+     GRefPtr<GstElement> element;
+     if (codecName.startsWith("pcm-"_s)) {
+         auto components = codecName.split('-');

@@ -1,0 +1,93 @@
+Subject: [PATCH] LDS: AAC elementary stream descriptors in WebCodecs
+
+--- a/Source/WebCore/platform/audio/gstreamer/AudioDecoderGStreamer.cpp
++++ b/Source/WebCore/platform/audio/gstreamer/AudioDecoderGStreamer.cpp
+@@ -25,6 +25,7 @@
+ #include "GStreamerCommon.h"
+ #include "GStreamerElementHarness.h"
+ #include "GStreamerRegistryScanner.h"
++#include "LDSSafari.h"
+ #include "PlatformRawAudioDataGStreamer.h"
+ #include <wtf/NeverDestroyed.h>
+ #include <wtf/TZoneMallocInlines.h>
+@@ -151,6 +152,34 @@ void GStreamerAudioDecoder::close()
+     m_internalDecoder->close();
+ }
+ 
++// LDS 0201. Accept both the ES descriptor of an AAC magic cookie and
++// standalone AudioSpecificConfig. Bound each child by its enclosing box.
++static std::span<const uint8_t> ldsAACCodecData(std::span<const uint8_t> data)
++{
++    auto descriptor = [](std::span<const uint8_t> bytes, uint8_t tag) -> std::span<const uint8_t> {
++        if (bytes.empty() || bytes[0] != tag)
++            return { };
++        size_t size = 0;
++        for (size_t i = 1; i <= 4 && i < bytes.size(); ++i) {
++            size = (size << 7) | (bytes[i] & 0x7f);
++            if (!(bytes[i] & 0x80)) {
++                if (size <= bytes.size() - i - 1)
++                    return bytes.subspan(i + 1, size);
++                break;
++            }
++        }
++        return { };
++    };
++    auto es = descriptor(data, 3);
++    if (es.size() < 3 || (es[2] & 0xe0))
++        return data;
++    auto decoder = descriptor(es.subspan(3), 4);
++    if (decoder.size() < 13 || decoder[0] != 0x40)
++        return data;
++    auto asc = descriptor(decoder.subspan(13), 5);
++    return asc.size() >= 2 ? asc : data;
++}
++
+ GStreamerInternalAudioDecoder::GStreamerInternalAudioDecoder(const String& codecName, const AudioDecoder::Config& config, AudioDecoder::OutputCallback&& outputCallback, GRefPtr<GstElement>&& element)
+     : m_outputCallback(WTF::move(outputCallback))
+ {
+@@ -162,7 +191,7 @@ GStreamerInternalAudioDecoder::GStreamerInternalAudioDecoder(const String& codec
+     ASCIILiteral parser;
+     if (codecName.startsWith("mp4a"_s)) {
+         m_inputCaps = adoptGRef(gst_caps_new_simple("audio/mpeg", "mpegversion", G_TYPE_INT, 4, "channels", G_TYPE_INT, config.numberOfChannels, nullptr));
+-        auto codecData = wrapSpanData(config.description);
++        auto codecData = wrapSpanData(ldsSafari() ? ldsAACCodecData(config.description.span()) : config.description.span());
+         if (codecData)
+             gst_caps_set_simple(m_inputCaps.get(), "codec_data", GST_TYPE_BUFFER, codecData.get(), "stream-format", G_TYPE_STRING, "raw", nullptr);
+         else
+--- a/Source/WebCore/platform/audio/gstreamer/AudioEncoderGStreamer.cpp
++++ b/Source/WebCore/platform/audio/gstreamer/AudioEncoderGStreamer.cpp
+@@ -181,6 +181,22 @@ void GStreamerAudioEncoder::close()
+     m_internalEncoder->close();
+ }
+ 
++// LDS 0201. AudioToolbox uses four-octet expandable sizes, a 0x1800
++// decoder buffer and unspecified bit rates. For AAC-LC only the two-byte
++// AudioSpecificConfig is needed (omit libav's optional SBR-absent extension).
++static Vector<uint8_t> ldsAACDescription(std::span<const uint8_t> asc)
++{
++    if (asc.size() < 2 || (asc[0] >> 3) != 2 || !(asc[1] & 0x78) || ((asc[0] & 7) == 7 && (asc[1] & 0x80)))
++        return asc;
++    return {
++        3, 0x80, 0x80, 0x80, 34, 0, 0, 0,
++        4, 0x80, 0x80, 0x80, 20, 0x40, 0x14, 0, 0x18, 0,
++        0, 0, 0, 0, 0, 0, 0, 0,
++        5, 0x80, 0x80, 0x80, 2, asc[0], asc[1],
++        6, 0x80, 0x80, 0x80, 1, 2
++    };
++}
++
+ GStreamerInternalAudioEncoder::GStreamerInternalAudioEncoder(AudioEncoder::DescriptionCallback&& descriptionCallback, AudioEncoder::OutputCallback&& outputCallback, GRefPtr<GstElement>&& encoderElement)
+     : m_descriptionCallback(WTF::move(descriptionCallback))
+     , m_outputCallback(WTF::move(outputCallback))
+@@ -228,7 +244,10 @@ GStreamerInternalAudioEncoder::GStreamerInternalAudioEncoder(AudioEncoder::Descr
+         AudioEncoder::ActiveConfiguration configuration;
+         if (header) {
+             GstMappedBuffer buffer(header, GST_MAP_READ);
+-            configuration.description = buffer.createVector();
++            if (ldsSafari() && gst_structure_has_name(structure, "audio/mpeg"))
++                configuration.description = ldsAACDescription(buffer.span<uint8_t>());
++            else
++                configuration.description = buffer.createVector();
+         }
+         configuration.numberOfChannels = gstStructureGet<int>(structure, "channels"_s);
+         configuration.sampleRate = gstStructureGet<int>(structure, "rate"_s);

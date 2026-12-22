@@ -870,3 +870,13 @@ def test_the_prefix_ships_each_dictionary_it_offers_with_its_terms():
         assert lang in re.search(r"for l in ([a-z -]+); do install .*COPYRIGHT", BUILD)[1].split()
     for name in module.TEX:
         assert f"hyph_{name}.dic: Copyright" in BUILD
+
+
+def test_webcodecs_uses_the_safari_platform_switch():
+    features = {"safari_platform", "safari_webcodecs"}
+    assert "safari_webcodecs" in webkit.MANIFEST_FEATURES
+    for platform in ("mac", "iphone", "ipad"):
+        device = {"safari_platform": platform}
+        assert webkit.device_env(device, features)["LDS_SAFARI_PLATFORM"] == platform
+        assert "LDS_SAFARI_PLATFORM" not in webkit.device_env(device, {"safari_webcodecs"})
+    assert "LDS_SAFARI_PLATFORM" not in webkit.device_env({}, features)

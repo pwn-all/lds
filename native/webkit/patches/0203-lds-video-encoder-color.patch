@@ -1,0 +1,183 @@
+Subject: [PATCH] LDS: Negotiate Safari WebCodecs input color and VP9 frame flags
+
+--- a/Source/WebCore/platform/graphics/gstreamer/VideoEncoderGStreamer.cpp
++++ b/Source/WebCore/platform/graphics/gstreamer/VideoEncoderGStreamer.cpp
+@@ -26,6 +26,8 @@
+ #include "GStreamerElementHarness.h"
+ #include "GStreamerRegistryScanner.h"
+ #include "GUniquePtrGStreamer.h"
++#include "LDSSafari.h"
++#include <wtf/glib/GMallocString.h>
+ #include "VideoEncoderPrivateGStreamer.h"
+ #include "VideoFrameGStreamer.h"
+ #include <wtf/NeverDestroyed.h>
+@@ -63,7 +65,7 @@ public:
+     static Ref<GStreamerInternalVideoEncoder> create(const VideoEncoder::Config& config, VideoEncoder::DescriptionCallback&& descriptionCallback, VideoEncoder::OutputCallback&& outputCallback) { return adoptRef(*new GStreamerInternalVideoEncoder(config, WTF::move(descriptionCallback), WTF::move(outputCallback))); }
+     ~GStreamerInternalVideoEncoder();
+ 
+-    String initialize(const String& codecName);
++    String initialize(const String& codecName, bool safariWebCodecs);
+     bool encode(VideoEncoder::RawFrame&&, bool shouldGenerateKeyFrame);
+     void setRates(uint64_t bitRate, double frameRate);
+     void setBitRateAllocation(RefPtr<WebKitVideoEncoderBitRateAllocation>&&, double frameRate);
+@@ -91,11 +93,17 @@ private:
+     GRefPtr<GstCaps> m_colorConvertOutputCaps;
+     bool m_hasMultipleTemporalLayers { false };
+     String m_orientation;
++    bool m_safariWebCodecs { false };
++    bool m_isH26x { false };
++    std::optional<PlatformVideoColorSpace> m_encoderColor;
++    void setInputColor(const VideoFrameGStreamer&);
+ };
+ 
+ void GStreamerVideoEncoder::create(const String& codecName, const VideoEncoder::Config& config, CreateCallback&& callback, DescriptionCallback&& descriptionCallback, OutputCallback&& outputCallback)
+ {
+-    auto createResult = create(codecName, config, WTF::move(descriptionCallback), WTF::move(outputCallback));
++    // Only the asynchronous WebCodecs entry point selects Safari settings.
++    // The synchronous encoder also serves libwebrtc.
++    auto createResult = create(codecName, config, WTF::move(descriptionCallback), WTF::move(outputCallback), ldsSafari());
+     if (!createResult) {
+         callback(makeUnexpected(WTF::move(createResult.error())));
+         return;
+@@ -107,7 +115,7 @@ void GStreamerVideoEncoder::create(const String& codecName, const VideoEncoder::
+     });
+ }
+ 
+-Expected<Ref<GStreamerVideoEncoder>, String> GStreamerVideoEncoder::create(const String& codecName, const VideoEncoder::Config& config, DescriptionCallback&& descriptionCallback, OutputCallback&& outputCallback)
++Expected<Ref<GStreamerVideoEncoder>, String> GStreamerVideoEncoder::create(const String& codecName, const VideoEncoder::Config& config, DescriptionCallback&& descriptionCallback, OutputCallback&& outputCallback, bool safariWebCodecs)
+ {
+     if (!ensureGStreamerInitialized()) [[unlikely]]
+         return makeUnexpected("GStreamer initialization failed"_s);
+@@ -123,7 +131,7 @@ Expected<Ref<GStreamerVideoEncoder>, String> GStreamerVideoEncoder::create(const
+     auto encoder = adoptRef(*new GStreamerVideoEncoder(config, WTF::move(descriptionCallback), WTF::move(outputCallback)));
+ 
+     Ref internalEncoder = encoder->m_internalEncoder;
+-    auto error = internalEncoder->initialize(codecName);
++    auto error = internalEncoder->initialize(codecName, safariWebCodecs);
+     if (!error.isEmpty()) {
+         GST_WARNING("Error creating encoder: %s", error.ascii().data());
+         return makeUnexpected(makeString("GStreamer encoding initialization failed with error: "_s, error));
+@@ -249,7 +257,7 @@ GStreamerInternalVideoEncoder::GStreamerInternalVideoEncoder(const VideoEncoder:
+ 
+         auto structure = gst_caps_get_structure(caps.get(), 0);
+         GstBuffer* header = nullptr;
+-        if (auto streamHeader = gst_structure_get_value(structure, "streamheader")) {
++        if (auto streamHeader = gst_structure_get_value(structure, "streamheader"); streamHeader && !encoder->m_safariWebCodecs) {
+             RELEASE_ASSERT(GST_VALUE_HOLDS_ARRAY(streamHeader));
+             auto firstValue = gst_value_array_get_value(streamHeader, 0);
+             RELEASE_ASSERT(GST_VALUE_HOLDS_BUFFER(firstValue));
+@@ -303,11 +311,13 @@ GStreamerInternalVideoEncoder::~GStreamerInternalVideoEncoder()
+     g_signal_handlers_disconnect_by_data(pad.get(), this);
+ }
+ 
+-String GStreamerInternalVideoEncoder::initialize(const String& codecName)
++String GStreamerInternalVideoEncoder::initialize(const String& codecName, bool safariWebCodecs)
+ {
++    m_safariWebCodecs = safariWebCodecs;
++    m_isH26x = codecName.startsWith("avc1."_s) || codecName.startsWith("hvc1."_s) || codecName.startsWith("hev1."_s);
+     GST_DEBUG_OBJECT(m_harness->element(), "Initializing encoder for codec %s", codecName.ascii().data());
+     IntSize size { static_cast<int>(m_config.width), static_cast<int>(m_config.height) };
+-    if (!videoEncoderSetCodec(WEBKIT_VIDEO_ENCODER(m_harness->element()), { codecName, m_config.useAnnexB }, size, { }, true))
++    if (!videoEncoderSetCodec(WEBKIT_VIDEO_ENCODER(m_harness->element()), { codecName, m_config.useAnnexB, m_safariWebCodecs }, size, { }, true))
+         return "Unable to set encoder format"_s;
+ 
+     applyRates();
+@@ -316,6 +326,38 @@ String GStreamerInternalVideoEncoder::initialize(const String& codecName)
+     return emptyString();
+ }
+ 
++// LDS 0203. The capsfilter after videoconvert selects the actual YUV
++// matrix and range. Keep YUV input in its source space. Cocoa converts
++// RGB to video-range Rec.709 for the libwebrtc VPx and AV1 encoders.
++void GStreamerInternalVideoEncoder::setInputColor(const VideoFrameGStreamer& frame)
++{
++    auto color = videoColorSpaceFromInfo(frame.info());
++    overrideVideoColorSpaceAsNeeded(color, frame.colorSpace());
++    if (GST_VIDEO_INFO_IS_RGB(&frame.info())) {
++        if (m_isH26x) {
++            color.matrix = PlatformVideoMatrixCoefficients::Bt709;
++            color.fullRange = true;
++        } else
++            color = { PlatformVideoColorPrimaries::Bt709, PlatformVideoTransferCharacteristics::Bt709, PlatformVideoMatrixCoefficients::Bt709, false };
++    }
++    if (!color.isValid() || m_encoderColor == color)
++        return;
++    auto gstColor = colorimetryFromColorSpace(color);
++    auto name = GMallocString::unsafeAdoptFromUTF8(gst_video_colorimetry_to_string(&gstColor));
++    GRefPtr filter = adoptGRef(gst_bin_get_by_name(GST_BIN_CAST(m_harness->element()), "input-capsfilter"));
++    if (!filter || name.isEmpty())
++        return;
++    GRefPtr<GstCaps> caps;
++    g_object_get(filter.get(), "caps", &caps.outPtr(), nullptr);
++    if (gst_caps_is_any(caps.get()))
++        caps = adoptGRef(gst_caps_new_empty_simple("video/x-raw"));
++    else
++        caps = adoptGRef(gst_caps_make_writable(caps.leakRef()));
++    gst_caps_set_simple(caps.get(), "colorimetry", G_TYPE_STRING, name.utf8(), nullptr);
++    g_object_set(filter.get(), "caps", caps.get(), nullptr);
++    m_encoderColor = color;
++}
++
+ bool GStreamerInternalVideoEncoder::encode(VideoEncoder::RawFrame&& rawFrame, bool shouldGenerateKeyFrame)
+ {
+     if (!m_isInitialized) {
+@@ -332,6 +374,8 @@ bool GStreamerInternalVideoEncoder::encode(VideoEncoder::RawFrame&& rawFrame, bo
+     }
+ 
+     auto& gstVideoFrame = downcast<VideoFrameGStreamer>(rawFrame.frame.get());
++    if (m_safariWebCodecs)
++        setInputColor(gstVideoFrame);
+     GRefPtr sample = gstVideoFrame.sample();
+ 
+     auto orientation = makeString(gstVideoFrame.isMirrored() ? "flip-"_s : ""_s, "rotate-"_s, gstVideoFrame.rotation());
+--- a/Source/WebCore/platform/graphics/gstreamer/VideoEncoderGStreamer.h
++++ b/Source/WebCore/platform/graphics/gstreamer/VideoEncoderGStreamer.h
+@@ -35,7 +35,7 @@ class GStreamerVideoEncoder : public VideoEncoder {
+     WTF_MAKE_TZONE_ALLOCATED(GStreamerVideoEncoder);
+ public:
+     static void create(const String& codecName, const Config&, CreateCallback&&, DescriptionCallback&&, OutputCallback&&);
+-    static Expected<Ref<GStreamerVideoEncoder>, String> create(const String& codecName, const Config&, DescriptionCallback&&, OutputCallback&&);
++    static Expected<Ref<GStreamerVideoEncoder>, String> create(const String& codecName, const Config&, DescriptionCallback&&, OutputCallback&&, bool safariWebCodecs = false);
+ 
+     GStreamerVideoEncoder(const Config&, DescriptionCallback&&, OutputCallback&&);
+     ~GStreamerVideoEncoder();
+--- a/Source/WebCore/platform/gstreamer/VideoEncoderPrivateGStreamer.cpp
++++ b/Source/WebCore/platform/gstreamer/VideoEncoderPrivateGStreamer.cpp
+@@ -292,7 +292,7 @@ static void videoEncoderSetBitrate(WebKitVideoEncoder* self, guint bitrate)
+     }
+ }
+ 
+-static bool videoEncoderSetEncoder(WebKitVideoEncoder* self, EncoderId encoderId, GRefPtr<GstCaps>&& inputCaps, GRefPtr<GstCaps>&& encodedCaps, bool useAnnexB)
++static bool videoEncoderSetEncoder(WebKitVideoEncoder* self, EncoderId encoderId, GRefPtr<GstCaps>&& inputCaps, GRefPtr<GstCaps>&& encodedCaps, bool useAnnexB, bool safariWebCodecs)
+ {
+     ASSERT(encoderId != EncoderId::None);
+ 
+@@ -370,6 +370,9 @@ static bool videoEncoderSetEncoder(WebKitVideoEncoder* self, EncoderId encoderId
+     encoderDefinition->setBitrateMode(priv->encoder.get(), priv->bitrateMode);
+     encoderDefinition->setLatencyMode(priv->encoder.get(), priv->latencyMode);
+ 
++    if (safariWebCodecs && encoderId == Vp9)
++        g_object_set(priv->encoder.get(), "error-resilient", 0, "frame-parallel-decoding", FALSE, nullptr);
++
+     if (!gst_element_link(videoConvert.get(), inputCapsFilter)) {
+         GST_WARNING_OBJECT(self, "Failed to link videoconvert and input capsfilter");
+         return false;
+@@ -473,7 +476,7 @@ bool videoEncoderSetCodec(WebKitVideoEncoder* self, const CodecConfig& config, c
+         return false;
+     }
+ 
+-    return videoEncoderSetEncoder(self, encoderId, WTF::move(inputCaps), WTF::move(outputCaps), config.useAnnexB);
++    return videoEncoderSetEncoder(self, encoderId, WTF::move(inputCaps), WTF::move(outputCaps), config.useAnnexB, config.safariWebCodecs);
+ }
+ 
+ void videoEncoderSetBitRateAllocation(WebKitVideoEncoder* self, RefPtr<WebKitVideoEncoderBitRateAllocation>&& allocation)
+--- a/Source/WebCore/platform/gstreamer/VideoEncoderPrivateGStreamer.h
++++ b/Source/WebCore/platform/gstreamer/VideoEncoderPrivateGStreamer.h
+@@ -91,6 +91,7 @@ private:
+ struct CodecConfig {
+     String name;
+     bool useAnnexB;
++    bool safariWebCodecs { false };
+ };
+ 
+ } // namespace WebCore

@@ -142,3 +142,7 @@ SwiftShader executes four lanes per subgroup and allows buffers up to 1 GiB.
 ANGLE decodes PVRTC1 on upload, includes the provoking vertex in Vulkan pipeline state and
 uses the Metal translator for debug shader source. Run `tests/integration/test_webkit_safari_gpu.py`
 on the installed prefix to check worker and page rendering, limits, compute and translation.
+
+Patches 0200–0208 use the same platform switch for WebCodecs audio packets, AVC and HEVC access
+units, color conversion, VP9 frame flags and decoded NV12 frames. The encoder settings apply only
+to WebCodecs. Run `tests/integration/test_webkit_codecs.py` with the `safari_webcodecs` build feature.

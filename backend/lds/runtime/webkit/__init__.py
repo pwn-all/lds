@@ -480,6 +480,7 @@ MANIFEST_FEATURES = frozenset({"apple_icu", "math_library_apple", "form_control_
                                "webgpu_swiftshader",
                                "safari_push", "safari_transport", "safari_image_decoder",
                                "webgpu_gpu_process", "webgl_gpu_process", "capture_groups",
+                               "safari_webcodecs",
                                "noise_audio_realtime", "profile_noise_v3", "profile_noise_v4", "noise_webgl_export",
                                "webgpu_external_video", "camera_controls", "noise_readback_webgl",
                                "noise_parallel_rows", "webrtc_tcp_relay", "webrtc_turn_tls",

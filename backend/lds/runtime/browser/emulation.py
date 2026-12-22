@@ -1198,6 +1198,7 @@ BUILD_ONLY_FEATURES = frozenset(
         "mac_audio_period",  # patch 0143, --lds-api-platform=mac uses CoreAudio's buffer limit
         "mac_hyphenation",  # patch 0144, --lds-api-platform=mac limits Minikin dictionaries
         "apple_shader_round",  # patch 0145, Metal rounding of exact halves with math_precise
+        "form_controls",  # patch 0155, --lds-api-platform=mac|win: form controls without Linux's own style sheet
         "coretext_miss_cache",  # patch 0135: remember absent PostScript names during CoreText fallback
         "coretext_emoji_large",  # patch 0121 with --lds-font-platform=mac: an emoji beyond 256 px as Skia measures it
         "coretext_hidden",  # patch 0122 with --lds-font-platform=mac: CoreText's hidden faces, no page names them

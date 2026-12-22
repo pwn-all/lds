@@ -268,6 +268,39 @@ async def test_a_mac_has_overlay_scrollbars_p3_and_hdr(api, container, page):
         await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})
 
 
+CONTROLS = """(() => {
+  document.body.innerHTML = '<select><option>Option</option></select><input type=range><textarea cols=20 rows=2></textarea>'
+  const [select, range, area] = document.body.children, css = (e) => getComputedStyle(e)
+  document.body.style.font = area.style.font = '16px Arial'
+  const text = document.createElement('span')
+  text.style.font = css(select).font
+  text.textContent = 'Option'
+  document.body.append(text)
+  return { select: css(select).backgroundColor, range: css(range).color,
+    arrow: Math.round(select.getBoundingClientRect().width - text.getBoundingClientRect().width - 7),
+    bar: area.getBoundingClientRect().width - (area.style.overflow = 'hidden', area.getBoundingClientRect().width) }
+})()"""
+
+
+@pytest.mark.skipif("form_controls" not in MANIFEST.get("features", []), reason="needs patch 0155")
+@pytest.mark.parametrize(("os_name", "want"), [
+    ("macos", {"select": "rgb(255, 255, 255)", "range": "rgb(16, 16, 16)", "arrow": 11, "bar": 16}),
+    ("windows", {"select": "rgb(255, 255, 255)", "range": "rgb(16, 16, 16)", "arrow": 15, "bar": 15}),
+    ("android", {"select": "rgb(239, 239, 239)", "range": "rgb(157, 150, 142)", "arrow": 15}),
+])  # fmt: skip
+async def test_form_controls_have_the_platforms_own_styles(api, container, page, os_name, want):
+    """linux.css is in Chrome for Linux, ChromeOS and Android only; a Mac's overlay scrollbars give a select's arrow
+    and a textarea their widths."""
+    env = identity(os_name) | (PHONE if os_name == "android" else {})
+    p, sock = await start(api, container, env)
+    try:
+        assert (await control.call(sock, "navigate", {"url": page}))["ok"]
+        seen = await run(sock, CONTROLS)
+        assert {k: seen[k] for k in want} == want
+    finally:
+        await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})
+
+
 async def test_a_device_lab_session_of_an_android_device_applies_and_checks_its_platform(api, container):
     from lds.diagnostics.browser import CAPTURE_PAGE
     from tests.integration.test_devicelab_sessions import lab_profile, need_patched_build, rows, session

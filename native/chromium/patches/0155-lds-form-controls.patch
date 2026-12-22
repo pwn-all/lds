@@ -1,0 +1,87 @@
+LDS-Features: form_controls
+--- a/third_party/blink/renderer/core/layout/forms/layout_text_control.cc
++++ b/third_party/blink/renderer/core/layout/forms/layout_text_control.cc
+@@ -22,6 +22,7 @@
+ 
+ #include "third_party/blink/renderer/core/layout/forms/layout_text_control.h"
+ 
++#include "third_party/blink/public/common/lds_api_platform.h"
+ #include "third_party/blink/renderer/core/css/style_change_reason.h"
+ #include "third_party/blink/renderer/core/css/style_engine.h"
+ #include "third_party/blink/renderer/core/html/html_element.h"
+@@ -71,6 +72,14 @@
+ 
+ int ScrollbarThickness(const LayoutBox& box) {
+   const Page& page = *box.GetDocument().GetPage();
++  // Local Device Studio (--lds-api-platform=mac, patch 0155): the track of a Mac's overlay scrollbars
++  // (ScrollbarThemeMac's painter values), which a textarea's intrinsic size includes.
++  if (lds::GetApiPlatform() == lds::ApiPlatform::kMac &&
++      page.GetScrollbarTheme().UsesOverlayScrollbars() &&
++      box.Style().UsedScrollbarWidth() != EScrollbarWidth::kNone) {
++    const float track = box.Style().UsedScrollbarWidth() == EScrollbarWidth::kThin ? 14 : 16;
++    return track * page.GetChromeClient().WindowToViewportScalar(box.GetFrame(), 1.0f);
++  }
+   return page.GetScrollbarTheme().ScrollbarThickness(
+       page.GetChromeClient().WindowToViewportScalar(box.GetFrame(), 1.0f),
+       box.Style().UsedScrollbarWidth());
+--- a/third_party/blink/renderer/core/layout/layout_theme_default.cc
++++ b/third_party/blink/renderer/core/layout/layout_theme_default.cc
+@@ -24,6 +24,7 @@
+ 
+ #include "third_party/blink/renderer/core/layout/layout_theme_default.h"
+ 
++#include "third_party/blink/public/common/lds_api_platform.h"
+ #include "third_party/blink/public/common/renderer_preferences/renderer_preferences.h"
+ #include "third_party/blink/public/platform/web_theme_engine.h"
+ #include "third_party/blink/public/resources/grit/blink_resources.h"
+@@ -31,6 +32,7 @@
+ #include "third_party/blink/renderer/core/frame/local_frame.h"
+ #include "third_party/blink/renderer/core/page/chrome_client.h"
+ #include "third_party/blink/renderer/core/page/page.h"
++#include "third_party/blink/renderer/core/scroll/scrollbar_theme.h"
+ #include "third_party/blink/renderer/core/style/computed_style.h"
+ #include "third_party/blink/renderer/platform/data_resource_helper.h"
+ #include "third_party/blink/renderer/platform/graphics/color.h"
+@@ -88,7 +90,19 @@
+   return MenuListInternalPadding(style, 1);
+ }
+ 
++namespace {
++struct OverlayScrollbars : ScrollbarTheme {  // Local Device Studio (patch 0155): a protected setting, read only
++  using ScrollbarTheme::OverlayScrollbarsEnabled;
++};
++}  // namespace
++
+ int LayoutThemeDefault::MenuListArrowWidthInDIP() const {
++  // Local Device Studio (--lds-api-platform=mac, patch 0155): with overlay scrollbars a Mac's native theme has an
++  // 11 px scrollbar button (NativeThemeAura's thumb and its stroke), whose width a select's arrow takes.
++  if (lds::GetApiPlatform() == lds::ApiPlatform::kMac &&
++      OverlayScrollbars::OverlayScrollbarsEnabled()) {
++    return 11;
++  }
+   int width = WebThemeEngineHelper::GetNativeThemeEngine()
+                   ->GetSize(WebThemeEngine::kPartScrollbarUpArrow)
+                   .width();
+--- a/third_party/blink/renderer/core/layout/layout_theme_linux.cc
++++ b/third_party/blink/renderer/core/layout/layout_theme_linux.cc
+@@ -5,6 +5,7 @@
+ #include "third_party/blink/renderer/core/layout/layout_theme_linux.h"
+ 
+ #include "base/no_destructor.h"
++#include "third_party/blink/public/common/lds_api_platform.h"
+ #include "third_party/blink/public/resources/grit/blink_resources.h"
+ #include "third_party/blink/renderer/core/html/forms/html_select_element.h"
+ #include "third_party/blink/renderer/platform/data_resource_helper.h"
+@@ -22,6 +23,12 @@
+ }
+ 
+ String LayoutThemeLinux::ExtraDefaultStyleSheet() {
++  // Local Device Studio (--lds-api-platform, patch 0155): linux.css is in Chrome for Linux, ChromeOS and Android
++  // (LayoutThemeMobile); on a Mac and Windows a select's background and a slider's color are html.css's.
++  const lds::ApiPlatform platform = lds::GetApiPlatform();
++  if (platform == lds::ApiPlatform::kMac || platform == lds::ApiPlatform::kWin) {
++    return LayoutThemeDefault::ExtraDefaultStyleSheet();
++  }
+   String stylesheet = StrCat(
+       {LayoutThemeDefault::ExtraDefaultStyleSheet(),
+        UncompressResourceAsASCIIString(IDR_UASTYLE_THEME_CHROMIUM_LINUX_CSS)});

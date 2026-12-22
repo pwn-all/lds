@@ -1269,7 +1269,7 @@ PLATFORM_ENV = ({n for ms in webkit.FEATURE_MARKERS.values() for n in ms} - set(
     "WEBKIT_GST_ENABLE_HLS_SUPPORT"}
 
 
-def test_an_iphone_capture_gives_the_webkit_session_its_screen_window_and_event_surface():
+def test_an_iphone_capture_gives_the_webkit_session_its_screen_window_and_event_surface(monkeypatch):
     """The window, viewport, screen and Safari event surface from the snapshot; what collector 1.0.0 did not
     capture is iOS Safari's (accuracy class) and the plan says so."""
     docs = docs_of(iphone_doc())
@@ -1289,7 +1289,11 @@ def test_an_iphone_capture_gives_the_webkit_session_its_screen_window_and_event_
     assert device["gpu_identity"] == gpu
     rest = {k: v for k, v in device.items() if k not in screen and k not in ("media_grid", "gpu_identity")}
     assert rest == {**IPHONE_SAFARI, **SAFARI_17}
-    assert {k: v for k, v in webkit.device_env(device).items() if k not in PLATFORM_ENV} == {
+    monkeypatch.setattr(webkit, "plays_usac", lambda: False)  # xHE-AAC where the host's FFmpeg decodes it
+    without = webkit.device_env(device)
+    monkeypatch.setattr(webkit, "plays_usac", lambda: True)
+    assert webkit.device_env(device) == {**without, "WEBKIT_GST_CAN_PLAY_USAC": "true"}
+    assert {k: v for k, v in without.items() if k not in PLATFORM_ENV} == {
         "LDS_SCREEN_AVAIL": "0,0,390,844", "LDS_COLOR_GAMUT": "p3", "LDS_DYNAMIC_RANGE": "high",
         "LDS_SCREEN_ORIENTATION": "portrait-primary,0", "LDS_GESTURE_EVENTS": "ios", "LDS_DEVICE_ORIENTATION": "ios",
         "LDS_MOBILE_VIEWPORT": "1", "LDS_TOUCH_EVENTS": "touch",  # mac 0022's (GTK: present, as stock)
@@ -1409,6 +1413,24 @@ def iphone_plan(features=EVERYTHING, doc=None):
     return {x.parameter: x for x in resolve(prof, {"s1": doc or iphone_doc()}, apple_host(features)).rows}
 
 
+def test_the_devices_appearance_and_motion_reach_a_webkit_session():
+    """The runner's GTK settings show them; the capture's, never this host's, and a device's default without one."""
+    doc = iphone_doc().model_dump(mode="json")
+    keep = [o for o in doc["observations"] if o["name"] not in ("color_scheme", "reduced_motion")]
+    seen = [{"category": "browser", "name": n, "value": x, "status": "available", "method": "api"}
+            for n, x in (("color_scheme", "dark"), ("reduced_motion", True))]  # fmt: skip
+    dark, bare = (DeviceSnapshotDoc.model_validate({**doc, "observations": o}) for o in (keep + seen, keep))
+    rows = iphone_plan(doc=dark)
+    for name, want in (("color_scheme", "dark"), ("reduced_motion", True)):
+        row = rows[f"browser.{name}"]
+        assert (row.plan, row.requested, row.mechanism) == ("APPLY", want, "NATIVE")
+    prof = LabProfileCreate(name="p", source_snapshot_id="s1")
+    env = env_of(resolve(prof, {"s1": dark}, apple_host()))
+    assert (env["color_scheme"], env["reduced_motion"]) == ("dark", "reduce")
+    env = env_of(resolve(prof, {"s1": bare}, apple_host()))
+    assert env["reduced_motion"] == "no-preference" and "color_scheme" not in env
+
+
 def test_safari_api_set_and_engine_output_reach_the_engine_only_with_the_prefixs_features():
     """Each parameter of patches 0025-0031 goes to the engine only when the prefix's manifest lists its
     feature; Gamepad, speech synthesis and iOS's CSS only when the prefix has the build feature; Notification,
@@ -1435,7 +1457,8 @@ def test_safari_api_set_and_engine_output_reach_the_engine_only_with_the_prefixs
               "LDS_SAFARI_KEYS", "LDS_SAFARI_PLATFORM", "JSC_ldsSafari",
               # Safari 26.2's cookies and video planes, the profile's address on its network (test_webkit_partitions,
               # test_rtc_identity)
-              "LDS_PARTITIONED_COOKIES", "LDS_EXTERNAL_TEXTURE", "LDS_RTC_LAN_ADDRESS"}  # fmt: skip
+              "LDS_PARTITIONED_COOKIES", "LDS_EXTERNAL_TEXTURE", "LDS_RTC_LAN_ADDRESS",
+              "LDS_LARGE_VIEWPORT"}  # fmt: skip
     assert set(patched) | others == set(webkit.PATCH_FEATURES.values())
     built, prefs = webkit.device_switches(device, EVERYTHING)
     assert {"gamepad", "speech_synthesis", *webkit.IOS_CSS} <= built and prefs[webkit.NOTIFICATIONS] is False
@@ -1596,11 +1619,14 @@ def test_an_apple_devices_engine_output_is_arms_nan_correctly_rounded_math_and_v
     assert "negates is stored positive (ARM keeps its sign)" in patched["cpu.nan_sign"][2]  # 0027's purifyNaN
     assert patched["cpu.math"][:2] == (PATCHED, "plausible")  # the fixture's expm1 is neither glibc's nor CORE-MATH's
     assert patched["audio.offline_render_hash"][:2] == (PATCHED, "plausible")
-    cr = with_values(iphone_doc(), **{"cpu.math": {**safari_doc().value("cpu", "math"), **engines.MATH_CR_ALL}})
+    math = safari_doc().value("cpu", "math")
+    newer_build = EVERYTHING | {"math_library_apple"}
+    apple = with_values(iphone_doc(), **{"cpu.math": {**math, **engines.MATH_APPLE_ALL}})
+    assert engines.engine_output_patches(docs_of(apple), newer_build)["cpu.math"][1] == "class"
+    # correctly rounded tan and atan, which no Apple device has: planned "class", the session's row was a MISMATCH
+    cr = with_values(iphone_doc(), **{"cpu.math": {**math, **engines.MATH_CR_ALL}})
+    assert engines.engine_output_patches(docs_of(cr), newer_build)["cpu.math"][1] == "plausible"
     assert engines.engine_output_patches(docs_of(cr), EVERYTHING)["cpu.math"][1] == "class"
-    # an iPhone 18 Pro Max's atan one ulp off CORE-MATH's was planned "class" and its session's row a MISMATCH
-    apple = with_values(iphone_doc(), **{"cpu.math": {**engines.MATH_CR_ALL, "atan": 0.46364760900080615}})
-    assert engines.engine_output_patches(docs_of(apple), EVERYTHING)["cpu.math"][1] == "plausible"
     assert engines.engine_output_patches(docs_of(iphone_doc()), frozenset()) == {}  # a prefix without them
     glibc = with_values(iphone_doc(), **{"cpu.math": engines.MATH_GLIBC, "cpu.nan_sign": 255})  # an x86 device
     device = engines.webkit_device(docs_of(glibc))
@@ -1959,6 +1985,20 @@ def test_webkit_reports_its_webgpu_readback_on_a_real_engine():
     else:
         assert readback["observed"] in engines.WEBGPU_FAILURES
         assert readback["result"] == "UNSUPPORTED" and readback["reason"]
+
+
+def test_a_phone_browsers_bars_are_part_of_the_large_viewport():
+    """100lvh is 100svh and the bars: 40 px in Safari on an iPhone, at the layout's width (innerWidth is less where the
+    page is zoomed in, as after a tap on a field); none on a Mac or without the capture's viewport units."""
+    zoomed = {"display.inner_width": 366, "display.inner_height": 656}
+    phone = with_values(iphone_doc(**zoomed), **{"display.viewport_units": {"svh": 699, "lvh": 739, "dvh": 699}})
+    device = engines.webkit_device(docs_of(phone))
+    assert device["large_viewport"] == [390, 40]
+    assert webkit.device_env(device, {"large_viewport"})["LDS_LARGE_VIEWPORT"] == "390x40"
+    assert "LDS_LARGE_VIEWPORT" not in webkit.device_env(device)
+    mac = with_values(safari_doc(), **{"display.viewport_units": {"svh": 871, "lvh": 871, "dvh": 871}})
+    for doc in (mac, iphone_doc()):
+        assert "large_viewport" not in engines.webkit_device(docs_of(doc))
 
 
 def test_an_apple_devices_js_stack_follows_its_recursion_depth():

@@ -1,5 +1,5 @@
 // The engine's exact release: its interfaces, built-ins, language data, own texts and cryptography.
-import { errText, fnv, guard, packed, sleep, tryv } from './util.js'
+import { errText, fnv, guard, limit, packed, sleep, tryv } from './util.js'
 
 /** Every global interface's own static and prototype members with their kind, gzip + base64 when available. */
 export async function interfaces() {
@@ -33,6 +33,76 @@ export async function interfaces() {
     return { ...summary, ...(await packed(text)) }
   } catch (e) {
     return { error: String(e).slice(0, 200) }
+  }
+}
+
+/** The own names of a scope, its interfaces with their members where they differ from the window's by their nature
+ *  (each realm has its own set), as text; run inside that scope. */
+function scopeNames() {
+  const SKIP = new Set(['length', 'name', 'prototype', 'arguments', 'caller', 'constructor'])
+  const members = (o) =>
+    Reflect.ownKeys(o)
+      .filter((k) => !SKIP.has(k))
+      .map((k) => (typeof k === 'symbol' ? '@@' + (k.description || '').replace('Symbol.', '') : k))
+      .sort()
+      .join(' ')
+  const out = { chain: [], interfaces: {} }
+  for (let o = globalThis; o && o !== Object.prototype; o = Object.getPrototypeOf(o))
+    out.chain.push([Object.prototype.toString.call(o), Object.getOwnPropertyNames(o).sort().join(' ')])
+  for (const k of Object.getOwnPropertyNames(globalThis).sort()) {
+    const d = Object.getOwnPropertyDescriptor(globalThis, k)
+    if (d && 'value' in d && !d.enumerable && typeof d.value === 'function' && d.value.prototype)
+      out.interfaces[k] = [members(d.value), members(d.value.prototype)]
+  }
+  return JSON.stringify(out)
+}
+
+/** What each other scope has: a worker, a shared worker and an audio worklet. */
+export async function scopeInterfaces() {
+  const urls = []
+  const script = (body) => {
+    urls.push(URL.createObjectURL(new Blob([`const scopeNames = ${scopeNames}\n${body}`], { type: 'text/javascript' })))
+    return urls.at(-1)
+  }
+  const answer = (port, failed) =>
+    limit(
+      new Promise((ok, no) => {
+        port.onmessage = (e) => ok(e.data)
+        failed((e) => no(new Error((e && e.message) || 'failed')))
+      }),
+      4000,
+    ).then(async (text) => ({ names: text.split(' ').length, ...(await packed(text)) }))
+  const each = {
+    worker: async () => {
+      const w = new Worker(script('postMessage(scopeNames())'))
+      return answer(w, (no) => (w.onerror = no)).finally(() => w.terminate())
+    },
+    shared: async () => {
+      if (typeof SharedWorker !== 'function') return null
+      const w = new SharedWorker(script('onconnect = (e) => e.ports[0].postMessage(scopeNames())'))
+      return answer(w.port, (no) => (w.onerror = no))
+    },
+    worklet: async () => {
+      const Offline = window.OfflineAudioContext
+      if (typeof AudioWorkletNode !== 'function' || !Offline) return null
+      const c = new Offline(1, 128, 44100)
+      await c.audioWorklet.addModule(
+        script(`registerProcessor('names', class extends AudioWorkletProcessor {
+          constructor() { super(); this.port.postMessage(scopeNames()) }
+          process() { return false } })`),
+      )
+      const node = new AudioWorkletNode(c, 'names')
+      node.connect(c.destination)
+      const names = answer(node.port, (no) => (node.onprocessorerror = no))
+      c.startRendering().catch(() => {})
+      return names
+    },
+  }
+  try {
+    const entries = Object.entries(each).map(async ([k, f]) => [k, await limit(f(), 6000).catch((e) => ({ error: errText(e) }))])
+    return Object.fromEntries(await Promise.all(entries))
+  } finally {
+    urls.forEach((u) => URL.revokeObjectURL(u))
   }
 }
 

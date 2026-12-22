@@ -334,6 +334,8 @@ PROBE = (
     'platform.vendor':n.vendor, 'browser.product_sub':n.productSub, 'cpu.logical_processors':n.hardwareConcurrency,
     'browser.timezone':intl.timeZone, 'browser.locale':intl.locale, 'browser.touch':'ontouchstart' in window,
     'browser.max_touch_points':n.maxTouchPoints,
+    'browser.color_scheme':mq('(prefers-color-scheme: dark)') ? 'dark' : 'light',
+    'browser.reduced_motion':mq('(prefers-reduced-motion: reduce)'),
     'browser.pointer':['fine', 'coarse', 'none'].find((p) => mq('(pointer: ' + p + ')')) ?? null,
     'browser.hover':mq('(hover: hover)'),
     'audio.sample_rate':audio.rate ?? null, 'audio.max_channel_count':audio.channels ?? null,
@@ -570,6 +572,8 @@ OBSERVED: dict[str, tuple[Adapter, str]] = {
     "browser.languages": ("browser", "languages"),
     "browser.touch": ("browser", "touch"),
     "browser.max_touch_points": ("browser", "max_touch_points"),
+    "browser.color_scheme": ("browser", "color_scheme"),
+    "browser.reduced_motion": ("browser", "reduced_motion"),
     "browser.pointer": ("browser", ""),  # never planned: from the snapshot through patch 0007 (webkit_surface)
     "browser.hover": ("browser", ""),
     "audio.sample_rate": ("audio", "audio_output"),
@@ -647,6 +651,7 @@ MECHANISM = {
     "webgpu_caps": PATCHED,  # LDS_WEBGPU_FEATURES, LDS_WEBGPU_LIMITS (0068): removed and lowered, enforced
     "base_latency": PATCHED,  # LDS_AUDIO_SAMPLE_RATE (0025): 128 frames at the device's rate
     "languages": LANGUAGES,  # webkit_web_context_set_preferred_languages: navigator.language(s), Intl
+    **(dict.fromkeys(("color_scheme", "reduced_motion"), "NATIVE") if sys.platform == "linux" else {}),  # GTK settings
     "permission_states": PERMISSIONS,  # the runner's query-permission-state and permission-request answers
     **dict.fromkeys(OPTIONAL_KEYS, PATCHED),  # 0033-0039
 }
@@ -762,6 +767,8 @@ NOTE = {
     "max_touch_points": "LDS_MAX_TOUCH_POINTS of the LDS-patched WebKitGTK (native/webkit 0007)",
     "pointer": "LDS_POINTER of the LDS-patched WebKitGTK (native/webkit 0007): pointer and any-pointer media queries",
     "hover": "LDS_HOVER of the LDS-patched WebKitGTK (native/webkit 0007): hover and any-hover media queries",
+    "color_scheme": "the session's GTK settings (dark or light theme): prefers-color-scheme, light-dark()",
+    "reduced_motion": "the session's GTK settings (animations on or off): prefers-reduced-motion",
     "locale": "Intl's default locale is the first preferred language (stock WebKitGTK API); LC_ALL only for a locale "
     "installed on this host (locale -a), for glibc",
     "languages": "the preferred languages of the session's web context (stock WebKitGTK): navigator.language, Intl's "
@@ -776,8 +783,8 @@ NOTE = {
     "ManagedMediaSource.isTypeSupported, MediaCapabilities and WebCodecs answer the device's types; a type this host's "
     "GStreamer cannot play (the prefix bundles gst-libav, its parsers and libaom's AV1) stays unsupported",
     "eme": "LDS_EME of the LDS WebKitGTK (native/webkit 0034): requestMediaKeySystemAccess answers Safari's FairPlay "
-    "Streaming (com.apple.fps) as WebKit's CDMPrivateFairPlayStreaming does; sessions fail (no FairPlay decryption "
-    "here)",
+    "Streaming (com.apple.fps) as WebKit's CDMPrivateFairPlayStreaming does, and WebKit's own Clear Key; FairPlay "
+    "sessions fail (no FairPlay decryption here)",
     "storage_quota": "LDS_STORAGE_QUOTA_BYTES of the LDS WebKitGTK (native/webkit 0035): the quota "
     "navigator.storage.estimate() reports, the captured MiB",
     "accept_language": "LDS_ACCEPT_LANGUAGE of the LDS WebKitGTK (native/webkit 0035): Safari's Accept-Language for "
@@ -934,6 +941,7 @@ NOT_APPLIED = {
     "touch": f"{webkit.NO_TOUCH}: the page has no touch",
     "max_touch_points": f"{webkit.NO_TOUCH}: navigator.maxTouchPoints is 0",
     "device_memory": "WebKit has no navigator.deviceMemory",
+    **dict.fromkeys(("color_scheme", "reduced_motion"), "this host's WebKit takes the appearance of its system"),
     "device_scale_factor": "GDK_SCALE takes integer scales >= 1 only",
     "color_depth": "the virtual display is 24-bit",
     "vendor": "WebKit always reports 'Apple Computer, Inc.'",
@@ -1141,7 +1149,7 @@ SAFARI_RECORDER = (
     "video/webm:opus audio/webm:opus"
 )
 KEY_SYSTEMS = ("com.apple.fps", "org.w3.clearkey", "com.widevine.alpha", "com.microsoft.playready")
-SAFARI_EME = {"com.apple.fps": True, "org.w3.clearkey": False, "com.widevine.alpha": False,
+SAFARI_EME = {"com.apple.fps": True, "org.w3.clearkey": True, "com.widevine.alpha": False,
               "com.microsoft.playready": False}  # fmt: skip
 # Cameras and microphones Safari has on the platform (labels shown only once capture is granted).
 CAPTURE_DEVICES = {
@@ -1195,11 +1203,11 @@ def apple_keywords(ios: bool) -> dict[str, bool]:
 
 # Computed colors of a light page (patch 0036's tables: UIKit / AppKit defaults; the rest WebCore's RenderTheme).
 APPLE_COLORS = {
-    "ios": {"Canvas": "rgb(255, 255, 255)", "CanvasText": "rgb(0, 0, 0)", "-apple-system-blue": "rgb(0, 122, 255)",
+    "ios": {"Canvas": "rgb(255, 255, 255)", "CanvasText": "rgb(0, 0, 0)", "-apple-system-blue": "rgb(0, 136, 255)",
             "-apple-system-secondary-label": "rgba(60, 60, 67, 0.6)",
             "-apple-system-grouped-background": "rgb(242, 242, 247)", "Highlight": "rgb(181, 213, 255)"},
-    "mac": {"Canvas": "rgb(255, 255, 255)", "CanvasText": "rgb(0, 0, 0)", "-apple-system-blue": "rgb(0, 122, 255)",
-            "-apple-system-secondary-label": "rgba(0, 0, 0, 0.5)", "-apple-system-grouped-background":
+    "mac": {"Canvas": "rgb(255, 255, 255)", "CanvasText": "rgb(0, 0, 0)", "-apple-system-blue": "rgb(0, 136, 255)",
+            "-apple-system-secondary-label": "rgba(0, 0, 0, 0.498)", "-apple-system-grouped-background":
             "rgb(255, 255, 255)", "Highlight": "rgba(128, 188, 254, 0.6)"},
 }  # fmt: skip
 # Computed font-size of the system font keywords (patch 0036's table: SystemFontDatabaseCoreText's sources at the
@@ -1286,7 +1294,8 @@ def media_types(video: dict[str, Any], audio: dict[str, Any], plat: str = "ios",
 
 def recorder_types(answered: dict[str, dict[str, Any]] | None) -> str:
     """LDS_MEDIA_ENCODE_TYPES: the types the device's MediaRecorder.isTypeSupported answered true for among
-    the capture's (Safari 27.2, iPhone and Mac: AV1 in MP4, not HEVC), else Safari's recorder (SAFARI_RECORDER)."""
+    the capture's, else Safari's recorder (SAFARI_RECORDER). Safari's recorder takes the start of a name (0061: any
+    "hvc1.", not "hvc1", which is what the capture asks) and leaves AV1 in MP4 to this list."""
     recorded = [t for t, a in (answered or {}).items() if a.get("mediaRecorderSupport") is True]
     if not recorded:
         return SAFARI_RECORDER
@@ -1392,8 +1401,10 @@ SAFE_AREA_AUTO_OLD = (
 )
 
 
-def webrtc_lists(seen: Any) -> dict[str, list[str]]:
-    """Keys for Safari's codec table. Capture order is lexical, payload order comes from the engine."""
+def webrtc_lists(seen: Any, offer: Any = None) -> dict[str, list[str]]:
+    """Keys for Safari's codec table. Capture order is lexical, payload order comes from the engine. AV1 is listed once
+    WebKit's GPU process has told of its hardware decoder, which a page's first question comes before (one iPhone's two
+    captures differ): the page's later `offer` (rtc_offer) that names it is the device's answer."""
     out: dict[str, list[str]] = {}
     for side in ("sender", "receiver"):
         for kind in ("audio", "video"):
@@ -1433,6 +1444,11 @@ def webrtc_lists(seen: Any) -> dict[str, list[str]]:
                 and all(isinstance(uri, str) and re.fullmatch(r"[a-zA-Z0-9._~:/#-]{1,256}", uri) for uri in extensions)
             ):
                 out[key + ".ext"] = sorted(set(extensions))
+    lines = offer.get("sdp") if isinstance(offer, dict) else None
+    if isinstance(lines, list) and any(re.fullmatch(r"a=rtpmap:\d+ AV1/90000", str(line)) for line in lines):
+        for key in ("sender.video", "receiver.video"):
+            if out.get(key):
+                out[key] = sorted({*out[key], "av1/90000"})
     return out
 
 
@@ -1573,12 +1589,18 @@ def device_plan(
             "bit_exact" if known else "class", why)  # fmt: skip
     # Safari's platform surfaces: the capture where it has them, else the platform's
     plat, safari = ("ios", "iOS Safari's") if ios else ("mac", "macOS Safari's")
-    if rtc := webrtc_lists(v("capabilities", "webrtc_codecs")):
+    if rtc := webrtc_lists(v("capabilities", "webrtc_codecs"), v("capabilities", "rtc_offer")):
         add("capabilities.webrtc_codecs", rtc, rtc, "bit_exact", captured)
     for name in ("video_codecs", "audio_codecs"):
         if isinstance(got := v("capabilities", name), dict) and got:
             add(f"capabilities.{name}", got, got, "bit_exact", f"{captured} (MediaSource.isTypeSupported)")
-    add("capabilities.eme", None, SAFARI_EME, "class", f"not captured: {safari} key systems (FairPlay Streaming only)")
+    add(
+        "capabilities.eme",
+        None,
+        SAFARI_EME,
+        "class",
+        f"not captured: {safari} key systems (FairPlay Streaming, Clear Key)",
+    )
     if (quota := _int(v("browser", "storage_quota_mb"))) and quota > 0:
         add("browser.storage_quota_mb", quota, quota, "bit_exact", f"{captured} (MiB)")
     languages = v("browser", "languages")
@@ -1985,8 +2007,7 @@ def webkit_device(docs: dict[str, DeviceSnapshotDoc], env: dict[str, Any] | None
 MATH_GLIBC = {"cbrt": 4.641588833612778, "expm1": 1.718281828459045}
 MATH_CR = {"cbrt": 4.641588833612779, "expm1": 1.7182818284590453}
 # CORE-MATH's results on every cpu.math input of the capture page but Math.hypot (the C library's), as an LDS WebKitGTK
-# 2.54.3 session showed them: the class only where the device's captured Math is all of them; Apple's libm is not
-# correctly rounded everywhere (an iPhone 18 Pro Max: atan and tan one ulp off), so its session's Math is plausible
+# 2.54.3 session showed them: the class only where the device's captured Math is all of them
 MATH_CR_ALL = {
     "acos": 1.4473588658278522, "acosh": 709.889355822726, "asin": 0.12343746096704435, "asinh": 0.881373587019543,
     "atan": 0.4636476090008061, "atan2": 2.1112158270654806, "atanh": 0.5493061443340549, **MATH_CR,
@@ -1994,6 +2015,9 @@ MATH_CR_ALL = {
     "log10": 0.8450980400142568, "log1p": 2.3978952727983707, "log2": 2.807354922057604, "pow": 1.9275814160560206e-50,
     "sin": 0.8178819121159085, "sinh": 1.1752011936438014, "tan": -1.4214488238747245, "tanh": 0.7615941559557649,
 }  # fmt: skip
+# Apple's libm is not correctly rounded everywhere: its two other values, the same on every iPhone and Mac (Safari 27.2
+# and 27.3, Chrome on iOS), which lds-math/libapple.so computes its way (native/webkit/math/apple.c)
+MATH_APPLE_ALL = {**MATH_CR_ALL, "atan": 0.46364760900080615, "tan": -1.4214488238747243}
 ARM_NAN = 127  # cpu.nan_sign of ARM's default NaN (x86: 255)
 
 
@@ -2127,6 +2151,13 @@ def engine_output(docs: dict[str, DeviceSnapshotDoc]) -> dict[str, Any]:
         out["nan"] = "arm"
     if lib := _math_library(v("cpu", "math"), out.get("nan") == "arm"):
         out["math_library"] = lib
+    if isinstance(units := v("display", "viewport_units"), dict):  # 0242: a phone browser's bars, shown
+        small, large = units.get("svh") or 0, units.get("lvh") or 0
+        width, height = _int(v("display", "inner_width")), _int(v("display", "inner_height"))
+        if (
+            width and height and large > small > 0
+        ):  # the bars' CSS px at the layout width (innerWidth is less, zoomed in)
+            out["large_viewport"] = [round(width * small / height), large - small]
     depth = (v("cpu", "js_engine") or {}).get("recursion_depth") if isinstance(v("cpu", "js_engine"), dict) else None
     if isinstance(depth, int) and depth > 0:  # an iPhone's JS stack is a fifth of a Mac's (9271 frames, not 53232)
         out["js_stack_bytes"] = (depth + JSC_RESERVED_FRAMES) * JSC_FRAME_BYTES
@@ -2151,9 +2182,9 @@ MATH_NOTE = (
     "functions ({}); Math.hypot stays the C library's"
 )
 APPLE_MATH_NOTE = (
-    "JSC_ldsMathLibrary=apple of the LDS WebKitGTK (native/webkit 0028, 0180): Math.hypot, acosh, asinh and atanh as "
-    "Apple silicon computes them, the others from CORE-MATH's correctly rounded functions ({}); sin, cos, tan, asin, "
-    "acos, atan, atan2 and cbrt differ from Apple's in the last bit on some inputs"
+    "JSC_ldsMathLibrary=apple of the LDS WebKitGTK (native/webkit 0028, 0180): Math.hypot, tan, acos, atan, acosh, "
+    "asinh and atanh as Apple silicon computes them, the others from CORE-MATH's correctly rounded functions ({}); "
+    "sin, cos, asin, atan2 and cbrt differ from Apple's in the last bit on a few inputs"
 )
 CORETEXT_NOTE = (
     "LDS_CORETEXT of the LDS WebKitGTK (native/webkit 0084, 0183): CoreText's text rules over the profile's font set "
@@ -2202,11 +2233,12 @@ def engine_output_patches(
     if device.get("math_library") and "math_library" in features:
         doc = _source(docs)
         math = doc.value("cpu", "math") if doc else None
-        exact = isinstance(math, dict) and all(math.get(k) == v for k, v in MATH_CR_ALL.items())
+        apple = device["math_library"] == webkit.APPLE_MATH and "math_library_apple" in features
+        known = MATH_APPLE_ALL if apple else MATH_CR_ALL
+        exact = isinstance(math, dict) and all(math.get(k) == v for k, v in known.items())
         how = ("the device's captured values on the capture's inputs" if exact
                else "other values than the device's captured ones on some inputs" if isinstance(math, dict)
                else "the device's values were not captured: collector 1.1.0")  # fmt: skip
-        apple = device["math_library"] == webkit.APPLE_MATH and "math_library_apple" in features
         note = (APPLE_MATH_NOTE if apple else MATH_NOTE).format(how)
         out["cpu.math"] = (PATCHED, "class" if exact else "plausible", note)
     if device.get("audio_dsp") == "apple" and "audio_dsp_apple" in features:

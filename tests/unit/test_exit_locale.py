@@ -213,6 +213,12 @@ def test_the_device_lab_plan_lists_the_class_voices_of_the_sessions_language():
     assert cut.plan == "APPLY" and cut.source is None and cut.requested == mac.requested, cut
     assert "only Google's 19 network voices" in cut.reason and "before 1.13.1" in cut.reason
     assert r.env.speech_voices is None
+    # the same of a Windows by an old page; a current one waits for the system's, so this Windows has none
+    old = lab_doc(["ru-RU", "ru"], voices=truncated)
+    _r, cut = voices_row({**old, "collector_version": "1.13.0"})
+    assert cut.source is None and cut.requested[0]["name"] == "Microsoft Irina - Russian (Russia)"
+    server, bare = voices_row({**old, "collector_version": "1.13.1"})
+    assert [v.name for v in server.env.speech_voices] == [v["name"] for v in google] and bare.source is not None
     _r, en = voices_row(lab_doc(["en-US", "en"], mac=True))
     assert en.plan == "APPLY" and en.requested[0]["name"] == "Samantha" and en.requested[-19:] == google
     env = r.env.model_dump(mode="json")

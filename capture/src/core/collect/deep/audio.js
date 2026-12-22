@@ -164,3 +164,54 @@ export async function renderSamples() {
     return { error: String(e).slice(0, 200) }
   }
 }
+
+/** What the engine's Fourier transform gives, value by value: at 8 Hz of 32768 an oscillator reads its table of 4096
+ *  entries one by one. And an analyser's spectrum of a known signal. */
+export async function waveTables() {
+  if (typeof OfflineAudioContext === 'undefined') return null
+  const N = 4096,
+    RATE = 32768
+  const coefficients = (seed) => {
+    const f = new Float32Array(N / 2)
+    for (let i = 1, x = seed; i < f.length; i++) {
+      x = (Math.imul(x, 1103515245) + 12345) & 0x7fffffff
+      f[i] = Math.fround((x / 0x40000000 - 1) / 16)
+    }
+    return f
+  }
+  const table = async (set) => {
+    const c = new OfflineAudioContext(1, N, RATE),
+      o = c.createOscillator()
+    set(o, c)
+    o.frequency.value = RATE / N
+    o.connect(c.destination)
+    o.start(0)
+    return floats(Float32Array.from((await limit(c.startRendering(), 5000)).getChannelData(0)))
+  }
+  const wave = (real, imag) => (o, c) => o.setPeriodicWave(c.createPeriodicWave(real, imag, { disableNormalization: true }))
+  const one = (k) => Float32Array.from({ length: 64 }, (_, i) => +(i === k))
+  const each = {
+    sawtooth: () => table((o) => (o.type = 'sawtooth')),
+    noise: () => table(wave(coefficients(1), coefficients(2))),
+    partial: () => table(wave(one(37), one(5))),
+    spectrum: async () => {
+      const c = new OfflineAudioContext(1, 2048, RATE),
+        b = c.createBuffer(1, 2048, RATE),
+        a = c.createAnalyser(),
+        n = c.createBufferSource()
+      b.getChannelData(0).set(coefficients(3))
+      a.fftSize = 2048
+      a.smoothingTimeConstant = 0
+      n.buffer = b
+      n.connect(a).connect(c.destination)
+      n.start(0)
+      await limit(c.startRendering(), 5000)
+      const f = new Float32Array(a.frequencyBinCount)
+      a.getFloatFrequencyData(f)
+      return floats(f)
+    },
+  }
+  const out = {}
+  for (const [k, f] of Object.entries(each)) out[k] = await f().catch((e) => ({ error: String(e).slice(0, 200) }))
+  return out
+}

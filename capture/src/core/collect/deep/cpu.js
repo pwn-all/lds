@@ -1,5 +1,5 @@
 // The processor and the engine's arithmetic: what the hardware does, whatever the browser says of it.
-import { errText, inWorker, limit, tryv } from './util.js'
+import { errText, inWorker, limit, sleep, tryv } from './util.js'
 
 /** Per-core speed: chunk times of one worker alone, then of hardwareConcurrency workers at once, raw. */
 export async function coreTimes() {
@@ -417,6 +417,51 @@ export async function mathBits() {
       b[i] = u[0]
     }
     out[k] = btoa(String.fromCharCode(...new Uint8Array(b.buffer)))
+  }
+  return out
+}
+
+/** The low two bits of Math.* over 8192 inputs per function: enough to tell which results a maths library rounds another
+ *  way, and by which formula. */
+export async function mathDense() {
+  const N = 8192,
+    M = Math
+  const half = (i, near, far) => (i < N / 2 ? near(i - N / 4) : far(i - (N * 3) / 4))
+  const F = {
+    acos: (i) => M.acos((i - 4096) / 4097),
+    acosh: (i) => M.acosh(1 + i / 512),
+    asin: (i) => M.asin((i - 4096) / 4097),
+    asinh: (i) => M.asinh((i - 4096) / 512),
+    atan: (i) => M.atan(half(i, (k) => k / 1500, (k) => k * 0.043)),
+    atanh: (i) => M.atanh((i - 4096) / 4097),
+    atan2: (i) => M.atan2((i - 4096) * 0.01, 1.7),
+    cbrt: (i) => M.cbrt(half(i, (k) => 4.5 + k / 586, (k) => k * 977.3)),
+    cos: (i) => M.cos(half(i, (k) => k / 2600, (k) => k * 0.0371)),
+    cosh: (i) => M.cosh((i - 4096) / 1024),
+    exp: (i) => M.exp((i - 4096) / 512),
+    expm1: (i) => M.expm1((i - 4096) / 2048),
+    hypot: (i) => M.hypot((i - 4096) * 0.37, 4.2),
+    log: (i) => M.log(half(i, (k) => 1.1 + k / 2100, (k) => 800 + k * 0.37)),
+    log10: (i) => M.log10(half(i, (k) => 1.1 + k / 2100, (k) => 800 + k * 0.37)),
+    log1p: (i) => M.log1p((i - 2048) / 4096),
+    log2: (i) => M.log2(half(i, (k) => 1.1 + k / 2100, (k) => 800 + k * 0.37)),
+    pow: (i) => M.pow(0.5 + i / 5461, 3.7),
+    sin: (i) => M.sin(half(i, (k) => k / 2600, (k) => k * 0.0371)),
+    sinh: (i) => M.sinh((i - 4096) / 1024),
+    tan: (i) => M.tan(half(i, (k) => k / 2600, (k) => k * 0.0371)),
+    tanh: (i) => M.tanh((i - 4096) / 1024),
+  }
+  const d = new Float64Array(1),
+    u = new Uint32Array(d.buffer),
+    out = {}
+  for (const [k, f] of Object.entries(F)) {
+    const b = new Uint8Array(N / 4)
+    for (let i = 0; i < N; i++) {
+      d[0] = f(i)
+      b[i >> 2] |= (u[0] & 3) << ((i & 3) * 2)
+    }
+    out[k] = btoa(String.fromCharCode(...b))
+    await sleep(0)
   }
   return out
 }

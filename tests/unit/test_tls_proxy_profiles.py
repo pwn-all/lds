@@ -180,6 +180,12 @@ def test_safari_image_and_media_requests_match_order_and_priority():
     ]  # fmt: skip
     assert dict(vid_sent)["priority"] == "u=3, i"
     assert dict(vid_sent)["accept-encoding"] == "identity"
+    for browser in (None, "ios_chrome"):  # an iPhone's (Safari 27.3.1): its media stack puts them in otherwise
+        ios = [k for k, v in request_headers("safari_ios", gtk_video, browser) if v is not None]
+        assert ios == [
+            "accept", "sec-fetch-site", "sec-fetch-dest", "x-playback-session-id", "range", "sec-fetch-mode",
+            "user-agent", "accept-encoding", "accept-language", "priority",
+        ]  # fmt: skip
 
 
 def test_each_kind_of_request_has_safaris_priority_and_order_on_a_mac():

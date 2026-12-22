@@ -1595,7 +1595,7 @@ DISPLAY_REASON = "the device's display for CSS (color-gamut, dynamic-range; patc
 SYSTEM_COLORS_REASON = "the device's CSS system colors in its light and dark schemes (patch 0049)"
 ROTATION_REASON = "screen.orientation.angle at the start (patch 0041, --lds-screen-rotation)"
 REDUCED_MOTION_DEFAULT = "not captured: no-preference, a device's default, not this host's (an RDP session's reduce)"
-COLOR_SCHEME_REASON = "the device's light or dark appearance (patch 0013, --lds-color-scheme), not this host's"
+COLOR_SCHEME_REASON = "the device's light or dark appearance ({how}), not this host's"
 SINGLE_SCREEN = "one screen whatever this host's monitors, no change event from them (patch 0041 with --lds-screen)"
 SCREENS_REASON = "the device's screens as getScreenDetails() reported them (patch 0041, --lds-screens)"
 X11_ORIGIN = (
@@ -1616,7 +1616,10 @@ EDITING_PROBE: dict[str, dict[str, Any]] = {
     "win": {"word": 6, "boundary": [6, 0]},
     **{k: {"word": 5, "boundary": [6, 0]} for k in ("unix", "android", "chromeos")},
 }
-CHROME_REASON = "window.chrome as the platform's Chrome has it (Chrome on Android: no chrome.app; patch 0049)"
+CHROME_REASON = (
+    "window.chrome as the platform's Chrome has it (Chrome on Android: no chrome.app, patch 0049; other browsers there "
+    "as captured, patch 0193)"
+)
 BARCODE_REASON = (
     "BarcodeDetector.getSupportedFormats() as the device answers (patch 0049); detect() decodes those formats with "
     "zxing-cpp and answers as the device's detector, class (patch 0061)"
@@ -1706,6 +1709,19 @@ def media_grid(value: Any, profiles: Collection[str] = GRID_PROFILES) -> dict[st
             if packed.strip("x"):
                 grid[f"{query}/{profile}"] = packed
     return grid
+
+
+def hardware_video(value: Any) -> list[str] | None:
+    """The H.264 configurations of the device's hardware encoder in the capture's capabilities.video_encoder, Baseline
+    and High (patch 0194). None for a device without one."""
+    rows = (
+        [value.get(f"{codec} prefer-hardware") for codec in ("avc1.42001f", "avc1.640028")]
+        if isinstance(value, dict)
+        else []
+    )
+    found = [row.get("description") for row in rows if isinstance(row, dict)]
+    records = [r for r in found if isinstance(r, str) and re.fullmatch(r"(?:[0-9a-f]{2}){16,256}", r)]
+    return records if len(records) == 2 else None
 
 
 def webrtc_video_codecs(seen: Any) -> dict[str, list[list[str]]] | None:
@@ -2444,6 +2460,11 @@ class _Builder:
         doc = self.docs.get(category)
         return doc.value(category, name) if doc else None
 
+    def _collector(self, category: str) -> tuple[int, ...]:
+        """The version of the capture page that read a category; () for none."""
+        doc = self.docs.get(category)
+        return tuple(int(x) for x in re.findall(r"\d+", doc.collector_version)[:3]) if doc else ()
+
     def _why_missing(self, parameter: str, reason: str) -> str:
         """What the capture says about a value it lacks (category.name is the parameter's observation): a browser that
         does not expose it needs no new capture, an API that needs a permission says which."""
@@ -2602,19 +2623,22 @@ class _Builder:
         self._identity()
         self._media_hw()
         self._apis()
+        # prefers-reduced-motion: the device's, else a device's default; never this host's (an RDP session: reduce)
+        motion = self.val("browser", "reduced_motion")
+        known = isinstance(motion, bool)
+        self.env["reduced_motion"] = "reduce" if motion is True else "no-preference"
+        how = "the session's GTK settings" if self.webkit_session else "stock --force-prefers-reduced-motion"
+        self.row("browser", "browser.reduced_motion", motion if known else None, motion is True, key="reduced_motion",
+                 reason=f"the device's ({how})" if known else REDUCED_MOTION_DEFAULT)  # fmt: skip
+        # prefers-color-scheme: the device's, never this host's; a page's like-headless score counts a light one (a
+        # dark MacBook's session in light: 31% where the device's Chrome gives 25%)
+        scheme = self.val("browser", "color_scheme")
+        how = "the session's GTK settings" if self.webkit_session else "patch 0013, --lds-color-scheme"
+        look = scheme if scheme in ("light", "dark") else None
+        self.setenv(
+            "browser", "browser.color_scheme", "color_scheme", scheme, look, COLOR_SCHEME_REASON.format(how=how)
+        )
         if not self.webkit_session:
-            # prefers-reduced-motion: the device's, else a device's default; never this host's (an RDP session: reduce)
-            motion = self.val("browser", "reduced_motion")
-            known = isinstance(motion, bool)
-            self.env["reduced_motion"] = "reduce" if motion is True else "no-preference"
-            why = "the device's (stock --force-prefers-reduced-motion)" if known else REDUCED_MOTION_DEFAULT
-            self.row("browser", "browser.reduced_motion", motion if known else None, motion is True,
-                     key="reduced_motion", reason=why)  # fmt: skip
-            # prefers-color-scheme: the device's (patch 0013), never this host's; a page's like-headless score counts a
-            # light one (a dark MacBook's session in light: 31% where the device's Chrome gives 25%)
-            scheme = self.val("browser", "color_scheme")
-            self.setenv("browser", "browser.color_scheme", "color_scheme", scheme,
-                        scheme if scheme in ("light", "dark") else None, reason=COLOR_SCHEME_REASON)  # fmt: skip
             self._inputs()
             if self.val("browser", "engine") == "blink":
                 self._surfaces()
@@ -3471,8 +3495,10 @@ class _Builder:
         voices = voices_view(v("speech_voices"))
         missing = NOT_CAPTURED_SC5
         # only Google's network voices on a Mac or Windows PC, which have their own: Chrome listed the OS's later and
-        # the capture page took the list too early, so it is taken as not captured
-        if voices and chrome_ranges.target_os(env) in ("macos", "windows") and all(x["local"] is False for x in voices):
+        # the capture page took the list too early, so it is taken as not captured. The current page waits for them:
+        # a Windows that still lists none has none (a server's or a cut-down system), a Mac always has some
+        early = {"macos"} | ({"windows"} if self._collector("capabilities") < (1, 13, 1) else set())
+        if voices and chrome_ranges.target_os(env) in early and all(x["local"] is False for x in voices):
             missing = VOICES_TRUNCATED.format(n=len(voices))
             voices = None
         if voices is not None:
@@ -3568,6 +3594,8 @@ class _Builder:
                          reason=NO_DECODER.format(types=", ".join(lack)), alternative=ON_DEVICE)  # fmt: skip
         if "media_grid" in feats and (grid := media_grid(v("media_grid"))):
             self.env["media_grid"] = grid
+            if "hardware_video" in feats and (records := hardware_video(v("video_encoder"))):
+                self.env["hardware_video"] = records
         # WebRTC's video codecs lowered to the device's (patch 0087); the compared row stays (compared())
         if (wc := webrtc_video_codecs(v("webrtc_codecs"))) is not None and "webrtc_codecs" in feats:
             self.env["webrtc_codecs"] = wc
@@ -3628,13 +3656,15 @@ class _Builder:
         self.row("browser", "capabilities.editing", ed, want_ed, key="editing", reason=why)
         chrome = v("window_chrome")
         android = emulation.android(env) and "window_chrome" in feats and emulation.api_platform(env) == "android"
+        if android and isinstance(chrome, list) and "app" in chrome and "chrome_app" in feats:
+            self.env["chrome_app"], android = True, False
         want_c = ["loadTimes", "csi"] if android else ["loadTimes", "csi", "app"]
         why = CHROME_REASON if isinstance(chrome, list) else f"{CHROME_REASON}; {NOT_CAPTURED_SC8}"
         self.row("browser", "capabilities.window_chrome", chrome, want_c, key="window_chrome", reason=why)
         # BarcodeDetector's formats and WebXR's modes
         bf = v("barcode_formats")
         barcodes = BARCODE_REASON if "barcode_decoder" in feats else NO_BARCODE_DECODER
-        if isinstance(bf, list) and bf:
+        if isinstance(bf, list) and (bf or "barcode_none" in feats):
             self.setenv("browser", "capabilities.barcode_formats", "barcode_formats", bf, bf, barcodes)
         elif (cls_b := emulation.barcode_formats(env)) is not None:
             self.row("browser", "capabilities.barcode_formats", bf, cls_b, key="barcode_formats_class",

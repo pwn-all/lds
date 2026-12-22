@@ -110,6 +110,8 @@ SAFARI_INSERTED = {
 # Captured orders that these do not give: the media stack's own requests, a module script or a font with a Referer, and
 SAFARI_MEDIA = ["accept", "accept-encoding", "x-playback-session-id", "sec-fetch-site", "range", "sec-fetch-mode",
                  "user-agent", "sec-fetch-dest"]  # fmt: skip
+SAFARI_IOS_MEDIA = ["accept", "sec-fetch-site", "sec-fetch-dest", "x-playback-session-id", "range", "sec-fetch-mode",
+                    "user-agent", "accept-encoding"]  # fmt: skip
 SAFARI_REFERER_ORIGIN = ["sec-fetch-site", "accept", "origin", "sec-fetch-mode", "user-agent", "referer",
                          "sec-fetch-dest"]  # fmt: skip
 SAFARI_ORDERS = {
@@ -119,8 +121,8 @@ SAFARI_ORDERS = {
         ["accept", "sec-fetch-site", "origin", "pragma", "sec-fetch-mode", "user-agent", "sec-fetch-dest",
          "cache-control"],  # fetch() with cache: no-store in Safari 27.2
     ],
-    "ios": [SAFARI_MEDIA],
-    "ios_chrome": [SAFARI_MEDIA, SAFARI_REFERER_ORIGIN],
+    "ios": [SAFARI_IOS_MEDIA],
+    "ios_chrome": [SAFARI_IOS_MEDIA, SAFARI_REFERER_ORIGIN],
 }  # fmt: skip
 _CF_SIZES = ((3, 3), (6, 7), (11, 13), (19, 23), (32, 41), (52, 71), (85, 127))  # names it holds, buckets
 

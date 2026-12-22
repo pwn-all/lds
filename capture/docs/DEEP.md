@@ -22,6 +22,7 @@ snapshot, under names of their own: no earlier observation changes its shape or 
 | `cpu.crypto_rates` | MB/s of AES-GCM, SHA-1, SHA-256, SHA-512 | The processor's cryptography instructions | varies |
 | `cpu.timers` | Clock steps, every `setTimeout` delay for 11 values, message latency | The engine's clamps, the system's timer tick, load | varies |
 | `cpu.math_bits` | The low 32 bits of 22 `Math` functions at 64 inputs | Engine release; the system's C library in Safari | stable |
+| `cpu.math_dense` | The low two bits of the same functions at 8192 inputs | The formula of the maths library behind them | stable |
 | `cpu.css_math` | `exp`, `log`, `pow`, `hypot`, `sin`, `cos`, `tan` through CSS `calc()`, in units of the last bit | The system's C library in Chromium and Safari | stable |
 | `cpu.engine_limits` | Longest string, buffer and WebAssembly memory limits, recursion depth on the page and in a worker | 32 or 64 bit build, the thread's stack | varies |
 | `cpu.wasm_features` | Which of 16 WebAssembly proposals validate, names on `WebAssembly` | Engine release | stable |
@@ -59,6 +60,8 @@ snapshot, under names of their own: no earlier observation changes its shape or 
 |---|---|---|---|
 | `audio.buffers` | Buffer frames for 7 latency hints and 7 sample rates, rate limits, audio clock against the page clock | The system's audio path | varies |
 | `audio.render_samples` | Samples of a compressor, filter, shaper and resampler, and of a decoded WAV | Signal processing code path; how far two devices are, not only that they differ | stable |
+| `audio.wave_tables` | An oscillator's tables of 4096 samples for a sawtooth, a noise and single partials, and an analyser's spectrum | The Fourier transform of the engine or the system, to the last bit | stable |
+| `audio.decoded_files` | A short sweep as MP3, AAC, ALAC, FLAC, Vorbis, Opus and µ-law through `decodeAudioData()`, at its own and another rate, and a WAV up and down: length, channels, samples | The system's decoders and its sample rate converter | stable |
 | `capabilities.video_encoder` | 12 fixed frames per codec, hardware and software: configuration, sizes, first bytes, time, decoded format | The hardware encoder, or that there is none | varies |
 | `capabilities.audio_encoder` | A fixed sound per codec: support, configuration, sizes, bytes | The system's AAC encoder | varies |
 | `capabilities.media_grid` | Decoding and encoding answers for 13 codecs at 8 sizes and rates (`not_reached`: codecs a slow device had no time for; `!`: not asked, for want of time or because this question or one like it ended the page, see `ended_page`) | GPU or SoC generation | stable |
@@ -70,6 +73,7 @@ snapshot, under names of their own: no earlier observation changes its shape or 
 | Observation | What is recorded | What it tells | |
 |---|---|---|---|
 | `browser.interfaces` | Every global interface with its members | Exact build, channel and system; a patched or rebranded build | stable |
+| `browser.scope_interfaces` | The global names of a dedicated worker, a shared worker and an audio worklet, with the members of each interface | Exact build and system: a feature switched on for the page only, or for the page and not for its workers | stable |
 | `browser.engine_surface` | Members of 48 built-ins, 10 RegExp and 58 CSS tests, entry types, policy features, media constraints | Engine release, whatever the user agent says | stable |
 | `browser.option_members` | Which members of its options an engine reads, in order: some 130 calls, every event, audio node and `Intl` constructor | Engine release and build flags where no interface shows them | stable |
 | `browser.icu` | Time zone rules, Unicode tables, language data, segmentation | In Safari the iOS or macOS release; elsewhere the browser's | stable |

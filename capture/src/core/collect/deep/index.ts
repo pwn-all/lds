@@ -4,11 +4,11 @@
 import { observe, probe } from '../catalog'
 import type { Probe } from '../catalog'
 import type { Category, Json, Observation } from '../../types'
-import { audioBuffers, renderSamples } from './audio.js'
+import { audioBuffers, renderSamples, waveTables } from './audio.js'
 import { devicesBefore, languageFonts, loadTiming, quirks, readDevicesEarly, requestHeaders, workerHints } from './answers.js'
 import { behaviour } from './behaviour.js'
-import { coreTimes, cssMath, engineLimits, instructionCosts, instructionSet, mathBits, memoryCurve } from './cpu.js'
-import { aiAvailability, cryptoRates, engineSurface, icu, interfaces, uiStrings, webCrypto } from './engine.js'
+import { coreTimes, cssMath, engineLimits, instructionCosts, instructionSet, mathBits, mathDense, memoryCurve } from './cpu.js'
+import { aiAvailability, cryptoRates, engineSurface, icu, interfaces, scopeInterfaces, uiStrings, webCrypto } from './engine.js'
 import { computeBits, extraParameters, fixedFunction, floatBits, rasterOrder, shaderText } from './gpu.js'
 import { inputEvents, motionSamples, watchInput } from './input.js'
 import { audioEncoder, emePolicy, mediaGrid, rtcCodecs, rtcOffer, rtcPorts, rtcSent, rtcStats, videoEncoder } from './media.js'
@@ -16,6 +16,7 @@ import { drawGeometry, drawText } from '../render'
 import { canvasPixels, colorConversion, encodedImages, imageDecode, nativeControls, pathGeometry, textPixels } from './pixels.js'
 import { optionMembers } from './members.js'
 import { errorMessages } from './messages.js'
+import { decodedFiles } from './sounds.js'
 import { fontMetrics, hyphenation } from './text.js'
 import { framePacing, timers } from './timing.js'
 import { wasmFeatures } from './wasm.js'
@@ -48,6 +49,7 @@ export function deepProbes(o: DeepOptions, parts?: DeepParts): DeepProbe[] {
     ['cpu', 'instruction_set', api('WebAssembly relaxed SIMD and NaN bits', () => instructionSet(o.instructionSetUrl))],
     ['cpu', 'wasm_features', api('WebAssembly.validate(), names on WebAssembly', wasmFeatures)],
     ['cpu', 'math_bits', api('Math.*: 64 inputs per function', mathBits)],
+    ['cpu', 'math_dense', api('Math.*: 8192 inputs per function, two bits each', mathDense)],
     ['cpu', 'css_math', api('CSS calc(): exp, log, pow, hypot, sin, cos, tan', cssMath)],
     ['cpu', 'engine_limits', measure('longest string, buffer and WebAssembly limits, recursion depth', engineLimits)],
     ['gpu', 'float_bits', api('WebGL2: exact bits of 18 functions and 40 special cases', floatBits)],
@@ -68,6 +70,8 @@ export function deepProbes(o: DeepOptions, parts?: DeepParts): DeepProbe[] {
     ['fonts', 'hyphenation', api('hyphens: auto, one word in 30 languages, lines of 3 to 16 characters', hyphenation)],
     ['audio', 'buffers', measure('AudioContext.baseLatency per latencyHint and sampleRate, currentTime steps', audioBuffers)],
     ['audio', 'render_samples', api('OfflineAudioContext, decodeAudioData()', renderSamples, 25000)],
+    ['audio', 'wave_tables', api('OscillatorNode, PeriodicWave, AnalyserNode in an OfflineAudioContext', waveTables, 25000)],
+    ['audio', 'decoded_files', api('decodeAudioData() of nine formats', decodedFiles, 30000)],
     ['browser', 'interfaces', api('own members of every global interface', interfaces)],
     ['browser', 'engine_surface', api('built-ins, RegExp, CSS.supports(), entry types, policy features', engineSurface)],
     ['browser', 'option_members', api('which members of its options each call reads, in order', optionMembers, 40000)],
@@ -75,6 +79,7 @@ export function deepProbes(o: DeepOptions, parts?: DeepParts): DeepProbe[] {
     ['browser', 'ui_strings', api('validationMessage, <parsererror>, control widths', uiStrings)],
     ['browser', 'load_timing', measure('PerformanceNavigationTiming', loadTiming)],
     ['browser', 'request_headers', api('the headers of 13 kinds of request, 8 of them also with a Referer and a cookie, as the server saw them', () => requestHeaders(o.headersUrl), 30000)],
+    ['browser', 'scope_interfaces', api('names and members of a worker, a shared worker and an audio worklet', scopeInterfaces, 8000)],
     ['browser', 'worker_client_hints', api('navigator.userAgentData.getHighEntropyValues() per realm', workerHints)],
     ['capabilities', 'media_devices_before', api('enumerateDevices() before the camera was asked for', devicesBefore)],
     ['capabilities', 'web_crypto', api('crypto.subtle: algorithms and refusals', webCrypto, 25000)],

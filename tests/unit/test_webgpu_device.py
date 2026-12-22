@@ -320,5 +320,6 @@ def test_pair_atomics_are_in_ext_mode_only_when_supported():
     assert r.env.webgpu_caps.features == sorted(PIXEL_FEATURES)
     assert "0184" in rows["gpu.webgpu.features"].reason
     env = BrowserEnvironmentConfig(webgpu_caps=WebGPUCaps(features=["atomic-vec2u-min-max"]))
-    assert "--lds-swiftshader=ext" in flags(env, features)
+    launch = set(features) & (emulation.NATIVE_FEATURES | emulation.GATED_FEATURES)
+    assert "--lds-swiftshader=ext" in flags(env, launch)
     assert "--lds-swiftshader=ext" not in flags(env, G6)

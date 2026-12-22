@@ -85,5 +85,7 @@ It leaves the browser's translation service and API key checks unchanged.
 | `swiftshader_atomic_vec2u` (0184) | `ext` | `atomic-vec2u-min-max` compares both storage words atomically, with the second word most significant. |
 
 With no width selected the driver retains four lanes. The final subgroup can be partial. Votes,
-reductions and shuffles use the active lanes of the current loop iteration. A shuffle from an
-inactive or missing lane returns zero. Quad operations use the original four-lane vector.
+reductions and shuffles use the active lanes of the current loop iteration. Wide compute groups
+elect the lowest active lane, fold in ascending lane order and return zero for a shuffle from
+a missing or inactive source. Fragment shaders report the selected width with one active quad,
+including helpers. Quad operations use the original four-lane vector.

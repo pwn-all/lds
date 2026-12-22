@@ -515,3 +515,11 @@ async def test_racing_storage_pair_atomics():
     )
     hi = 0xAAAAAAAA
     assert result == [0xFFFC0000, 262143, 0xFFFFFFFF, 0, 262143, hi, 262141, hi, 262142, hi]
+
+
+@pytest.mark.skipif("swiftshader_subgroups" not in _features(), reason="requires 0182")
+async def test_fragment_subgroups():
+    from tests.support.webgpu_execution import FRAGMENT, expected_fragments
+
+    got = await run(f"({FRAGMENT})", *SOFT_WEBGPU, "--lds-swiftshader=sg32-64")
+    assert got == expected_fragments(64)

@@ -134,9 +134,8 @@ LDS-Features: safari_rtc_codecs
  }
  
 -inline void addCodec(GstSDPMedia* media, const Codec& codec)
--{
 +inline void addCodec(GstSDPMedia* media, const Codec& codec, const Policy& policy)
-+{
+ {
 +    if (!policy.allows(codec))
 +        return;
      auto mapping = std::string(codec.name) + "/" + std::to_string(codec.rate);
@@ -240,14 +239,10 @@ LDS-Features: safari_rtc_codecs
              source->configure(WTF::move(allowedCaps));
              if (!source->pad()) {
                  auto rtpCaps = source->rtpCaps();
-@@ -776,6 +786,58 @@
-             gst_structure_set(gst_caps_get_structure(caps.get(), 0), "a-mid", G_TYPE_STRING, String::number(next++).ascii().data(), nullptr);
-             g_object_set(transceiver.get(), "codec-preferences", caps.get(), nullptr);
-         }
-+        return false;
-+    });
-+}
-+
+@@ -780,6 +790,58 @@
+     });
+ }
+ 
 +// A transceiver created by a remote offer has no codec preferences.
 +// Without them webrtcbin accepts the first offered format, even if the
 +// receiver cannot decode it. Constrain selection before create-answer.
@@ -296,9 +291,13 @@ LDS-Features: safari_rtc_codecs
 +                return false;
 +        }
 +        g_object_set(transceiver.get(), "codec-preferences", allowed.get(), nullptr);
-         return false;
-     });
- }
++        return false;
++    });
++}
++
+ static String ldsGeneratedSDP(GstWebRTCSessionDescription* description)
+ {
+     if (!LDSSafariRTC::enabled())
 @@ -829,6 +891,7 @@
          case GST_WEBRTC_SIGNALING_STATE_HAVE_REMOTE_OFFER: {
              GST_DEBUG_OBJECT(m_pipeline.get(), "Empty local description, generating an answer");
@@ -371,7 +370,7 @@ LDS-Features: safari_rtc_codecs
                      fallbackPayload = ldsPayload(codec);
 --- a/Source/WebCore/platform/mediastream/gstreamer/GStreamerWebRTCProvider.cpp
 +++ b/Source/WebCore/platform/mediastream/gstreamer/GStreamerWebRTCProvider.cpp
-@@ -55,9 +55,9 @@
+@@ -57,9 +57,9 @@
  std::optional<RTCRtpCapabilities> GStreamerWebRTCProvider::receiverCapabilities(const String& kind)
  {
      if (kind == "audio"_s)
@@ -383,7 +382,7 @@ LDS-Features: safari_rtc_codecs
  
      return { };
  }
-@@ -65,9 +65,9 @@
+@@ -67,9 +67,9 @@
  std::optional<RTCRtpCapabilities> GStreamerWebRTCProvider::senderCapabilities(const String& kind)
  {
      if (kind == "audio"_s)

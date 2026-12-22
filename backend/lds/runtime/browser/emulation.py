@@ -1186,6 +1186,7 @@ BUILD_ONLY_FEATURES = frozenset(
         "swiftshader_buffers",  # patch 0183, WebGPU buffer tiers in limits mode
         "swiftshader_webgpu_limits",  # patch 0029: WebGPU's highest tiers behind the same --lds-swiftshader=limits
         "swiftshader_shader_f16",  # patch 0054: WebGPU's shader-f16 behind the same --lds-swiftshader=ext
+        "swiftshader_atomic_vec2u",  # patch 0184, atomic-vec2u-min-max in ext mode
         "swiftshader_primitive_index",  # patch 0055: WebGPU's primitive-index behind the same --lds-swiftshader=ext
         "swiftshader_affinity",  # patch 0093: SwiftShader's threads on the process's CPUs (manager: cpu_cores)
         "proprietary_codecs",  # args.gn: H.264 and AAC as in Google Chrome

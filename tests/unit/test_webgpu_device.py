@@ -312,3 +312,13 @@ def test_large_buffer_tiers_are_selected_only_with_the_new_driver():
         assert gpu.swiftshader_webgpu(G6)["webgpu.limits"][key] == 1 << 30
         row = rows[f"gpu.webgpu.limits.{key}"]
         assert row.plan == "APPLY" and "out-of-memory" in row.reason
+
+
+def test_pair_atomics_are_in_ext_mode_only_when_supported():
+    features = [*G6, "swiftshader_atomic_vec2u"]
+    r, rows = plan(pixel9a(), host(no_gpu(), features))
+    assert r.env.webgpu_caps.features == sorted(PIXEL_FEATURES)
+    assert "0184" in rows["gpu.webgpu.features"].reason
+    env = BrowserEnvironmentConfig(webgpu_caps=WebGPUCaps(features=["atomic-vec2u-min-max"]))
+    assert "--lds-swiftshader=ext" in flags(env, features)
+    assert "--lds-swiftshader=ext" not in flags(env, G6)

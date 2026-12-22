@@ -319,7 +319,8 @@ async def test_a_webgpu_canvas_draws_on_swiftshader(fmt):
 async def test_the_pixel_9a_on_swiftshader(worker):
     """A Pixel 9a as the Device Lab plans it (tests/unit/test_webgpu_device.py): every feature and limit
     SwiftShader can show, the device's canvas format, a GPU's adapter."""
-    allowed = sorted(set(PIXEL_FEATURES) - set(UNAVAILABLE_ON_SWIFTSHADER))
+    missing = set(UNAVAILABLE_ON_SWIFTSHADER) - set(gpu.ext_webgpu_features(_features()))
+    allowed = sorted(set(PIXEL_FEATURES) - missing)
     limits = {k: v for k, v in PIXEL_LIMITS.items() if k not in ("maxBufferSize", "maxStorageBufferBindingSize")}
     if "swiftshader_buffers" in _features():
         limits = PIXEL_LIMITS
@@ -477,3 +478,40 @@ async def test_software_buffer_oom(size, storage):
     limits = {"maxBufferSize": size, "maxStorageBufferBindingSize": storage}
     got = await run(f"({BUFFERS})", *SOFT_WEBGPU, "--lds-swiftshader=limits", caps(limits=limits))
     assert got == [[size, storage, 65536]] * 2 + [True] * 6 + [123]
+
+
+@pytest.mark.skipif("swiftshader_atomic_vec2u" not in _features(), reason="requires 0184")
+async def test_racing_storage_pair_atomics():
+    result = await run(
+        """async () => {
+            const a = await navigator.gpu.requestAdapter();
+            const d = await a.requestDevice({requiredFeatures:['atomic-vec2u-min-max']});
+            const module = d.createShaderModule({code:`
+                enable atomic_vec2u_min_max;
+                @group(0) @binding(0) var<storage,read_write> data:array<atomic<vec2u>>;
+                @compute @workgroup_size(256)
+                fn main(@builtin(global_invocation_id) g:vec3u) {
+                    let v=g.x;
+                    let pair=vec2u(0xffffffffu-v,v);
+                    atomicStoreMax(&data[0],pair);
+                    atomicStoreMin(&data[1],pair);
+                    atomicStoreMax(&data[2+v%3],vec2u(v,0xaaaaaaaau));
+                }`});
+            const p=await d.createComputePipelineAsync({layout:'auto',compute:{module,entryPoint:'main'}});
+            const b=d.createBuffer({size:40,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC|GPUBufferUsage.COPY_DST});
+            d.queue.writeBuffer(b,8,new Uint32Array([0xffffffff,0xffffffff]));
+            const read=d.createBuffer({size:40,usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST});
+            const enc=d.createCommandEncoder(),pass=enc.beginComputePass();
+            pass.setPipeline(p);
+            pass.setBindGroup(0,d.createBindGroup({layout:p.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer:b}}]}));
+            pass.dispatchWorkgroups(1024);
+            pass.end();
+            enc.copyBufferToBuffer(b,0,read,0,40);
+            d.queue.submit([enc.finish()]);
+            await read.mapAsync(GPUMapMode.READ);
+            return Array.from(new Uint32Array(read.getMappedRange()));
+        }""",
+        *SOFT_WEBGPU, "--lds-swiftshader=ext",
+    )
+    hi = 0xAAAAAAAA
+    assert result == [0xFFFC0000, 262143, 0xFFFFFFFF, 0, 262143, hi, 262141, hi, 262142, hi]

@@ -82,6 +82,7 @@ It leaves the browser's translation service and API key checks unchanged.
 |---|---|---|
 | `swiftshader_subgroups` (0182) | `sg<min>-<max>` in `--lds-swiftshader` | Compute subgroups of 4 to 128 lanes. Dawn requests twice the minimum if it fits, otherwise the minimum. An explicit shader width requires full subgroups. |
 | `swiftshader_buffers` (0183) | `limits` | Device buffer tiers up to 4 GiB minus four bytes. Allocations over 1 GiB produce an out-of-memory error, or RangeError for initial mappings. |
+| `swiftshader_atomic_vec2u` (0184) | `ext` | `atomic-vec2u-min-max` compares both storage words atomically, with the second word most significant. |
 
 With no width selected the driver retains four lanes. The final subgroup can be partial. Votes,
 reductions and shuffles use the active lanes of the current loop iteration. A shuffle from an

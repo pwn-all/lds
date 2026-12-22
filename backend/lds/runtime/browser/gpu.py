@@ -159,7 +159,11 @@ def gained_extensions(caps: WebGLCaps | None, mode: str) -> list[str]:
 # WebGPU features SwiftShader's ext mode adds in a build with their LDS feature: patch 0054's 16-bit
 # float and integer arithmetic and buffer access (Vulkan shaderFloat16, shaderInt16, storageBuffer16BitAccess), patch
 # 0055's PrimitiveId in fragment shaders without geometry shaders.
-EXT_WEBGPU_BUILD = {"shader-f16": "swiftshader_shader_f16", "primitive-index": "swiftshader_primitive_index"}
+EXT_WEBGPU_BUILD = {
+    "shader-f16": "swiftshader_shader_f16",
+    "primitive-index": "swiftshader_primitive_index",
+    "atomic-vec2u-min-max": "swiftshader_atomic_vec2u",
+}
 
 
 def ext_webgpu_features(features: Iterable[str] = ()) -> list[str]:

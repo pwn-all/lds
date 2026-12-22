@@ -2148,11 +2148,11 @@ WEBGPU_SOFTWARE_LACKS = {
     "shader-f16",
     "primitive-index": "stock SwiftShader has no geometry shaders, through which Dawn's Vulkan backend gives "
     "primitive_index",
-    "atomic-vec2u-min-max": "SwiftShader has no 64-bit buffer atomics (shaderBufferInt64Atomics)",
+    "atomic-vec2u-min-max": "stock SwiftShader lacks 64-bit atomic min and max on storage buffers",
 }
 # The patch of each WebGPU feature SwiftShader's ext mode adds with a build feature (gpu.EXT_WEBGPU_BUILD); the rest of
 # that mode's are patch 0025's
-EXT_WEBGPU_PATCH = {"shader-f16": "0054", "primitive-index": "0055"}
+EXT_WEBGPU_PATCH = {"shader-f16": "0054", "primitive-index": "0055", "atomic-vec2u-min-max": "0184"}
 F16_ROUNDED = (
     "shader-f16 computes each binary16 result in fp32 and rounds it to the nearest binary16 (exact for +, -, *, / and "
     "sqrt, one rounding for built-ins and dot products)"

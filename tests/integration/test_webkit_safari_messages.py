@@ -1,11 +1,13 @@
 """WebKit shader diagnostics and device errors in the page and its worker."""
 
 import json
+import threading
+from http.server import ThreadingHTTPServer
 
 import pytest
 
 from lds.runtime import webkit
-from tests.integration.test_webkit_safari_apis import needs, url  # noqa: F401
+from tests.integration.test_webkit_safari_apis import Page, needs, url  # noqa: F401
 from tests.integration.test_webkit_safari_gpu import BOTH
 
 pytestmark = pytest.mark.usefixtures("webkit_engine")
@@ -77,16 +79,51 @@ async function run() {
     assert both(url, script.replace("SHADERS", json.dumps([s[0] for s in SHADERS]))) == [[expected, []]] * 2
 
 
-def test_media_errors(url):  # noqa: F811
+def test_shader_warning_and_disabled_feature(url):  # noqa: F811
+    script = """
+async function run() {
+    const d = await (await navigator.gpu.requestAdapter()).requestDevice();
+    const results = [];
+    const warning = 'diagnostic(warning,derivative_uniformity); @fragment fn f(@location(0) x:f32)' +
+        ' -> @location(0) f32 { if x==0. {return dpdx(x);}return x;}';
+    for (const code of [warning, 'enable f16;']) {
+        d.pushErrorScope('validation');
+        const m = d.createShaderModule({code});
+        const e = await d.popErrorScope();
+        const messages = (await m.getCompilationInfo()).messages.map(
+            x => [x.type, x.message, x.lineNum, x.linePos, x.offset, x.length]);
+        results.push([e && e.message, messages]);
+    }
+    d.destroy();
+    return results;
+}
+"""
+    disabled = "Extension 'f16' requires feature 'shader-f16' which is not enabled on this device"
+    expected = [
+        [None, [["warning", "call to 'dpdx' requires uniform control flow", 1, 118, 117, 7]]],
+        [f"1 error generated while compiling the shader:\n0:0: {disabled}", [["error", disabled, 0, 1, 0, 0]]],
+    ]
+    assert both(url, script) == [expected, expected]
+
+
+class MissingVideo(Page):
+    def do_GET(self):
+        if self.path == "/missing.mp4":
+            self.send_error(404)
+        else:
+            super().do_GET()
+
+
+def test_media_errors():
     needs("safari_messages", "0221")
     script = """
     const junk = new Uint8Array(64).fill(7);
-    async function fail(doc) {
+    async function fail(doc, src) {
         const video = doc.createElement('video');
         const blob = URL.createObjectURL(new Blob([junk], {type:'video/mp4'}));
         try {
             const failed = new Promise(resolve => video.onerror = resolve);
-            video.src = blob;
+            video.src = src || blob;
             await failed;
             return [video.error.code, video.error.message];
         } finally {
@@ -98,10 +135,19 @@ def test_media_errors(url):  # noqa: F811
     const frame = document.body.appendChild(document.createElement('iframe'));
     const audio = new OfflineAudioContext(1, 1, 44100);
     return JSON.stringify([await fail(document), await fail(frame.contentDocument),
+        await fail(document, '/missing.mp4'),
         await audio.decodeAudioData(junk.buffer).then(() => 'ok', e => [e.name, e.message])]);
     """
-    result = webkit.run({}, url, action="call_async", device=DEVICE, timeout_ms=60000, script=script)
-    assert json.loads(result["result"]) == [[4, ""], [4, ""], ["EncodingError", "Decoding failed"]]
+    with ThreadingHTTPServer(("127.0.0.1", 0), MissingVideo) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            origin = f"http://127.0.0.1:{server.server_address[1]}/"
+            result = webkit.run({}, origin, action="call_async", device=DEVICE, timeout_ms=60000, script=script)
+        finally:
+            server.shutdown()
+            thread.join()
+    assert json.loads(result["result"]) == [[4, ""], [4, ""], [4, ""], ["EncodingError", "Decoding failed"]]
 
 
 def test_device_errors(url):  # noqa: F811

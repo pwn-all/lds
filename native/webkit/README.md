@@ -178,3 +178,17 @@ c++ -std=c++23 -I"$SRC/Source/WebCore/platform/network/soup" native/webkit/tests
     -o "$tmp/test" $(pkg-config --cflags --libs libsoup-3.0 sqlite3)
 "$tmp/test" "$tmp/cookies"
 ```
+
+## External video textures on Linux
+
+Patch 0231 adds `external_texture` for WebKit identities from 26.2.
+`LDS_EXTERNAL_TEXTURE` enables snapshots of the video or WebCodecs frame
+in shared memory. Dawn samples the uploaded planes on the device that
+imported the texture. The GPU process checks dimensions and byte counts
+before upload. Run `tests/integration/test_webkit_external_texture.py`
+with ffmpeg and the patched prefix for render and compute readbacks.
+
+The companion Dawn patch `dawn/0232-lds-automatic-layout.patch` limits
+automatically inferred layouts to the requested device's bind group count.
+Include the Dawn dependency rebuild when installing 0231. A device with the
+default four groups otherwise rejects the internal array of sixteen slots.

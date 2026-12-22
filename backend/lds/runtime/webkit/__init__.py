@@ -394,6 +394,7 @@ PRECISIONS = tuple(
 PATCH_FEATURES = {
     "safari_platform": "LDS_SAFARI_PLATFORM",  # 0131: Mac, iPhone or iPad page defaults
     "partitioned_cookies": "LDS_PARTITIONED_COOKIES",  # 0230: Soup CHIPS
+    "external_texture": "LDS_EXTERNAL_TEXTURE",  # 0231: Dawn video planes
     "safari27": "LDS_SAFARI_KEYS",  # 0109: Safari 27 WebKit and JavaScriptCore surface
     "safari272": "JSC_ldsSafari",  # 0181: the runtime rules of every Safari 27 release, and 27.2's own answers
     "audio_sample_rate": "LDS_AUDIO_SAMPLE_RATE",  # 0025: AudioContext.sampleRate and baseLatency
@@ -983,6 +984,8 @@ def device_env(device: dict[str, Any], features: Collection[str] = ()) -> dict[s
         out["JSC_ldsMathLibrary"] = library if "math_library_apple" in features else MATH_LIBRARY
     if not (MAC or WINDOWS) and "partitioned_cookies" in features and device.get("partitioned_cookies"):
         out["LDS_PARTITIONED_COOKIES"] = "1"
+    if not (MAC or WINDOWS) and "external_texture" in features and device.get("external_texture"):
+        out["LDS_EXTERNAL_TEXTURE"] = "1"
     if "safari272" in features:
         if device.get("safari_platform"):
             out["JSC_ldsSafari"] = "true"
@@ -1880,6 +1883,7 @@ def _launch(
     where = prefix()
     procenv = {**os.environ, **(runner_env(where) if where else {})}
     procenv.pop("LDS_PARTITIONED_COOKIES", None)
+    procenv.pop("LDS_EXTERNAL_TEXTURE", None)
     for var in ("LDS_GPU_ARITHMETIC", "LDS_SAFARI_GPU", "LDS_SWIFTSHADER_FP16"):
         procenv.pop(var, None)
     for var in ("LDS_WEBRTC_UDP_RELAY", "LDS_NEXT_HOP_HEADER", "LDS_ICE_PORTS", "LDS_SAFARI_RTC", "LDS_WEBRTC_CODECS"):

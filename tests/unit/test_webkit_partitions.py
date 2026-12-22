@@ -10,7 +10,7 @@ from tests.unit.test_devicelab_engines import docs_of, iphone_doc, safari_doc, w
 
 @pytest.mark.parametrize("version,enabled", [("26.1", False), ("26.2", True), ("27.3", True)])
 @pytest.mark.parametrize("ios", [False, True])
-def test_partition_selection(version, enabled, ios):
+def test_safari_262_selection(version, enabled, ios):
     doc = (
         with_values(iphone_doc(), **{"browser.family": "chrome", "platform.os_version": version})
         if ios
@@ -18,7 +18,9 @@ def test_partition_selection(version, enabled, ios):
     )
     device = engines.webkit_device(docs_of(doc))
     assert "LDS_PARTITIONED_COOKIES" not in webkit.device_env(device)
-    selected = webkit.device_env(device, {"partitioned_cookies"})
+    assert "LDS_EXTERNAL_TEXTURE" not in webkit.device_env(device)
+    selected = webkit.device_env(device, {"partitioned_cookies", "external_texture"})
+    assert ("LDS_EXTERNAL_TEXTURE" in selected) == (enabled and not (webkit.MAC or webkit.WINDOWS))
     assert ("LDS_PARTITIONED_COOKIES" in selected) == (enabled and not (webkit.MAC or webkit.WINDOWS))
 
 

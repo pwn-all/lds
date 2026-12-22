@@ -288,7 +288,7 @@ async function run() {
 def test_compute_arithmetic(url):  # noqa: F811
     needs("safari_gpu", "0190")
     out = webkit.run(
-        {},
+        {"webgl_identity": {"mode": "device", "unmasked_renderer": "Apple GPU"}},
         url,
         action="call_async",
         script=ARITHMETIC + BOTH,
@@ -349,7 +349,7 @@ async function run() {
 def test_maximum_element_index_and_precision(url):  # noqa: F811
     needs("safari_gpu", "0190")
     out = webkit.run(
-        {},
+        {"webgl_identity": {"mode": "device", "unmasked_renderer": "Apple GPU"}},
         url,
         action="call_async",
         script=POINT + BOTH,

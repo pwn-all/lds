@@ -478,7 +478,7 @@ APPLE_MATH = "apple"  # lds-math/libapple.so: with Apple silicon's acosh, asinh 
 # 0182's safari_paths: with LDS_SAFARI_PLATFORM an ellipse is CoreGraphics' four cubics and a stroke hit test is exact.
 # 0180's math_library_apple: 0028's ldsMathLibrary=apple, Math.hypot and CSS hypot() as Apple silicon computes them.
 MANIFEST_FEATURES = frozenset({"apple_icu", "math_library_apple", "form_control_metrics", "capture_speakers",
-                               "webgpu_swiftshader", "swiftshader_subgroups",
+                               "webgpu_swiftshader", "swiftshader_subgroups", "shader_arithmetic",
                                "safari_push", "safari_transport", "safari_image_decoder",
                                "webgpu_gpu_process", "webgl_gpu_process", "capture_groups",
                                "safari_webcodecs",
@@ -844,6 +844,14 @@ def engine_env(
                 out["LDS_SWIFTSHADER_SUBGROUPS"] = f"{sizes[0]}-{sizes[1]}"
             elif device and device.get("safari272"):
                 out["LDS_SWIFTSHADER_SUBGROUPS"] = "32-32"
+        if "shader_arithmetic" in features and "webgl" not in (env.get("host_classes") or ()):
+            from lds.runtime.browser.gpu import shader_arithmetic
+
+            identity = env.get("webgl_identity") or (device or {}).get("gpu_identity") or {}
+            if arithmetic := shader_arithmetic(identity):
+                out["LDS_GPU_ARITHMETIC"] = arithmetic
+                if arithmetic == "mali" and env.get("shader_precision") != "highp":
+                    out["LDS_SWIFTSHADER_FP16"] = "1"
         if "safari_gpu" in features and device and device.get("safari272") in ("mac", "ios"):
             out["LDS_SAFARI_GPU"] = device["safari272"]
             if webgpu and "swiftshader_buffers" in features and device["safari272"] == "mac":
@@ -1858,6 +1866,8 @@ def _launch(
     scale = int(dsf) if float(dsf) == int(dsf) and int(dsf) >= 1 else 1  # GDK scale is integer-only
     where = prefix()
     procenv = {**os.environ, **(runner_env(where) if where else {})}
+    for var in ("LDS_GPU_ARITHMETIC", "LDS_SAFARI_GPU", "LDS_SWIFTSHADER_FP16"):
+        procenv.pop(var, None)
     for var in ("LDS_WEBRTC_UDP_RELAY", "LDS_NEXT_HOP_HEADER", "LDS_ICE_PORTS", "LDS_SAFARI_RTC", "LDS_WEBRTC_CODECS"):
         procenv.pop(var, None)
     if proxy:  # WebKit's DNS prefetch asks the default GProxyResolver (libproxy: these variables), not the WebContext:

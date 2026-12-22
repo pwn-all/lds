@@ -680,6 +680,7 @@ NATIVE_FEATURES = frozenset(
         "media_hw",  # patch 0022: --lds-media-hw
         "packed_targets",  # patch 0164, --lds-swiftshader packed format fallbacks
         "swiftshader_subgroups",  # patch 0182, --lds-swiftshader=sg<min>-<max>
+        "shader_arithmetic",  # patch 0185, --lds-swiftshader arithmetic class
         "swiftshader_ubo",  # patch 0148: --lds-swiftshader=ubo16,ubo32,ubo64 or ubo128
         "swiftshader_limits",  # patch 0023: --lds-swiftshader=limits, SwiftShader's limits up to the device's
         "swiftshader_fp16",  # patch 0024: --lds-swiftshader=fp16, mediump/lowp in binary16 on SwiftShader
@@ -1222,6 +1223,10 @@ BUILD_ONLY_FEATURES = frozenset(
         "profile_hyphenation",  # patch 0151: Mac dictionaries and Android Polish via --lds-api-platform
         "bionic_path_length",  # patch 0152: --lds-libm=bionic for Blink path traversal
         "mac_hyphenation",  # patch 0144, --lds-api-platform=mac limits Minikin dictionaries
+        "mali_shader_arithmetic",  # patch 0186, the Mali mode of shader_arithmetic
+        "mali_vulkan_shaders",  # patch 0187, Vulkan shader options for the Mali class
+        "mali_rasterization",  # patch 0188, wide lines and subpixel grid
+        "metal_remainder",  # patch 0189, fused floating-point remainder on Metal
         "apple_shader_round",  # patch 0145, Metal rounding of exact halves with math_precise
         "native_endings",  # patch 0156, native Blob and File text
         "platform_modifiers",  # patch 0157, keyboard, selection and navigation
@@ -1774,6 +1779,15 @@ def swiftshader_flags(env: BrowserEnvironmentConfig, features: frozenset[str]) -
         return []
     native = "webgl" in env.host_classes  # Device Lab: SwiftShader's own drawing and precision, no GPU class
     modes, precision = [], None if native else shader_precision(env)
+    if (
+        not native
+        and "shader_arithmetic" in features
+        and env.webgl_identity
+        and (arithmetic := gpu.shader_arithmetic(env.webgl_identity.model_dump()))
+    ):
+        modes.append(arithmetic)
+        if arithmetic == "mali" and env.shader_precision is None:
+            precision = "fp16"
     if not native and "swiftshader_ubo" in features and (alignment := uniform_alignment(env)) < 256:
         modes.append(f"ubo{alignment}")
     if not native and "packed_targets" in features:
@@ -1797,10 +1811,20 @@ def swiftshader_flags(env: BrowserEnvironmentConfig, features: frozenset[str]) -
     if precision == "fp16" and "swiftshader_fp16" in features:
         modes.append("fp16")
     gained = gpu.gained_extensions(env.webgl_caps, "swiftshader_ext") or gpu.gained_webgpu_features(webgpu, features)
-    if gained and "swiftshader_ext" in features:
+    mali_uniforms = "mali" in modes and "mali_vulkan_shaders" in features
+    if (gained or mali_uniforms) and "swiftshader_ext" in features:
         modes.append("ext")
     flags = [f"--lds-swiftshader={','.join(modes)}"] if modes else []
     render = WebGLRender(dither=False, math=False) if native else webgl_render(env)
+    if env.webgl_render is None:
+        # Device Lab supplies measured modes. A renderer-only identity can use
+        # the same class defaults without overriding an explicit render profile.
+        if "apple" in modes:
+            render.math_precise = True
+        elif "mali" in modes:
+            render.tan_rcp = True
+            if mali_uniforms:
+                render.dither = True
     if (items := render_items(render, features)) and "swiftshader_render" in features and not native:
         flags.append(f"--lds-swiftshader-render={','.join(items)}")
     # the device's worker threads (patch 0072): how WebGL's and WebGPU's work spreads across them shows their count

@@ -1,0 +1,496 @@
+LDS-Features: mali_shader_arithmetic
+--- a/third_party/swiftshader/src/Pipeline/ShaderCore.hpp
++++ b/third_party/swiftshader/src/Pipeline/ShaderCore.hpp
+@@ -122,7 +122,7 @@
+ // arbitrary data in the payload of a NaN.
+ inline RValue<SIMD::Float> LdsNaN()
+ {
+-	return As<SIMD::Float>(SIMD::Int(0x7FC00000));
++	return As<SIMD::Float>(SIMD::Int(GetGpuArithmetic() == GpuArithmetic::Mali ? 0x7FF00000 : 0x7FC00000));
+ }
+ 
+ inline RValue<SIMD::Float> LdsCanonicalFloat(RValue<SIMD::Float> value)
+--- a/third_party/swiftshader/src/Pipeline/SpirvShader.cpp
++++ b/third_party/swiftshader/src/Pipeline/SpirvShader.cpp
+@@ -25,6 +25,7 @@
+ #include "marl/defer.h"
+ 
+ #include <spirv/unified1/spirv.hpp>
++#include <spirv/unified1/GLSL.std.450.h>
+ 
+ #include <algorithm>
+ #include <cstdlib>
+@@ -2021,7 +2022,7 @@
+ // infinity, values below 2^-14 multiples of 2^-24 (subnormal halves), NaN stays NaN. Adding and
+ // subtracting c = 2^(e + 13), e the lane's exponent (at least 0.5, whose ulp is 2^-24), rounds it
+ // at binary16's ulp in the float unit's own round-to-nearest-even.
+-static SIMD::Float LdsRoundToHalf(RValue<SIMD::Float> x)
++SIMD::Float SpirvEmitter::LdsRoundToHalf(RValue<SIMD::Float> x)
+ {
+ 	SIMD::UInt u = As<SIMD::UInt>(x);
+ 	SIMD::UInt sign = u & SIMD::UInt(0x80000000u);
+@@ -2057,6 +2058,48 @@
+ 	}
+ }
+ 
++bool SpirvEmitter::MaliRelaxed(InsnIterator insn) const
++{
++	return GetGpuArithmetic() == GpuArithmetic::Mali && LdsFp16() &&
++	       shader.GetDecorationsForId(insn.resultId()).RelaxedPrecision;
++}
++
++// A full-width producer can feed a chain of relaxed operations directly.
++// Constants in that chain are still binary16. A half register (including
++// a relaxed uniform load) or a narrow special function ends the chain.
++bool SpirvEmitter::MaliWide(InsnIterator insn) const
++{
++	uint32_t start = 3;
++	switch(insn.opcode())
++	{
++	case spv::OpExtInst:
++		if(insn.word(4) == GLSLstd450Sqrt || insn.word(4) == GLSLstd450InverseSqrt)
++			return false;
++		start = 5;
++		break;
++	case spv::OpFAdd:
++	case spv::OpFSub:
++	case spv::OpFMul:
++	case spv::OpFDiv:
++	case spv::OpFMod:
++	case spv::OpFNegate:
++	case spv::OpVectorTimesScalar:
++	case spv::OpCompositeConstruct:
++		break;
++	default:
++		return false;
++	}
++	bool wide = false;
++	for(uint32_t word = start; word < insn.wordCount(); word++)
++	{
++		auto id = Object::ID(insn.word(word));
++		if(shader.getObject(id).kind == Object::Kind::Constant) continue;
++		if(shader.GetDecorationsForId(id).RelaxedPrecision && !wideResults.count(id)) return false;
++		wide = true;
++	}
++	return wide;
++}
++
+ // Mobile GPUs (Mali, Adreno, PowerVR) compute GLSL ES mediump and lowp in binary16. ANGLE decorates
+ // the loads, arithmetic, built-in function calls and texture fetches of those types
+ // RelaxedPrecision; their float results are rounded here, so each operation's result is the
+@@ -2082,6 +2125,11 @@
+ 	{
+ 		return;  // integers, booleans, pointers, structs: unchanged
+ 	}
++	if(GetGpuArithmetic() == GpuArithmetic::Mali && MaliWide(insn))
++	{
++		wideResults.insert(insn.resultId());
++		return;
++	}
+ 	const std::vector<uint32_t> moved = LdsMovedOperands(insn);
+ 	if(!moved.empty() && std::all_of(moved.begin(), moved.end(), [&](uint32_t w) {
+ 		   return shader.GetDecorationsForId(Object::ID(insn.word(w))).RelaxedPrecision;
+@@ -2732,7 +2780,17 @@
+ 
+ 		for(auto j = 0u; j < srcObjectTy.componentCount; j++)
+ 		{
+-			dst.move(offset++, srcObjectAccess.Float(j));
++			auto value = srcObjectAccess.Float(j);
++			if(srcObject.kind == Object::Kind::Constant && MaliRelaxed(insn) &&
++			   (type.opcode() == spv::OpTypeVector || type.opcode() == spv::OpTypeMatrix) &&
++			   shader.ScalarType(insn.resultTypeId()).opcode() == spv::OpTypeFloat)
++			{
++				dst.move(offset++, LdsRoundToHalf(value));
++			}
++			else
++			{
++				dst.move(offset++, value);
++			}
+ 		}
+ 	}
+ }
+--- a/third_party/swiftshader/src/Pipeline/SpirvShader.hpp
++++ b/third_party/swiftshader/src/Pipeline/SpirvShader.hpp
+@@ -1553,6 +1553,10 @@
+ 	// Local Device Studio (patch 0024): with LDS_SWIFTSHADER_FP16=1, the instruction's float result
+ 	// rounded to binary16 when SPIR-V decorates it RelaxedPrecision.
+ 	void LdsRelax(InsnIterator insn);
++	static SIMD::Float LdsRoundToHalf(RValue<SIMD::Float> x);
++	bool MaliRelaxed(InsnIterator insn) const;
++	bool MaliWide(InsnIterator insn) const;
++	std::unordered_set<Object::ID> wideResults;
+ 	// Local Device Studio (patch 0054): a binary16 result rounded to binary16, a 16-bit integer one wrapped;
+ 	// OpFConvert, OpSConvert, OpUConvert; OpBitcast to or from 16-bit types (false: neither); 16-bit loads and
+ 	// stores of explicitly laid out memory, a value in its 32-bit lane.
+--- a/third_party/swiftshader/src/Pipeline/SpirvShaderArithmetic.cpp
++++ b/third_party/swiftshader/src/Pipeline/SpirvShaderArithmetic.cpp
+@@ -179,6 +179,8 @@
+ 	auto &type = shader.getType(insn.resultTypeId());
+ 	auto src = Operand(shader, *this, insn.word(3));
+ 	const auto gpu = GetGpuArithmetic();
++	const bool mali = gpu == GpuArithmetic::Mali;
++	const bool saturate = mali && shader.executionModel != spv::ExecutionModelGLCompute;
+ 
+ 	bool dstIsPointer = shader.getObject(insn.resultId()).kind == Spirv::Object::Kind::Pointer;
+ 	bool srcIsPointer = src.isPointer();
+@@ -206,6 +208,12 @@
+ 			if(op == spv::OpDPdy) op = spv::OpDPdyFine;
+ 			if(op == spv::OpFwidth) op = spv::OpFwidthFine;
+ 		}
++		// In divergent control flow the coarse derivative reads the first
++		// pair of lanes, with inactive lanes contributing zero. Coverage
++		// helper invocations are active and still participate.
++		auto derivative = [&] {
++			return mali ? As<SIMD::Float>(src.Int(i) & activeLaneMask()) : src.Float(i);
++		};
+ 		switch(op)
+ 		{
+ 		case spv::OpNot:
+@@ -265,11 +273,20 @@
+ 			dst.move(i, -src.Float(i));
+ 			break;
+ 		case spv::OpConvertFToU:
+-			if(gpu == GpuArithmetic::Apple)
++			if(gpu == GpuArithmetic::Apple || mali)
+ 			{
+ 				// Convert within the representable range. The last float below 2^32
+ 				// is 256 short of the boundary. NaN selects zero.
+-				dst.move(i, SIMD::UInt(Min(Max(src.Float(i), 0.0f), 0x1.fffffep31f)));
++				auto converted = SIMD::UInt(Min(Max(src.Float(i), 0.0f), 0x1.fffffep31f));
++				if(saturate)
++				{
++					auto overflow = CmpGE(src.Float(i), SIMD::Float(0x1p32f));
++					dst.move(i, converted | (As<SIMD::UInt>(overflow) & SIMD::UInt(0xFFFFFFFFu)));
++				}
++				else
++				{
++					dst.move(i, converted);
++				}
+ 			}
+ 			else
+ 			{
+@@ -277,10 +294,19 @@
+ 			}
+ 			break;
+ 		case spv::OpConvertFToS:
+-			if(gpu == GpuArithmetic::Apple)
++			if(gpu == GpuArithmetic::Apple || mali)
+ 			{
+ 				auto x = LdsSelectFloat(IsNan(src.Float(i)), SIMD::Float(0.0f), src.Float(i));
+-				dst.move(i, SIMD::Int(Min(Max(x, -0x1p31f), 0x1.fffffep30f)));
++				auto converted = SIMD::Int(Min(Max(x, -0x1p31f), 0x1.fffffep30f));
++				if(saturate)
++				{
++					auto overflow = CmpGE(src.Float(i), SIMD::Float(0x1p31f));
++					dst.move(i, converted | (As<SIMD::Int>(overflow) & SIMD::Int(0x7FFFFFFF)));
++				}
++				else
++				{
++					dst.move(i, converted);
++				}
+ 			}
+ 			else
+ 			{
+@@ -308,15 +334,15 @@
+ 			//    0 1
+ 			//    2 3
+ 			ASSERT(SIMD::Width == 4);  // All cross-lane instructions will need care when using a different width
+-			dst.move(i, SIMD::Float(Extract(src.Float(i), 1) - Extract(src.Float(i), 0)));
++			dst.move(i, SIMD::Float(Extract(derivative(), 1) - Extract(derivative(), 0)));
+ 			break;
+ 		case spv::OpDPdy:
+ 		case spv::OpDPdyCoarse:
+-			dst.move(i, SIMD::Float(Extract(src.Float(i), 2) - Extract(src.Float(i), 0)));
++			dst.move(i, SIMD::Float(Extract(derivative(), 2) - Extract(derivative(), 0)));
+ 			break;
+ 		case spv::OpFwidth:
+ 		case spv::OpFwidthCoarse:
+-			dst.move(i, SIMD::Float(Abs(Extract(src.Float(i), 1) - Extract(src.Float(i), 0)) + Abs(Extract(src.Float(i), 2) - Extract(src.Float(i), 0))));
++			dst.move(i, SIMD::Float(Abs(Extract(derivative(), 1) - Extract(derivative(), 0)) + Abs(Extract(derivative(), 2) - Extract(derivative(), 0))));
+ 			break;
+ 		case spv::OpDPdxFine:
+ 			{
+@@ -383,6 +409,11 @@
+ 	auto lhs = Operand(shader, *this, insn.word(3));
+ 	auto rhs = Operand(shader, *this, insn.word(4));
+ 	const auto gpu = GetGpuArithmetic();
++	const bool mali = gpu == GpuArithmetic::Mali;
++	const bool relaxed = mali && MaliRelaxed(insn);
++	const bool contract = mali && !shader.GetDecorationsForId(insn.resultId()).NoContraction &&
++	                      !shader.GetDecorationsForId(insn.word(3)).NoContraction &&
++	                      shader.ScalarBytes(insn.resultTypeId()) == 4;
+ 	const bool metal = gpu == GpuArithmetic::Apple &&
+ 	                   shader.executionModel != spv::ExecutionModelGLCompute &&
+ 	                   !shader.GetDecorationsForId(insn.resultId()).NoContraction;
+@@ -398,6 +429,11 @@
+ 
+ 	for(auto i = 0u; i < lhsType.componentCount; i++)
+ 	{
++		auto operand = [&](uint32_t word, const Operand &value) -> RValue<SIMD::Float> {
++			if(relaxed && shader.getObject(insn.word(word)).kind == Object::Kind::Constant)
++				return LdsRoundToHalf(value.Float(i));
++			return value.Float(i);
++		};
+ 		switch(insn.opcode())
+ 		{
+ 		case spv::OpIAdd:
+@@ -416,7 +452,11 @@
+ 				b = b | CmpEQ(b, SIMD::Int(0));                                       // prevent divide-by-zero
+ 				a = a | (CmpEQ(a, SIMD::Int(0x80000000)) & CmpEQ(b, SIMD::Int(-1)));  // prevent integer overflow
+ 				auto result = a / b;
+-				if(gpu == GpuArithmetic::Apple)
++				if(mali)
++				{
++					dst.move(i, result & CmpNEQ(rhs.Int(i), SIMD::Int(0)));
++				}
++				else if(gpu == GpuArithmetic::Apple)
+ 				{
+ 					auto zero = CmpEQ(rhs.Int(i), SIMD::Int(0));
+ 					dst.move(i, (zero & lhs.Int(i)) | (~zero & result));
+@@ -431,7 +471,8 @@
+ 			{
+ 				auto zeroMask = As<SIMD::UInt>(CmpEQ(rhs.Int(i), SIMD::Int(0)));
+ 				auto divisor = rhs.UInt(i) | (gpu == GpuArithmetic::Apple ? zeroMask & SIMD::UInt(1) : zeroMask);
+-				dst.move(i, lhs.UInt(i) / divisor);
++				auto quotient = lhs.UInt(i) / divisor;
++				dst.move(i, mali ? quotient & ~zeroMask : quotient);
+ 			}
+ 			break;
+ 		case spv::OpSRem:
+@@ -440,7 +481,15 @@
+ 				SIMD::Int b = rhs.Int(i);
+ 				b = b | CmpEQ(b, SIMD::Int(0));                                       // prevent divide-by-zero
+ 				a = a | (CmpEQ(a, SIMD::Int(0x80000000)) & CmpEQ(b, SIMD::Int(-1)));  // prevent integer overflow
+-				dst.move(i, a % b);
++				if(mali)
++				{
++					auto zero = CmpEQ(rhs.Int(i), SIMD::Int(0));
++					dst.move(i, (zero & lhs.Int(i)) | (~zero & As<SIMD::Int>(a % b)));
++				}
++				else
++				{
++					dst.move(i, a % b);
++				}
+ 			}
+ 			break;
+ 		case spv::OpSMod:
+@@ -458,14 +507,30 @@
+ 				// See also http://mathforum.org/library/drmath/view/52343.html
+ 				auto signDiff = CmpNEQ(CmpGE(a, SIMD::Int(0)), CmpGE(b, SIMD::Int(0)));
+ 				auto fixedMod = mod + (b & CmpNEQ(mod, SIMD::Int(0)) & signDiff);
+-				dst.move(i, As<SIMD::Float>(fixedMod));
++				if(mali)
++				{
++					auto zero = CmpEQ(rhs.Int(i), SIMD::Int(0));
++					dst.move(i, (zero & lhs.Int(i)) | (~zero & As<SIMD::Int>(fixedMod)));
++				}
++				else
++				{
++					dst.move(i, As<SIMD::Float>(fixedMod));
++				}
+ 			}
+ 			break;
+ 		case spv::OpUMod:
+ 			{
+ 				auto zeroMask = As<SIMD::UInt>(CmpEQ(rhs.Int(i), SIMD::Int(0)));
+ 				auto divisor = rhs.UInt(i) | (gpu == GpuArithmetic::Apple ? zeroMask & SIMD::UInt(1) : zeroMask);
+-				dst.move(i, lhs.UInt(i) % divisor);
++				if(mali)
++				{
++					auto zero = CmpEQ(rhs.Int(i), SIMD::Int(0));
++					dst.move(i, (zero & lhs.Int(i)) | (~zero & As<SIMD::Int>(lhs.UInt(i) % divisor)));
++				}
++				else
++				{
++					dst.move(i, lhs.UInt(i) % divisor);
++				}
+ 			}
+ 			break;
+ 		case spv::OpIEqual:
+@@ -501,7 +566,16 @@
+ 			dst.move(i, CmpLE(lhs.Int(i), rhs.Int(i)));
+ 			break;
+ 		case spv::OpFAdd:
+-			dst.move(i, LdsCanonicalFloat(lhs.Float(i) + rhs.Float(i)));
++			if(contract && !relaxed && shader.getObject(insn.word(3)).opcode() == spv::OpFMul &&
++			   !shader.GetDecorationsForId(insn.word(3)).RelaxedPrecision)
++			{
++				auto product = shader.getObject(insn.word(3)).definition;
++				auto x = Operand(shader, *this, product.word(3)).Float(i);
++				auto y = Operand(shader, *this, product.word(4)).Float(i);
++				dst.move(i, LdsCanonicalFloat(rr::FMA(x, y, rhs.Float(i))));
++				break;
++			}
++			dst.move(i, LdsCanonicalFloat(operand(3, lhs) + operand(4, rhs)));
+ 			break;
+ 		case spv::OpFSub:
+ 			{
+@@ -518,11 +592,28 @@
+ 					dst.move(i, LdsCanonicalFloat((base - rhs.Float(i)) + addend));
+ 					break;
+ 				}
+-				dst.move(i, LdsCanonicalFloat(lhs.Float(i) - rhs.Float(i)));
++				dst.move(i, LdsCanonicalFloat(operand(3, lhs) - operand(4, rhs)));
+ 			}
+ 			break;
+ 		case spv::OpFMul:
+-			dst.move(i, LdsCanonicalFloat(lhs.Float(i) * rhs.Float(i)));
++			// Fold a constant offset and scale into one multiply-add. Do not
++			// distribute if the precomputed bias would overflow.
++			if(contract && !relaxed && shader.getObject(insn.word(4)).kind == Object::Kind::Constant)
++			{
++				auto offset = shader.getObject(insn.word(3)).definition;
++				if((offset.opcode() == spv::OpFSub || offset.opcode() == spv::OpFAdd) &&
++				   shader.getObject(offset.word(4)).kind == Object::Kind::Constant &&
++				   !shader.GetDecorationsForId(offset.resultId()).RelaxedPrecision)
++				{
++					auto scale = rhs.Float(i);
++					auto bias = Operand(shader, *this, offset.word(4)).Float(i) * scale;
++					auto x = Operand(shader, *this, offset.word(3)).Float(i);
++					auto fused = rr::FMA(x, scale, offset.opcode() == spv::OpFSub ? -bias : bias);
++					dst.move(i, LdsCanonicalFloat(LdsSelectFloat(IsInf(bias), lhs.Float(i) * scale, fused)));
++					break;
++				}
++			}
++			dst.move(i, LdsCanonicalFloat(operand(3, lhs) * operand(4, rhs)));
+ 			break;
+ 		case spv::OpFDiv:
+ 			// TODO(b/169760262): Optimize using reciprocal instructions (2.5 ULP).
+@@ -532,12 +623,36 @@
+ 				dst.move(i, SIMD::Float(1.0f));
+ 				break;
+ 			}
++			if(mali)
++			{
++				auto result = operand(3, lhs) / operand(4, rhs);
++				dst.move(i, LdsSelectFloat(IsNan(result), As<SIMD::Float>(SIMD::Int(0x7FC40000)), result));
++				break;
++			}
+ 			dst.move(i, LdsCanonicalFloat(lhs.Float(i) / rhs.Float(i)));
+ 			break;
+ 		case spv::OpFMod:
+ 			// TODO(b/126873455): Inaccurate for values greater than 2^24.
+ 			// TODO(b/169760262): Optimize using reciprocal instructions.
+ 			// TODO(b/222218659): Optimize for RelaxedPrecision.
++			if(mali)
++			{
++				auto x = operand(3, lhs);
++				auto y = operand(4, rhs);
++				// For a constant divisor the inverse is folded before
++				// narrowing, independently of the divisor in the final FMA.
++				SIMD::Float quotient = x / y;
++				if(relaxed && shader.getObject(insn.word(4)).kind == Object::Kind::Constant)
++				{
++					auto inverse = SIMD::Float(1.0f) / rhs.Float(i);
++					auto reciprocal = LdsRoundToHalf(inverse);
++					quotient = LdsSelectFloat(IsInf(reciprocal), quotient, x * reciprocal);
++				}
++				if(relaxed) quotient = LdsRoundToHalf(quotient);
++				auto whole = Floor(quotient);
++				dst.move(i, LdsCanonicalFloat(rr::FMA(-whole, y, x)));
++				break;
++			}
+ 			dst.move(i, lhs.Float(i) - rhs.Float(i) * Floor(lhs.Float(i) / rhs.Float(i)));
+ 			break;
+ 		case spv::OpFRem:
+@@ -546,6 +661,12 @@
+ 			dst.move(i, lhs.Float(i) % rhs.Float(i));
+ 			break;
+ 		case spv::OpFOrdEqual:
++			if(mali && shader.executionModel != spv::ExecutionModelGLCompute &&
++			   sameValue(insn.word(3), insn.word(4)))
++			{
++				dst.move(i, SIMD::Int(-1));
++				break;
++			}
+ 			dst.move(i, CmpEQ(lhs.Float(i), rhs.Float(i)));
+ 			break;
+ 		case spv::OpFUnordEqual:
+--- a/third_party/swiftshader/src/Pipeline/SpirvShaderGLSLstd450.cpp
++++ b/third_party/swiftshader/src/Pipeline/SpirvShaderGLSLstd450.cpp
+@@ -644,7 +644,7 @@
+ 
+ 			for(auto i = 0u; i < type.componentCount; i++)
+ 			{
+-				dst.move(i, Asin(val.Float(i), !metal && d.RelaxedPrecision));
++				dst.move(i, Asin(val.Float(i), !metal && !MaliRelaxed(insn) && d.RelaxedPrecision));
+ 			}
+ 		}
+ 		break;
+@@ -699,7 +699,15 @@
+ 
+ 			for(auto i = 0u; i < type.componentCount; i++)
+ 			{
+-				dst.move(i, LdsCanonicalFloat(Tanh(val.Float(i), d.RelaxedPrecision)));
++				auto x = val.Float(i);
++				if(gpu == GpuArithmetic::Mali)
++				{
++					// tanh saturates at unity before exp(x) overflows.
++					auto saturated = LdsSelectFloat(CmpLT(x, SIMD::Float(0.0f)), SIMD::Float(-1.0f), SIMD::Float(1.0f));
++					dst.move(i, LdsSelectFloat(CmpGE(Abs(x), SIMD::Float(10.0f)), saturated, Tanh(x, d.RelaxedPrecision)));
++					break;
++				}
++				dst.move(i, LdsCanonicalFloat(Tanh(x, d.RelaxedPrecision)));
+ 			}
+ 		}
+ 		break;
+@@ -744,7 +752,10 @@
+ 
+ 			for(auto i = 0u; i < type.componentCount; i++)
+ 			{
+-				SIMD::Float result = Atan2(x.Float(i), y.Float(i), d.RelaxedPrecision);
++				SIMD::Float second = y.Float(i);
++				if(MaliRelaxed(insn) && shader.getObject(insn.word(6)).kind == Object::Kind::Constant)
++					second = LdsRoundToHalf(second);
++				SIMD::Float result = Atan2(x.Float(i), second, d.RelaxedPrecision);
+ 				if(metal)
+ 				{
+ 					auto bothZero = CmpEQ(x.Float(i), SIMD::Float(0.0f)) & CmpEQ(y.Float(i), SIMD::Float(0.0f));
+@@ -763,7 +774,9 @@
+ 			for(auto i = 0u; i < type.componentCount; i++)
+ 			{
+ 				auto base = x.Float(i);
+-				auto exponent = y.Float(i);
++				SIMD::Float exponent = y.Float(i);
++				if(MaliRelaxed(insn) && shader.getObject(insn.word(6)).kind == Object::Kind::Constant)
++					exponent = LdsRoundToHalf(exponent);
+ 				SIMD::Float result = Pow(base, exponent, d.RelaxedPrecision);
+ 				if(device)
+ 				{
+@@ -843,6 +856,11 @@
+ 			for(auto i = 0u; i < type.componentCount; i++)
+ 			{
+ 				auto x = val.Float(i);
++				if(MaliRelaxed(insn))
++				{
++					dst.move(i, LdsCanonicalFloat(Sqrt(LdsRoundToHalf(x), false)));
++					continue;
++				}
+ 				SIMD::Float result = Sqrt(x, d.RelaxedPrecision);
+ 				if(safariCompute)
+ 				{
+@@ -859,7 +877,8 @@
+ 
+ 			for(auto i = 0u; i < type.componentCount; i++)
+ 			{
+-				dst.move(i, RcpSqrt(val.Float(i), d.RelaxedPrecision));
++				auto x = val.Float(i);
++				dst.move(i, MaliRelaxed(insn) ? RcpSqrt(LdsRoundToHalf(x), false) : RcpSqrt(x, d.RelaxedPrecision));
+ 			}
+ 		}
+ 		break;
+--- a/third_party/swiftshader/src/System/SwiftConfig.cpp
++++ b/third_party/swiftshader/src/System/SwiftConfig.cpp
+@@ -158,8 +158,10 @@
+ 	cfg.setWorkerThreadCount(threadCount);
+ 	cfg.setWorkerThreadAffinityPolicy(affinityPolicy);
+ 	cfg.setWorkerThreadInitializer([](int) {
+-		sw::CPUID::setFlushToZero(true);
+-		sw::CPUID::setDenormalsAreZero(true);
++		// Set both flags explicitly. Worker threads inherit the parent's MXCSR.
++		const bool flush = GetGpuArithmetic() != GpuArithmetic::Mali;
++		sw::CPUID::setFlushToZero(flush);
++		sw::CPUID::setDenormalsAreZero(flush);
+ 	});
+ 	return cfg;
+ }

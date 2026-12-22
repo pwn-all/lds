@@ -1,0 +1,83 @@
+LDS-Features: mali_vulkan_shaders
+--- a/third_party/angle/src/libANGLE/Shader.cpp
++++ b/third_party/angle/src/libANGLE/Shader.cpp
+@@ -31,6 +31,7 @@
+ #include "libANGLE/Program.h"
+ #include "libANGLE/VaryingPacking.h"
+ #include "libANGLE/ResourceManager.h"
++#include "libANGLE/renderer/ContextImpl.h"
+ #include "libANGLE/renderer/GLImplFactory.h"
+ #include "libANGLE/renderer/ShaderImpl.h"
+ #include "libANGLE/trace.h"
+@@ -723,6 +724,41 @@
+ 
+ std::string Shader::ldsDebugInfo(const Context *context)
+ {
++    // The Mali Vulkan backend compiles for native transform feedback. Compile
++    // that variant on demand, with the same WebGL validation and resources.
++    // The software driver uses ANGLE's storage-buffer implementation for draws.
++    static const bool mali = angle::GetEnvironmentVar("LDS_GPU_ARITHMETIC") == "mali";
++    if (mali && context->isWebGL() && mLdsSource && mState.getShaderType() == ShaderType::Vertex &&
++        mState.mCompileStatus == CompileStatus::COMPILED &&
++        context->getCompiler()->getShaderOutputType() == SH_SPIRV_VULKAN_OUTPUT)
++    {
++        if (!mLdsDebugInfo)
++        {
++            ShaderState variant(ShaderType::Vertex);
++            variant.mSource = mLdsSource;
++            std::unique_ptr<rx::ShaderImpl> impl(context->getImplementation()->createShader(variant));
++            ShCompileOptions options = mLdsOptions;
++            impl->compile(context, &options);
++            options.addVulkanXfbEmulationSupportCode = false;
++            options.addVulkanXfbExtensionSupportCode = true;
++            ShHandle handle = sh::ConstructCompiler(GL_VERTEX_SHADER,
++                Compiler::SelectShaderSpec(context->getState()), SH_SPIRV_VULKAN_OUTPUT,
++                &context->getCompiler()->getBuiltInResources());
++            if (handle)
++            {
++                const char *text = mLdsSource->c_str();
++                if (sh::Compile(handle, &text, 1, options))
++                {
++                    variant.mCompiledState->buildCompiledShaderState(handle, SH_SPIRV_VULKAN_OUTPUT);
++                    mLdsDebugInfo = impl->getDebugInfo();
++                }
++                sh::Destruct(handle);
++            }
++            impl->onDestroy(context);
++        }
++        if (mLdsDebugInfo)
++            return *mLdsDebugInfo;
++    }
+     if (!context->isWebGL() || GetLdsShaderOutput().language.empty() || !mLdsSource ||
+         mState.mCompileStatus != CompileStatus::COMPILED)
+     {
+--- a/third_party/angle/src/libANGLE/renderer/vulkan/vk_renderer.cpp
++++ b/third_party/angle/src/libANGLE/renderer/vulkan/vk_renderer.cpp
+@@ -5787,6 +5787,8 @@
+     const bool isLavapipe =
+         IsLavapipe(mPhysicalDeviceProperties.vendorID, mPhysicalDeviceProperties.deviceID);
+     const bool isSoftwareRenderer = isSwiftShader || isLavapipe;
++    const bool maliArithmetic =
++        isSwiftShader && angle::GetEnvironmentVar("LDS_GPU_ARITHMETIC") == "mali";
+ 
+     const bool isGalaxyS23 =
+         IsGalaxyS23(mPhysicalDeviceProperties.vendorID, mPhysicalDeviceProperties.deviceID);
+@@ -6076,7 +6078,7 @@
+                             isARMProprietary && driverVersion < angle::VersionTriple(38, 1, 0));
+ 
+     ANGLE_FEATURE_CONDITION(&mFeatures, supportsDepthClipControl,
+-                            mDepthClipControlFeatures.depthClipControl == VK_TRUE);
++                            !maliArithmetic && mDepthClipControlFeatures.depthClipControl == VK_TRUE);
+ 
+     ANGLE_FEATURE_CONDITION(
+         &mFeatures, supportsPrimitiveTopologyListRestart,
+@@ -7384,7 +7386,8 @@
+     // them is verified.
+     ANGLE_FEATURE_CONDITION(&mFeatures, convertLowpAndMediumpFloatUniformsTo16Bits,
+                             mFeatures.supports16BitUniformAndStorageBuffer.enabled &&
+-                                mFeatures.supportsShaderFloat16.enabled && isARMProprietary);
++                                mFeatures.supportsShaderFloat16.enabled &&
++                                (isARMProprietary || maliArithmetic));
+ 
+     ANGLE_FEATURE_CONDITION(&mFeatures, supportsUnifiedImageLayouts,
+                             mUnifiedImageLayoutsFeatures.unifiedImageLayouts == VK_TRUE);

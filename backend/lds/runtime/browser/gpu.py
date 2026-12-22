@@ -307,6 +307,31 @@ def gpu_vendor(renderer: str | None) -> str | None:
     return next((v for name, v in SHADER_VENDORS if re.search(rf"\b{name}\b", text)), None)
 
 
+def shader_arithmetic(identity: dict[str, Any]) -> str | None:
+    """The captured device's arithmetic on the software GPU. Prefer the adapter to ANGLE's wrapper."""
+    if identity.get("mode") != "device":
+        return None
+    adapter = identity.get("webgpu") or {}
+    vendor = (adapter.get("vendor") or "").strip().lower()
+    architecture = (adapter.get("architecture") or "").strip().lower()
+    renderer = identity.get("unmasked_renderer") or ""
+    if re.search(r"swiftshader|llvmpipe|software rasterizer|microsoft basic render driver", renderer, re.I):
+        return None
+    fallback = gpu_vendor(renderer) or gpu_vendor(identity.get("unmasked_vendor"))
+    if vendor == "apple" or (not vendor and fallback == "apple"):
+        return "apple"
+    if vendor in ("arm", "mali") or (
+        not vendor
+        and (
+            fallback == "arm"
+            or architecture in ("valhall", "bifrost", "midgard")
+            or re.search(r"\bMali\b", renderer, re.I)
+        )
+    ):
+        return "mali"
+    return "generic" if vendor or architecture or renderer or identity.get("unmasked_vendor") else None
+
+
 def vendor_mismatch(identity: str | None, baseline: dict[str, Any] | None) -> tuple[str, str] | None:
     """(the identity's GPU vendor, this host GPU's) when they differ: a launch on this host's GPU then shows its
     pixels, precision and vendor extensions under another vendor's strings (host_gpu_vendor)."""

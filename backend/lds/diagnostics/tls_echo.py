@@ -438,6 +438,8 @@ def _serve_h2(
             if decoder is not None:
                 with contextlib.suppress(Exception):  # a malformed block: no list, the fingerprint still answers
                     headers = [_header(str(k), str(v)) for k, v in decoder.decode(block)]
+            if any(k == ":path" and v.startswith(CLOSED_PATH) for k, v in headers or []):
+                return
             # the decoded names when there are (a pseudo-header the connection indexed earlier is in the dynamic
             # table, which the static-table reading cannot name: Chrome's :authority on a second request)
             order = ",".join(k[1] for k, _ in headers if k.startswith(":")) if headers else ""
@@ -534,6 +536,10 @@ def parse_syn(packet: bytes, port: int) -> tuple[tuple[str, int], dict[str, Any]
         "ja4t": f"{window}_{'-'.join(kinds)}_{'00' if mss is None else mss}_{'00' if wscale is None else wscale}",
     }  # fmt: skip
     return (socket.inet_ntoa(packet[12:16]), sport), fields
+
+
+# a request under this path gets no answer, only the end of its connection: what a page is told then (messages.js)
+CLOSED_PATH = "/closed/"
 
 
 class _Recent:
@@ -711,7 +717,7 @@ class TlsEcho:
         with contextlib.suppress(OSError):
             if tls.selected_alpn_protocol() == "h2":
                 _serve_h2(tls, f, fp, self, lambda: self._extra(peer, began))
-            elif f.readline():
+            elif (request := f.readline()) and f" {CLOSED_PATH}".encode() not in request:
                 headers = []
                 while (line := f.readline()) not in (b"\r\n", b"\n", b""):
                     k, _, v = line.decode("latin-1").rstrip("\r\n").partition(":")

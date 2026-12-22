@@ -45,7 +45,11 @@ test('a page opened again goes on after the measurement that closed it', async (
   assert.ok(out.every((o) => o.source)) // the catalogue's, a dead page could not say
   const rest = names.slice(at + 1)
   assert.deepEqual(log.filter((x) => typeof x === 'string'), rest)
-  assert.deepEqual(log.filter((_, i) => i % 2), out.slice(at + 1)) // each value is written down before the next one starts
+  // each value is written down before the next one starts, one that is read twice after its first reading too
+  const kept = log.filter((x, i) => typeof x !== 'string' && typeof (log[i + 1] ?? '') === 'string')
+  assert.deepEqual(kept, out.slice(at + 1))
+  const twice = kept.filter((o) => o.note?.startsWith('read twice')).length
+  assert.ok(twice > 0 && log.length === 2 * rest.length + twice)
 })
 
 test('without a browser every probe still gives its observation, none throws', async () => {

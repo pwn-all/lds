@@ -414,7 +414,7 @@ const VERTEX = '#version 300 es\nvoid main() { gl_Position = vec4(gl_VertexID ==
  *  level of a turned footprint, the smaller copies of an image, blending and rounding to 8 bits, the positions of a pixel's
  *  samples, interpolation across a triangle, the sRGB tables. */
 export async function fixedFunction() {
-  let gl
+  let gl, out
   try {
     gl = document.createElement('canvas').getContext('webgl2', { antialias: false })
     if (!gl) return null
@@ -474,7 +474,13 @@ uint b = floatBitsToUint(y); c = vec4(float(b & 255u), float((b >> 8) & 255u), f
     const only = (channel) => Uint8Array.from({ length: channel.length / 4 }, (_, i) => channel[i * 4])
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1)
     gl.pixelStorei(gl.PACK_ALIGNMENT, 1)
-    const out = {}
+    out = {}
+    // a step the driver refuses is named; the others stay
+    const errors = {}
+    const checked = (step) => {
+      const e = gl.getError()
+      if (e) errors[step] = e
+    }
 
     // the weight between two texels, 0 and 1: 256 places of one sixteenth of the way, then the whole way
     texture(gl.LINEAR)
@@ -484,10 +490,16 @@ uint b = floatBitsToUint(y); c = vec4(float(b & 255u), float((b >> 8) & 255u), f
     texture(gl.LINEAR)
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 2, 1, 0, gl.RED, gl.UNSIGNED_BYTE, new Uint8Array([20, 241]))
     out.weight_8bit = floats(256, 1, 'y = textureLod(t, vec2(0.25 + (x + 0.5) / 512.0, 0.5), 0.0).r;')
+    checked('weight')
+
+    // where the nearest texel changes: 256 places around the middle of two
+    texture(gl.NEAREST, gl.NEAREST)
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R16F, 2, 1, 0, gl.RED, gl.FLOAT, new Float32Array([0, 1]))
+    out.nearest = floats(256, 1, 'y = textureLod(t, vec2(0.5 + (x - 127.5) / 65536.0, 0.5), 0.0).r;')
 
     // the mip level: each level of the texture holds its own number
-    const levels = (anisotropy) => {
-      texture(gl.LINEAR_MIPMAP_LINEAR)
+    const levels = (anisotropy, min = gl.LINEAR_MIPMAP_LINEAR) => {
+      texture(min)
       for (let l = 0; l < 9; l++) gl.texImage2D(gl.TEXTURE_2D, l, gl.R16F, 256 >> l, 256 >> l, 0, gl.RED, gl.FLOAT, new Float32Array((256 >> l) ** 2).fill(l))
       if (anisotropy) gl.texParameterf(gl.TEXTURE_2D, anisotropy.TEXTURE_MAX_ANISOTROPY_EXT, 16)
     }
@@ -501,6 +513,9 @@ uint b = floatBitsToUint(y); c = vec4(float(b & 255u), float((b >> 8) & 255u), f
     out.level_turn = floats(64, 1, 'float a = x * 0.0245436926; y = textureGrad(t, vec2(0.5), vec2(cos(a), sin(a)) * 0.025, vec2(-sin(a), cos(a)) * 0.025).r;')
     out.level_stretch = floats(64, 1, 'y = textureGrad(t, vec2(0.5), vec2(0.025, 0.0), vec2(0.0, 0.025 * (1.0 - x / 64.0))).r;')
     out.level_shear = floats(64, 1, 'y = textureGrad(t, vec2(0.5), vec2(0.025, 0.0), vec2(0.025 * x / 64.0, 0.025)).r;')
+    checked('level')
+    levels(null, gl.NEAREST_MIPMAP_NEAREST)
+    out.level_nearest = floats(256, 1, 'y = textureLod(t, vec2(0.5), 0.5 + (x - 127.5) / 4096.0).r;')
     const anisotropy = gl.getExtension('EXT_texture_filter_anisotropic')
     if (anisotropy) {
       levels(anisotropy)
@@ -523,6 +538,7 @@ uint b = floatBitsToUint(y); c = vec4(float(b & 255u), float((b >> 8) & 255u), f
     out.copies = copies(32, 32, gl.RGBA8, [1, 2, 3])
     out.copies_odd = copies(37, 21, gl.RGBA8, [1, 2])
     out.copies_srgb = copies(16, 16, gl.SRGB8_ALPHA8, [1])
+    checked('copies')
 
     // blending into 8 bits: 64 colours by 32 opacities over three backgrounds
     const blended = (from, to) => {
@@ -539,6 +555,7 @@ void main() { float v = (gl_FragCoord.x - 0.5) * 4.0 / 255.0, a = (gl_FragCoord.
       return b64(read(64, 32))
     }
     out.blend = { over: blended('SRC_ALPHA', 'ONE_MINUS_SRC_ALPHA'), premultiplied: blended('ONE', 'ONE_MINUS_SRC_ALPHA'), multiply: blended('DST_COLOR', 'ONE_MINUS_SRC_ALPHA') }
+    checked('blend')
 
     // where a shader's value becomes the next 8-bit step: the first of 256 places from 0.4375 to 0.5625 of a step
     const steps = () => {
@@ -555,6 +572,7 @@ void main() { ivec2 P = ivec2(gl_FragCoord.xy); c = vec4((float(P.y * 4) + 0.437
       })
     }
     out.rounding = steps()
+    checked('rounding')
 
     // a pixel's samples: the share a half-plane covers as its edge moves over the pixel in 64 steps, along x, y and x + y
     out.samples = {}
@@ -588,7 +606,34 @@ gl_Position = vec4((at + q) / vec2(64.0, 3.0) * 2.0 - 1.0, 0.0, 1.0); }`,
       gl.blitFramebuffer(0, 0, 64, 3, 0, 0, 64, 3, gl.COLOR_BUFFER_BIT, gl.NEAREST)
       gl.bindFramebuffer(gl.FRAMEBUFFER, to)
       out.samples[n] = b64(only(read(64, 3)))
+      checked(`samples ${n}`)
     }
+    // the samples an opacity turns on, over four rows of 64 opacities
+    const coverage = target(64, 4, 4)
+    gl.clearColor(0, 0, 0, 0)
+    gl.clear(gl.COLOR_BUFFER_BIT)
+    program('#version 300 es\nprecision highp float; out vec4 c; void main() { c = vec4(1.0, 1.0, 1.0, gl_FragCoord.x / 64.0); }')
+    gl.enable(gl.SAMPLE_ALPHA_TO_COVERAGE)
+    gl.drawArrays(gl.TRIANGLES, 0, 3)
+    gl.disable(gl.SAMPLE_ALPHA_TO_COVERAGE)
+    const covered = target(64, 4)
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, coverage)
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, covered)
+    gl.blitFramebuffer(0, 0, 64, 4, 0, 0, 64, 4, gl.COLOR_BUFFER_BIT, gl.NEAREST)
+    gl.bindFramebuffer(gl.FRAMEBUFFER, covered)
+    out.alpha_to_coverage = b64(only(read(64, 4)))
+    checked('alpha_to_coverage')
+
+    // the pixels of a slanted line
+    target(16, 16)
+    gl.clear(gl.COLOR_BUFFER_BIT)
+    program(
+      '#version 300 es\nprecision highp float; out vec4 c; void main() { c = vec4(1.0); }',
+      '#version 300 es\nvoid main() { gl_Position = vec4((gl_VertexID == 0 ? vec2(1.3, 2.6) : vec2(13.7, 9.2)) / 8.0 - 1.0, 0.0, 1.0); }',
+    )
+    gl.drawArrays(gl.LINES, 0, 2)
+    out.line = Array.from({ length: 16 }, (_, y) => only(read(16, 16)).subarray(y * 16, y * 16 + 16).reduce((n, v, x) => n | (v ? 1 << x : 0), 0))
+    checked('line')
 
     // a value carried across a triangle whose corners are on no pixel, without and with perspective
     target(64, 2)
@@ -609,6 +654,7 @@ v = i == 0 ? 0.1 : i == 1 ? 1.3 : -0.7; gl_Position = vec4((q / vec2(64.0, 2.0) 
     }
     gl.disable(gl.SCISSOR_TEST)
     out.varying = b64(read(64, 2))
+    checked('varying')
 
     // the tables: an 8-bit value as a float, an sRGB value as a linear one, a linear value written as sRGB
     const ramp = Uint8Array.from({ length: 1024 }, (_, i) => i >> 2)
@@ -622,12 +668,17 @@ v = i == 0 ? 0.1 : i == 1 ? 1.3 : -0.7; gl_Position = vec4((q / vec2(64.0, 2.0) 
     program('#version 300 es\nprecision highp float; out vec4 c; void main() { float v = (gl_FragCoord.x - 0.5 + (gl_FragCoord.y - 0.5) * 256.0) / 1023.0; c = vec4(v * v, v * v, v * v, 1.0); }')
     gl.drawArrays(gl.TRIANGLES, 0, 3)
     out.srgb_written = b64(only(read(256, 4)))
+    checked('tables')
 
-    const err = gl.getError()
-    if (err || gl.isContextLost()) throw new Error(gl.isContextLost() ? 'the context was lost' : `WebGL error ${err}`)
+    if (gl.isContextLost()) throw new Error('the context was lost')
+    if (Object.keys(errors).length) out.gl_errors = errors
     return { bytes: JSON.stringify(out).length, ...(await packed(JSON.stringify(out))) }
   } catch (e) {
-    return { error: String(e).slice(0, 200) }
+    const stopped = String(e).slice(0, 200)
+    // a lost context would leave the zeros of new arrays
+    if (!out || !Object.keys(out).length || gl.isContextLost()) return { error: stopped }
+    out.stopped = stopped
+    return { bytes: JSON.stringify(out).length, ...(await packed(JSON.stringify(out))) }
   } finally {
     if (gl) {
       const l = gl.getExtension('WEBGL_lose_context')

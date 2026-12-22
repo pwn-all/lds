@@ -174,6 +174,23 @@ class Parsers(unittest.TestCase):
         self.assertEqual(headers, [["user-agent", "browser"], ["cookie", ""], ["authorization", ""]])
         self.assertEqual(tls_echo._header("Proxy-Authorization", "sample"), ["Proxy-Authorization", ""])
 
+    def test_a_closed_path_ends_the_connection_without_an_answer(self) -> None:
+        for path, answered in ((tls_echo.CLOSED_PATH + "v.mp4", False), ("/", True)):
+            decoder = SimpleNamespace(decode=lambda _, path=path: [(":method", "GET"), (":path", path)])
+            with mock.patch.object(tls_echo, "_decoder", return_value=decoder):
+                self.assertEqual(bool(http2_answers(fixture("chromium158_h2_preface.hex"))), answered)
+        # HTTP/1.1 (a WebSocket's handshake): the request line decides
+        hello = fixture("chromium158_client_hello.hex")
+        for path, answered in ((tls_echo.CLOSED_PATH, False), ("/", True)):
+            request = io.BytesIO(f"GET {path} HTTP/1.1\r\nhost: a.test\r\n\r\n".encode())
+            sent = bytearray()
+            conn = SimpleNamespace(makefile=lambda _, r=request: r, selected_alpn_protocol=lambda: "http/1.1",
+                                   sendall=sent.extend, close=lambda: None)  # fmt: skip
+            echo = SimpleNamespace(_context=lambda c=conn: SimpleNamespace(wrap_socket=lambda *_, **_k: c), requests=0,
+                                   cors_origins=(), alt_svc="", loopback_origins=False)  # fmt: skip
+            tls_echo.TlsEcho._handle(echo, SimpleNamespace(settimeout=lambda _: None, recv=lambda *_: hello))
+            self.assertEqual(bytes(sent).startswith(b"HTTP/1.1 200"), answered)
+
     def test_loopback_origins_reach_the_echo(self) -> None:
         """--loopback-origins: LDS's Device Lab verify page on the visitor's own loopback reads the echo too (without
         it a session's TLS, HTTP/2 and header rows went unobserved); off by default."""
@@ -367,13 +384,16 @@ class Http(unittest.TestCase):
         self.assertIn("frame-ancestors 'none'", h["Content-Security-Policy"])
         self.assertNotIn(str(server.CLOSED_PORT), h["Content-Security-Policy"])
 
-    def test_the_page_may_ask_the_port_nobody_listens_on(self) -> None:
-        rules = dict(r.split(" ", 1) for r in server.csp(None, "a.test").split("; "))
-        closed = f"a.test:{server.CLOSED_PORT}"
-        self.assertEqual(rules["connect-src"], f"'self' https://{closed} wss://{closed}")
-        self.assertTrue(rules["media-src"].endswith(f" https://{closed}"))
+    def test_the_page_may_ask_where_a_connection_ends_unanswered(self) -> None:
+        """The echo's own path for it; without an echo, the port nobody listens on."""
+        for echo, to in (("https://a.test:8443", "a.test:8443"), (None, f"a.test:{server.CLOSED_PORT}")):
+            rules = dict(r.split(" ", 1) for r in server.csp(echo, "a.test").split("; "))
+            self.assertEqual(rules["connect-src"], f"'self' https://{to} wss://{to}")
+            self.assertTrue(rules["media-src"].endswith(f" https://{to}"))
+            self.assertEqual(rules["script-src"], "'self'")
         probe = (Path(server.__file__).parents[1] / "src/core/collect/deep/messages.js").read_text()
         self.assertIn(f"location.hostname}}:{server.CLOSED_PORT}/`", probe)
+        self.assertIn(f"new URL('{tls_echo.CLOSED_PATH}', echo)", probe)
 
     def test_favicon_has_no_content(self) -> None:
         code, headers, body = self.get("/favicon.ico")

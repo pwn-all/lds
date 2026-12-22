@@ -237,8 +237,9 @@ const QUESTIONS = {
       p.onicecandidate = ({ candidate: c }) => (c ? c.candidate.includes(' typ host') && end(c.candidate.includes('.local')) : end(null))
       p.createOffer().then((o) => p.setLocalDescription(o))
     }),
+  // WebKit has no limit and would draw these 12000 by 12000 pixels twice (1.1 GB): only Blink is asked
   decoded_image_limit: () =>
-    shown(
+    !navigator.userAgentData ? null : shown(
       '<div style="width:20000px"><div style="float:left;width:12000px;height:12000px;shape-outside:linear-gradient(black,black)"></div><span>x</span></div>',
       (w) => w.lastElementChild.getBoundingClientRect().left > w.getBoundingClientRect().left,
     ),

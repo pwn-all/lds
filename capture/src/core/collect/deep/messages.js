@@ -16,7 +16,12 @@ const words = (e) => (e instanceof Object ? [String(e.name ?? e.constructor?.nam
 const event = (target, ...names) => new Promise((ok) => names.forEach((n) => target.addEventListener(n, ok, { once: true })))
 
 const JUNK = new Uint8Array(64).fill(7)
-const CLOSED = () => `${location.protocol}//${location.hostname}:10099/` // no server listens there; server.py's policy lets the page ask
+/** Where a connection ends without an answer: the echo server's own path for it, or a port nobody listens on (a firewall
+ *  may leave that one waiting). server.py's policy lets the page ask either. */
+const CLOSED = () => {
+  const echo = globalThis.document?.querySelector?.('meta[name="lds-echo"]')?.content
+  return echo ? new URL('/closed/', echo).href : `${location.protocol}//${location.hostname}:10099/`
+}
 const junk = (type) => new Blob([JUNK], { type })
 /** <video> or <audio> that cannot play: its error, and what play() is refused with. */
 const media = async (tag, src) => {
@@ -79,7 +84,7 @@ const NETWORK = {
 }
 /** A session nobody answers: the refusal and after how many seconds it comes. */
 async function webTransport() {
-  const t = new WebTransport(`https://${location.hostname}:10099/`)
+  const t = new WebTransport(CLOSED()) // the echo reads QUIC and never answers it
   t.closed.catch(() => {})
   const from = performance.now()
   const why = await t.ready.then(() => 'ok', (e) => [...words(e), e.source ?? null])

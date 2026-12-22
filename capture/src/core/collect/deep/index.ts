@@ -127,12 +127,13 @@ export async function collectDeep(o: DeepOptions, onProgress: (label: string, sh
     onProgress(key, out.length / all.length)
     await steps?.start(category, name)
     const first = await observe(category, name, p)
+    // a probe that caught its own failure: an error, with what it did read
+    if (failed(first.value)) Object.assign(first, { status: 'error', note: String((first.value as Record<string, Json>).error).slice(0, 500), value: null })
     if (first.status === 'available' && p.method === 'api' && !ONCE.has(key)) {
+      await steps?.done(first) // kept, should the page end in the second reading
       const second = await observe(category, name, p)
       first.note = JSON.stringify(first.value) === JSON.stringify(second.value) ? 'read twice: the same' : 'read twice: different'
     }
-    // a probe that caught its own failure: an error, with what it did read
-    if (failed(first.value)) Object.assign(first, { status: 'error', note: String((first.value as Record<string, Json>).error).slice(0, 500), value: null })
     await steps?.done(first)
     out.push(first)
   }

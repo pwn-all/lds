@@ -202,12 +202,14 @@ STAGES = ("runs", "complete", "fonts")  # the saves of one capture in their orde
 SAVED_CAPTURES = 1000
 
 
-# nobody listens there: the page asks what each kind of request says about a refused connection (messages.js)
+# nobody listens there: without the echo, whose /closed/ ends a connection unanswered (tls_echo.CLOSED_PATH), the page
+# asks this port what each kind of request says about a refused connection (messages.js)
 CLOSED_PORT = 10099
 
 
 def csp(echo_origin: str | None, host: str | None = None) -> str:
-    closed = f" https://{host}:{CLOSED_PORT}" if host else ""
+    closed = [echo_origin] if echo_origin else [f"https://{host}:{CLOSED_PORT}"] if host else []
+    sockets = [o.replace("https:", "wss:") for o in closed]
     return "; ".join(
         [
             "default-src 'none'",
@@ -215,11 +217,10 @@ def csp(echo_origin: str | None, host: str | None = None) -> str:
             "style-src 'self' 'unsafe-inline'",  # the probes' own style elements; the page has no user content
             "img-src 'self' data: blob:",
             "font-src 'self'",
-            "media-src 'self' blob: mediastream:" + closed,
+            " ".join(["media-src 'self' blob: mediastream:", *closed]),
             "worker-src 'self' blob:",
             "frame-src 'self'",
-            "connect-src 'self'" + (f" {echo_origin}" if echo_origin else "")
-            + (f"{closed} wss://{host}:{CLOSED_PORT}" if host else ""),
+            " ".join(["connect-src 'self'", *closed, *sockets]),
             "base-uri 'none'",
             "form-action 'none'",
             "frame-ancestors 'none'",

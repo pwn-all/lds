@@ -67,7 +67,7 @@ export function deepProbes(o: DeepOptions): DeepProbe[] {
     ['browser', 'icu', api('Intl, \\p{...}, String.prototype.normalize()', icu)],
     ['browser', 'ui_strings', api('validationMessage, <parsererror>, control widths', uiStrings)],
     ['browser', 'load_timing', measure('PerformanceNavigationTiming', loadTiming)],
-    ['browser', 'request_headers', api('the headers of 13 kinds of request, as the server saw them', () => requestHeaders(o.headersUrl), 20000)],
+    ['browser', 'request_headers', api('the headers of 13 kinds of request, 8 of them also with a Referer and a cookie, as the server saw them', () => requestHeaders(o.headersUrl), 30000)],
     ['browser', 'worker_client_hints', api('navigator.userAgentData.getHighEntropyValues() per realm', workerHints)],
     ['capabilities', 'media_devices_before', api('enumerateDevices() before the camera was asked for', devicesBefore)],
     ['capabilities', 'web_crypto', api('crypto.subtle: algorithms and refusals', webCrypto, 25000)],
@@ -90,12 +90,25 @@ export function deepProbes(o: DeepOptions): DeepProbe[] {
 const ONCE = new Set(['browser.request_headers', 'capabilities.media_devices_before', 'capabilities.eme_policy', 'capabilities.media_grid', 'capabilities.ai_availability', 'cpu.instruction_set'])
 const failed = (v: Json) => v !== null && typeof v === 'object' && !Array.isArray(v) && typeof v.error === 'string'
 
-export async function collectDeep(o: DeepOptions, onProgress: (label: string, share: number) => void): Promise<Observation[]> {
+/** Where each step is written down, so that a page that dies in one can go on after it (app/resume.ts). */
+export interface DeepSteps {
+  start(category: Category, name: string): Promise<void>
+  done(o: Observation): Promise<void>
+}
+
+/** `had`: what the page read before it died and was opened again. */
+export async function collectDeep(o: DeepOptions, onProgress: (label: string, share: number) => void, steps?: DeepSteps | null, had: Observation[] = []): Promise<Observation[]> {
   const all = deepProbes(o)
   const out: Observation[] = []
   for (const [category, name, p] of all) {
     const key = `${category}.${name}`
+    const before = had.find((x) => x.category === category && x.name === name)
+    if (before) {
+      out.push({ ...before, source: p.source, method: p.method })
+      continue
+    }
     onProgress(key, out.length / all.length)
+    await steps?.start(category, name)
     const first = await observe(category, name, p)
     if (first.status === 'available' && p.method === 'api' && !ONCE.has(key)) {
       const second = await observe(category, name, p)
@@ -103,6 +116,7 @@ export async function collectDeep(o: DeepOptions, onProgress: (label: string, sh
     }
     // a probe that caught its own failure: an error, with what it did read
     if (failed(first.value)) Object.assign(first, { status: 'error', note: String((first.value as Record<string, Json>).error).slice(0, 500), value: null })
+    await steps?.done(first)
     out.push(first)
   }
   return out

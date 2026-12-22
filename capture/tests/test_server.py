@@ -391,7 +391,7 @@ class Http(unittest.TestCase):
 
     def test_headers_are_noted_per_destination_and_forgotten_once_read(self) -> None:
         rid = "0123456789abcdef" * 2
-        for dest, kind in (("image", None), ("script", "text/javascript"), ("eventsource", "text/event-stream")):
+        for dest, kind in (("image", None), ("script-both", "text/javascript"), ("eventsource", "text/event-stream")):
             code, h, body = self.get(f"/api/headers?id={rid}&d={dest}")
             self.assertEqual((code, body), (200 if kind else 204, b""))
             self.assertTrue(kind is None or h["Content-Type"].startswith(kind))
@@ -404,7 +404,7 @@ class Http(unittest.TestCase):
             self.assertEqual(f.status, 204)
         self.assertIn("beacon", json.loads(self.get(f"/api/headers?report={rid}")[2])["requests"])  # asked for again below
         seen = json.loads(self.get(f"/api/headers?report={rid}&done=1")[2])["requests"]
-        self.assertEqual(list(seen), ["image", "script", "eventsource", "beacon"])
+        self.assertEqual(list(seen), ["image", "script-both", "eventsource", "beacon"])
         self.assertEqual(seen["beacon"][0], ["POST", "HTTP/1.1"])
         names = [k.lower() for k, _ in seen["beacon"][1:]]
         self.assertIn(["Cookie", ""], seen["beacon"])  # that there is one, not what it holds
@@ -413,14 +413,14 @@ class Http(unittest.TestCase):
         self.assertEqual(json.loads(self.get(f"/api/headers?report={rid}")[2])["requests"], {})
 
     def test_noted_headers_are_bounded(self) -> None:
-        for bad in ("id=xyz&d=image", "id=" + "0" * 32, "id=" + "0" * 32 + "&d=../x", "id=" + "0" * 32 + "&d=a&b=c&e=f", ""):
+        for bad in ("id=xyz&d=image", "id=" + "0" * 32, "id=" + "0" * 32 + "&d=../x", "id=" + "0" * 32 + "&d=image-other", "id=" + "0" * 32 + "&d=a&b=c&e=f", ""):
             self.assertEqual(self.get("/api/headers?" + bad)[0], 400, bad)
         for i in range(server.NOTED_CAPTURES + 3):
             self.get(f"/api/headers?id={i:032x}&d=image")
         self.assertEqual(json.loads(self.get(f"/api/headers?report={0:032x}")[2])["requests"], {})  # the oldest went
         last = f"{server.NOTED_CAPTURES + 2:032x}"
         for i in range(server.NOTED_REQUESTS + 3):
-            self.get(f"/api/headers?id={last}&d={'a' * (i % 16 + 1) if i < 16 else 'b' * (i - 15)}")
+            self.get(f"/api/headers?id={last}&d={'abcd'[i // 16] * (i % 16 + 1)}")
         self.assertEqual(len(json.loads(self.get(f"/api/headers?report={last}")[2])["requests"]), server.NOTED_REQUESTS)
 
     def test_the_page_carries_its_navigation_headers_escaped(self) -> None:

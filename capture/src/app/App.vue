@@ -20,7 +20,8 @@ import { keep, newKept, SAVED } from './keep'
 import type { Kept } from './keep'
 import { detectMode } from './mode'
 import { PUBLIC_STUN } from './net'
-import { capture, RUNS, withLocalFonts } from './session'
+import { pendingLog } from './resume'
+import { capture, resumeCapture, RUNS, withLocalFonts } from './session'
 import type { CaptureResult, Progress } from './session'
 
 const mode = detectMode()
@@ -135,18 +136,40 @@ function firstGesture(): void {
   if (plan.start) autoStart() // before any await: its queryLocalFonts() call is still inside this gesture
 }
 onMounted(() => {
+  const was = pendingLog()
+  void was.then((x) => x && goOn(x))
   if (!autosave) return
   addEventListener('click', firstGesture, { once: true, capture: true })
   addEventListener('keydown', firstGesture, { once: true, capture: true })
   // the camera and microphone at once, as the banner says; the capture starts at the first tap, or after 8 s without one
   whenVisible(() => {
     const stop = (m: MediaStream | undefined) => m?.getTracks().forEach((t) => t.stop())
-    void Promise.all([readIceEarly(RUNS), readDevicesEarly()])
+    void was.then((x) => x ? undefined : Promise.all([readIceEarly(RUNS), readDevicesEarly()])
       .then(() => new Promise<void>((seen) => whenVisible(seen))) // the person can have left meanwhile
-      .then(() => navigator.mediaDevices?.getUserMedia({ video: true, audio: true })).then(stop, () => {})
+      .then(() => navigator.mediaDevices?.getUserMedia({ video: true, audio: true })).then(stop, () => {}))
     setTimeout(() => whenVisible(autoStart), 8000)
   })
 })
+/** The browser closed the page in the hardware detail and opened it again: the rest of that capture. */
+async function goOn({ pending, log }: NonNullable<Awaited<ReturnType<typeof pendingLog>>>): Promise<void> {
+  if (phase.value === 'running') return void log.clear() // a tap was quicker: a new capture
+  autoStarted = true
+  removeEventListener('click', firstGesture, true)
+  removeEventListener('keydown', firstGesture, true)
+  phase.value = 'running'
+  const own = (kept = pending.kept ?? newKept())
+  if (autosave) say(own)('The browser closed the page during a measurement. The capture goes on after it: please keep this page open.')
+  progress.value = { run: RUNS, runs: RUNS, label: 'going on', share: 0.75 }
+  try {
+    await new Promise<void>((seen) => whenVisible(seen))
+    result.value = await resumeCapture(mode, pending, log, (p) => (progress.value = p))
+    if (autosave) await keep(result.value, 'complete', own, say(own))
+    phase.value = 'done'
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : String(e)
+    phase.value = 'error'
+  }
+}
 async function start(): Promise<void> {
   if (phase.value === 'running') return // the first click can also reach the Capture button
   autoStarted = true
@@ -161,7 +184,7 @@ async function start(): Promise<void> {
     result.value = await capture(mode, {
       benchmarks: opts.benchmarks, media: opts.media, deep: opts.deep, localFonts, asked, publicStun: opts.publicStun && !server,
       device: { ...device, name: device.name.trim() || 'Device' }, cpuModel: '',
-      beforeDeep: autosave ? (r) => keep(r, 'runs', own, say(own)) : undefined,
+      beforeDeep: autosave ? (r) => keep(r, 'runs', own, say(own)) : undefined, kept: autosave ? own : undefined,
     }, (p) => (progress.value = p))
     if (autosave) {
       await keep(result.value, 'complete', own, say(own), () => lateFonts !== null)
@@ -474,7 +497,7 @@ const seconds = computed(() => (result.value ? Math.round((Date.parse(result.val
     </template>
 
     <footer class="muted small foot">
-      lds-capture · collector {{ COLLECTOR_VERSION }} · no analytics, no cookies<template v-if="!server">, no capture uploads</template>
+      lds-capture · collector {{ COLLECTOR_VERSION }} · no analytics, no tracking<template v-if="!server">, no capture uploads</template>
     </footer>
   </main>
 

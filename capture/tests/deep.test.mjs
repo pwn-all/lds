@@ -29,6 +29,23 @@ test('docs/DEEP.md lists every deep observation once, with whether it varies', (
   for (const [c, n, p] of deepProbes(opts)) assert.equal(kind[`${c}.${n}`], p.method === 'measurement' ? 'varies' : 'stable', `${c}.${n}`)
 })
 
+test('a page opened again goes on after the measurement that closed it', async () => {
+  const at = names.indexOf('capabilities.web_crypto')
+  const had = names.slice(0, at + 1).map((k, i) => {
+    const [category, name] = k.split('.')
+    return { category, name, source: '', method: 'measurement', note: i === at ? 'closed' : '', status: i === at ? 'error' : 'available', value: i === at ? null : i }
+  })
+  const log = []
+  const out = await collectDeep(opts, () => {}, { start: async (c, n) => void log.push(`${c}.${n}`), done: async (o) => void log.push(o) }, had)
+  assert.deepEqual(out.map((o) => `${o.category}.${o.name}`), names)
+  assert.deepEqual(out.slice(0, at).map((o) => o.value), [...Array(at).keys()])
+  assert.deepEqual([out[at].status, out[at].note, out[at].value], ['error', 'closed', null])
+  assert.ok(out.every((o) => o.source)) // the catalogue's, a dead page could not say
+  const rest = names.slice(at + 1)
+  assert.deepEqual(log.filter((x) => typeof x === 'string'), rest)
+  assert.deepEqual(log.filter((_, i) => i % 2), out.slice(at + 1)) // each value is written down before the next one starts
+})
+
 test('without a browser every probe still gives its observation, none throws', async () => {
   const seen = []
   const out = await collectDeep(opts, (label, share) => seen.push([label, share]))

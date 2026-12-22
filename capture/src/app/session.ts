@@ -17,6 +17,9 @@ import type { Mode } from './mode'
 import { PUBLIC_STUN, serverNet, stun } from './net'
 import { exportNoise } from './noise'
 import { pageProbes } from './probes'
+import { beginLog } from './resume'
+import type { DeepLog, Pending } from './resume'
+import type { Kept } from './keep'
 import type { PageProbes } from './probes'
 import { measureParallel } from './parallel'
 import type { Parallel } from './parallel'
@@ -43,6 +46,8 @@ export interface CaptureOptions {
   cpuModel: string
   /** the capture as it stands before the deep part: kept somewhere, a page that dies there loses only that part */
   beforeDeep?: (r: CaptureResult) => Promise<void>
+  /** the saves of this capture, for the page that goes on with it (resume.ts) */
+  kept?: Kept
 }
 export interface Progress {
   run: number
@@ -185,14 +190,31 @@ async function captureAwake(mode: Mode, opts: CaptureOptions, onProgress: (p: Pr
   if (opts.deep) {
     // after the runs, so that nothing here changes what they read
     await Promise.resolve(opts.beforeDeep?.(result)).catch(() => null)
-    const at = (path: string) => new URL(path, document.baseURI).href
-    docs[0]!.observations.push(...(await collectDeep({
-      instructionSetUrl: at('./instruction-set.js'), headersUrl: mode.mode === 'server' ? at('./api/headers') : '',
-      camera,
-    }, (label, part) => onProgress({ run: RUNS, runs: RUNS, label, share: runsShare + (0.99 - runsShare) * part }))))
-    result.finishedAt = new Date().toISOString()
+    const log = await beginLog({ result, camera, kept: opts.kept ?? null })
+    await hardwareDetail(mode, result, camera, onProgress, runsShare, log)
   }
   return result
+}
+
+async function hardwareDetail(mode: Mode, result: CaptureResult, camera: boolean, onProgress: (p: Progress) => void, from: number, log: DeepLog | null, had?: Pending['observations']): Promise<void> {
+  const at = (path: string) => new URL(path, document.baseURI).href
+  result.docs[0]!.observations.push(...(await collectDeep({
+    instructionSetUrl: at('./instruction-set.js'), headersUrl: mode.mode === 'server' ? at('./api/headers') : '', camera,
+  }, (label, part) => onProgress({ run: RUNS, runs: RUNS, label, share: from + (0.99 - from) * part }), log, had)))
+  result.finishedAt = new Date().toISOString()
+  await log?.clear()
+}
+
+/** The rest of a capture whose page died in the hardware detail: everything but the measurement that ended it. */
+export async function resumeCapture(mode: Mode, was: Pending, log: DeepLog, onProgress: (p: Progress) => void): Promise<CaptureResult> {
+  const letGo = stayAwake()
+  try {
+    await readDevicesEarly()
+    await hardwareDetail(mode, was.result, was.camera, onProgress, 0.75, log, was.observations)
+    return was.result
+  } finally {
+    letGo()
+  }
 }
 
 /** The capture with the first run's fonts read again with a Local Font Access list that arrived after the runs (the

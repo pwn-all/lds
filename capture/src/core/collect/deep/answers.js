@@ -114,13 +114,23 @@ export async function requestHeaders(base) {
         ok()
       }
     })
+  // `more`: '', or what else the request carries. This page sends no Referer by itself and has no cookies.
+  const common = (more) => {
+    const referrerPolicy = /referer|both/.test(more) ? 'unsafe-url' : 'no-referrer'
+    const el = (tag, set, into) => load(tag, (e) => ((e.referrerPolicy = referrerPolicy), set(e)), into)
+    return [
+      el('img', (e) => (hidden(e), (e.src = u('image' + more)))),
+      el('link', (e) => ((e.rel = 'stylesheet'), (e.href = u('style' + more))), document.head),
+      el('script', (e) => (e.src = u('script' + more)), document.head),
+      el('script', (e) => ((e.type = 'module'), (e.src = u('module' + more))), document.head),
+      el('iframe', (e) => (hidden(e), (e.src = u('iframe' + more)))),
+      el('link', (e) => ((e.rel = 'preload'), (e.as = 'font'), (e.crossOrigin = 'anonymous'), (e.href = u('font' + more))), document.head),
+      fetch(u('fetch' + more), { referrerPolicy }).catch(() => null),
+      fetch(u('post' + more), { method: 'POST', body: '{}', headers: { 'Content-Type': 'application/json' }, referrerPolicy }).catch(() => null),
+    ]
+  }
   const all = Promise.all([
-    load('img', (e) => (hidden(e), (e.src = u('image')))),
-    load('link', (e) => ((e.rel = 'stylesheet'), (e.href = u('style'))), document.head),
-    load('script', (e) => (e.src = u('script')), document.head),
-    load('script', (e) => ((e.type = 'module'), (e.src = u('module'))), document.head),
-    load('iframe', (e) => (hidden(e), (e.src = u('iframe')))),
-    load('link', (e) => ((e.rel = 'preload'), (e.as = 'font'), (e.crossOrigin = 'anonymous'), (e.href = u('font'))), document.head),
+    ...common(''),
     Promise.race([
       new Promise((ok) => {
         const v = document.createElement('video')
@@ -130,8 +140,6 @@ export async function requestHeaders(base) {
       }),
       sleep(2500),
     ]),
-    fetch(u('fetch')).catch(() => null),
-    fetch(u('post'), { method: 'POST', body: '{}', headers: { 'Content-Type': 'application/json' } }).catch(() => null),
     new Promise((ok) => {
       const x = new XMLHttpRequest()
       x.open('GET', u('xhr'))
@@ -148,6 +156,13 @@ export async function requestHeaders(base) {
     ),
   ])
   await Promise.race([all, sleep(9000)]) // a request that never ends is missing from the report, not the report itself
+  // most requests on the web carry a Referer, a cookie or both, and in some browsers the order of all names follows
+  const cookie = (v) => (document.cookie = `lds=1; path=${new URL(base, document.baseURI).pathname}; samesite=lax; max-age=${v}`)
+  for (const more of ['-referer', '-cookie', '-both']) {
+    if (more === '-cookie') tryv(() => cookie(60))
+    await Promise.race([Promise.all(common(more)), sleep(3000)])
+  }
+  tryv(() => cookie(0))
   const beacon = !!navigator.sendBeacon && navigator.sendBeacon(u('beacon'), 'x')
   const report = (more) =>
     limit(

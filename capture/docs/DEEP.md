@@ -71,7 +71,7 @@ snapshot, under names of their own: no earlier observation changes its shape or 
 | `browser.engine_surface` | Members of 48 built-ins, 10 RegExp and 58 CSS tests, entry types, policy features, media constraints | Engine release, whatever the user agent says | stable |
 | `browser.icu` | Time zone rules, Unicode tables, language data, segmentation | In Safari the iOS or macOS release; elsewhere the browser's | stable |
 | `browser.ui_strings` | Validation messages, XML error texts, widths of localised controls | The interface language and vendor | stable |
-| `browser.request_headers` | The headers of 13 kinds of request and of the navigation, in order (own server only). Behind a proxy (`proxied`) without the proxy's own and without the protocol, which ended there | Engine release, Client Hints on the wire against JavaScript | stable |
+| `browser.request_headers` | The headers of 13 kinds of request and of the navigation, in order (own server only); 8 of the kinds again with a Referer, with a cookie and with both (`image-both`): in some browsers the order of all names follows. Behind a proxy (`proxied`) without the proxy's own and without the protocol, which ended there | Engine release, Client Hints on the wire against JavaScript | stable |
 | `browser.worker_client_hints` | Every high-entropy Client Hint in the page, a frame, a worker and a shared worker | An emulation that covers the page only | stable |
 | `browser.load_timing` | Navigation timing | A proxy or tunnel between the browser and the server | varies |
 | `browser.input_events` | Every pointer, touch and wheel sample since the page opened (at most 400 of each; a pen's id only as 1, 2, …) | Digitiser rate, contact size and pressure steps, mouse polling rate, an emulated touch | varies |

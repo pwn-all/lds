@@ -175,8 +175,9 @@ ACCEPT_CH = ", ".join(
 ACCEPT_CH += ", Downlink, ECT, RTT, Save-Data"
 # GET /api/headers?id=<32 hex>&d=<destination> notes the request's headers; ?report=<id> gives them back, &done=1 for
 # the last time
-HEADERS_ID, DESTINATION = re.compile(r"[0-9a-f]{32}"), re.compile(r"[a-z]{1,16}")
-NOTED_CAPTURES, NOTED_REQUESTS, NOTED_BYTES = 100, 24, 8192
+# (a destination again with "-referer", "-cookie" or "-both": the same request carrying them)
+HEADERS_ID, DESTINATION = re.compile(r"[0-9a-f]{32}"), re.compile(r"[a-z]{1,16}(-(referer|cookie|both))?")
+NOTED_CAPTURES, NOTED_REQUESTS, NOTED_BYTES = 100, 48, 8192
 NOTED_ANSWERS = {  # an empty answer of the type each destination expects
     **dict.fromkeys(("script", "module", "worker"), TYPES[".js"]),
     "style": TYPES[".css"],
@@ -556,7 +557,7 @@ def handler(st: State) -> type[BaseHTTPRequestHandler]:
                     noted[dest] = self.own_headers()
                 while len(st.noted) > NOTED_CAPTURES:
                     st.noted.popitem(last=False)
-            ctype = NOTED_ANSWERS.get(dest)
+            ctype = NOTED_ANSWERS.get(dest.partition("-")[0])
             self.send(200 if ctype else 204, b"", ctype or "text/plain", {"Cache-Control": "no-store"})
 
         def net(self) -> None:

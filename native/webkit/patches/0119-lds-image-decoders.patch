@@ -1,0 +1,873 @@
+Subject: [PATCH] LDS: add runtime-loaded HEIF/HEIC and TIFF image decoders
+LDS-Features: extra_image_decoders
+
+Adds runtime-loaded libheif (HEIC/HEIF still and sequence tracks) and libtiff
+(TIFF) ScalableImageDecoder backends gated on LDS_IMAGE_DECODERS (e.g.
+"heif,tiff" or "tiff"). MIMETypeRegistry and the image Accept header only
+advertise HEIC/HEIF/heic-sequence or TIFF when both requested by
+LDS_IMAGE_DECODERS and backed by a working library and codec plugin at
+runtime. Stock WebKitGTK behaviour is unchanged when LDS_IMAGE_DECODERS is
+unset.
+
+---
+diff --git a/Source/WebCore/platform/image-decoders/LDSExtraImageDecoders.h b/Source/WebCore/platform/image-decoders/LDSExtraImageDecoders.h
+new file mode 100644
+--- /dev/null
++++ b/Source/WebCore/platform/image-decoders/LDSExtraImageDecoders.h
+@@ -0,0 +1,740 @@
++/*
++ * Copyright (C) 2026 LDS contributors.
++ *
++ * Runtime-loaded HEIF/HEIC (libheif) and TIFF (libtiff) image decoders gated
++ * on LDS_IMAGE_DECODERS. Nothing is advertised in MIMETypeRegistry or the
++ * image Accept header unless both requested by LDS_IMAGE_DECODERS and backed
++ * by a working runtime library + codec plugin.
++ */
++
++#pragma once
++
++#include <array>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <dlfcn.h>
++#include <mutex>
++#include <span>
++#include <string_view>
++
++#ifdef LDS_EXTRA_IMAGE_DECODERS_IMPL
++#include "ScalableImageDecoder.h"
++#include "SharedBuffer.h"
++#include <wtf/Vector.h>
++#endif
++
++namespace WebCore::LDSExtraImageDecoders {
++
++inline bool envHasToken(std::string_view token)
++{
++    const char* env = std::getenv("LDS_IMAGE_DECODERS");
++    if (!env || !*env)
++        return false;
++    std::string_view sv(env);
++    size_t pos = 0;
++    while (pos < sv.size()) {
++        while (pos < sv.size() && (sv[pos] == ',' || sv[pos] == ' ' || sv[pos] == '\t'))
++            ++pos;
++        size_t start = pos;
++        while (pos < sv.size() && sv[pos] != ',' && sv[pos] != ' ' && sv[pos] != '\t')
++            ++pos;
++        size_t len = pos - start;
++        if (len == token.size()) {
++            bool match = true;
++            for (size_t i = 0; i < len; ++i) {
++                char a = sv[start + i];
++                char b = token[i];
++                if (a >= 'A' && a <= 'Z')
++                    a = static_cast<char>(a + ('a' - 'A'));
++                if (b >= 'A' && b <= 'Z')
++                    b = static_cast<char>(b + ('a' - 'A'));
++                if (a != b) {
++                    match = false;
++                    break;
++                }
++            }
++            if (match)
++                return true;
++        }
++    }
++    return false;
++}
++
++// --- Minimal libheif C ABI (stable across libheif 1.x; sequence APIs optional) ---
++struct HeifError {
++    int code;
++    int subcode;
++    const char* message;
++};
++struct HeifContext;
++struct HeifImageHandle;
++struct HeifImage;
++struct HeifTrack;
++struct HeifInitParams;
++struct HeifReadingOptions;
++struct HeifDecodingOptions;
++
++static constexpr int HeifErrorOk = 0;
++static constexpr int HeifErrorEndOfSequence = 13;
++static constexpr int HeifCompressionHEVC = 1;
++static constexpr int HeifColorspaceRGB = 1;
++static constexpr int HeifChromaInterleavedRGBA = 11;
++static constexpr int HeifChannelInterleaved = 10;
++
++struct LibHeifAPI {
++    bool available { false };
++    bool sequenceAvailable { false };
++    void* handle { nullptr };
++
++    HeifError (*init)(HeifInitParams*) { nullptr };
++    int (*haveDecoderForFormat)(int) { nullptr };
++    HeifContext* (*contextAlloc)() { nullptr };
++    void (*contextFree)(HeifContext*) { nullptr };
++    HeifError (*readFromMemoryWithoutCopy)(HeifContext*, const void*, size_t, const HeifReadingOptions*) { nullptr };
++    HeifError (*getPrimaryImageHandle)(HeifContext*, HeifImageHandle**) { nullptr };
++    int (*handleGetWidth)(const HeifImageHandle*) { nullptr };
++    int (*handleGetHeight)(const HeifImageHandle*) { nullptr };
++    int (*handleHasAlpha)(const HeifImageHandle*) { nullptr };
++    void (*handleRelease)(const HeifImageHandle*) { nullptr };
++    HeifError (*decodeImage)(const HeifImageHandle*, HeifImage**, int, int, const HeifDecodingOptions*) { nullptr };
++    const uint8_t* (*imageGetPlaneReadonly)(const HeifImage*, int, int*) { nullptr };
++    int (*imageGetWidth)(const HeifImage*, int) { nullptr };
++    int (*imageGetHeight)(const HeifImage*, int) { nullptr };
++    void (*imageRelease)(const HeifImage*) { nullptr };
++
++    // Optional sequence track APIs (libheif >= 1.20)
++    int (*contextHasSequence)(const HeifContext*) { nullptr };
++    uint32_t (*contextGetSequenceTimescale)(const HeifContext*) { nullptr };
++    uint64_t (*contextGetSequenceDuration)(const HeifContext*) { nullptr };
++    HeifTrack* (*contextGetTrack)(const HeifContext*, uint32_t) { nullptr };
++    HeifError (*trackGetImageResolution)(const HeifTrack*, uint16_t*, uint16_t*) { nullptr };
++    uint32_t (*trackGetTimescale)(const HeifTrack*) { nullptr };
++    HeifError (*trackDecodeNextImage)(HeifTrack*, HeifImage**, int, int, const HeifDecodingOptions*) { nullptr };
++    uint32_t (*imageGetDuration)(const HeifImage*) { nullptr };
++    void (*trackRelease)(HeifTrack*) { nullptr };
++};
++
++inline const LibHeifAPI& libHeif()
++{
++    static LibHeifAPI api;
++    static std::once_flag once;
++    std::call_once(once, [] {
++        if (!envHasToken("heif") && !envHasToken("heic"))
++            return;
++        api.handle = dlopen("libheif.so.1", RTLD_LAZY | RTLD_LOCAL);
++        if (!api.handle)
++            return;
++
++        auto sym = [](void* h, const char* name) { return dlsym(h, name); };
++        api.init = reinterpret_cast<decltype(api.init)>(sym(api.handle, "heif_init"));
++        api.haveDecoderForFormat = reinterpret_cast<decltype(api.haveDecoderForFormat)>(sym(api.handle, "heif_have_decoder_for_format"));
++        api.contextAlloc = reinterpret_cast<decltype(api.contextAlloc)>(sym(api.handle, "heif_context_alloc"));
++        api.contextFree = reinterpret_cast<decltype(api.contextFree)>(sym(api.handle, "heif_context_free"));
++        api.readFromMemoryWithoutCopy = reinterpret_cast<decltype(api.readFromMemoryWithoutCopy)>(sym(api.handle, "heif_context_read_from_memory_without_copy"));
++        api.getPrimaryImageHandle = reinterpret_cast<decltype(api.getPrimaryImageHandle)>(sym(api.handle, "heif_context_get_primary_image_handle"));
++        api.handleGetWidth = reinterpret_cast<decltype(api.handleGetWidth)>(sym(api.handle, "heif_image_handle_get_width"));
++        api.handleGetHeight = reinterpret_cast<decltype(api.handleGetHeight)>(sym(api.handle, "heif_image_handle_get_height"));
++        api.handleHasAlpha = reinterpret_cast<decltype(api.handleHasAlpha)>(sym(api.handle, "heif_image_handle_has_alpha_channel"));
++        api.handleRelease = reinterpret_cast<decltype(api.handleRelease)>(sym(api.handle, "heif_image_handle_release"));
++        api.decodeImage = reinterpret_cast<decltype(api.decodeImage)>(sym(api.handle, "heif_decode_image"));
++        api.imageGetPlaneReadonly = reinterpret_cast<decltype(api.imageGetPlaneReadonly)>(sym(api.handle, "heif_image_get_plane_readonly"));
++        api.imageGetWidth = reinterpret_cast<decltype(api.imageGetWidth)>(sym(api.handle, "heif_image_get_width"));
++        api.imageGetHeight = reinterpret_cast<decltype(api.imageGetHeight)>(sym(api.handle, "heif_image_get_height"));
++        api.imageRelease = reinterpret_cast<decltype(api.imageRelease)>(sym(api.handle, "heif_image_release"));
++
++        if (!api.init || !api.haveDecoderForFormat || !api.contextAlloc || !api.contextFree
++            || !api.readFromMemoryWithoutCopy || !api.getPrimaryImageHandle
++            || !api.handleGetWidth || !api.handleGetHeight || !api.handleHasAlpha
++            || !api.handleRelease || !api.decodeImage || !api.imageGetPlaneReadonly
++            || !api.imageGetWidth || !api.imageGetHeight
++            || !api.imageRelease)
++            return;
++
++        HeifError initErr = api.init(nullptr);
++        if (initErr.code != HeifErrorOk)
++            return;
++        if (!api.haveDecoderForFormat(HeifCompressionHEVC))
++            return;
++
++        api.available = true;
++
++        api.contextHasSequence = reinterpret_cast<decltype(api.contextHasSequence)>(sym(api.handle, "heif_context_has_sequence"));
++        api.contextGetSequenceTimescale = reinterpret_cast<decltype(api.contextGetSequenceTimescale)>(sym(api.handle, "heif_context_get_sequence_timescale"));
++        api.contextGetSequenceDuration = reinterpret_cast<decltype(api.contextGetSequenceDuration)>(sym(api.handle, "heif_context_get_sequence_duration"));
++        api.contextGetTrack = reinterpret_cast<decltype(api.contextGetTrack)>(sym(api.handle, "heif_context_get_track"));
++        api.trackGetImageResolution = reinterpret_cast<decltype(api.trackGetImageResolution)>(sym(api.handle, "heif_track_get_image_resolution"));
++        api.trackGetTimescale = reinterpret_cast<decltype(api.trackGetTimescale)>(sym(api.handle, "heif_track_get_timescale"));
++        api.trackDecodeNextImage = reinterpret_cast<decltype(api.trackDecodeNextImage)>(sym(api.handle, "heif_track_decode_next_image"));
++        api.imageGetDuration = reinterpret_cast<decltype(api.imageGetDuration)>(sym(api.handle, "heif_image_get_duration"));
++        api.trackRelease = reinterpret_cast<decltype(api.trackRelease)>(sym(api.handle, "heif_track_release"));
++
++        if (api.contextHasSequence && api.contextGetTrack && api.trackGetImageResolution
++            && api.trackGetTimescale && api.trackDecodeNextImage && api.imageGetDuration
++            && api.trackRelease)
++            api.sequenceAvailable = true;
++    });
++    return api;
++}
++
++// --- Minimal libtiff C ABI (stable across libtiff 4.x / libtiff.so.6 & .5) ---
++struct TiffHandle;
++using TiffReadWriteProc = int64_t (*)(void*, void*, int64_t);
++using TiffSeekProc = uint64_t (*)(void*, uint64_t, int);
++using TiffCloseProc = int (*)(void*);
++using TiffSizeProc = uint64_t (*)(void*);
++using TiffMapFileProc = int (*)(void*, void**, uint64_t*);
++using TiffUnmapFileProc = void (*)(void*, void*, uint64_t);
++using TiffErrorHandler = void (*)(const char*, const char*, va_list);
++
++static constexpr uint32_t TiffTagImageWidth = 256;
++static constexpr uint32_t TiffTagImageLength = 257;
++static constexpr int TiffOrientationTopLeft = 1;
++
++struct LibTiffAPI {
++    bool available { false };
++    void* handle { nullptr };
++
++    TiffHandle* (*clientOpen)(const char*, const char*, void*,
++        TiffReadWriteProc, TiffReadWriteProc, TiffSeekProc, TiffCloseProc,
++        TiffSizeProc, TiffMapFileProc, TiffUnmapFileProc) { nullptr };
++    void (*close)(TiffHandle*) { nullptr };
++    int (*getField)(TiffHandle*, uint32_t, ...) { nullptr };
++    int (*readRGBAImageOriented)(TiffHandle*, uint32_t, uint32_t, uint32_t*, int, int) { nullptr };
++    TiffErrorHandler (*setErrorHandler)(TiffErrorHandler) { nullptr };
++    TiffErrorHandler (*setWarningHandler)(TiffErrorHandler) { nullptr };
++};
++
++inline void quietTiffHandler(const char*, const char*, va_list) { }
++
++inline const LibTiffAPI& libTiff()
++{
++    static LibTiffAPI api;
++    static std::once_flag once;
++    std::call_once(once, [] {
++        if (!envHasToken("tiff"))
++            return;
++        api.handle = dlopen("libtiff.so.6", RTLD_LAZY | RTLD_LOCAL);
++        if (!api.handle)
++            api.handle = dlopen("libtiff.so.5", RTLD_LAZY | RTLD_LOCAL);
++        if (!api.handle)
++            return;
++
++        auto sym = [](void* h, const char* name) { return dlsym(h, name); };
++        api.clientOpen = reinterpret_cast<decltype(api.clientOpen)>(sym(api.handle, "TIFFClientOpen"));
++        api.close = reinterpret_cast<decltype(api.close)>(sym(api.handle, "TIFFClose"));
++        api.getField = reinterpret_cast<decltype(api.getField)>(sym(api.handle, "TIFFGetField"));
++        api.readRGBAImageOriented = reinterpret_cast<decltype(api.readRGBAImageOriented)>(sym(api.handle, "TIFFReadRGBAImageOriented"));
++        api.setErrorHandler = reinterpret_cast<decltype(api.setErrorHandler)>(sym(api.handle, "TIFFSetErrorHandler"));
++        api.setWarningHandler = reinterpret_cast<decltype(api.setWarningHandler)>(sym(api.handle, "TIFFSetWarningHandler"));
++
++        if (!api.clientOpen || !api.close || !api.getField || !api.readRGBAImageOriented)
++            return;
++
++        if (api.setErrorHandler)
++            api.setErrorHandler(&quietTiffHandler);
++        if (api.setWarningHandler)
++            api.setWarningHandler(&quietTiffHandler);
++        api.available = true;
++    });
++    return api;
++}
++
++inline bool heifAvailable() { return libHeif().available; }
++inline bool heifSequenceAvailable() { return libHeif().sequenceAvailable; }
++inline bool tiffAvailable() { return libTiff().available; }
++
++#ifdef LDS_EXTRA_IMAGE_DECODERS_IMPL
++
++inline bool isBrand(std::span<const uint8_t> brand, std::string_view fourcc)
++{
++    return brand.size() >= 4 && fourcc.size() >= 4
++        && brand[0] == static_cast<uint8_t>(fourcc[0])
++        && brand[1] == static_cast<uint8_t>(fourcc[1])
++        && brand[2] == static_cast<uint8_t>(fourcc[2])
++        && brand[3] == static_cast<uint8_t>(fourcc[3]);
++}
++
++inline bool isAVIFBrand(std::span<const uint8_t> brand)
++{
++    return isBrand(brand, "avif") || isBrand(brand, "avis");
++}
++
++inline bool isHEICBrand(std::span<const uint8_t> brand)
++{
++    return isBrand(brand, "heic") || isBrand(brand, "heix")
++        || isBrand(brand, "hevc") || isBrand(brand, "hevx")
++        || isBrand(brand, "heim") || isBrand(brand, "heis")
++        || isBrand(brand, "hevm") || isBrand(brand, "hevs")
++        || isBrand(brand, "msf1");
++}
++
++inline bool matchesHEIFSignature(std::span<const uint8_t> contents, FragmentedSharedBuffer& data)
++{
++    if (!heifAvailable() || contents.size() < 12)
++        return false;
++    if (!isBrand(contents.subspan(4, 4), "ftyp"))
++        return false;
++
++    auto major = contents.subspan(8, 4);
++    if (isAVIFBrand(major))
++        return false;
++    if (isHEICBrand(major))
++        return true;
++
++    if (!isBrand(major, "mif1"))
++        return false;
++
++    uint32_t boxSize = (static_cast<uint32_t>(contents[0]) << 24)
++        | (static_cast<uint32_t>(contents[1]) << 16)
++        | (static_cast<uint32_t>(contents[2]) << 8)
++        | static_cast<uint32_t>(contents[3]);
++    size_t inspectLen = std::min<size_t>({ data.size(), boxSize ? static_cast<size_t>(boxSize) : static_cast<size_t>(256), static_cast<size_t>(256) });
++    if (inspectLen < 20)
++        return false;
++
++    Vector<uint8_t> header(inspectLen);
++    data.copyTo(header.mutableSpan());
++    auto span = header.span();
++    bool sawHEIC = false;
++    for (size_t off = 16; off + 4 <= inspectLen; off += 4) {
++        auto compat = span.subspan(off, 4);
++        if (isAVIFBrand(compat))
++            return false;
++        if (isHEICBrand(compat))
++            sawHEIC = true;
++    }
++    return sawHEIC;
++}
++
++inline bool matchesTIFFSignature(std::span<const uint8_t> contents)
++{
++    if (!tiffAvailable() || contents.size() < 4)
++        return false;
++    bool le = contents[0] == 'I' && contents[1] == 'I' && (contents[2] == 0x2A || contents[2] == 0x2B) && contents[3] == 0x00;
++    bool be = contents[0] == 'M' && contents[1] == 'M' && contents[2] == 0x00 && (contents[3] == 0x2A || contents[3] == 0x2B);
++    return le || be;
++}
++
++WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
++
++class LDSHEIFImageDecoder final : public ScalableImageDecoder {
++public:
++    static Ref<ScalableImageDecoder> create(AlphaOption alphaOption, GammaAndColorProfileOption gammaAndColorProfileOption)
++    {
++        return adoptRef(*new LDSHEIFImageDecoder(alphaOption, gammaAndColorProfileOption));
++    }
++
++    String filenameExtension() const final { return "heic"_s; }
++
++    size_t decodeIfNeededAndGetFrameCount() const final WTF_REQUIRES_LOCK(m_lock)
++    {
++        return m_frameCount ? m_frameCount : 1;
++    }
++
++    RepetitionCount repetitionCount() const final
++    {
++        if (failed() || m_frameCount <= 1)
++            return RepetitionCountOnce;
++        return RepetitionCountInfinite;
++    }
++
++    ScalableImageDecoderFrame* frameBufferAtIndex(size_t index) final WTF_REQUIRES_LOCK(m_lock)
++    {
++        if (failed() || !isSizeAvailable())
++            return nullptr;
++        if (!isAllDataReceived())
++            return nullptr;
++
++        if (!m_decoded)
++            decodeAllFrames();
++        if (failed() || index >= m_frameBufferCache.size())
++            return nullptr;
++        return &m_frameBufferCache[index];
++    }
++
++private:
++    LDSHEIFImageDecoder(AlphaOption alphaOption, GammaAndColorProfileOption gammaAndColorProfileOption)
++        : ScalableImageDecoder(alphaOption, gammaAndColorProfileOption)
++    {
++    }
++
++    static bool copyHeifImageToFrame(const LibHeifAPI& api, HeifImage* img, const IntSize& expectedSize, bool premultiplyAlpha, bool hintAlpha, Seconds duration, ScalableImageDecoderFrame& frame)
++    {
++        int stride = 0;
++        const uint8_t* plane = api.imageGetPlaneReadonly(img, HeifChannelInterleaved, &stride);
++        // The size comes from the container, the pixels from the bitstream: a file can give the two differently.
++        if (!plane || stride < expectedSize.width() * 4
++            || api.imageGetWidth(img, HeifChannelInterleaved) < expectedSize.width()
++            || api.imageGetHeight(img, HeifChannelInterleaved) < expectedSize.height())
++            return false;
++
++        if (frame.isInvalid() && !frame.initialize(expectedSize, premultiplyAlpha))
++            return false;
++
++        frame.setDecodingStatus(DecodingStatus::Partial);
++        auto* backingStore = frame.backingStore();
++        if (!backingStore)
++            return false;
++
++        bool hasAlpha = hintAlpha;
++        int w = expectedSize.width();
++        int h = expectedSize.height();
++        for (int y = 0; y < h; ++y) {
++            const uint8_t* row = plane + static_cast<size_t>(y) * static_cast<size_t>(stride);
++            for (int x = 0; x < w; ++x) {
++                uint8_t r = row[x * 4 + 0];
++                uint8_t g = row[x * 4 + 1];
++                uint8_t b = row[x * 4 + 2];
++                uint8_t a = row[x * 4 + 3];
++                if (a != 255)
++                    hasAlpha = true;
++                backingStore->setPixel(x, y, r, g, b, a);
++            }
++        }
++        frame.setHasAlpha(hasAlpha);
++        frame.setDuration(duration);
++        frame.setDecodingStatus(DecodingStatus::Complete);
++        return true;
++    }
++
++    void tryDecodeSize(bool allDataReceived) final
++    {
++        if (!allDataReceived || !m_data)
++            return;
++
++        const auto& api = libHeif();
++        if (!api.available) {
++            setFailed();
++            return;
++        }
++
++        HeifContext* ctx = api.contextAlloc();
++        if (!ctx) {
++            setFailed();
++            return;
++        }
++
++        auto bytes = m_data->span();
++        HeifError err = api.readFromMemoryWithoutCopy(ctx, bytes.data(), bytes.size(), nullptr);
++        if (err.code != HeifErrorOk) {
++            api.contextFree(ctx);
++            setFailed();
++            return;
++        }
++
++        if (api.sequenceAvailable && api.contextHasSequence(ctx)) {
++            if (HeifTrack* track = api.contextGetTrack(ctx, 0)) {
++                uint16_t tw = 0, th = 0;
++                if (api.trackGetImageResolution(track, &tw, &th).code == HeifErrorOk && tw > 0 && th > 0) {
++                    m_isSequence = true;
++                    m_frameCount = 1;
++                    setSize(IntSize(tw, th));
++                    api.trackRelease(track);
++                    api.contextFree(ctx);
++                    return;
++                }
++                api.trackRelease(track);
++            }
++        }
++
++        HeifImageHandle* imgHandle = nullptr;
++        err = api.getPrimaryImageHandle(ctx, &imgHandle);
++        if (err.code != HeifErrorOk || !imgHandle) {
++            api.contextFree(ctx);
++            setFailed();
++            return;
++        }
++
++        int w = api.handleGetWidth(imgHandle);
++        int h = api.handleGetHeight(imgHandle);
++        api.handleRelease(imgHandle);
++        api.contextFree(ctx);
++
++        if (w <= 0 || h <= 0) {
++            setFailed();
++            return;
++        }
++        m_frameCount = 1;
++        setSize(IntSize(w, h));
++    }
++
++    void decodeAllFrames() WTF_REQUIRES_LOCK(m_lock)
++    {
++        m_decoded = true;
++        const auto& api = libHeif();
++        if (!api.available || !m_data) {
++            setFailed();
++            return;
++        }
++
++        HeifContext* ctx = api.contextAlloc();
++        if (!ctx) {
++            setFailed();
++            return;
++        }
++
++        auto bytes = m_data->span();
++        if (api.readFromMemoryWithoutCopy(ctx, bytes.data(), bytes.size(), nullptr).code != HeifErrorOk) {
++            api.contextFree(ctx);
++            setFailed();
++            return;
++        }
++
++        IntSize expectedSize = size();
++        if (m_isSequence && api.sequenceAvailable && api.contextHasSequence(ctx)) {
++            HeifTrack* track = api.contextGetTrack(ctx, 0);
++            if (!track) {
++                api.contextFree(ctx);
++                setFailed();
++                return;
++            }
++            uint32_t timescale = api.trackGetTimescale(track);
++            if (!timescale)
++                timescale = 1000;
++            uint64_t seqDuration = api.contextGetSequenceDuration ? api.contextGetSequenceDuration(ctx) : 0;
++            uint32_t seqTimescale = api.contextGetSequenceTimescale ? api.contextGetSequenceTimescale(ctx) : timescale;
++            double maxSeconds = (seqDuration && seqDuration != UINT64_MAX && seqTimescale)
++                ? static_cast<double>(seqDuration) / static_cast<double>(seqTimescale)
++                : 0.0;
++
++            static constexpr size_t maxFrames = 256;
++            double elapsedSeconds = 0.0;
++            m_frameBufferCache.clear();
++            for (size_t i = 0; i < maxFrames; ++i) {
++                HeifImage* img = nullptr;
++                HeifError err = api.trackDecodeNextImage(track, &img, HeifColorspaceRGB, HeifChromaInterleavedRGBA, nullptr);
++                if (err.code == HeifErrorEndOfSequence || !img)
++                    break;
++                if (err.code != HeifErrorOk) {
++                    api.imageRelease(img);
++                    break;
++                }
++                uint32_t ticks = api.imageGetDuration(img);
++                double durSec = ticks ? static_cast<double>(ticks) / static_cast<double>(timescale) : 0.1;
++                ScalableImageDecoderFrame frame;
++                bool ok = copyHeifImageToFrame(api, img, expectedSize, m_premultiplyAlpha, false, Seconds(durSec), frame);
++                api.imageRelease(img);
++                if (!ok)
++                    break;
++                m_frameBufferCache.append(WTF::move(frame));
++                elapsedSeconds += durSec;
++                if (maxSeconds > 0.0 && elapsedSeconds >= maxSeconds - 1e-6)
++                    break;
++            }
++            api.trackRelease(track);
++            api.contextFree(ctx);
++            if (m_frameBufferCache.isEmpty()) {
++                setFailed();
++                return;
++            }
++            m_frameCount = m_frameBufferCache.size();
++            return;
++        }
++
++        HeifImageHandle* imgHandle = nullptr;
++        if (api.getPrimaryImageHandle(ctx, &imgHandle).code != HeifErrorOk || !imgHandle) {
++            api.contextFree(ctx);
++            setFailed();
++            return;
++        }
++        bool hintAlpha = api.handleHasAlpha(imgHandle) != 0;
++        HeifImage* img = nullptr;
++        HeifError err = api.decodeImage(imgHandle, &img, HeifColorspaceRGB, HeifChromaInterleavedRGBA, nullptr);
++        api.handleRelease(imgHandle);
++        api.contextFree(ctx);
++        if (err.code != HeifErrorOk || !img) {
++            if (img)
++                api.imageRelease(img);
++            setFailed();
++            return;
++        }
++
++        m_frameBufferCache.resize(1);
++        bool ok = copyHeifImageToFrame(api, img, expectedSize, m_premultiplyAlpha, hintAlpha, Seconds(0), m_frameBufferCache[0]);
++        api.imageRelease(img);
++        if (!ok)
++            setFailed();
++    }
++
++    size_t m_frameCount { 0 };
++    bool m_isSequence { false };
++    bool m_decoded { false };
++};
++
++class LDSTIFFImageDecoder final : public ScalableImageDecoder {
++public:
++    static Ref<ScalableImageDecoder> create(AlphaOption alphaOption, GammaAndColorProfileOption gammaAndColorProfileOption)
++    {
++        return adoptRef(*new LDSTIFFImageDecoder(alphaOption, gammaAndColorProfileOption));
++    }
++
++    String filenameExtension() const final { return "tiff"_s; }
++
++    ScalableImageDecoderFrame* frameBufferAtIndex(size_t index) final WTF_REQUIRES_LOCK(m_lock)
++    {
++        if (index || failed() || !isSizeAvailable() || !isAllDataReceived())
++            return nullptr;
++        if (m_frameBufferCache.isEmpty())
++            m_frameBufferCache.resize(1);
++        auto& frame = m_frameBufferCache[0];
++        if (frame.isComplete())
++            return &frame;
++
++        decodeFrame(frame);
++        return failed() ? nullptr : &frame;
++    }
++
++private:
++    struct MemoryStream {
++        const uint8_t* data;
++        size_t size;
++        size_t offset;
++    };
++
++    static int64_t readProc(void* client, void* buf, int64_t len)
++    {
++        auto* s = static_cast<MemoryStream*>(client);
++        if (len <= 0 || s->offset >= s->size)
++            return 0;
++        size_t avail = s->size - s->offset;
++        size_t toRead = static_cast<size_t>(len) < avail ? static_cast<size_t>(len) : avail;
++        std::memcpy(buf, s->data + s->offset, toRead);
++        s->offset += toRead;
++        return static_cast<int64_t>(toRead);
++    }
++
++    static int64_t writeProc(void*, void*, int64_t) { return 0; }
++
++    static uint64_t seekProc(void* client, uint64_t off, int whence)
++    {
++        auto* s = static_cast<MemoryStream*>(client);
++        int64_t base = 0;
++        if (whence == SEEK_CUR)
++            base = static_cast<int64_t>(s->offset);
++        else if (whence == SEEK_END)
++            base = static_cast<int64_t>(s->size);
++        else if (whence != SEEK_SET)
++            return static_cast<uint64_t>(-1);
++
++        int64_t target = base + static_cast<int64_t>(off);
++        if (target < 0)
++            return static_cast<uint64_t>(-1);
++        s->offset = static_cast<size_t>(target);
++        return static_cast<uint64_t>(s->offset);
++    }
++
++    static int closeProc(void*) { return 0; }
++
++    static uint64_t sizeProc(void* client)
++    {
++        return static_cast<uint64_t>(static_cast<MemoryStream*>(client)->size);
++    }
++
++    static int mapProc(void*, void**, uint64_t*) { return 0; }
++    static void unmapProc(void*, void*, uint64_t) { }
++
++    LDSTIFFImageDecoder(AlphaOption alphaOption, GammaAndColorProfileOption gammaAndColorProfileOption)
++        : ScalableImageDecoder(alphaOption, gammaAndColorProfileOption)
++    {
++    }
++
++    TiffHandle* openMemoryTiff(MemoryStream& stream) const
++    {
++        const auto& api = libTiff();
++        if (!api.available || !m_data)
++            return nullptr;
++        auto bytes = m_data->span();
++        stream = { bytes.data(), bytes.size(), 0 };
++        return api.clientOpen("memory.tiff", "rm", &stream,
++            &readProc, &writeProc, &seekProc, &closeProc, &sizeProc, &mapProc, &unmapProc);
++    }
++
++    void tryDecodeSize(bool allDataReceived) final
++    {
++        if (!allDataReceived || !m_data)
++            return;
++        const auto& api = libTiff();
++        MemoryStream stream { };
++        TiffHandle* tif = openMemoryTiff(stream);
++        if (!tif) {
++            setFailed();
++            return;
++        }
++        uint32_t w = 0, h = 0;
++        int okW = api.getField(tif, TiffTagImageWidth, &w);
++        int okH = api.getField(tif, TiffTagImageLength, &h);
++        api.close(tif);
++        if (!okW || !okH || !w || !h || w > 32768 || h > 32768) {
++            setFailed();
++            return;
++        }
++        setSize(IntSize(static_cast<int>(w), static_cast<int>(h)));
++    }
++
++    void decodeFrame(ScalableImageDecoderFrame& frame) WTF_REQUIRES_LOCK(m_lock)
++    {
++        const auto& api = libTiff();
++        MemoryStream stream { };
++        TiffHandle* tif = openMemoryTiff(stream);
++        if (!tif) {
++            setFailed();
++            return;
++        }
++
++        IntSize sz = size();
++        uint32_t w = static_cast<uint32_t>(sz.width());
++        uint32_t h = static_cast<uint32_t>(sz.height());
++        size_t pixelCount = static_cast<size_t>(w) * static_cast<size_t>(h);
++        Vector<uint32_t> raster;
++        if (!raster.tryReserveInitialCapacity(pixelCount)) {
++            api.close(tif);
++            setFailed();
++            return;
++        }
++        raster.grow(pixelCount);
++        raster.fill(0); // libtiff leaves the rows of a damaged strip as they were
++
++        int ok = api.readRGBAImageOriented(tif, w, h, raster.mutableSpan().data(), TiffOrientationTopLeft, 0);
++        api.close(tif);
++        if (!ok) {
++            setFailed();
++            return;
++        }
++
++        if (frame.isInvalid() && !frame.initialize(sz, m_premultiplyAlpha)) {
++            setFailed();
++            return;
++        }
++
++        frame.setDecodingStatus(DecodingStatus::Partial);
++        auto* backingStore = frame.backingStore();
++        if (!backingStore) {
++            setFailed();
++            return;
++        }
++
++        bool hasAlpha = false;
++        const uint32_t* src = raster.span().data();
++        for (uint32_t y = 0; y < h; ++y) {
++            for (uint32_t x = 0; x < w; ++x) {
++                uint32_t p = src[static_cast<size_t>(y) * w + x];
++                uint8_t r = static_cast<uint8_t>(p & 0xFF);
++                uint8_t g = static_cast<uint8_t>((p >> 8) & 0xFF);
++                uint8_t b = static_cast<uint8_t>((p >> 16) & 0xFF);
++                uint8_t a = static_cast<uint8_t>((p >> 24) & 0xFF);
++                if (a != 255)
++                    hasAlpha = true;
++                backingStore->setPixel(static_cast<int>(x), static_cast<int>(y), r, g, b, a);
++            }
++        }
++        frame.setHasAlpha(hasAlpha);
++        frame.setDecodingStatus(DecodingStatus::Complete);
++    }
++};
++
++WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
++
++#endif // LDS_EXTRA_IMAGE_DECODERS_IMPL
++
++} // namespace WebCore::LDSExtraImageDecoders
+--- a/Source/WebCore/loader/cache/CachedResourceRequest.cpp
++++ b/Source/WebCore/loader/cache/CachedResourceRequest.cpp
+@@ -27,6 +27,10 @@
+ #include "config.h"
+ #include "CachedResourceRequest.h"
+ 
++#if !PLATFORM(COCOA)
++#include "LDSExtraImageDecoders.h"
++#endif
++
+ #include "CachePolicy.h"
+ #include "CachedResourceLoader.h"
+ #include "CachedResourceRequestInitiatorTypes.h"
+@@ -152,6 +156,12 @@
+ #endif
+ #if HAVE(HEIC)
+         builder.append("image/heic,image/heic-sequence,"_s);
++#elif !PLATFORM(COCOA)
++        if (LDSExtraImageDecoders::heifAvailable()) {
++            builder.append("image/heic,"_s);
++            if (LDSExtraImageDecoders::heifSequenceAvailable())
++                builder.append("image/heic-sequence,"_s);
++        }
+ #endif
+         return builder.toString();
+     }();
+--- a/Source/WebCore/platform/MIMETypeRegistry.cpp
++++ b/Source/WebCore/platform/MIMETypeRegistry.cpp
+@@ -27,6 +27,10 @@
+ #include "config.h"
+ #include "MIMETypeRegistry.h"
+ 
++#if !PLATFORM(COCOA)
++#include "LDSExtraImageDecoders.h"
++#endif
++
+ #include "DeprecatedGlobalSettings.h"
+ #include "HTTPParsers.h"
+ #include "MediaPlayer.h"
+@@ -187,6 +191,30 @@
+ 
+ FixedVector<ASCIILiteral> MIMETypeRegistry::supportedImageMIMETypes()
+ {
++#if !PLATFORM(COCOA)
++    bool hasHeif = LDSExtraImageDecoders::heifAvailable();
++    bool hasHeifSeq = LDSExtraImageDecoders::heifSequenceAvailable();
++    bool hasTiff = LDSExtraImageDecoders::tiffAvailable();
++    if (hasHeif || hasTiff) {
++        Vector<ASCIILiteral> result;
++        result.reserveInitialCapacity(supportedImageMIMETypeSet.array().size() + 6);
++        for (auto literal : supportedImageMIMETypeSet.array())
++            result.append(literal.literal);
++        if (hasHeif) {
++            result.append("image/heic"_s);
++            result.append("image/heif"_s);
++            if (hasHeifSeq) {
++                result.append("image/heic-sequence"_s);
++                result.append("image/heif-sequence"_s);
++            }
++        }
++        if (hasTiff) {
++            result.append("image/tiff"_s);
++            result.append("image/tif"_s);
++        }
++        return FixedVector<ASCIILiteral>(WTF::move(result));
++    }
++#endif
+     return makeFixedVector(supportedImageMIMETypeSet.array());
+ }
+ 
+@@ -445,6 +473,18 @@
+     String normalizedMIMEType = normalizedImageMIMEType(mimeType);
+     if (supportedImageMIMETypeSet.contains(normalizedMIMEType))
+         return true;
++#if !PLATFORM(COCOA)
++    if (LDSExtraImageDecoders::heifAvailable()) {
++        if (normalizedMIMEType == "image/heic"_s || normalizedMIMEType == "image/heif"_s)
++            return true;
++        if (LDSExtraImageDecoders::heifSequenceAvailable()
++            && (normalizedMIMEType == "image/heic-sequence"_s || normalizedMIMEType == "image/heif-sequence"_s))
++            return true;
++    }
++    if (LDSExtraImageDecoders::tiffAvailable()
++        && (normalizedMIMEType == "image/tiff"_s || normalizedMIMEType == "image/tif"_s))
++        return true;
++#endif
+     return additionalSupportedImageMIMETypes().contains(normalizedMIMEType);
+ }
+ 
+--- a/Source/WebCore/platform/image-decoders/ScalableImageDecoder.cpp
++++ b/Source/WebCore/platform/image-decoders/ScalableImageDecoder.cpp
+@@ -42,6 +42,11 @@
+ #include "JPEGXLImageDecoder.h"
+ #endif
+ 
++#if !PLATFORM(COCOA)
++#define LDS_EXTRA_IMAGE_DECODERS_IMPL
++#include "LDSExtraImageDecoders.h"
++#endif
++
+ #if USE(CG)
+ #include "ImageDecoderCG.h"
+ #include <ImageIO/ImageIO.h>
+@@ -159,6 +164,12 @@
+ 
+     if (matchesWebPSignature(contentsSpan))
+         return WEBPImageDecoder::create(alphaOption, gammaAndColorProfileOption);
++
++    if (LDSExtraImageDecoders::matchesTIFFSignature(contentsSpan))
++        return LDSExtraImageDecoders::LDSTIFFImageDecoder::create(alphaOption, gammaAndColorProfileOption);
++
++    if (LDSExtraImageDecoders::matchesHEIFSignature(contentsSpan, data))
++        return LDSExtraImageDecoders::LDSHEIFImageDecoder::create(alphaOption, gammaAndColorProfileOption);
+ #endif
+ 
+ #if USE(AVIF)

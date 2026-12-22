@@ -243,6 +243,82 @@ class Input:
                    self.keyboard)  # fmt: skip
 
 
+_LANG_DEFAULT_REGION = {
+    "ar": "ar_SA",
+    "bg": "bg_BG",
+    "ca": "ca_ES",
+    "cs": "cs_CZ",
+    "da": "da_DK",
+    "de": "de_DE",
+    "el": "el_GR",
+    "en": "en_US",
+    "es": "es_ES",
+    "fi": "fi_FI",
+    "fr": "fr_FR",
+    "he": "he_IL",
+    "hi": "hi_IN",
+    "hr": "hr_HR",
+    "hu": "hu_HU",
+    "id": "id_ID",
+    "it": "it_IT",
+    "ja": "ja_JP",
+    "ko": "ko_KR",
+    "nb": "nb_NO",
+    "nl": "nl_NL",
+    "no": "nb_NO",
+    "pl": "pl_PL",
+    "pt": "pt_PT",
+    "ro": "ro_RO",
+    "ru": "ru_RU",
+    "sk": "sk_SK",
+    "sl": "sl_SI",
+    "sr": "sr_RS",
+    "sv": "sv_SE",
+    "th": "th_TH",
+    "tr": "tr_TR",
+    "uk": "uk_UA",
+    "vi": "vi_VN",
+    "zh": "zh_CN",
+}
+
+
+def _posix_locale_env(tag: str) -> tuple[str, str]:
+    """Return (LC_ALL/LANG value, LANGUAGE value) for a BCP 47 locale tag so glibc setlocale(), ICU, and gettext
+    all resolve it (bare language tags like 'ru' fail setlocale as 'ru.UTF-8' and fall back to 'C')."""
+    import contextlib
+    import locale as _locale
+
+    raw = tag.strip().split(".", 1)[0].split("@", 1)[0]
+    parts = [p for p in raw.replace("_", "-").split("-") if p]
+    if not parts:
+        return "C.UTF-8", ""
+    lang = parts[0].lower()
+    region = next((p.upper() for p in parts[1:] if len(p) == 2 and p.isalpha()), None)
+    if lang == "zh" and not region:
+        script = next((p.lower() for p in parts[1:] if len(p) == 4 and p.isalpha()), "")
+        region = "TW" if script == "hant" else "CN"
+    posix = f"{lang}_{region}" if region else _LANG_DEFAULT_REGION.get(lang, f"{lang}_{lang.upper()}")
+    language = f"{posix}:{lang}" if posix != lang else lang
+    # Verify glibc actually has this UTF-8 locale; if not, keep gettext/LANGUAGE working with en_US.UTF-8 / C.UTF-8.
+    chosen = f"{posix}.UTF-8"
+    with contextlib.suppress(_locale.Error):
+        prev = _locale.setlocale(_locale.LC_CTYPE)
+        try:
+            _locale.setlocale(_locale.LC_CTYPE, chosen)
+        except _locale.Error:
+            for fb in ("en_US.UTF-8", "C.UTF-8"):
+                try:
+                    _locale.setlocale(_locale.LC_CTYPE, fb)
+                    chosen = fb
+                    break
+                except _locale.Error:
+                    continue
+        finally:
+            with contextlib.suppress(_locale.Error):
+                _locale.setlocale(_locale.LC_CTYPE, prev)
+    return chosen, language
+
+
 def main() -> None:
     try:
         req = json.loads(sys.stdin.readline() or "{}")
@@ -258,8 +334,10 @@ def main() -> None:
     if env.get("timezone"):
         os.environ["TZ"] = str(env["timezone"])
     if env.get("locale"):
-        loc = str(env["locale"]).replace("-", "_")
-        os.environ["LC_ALL"] = os.environ["LANG"] = f"{loc}.UTF-8"
+        lc, language = _posix_locale_env(str(env["locale"]))
+        os.environ["LC_ALL"] = os.environ["LANG"] = lc
+        if language:
+            os.environ["LANGUAGE"] = language
 
     try:
         import gi

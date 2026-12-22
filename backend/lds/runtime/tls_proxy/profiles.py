@@ -86,23 +86,40 @@ def impersonate_for_doc(doc: Any, identity: str = "device") -> str | None:
 # in this order, on every request; accept-encoding is "gzip, deflate, br, zstd" (WebKitGTK sends "gzip, deflate, br").
 SAFARI_TAIL = ("accept-language", "priority", "accept-encoding")
 SAFARI_ACCEPT_ENCODING = "gzip, deflate, br, zstd"
-# Safari's priority (RFC 9218) by Sec-Fetch-Dest where a capture shows it: fetch() "u=3, i" (the echo captures), a
-# navigation "u=0, i" (curl-impersonate's safari270 model). Shortcut: other destinations (scripts, images, styles)
-# get none, as WebKitGTK sends none; add theirs from a Safari capture of subresources.
-SAFARI_PRIORITY = {"empty": "u=3, i", "document": "u=0, i"}
-SAFARI_NAVIGATION = ["sec-fetch-dest", "user-agent", "accept", "sec-fetch-site", "sec-fetch-mode", *SAFARI_TAIL]
+# Safari's priority (RFC 9218) by Sec-Fetch-Dest, as Safari 27.3 on a Mac sent it (its media stack asks for audio as
+# for video). Not captured, so without one: track, manifest, object, shared and service workers.
+SAFARI_PRIORITY = {
+    **dict.fromkeys(("document", "iframe"), "u=0, i"),
+    **dict.fromkeys(("style", "script"), "u=1, i"),
+    **dict.fromkeys(("empty", "font", "worker", "video", "audio"), "u=3, i"),
+    "image": "u=5, i",
+}
+SAFARI_BEACON_PRIORITY = "u=7, i"  # a POST with Sec-Fetch-Dest empty and Sec-Fetch-Mode no-cors
+SAFARI_SUBRESOURCE = ["sec-fetch-dest", "user-agent", "accept", "sec-fetch-site", "sec-fetch-mode", *SAFARI_TAIL]
+SAFARI_CORS = ["sec-fetch-dest", "user-agent", "accept", "sec-fetch-site", "origin", "sec-fetch-mode", *SAFARI_TAIL]
+SAFARI_MEDIA = ["accept", "accept-encoding", "x-playback-session-id", "sec-fetch-site", "range", "sec-fetch-mode",
+                "user-agent", "sec-fetch-dest", "accept-language", "priority"]  # fmt: skip
 # Safari's whole order where a capture has the request's set of names: CFNetwork keeps headers in a hash table, so
 # the order follows the set of names and differs between macOS and iOS (cache-control and sec-fetch-dest swap)
 SAFARI_ORDERS = {
     "macos": [
         ["accept", "sec-fetch-site", "origin", "pragma", "sec-fetch-mode", "user-agent", "sec-fetch-dest",
-         "cache-control", *SAFARI_TAIL],  # fetch(), the echo captures
-        SAFARI_NAVIGATION,  # curl-impersonate's safari270 model
+         "cache-control", *SAFARI_TAIL],  # fetch() with cache: no-store, the echo captures
+        SAFARI_SUBRESOURCE,  # a navigation, frame, image, style, script, worker, same-origin fetch()
+        SAFARI_CORS,  # a module script, a font
+        ["accept", "content-type", "origin", "sec-fetch-site", "sec-fetch-mode", "user-agent", "sec-fetch-dest",
+         *SAFARI_TAIL],  # fetch() with a body
+        ["accept", "content-type", "origin", "sec-fetch-site", "sec-fetch-mode", "user-agent", "cache-control",
+         "sec-fetch-dest", *SAFARI_TAIL],  # sendBeacon()
+        ["accept", "sec-fetch-site", "pragma", "sec-fetch-mode", "user-agent", "sec-fetch-dest", "cache-control",
+         *SAFARI_TAIL],  # EventSource
+        SAFARI_MEDIA,
     ],
     "ios": [
         ["accept", "sec-fetch-site", "origin", "pragma", "sec-fetch-mode", "user-agent", "cache-control",
          "sec-fetch-dest", *SAFARI_TAIL],
-        SAFARI_NAVIGATION,  # curl-impersonate's safari270_ios model (its upgrade-insecure-requests aside)
+        SAFARI_SUBRESOURCE,  # curl-impersonate's safari270_ios model (its upgrade-insecure-requests aside)
+        SAFARI_MEDIA,
     ],
 }  # fmt: skip
 # Chrome on iOS (WebKit in Chrome's own app) sends fetch()'s headers in macOS Safari's order, not in Safari's on the
@@ -129,7 +146,9 @@ def request_headers(
     if not (target or "").startswith("safari"):
         return out
     dest = next((v for k, v in out if k.lower() == "sec-fetch-dest"), None)
-    if "priority" not in names and (priority := SAFARI_PRIORITY.get(dest or "")):
+    mode = next((v for k, v in out if k.lower() == "sec-fetch-mode"), None)
+    priority = SAFARI_BEACON_PRIORITY if (dest, mode) == ("empty", "no-cors") else SAFARI_PRIORITY.get(dest or "")
+    if "priority" not in names and priority:
         out.append(("priority", priority))  # curl leaves it out of HTTP/1.1 itself, as Safari does
     out = [(k, SAFARI_ACCEPT_ENCODING if k.lower() == "accept-encoding" and v and "gzip" in v else v) for k, v in out]
     sent = {k.lower() for k, v in out if v is not None}

@@ -3,8 +3,8 @@ LDS-Features: safari_media_requests
 
 When LDS_MEDIA_REQUESTS=safari is set, GStreamer's WebKitWebSrc sends
 Accept-Encoding: identity, a per-playback uppercase UUID v4
-X-Playback-Session-Id header, and an initial Range: bytes=0-1 probe (continuing
-from byte 2 on 206 Partial Content or streaming normally on 200 OK), while
+X-Playback-Session-Id header, an initial Range: bytes=0-1 probe and, after a 206,
+the whole file with its last byte named (a 200 streams as it is), while
 omitting Icy-Metadata: 1 and Connection: close. Stock WebKitGTK behaviour is
 unchanged when LDS_MEDIA_REQUESTS is unset.
 
@@ -20,25 +20,27 @@ diff --git a/Source/WebCore/platform/graphics/gstreamer/WebKitWebSourceGStreamer
  #include <wtf/glib/GMallocString.h>
  #include <wtf/glib/GThreadSafeWeakPtr.h>
  #include <wtf/glib/WTFGType.h>
-@@ -126,6 +127,9 @@
+@@ -126,6 +127,10 @@
          uint64_t stopPosition { UINT64_MAX };
  
          bool isRequestPending { true };
 +        bool isInitialRangeProbe { false };
 +        bool hasCompletedInitialRangeProbe { false };
++        uint64_t bytesToDrop { 0 }; // of the answer to the request after the probe: the ones the probe brought
 +        String playbackSessionId;
          HashSet<RefPtr<WebCore::SecurityOrigin>> origins;
  
          RefPtr<PlatformMediaResource> resource;
-@@ -284,6 +288,7 @@
+@@ -284,6 +289,8 @@
  
      // After a flush, we have to emit a segment again.
      members->isDurationSet = false;
 +    members->isInitialRangeProbe = false;
++    members->bytesToDrop = 0;
  
      // Hard reset is done during initialization and state transitions.
      // Soft reset is done during flushes. In these, we preserve the seek target.
-@@ -295,6 +300,7 @@
+@@ -295,6 +302,7 @@
          members->requestedPosition = 0;
          members->stopPosition = UINT64_MAX;
          members->readPosition = members->requestedPosition;
@@ -46,7 +48,7 @@ diff --git a/Source/WebCore/platform/graphics/gstreamer/WebKitWebSourceGStreamer
      }
  }
  
-@@ -620,15 +626,21 @@
+@@ -620,15 +628,21 @@
      return GRefPtr<WebKitWebSrc>(src);
  }
  
@@ -74,7 +76,7 @@ diff --git a/Source/WebCore/platform/graphics/gstreamer/WebKitWebSourceGStreamer
  
      ResourceRequest request(WTF::move(url));
      request.setAllowCookies(true);
-@@ -647,11 +659,21 @@
+@@ -647,11 +661,24 @@
      // compressed data), even though the data received in didReceiveData is uncompressed.
      // This is however useful to enable for adaptive streaming
      // scenarios, when the demuxer needs to download playlists.
@@ -94,11 +96,14 @@ diff --git a/Source/WebCore/platform/graphics/gstreamer/WebKitWebSourceGStreamer
 +        members->isInitialRangeProbe = true;
 +        GST_DEBUG_OBJECT(src, "Initial probe range request: bytes=0-1");
 +        request.setHTTPHeaderField(HTTPHeaderName::Range, "bytes=0-1"_s);
++    } else if (safariMode && isHTTP && members->stopPosition == UINT64_MAX && members->size && members->requestedPosition < *members->size) {
++        // Apple's media stack names the last byte wherever it knows it.
++        request.setHTTPHeaderField(HTTPHeaderName::Range, makeString("bytes="_s, members->requestedPosition, '-', *members->size - 1));
 +    } else if (members->requestedPosition || members->stopPosition != UINT64_MAX) {
          GMallocString formatedRange;
          if (members->stopPosition != UINT64_MAX)
              formatedRange = GMallocString::unsafeAdoptFromUTF8(g_strdup_printf("bytes=%" G_GUINT64_FORMAT "-%" G_GUINT64_FORMAT, members->requestedPosition, members->stopPosition > 0 ? members->stopPosition - 1 : 0));
-@@ -660,11 +682,16 @@
+@@ -660,11 +687,16 @@
          GST_DEBUG_OBJECT(src, "Range request: %s", formatedRange.utf8());
          request.setHTTPHeaderField(HTTPHeaderName::Range, formatedRange.span());
      }
@@ -119,7 +124,7 @@ diff --git a/Source/WebCore/platform/graphics/gstreamer/WebKitWebSourceGStreamer
  
      if (priv->extraHeaders) {
          gstStructureForeach(priv->extraHeaders.get(), [&](auto id, auto value) -> bool {
-@@ -693,8 +720,24 @@
+@@ -693,8 +725,24 @@
          });
      }
  
@@ -146,7 +151,7 @@ diff --git a/Source/WebCore/platform/graphics/gstreamer/WebKitWebSourceGStreamer
  
      ASSERT(!isMainThread());
      RunLoop::mainSingleton().dispatch([protector = webKitWebSrcEnsureGRef(src), request = WTF::move(request), requestNumber = members->requestNumber] {
-@@ -949,6 +992,12 @@
+@@ -949,6 +997,12 @@
      }
  
      priv->originalURI = url.string().utf8();
@@ -159,12 +164,13 @@ diff --git a/Source/WebCore/platform/graphics/gstreamer/WebKitWebSourceGStreamer
      return TRUE;
  }
  
-@@ -1065,6 +1114,20 @@
+@@ -1065,6 +1119,21 @@
          && (contentLength = parseInteger<uint64_t>(response.httpHeaderField(HTTPHeaderName::ContentLength))))
          length = contentLength.value();
  
 +    if (members->isInitialRangeProbe) {
 +        if (response.httpStatusCode() == httpStatus206PartialContent) {
++            length = 0; // Content-Length is the probe's two bytes; "bytes 0-1/*" leaves the size unknown
 +            String contentRange = response.httpHeaderField(HTTPHeaderName::ContentRange);
 +            auto slash = contentRange.find('/');
 +            if (slash != notFound) {
@@ -180,16 +186,37 @@ diff --git a/Source/WebCore/platform/graphics/gstreamer/WebKitWebSourceGStreamer
      if (length > 0 && members->requestedPosition && response.httpStatusCode() == httpStatus206PartialContent)
          length += members->requestedPosition;
  
-@@ -1283,6 +1346,29 @@
+@@ -1224,8 +1293,17 @@
+     gst_element_post_message(GST_ELEMENT_CAST(src.get()), gst_message_new_element(GST_OBJECT_CAST(src.get()),
+         gst_structure_new("webkit-network-statistics", "read-position", G_TYPE_UINT64, members->readPosition, "size", G_TYPE_UINT64, members->size.value_or(0), nullptr)));
+ 
+-    checkUpdateBlocksize(length);
+     auto dataSpan = data.span();
++    if (members->bytesToDrop) {
++        size_t dropped = std::min<uint64_t>(members->bytesToDrop, dataSpan.size());
++        members->bytesToDrop -= dropped;
++        dataSpan = dataSpan.subspan(dropped);
++        length -= dropped;
++        if (!length)
++            return;
++    }
++
++    checkUpdateBlocksize(length);
+     GstBuffer* buffer = gstBufferNewWrappedFast(fastMemDup(dataSpan.data(), dataSpan.size()), length);
+     gst_adapter_push(members->adapter.get(), buffer);
+ 
+@@ -1283,6 +1361,31 @@
  
      GST_LOG_OBJECT(src.get(), "R%u: Load finished. Read position: %" G_GUINT64_FORMAT, m_requestNumber, members->readPosition);
  
 +    if (members->isInitialRangeProbe) {
 +        members->isInitialRangeProbe = false;
 +        members->hasCompletedInitialRangeProbe = true;
-+        bool hasMore = members->size && members->readPosition < *members->size && members->readPosition < members->stopPosition;
++        bool hasMore = members->readPosition && (!members->size || members->readPosition < *members->size) && members->readPosition < members->stopPosition;
 +        if (hasMore && !members->isFlushing && members->loader) {
 +            members->requestNumber++;
++            // As AVFoundation: after "bytes=0-1" the whole file, from its first byte. Without a size, the rest of it.
++            members->bytesToDrop = members->size ? std::exchange(members->readPosition, 0) : 0;
 +            members->requestedPosition = members->readPosition;
 +            if (members->resource) {
 +                members->resource->shutdown();

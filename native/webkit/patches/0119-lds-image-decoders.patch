@@ -14,7 +14,7 @@ diff --git a/Source/WebCore/platform/image-decoders/LDSExtraImageDecoders.h b/So
 new file mode 100644
 --- /dev/null
 +++ b/Source/WebCore/platform/image-decoders/LDSExtraImageDecoders.h
-@@ -0,0 +1,731 @@
+@@ -0,0 +1,740 @@
 +/*
 + * Copyright (C) 2026 LDS contributors.
 + *
@@ -116,6 +116,8 @@ new file mode 100644
 +    void (*handleRelease)(const HeifImageHandle*) { nullptr };
 +    HeifError (*decodeImage)(const HeifImageHandle*, HeifImage**, int, int, const HeifDecodingOptions*) { nullptr };
 +    const uint8_t* (*imageGetPlaneReadonly)(const HeifImage*, int, int*) { nullptr };
++    int (*imageGetWidth)(const HeifImage*, int) { nullptr };
++    int (*imageGetHeight)(const HeifImage*, int) { nullptr };
 +    void (*imageRelease)(const HeifImage*) { nullptr };
 +
 +    // Optional sequence track APIs (libheif >= 1.20)
@@ -154,12 +156,15 @@ new file mode 100644
 +        api.handleRelease = reinterpret_cast<decltype(api.handleRelease)>(sym(api.handle, "heif_image_handle_release"));
 +        api.decodeImage = reinterpret_cast<decltype(api.decodeImage)>(sym(api.handle, "heif_decode_image"));
 +        api.imageGetPlaneReadonly = reinterpret_cast<decltype(api.imageGetPlaneReadonly)>(sym(api.handle, "heif_image_get_plane_readonly"));
++        api.imageGetWidth = reinterpret_cast<decltype(api.imageGetWidth)>(sym(api.handle, "heif_image_get_width"));
++        api.imageGetHeight = reinterpret_cast<decltype(api.imageGetHeight)>(sym(api.handle, "heif_image_get_height"));
 +        api.imageRelease = reinterpret_cast<decltype(api.imageRelease)>(sym(api.handle, "heif_image_release"));
 +
 +        if (!api.init || !api.haveDecoderForFormat || !api.contextAlloc || !api.contextFree
 +            || !api.readFromMemoryWithoutCopy || !api.getPrimaryImageHandle
 +            || !api.handleGetWidth || !api.handleGetHeight || !api.handleHasAlpha
 +            || !api.handleRelease || !api.decodeImage || !api.imageGetPlaneReadonly
++            || !api.imageGetWidth || !api.imageGetHeight
 +            || !api.imageRelease)
 +            return;
 +
@@ -375,7 +380,10 @@ new file mode 100644
 +    {
 +        int stride = 0;
 +        const uint8_t* plane = api.imageGetPlaneReadonly(img, HeifChannelInterleaved, &stride);
-+        if (!plane || stride < expectedSize.width() * 4)
++        // The size comes from the container, the pixels from the bitstream: a file can give the two differently.
++        if (!plane || stride < expectedSize.width() * 4
++            || api.imageGetWidth(img, HeifChannelInterleaved) < expectedSize.width()
++            || api.imageGetHeight(img, HeifChannelInterleaved) < expectedSize.height())
 +            return false;
 +
 +        if (frame.isInvalid() && !frame.initialize(expectedSize, premultiplyAlpha))
@@ -702,6 +710,7 @@ new file mode 100644
 +            return;
 +        }
 +        raster.grow(pixelCount);
++        raster.fill(0); // libtiff leaves the rows of a damaged strip as they were
 +
 +        int ok = api.readRGBAImageOriented(tif, w, h, raster.mutableSpan().data(), TiffOrientationTopLeft, 0);
 +        api.close(tif);
@@ -746,7 +755,6 @@ new file mode 100644
 +#endif // LDS_EXTRA_IMAGE_DECODERS_IMPL
 +
 +} // namespace WebCore::LDSExtraImageDecoders
-diff --git a/Source/WebCore/loader/cache/CachedResourceRequest.cpp b/Source/WebCore/loader/cache/CachedResourceRequest.cpp
 --- a/Source/WebCore/loader/cache/CachedResourceRequest.cpp
 +++ b/Source/WebCore/loader/cache/CachedResourceRequest.cpp
 @@ -27,6 +27,10 @@
@@ -773,7 +781,6 @@ diff --git a/Source/WebCore/loader/cache/CachedResourceRequest.cpp b/Source/WebC
  #endif
          return builder.toString();
      }();
-diff --git a/Source/WebCore/platform/MIMETypeRegistry.cpp b/Source/WebCore/platform/MIMETypeRegistry.cpp
 --- a/Source/WebCore/platform/MIMETypeRegistry.cpp
 +++ b/Source/WebCore/platform/MIMETypeRegistry.cpp
 @@ -27,6 +27,10 @@
@@ -837,7 +844,6 @@ diff --git a/Source/WebCore/platform/MIMETypeRegistry.cpp b/Source/WebCore/platf
      return additionalSupportedImageMIMETypes().contains(normalizedMIMEType);
  }
  
-diff --git a/Source/WebCore/platform/image-decoders/ScalableImageDecoder.cpp b/Source/WebCore/platform/image-decoders/ScalableImageDecoder.cpp
 --- a/Source/WebCore/platform/image-decoders/ScalableImageDecoder.cpp
 +++ b/Source/WebCore/platform/image-decoders/ScalableImageDecoder.cpp
 @@ -42,6 +42,11 @@

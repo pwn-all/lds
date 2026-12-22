@@ -129,13 +129,13 @@ def test_an_uncaptured_set_keeps_the_browsers_order_with_safaris_tail_last():
     sent = [k for k, v in request_headers("safari270", headers) if v is not None]
     assert sent[:1] == ["referer"] and sent[-3:] == ["accept-language", "priority", "accept-encoding"]
     # nothing curl would add on its own: the absent Content-Type stays absent (None), no priority for uncaptured dests
-    script = request_headers("safari270", [("accept", "*/*"), ("sec-fetch-dest", "script")])
+    script = request_headers("safari270", [("accept", "*/*"), ("sec-fetch-dest", "manifest")])
     assert ("content-type", None) in script and not any(k == "priority" for k, _ in script)
     assert ("accept-encoding", None) in script  # the browser sent none: curl must not add its own
 
 
 def test_safari_image_and_media_requests_match_order_and_priority():
-    from lds.runtime.tls_proxy.profiles import SAFARI_MEDIA, SAFARI_NAVIGATION, request_headers
+    from lds.runtime.tls_proxy.profiles import SAFARI_MEDIA, SAFARI_SUBRESOURCE, request_headers
 
     gtk_image = [
         ("accept", "image/webp,image/avif,image/jxl,image/heic,image/heic-sequence,video/*;q=0.8,image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5"),
@@ -147,7 +147,7 @@ def test_safari_image_and_media_requests_match_order_and_priority():
         ("sec-fetch-site", "same-origin"),
     ]
     img_sent = [(k, v) for k, v in request_headers("safari270", gtk_image) if v is not None]
-    assert [k for k, _ in img_sent] == SAFARI_NAVIGATION
+    assert [k for k, _ in img_sent] == SAFARI_SUBRESOURCE
     assert dict(img_sent)["priority"] == "u=5, i"
     assert dict(img_sent)["accept-encoding"] == "gzip, deflate, br, zstd"
 
@@ -166,6 +166,34 @@ def test_safari_image_and_media_requests_match_order_and_priority():
     assert [k for k, _ in vid_sent] == SAFARI_MEDIA
     assert dict(vid_sent)["priority"] == "u=3, i"
     assert dict(vid_sent)["accept-encoding"] == "identity"
+
+
+def test_each_kind_of_request_has_safaris_priority_and_order_on_a_mac():
+    """Safari 27.3 on a Mac: the priority per destination, and the whole order for its set of names."""
+    from lds.runtime.tls_proxy.profiles import request_headers
+
+    def sent(dest: str, mode: str, **more: str) -> tuple[str, str]:
+        gtk = {"accept": "*/*", "user-agent": "M", "accept-encoding": "gzip, deflate, br", "accept-language": "ru",
+               "sec-fetch-dest": dest, "sec-fetch-mode": mode, "sec-fetch-site": "same-origin"}  # fmt: skip
+        gtk |= {k.replace("_", "-"): v for k, v in more.items()}
+        out = [(k, v) for k, v in request_headers("safari270", list(gtk.items())) if v is not None]
+        return dict(out)["priority"], " ".join(k.removeprefix("sec-fetch-") for k, _ in out[:-3])
+
+    plain = "dest user-agent accept site mode"
+    for dest, mode, urgency in (
+        ("document", "navigate", 0), ("iframe", "navigate", 0), ("style", "no-cors", 1), ("script", "no-cors", 1),
+        ("image", "no-cors", 5), ("worker", "same-origin", 3), ("empty", "cors", 3),
+    ):  # fmt: skip
+        assert sent(dest, mode) == (f"u={urgency}, i", plain), dest
+    cors = "dest user-agent accept site origin mode"
+    assert sent("script", "cors", origin="https://a.test") == ("u=1, i", cors)
+    assert sent("font", "cors", origin="https://a.test") == ("u=3, i", cors)
+    post = {"origin": "https://a.test", "content_type": "application/json"}
+    assert sent("empty", "cors", **post) == ("u=3, i", "accept content-type origin site mode user-agent dest")
+    beacon = sent("empty", "no-cors", **post, cache_control="max-age=0")
+    assert beacon == ("u=7, i", "accept content-type origin site mode user-agent cache-control dest")
+    events = sent("empty", "cors", pragma="no-cache", cache_control="no-cache")
+    assert events == ("u=3, i", "accept site pragma mode user-agent dest cache-control")
 
 
 def test_other_models_keep_the_browsers_headers_and_order():

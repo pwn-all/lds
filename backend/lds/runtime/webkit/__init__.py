@@ -1342,7 +1342,8 @@ def device_switches(device: dict[str, Any], have: Collection[str] = ()) -> tuple
     else:
         known = {f for _, _, f in STOCK_KEY_FEATURES}
         selected = {k: bool(on) for k, on in (device.get("key_features") or {}).items() if k in known}
-    if "media_source_workers" in have and selected.get("EnvironmentMediaWorker"):
+    # Only AVFoundation implements WebKit's thread-safe MediaSource contract.
+    if sys.platform == "darwin" and "media_source_workers" in have and selected.get("EnvironmentMediaWorker"):
         features.add("media_source_workers")
     if "legacy_encrypted_media" in have and selected.get("EnvironmentLegacyKeys"):
         features.add("legacy_encrypted_media")

@@ -314,9 +314,14 @@ def test_safari_interfaces_follow_release_until_measured(platform, modern):
     assert selected["AltitudeAngle"] and not selected["AzimuthAngle"] and not selected["NotificationEvent"]
 
 
-def test_media_workers_need_build_support_and_follow_capture():
+def test_media_workers_need_thread_safe_backend(monkeypatch):
     d = {"safari272": "ios"}
     have = {"safari27", "media_source_workers"}
+    monkeypatch.setattr(webkit.sys, "platform", "linux")
+    assert "media_source_workers" not in webkit.device_switches(d, have)[0]
+    d["key_features"] = {"EnvironmentMediaWorker": True}
+    assert "media_source_workers" not in webkit.device_switches(d, have)[0]
+    monkeypatch.setattr(webkit.sys, "platform", "darwin")
     assert "media_source_workers" in webkit.device_switches(d, have)[0]
     assert "media_source_workers" not in webkit.device_switches(d, {"safari27"})[0]
     d["key_features"] = {"EnvironmentMediaWorker": False}

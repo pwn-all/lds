@@ -125,14 +125,15 @@ NO_GPU_HERE = "no GPU renders WebGL in this host's launch context"
 WEBRTC_ICE = "network.webrtc_ice"
 WEBRTC_ICE_REASON = (
     "the session's ICE candidates (the capture page's data-channel offer, no STUN server): patch 0003 gives WebRTC one "
-    "placeholder network (192.0.2.1) under Chrome's own policy, behind the base profile's proxy through the LDS relay "
+    "placeholder network under Chrome's own policy, behind the base profile's proxy through the LDS relay "
     "(the proxy's UDP where it relays it, every datagram dropped where it does not), else on the network's default "
-    "route (0092: a direct network, a VPN, a namespace), so a page gets one mDNS host candidate as from Chrome, never "
-    "an address of this machine, its name announced on no LAN"
+    "route (0092: a direct network, a VPN, a namespace), so a page gets one mDNS host candidate as from Chrome (with "
+    "camera or microphone permission a home address made for the profile), never an address of this machine, its name "
+    "announced on no LAN"
 )
 WEBRTC_ICE_RELAY_ONLY = (
     "the session's ICE candidates (the capture page's data-channel offer, no STUN server): behind the base profile's "
-    "proxy (the LDS relay), patch 0003 gives WebRTC one placeholder network (192.0.2.1) under Chrome's own policy, "
+    "proxy (the LDS relay), patch 0003 gives WebRTC one placeholder network under Chrome's own policy, "
     "so a page gets one mDNS host candidate as from Chrome, never an address of this machine, its name announced on "
     "no LAN; this build lacks 0092 (webrtc_mdns_direct): on a direct network or a VPN WebRTC keeps to the default "
     "route (no host candidate)"
@@ -350,10 +351,9 @@ OWN = "NATIVE (engine's own value)"  # LDS changes nothing: the engine's own val
 COMPARED: dict[str, tuple[Adapter, str]] = {
     "render.canvas_geometry": (
         "browser",
-        "this host's 2D raster (Skia's x86 code paths, its GPU or SwiftShader) is not the device's; "
-        "unless the raster is left to this host, the 2D canvas is drawn on the CPU, in the device "
-        "class's code paths or, a CPU without them, this host's, never on this host's GPU or SwiftShader nor on the "
-        "device's GPU",
+        "this host's 2D raster (Skia's x86 code paths, its GPU or SwiftShader) is not the device's; a session on "
+        "this host's GPU draws the 2D canvas there, as Chrome does; on SwiftShader, unless the raster is left to this "
+        "host, it is drawn on the CPU, in the device class's code paths or, a CPU without them, this host's",
     ),
     "render.canvas_text": (
         "fonts",

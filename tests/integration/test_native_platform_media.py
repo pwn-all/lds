@@ -898,19 +898,29 @@ async def test_profile_dictionary_breaks(api, container, page, platform):
             # This synthetic phone has no captured fonts. Check each available first line ending
             # across widths, including every break used by the phone at 7ch.
             probe = probe.replace("hs.width = '7ch'", "hs.width = width + 'ch'")
-            result = await run(sock, "(() => {const guard=f=>f(); let width=7;\n" + probe + """
+            result = await run(
+                sock,
+                "(() => {const guard=f=>f(); let width=7;\n"
+                + probe
+                + """
               const {fi,sk} = hyphenation().breaks
               const pl = new Set()
               for (width=4; width<=27; ++width) pl.add(hyphenation().breaks.pl[0])
               return {fi,sk,pl:[...pl]}
-            })()""")
+            })()""",
+            )
             assert result == {"pl": [4, 8, 10, 12, 14, 16, 19, 22, 24, 27], "fi": [], "sk": []}
             return
         result = await run(sock, "(() => {const guard=f=>f();\n" + probe + "\nreturn hyphenation().breaks})()")
         expected = {
-            "es": [5, 10, 16, 22], "cs": [6, 11, 17, 21, 27], "hr": [7, 13, 18, 24, 30],
-            "fi": [7, 13, 19, 24, 29, 35], "pl": [4, 10, 16, 22, 27],
-            "sk": [6, 11, 17, 22, 28], "ca": [5, 11, 16], "bg": [],
+            "es": [5, 10, 16, 22],
+            "cs": [6, 11, 17, 21, 27],
+            "hr": [7, 13, 18, 24, 30],
+            "fi": [7, 13, 19, 24, 29, 35],
+            "pl": [4, 10, 16, 22, 27],
+            "sk": [6, 11, 17, 22, 28],
+            "ca": [5, 11, 16],
+            "bg": [],
         }
         assert {k: result[k] for k in expected} == expected
     finally:
@@ -1069,7 +1079,7 @@ async def test_platform_audio_packets_and_video_errors(api, container, page, pla
 PLAY_XHE = r"""(async () => {
   const bytes = Uint8Array.from(atob(CLIP), c => c.charCodeAt(0)), type = 'audio/mp4; codecs="mp4a.40.42"'
   const played = async (a, src) => {
-    a.muted = true  // plays without a press; the decoder runs all the same
+    a.muted = true  // a muted video element plays without a press; the decoder runs all the same
     a.src = src
     await new Promise((ok, no) => { a.oncanplaythrough = ok; a.onerror = () => no(Error(a.error.message)) })
     await a.play()
@@ -1077,8 +1087,8 @@ PLAY_XHE = r"""(async () => {
     a.pause()
     return [a.currentTime > 0.1, a.webkitAudioDecodedByteCount > 0, Math.round(a.duration * 10) / 10]
   }
-  const file = await played(new Audio(), URL.createObjectURL(new Blob([bytes], {type: 'audio/mp4'})))
-  const source = new MediaSource(), a = new Audio()
+  const file = await played(document.createElement('video'), URL.createObjectURL(new Blob([bytes], {type: 'audio/mp4'})))
+  const source = new MediaSource(), a = document.createElement('video')
   source.onsourceopen = async () => {
     const b = source.addSourceBuffer(type)
     b.appendBuffer(bytes)
@@ -1159,24 +1169,34 @@ async def test_profile_host_candidates(api, container, page, platform):
         gather = """(async () => {
             const pc = new RTCPeerConnection()
             pc.createDataChannel('test')
-            const hosts = []
+            const hosts = [], costs = []
             const done = new Promise(r=>pc.onicecandidate = ({candidate:c})=>{
               if (!c) r()
-              else if (c.type === 'host') hosts.push(c.address)
+              else if (c.type === 'host') {
+                hosts.push(c.address)
+                costs.push(/ network-cost (\\d+)/.exec(c.candidate)?.[1] ?? null)
+              }
             })
             await pc.setLocalDescription()
             await done
+            const kinds = [...await pc.getStats()].flatMap(([, s]) =>
+              s.type === 'local-candidate' && s.candidateType === 'host' ? [s.networkType] : [])
             pc.close()
-            return [...new Set(hosts)]
+            return [[...new Set(hosts)], [...new Set(kinds)], [...new Set(costs)]]
         })()"""
-        hosts = await run(sock, gather)
+        hosts, kinds, _ = await run(sock, gather)
         assert hosts
         if platform == "android":
-            assert len(hosts) == 1 and hosts == await run(sock, gather)
+            assert kinds == ["unknown"]  # Chrome on Android lists no network before a permission
+            assert len(hosts) == 1 and hosts == (await run(sock, gather))[0]
             assert ipaddress.ip_address(hosts[0]) in ipaddress.ip_network("192.168.0.0/16")
             assert hosts[0] not in {entry.address for entries in psutil.net_if_addrs().values() for entry in entries}
         else:
             assert all(host.endswith(".local") for host in hosts)
+        params = {"origin": page.rstrip("/"), "permissions": ["audioCapture"]}
+        await control.call(sock, "cdp", {"method": "Browser.grantPermissions", "params": params})
+        shown, kinds, costs = await run(sock, gather)
+        assert (kinds, costs) == ((["ethernet"], [None]) if platform == "windows" else (["wifi"], ["10"])), shown
     finally:
         await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})
 

@@ -53,14 +53,13 @@ LDS-Features: arm_wasm
  #include "src/wasm/wasm-opcodes-inl.h"
  #include "src/wasm/wasm-tracing.h"
  
-@@ -2742,14 +2743,18 @@
+@@ -2742,14 +2743,16 @@
        CASE_FLOAT_UNOP_WITH_CFALLBACK(F32Floor, F32, f32_floor)
        CASE_FLOAT_UNOP_WITH_CFALLBACK(F32Trunc, F32, f32_trunc)
        CASE_FLOAT_UNOP_WITH_CFALLBACK(F32NearestInt, F32, f32_nearest_int)
 -      CASE_FLOAT_UNOP(F32Sqrt, F32, f32_sqrt)
 +      case kExprF32Sqrt:
-+        EmitUnOp<kF32, kF32>(&LiftoffAssembler::emit_f32_sqrt);
-+        return LdsArithmeticNaN(kF32);
++        return EmitFloatSqrt<kF32>(&LiftoffAssembler::emit_f32_sqrt);
        CASE_FLOAT_UNOP(F64Abs, F64, f64_abs)
        CASE_FLOAT_UNOP(F64Neg, F64, f64_neg)
        CASE_FLOAT_UNOP_WITH_CFALLBACK(F64Ceil, F64, f64_ceil)
@@ -69,85 +68,140 @@ LDS-Features: arm_wasm
        CASE_FLOAT_UNOP_WITH_CFALLBACK(F64NearestInt, F64, f64_nearest_int)
 -      CASE_FLOAT_UNOP(F64Sqrt, F64, f64_sqrt)
 +      case kExprF64Sqrt:
-+        EmitUnOp<kF64, kF64>(&LiftoffAssembler::emit_f64_sqrt);
-+        return LdsArithmeticNaN(kF64);
++        return EmitFloatSqrt<kF64>(&LiftoffAssembler::emit_f64_sqrt);
        CASE_TYPE_CONVERSION(I32ConvertI64, I32, I64, nullptr, kNoTrap)
        CASE_TYPE_CONVERSION(I32SConvertF32, I32, F32, nullptr, kCanTrap)
        CASE_TYPE_CONVERSION(I32UConvertF32, I32, F32, nullptr, kCanTrap)
-@@ -3167,13 +3172,17 @@
+@@ -2921,6 +2924,81 @@
+     __ PushRegister(result_kind, dst);
+   }
+ 
++  // Local Device Studio (patch 0141): float operations whose NaN results have
++  // AArch64's bits with --lds-arm-default-nan (OutOfLineLdsArmNaN of the x64
++  // code generator says which). {min_max}: a NaN operand is the result.
++  template <ValueKind kind, bool min_max = false, typename EmitFn>
++  void EmitFloatBinOp(EmitFn fn) {
++#if V8_TARGET_ARCH_X64
++    if (V8_UNLIKELY(v8_flags.lds_arm_default_nan)) {
++      LiftoffRegister rhs = __ PopToRegister();
++      LiftoffRegister lhs = __ PopToRegister(LiftoffRegList{rhs});
++      LiftoffRegister dst =
++          __ GetUnusedRegister(kFpReg, LiftoffRegList{lhs, rhs});
++      CallEmitFn(fn, dst, lhs, rhs);
++      EmitLdsArmNaN<kind, min_max>(dst.fp(), lhs.fp(), rhs.fp());
++      __ PushRegister(kind, dst);
++      return;
++    }
++#endif
++    EmitBinOp<kind, kind>(fn);
++  }
++
++  template <ValueKind kind, typename EmitFn>
++  void EmitFloatSqrt(EmitFn fn) {
++#if V8_TARGET_ARCH_X64
++    if (V8_UNLIKELY(v8_flags.lds_arm_default_nan)) {
++      LiftoffRegister src = __ PopToRegister();
++      LiftoffRegister dst = __ GetUnusedRegister(kFpReg, LiftoffRegList{src});
++      CallEmitFn(fn, dst, src);
++      EmitLdsArmNaN<kind, false>(dst.fp(), src.fp(), src.fp());
++      __ PushRegister(kind, dst);
++      return;
++    }
++#endif
++    EmitUnOp<kind, kind>(fn);
++  }
++
++#if V8_TARGET_ARCH_X64
++  template <ValueKind kind, bool min_max>
++  void EmitLdsArmNaN(DoubleRegister dst, DoubleRegister lhs,
++                     DoubleRegister rhs) {
++    Label done;
++    if constexpr (kind == kF32) {
++      __ Ucomiss(dst, dst);
++      __ j(parity_odd, &done, Label::kNear);
++      if constexpr (min_max) {
++        __ emit_f32_add(dst, lhs, rhs);
++      } else {
++        __ Movd(kScratchRegister, dst);
++        __ cmpl(kScratchRegister, Immediate(static_cast<int32_t>(0xffc00000)));
++        __ j(not_equal, &done, Label::kNear);
++        __ Ucomiss(lhs, rhs);
++        __ j(parity_even, &done, Label::kNear);
++        __ movl(kScratchRegister, Immediate(0x7fc00000));
++        __ Movd(dst, kScratchRegister);
++      }
++    } else {
++      __ Ucomisd(dst, dst);
++      __ j(parity_odd, &done, Label::kNear);
++      if constexpr (min_max) {
++        __ emit_f64_add(dst, lhs, rhs);
++      } else {
++        __ Movq(kScratchRegister, dst);
++        __ rolq(kScratchRegister, Immediate(13));
++        __ cmpq(kScratchRegister, Immediate(0x1fff));
++        __ j(not_equal, &done, Label::kNear);
++        __ Ucomisd(lhs, rhs);
++        __ j(parity_even, &done, Label::kNear);
++        __ movl(kScratchRegister, Immediate(0xfff));
++        __ rorq(kScratchRegister, Immediate(13));
++        __ Movq(dst, kScratchRegister);
++      }
++    }
++    __ bind(&done);
++  }
++#endif
++
+   // We do not use EmitBinOp for Swizzle because in the no-avx case, we have the
+   // additional constraint that dst does not alias the mask.
+   void EmitI8x16Swizzle(bool relaxed) {
+@@ -3167,31 +3245,31 @@
          return EmitBitRotationCCall<kI64, ExternalReference::wasm_word64_ror>();
  #endif
        case kExprF32Add:
 -        return EmitBinOp<kF32, kF32>(&LiftoffAssembler::emit_f32_add);
-+        EmitBinOp<kF32, kF32>(&LiftoffAssembler::emit_f32_add);
-+        return LdsArithmeticNaN(kF32);
++        return EmitFloatBinOp<kF32>(&LiftoffAssembler::emit_f32_add);
        case kExprF32Sub:
 -        return EmitBinOp<kF32, kF32>(&LiftoffAssembler::emit_f32_sub);
-+        EmitBinOp<kF32, kF32>(&LiftoffAssembler::emit_f32_sub);
-+        return LdsArithmeticNaN(kF32);
++        return EmitFloatBinOp<kF32>(&LiftoffAssembler::emit_f32_sub);
        case kExprF32Mul:
 -        return EmitBinOp<kF32, kF32>(&LiftoffAssembler::emit_f32_mul);
-+        EmitBinOp<kF32, kF32>(&LiftoffAssembler::emit_f32_mul);
-+        return LdsArithmeticNaN(kF32);
++        return EmitFloatBinOp<kF32>(&LiftoffAssembler::emit_f32_mul);
        case kExprF32Div:
 -        return EmitBinOp<kF32, kF32>(&LiftoffAssembler::emit_f32_div);
-+        EmitBinOp<kF32, kF32>(&LiftoffAssembler::emit_f32_div);
-+        return LdsArithmeticNaN(kF32);
++        return EmitFloatBinOp<kF32>(&LiftoffAssembler::emit_f32_div);
        case kExprF32Min:
-         return EmitBinOp<kF32, kF32>(&LiftoffAssembler::emit_f32_min);
+-        return EmitBinOp<kF32, kF32>(&LiftoffAssembler::emit_f32_min);
++        return EmitFloatBinOp<kF32, true>(&LiftoffAssembler::emit_f32_min);
        case kExprF32Max:
-@@ -3181,13 +3190,17 @@
+-        return EmitBinOp<kF32, kF32>(&LiftoffAssembler::emit_f32_max);
++        return EmitFloatBinOp<kF32, true>(&LiftoffAssembler::emit_f32_max);
        case kExprF32CopySign:
          return EmitBinOp<kF32, kF32>(&LiftoffAssembler::emit_f32_copysign);
        case kExprF64Add:
 -        return EmitBinOp<kF64, kF64>(&LiftoffAssembler::emit_f64_add);
-+        EmitBinOp<kF64, kF64>(&LiftoffAssembler::emit_f64_add);
-+        return LdsArithmeticNaN(kF64);
++        return EmitFloatBinOp<kF64>(&LiftoffAssembler::emit_f64_add);
        case kExprF64Sub:
 -        return EmitBinOp<kF64, kF64>(&LiftoffAssembler::emit_f64_sub);
-+        EmitBinOp<kF64, kF64>(&LiftoffAssembler::emit_f64_sub);
-+        return LdsArithmeticNaN(kF64);
++        return EmitFloatBinOp<kF64>(&LiftoffAssembler::emit_f64_sub);
        case kExprF64Mul:
 -        return EmitBinOp<kF64, kF64>(&LiftoffAssembler::emit_f64_mul);
-+        EmitBinOp<kF64, kF64>(&LiftoffAssembler::emit_f64_mul);
-+        return LdsArithmeticNaN(kF64);
++        return EmitFloatBinOp<kF64>(&LiftoffAssembler::emit_f64_mul);
        case kExprF64Div:
 -        return EmitBinOp<kF64, kF64>(&LiftoffAssembler::emit_f64_div);
-+        EmitBinOp<kF64, kF64>(&LiftoffAssembler::emit_f64_div);
-+        return LdsArithmeticNaN(kF64);
++        return EmitFloatBinOp<kF64>(&LiftoffAssembler::emit_f64_div);
        case kExprF64Min:
-         return EmitBinOp<kF64, kF64>(&LiftoffAssembler::emit_f64_min);
+-        return EmitBinOp<kF64, kF64>(&LiftoffAssembler::emit_f64_min);
++        return EmitFloatBinOp<kF64, true>(&LiftoffAssembler::emit_f64_min);
        case kExprF64Max:
-@@ -5286,8 +5299,85 @@
+-        return EmitBinOp<kF64, kF64>(&LiftoffAssembler::emit_f64_max);
++        return EmitFloatBinOp<kF64, true>(&LiftoffAssembler::emit_f64_max);
+       case kExprF64CopySign:
+         return EmitBinOp<kF64, kF64>(&LiftoffAssembler::emit_f64_copysign);
+       case kExprI32DivS:
+@@ -5286,8 +5364,59 @@
      __ PushRegister(kS128, dst);
    }
  
-+  // Patch 0141. Fix the default NaN at the producing operation. Loads,
-+  // stores, negation and reinterpretation must preserve all input bits.
-+  void LdsArithmeticNaN(ValueKind kind) {
-+#if V8_TARGET_ARCH_X64
-+    if (!v8_flags.lds_arm_default_nan) return;
-+    XMMRegister result = __ PeekToRegister(0, {}).fp();
-+    Label keep;
-+    if (kind == kF32) {
-+      __ movd(kScratchRegister, result);
-+      __ cmpl(kScratchRegister, Immediate(static_cast<int32_t>(0xffc00000)));
-+      __ j(not_equal, &keep, Label::kNear);
-+      __ movl(kScratchRegister, Immediate(0x7fc00000));
-+      __ movd(result, kScratchRegister);
-+    } else {
-+      __ movq(kScratchRegister, result);
-+      __ rolq(kScratchRegister, Immediate(13));
-+      __ cmpq(kScratchRegister, Immediate(0x1fff));
-+      __ j(not_equal, &keep, Label::kNear);
-+      __ movl(kScratchRegister, Immediate(0xfff));
-+      __ rorq(kScratchRegister, Immediate(13));
-+      __ movq(result, kScratchRegister);
-+    }
-+    __ bind(&keep);
-+#endif
-+  }
-+
 +#if V8_TARGET_ARCH_X64
 +  void EmitLdsSignedDot(bool add) {
 +    LiftoffRegList pinned;
@@ -214,36 +268,8 @@ LDS-Features: arm_wasm
  #include "src/wasm/wasm-opcodes-inl.h"
  #include "src/wasm/wasm-tracing.h"
  
-@@ -3388,8 +3389,75 @@
-     }
-   }
+@@ -3390,6 +3391,47 @@
  
-+  // Same default NaN as Liftoff. Change only the exact negative
-+  // indefinite bit pattern, leaving payloads and negative zero alone.
-+  V<Float32> LdsArithmeticNaN(V<Float32> value) {
-+#if V8_TARGET_ARCH_X64
-+    if (v8_flags.lds_arm_default_nan) {
-+      auto bits = __ BitcastFloat32ToWord32(value);
-+      auto change = __ Word32Equal(bits, 0xffc00000u);
-+      return __ BitcastWord32ToFloat32(
-+          __ Word32BitwiseXor(bits, __ Word32ShiftLeft(change, 31)));
-+    }
-+#endif
-+    return value;
-+  }
-+
-+  V<Float64> LdsArithmeticNaN(V<Float64> value) {
-+#if V8_TARGET_ARCH_X64
-+    if (v8_flags.lds_arm_default_nan) {
-+      auto bits = __ BitcastFloat64ToWord64(value);
-+      auto change = __ Word64Equal(bits, 0xfff8000000000000ull);
-+      return __ BitcastWord64ToFloat64(__ Word64BitwiseXor(
-+          bits, __ Word64ShiftLeft(__ ChangeUint32ToUint64(change), 63)));
-+    }
-+#endif
-+    return value;
-+  }
-+
    void SimdOp(FullDecoder* decoder, WasmOpcode opcode, const Value* args,
                Value* result) {
 +#if V8_TARGET_ARCH_X64
@@ -290,55 +316,350 @@ LDS-Features: arm_wasm
      switch (opcode) {
  #define HANDLE_BINARY_OPCODE(kind)                                            \
    case kExpr##kind:                                                           \
-@@ -7353,13 +7421,13 @@
-       case kExprF32Neg:
-         return __ Float32Negate(arg);
-       case kExprF32Sqrt:
--        return __ Float32Sqrt(arg);
-+        return LdsArithmeticNaN(__ Float32Sqrt(arg));
-       case kExprF64Abs:
-         return __ Float64Abs(arg);
-       case kExprF64Neg:
-         return __ Float64Negate(arg);
-       case kExprF64Sqrt:
--        return __ Float64Sqrt(arg);
-+        return LdsArithmeticNaN(__ Float64Sqrt(arg));
-       case kExprI32SConvertF32: {
-         V<Float32> truncated = UnOpImpl(kExprF32Trunc, arg, kWasmF32);
-         V<Word32> result = __ TruncateFloat32ToInt32OverflowToMin(truncated);
-@@ -8103,13 +8171,13 @@
-             __ Word32BitwiseOr(lhs_without_sign, rhs_sign));
+--- a/v8/src/compiler/backend/x64/code-generator-x64.cc
++++ b/v8/src/compiler/backend/x64/code-generator-x64.cc
+@@ -338,32 +338,114 @@
+   const bool needs_padding_;
+ };
+ 
++// Local Device Studio (patch 0141, --lds-arm-default-nan): NaN results with
++// AArch64's bits. Both architectures return an operand that is a NaN, quieted.
++// From other operands AArch64 generates the positive default NaN and x64 the
++// negative one. An operation then costs one compare of its result with itself;
++// this code runs only when that is a NaN.
++class LdsFloatOperand {
++ public:
++  explicit LdsFloatOperand(XMMRegister reg) : reg_(reg) {}
++  explicit LdsFloatOperand(Operand slot)
++      : reg_(kScratchDoubleReg), slot_(slot) {}
++
++  XMMRegister Load(MacroAssembler* masm, bool f64) const {
++    if (slot_ && f64) masm->Movsd(reg_, *slot_);
++    if (slot_ && !f64) masm->Movss(reg_, *slot_);
++    return reg_;
++  }
++
++ private:
++  XMMRegister reg_;
++  std::optional<Operand> slot_;
++};
++
++class OutOfLineLdsArmNaN final : public OutOfLineCode {
++ public:
++  OutOfLineLdsArmNaN(CodeGenerator* gen, XMMRegister result, bool f64)
++      : OutOfLineCode(gen), result_(result), f64_(f64) {}
++
++  void AddOperand(LdsFloatOperand operand) {
++    (operands_[0] ? operands_[1] : operands_[0]) = operand;
++  }
++
++  void Generate() final {
++    if (f64_) {
++      __ Movq(kScratchRegister, result_);
++      __ rolq(kScratchRegister, Immediate(13));
++      __ cmpq(kScratchRegister, Immediate(0x1fff));
++    } else {
++      __ Movd(kScratchRegister, result_);
++      __ cmpl(kScratchRegister, Immediate(static_cast<int32_t>(0xffc00000)));
++    }
++    __ j(not_equal, exit());
++    for (const auto& operand : operands_) {
++      if (!operand) continue;
++      XMMRegister value = operand->Load(masm(), f64_);
++      if (f64_) {
++        __ Ucomisd(value, value);
++      } else {
++        __ Ucomiss(value, value);
++      }
++      __ j(parity_even, exit());
++    }
++    if (f64_) {
++      __ movl(kScratchRegister, Immediate(0xfff));
++      __ rorq(kScratchRegister, Immediate(13));
++      __ Movq(result_, kScratchRegister);
++    } else {
++      __ movl(kScratchRegister, Immediate(0x7fc00000));
++      __ Movd(result_, kScratchRegister);
++    }
++  }
++
++ private:
++  XMMRegister const result_;
++  bool const f64_;
++  std::optional<LdsFloatOperand> operands_[2];
++};
++
+ class OutOfLineLoadFloat32NaN final : public OutOfLineCode {
+  public:
+-  OutOfLineLoadFloat32NaN(CodeGenerator* gen, XMMRegister result)
+-      : OutOfLineCode(gen), result_(result) {}
++  // {right}: patch 0141, {result} holds the left operand; return the NaN.
++  OutOfLineLoadFloat32NaN(CodeGenerator* gen, XMMRegister result,
++                          std::optional<LdsFloatOperand> right = {})
++      : OutOfLineCode(gen), result_(result), right_(right) {}
+ 
+   void Generate() final {
++    if (right_) {
++      XMMRegister right = right_->Load(masm(), false);
++      __ addss(result_, right);
++      return;
++    }
+     __ Xorps(result_, result_);
+     __ Divss(result_, result_);
+   }
+ 
+  private:
+   XMMRegister const result_;
++  std::optional<LdsFloatOperand> const right_;
+ };
+ 
+ class OutOfLineLoadFloat64NaN final : public OutOfLineCode {
+  public:
+-  OutOfLineLoadFloat64NaN(CodeGenerator* gen, XMMRegister result)
+-      : OutOfLineCode(gen), result_(result) {}
++  OutOfLineLoadFloat64NaN(CodeGenerator* gen, XMMRegister result,
++                          std::optional<LdsFloatOperand> right = {})
++      : OutOfLineCode(gen), result_(result), right_(right) {}
+ 
+   void Generate() final {
++    if (right_) {
++      XMMRegister right = right_->Load(masm(), true);
++      __ addsd(result_, right);
++      return;
++    }
+     __ Xorpd(result_, result_);
+     __ Divsd(result_, result_);
+   }
+ 
+  private:
+   XMMRegister const result_;
++  std::optional<LdsFloatOperand> const right_;
+ };
+ 
+ class OutOfLineTruncateDoubleToI final : public OutOfLineCode {
+@@ -1326,6 +1408,38 @@
+     }                                                                          \
+   } while (false)
+ 
++// Patch 0141: OutOfLineLdsArmNaN after an operation of the selector's
++// VisitFloatBinop or a square root. A left operand that shared the result's
++// register (no AVX) is gone and not asked.
++#define LDS_FLOAT_INPUT(n)                                \
++  (instr->InputAt(n)->IsFPRegister()                      \
++       ? LdsFloatOperand(i.InputDoubleRegister(n))        \
++       : LdsFloatOperand(i.InputOperand(n)))
++#define ASSEMBLE_LDS_ARM_NAN(f64)                                              \
++  do {                                                                         \
++    if (V8_LIKELY(!v8_flags.lds_arm_default_nan)) break;                       \
++    XMMRegister result = i.OutputDoubleRegister();                             \
++    auto ool = zone()->New<OutOfLineLdsArmNaN>(this, result, f64);             \
++    for (size_t n = 0; n < instr->InputCount(); ++n) {                         \
++      if (instr->InputAt(n)->IsFPRegister() &&                                 \
++          i.InputDoubleRegister(n) == result) {                                \
++        continue;                                                              \
++      }                                                                        \
++      ool->AddOperand(LDS_FLOAT_INPUT(n));                                     \
++    }                                                                          \
++    if (f64) {                                                                 \
++      __ Ucomisd(result, result);                                              \
++    } else {                                                                   \
++      __ Ucomiss(result, result);                                              \
++    }                                                                          \
++    __ j(parity_even, ool->entry());                                           \
++    __ bind(ool->exit());                                                      \
++  } while (false)
++#define LDS_ARM_MIN_MAX_NAN                                        \
++  (V8_UNLIKELY(v8_flags.lds_arm_default_nan)                       \
++       ? std::optional<LdsFloatOperand>(LDS_FLOAT_INPUT(1))        \
++       : std::nullopt)
++
+ #define ASSEMBLE_IEEE754_BINOP(name)                                     \
+   do {                                                                   \
+     __ PrepareCallCFunction(2);                                          \
+@@ -2701,21 +2815,26 @@
+     case kSSEFloat32Add:
+       RecordTrapInfoIfNeeded(zone(), this, opcode, instr, __ pc_offset());
+       ASSEMBLE_SSE_BINOP(addss);
++      ASSEMBLE_LDS_ARM_NAN(false);
+       break;
+     case kSSEFloat32Sub:
+       RecordTrapInfoIfNeeded(zone(), this, opcode, instr, __ pc_offset());
+       ASSEMBLE_SSE_BINOP(subss);
++      ASSEMBLE_LDS_ARM_NAN(false);
+       break;
+     case kSSEFloat32Mul:
+       RecordTrapInfoIfNeeded(zone(), this, opcode, instr, __ pc_offset());
+       ASSEMBLE_SSE_BINOP(mulss);
++      ASSEMBLE_LDS_ARM_NAN(false);
+       break;
+     case kSSEFloat32Div:
+       RecordTrapInfoIfNeeded(zone(), this, opcode, instr, __ pc_offset());
+       ASSEMBLE_SSE_BINOP(divss);
++      ASSEMBLE_LDS_ARM_NAN(false);
+       break;
+     case kSSEFloat32Sqrt:
+       ASSEMBLE_SSE_UNOP(sqrtss);
++      ASSEMBLE_LDS_ARM_NAN(false);
+       break;
+     case kSSEFloat32ToFloat64:
+       ASSEMBLE_SSE_UNOP(Cvtss2sd);
+@@ -2748,18 +2867,22 @@
+     case kSSEFloat64Add:
+       RecordTrapInfoIfNeeded(zone(), this, opcode, instr, __ pc_offset());
+       ASSEMBLE_SSE_BINOP(addsd);
++      ASSEMBLE_LDS_ARM_NAN(true);
+       break;
+     case kSSEFloat64Sub:
+       RecordTrapInfoIfNeeded(zone(), this, opcode, instr, __ pc_offset());
+       ASSEMBLE_SSE_BINOP(subsd);
++      ASSEMBLE_LDS_ARM_NAN(true);
+       break;
+     case kSSEFloat64Mul:
+       RecordTrapInfoIfNeeded(zone(), this, opcode, instr, __ pc_offset());
+       ASSEMBLE_SSE_BINOP(mulsd);
++      ASSEMBLE_LDS_ARM_NAN(true);
+       break;
+     case kSSEFloat64Div:
+       RecordTrapInfoIfNeeded(zone(), this, opcode, instr, __ pc_offset());
+       ASSEMBLE_SSE_BINOP(divsd);
++      ASSEMBLE_LDS_ARM_NAN(true);
+       break;
+     case kSSEFloat64Mod: {
+       __ AllocateStackSpace(kDoubleSize);
+@@ -2809,7 +2932,8 @@
+         __ Ucomiss(i.InputDoubleRegister(0), i.InputOperand(1));
        }
-       case kExprF32Add:
--        return __ Float32Add(lhs, rhs);
-+        return LdsArithmeticNaN(__ Float32Add(lhs, rhs));
-       case kExprF32Sub:
--        return __ Float32Sub(lhs, rhs);
-+        return LdsArithmeticNaN(__ Float32Sub(lhs, rhs));
-       case kExprF32Mul:
--        return __ Float32Mul(lhs, rhs);
-+        return LdsArithmeticNaN(__ Float32Mul(lhs, rhs));
-       case kExprF32Div:
--        return __ Float32Div(lhs, rhs);
-+        return LdsArithmeticNaN(__ Float32Div(lhs, rhs));
-       case kExprF32Eq:
-         return __ Float32Equal(lhs, rhs);
-       case kExprF32Ne:
-@@ -8135,13 +8203,13 @@
-             __ Word64BitwiseOr(lhs_without_sign, rhs_sign));
+       auto ool =
+-          zone()->New<OutOfLineLoadFloat32NaN>(this, i.OutputDoubleRegister());
++          zone()->New<OutOfLineLoadFloat32NaN>(this, i.OutputDoubleRegister(),
++                                               LDS_ARM_MIN_MAX_NAN);
+       __ j(parity_even, ool->entry());
+       __ j(above, &done_compare, Label::kNear);
+       __ j(below, &compare_swap, Label::kNear);
+@@ -2834,7 +2958,8 @@
+         __ Ucomiss(i.InputDoubleRegister(0), i.InputOperand(1));
        }
-       case kExprF64Add:
--        return __ Float64Add(lhs, rhs);
-+        return LdsArithmeticNaN(__ Float64Add(lhs, rhs));
-       case kExprF64Sub:
--        return __ Float64Sub(lhs, rhs);
-+        return LdsArithmeticNaN(__ Float64Sub(lhs, rhs));
-       case kExprF64Mul:
--        return __ Float64Mul(lhs, rhs);
-+        return LdsArithmeticNaN(__ Float64Mul(lhs, rhs));
-       case kExprF64Div:
--        return __ Float64Div(lhs, rhs);
-+        return LdsArithmeticNaN(__ Float64Div(lhs, rhs));
-       case kExprF64Eq:
-         return __ Float64Equal(lhs, rhs);
-       case kExprF64Ne:
+       auto ool =
+-          zone()->New<OutOfLineLoadFloat32NaN>(this, i.OutputDoubleRegister());
++          zone()->New<OutOfLineLoadFloat32NaN>(this, i.OutputDoubleRegister(),
++                                               LDS_ARM_MIN_MAX_NAN);
+       __ j(parity_even, ool->entry());
+       __ j(below, &done_compare, Label::kNear);
+       __ j(above, &compare_swap, Label::kNear);
+@@ -2864,7 +2989,8 @@
+         __ Ucomisd(i.InputDoubleRegister(0), i.InputOperand(1));
+       }
+       auto ool =
+-          zone()->New<OutOfLineLoadFloat64NaN>(this, i.OutputDoubleRegister());
++          zone()->New<OutOfLineLoadFloat64NaN>(this, i.OutputDoubleRegister(),
++                                               LDS_ARM_MIN_MAX_NAN);
+       __ j(parity_even, ool->entry());
+       __ j(above, &done_compare, Label::kNear);
+       __ j(below, &compare_swap, Label::kNear);
+@@ -2889,7 +3015,8 @@
+         __ Ucomisd(i.InputDoubleRegister(0), i.InputOperand(1));
+       }
+       auto ool =
+-          zone()->New<OutOfLineLoadFloat64NaN>(this, i.OutputDoubleRegister());
++          zone()->New<OutOfLineLoadFloat64NaN>(this, i.OutputDoubleRegister(),
++                                               LDS_ARM_MIN_MAX_NAN);
+       __ j(parity_even, ool->entry());
+       __ j(below, &done_compare, Label::kNear);
+       __ j(above, &compare_swap, Label::kNear);
+@@ -2913,6 +3040,7 @@
+     }
+     case kSSEFloat64Sqrt:
+       ASSEMBLE_SSE_UNOP(Sqrtsd);
++      ASSEMBLE_LDS_ARM_NAN(true);
+       break;
+     case kSSEFloat64Round: {
+       CpuFeatureScope sse_scope(masm(), SSE4_1);
+@@ -3262,18 +3390,22 @@
+     case kAVXFloat32Add:
+       RecordTrapInfoIfNeeded(zone(), this, opcode, instr, __ pc_offset());
+       ASSEMBLE_AVX_BINOP(vaddss);
++      ASSEMBLE_LDS_ARM_NAN(false);
+       break;
+     case kAVXFloat32Sub:
+       RecordTrapInfoIfNeeded(zone(), this, opcode, instr, __ pc_offset());
+       ASSEMBLE_AVX_BINOP(vsubss);
++      ASSEMBLE_LDS_ARM_NAN(false);
+       break;
+     case kAVXFloat32Mul:
+       RecordTrapInfoIfNeeded(zone(), this, opcode, instr, __ pc_offset());
+       ASSEMBLE_AVX_BINOP(vmulss);
++      ASSEMBLE_LDS_ARM_NAN(false);
+       break;
+     case kAVXFloat32Div:
+       RecordTrapInfoIfNeeded(zone(), this, opcode, instr, __ pc_offset());
+       ASSEMBLE_AVX_BINOP(vdivss);
++      ASSEMBLE_LDS_ARM_NAN(false);
+       break;
+     case kAVXFloat64Cmp: {
+       CpuFeatureScope avx_scope(masm(), AVX);
+@@ -3287,18 +3419,22 @@
+     case kAVXFloat64Add:
+       RecordTrapInfoIfNeeded(zone(), this, opcode, instr, __ pc_offset());
+       ASSEMBLE_AVX_BINOP(vaddsd);
++      ASSEMBLE_LDS_ARM_NAN(true);
+       break;
+     case kAVXFloat64Sub:
+       RecordTrapInfoIfNeeded(zone(), this, opcode, instr, __ pc_offset());
+       ASSEMBLE_AVX_BINOP(vsubsd);
++      ASSEMBLE_LDS_ARM_NAN(true);
+       break;
+     case kAVXFloat64Mul:
+       RecordTrapInfoIfNeeded(zone(), this, opcode, instr, __ pc_offset());
+       ASSEMBLE_AVX_BINOP(vmulsd);
++      ASSEMBLE_LDS_ARM_NAN(true);
+       break;
+     case kAVXFloat64Div:
+       RecordTrapInfoIfNeeded(zone(), this, opcode, instr, __ pc_offset());
+       ASSEMBLE_AVX_BINOP(vdivsd);
++      ASSEMBLE_LDS_ARM_NAN(true);
+       break;
+     case kX64Float32Abs: {
+       __ Absps(i.OutputDoubleRegister(), i.InputDoubleRegister(0),
+@@ -8002,6 +8138,9 @@
+ #undef ASSEMBLE_SSE_BINOP
+ #undef ASSEMBLE_SSE_UNOP
+ #undef ASSEMBLE_AVX_BINOP
++#undef ASSEMBLE_LDS_ARM_NAN
++#undef LDS_ARM_MIN_MAX_NAN
++#undef LDS_FLOAT_INPUT
+ #undef ASSEMBLE_IEEE754_BINOP
+ #undef ASSEMBLE_IEEE754_UNOP
+ #undef ASSEMBLE_ATOMIC_BINOP
+--- a/v8/src/compiler/backend/x64/instruction-selector-x64.cc
++++ b/v8/src/compiler/backend/x64/instruction-selector-x64.cc
+@@ -2877,6 +2877,13 @@
+   X64OperandGenerator g(selector);
+   const Operation& op = selector->Get(node);
+   DCHECK_EQ(op.input_count, 1);
++  // Local Device Studio (patch 0141): the generator reads a square root's
++  // operand again when the result is a NaN.
++  if (V8_UNLIKELY(v8_flags.lds_arm_default_nan) &&
++      (opcode == kSSEFloat32Sqrt || opcode == kSSEFloat64Sqrt)) {
++    selector->Emit(opcode, g.DefineAsRegister(node), g.UseUnique(op.input(0)));
++    return;
++  }
+   selector->Emit(opcode, g.DefineAsRegister(node), g.Use(op.input(0)));
+ }
+ 
+@@ -2910,7 +2917,15 @@
+   size_t output_count = 0;
+   OpIndex trapping_load = {};
+ 
+-  if (left == right) {
++  if (V8_UNLIKELY(v8_flags.lds_arm_default_nan)) {
++    // Local Device Studio (patch 0141): the generator reads the operands again
++    // when the result is a NaN, so they outlive the operation, are read from
++    // memory once and keep their order (AArch64 propagates the first NaN).
++    inputs[input_count++] = selector->IsSupported(AVX)
++                                ? g.UseUniqueRegister(left)
++                                : g.UseRegister(left);
++    inputs[input_count++] = left == right ? inputs[0] : g.UseUnique(right);
++  } else if (left == right) {
+     // If both inputs refer to the same operand, enforce allocating a register
+     // for both of them to ensure that we don't end up generating code like
+     // this:

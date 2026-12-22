@@ -1,7 +1,7 @@
 LDS-Features: android_ice
 --- /dev/null
 +++ b/services/network/p2p/lds_placeholder_address.h
-@@ -0,0 +1,27 @@
+@@ -0,0 +1,24 @@
 +// Local Device Studio, patch 0176.
 +#ifndef SERVICES_NETWORK_P2P_LDS_PLACEHOLDER_ADDRESS_H_
 +#define SERVICES_NETWORK_P2P_LDS_PLACEHOLDER_ADDRESS_H_
@@ -9,21 +9,18 @@ LDS-Features: android_ice
 +#include "base/command_line.h"
 +#include "base/hash/hash.h"
 +#include "net/base/ip_address.h"
-+#include "third_party/blink/public/common/lds_api_platform.h"
 +
 +namespace network {
 +
-+// Both the interface list and local delivery must use the same address.
-+// Derive it from the profile directory without consulting any interfaces.
++// The address of the one network WebRTC has in placeholder mode, as a home router gives one: a page with camera or
++// microphone permission reads it on every system, any page does on Android, which has no mDNS responder. The interface
++// list and local delivery must use the same one. Derived from the profile directory, without consulting any interface.
 +inline net::IPAddress LdsPlaceholderAddress() {
-+  if (blink::lds::ApiPlatformIsAndroid()) {
-+    static const uint32_t seed = base::PersistentHash(
-+        base::CommandLine::ForCurrentProcess()
-+            ->GetSwitchValuePath("user-data-dir")
-+            .AsUTF8Unsafe());
-+    return net::IPAddress(192, 168, (seed >> 8) % 256, 2 + seed % 252);
-+  }
-+  return net::IPAddress(192, 0, 2, 1);
++  static const uint32_t seed = base::PersistentHash(
++      base::CommandLine::ForCurrentProcess()
++          ->GetSwitchValuePath("user-data-dir")
++          .AsUTF8Unsafe());
++  return net::IPAddress(192, 168, (seed >> 8) % 256, 2 + seed % 252);
 +}
 +
 +}  // namespace network
@@ -31,15 +28,16 @@ LDS-Features: android_ice
 +#endif  // SERVICES_NETWORK_P2P_LDS_PLACEHOLDER_ADDRESS_H_
 --- a/services/network/p2p/socket_manager.cc
 +++ b/services/network/p2p/socket_manager.cc
-@@ -11,6 +11,7 @@
+@@ -11,6 +11,8 @@
  #include <utility>
  
  #include "base/command_line.h"
 +#include "services/network/p2p/lds_placeholder_address.h"
++#include "third_party/blink/public/common/lds_api_platform.h"
  #include "base/feature_list.h"
  #include "base/functional/bind.h"
  #include "base/memory/raw_ptr.h"
-@@ -109,12 +110,6 @@
+@@ -109,12 +111,6 @@
    return on;
  }
  
@@ -52,6 +50,22 @@ LDS-Features: android_ice
  constexpr net::NetworkTrafficAnnotationTag kLdsResolveAnnotation =
      net::DefineNetworkTrafficAnnotation("lds_webrtc_name_resolution", R"(
        semantics {
+@@ -430,7 +426,14 @@
+ net::NetworkInterfaceList P2PSocketManager::DoGetNetworkList() {
+   net::NetworkInterfaceList list;
+   if (LdsPlaceholderMode()) {
+-    list.emplace_back("lds0", "lds0", 1, net::NetworkChangeNotifier::CONNECTION_ETHERNET,
++    // A phone's and a Mac's one LAN is Wi-Fi (patch 0176): getStats' networkType
++    // and the candidates' network-cost say which.
++    using blink::lds::ApiPlatform;
++    const ApiPlatform platform = blink::lds::GetApiPlatform();
++    const bool wifi = platform == ApiPlatform::kAndroid || platform == ApiPlatform::kMac;
++    list.emplace_back(wifi ? "wlan0" : "lds0", wifi ? "wlan0" : "lds0", 1,
++                      wifi ? net::NetworkChangeNotifier::CONNECTION_WIFI
++                           : net::NetworkChangeNotifier::CONNECTION_ETHERNET,
+                       LdsPlaceholderAddress(), 24, net::IP_ADDRESS_ATTRIBUTE_NONE);
+     return list;
+   }
 --- a/services/network/p2p/socket_udp.cc
 +++ b/services/network/p2p/socket_udp.cc
 @@ -7,6 +7,7 @@

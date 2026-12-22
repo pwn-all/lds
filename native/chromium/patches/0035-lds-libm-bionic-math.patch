@@ -1,12 +1,15 @@
 LDS-Features: libm_bionic_math
 --- /dev/null
 +++ b/lds/p_libm_math_unittest.cc
-@@ -0,0 +1,83 @@
+@@ -0,0 +1,93 @@
 +// Local Device Studio (see native/chromium in LDS): --lds-libm=bionic for the rest of bionic's libm (patch 0035).
 +// exp2, log2, hypot, atan2, log10f and acosf after LdsSetLibm("bionic") against bionic's results for inputs where
 +// glibc's differ in the last bit (the vendored arm-optimized-routines and FreeBSD code, equal to their AArch64 build
-+// on qemu-aarch64: native/chromium/tests/libm/bionic_math.c), and glibc's without the switch. The selection is global
-+// to the process, so each side runs in a child (EXPECT_EXIT).
++// on qemu-aarch64: native/chromium/tests/libm/bionic_math.c), and without the switch the results of the libm of the host
++// that runs the test, whatever its version. The selection is global to the process, so each side runs in a child
++// (EXPECT_EXIT).
++
++#include <dlfcn.h>
 +
 +#include <cmath>
 +#include <cstdint>
@@ -27,24 +30,24 @@ LDS-Features: libm_bionic_math
 +  return t;
 +}
 +
-+// function, x, y (two-argument ones), bionic's result, glibc's (this host's, 2.43)
++// function, x, y (two-argument ones), bionic's result
 +struct Answer {
 +  const char* fn;
-+  uint64_t x, y, bionic, glibc;
++  uint64_t x, y, bionic;
 +};
 +constexpr Answer kAnswers[] = {
-+    {"exp2", 0xc019b6964d794df0, 0, 0x3f87c7bec6b1d739, 0x3f87c7bec6b1d73a},
-+    {"exp2", 0xc01c4e315042d058, 0, 0x3f7e59aed40e7ba3, 0x3f7e59aed40e7ba4},
-+    {"log2", 0x3ff03a3655dae294, 0, 0x3f94d90ba9878b09, 0x3f94d90ba9878b08},
-+    {"log2", 0x3feee9f41258e2b0, 0, 0xbfa981a1f9f8919b, 0xbfa981a1f9f8919c},
-+    {"hypot", 0xbfe18cd403a3282c, 0x3fe1ea4b8484559e, 0x3fe9143fef5c0a06, 0x3fe9143fef5c0a05},
-+    {"hypot", 0x3fef8f1eb4f6cb56, 0xbf8bd92f6183b600, 0x3fef8fe34a1cff48, 0x3fef8fe34a1cff49},
-+    {"atan2", 0x3fdfae6388ae113c, 0xbfa5818d2bb635a0, 0x3ffa7cb5ecca12ef, 0x3ffa7cb5ecca12ee},
-+    {"atan2", 0x3fa685aa60afb820, 0x3fefd84b0ac20548, 0x3fa69dfa9e8bd68d, 0x3fa69dfa9e8bd68c},
-+    {"log10f", 0x444279fe, 0, 0x403904f4, 0x403904f3},
-+    {"log10f", 0x42498437, 0, 0x3fd9e358, 0x3fd9e359},
-+    {"acosf", 0x3e7fbda0, 0, 0x3fa8c098, 0x3fa8c099},
-+    {"acosf", 0x3e7fed51, 0, 0x3fa8ba70, 0x3fa8ba71},
++    {"exp2", 0xc019b6964d794df0, 0, 0x3f87c7bec6b1d739},
++    {"exp2", 0xc01c4e315042d058, 0, 0x3f7e59aed40e7ba3},
++    {"log2", 0x3ff03a3655dae294, 0, 0x3f94d90ba9878b09},
++    {"log2", 0x3feee9f41258e2b0, 0, 0xbfa981a1f9f8919b},
++    {"hypot", 0xbfe18cd403a3282c, 0x3fe1ea4b8484559e, 0x3fe9143fef5c0a06},
++    {"hypot", 0x3fef8f1eb4f6cb56, 0xbf8bd92f6183b600, 0x3fef8fe34a1cff48},
++    {"atan2", 0x3fdfae6388ae113c, 0xbfa5818d2bb635a0, 0x3ffa7cb5ecca12ef},
++    {"atan2", 0x3fa685aa60afb820, 0x3fefd84b0ac20548, 0x3fa69dfa9e8bd68d},
++    {"log10f", 0x444279fe, 0, 0x403904f4},
++    {"log10f", 0x42498437, 0, 0x3fd9e358},
++    {"acosf", 0x3e7fbda0, 0, 0x3fa8c098},
++    {"acosf", 0x3e7fed51, 0, 0x3fa8ba70},
 +};
 +
 +uint64_t Call(const Answer& a) {
@@ -59,11 +62,23 @@ LDS-Features: libm_bionic_math
 +  return Bits<uint32_t>(acosf(xf));
 +}
 +
-+// Exit 0 when every answer is the bionic (or glibc) one.
++// The same call on libm.so.6 itself.
++uint64_t Host(const Answer& a) {
++  static void* const libm = dlopen("libm.so.6", RTLD_LAZY);
++  void* const f = libm ? dlsym(libm, a.fn) : nullptr;
++  if (!f) return 0;
++  const std::string_view fn = a.fn;
++  const double x = Bits<double>(a.x), y = Bits<double>(a.y);
++  if (fn == "hypot" || fn == "atan2") return Bits<uint64_t>(reinterpret_cast<double (*)(double, double)>(f)(x, y));
++  if (fn == "exp2" || fn == "log2") return Bits<uint64_t>(reinterpret_cast<double (*)(double)>(f)(x));
++  return Bits<uint32_t>(reinterpret_cast<float (*)(float)>(f)(Bits<float>(static_cast<uint32_t>(a.x))));
++}
++
++// Exit 0 when every answer is bionic's (or the host's).
 +int Check(bool bionic) {
 +  int bad = bionic && !SkOpts::LdsSetLibm("bionic");
 +  for (const Answer& a : kAnswers) {
-+    bad += Call(a) != (bionic ? a.bionic : a.glibc);
++    bad += Call(a) != (bionic ? a.bionic : Host(a));
 +  }
 +  return bad ? 1 : 0;
 +}
@@ -75,12 +90,7 @@ LDS-Features: libm_bionic_math
 +  EXPECT_EXIT(std::_Exit(Check(true)), ::testing::ExitedWithCode(0), "");
 +}
 +
-+TEST(LdsLibmMath, GlibcWithoutTheSwitch) {
-+  // glibc's own results: a host with another glibc may round these differently, which the bionic test does not care
-+  volatile double x = Bits<double>(kAnswers[0].x);
-+  if (Bits<uint64_t>(std::exp2(x)) != kAnswers[0].glibc) {
-+    GTEST_SKIP() << "this host's glibc is not 2.43's";
-+  }
++TEST(LdsLibmMath, HostLibmWithoutTheSwitch) {
 +  EXPECT_EXIT(std::_Exit(Check(false)), ::testing::ExitedWithCode(0), "");
 +}
 +

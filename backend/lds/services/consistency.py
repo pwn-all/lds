@@ -25,6 +25,7 @@ from lds.runtime.browser.emulation import (
     cpu_missing,
     default_nan,
     font_platform,
+    gpu_canvas,
     libm,
     raster_arch,
     raster_cpu,
@@ -1348,7 +1349,7 @@ def validate(env: BrowserEnvironmentConfig, ctx: Context) -> Report:
         web += "QUIC goes through it, " if quic_relayed(env, ctx) else "QUIC is not relayed (HTTP/3 over TCP), "
         if mdns_relay:
             web += (
-                "WebRTC keeps Chrome's own policy (default) on one placeholder network (192.0.2.1, LDS patch 0003): "
+                "WebRTC keeps Chrome's own policy (default) on one placeholder network (LDS patch 0003): "
                 "the page gets one mDNS host candidate as from Chrome, never an address of this machine; its UDP goes "
                 "through the proxy to ports 80/443 only (a TURN server on 443/udp works, TURN on other ports gets no "
                 "reply)" + _stun_tiers(env, "web_ports")
@@ -1371,7 +1372,7 @@ def validate(env: BrowserEnvironmentConfig, ctx: Context) -> Report:
             "info",
             "webrtc_mdns_host",
             "WebRTC UDP goes through the SOCKS5 proxy (LDS patch 0003) with Chrome's own policy (default): its one "
-            "network is a placeholder (192.0.2.1), so the page gets one mDNS host candidate as from Chrome, never an "
+            "network is a placeholder, so the page gets one mDNS host candidate as from Chrome, never an "
             "address of this machine, and the name is not announced on this machine's LAN" + _stun_tiers(env, "full"),
             "environment.webrtc_policy",
         )
@@ -1381,7 +1382,7 @@ def validate(env: BrowserEnvironmentConfig, ctx: Context) -> Report:
             "webrtc_mdns_host",
             ("the proxy carries no UDP" if proxy_mode else "the namespace's proxy carries no UDP")
             + ("; the network's last check found it relays none" if relayed == "none" else "")
-            + ": WebRTC keeps Chrome's own policy (default) on one placeholder network (192.0.2.1, LDS patch 0003), "
+            + ": WebRTC keeps Chrome's own policy (default) on one placeholder network (LDS patch 0003), "
             "so the page gets one mDNS host candidate as from Chrome, never an address of this machine; the LDS "
             "relay drops every WebRTC datagram, whatever prefs, extensions or policies say (calls need TURN over "
             "TCP), and resolves STUN/TURN names through the proxy" + _stun_tiers(env, "none"),
@@ -1447,7 +1448,7 @@ def validate(env: BrowserEnvironmentConfig, ctx: Context) -> Report:
             "info",
             "webrtc_mdns_host",
             "WebRTC keeps to the network's default route with Chrome's own policy (default) on one placeholder "
-            "network (192.0.2.1, LDS patches 0003 and 0092): the page gets one mDNS host candidate as from Chrome, "
+            "network (LDS patches 0003 and 0092): the page gets one mDNS host candidate as from Chrome, "
             "never an address of this machine or its namespace, and the name is announced nowhere",
             "environment.webrtc_policy",
         )
@@ -1638,9 +1639,14 @@ def _webgl(env: BrowserEnvironmentConfig, r: Report, ctx: Context) -> None:
     if backend != "gpu" or not (baseline or {}).get("gpu.hardware"):
         return
     if os_name != host:
-        r.add("warning", "host_gpu_rendering", f"WebGL renders on this {host} machine's GPU: its pixels (readPixels, "
-              f"canvas exports) are that GPU's, not a {os_name} device's; WebGL auto draws on SwiftShader as the "
-              "device's class on every host", "environment.webgl")  # fmt: skip
+        r.add(
+            "warning",
+            "host_gpu_rendering",
+            f"WebGL and the 2D canvas render on this {host} machine's GPU: their pixels (readPixels, canvas exports) "
+            f"are that GPU's, not a {os_name} device's; WebGL auto draws on SwiftShader as the device's class on every "
+            "host",
+            "environment.webgl",
+        )
     ident = env.webgl_identity
     if ident and ident.mode == "device" and (pair := gpu.vendor_mismatch(ident.unmasked_renderer, baseline)):
         r.add("warning", "host_gpu_vendor", f"WebGL renders on this machine's {pair[1]} GPU under a {pair[0]} GPU's "
@@ -1988,8 +1994,8 @@ def _translated_shader(env: BrowserEnvironmentConfig, r: Report, patched: set[st
 
 RASTER_ARCH = {
     "arm64": "an arm64 device's CPU raster: Skia's NEON code paths (raster pipeline, blitters, bilinear sampling, "
-    "premultiplying) compute bit for bit as on AArch64, here on x86-64; canvases Chromium draws on the GPU (a "
-    "default canvas when WebGL has a GPU or SwiftShader) are not CPU raster",
+    "premultiplying) compute bit for bit as on AArch64, here on x86-64; the canvases Chromium draws on this host's GPU "
+    "(WebGL gpu: every canvas a page does not read often) are not CPU raster",
     "x64-ml3": "the x86-64-v3 (AVX2, FMA) code paths of most Windows, Linux and Intel Mac computers, also on a CPU "
     "with AVX-512; their reciprocal estimates (RCPPS, RSQRTPS: color-dodge, color-burn, hue, saturation, color and "
     "luminosity blending, perspective) are this CPU vendor's",
@@ -2052,7 +2058,7 @@ def _device_class(env: BrowserEnvironmentConfig, r: Report, patched: set[str]) -
         elif how == UNAVAILABLE:
             missing = ", ".join(cpu_missing(value, needs))
             if key == "raster_arch":  # the launch still draws the 2D canvas on the CPU
-                host = "the 2D canvas is drawn on the CPU in this host's code paths, not the class's"
+                host = "a 2D canvas drawn on the CPU is drawn in this host's code paths, not the class's"
             r.add("warning", f"{key}_unavailable", f"{value} needs {missing}, which this host's CPU lacks: {host}", fld)
         else:
             r.add("warning", f"{key}_unsupported", f"this build lacks {feature}: {host}", fld)
@@ -2257,7 +2263,9 @@ NOISE_MODES = (
 )
 
 
-def _noise_base(env: BrowserEnvironmentConfig, r: Report, patched: set[str]) -> None:
+def _noise_base(
+    env: BrowserEnvironmentConfig, r: Report, patched: set[str], baseline: dict[str, Any] | None = None
+) -> None:
     """What the profile's static noise lies over: the device class's output where a platform mode covers the surface
     with accuracy class, this build's code paths where it is only plausible (r.accuracy), this host's own elsewhere."""
     modes = {key: what for key, what in NOISE_MODES if r.params.get(key) == PATCHED}
@@ -2266,13 +2274,16 @@ def _noise_base(env: BrowserEnvironmentConfig, r: Report, patched: set[str]) -> 
     over = [what for key, what in modes.items() if r.accuracy.get(key) == "class"]
     loose = [what for key, what in modes.items() if r.accuracy.get(key) != "class"]
     host = [what for key, what in NOISE_MODES if r.params.get(key) in (UNSUPPORTED, UNAVAILABLE)]
-    # a raster class (or portable_rendering) draws every 2D canvas on the CPU, under the modes above
-    cpu = env.portable_rendering or r.params.get("raster_arch") in (PATCHED, UNAVAILABLE)
+    # a raster class off this host's GPU (or portable_rendering) draws every 2D canvas on the CPU, under the modes above
+    on_gpu = gpu_canvas(env.model_copy(update={"webgl": gpu.backend_for(env, baseline)}))
+    cpu = env.portable_rendering or (r.params.get("raster_arch") in (PATCHED, UNAVAILABLE) and not on_gpu)
     canvas = (
         "every 2D canvas is drawn on the CPU (portable_rendering); WebGL"
         if env.portable_rendering
         else "WebGL"
         if cpu
+        else "the 2D canvas, drawn on this host's GPU, and WebGL"
+        if on_gpu
         else "the 2D canvas, drawn on the GPU (its raster left to this host), and WebGL"
     )
     # bionic's whole libm (patches 0032, 0035) replaces this host's; without it canvas and WebAudio call glibc's
@@ -2364,7 +2375,7 @@ def _identity_and_noise(
             f"session); {readback}; {low_bits_note(patched)}",
             "environment.noise",
         )
-        _noise_base(env, r, patched)
+        _noise_base(env, r, patched, baseline)
     if r.params.get("noise_readback") == UNSUPPORTED:
         r.add("error", "noise_readback_unsupported", READBACK_UNSUPPORTED, "environment.noise_readback")
     elif r.params.get("noise_readback") == PATCHED:

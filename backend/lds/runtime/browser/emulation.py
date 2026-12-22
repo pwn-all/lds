@@ -1914,6 +1914,13 @@ def device_surface_flags(
     return flags
 
 
+def gpu_canvas(env: BrowserEnvironmentConfig) -> bool:
+    """Whether a launch's 2D canvases are drawn on this host's GPU, as Chrome draws them on a device with one: WebGL
+    renders there too (gpu.resolve has settled "auto"). A canvas a page reads often (willReadFrequently, or Chrome's
+    own switch after repeated reads) stays on the CPU, in the device class's raster."""
+    return env.webgl == "gpu" and not env.portable_rendering
+
+
 def native_flags(env: BrowserEnvironmentConfig, features: frozenset[str], camera: str | None = None) -> list[str]:
     """Switches understood by the LDS patches (see native/chromium/patches)."""
     import base64
@@ -2061,10 +2068,10 @@ def native_flags(env: BrowserEnvironmentConfig, features: frozenset[str], camera
     if "raster" not in host and "raster_arch" in features:
         if not cpu_missing(arch, raster_cpu(features)):
             flags.append(f"--lds-raster-arch={arch}")
-        # the 2D canvas in the class's CPU raster (or, a CPU without it, this host's CPU raster), not on
-        # this host's GPU nor on SwiftShader (a stock switch; WebGL stays there): SwiftShader's GPU raster draws
-        # a page's 2x2 arc as no Chrome does, every CPU raster as Chrome without GPU raster
-        if not env.portable_rendering:
+        # the 2D canvas in the class's CPU raster (or, a CPU without it, this host's CPU raster), not on SwiftShader
+        # (a stock switch; WebGL stays there): SwiftShader's GPU raster draws a page's 2x2 arc as no Chrome does,
+        # every CPU raster as Chrome without GPU raster. On this host's GPU Chrome's own rule stays (gpu_canvas)
+        if not env.portable_rendering and not gpu_canvas(env):
             flags.append("--disable-accelerated-2d-canvas")
     if "raster" not in host and (vendor := raster_vendor(env)) and "raster_vendor" in features:
         flags.append(f"--lds-raster-vendor={vendor}")

@@ -35,7 +35,11 @@ class _Page(BaseHTTPRequestHandler):
         body += f"<script>window.frameOrigin='http://{host}:{port}'</script>".encode()
         if self.path == "/frame":
             body += b"""<textarea></textarea><script>
-                parent.postMessage(document.querySelector('textarea').getBoundingClientRect().width,'*')
+                // another process may lay the frame out before it learns its size
+                (function report(){
+                  const {width}=document.querySelector('textarea').getBoundingClientRect()
+                  width ? parent.postMessage(width,'*') : setTimeout(report,10)
+                })()
             </script>"""
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
@@ -306,6 +310,67 @@ async def test_numeric_results_and_stack(tmp_path, origin, platform):
             assert cold[::2] == cold[1::2]
             if platform == "macos":
                 assert cold[::2] == [3.2868128181431335, 1.4044745494410058]
+        finally:
+            await browser.close()
+
+
+# Every operand is an integer the module reinterprets, so a NaN keeps its bits on the way in and out.
+WASM_NAN = """() => {
+  const NAN = {32: [0xffc00000n, 0xffc12345n, 0x7fc12345n], 64: [0xfff8000000000000n, 0xfff8000012345678n, 0x7ff8000012345678n]}
+  const ONE = {32: 0x3f800000n, 64: 0x3ff0000000000000n}
+  const INF = {32: 0x7f800000n, 64: 0x7ff0000000000000n}, MINUS = {32: 0x80000000n, 64: 0x8000000000000000n}
+  const leb = (n) => n < 128 ? [n] : [n & 127 | 128, n >> 7]
+  const module = (wide, vector, op, two) => {
+    const int = wide ? 126 : 127
+    const load = (k) => [32, k, ...(vector ? [253, wide ? 18 : 17] : [wide ? 191 : 190])]
+    const body = [0, ...load(0), ...(two ? load(1) : []), ...(vector ? [253, ...leb((wide ? 239 : 227) + op), 253, wide ? 29 : 27, 0]
+      : [(wide ? 159 : 145) + op, wide ? 189 : 188]), 11]
+    const args = two ? [int, int] : [int]
+    const type = [1, 96, args.length, ...args, 1, int]
+    const bytes = [0,97,115,109,1,0,0,0, 1,type.length,...type, 3,2,1,0, 7,5,1,1,102,0,0, 10,body.length+2,1,body.length,...body]
+    return new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array(bytes))).exports.f
+  }
+  const out = {}
+  for (const wide of [false, true]) for (const vector of [false, true])
+    ['sqrt', 'add', 'sub', 'mul', 'div', 'min', 'max'].forEach((name, op) => {
+      const bits = wide ? 64 : 32, f = module(wide, vector, op, op > 0)
+      const arg = (v) => wide ? v : Number(v)
+      const run = (...a) => BigInt.asUintN(bits, BigInt(f(...a.map(arg)))).toString(16)
+      const made = {sqrt: [MINUS[bits] | ONE[bits]], add: [INF[bits], INF[bits] | MINUS[bits]], sub: [INF[bits], INF[bits]], mul: [0n, INF[bits]], div: [0n, 0n]}[name]
+      const all = () => ({
+        made: made ? run(...made) : null,
+        kept: NAN[bits].flatMap((n) => op ? [run(n, ONE[bits]), run(ONE[bits], n)] : [run(n)]),
+      })
+      const cold = all()
+      for (let k = 0; k < 50000; ++k) f(arg(BigInt(k)), arg(BigInt(k + 1)))
+      out[[name, bits, vector ? 'vector' : 'scalar'].join(' ')] = [cold, all()]
+    })
+  return out
+}"""
+
+
+@pytest.mark.parametrize("platform", ["android", "macos", "windows"])
+async def test_wasm_nan_bits(tmp_path, origin, platform):
+    """A NaN an instruction makes has the processor's default bits; one that comes in as an operand keeps its own."""
+    default = (
+        {32: "7fc00000", 64: "7ff8000000000000"} if platform != "windows" else {32: "ffc00000", 64: "fff8000000000000"}
+    )
+    operands = {
+        32: ["ffc00000", "ffc12345", "7fc12345"],
+        64: ["fff8000000000000", "fff8000012345678", "7ff8000012345678"],
+    }
+    async with async_playwright() as pw:
+        browser, page = await _open(pw, tmp_path / "default", origin, platform)
+        try:
+            for name, (cold, hot) in (await page.evaluate(WASM_NAN)).items():
+                op, bits, _ = name.split()
+                assert cold == hot, name
+                if cold["made"] is not None:
+                    assert cold["made"] == default[int(bits)], name
+                # the x86-64 minimum and maximum make a new NaN instead
+                if platform != "windows" or op not in ("min", "max"):
+                    kept = [n for n in operands[int(bits)] for _ in range(1 if op == "sqrt" else 2)]
+                    assert cold["kept"] == kept, name
         finally:
             await browser.close()
 

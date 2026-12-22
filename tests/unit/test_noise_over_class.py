@@ -39,6 +39,8 @@ def test_the_validator_says_what_the_noise_lies_over():
     assert "the 2D canvas, drawn on the GPU (its raster left to this host)" in host_raster["noise_over_class"]
     assert "raster_host_swiftshader" in host_raster and "2x2 arc" in host_raster["raster_host_swiftshader"]
     assert "raster_host_swiftshader" not in android
+    on_gpu = issues(ANDROID_UA, webgl="gpu")["noise_over_class"]  # this host's GPU draws them, as Chrome's does
+    assert "; the 2D canvas, drawn on this host's GPU, and WebGL (SwiftShader or this GPU)" in on_gpu
     assert "noise_over_host" not in android and "reciprocal" not in over
     assert "on any x86-64 host with this build and font set" in over and "plausible" not in over  # bionic's libm
     # audio of a Windows identity, or of Android without bionic's whole libm, is plausible (consistency.audio_class),

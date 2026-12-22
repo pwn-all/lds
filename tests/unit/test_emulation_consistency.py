@@ -4,7 +4,7 @@ import sys
 
 import pytest
 
-from lds.runtime.browser import emulation
+from lds.runtime.browser import emulation, gpu
 from lds.schemas.environment import BrowserEnvironmentConfig
 from lds.schemas.template import DeviceTemplateDoc
 from lds.services.consistency import FAIL_CLOSED, Context, validate
@@ -79,19 +79,27 @@ def test_device_metrics_touch_media_geolocation_are_switches():
     ]
 
 
-def test_a_raster_class_draws_the_2d_canvas_on_the_cpu_not_on_this_hosts_gpu():
-    """With the device class's raster (--lds-raster-arch) the 2D canvas is neither this host's GPU's nor
-    SwiftShader's (stock --disable-accelerated-2d-canvas; WebGL stays there): SwiftShader's GPU raster draws a
-    fingerprinting script's 2x2 arc as no Chrome does (255255255255128128128255191191191255000255, no Chrome's;
-    the CPU raster of every class 255255255255192192192255244244244255535353255, Chrome's); a class left to this host, no
-    switch; portable_rendering sends it once."""
+def test_the_2d_canvas_is_drawn_where_webgl_is_on_the_hosts_gpu_and_never_on_swiftshader():
+    """On this host's GPU (WebGL gpu, or auto the launch settled as gpu) Chrome's own rule stays: a page's canvas is
+    drawn on the GPU, one it reads often on the CPU in the device class's raster (--lds-raster-arch). Off it the 2D
+    canvas is the class's CPU raster (stock --disable-accelerated-2d-canvas; WebGL stays on SwiftShader): SwiftShader's
+    GPU raster draws a fingerprinting script's 2x2 arc as no Chrome does (255255255255128128128255191191191255000255,
+    no Chrome's; the CPU raster of every class 255255255255192192192255244244244255535353255, Chrome's); a class left to
+    this host, no switch; portable_rendering sends it once."""
     off = "--disable-accelerated-2d-canvas"
 
     def all_flags(e):
         return [*emulation.chromium_flags(e), *emulation.native_flags(e, emulation.NATIVE_FEATURES)]
 
-    for webgl in ("gpu", "auto", "disabled", "swiftshader"):
+    for webgl in ("auto", "disabled", "swiftshader"):
         assert all_flags(env(webgl=webgl)).count(off) == 1
+    on_gpu = all_flags(env(webgl="gpu"))
+    assert off not in on_gpu and "--lds-raster-arch=x64-ml3" in on_gpu
+    assert off not in all_flags(gpu.resolve(env(), {"gpu.hardware": True}))  # auto on a host with a GPU
+    assert off in all_flags(gpu.resolve(env(), {"gpu.hardware": False}))
+    win = env(user_agent=WIN_UA, platform="Win32")  # another OS's profile: SwiftShader, so the CPU raster
+    assert off in all_flags(gpu.resolve(win, {"gpu.hardware": True}))
+    assert off not in all_flags(gpu.resolve(win.model_copy(update={"webgl": "gpu"}), {"gpu.hardware": True}))
     assert off not in all_flags(env(webgl="gpu", host_classes=["raster"]))
     assert all_flags(env(webgl="gpu", portable_rendering=True)).count(off) == 1
     assert off not in emulation.native_flags(env(webgl="gpu"), frozenset())  # no raster_arch feature: no class
@@ -109,7 +117,7 @@ def test_an_unavailable_class_still_draws_the_2d_canvas_on_the_cpu(monkeypatch):
     feats = {"features": sorted(emulation.NATIVE_FEATURES)}
     r = validate(win, ctx(build_patch=feats))
     why = next(i["message"] for i in r.issues if i["code"] == "raster_arch_unavailable")
-    assert "2D canvas is drawn on the CPU in this host's code paths" in why, why
+    assert "2D canvas drawn on the CPU is drawn in this host's code paths" in why, why
 
     def fp16(**kw):  # an Android identity at binary16 on SwiftShader: the row names the 2D canvas's real path
         phone = env(user_agent=ANDROID_UA, webgl="swiftshader", **kw)

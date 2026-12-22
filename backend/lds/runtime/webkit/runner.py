@@ -366,6 +366,15 @@ def main() -> None:
         for path, read_only in req["sandbox"]:
             ctx.add_path_to_sandbox(str(path), bool(read_only))
     if req.get("cookie_db"):
+        import fcntl
+
+        # Hold the directory lock until this runner exits. Stopped-profile
+        # operations and a second runner must never race either cookie jar.
+        directory = os.open(Path(req["cookie_db"]).parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            _fail("the WebKit cookie profile is in use")
         ctx.get_cookie_manager().set_persistent_storage(req["cookie_db"], WebKit2.CookiePersistentStorage.SQLITE)
     # "trust_proxy" (an interactive session on its TLS proxy, which a person browses anywhere): the proxy is WebKit's
     # only TLS peer (every request goes to it, the bypass is LDS's own http pages) and verifies each origin's real

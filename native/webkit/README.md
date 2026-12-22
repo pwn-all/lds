@@ -166,8 +166,14 @@ against the installed build for page and worker diagnostics.
 keep their private, temporary stores. For persistent use pass the same private
 directory as `cookie_profile` to successive `webkit.run` or `webkit.Live.start`
 calls. Keep `cookies.sqlite` and `cookies.sqlite.chips` together when moving
-or clearing that stopped profile. Only the network process uses the second
-database. The Chromium CDP cookie service cannot open a WebKit session.
+or clearing that stopped profile. On Linux, use
+`lds.services.webkit_cookies.export_profile(directory)`,
+`import_profile(directory, json_text)` and `clear_profile(directory)`
+with an initialized, stopped profile. These operations lock both jars
+together. The JSON includes HttpOnly cookies and must be kept private.
+Restoring merges persistent cookies and rejects an ambiguous partition.
+Device Lab's temporary sessions have no profile to export. The Chromium
+CDP cookie service cannot open a WebKit session.
 
 To test the store without building WebKit, set `SRC` to a patched tree and run
 the following from the repository root.

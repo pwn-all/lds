@@ -10,6 +10,7 @@ import pytest
 
 from lds.runtime import tls_proxy, webkit
 from lds.runtime.tls_proxy import websocket
+from lds.services import webkit_cookies
 from tests.integration.test_webkit_safari_apis import needs
 
 HOSTS = ("first.test", "second.test", "frame.test")
@@ -178,6 +179,13 @@ def test_top_site_cookie_jar(tmp_path, monkeypatch):
                 assert all(c["partitioned"] for c in got["list"])
                 if value:
                     assert [c.get("value") for c in got["changes"] if c["name"] == "api"] == [value, None]
+            profile = tmp_path / "profile"
+            backup = webkit_cookies.export_profile(profile)
+            assert len(json.loads(backup)["cookies"]) == 6
+            webkit_cookies.clear_profile(profile)
+            assert run("first")["sent"] == ""
+            assert webkit_cookies.import_profile(profile, backup) == 6
+            assert set(run("second")["sent"].split("; ")) == {"dom=B", "server=B", "hidden=B"}
             private = run("first", profile=None)
             assert private["sent"] == private["before"] == private["after"] == ""
         finally:

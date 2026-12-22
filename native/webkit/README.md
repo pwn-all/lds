@@ -100,8 +100,8 @@ Each patch does nothing without its variable. The backend sets them for the Safa
 
 ## WebRTC on the GStreamer ports
 
-Patch 0125 binds the relay sockets of an Apple identity in the range 49152–65535. Patches 0126–0129 select
-the Safari RTP profile with `LDS_SAFARI_RTC=27` for every Apple identity. The number identifies the profile.
+Patch 0125 binds the relay sockets of an Apple identity in the range 49152–65535. Patches 0126–0128 and 0238
+select the Safari RTP profile with `LDS_SAFARI_RTC=27` for every Apple identity. The number identifies the profile.
 Patch 0130 uses `LDS_WEBRTC_CODECS` to limit audio and video codecs and header extensions separately for
 senders and receivers. Missing capture lists keep the full profile, subject to GStreamer availability.
 WebRTC AV1 needs the rsrtp plugin's `rtpav1pay` and `rtpav1depay` in addition to the video codec. The session
@@ -110,6 +110,24 @@ report lists missing capabilities under `capabilities.webrtc_codecs.missing_on_h
 The local offer sets the payload numbers and extension IDs used by the packetizers. The answer keeps the
 peer's assignments. BUNDLE shares one socket among media sections with the same ICE credentials. Two peers in
 one web process can use their private mDNS names to exchange data through Rice without a public STUN server.
+
+Patch 0238 makes a call what libwebrtc, Safari's engine, makes of it. A description names its senders with
+`msid`, `cname` and `ssrc` lines, and the packets carry them. An answer takes the tracks added before the offer
+came. The side of the first offer controls ICE. Each connection has an ECDSA certificate of its own or the
+page's. VP8, VP9 and AV1 go out in RED, H.264 and H.265 without it. `getStats()` counts the connection's own
+packets, frames, samples and ICE checks and reports them under libwebrtc's names. Media sections get libwebrtc's
+names and places, header extensions its numbers, and `negotiationneeded` fires when its check says so.
+
+The build changes three libraries for this. `rice/` lets WebKit set the ICE role. `gstreamer/` delivers data
+messages up to 256 KiB whole, gives the DTLS handshake libwebrtc's cipher suites, groups and signature algorithms,
+and lets webrtcbin make an offer from the applied description instead of from the last offer it made.
+
+What still differs from Safari:
+
+- The handshake is DTLS 1.2.
+- The retransmission `ssrc` changes with each further offer.
+- `restartIce()` asks for a negotiation, and the ICE credentials stay the same.
+- The section of a stopped transceiver goes on as `inactive`, where Safari refuses it with port 0 and uses it again.
 
 ## Safari platform defaults
 
@@ -194,10 +212,9 @@ imported the texture. The GPU process checks dimensions and byte counts
 before upload. Run `tests/integration/test_webkit_external_texture.py`
 with ffmpeg and the patched prefix for render and compute readbacks.
 
-The companion Dawn patch `dawn/0232-lds-automatic-layout.patch` limits
-automatically inferred layouts to the requested device's bind group count.
-Include the Dawn dependency rebuild when installing 0231. A device with the
-default four groups otherwise rejects the internal array of sixteen slots.
+The Dawn patch `dawn/0232-lds-automatic-layout.patch` limits automatically
+inferred layouts to the device's bind group count. Dawn's internal array has
+sixteen slots, which a device with four or eleven groups rejects.
 
 ## Host candidates after capture permission on Linux
 

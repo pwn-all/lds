@@ -30,6 +30,9 @@ foreach ($c in $crates) {
   Push-Location (Join-Path $src "$($c.name)-$version")
   $port = Join-Path $PSScriptRoot "$($c.name)-$version-windows.patch"  # the crate's C API on Windows (rice-io)
   if (Test-Path $port) { git apply --whitespace=nowarn $port; if ($LASTEXITCODE) { throw "$port does not apply" } }
+  foreach ($p in Get-ChildItem (Join-Path $PSScriptRoot "..\rice") -Filter "$($c.name)-$version-*.patch") {  # as build.sh
+    git apply --whitespace=nowarn $p.FullName; if ($LASTEXITCODE) { throw "$($p.Name) does not apply" }
+  }
   $env:CARGO_TARGET_DIR = Join-Path $work "target"
   cargo cinstall --release --locked -j $Jobs "--prefix=$Prefix" --libdir=lib
   if ($LASTEXITCODE) { throw "cargo cinstall $($c.name) failed" }

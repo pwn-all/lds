@@ -1,0 +1,77 @@
+Subject: dtls: libwebrtc's handshake and a certificate without its key
+
+The pem property gave back what it was given, so that a connection with its own certificate signalled a fingerprint of
+the certificate and the key. The offer of the handshake is the one libwebrtc makes with BoringSSL: its cipher suites,
+groups and signature algorithms, from DTLS 1.2.
+
+--- a/ext/dtls/gstdtlsagent.c
++++ b/ext/dtls/gstdtlsagent.c
+@@ -199,6 +199,18 @@
+   SSL_CTX_set_verify_depth (priv->ssl_context, 2);
+   SSL_CTX_set_tlsext_use_srtp (priv->ssl_context, "SRTP_AES128_CM_SHA1_80");
++  /* LDS: what libwebrtc asks BoringSSL for */
++  SSL_CTX_set_min_proto_version (priv->ssl_context, DTLS1_2_VERSION);
++  SSL_CTX_set_options (priv->ssl_context, SSL_OP_NO_ENCRYPT_THEN_MAC);
+   SSL_CTX_set_cipher_list (priv->ssl_context,
+-      "ALL:!ADH:!LOW:!EXP:!MD5:@STRENGTH");
++      "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:"
++      "ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:"
++      "ECDHE-ECDSA-AES128-SHA:ECDHE-RSA-AES128-SHA:"
++      "ECDHE-ECDSA-AES256-SHA:ECDHE-RSA-AES256-SHA:"
++      "AES128-GCM-SHA256:AES128-SHA:AES256-SHA:@SECLEVEL=0");
++  SSL_CTX_set1_groups_list (priv->ssl_context, "X25519:P-256:P-384");
++  SSL_CTX_set1_sigalgs_list (priv->ssl_context,
++      "ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256:rsa_pkcs1_sha256:"
++      "ecdsa_secp384r1_sha384:rsa_pss_rsae_sha384:rsa_pkcs1_sha384:"
++      "rsa_pss_rsae_sha512:rsa_pkcs1_sha512:rsa_pkcs1_sha1");
+   SSL_CTX_set_read_ahead (priv->ssl_context, 1);
+ #if (OPENSSL_VERSION_NUMBER >= 0x1000200fL) && (OPENSSL_VERSION_NUMBER < 0x10100000L)
+--- a/ext/dtls/gstdtlscertificate.c
++++ b/ext/dtls/gstdtlscertificate.c
+@@ -145,4 +145,29 @@
+ 
+ static void
++init_generated_ec (GstDtlsCertificate * self)
++{
++  GstDtlsCertificatePrivate *priv = self->priv;
++  X509_NAME *name;
++
++  priv->private_key = EVP_PKEY_Q_keygen (NULL, NULL, "EC", "prime256v1");
++  priv->x509 = X509_new ();
++  g_return_if_fail (priv->private_key && priv->x509);
++
++  X509_set_version (priv->x509, 2);
++  ASN1_INTEGER_set_uint64 (X509_get_serialNumber (priv->x509),
++      (guint64) g_random_int () << 32 | g_random_int ());
++  name = X509_get_subject_name (priv->x509);
++  X509_NAME_add_entry_by_NID (name, NID_commonName, V_ASN1_UTF8STRING,
++      (const guchar *) "WebRTC", -1, -1, 0);
++  X509_set_issuer_name (priv->x509, name);
++  X509_gmtime_adj (X509_getm_notBefore (priv->x509), -24 * 60 * 60);
++  X509_gmtime_adj (X509_getm_notAfter (priv->x509), 30 * 24 * 60 * 60);
++  X509_set_pubkey (priv->x509, priv->private_key);
++  X509_sign (priv->x509, priv->private_key, EVP_sha256 ());
++
++  priv->pem = _gst_dtls_x509_to_pem (priv->x509);
++}
++
++static void
+ gst_dtls_certificate_set_property (GObject * object, guint prop_id,
+     const GValue * value, GParamSpec * pspec)
+@@ -157,5 +182,6 @@
+         init_from_pem_string (self, pem);
+       } else {
+-        init_generated (self);
++        /* LDS: before the caller's certificate comes; an RSA key takes long */
++        init_generated_ec (self);
+       }
+       break;
+@@ -344,5 +370,7 @@
+   }
+ 
+-  self->priv->pem = g_strdup (pem);
++  /* LDS: the property is read for the certificate's fingerprint and by pages,
++   * neither of which may have the key. */
++  self->priv->pem = _gst_dtls_x509_to_pem (priv->x509);
+ }
+ 

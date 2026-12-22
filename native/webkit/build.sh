@@ -119,7 +119,9 @@ RICE_VERSION=0.4.3
 RICE_CRATES=("rice-proto 317f44f4204b7b156ad8eb1986501b2b3f5f2f61d52376f245c2611caf8298ac"
              "rice-io 8c74248b0a924f80614da29ceb6194f0d94bb41e539cb63e87e3dd1bae620047")
 RICE="$DEPS/rice"
-if [ ! -e "$RICE/.done" ]; then
+# with native/webkit/rice: the role of the side that makes the first offer
+RICE_STAMP="$RICE_VERSION $(cat "$HERE"/rice/*.patch | sha256sum | cut -d' ' -f1)"
+if [ "$(cat "$RICE/.done" 2>/dev/null)" != "$RICE_STAMP" ]; then
   [ -d "$HOME/.cargo/bin" ] && PATH="$HOME/.cargo/bin:$PATH"
   command -v cargo-cinstall > /dev/null || { echo "librice needs cargo-cinstall (see native/webkit/README.md)" >&2; exit 1; }
   rm -rf "$RICE" && mkdir -p "$RICE/src"
@@ -128,6 +130,9 @@ if [ ! -e "$RICE/.done" ]; then
     curl -fsSL -A lds-build -o "$crate" "https://crates.io/api/v1/crates/$name/$RICE_VERSION/download"
     echo "$sum  $crate" | sha256sum -c --quiet
     tar -C "$RICE/src" -xzf "$crate"
+    for p in "$HERE/rice/$name-$RICE_VERSION"-*.patch; do
+      [ ! -e "$p" ] || patch -s -p1 -F0 -d "$RICE/src/$name-$RICE_VERSION" < "$p"
+    done
     (cd "$RICE/src/$name-$RICE_VERSION" && TMPDIR="$RICE" CARGO_TARGET_DIR="$RICE/target" PKG_CONFIG_PATH="$RICE/root/lib/pkgconfig" \
       nice -n 10 cargo cinstall --release --locked -j "$JOBS" --prefix="$RICE/root" --libdir=lib)
   done
@@ -139,13 +144,19 @@ if ! c++ -std=c++20 -fsyntax-only -x c++ -include "$RICE/root/include/rice/rice-
 RiceAgent* agent = rice_agent_new(true, true);
 RiceAddress* address = rice_address_new_from_string("localhost");
 RiceSockets* sockets = rice_sockets_new_with_notify(nullptr, nullptr, nullptr);
+auto* role = rice_agent_set_controlling;
 CPP
 then
   rm -f "$RICE/.done"
   echo "librice header check failed. Check the compiler output and cargo-c installation (native/webkit/README.md)." >&2
   exit 1
 fi
-touch "$RICE/.done"
+echo "$RICE_STAMP" > "$RICE/.done"
+# The run path of the binaries is the prefix, also while they build: an older librice there would be the one they load.
+if [ -e "$DEST/lib/librice-proto.so.0" ] && ! grep -q rice_agent_set_controlling "$DEST/lib/librice-proto.so.0"; then
+  echo "$DEST holds a build with an older librice: move it away first" >&2
+  exit 1
+fi
 export PKG_CONFIG_PATH="$RICE/root/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 export LD_LIBRARY_PATH="$RICE/root/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
@@ -182,15 +193,20 @@ fi
 # adaptivedemux2 demuxers of gst-plugins-good, which fetch segments without WebKit (GStreamerCommon.cpp).
 # MediaRecorder runs in uritranscodebin (gst-plugins-bad transcode, MediaRecorderPrivateGStreamer::preparePipeline):
 # without it every new MediaRecorder() throws NotSupportedError, as Safari never does.
+# The OpenGL plugin of gst-plugins-base (opengl; a separate package few hosts have) carries WebKit's video sink: without
+# it a <video> is painted from BGRx copies, and new VideoFrame(video) says BGRX where Safari says NV12.
 RUNTIME_DEBS=(gstreamer1.0-plugins-bad libgstreamer-plugins-bad1.0-0 gstreamer1.0-nice libnice10 libsrtp2-1
-              libgupnp-igd-1.6-0 libgupnp-1.6-0 libgssdp-1.6-0 gstreamer1.0-libav gstreamer1.0-plugins-ugly)
+              libgupnp-igd-1.6-0 libgupnp-1.6-0 libgssdp-1.6-0 gstreamer1.0-libav gstreamer1.0-plugins-ugly
+              gstreamer1.0-gl libgraphene-1.0-0)
 # libx264's SONAME varies by release (libx264-165 on Ubuntu 26.04, libx264-164 on Debian 13).
 X264_DEB="$(apt-cache depends gstreamer1.0-plugins-ugly | awk '/Depends: libx264-[0-9]+/{print $2; exit}')"
 [ -n "$X264_DEB" ] || { echo "could not find libx264 package for gstreamer1.0-plugins-ugly" >&2; exit 1; }
 RUNTIME_DEBS+=("$X264_DEB")
-RUNTIME_PLUGINS=(webrtc dtls srtp sctp nice libav videoparsersbad aom opusparse mpegtsdemux x264 hls transcode)
+RUNTIME_PLUGINS=(webrtc srtp nice libav videoparsersbad aom opusparse mpegtsdemux x264 hls transcode
+                 opengl)
 RUNTIME_LIBS=(libgstwebrtc-1.0 libgstwebrtcnice-1.0 libgstsctp-1.0 libnice libsrtp2 libgupnp-igd-1.6 libgupnp-1.6
-              libgssdp-1.6 libgstcodecparsers-1.0 libx264 libgstmpegts-1.0 libgstadaptivedemux-1.0 libgsturidownloader-1.0)
+              libgssdp-1.6 libgstcodecparsers-1.0 libx264 libgstmpegts-1.0 libgstadaptivedemux-1.0 libgsturidownloader-1.0
+              libgraphene-1.0)
 # Ubuntu 26.04 moved libgstcodecparsers out of libgstreamer-plugins-bad1.0-0.
 if apt-cache show libgstreamer-plugins-extra1.0-0 >/dev/null 2>&1; then
   RUNTIME_DEBS+=(libgstreamer-plugins-extra1.0-0)
@@ -201,6 +217,44 @@ if [ "$(cat "$RUNTIME/.done" 2>/dev/null)" != "${RUNTIME_DEBS[*]}" ]; then  # un
   (cd "$RUNTIME/debs" && apt-get download "${RUNTIME_DEBS[@]}")
   for d in "$RUNTIME"/debs/*.deb; do dpkg-deb -x "$d" "$RUNTIME/root"; done
   echo "${RUNTIME_DEBS[*]}" > "$RUNTIME/.done"
+fi
+
+# GStreamer's WebRTC, SCTP and DTLS elements (calls, data channels and handshake) from the pinned source with
+# native/webkit/gstreamer: the package's split a message over 64 KiB, which Safari takes whole, signal a wrong
+# fingerprint for a connection's own certificate, offer OpenSSL's cipher suites where Safari offers libwebrtc's, and go
+# on from descriptions that nobody applied. The host's minor release, whose libraries they use.
+case "$(pkg-config --modversion gstreamer-1.0)" in
+  1.26.*) BAD_VERSION=1.26.11 BAD_SHA256=110fb82795f0e569b1e27b12ab9699d35c7762e1ff4db95335d6ac8d1442af3d ;;
+  1.28.*) BAD_VERSION=1.28.10 BAD_SHA256=d1f977b31a955f2e4056bf76e4140aedb6514dd4ac6cf827677053b6778b37ae ;;
+  *) echo "no pinned gst-plugins-bad source for GStreamer $(pkg-config --modversion gstreamer-1.0)" >&2; exit 1 ;;
+esac
+BAD="$DEPS/gst-plugins-bad"
+BAD_STAMP="$BAD_VERSION $BAD_SHA256 $(cat "$HERE"/gstreamer/*.patch | sha256sum | cut -d' ' -f1)"
+if [ "$(cat "$BAD/.done" 2>/dev/null)" != "$BAD_STAMP" ]; then
+  rm -rf "$BAD" && mkdir -p "$BAD/src"
+  curl -fsSL -A lds-build -o "$BAD/bad.tar.xz" \
+    "https://gstreamer.freedesktop.org/src/gst-plugins-bad/gst-plugins-bad-$BAD_VERSION.tar.xz"
+  echo "$BAD_SHA256  $BAD/bad.tar.xz" | sha256sum -c --quiet
+  tar -C "$BAD/src" --strip-components=1 -xJf "$BAD/bad.tar.xz" "gst-plugins-bad-$BAD_VERSION/"{ext/{sctp,dtls,webrtc},gst-libs/gst/webrtc/webrtc-priv.h}
+  for p in "$HERE"/gstreamer/*.patch; do patch -s -p1 -F0 -d "$BAD/src" < "$p"; done
+  # the flags of their meson.build and of usrsctp's, which is linked in
+  BAD_FLAGS=(-shared -fPIC -O2 -g0 -w -fvisibility=hidden -pthread -Wl,-z,defs -DGST_USE_UNSTABLE_API
+             -DPACKAGE='"gst-plugins-bad"' -DPACKAGE_VERSION="\"$BAD_VERSION\"" -DVERSION="\"$BAD_VERSION\""
+             -DGST_PACKAGE_NAME='"GStreamer Bad Plug-ins (LDS)"' -DGST_PACKAGE_ORIGIN='"https://gstreamer.freedesktop.org"')
+  (cd "$BAD/src/ext/sctp" && nice -n 10 cc "${BAD_FLAGS[@]}" \
+    -D__Userspace__ -DSCTP_SIMPLE_ALLOCATOR -DSCTP_PROCESS_LEVEL_LOCKS -D_GNU_SOURCE -DHAVE_SYS_QUEUE_H \
+    -DHAVE_LINUX_IF_ADDR_H -DHAVE_LINUX_RTNETLINK_H -DHAVE_NETINET_IP_ICMP_H -DHAVE_STDATOMIC_H \
+    -DSCTP_STDINT_INCLUDE='<stdint.h>' \
+    -Iusrsctp/usrsctplib -Iusrsctp/usrsctplib/netinet -Iusrsctp/usrsctplib/netinet6 $(pkg-config --cflags gstreamer-sctp-1.0) \
+    -o "$BAD/libgstsctp.so" ./*.c usrsctp/usrsctplib/*.c usrsctp/usrsctplib/netinet/*.c usrsctp/usrsctplib/netinet6/*.c \
+    $(pkg-config --libs gstreamer-sctp-1.0 gstreamer-base-1.0))
+  (cd "$BAD/src/ext/dtls" && nice -n 10 cc "${BAD_FLAGS[@]}" $(pkg-config --cflags gstreamer-1.0 openssl) \
+    -o "$BAD/libgstdtls.so" ./*.c $(pkg-config --libs gstreamer-1.0 openssl))
+  BAD_PC=(gstreamer-webrtc-1.0 gstreamer-sctp-1.0 gstreamer-app-1.0 gstreamer-rtp-1.0 gstreamer-sdp-1.0 gio-2.0)
+  (cd "$BAD/src/ext/webrtc" && nice -n 10 cc "${BAD_FLAGS[@]}" -I../../gst-libs $(pkg-config --cflags "${BAD_PC[@]}") \
+    -o "$BAD/libgstwebrtc.so" ./*.c $(pkg-config --libs "${BAD_PC[@]}") \
+    -L"$(ls -d "$RUNTIME"/root/usr/lib/*-linux-gnu)" -l:libgstwebrtcnice-1.0.so.0)
+  echo "$BAD_STAMP" > "$BAD/.done"
 fi
 
 # Open-source libhyphen dictionaries for the 21 languages Safari hyphenates (patch 0122: LDS_HYPHENATION_DIR points
@@ -588,7 +642,12 @@ cp -a "$RICE"/root/lib/librice-{proto,io}.so.0* "$ROOT/lib/"
 RT_LIB="$(ls -d "$RUNTIME"/root/usr/lib/*-linux-gnu)"
 mkdir -p "$ROOT/lib/gstreamer-1.0"
 for p in "${RUNTIME_PLUGINS[@]}"; do cp -a "$RT_LIB/gstreamer-1.0/libgst$p.so" "$ROOT/lib/gstreamer-1.0/"; done
-install -m 644 "$RSRTP/root/lib/gstreamer-1.0/libgstrsrtp.so" "$ROOT/lib/gstreamer-1.0/"
+install -m 644 "$RSRTP/root/lib/gstreamer-1.0/libgstrsrtp.so" "$BAD"/libgst{sctp,dtls,webrtc}.so "$ROOT/lib/gstreamer-1.0/"
+mkdir -p "$ROOT/share/gst-plugins-bad"
+cp "$BAD/src/ext/sctp/usrsctp/LICENSE.md" "$ROOT/share/gst-plugins-bad/LICENSE-usrsctp.md"
+sed '/\*\//q' "$BAD/src/ext/sctp/sctpassociation.c" > "$ROOT/share/gst-plugins-bad/LICENSE-sctp"
+sed '/\*\//q' "$BAD/src/ext/dtls/gstdtlsagent.c" > "$ROOT/share/gst-plugins-bad/LICENSE-dtls"
+sed '/\*\//q' "$BAD/src/ext/webrtc/gstwebrtcbin.c" > "$ROOT/share/gst-plugins-bad/LICENSE-webrtc"
 mkdir -p "$ROOT/share/gst-plugin-rtp" && cp "$RSRTP/src/LICENSE-MPL-2.0" "$ROOT/share/gst-plugin-rtp/LICENSE"
 for l in "${RUNTIME_LIBS[@]}"; do cp -a "$RT_LIB/$l.so".[0-9]* "$ROOT/lib/"; done
 mkdir -p "$ROOT/share/hyphen"
@@ -664,10 +723,11 @@ NAMES+=(coretext_marks)  # lib/libharfbuzz.so.0 with native/webkit/harfbuzz (Cor
 NAMES+=(webgpu_swiftshader swiftshader_subgroups shader_arithmetic)  # lib/swiftshader, the adapter of 0068 (swiftshader_install)
 PATCHES=""
 while read -r sum name; do PATCHES+="{\"name\": \"$name\", \"sha256\": \"$sum\"}, "; done < "$SRC/.lds-patches"
-BUNDLED=("librice $RICE_VERSION (rice-proto, rice-io)" "CORE-MATH $CORE_MATH_COMMIT (lib/lds-math/libcr.so, libapple.so)")
+BUNDLED=("librice $RICE_VERSION with native/webkit/rice (rice-proto, rice-io)" "CORE-MATH $CORE_MATH_COMMIT (lib/lds-math/libcr.so, libapple.so)")
 for d in "$RUNTIME"/debs/*.deb; do BUNDLED+=("$(dpkg-deb -f "$d" Package) $(dpkg-deb -f "$d" Version)"); done
 BUNDLED+=("zlib $ZLIB_VERSION (madler's; lib/libz.so.1, share/zlib/LICENSE: every host's canvas PNG bytes the same)")
 BUNDLED+=("gst-plugin-rtp $RSRTP_VERSION (MPL-2.0, AV1 elements only; lib/gstreamer-1.0/libgstrsrtp.so, share/gst-plugin-rtp/LICENSE)")
+BUNDLED+=("gst-plugins-bad $BAD_VERSION (BSD and LGPL-2.0-or-later, the WebRTC, SCTP and DTLS elements with native/webkit/gstreamer; lib/gstreamer-1.0/libgst{webrtc,sctp,dtls}.so, share/gst-plugins-bad)")
 BUNDLED+=("libpng $PNG_VERSION (lib/libpng16.so.16, share/libpng/LICENSE: the Windows port's, win/ports/libpng)")
 BUNDLED+=("HarfBuzz $HB_VERSION with native/webkit/harfbuzz $HB_PATCHES_SHA (lib/libharfbuzz.so.0, share/harfbuzz/COPYING: the Windows port's, win/ports/harfbuzz)")
 BUNDLED+=("Apple ICU $APPLE_ICU_TAG ($APPLE_ICU_COMMIT; tz $ICU_TZ_VERSION; lib/libicu{uc,i18n,data}apple.so, share/icuapple)")

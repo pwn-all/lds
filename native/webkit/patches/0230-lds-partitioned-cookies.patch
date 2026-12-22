@@ -33,27 +33,6 @@ LDS-Features: partitioned_cookies
      long long? maxAge = null;
 +    [EnabledByDeprecatedGlobalSetting=ldsPartitionedCookiesEnabled] boolean partitioned = false;
  };
---- a/Source/WebCore/Modules/cookie-store/CookieListItem.h
-+++ b/Source/WebCore/Modules/cookie-store/CookieListItem.h
-@@ -36,8 +36,9 @@ struct CookieListItem {
- 
-     static CookieListItem fromCookie(Cookie&& cookie)
-     {
--        return { WTF::move(cookie.name), WTF::move(cookie.value) };
-+        return { WTF::move(cookie.name), WTF::move(cookie.value), !cookie.partitionKey.isEmpty() };
-     }
-+    bool partitioned { false };
- };
- 
- } // namespace WebCore
---- a/Source/WebCore/Modules/cookie-store/CookieListItem.idl
-+++ b/Source/WebCore/Modules/cookie-store/CookieListItem.idl
-@@ -30,4 +30,5 @@
- ] dictionary CookieListItem {
-     USVString name;
-     USVString value;
-+    [EnabledByDeprecatedGlobalSetting=ldsPartitionedCookiesEnabled] boolean partitioned = false;
- };
 --- a/Source/WebCore/Modules/cookie-store/CookieStore.cpp
 +++ b/Source/WebCore/Modules/cookie-store/CookieStore.cpp
 @@ -31,6 +31,7 @@
@@ -1027,16 +1006,17 @@ LDS-Features: partitioned_cookies
  #include <WebCore/Settings.h>
  #include <WebCore/StorageSessionProvider.h>
  #include <optional>
-@@ -67,6 +68,8 @@ WebCookieJar::WebCookieJar()
+@@ -67,6 +68,9 @@
  enum class BlockCookies : uint8_t { No, Yes, WillDecideInNetworkProcess };
  static BlockCookies shouldBlockCookies(WebFrame* frame, const URL& firstPartyForCookies, const URL& resourceURL)
  {
++    // A document of the page's own site has its cookies in any mode, and says so without waiting for the network process.
 +    if (DeprecatedGlobalSettings::ldsPartitionedCookiesEnabled())
-+        return BlockCookies::WillDecideInNetworkProcess;
++        return RegistrableDomain { firstPartyForCookies } == RegistrableDomain { resourceURL } ? BlockCookies::No : BlockCookies::WillDecideInNetworkProcess;
      if (!WebCore::DeprecatedGlobalSettings::trackingPreventionEnabled())
          return BlockCookies::No;
  
-@@ -108,7 +111,7 @@ bool WebCookieJar::isEligibleForCache(WebFrame& frame, const URL& firstPartyForC
+@@ -108,7 +112,7 @@
      if (!page)
          return false;
  
@@ -1045,7 +1025,21 @@ LDS-Features: partitioned_cookies
          return false;
  
      // For now, we only cache cookies for first-party content. Third-party cookie caching is a bit more complicated due to partitioning and storage access.
-@@ -388,6 +391,9 @@ void WebCookieJar::setCookieAsync(WebCore::Document& document, const URL& url, c
+@@ -385,9 +389,23 @@
+ }
+ 
+ #if HAVE(COOKIE_CHANGE_LISTENER_API)
++// A message for the time of a synchronous one is handled along with it, before the ordinary ones sent earlier. A listener
++// sent that way takes the next document.cookie ahead of a cookie the page has just set, where no cache answers it.
++static constexpr OptionSet<IPC::SendOption> changeListenerOptions()
++{
++#if USE(SOUP)
++    return { };
++#else
++    return IPC::SendOption::DispatchMessageEvenWhenWaitingForSyncReply;
++#endif
++}
++
  void WebCookieJar::addChangeListenerWithAccess(const URL& url, const URL& firstParty, WebCore::FrameIdentifier frameID, WebCore::PageIdentifier pageID, WebPageProxyIdentifier webPageProxyID, const WebCore::CookieChangeListener& listener)
  {
      auto host = url.host().toString();
@@ -1055,7 +1049,16 @@ LDS-Features: partitioned_cookies
  
      if (auto iter = m_changeListeners.find(host); iter != m_changeListeners.end()) {
          if (iter->value.contains(listener))
-@@ -421,7 +427,7 @@ void WebCookieJar::addChangeListener(const WebCore::Document& document, const We
+@@ -405,7 +423,7 @@
+         listenersForHost.add(*listener);
+     };
+ 
+-    WebProcess::singleton().ensureNetworkProcessConnection().connection().sendWithAsyncReply(Messages::NetworkConnectionToWebProcess::SubscribeToCookieChangeNotifications(url, firstParty, frameID, pageID, webPageProxyID), WTF::move(completionHandler), 0, IPC::SendOption::DispatchMessageEvenWhenWaitingForSyncReply);
++    WebProcess::singleton().ensureNetworkProcessConnection().connection().sendWithAsyncReply(Messages::NetworkConnectionToWebProcess::SubscribeToCookieChangeNotifications(url, firstParty, frameID, pageID, webPageProxyID), WTF::move(completionHandler), 0, changeListenerOptions());
+ }
+ 
+ void WebCookieJar::addChangeListener(const WebCore::Document& document, const WebCore::CookieChangeListener& listener)
+@@ -421,7 +439,7 @@
      if (shouldBlockCookies(webFrame.get(), document.firstPartyForCookies(), document.cookieURL()) == BlockCookies::Yes)
          return;
  
@@ -1064,3 +1067,39 @@ LDS-Features: partitioned_cookies
  }
  
  void WebCookieJar::removeChangeListener(const String& host, const WebCore::CookieChangeListener& listener)
+@@ -435,7 +453,7 @@
+         return;
+ 
+     m_changeListeners.remove(it);
+-    WebProcess::singleton().ensureNetworkProcessConnection().connection().send(Messages::NetworkConnectionToWebProcess::UnsubscribeFromCookieChangeNotifications(host), 0, IPC::SendOption::DispatchMessageEvenWhenWaitingForSyncReply);
++    WebProcess::singleton().ensureNetworkProcessConnection().connection().send(Messages::NetworkConnectionToWebProcess::UnsubscribeFromCookieChangeNotifications(host), 0, changeListenerOptions());
+ }
+ #endif
+ 
+--- a/Source/WebCore/loader/CookieJar.cpp
++++ b/Source/WebCore/loader/CookieJar.cpp
+@@ -29,6 +29,7 @@
+ #include "Cookie.h"
+ #include "CookieRequestHeaderFieldProxy.h"
+ #include "CookieStoreGetOptions.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "DocumentLoader.h"
+ #include "DocumentPage.h"
+ #include "FrameDestructionObserverInlines.h"
+@@ -80,8 +81,14 @@
+         return { domain.matches(document.firstPartyForCookies()), false, true };
+     }
+ 
+-    if (RefPtr loader = document.loader())
+-        return SameSiteInfo::create(loader->request(), isAccessForDOM);
++    if (RefPtr loader = document.loader()) {
++        auto info = SameSiteInfo::create(loader->request(), isAccessForDOM);
++        // An empty or srcdoc frame counts as same-site with its parent, and the network process refuses that claim for a
++        // parent of another site than the page's.
++        if (DeprecatedGlobalSettings::ldsPartitionedCookiesEnabled() && !RegistrableDomain { document.cookieURL() }.matches(document.firstPartyForCookies()))
++            info.isSameSite = false;
++        return info;
++    }
+     return { };
+ }
+ 

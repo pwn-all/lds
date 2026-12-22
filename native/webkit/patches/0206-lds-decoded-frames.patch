@@ -34,18 +34,23 @@ Subject: [PATCH] LDS: Expose decoded 8-bit WebCodecs frames as NV12
  
 --- a/Source/WebCore/platform/graphics/gstreamer/VideoFrameGStreamer.cpp
 +++ b/Source/WebCore/platform/graphics/gstreamer/VideoFrameGStreamer.cpp
-@@ -775,6 +775,25 @@
+@@ -775,6 +775,30 @@
      return convert(destinationFormat.value_or(static_cast<GstVideoFormat>(pixelFormat())), presentationSize());
  }
  
 +// LDS 0206. Convert decoded 8-bit 4:2:0 at the WebCodecs boundary.
 +// Explicit raw VideoFrame constructors keep their requested plane layout.
 +// The same backing sample serves copyTo(), painting and re-encoding.
-+Ref<VideoFrameGStreamer> VideoFrameGStreamer::asSafariDecodedFrame()
++// `fromMedia`: a frame of a media file, which the sink used without an OpenGL
++// context has already turned into BGRx.
++Ref<VideoFrameGStreamer> VideoFrameGStreamer::asSafariDecodedFrame(bool fromMedia)
 +{
-+    if (pixelFormat() != GST_VIDEO_FORMAT_I420 && pixelFormat() != GST_VIDEO_FORMAT_YV12 && pixelFormat() != GST_VIDEO_FORMAT_NV21)
++    bool painted = fromMedia && pixelFormat() == GST_VIDEO_FORMAT_BGRx;
++    if (!painted && pixelFormat() != GST_VIDEO_FORMAT_I420 && pixelFormat() != GST_VIDEO_FORMAT_YV12 && pixelFormat() != GST_VIDEO_FORMAT_NV21)
 +        return *this;
 +    auto color = colorSpace();
++    if (painted) // the matrix of its picture size, limited range
++        color = PlatformVideoColorSpace { PlatformVideoColorPrimaries::Bt709, PlatformVideoTransferCharacteristics::Bt709, presentationSize().height() < 720 ? PlatformVideoMatrixCoefficients::Smpte170m : PlatformVideoMatrixCoefficients::Bt709, false };
 +    auto sample = convert(GST_VIDEO_FORMAT_NV12, presentationSize(), color);
 +    if (!sample)
 +        return *this;
@@ -66,8 +71,59 @@ Subject: [PATCH] LDS: Expose decoded 8-bit WebCodecs frames as NV12
      void setPresentationTime(const MediaTime&);
      void setMetadata(std::optional<VideoFrameTimeMetadata>, VideoFrameContentHint, std::optional<PlatformVideoColorSpace>);
  
-+    Ref<VideoFrameGStreamer> asSafariDecodedFrame();
++    Ref<VideoFrameGStreamer> asSafariDecodedFrame(bool fromMedia = false);
 +
      RefPtr<VideoFrameGStreamer> resizeTo(const IntSize&);
  
      GRefPtr<GstSample> resizedSample(const IntSize&);
+--- a/Source/WebCore/platform/graphics/gstreamer/GStreamerVideoFrameConverter.cpp
++++ b/Source/WebCore/platform/graphics/gstreamer/GStreamerVideoFrameConverter.cpp
+@@ -107,6 +107,23 @@
+         GRefPtr<GstCaps> outputCaps = adoptGRef(gst_caps_copy(destinationCaps));
+         gst_caps_set_features(outputCaps.get(), 0, gst_caps_features_new(GST_CAPS_FEATURE_MEMORY_GL_MEMORY, nullptr));
+         gst_caps_set_simple(outputCaps.get(), "format", G_TYPE_STRING, "RGBA", nullptr);
++        // LDS (0206): the colorimetry asked for is that of the YUV planes. On the RGBA in between, it would call the
++        // pixels limited range. Planes that can be read back as they are do not go through RGBA.
++        auto isYUV = [](const GstStructure* structure) {
++            auto* name = gst_structure_get_string(structure, "format");
++            auto* format = name ? gst_video_format_get_info(gst_video_format_from_string(name)) : nullptr;
++            return format && GST_VIDEO_FORMAT_INFO_IS_YUV(format);
++        };
++        if (isYUV(gst_caps_get_structure(destinationCaps, 0))) {
++            auto* sampleCaps = gst_sample_get_caps(sample.get());
++            auto* structure = gst_caps_get_structure(sampleCaps, 0);
++            auto* target = gst_structure_get_string(structure, "texture-target");
++            if (m_type == Type::GLMemory && isYUV(structure) && (!target || !g_strcmp0(target, "2D"))
++                && getVideoResolutionFromCaps(sampleCaps) == getVideoResolutionFromCaps(destinationCaps))
++                outputCaps = sampleCaps;
++            else
++                gst_structure_remove_field(gst_caps_get_structure(outputCaps.get(), 0), "colorimetry");
++        }
+         g_object_set(m_capsfilter.get(), "caps", outputCaps.get(), nullptr);
+     }
+ #endif
+@@ -247,9 +264,6 @@
+     GRefPtr writableBuffer = adoptGRef(gst_buffer_make_writable(buffer.leakRef()));
+ IGNORE_WARNINGS_END
+ 
+-    if (auto meta = gst_buffer_get_video_meta(writableBuffer.get()))
+-        gst_buffer_remove_meta(writableBuffer.get(), GST_META_CAST(meta));
+-
+     if (auto meta = gst_buffer_get_parent_buffer_meta(writableBuffer.get()))
+         gst_buffer_remove_meta(writableBuffer.get(), GST_META_CAST(meta));
+ 
+@@ -261,7 +275,13 @@
+     auto formatString = gstStructureGetString(structure, "format"_s);
+     RELEASE_ASSERT(!formatString.isEmpty());
+     auto format = gst_video_format_from_string(formatString.utf8());
+-    gst_buffer_add_video_meta(writableBuffer.get(), GST_VIDEO_FRAME_FLAG_NONE, format, *width, *height);
++    // LDS (0206): planes that did not go through RGBA keep the strides and the padding of the decoder.
++    auto* meta = gst_buffer_get_video_meta(writableBuffer.get());
++    if (!meta || meta->format != format || static_cast<int>(meta->width) != *width || static_cast<int>(meta->height) != *height) {
++        if (meta)
++            gst_buffer_remove_meta(writableBuffer.get(), GST_META_CAST(meta));
++        gst_buffer_add_video_meta(writableBuffer.get(), GST_VIDEO_FRAME_FLAG_NONE, format, *width, *height);
++    }
+     gst_sample_set_buffer(convertedSample.get(), writableBuffer.get());
+ 
+     return convertedSample;

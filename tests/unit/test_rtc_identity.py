@@ -208,3 +208,31 @@ def test_lan_address_belongs_to_the_profile():
         assert parts[:2] == ["192", "168"] and 0 <= int(parts[2]) <= 255 and 2 <= int(parts[3]) <= 253
     assert "LDS_RTC_LAN_ADDRESS" not in webkit.engine_env(first, features=RTC)
     assert "LDS_RTC_LAN_ADDRESS" not in webkit.engine_env({"platform": "Linux"}, features=have)
+
+
+@pytest.mark.parametrize(
+    ("network", "code"),
+    [
+        ({}, "webrtc_mdns_host"),
+        ({"network_kind": "http"}, "webrtc_mdns_host"),
+        ({"network_kind": "socks5", "network_udp": True}, "webrtc_mdns_host"),
+        ({"network_kind": "socks5", "network_udp": True, "network_check": {"udp": "web_ports"}}, "webrtc_web_ports"),
+    ],
+)
+def test_the_validator_tells_a_phone_from_a_desktop(network, code):
+    """Chrome on Android names the phone's own address, elsewhere an mDNS name (0176)."""
+    from lds.schemas.environment import BrowserEnvironmentConfig
+    from lds.services.consistency import Context, validate
+    from tests.unit.test_raster_arch import ANDROID_UA, WIN_UA
+
+    features = ["udp_relay", "webrtc_mdns_host", "webrtc_mdns_direct", "api_platform"]
+
+    def said(ua, *more):
+        ctx = Context(runtime="chromium", isolation="process", build_version="159.0.8154.112",
+                      build_patch={"features": [*features, *more]}, **network)  # fmt: skip
+        return next(i["message"] for i in validate(BrowserEnvironmentConfig(user_agent=ua), ctx).issues if i["code"] == code)
+
+    phone, desktop, older = said(ANDROID_UA, "android_ice"), said(WIN_UA, "android_ice"), said(ANDROID_UA)
+    assert "with a home address made for the profile" in phone and "mDNS" not in phone
+    assert "one mDNS host candidate as from Chrome" in desktop and desktop == older
+    assert "never an address of this machine" in phone

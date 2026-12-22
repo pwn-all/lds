@@ -13,7 +13,7 @@ Subject: [PATCH] LDS: deliver partition expiry events and honor frame grant loss
      HTTPCookieAcceptPolicy m_cookieAcceptPolicy;
 --- a/Source/WebCore/platform/network/soup/NetworkStorageSessionSoup.cpp
 +++ b/Source/WebCore/platform/network/soup/NetworkStorageSessionSoup.cpp
-@@ -87,14 +87,38 @@ NetworkStorageSession::NetworkStorageSession(PAL::SessionID sessionID, IsInMemor
+@@ -87,14 +87,38 @@
  
  NetworkStorageSession::~NetworkStorageSession()
  {
@@ -53,7 +53,7 @@ Subject: [PATCH] LDS: deliver partition expiry events and honor frame grant loss
  }
  
  bool NetworkStorageSession::allowsOrdinaryCookies(const URL& top, const URL& url, std::optional<FrameIdentifier> frame, std::optional<PageIdentifier> page) const
-@@ -131,11 +155,17 @@ bool NetworkStorageSession::storePartitionCookie(const URL& top, const URL& url,
+@@ -131,11 +155,17 @@
      if (!cookie)
          return false;
      auto attributes = header ? PartitionedCookieStore::Attributes(header) : PartitionedCookieStore::Attributes(cookie);
@@ -71,7 +71,167 @@ Subject: [PATCH] LDS: deliver partition expiry events and honor frame grant loss
          if (m_cookieObserverHandler)
              m_cookieObserverHandler();
          notifyCookie(cookie, result == Result::Added, key);
-@@ -943,7 +973,8 @@ static std::pair<String, bool> lookupCookiesHeaders(const NetworkStorageSession&
+@@ -172,6 +202,44 @@
+     if (blocked || !m_partitions)
+         return;
+ 
++    // The context a Cookie header is made of and a Set-Cookie is judged by, until the message is gone.
++    struct Context {
++        WeakPtr<NetworkStorageSession> session;
++        URL top;
++        URL url;
++        SameSiteInfo info;
++        std::optional<FrameIdentifier> frame;
++        std::optional<PageIdentifier> page;
++        bool ordinary;
++
++        void store(SoupMessage* message) const
++        {
++            CheckedPtr storage = session.get();
++            auto origin = urlToSoupURI(url);
++            if (!storage || !origin)
++                return;
++            SoupMessageHeadersIter iter;
++            const char* name;
++            const char* value;
++            soup_message_headers_iter_init(&iter, soup_message_get_response_headers(message));
++            while (soup_message_headers_iter_next(&iter, &name, &value)) {
++                if (g_ascii_strcasecmp(name, "Set-Cookie"))
++                    continue;
++                GUniquePtr<SoupCookie> cookie(soup_cookie_parse(value, origin.get()));
++                if (!cookie)
++                    continue;
++                PartitionedCookieStore::Attributes attributes(value);
++                if (attributes.partitioned) {
++                    if (storage->allowsPartitionedCookies(top, url, IsKnownCrossSiteTracker::No))
++                        storage->storePartitionCookie(top, url, cookie.get(), value, false, info.isSameSite || info.isTopSite);
++                } else if (ordinary) {
++                    attributes.applyDefaults(cookie.get());
++                    soup_cookie_jar_add_cookie_full(storage->cookieStorage(), cookie.release(), origin.get(), origin.get());
++                }
++            }
++        }
++    };
++
+     auto top = request.firstPartyForCookies();
+     auto url = request.url();
+     if (url.protocolIs("wss"_s))
+@@ -184,56 +252,42 @@
+         frame = std::nullopt;
+         page = std::nullopt;
+     }
+-    auto info = SameSiteInfo::create(request);
+-    auto header = cookieRequestHeaderFieldValue(top, info, url, frame, page, IncludeSecureCookies::Yes, ApplyTrackingPrevention::Yes, ShouldRelaxThirdPartyCookieBlocking::No, IsKnownCrossSiteTracker::No).first;
+-    if (!header.isEmpty())
+-        soup_message_headers_replace(headers, "Cookie", header.utf8().data());
++    auto* context = new Context { *this, top, url, SameSiteInfo::create(request), frame, page, allowsOrdinaryCookies(top, url, frame, page) };
++    g_object_set_data_full(G_OBJECT(message), "lds-cookies", context, [](gpointer data) { delete static_cast<Context*>(data); });
+ 
+-    struct Context {
+-        WeakPtr<NetworkStorageSession> session;
+-        URL top;
+-        URL url;
+-        bool ordinary;
+-        bool sameSite;
+-    };
+-    auto* context = new Context { *this, top, url, allowsOrdinaryCookies(top, url, frame, page), info.isSameSite || info.isTopSite };
+-    // Soup delivers the WebSocket upgrade on got-informational. Other
+-    // informational responses (e.g. 103 Early Hints) cannot set cookies.
+-    bool upgrade = request.url().protocolIs("wss"_s) || request.url().protocolIs("ws"_s);
+-    g_signal_connect_data(message, upgrade ? "got-informational" : "got-headers", G_CALLBACK(+[](SoupMessage* message, Context* context) {
+-        auto status = soup_message_get_status(message);
+-        if (status < 200 && status != SOUP_STATUS_SWITCHING_PROTOCOLS)
+-            return;
+-        auto* session = context->session.get();
++    // As Soup's own jar does: made when the message is sent, and anew when it is sent again (after a 401).
++    g_signal_connect(message, "starting", G_CALLBACK(+[](SoupMessage* message, Context* context) {
++        auto* headers = soup_message_get_request_headers(message);
++        soup_message_headers_remove(headers, "Cookie");
++        CheckedPtr session = context->session.get();
+         if (!session)
+             return;
+-        auto origin = urlToSoupURI(context->url);
+-        if (!origin)
+-            return;
+-        SoupMessageHeadersIter iter;
+-        const char* name;
+-        const char* value;
+-        soup_message_headers_iter_init(&iter, soup_message_get_response_headers(message));
+-        while (soup_message_headers_iter_next(&iter, &name, &value)) {
+-            if (g_ascii_strcasecmp(name, "Set-Cookie"))
+-                continue;
+-            GUniquePtr<SoupCookie> cookie(soup_cookie_parse(value, origin.get()));
+-            if (!cookie)
+-                continue;
+-            if (PartitionedCookieStore::Attributes(value).partitioned) {
+-                if (session->allowsPartitionedCookies(context->top, context->url, IsKnownCrossSiteTracker::No))
+-                    session->storePartitionCookie(context->top, context->url, cookie.get(), value, false, context->sameSite);
+-            } else if (context->ordinary)
+-                soup_cookie_jar_add_cookie_full(session->cookieStorage(), cookie.release(), origin.get(), origin.get());
+-        }
+-    }), context, [](gpointer data, GClosure*) { delete static_cast<Context*>(data); }, G_CONNECT_DEFAULT);
++        auto header = session->cookieRequestHeaderFieldValue(context->top, context->info, context->url, context->frame, context->page, IncludeSecureCookies::Yes, ApplyTrackingPrevention::Yes, ShouldRelaxThirdPartyCookieBlocking::No, IsKnownCrossSiteTracker::No).first;
++        if (!header.isEmpty())
++            soup_message_headers_replace(headers, "Cookie", header.utf8().data());
++    }), context);
++    g_signal_connect(message, "got-headers", G_CALLBACK(+[](SoupMessage* message, Context* context) {
++        if (soup_message_get_status(message) >= 200)
++            context->store(message);
++    }), context);
++    // Soup delivers the WebSocket upgrade on got-informational. Other
++    // informational responses (e.g. 103 Early Hints) cannot set cookies.
++    if (request.url().protocolIs("wss"_s) || request.url().protocolIs("ws"_s)) {
++        g_signal_connect(message, "got-informational", G_CALLBACK(+[](SoupMessage* message, Context* context) {
++            if (soup_message_get_status(message) == SOUP_STATUS_SWITCHING_PROTOCOLS)
++                context->store(message);
++        }), context);
++    }
+ }
+ 
++// The parts of a listener's key; a URL's own characters are never below U+0020.
++static constexpr char16_t listenerKeySeparator = 1;
++
+ String NetworkStorageSession::cookieListenerKey(const URL& url, const URL& firstParty)
+ {
+     if (!DeprecatedGlobalSettings::ldsPartitionedCookiesEnabled())
+         return url.host().toString();
+-    return makeString(url.host(), '|', cookiePartitionIdentifier(firstParty), '|', url.protocol(), '|', url.path());
++    return makeString(url.host(), listenerKeySeparator, cookiePartitionIdentifier(firstParty), listenerKeySeparator, url.protocol(), listenerKeySeparator, url.path());
+ }
+ 
+ #if HAVE(COOKIE_CHANGE_LISTENER_API)
+@@ -242,13 +296,18 @@
+     if (soup_cookie_get_http_only(cookie))
+         return;
+ 
++    // A deletion is told with an expired cookie, which Soup takes to apply nowhere.
++    GUniquePtr<SoupCookie> lasting(soup_cookie_copy(cookie));
++    soup_cookie_set_max_age(lasting.get(), -1);
++
+     for (const auto& host : m_cookieChangeObservers.keys()) {
+         if (m_partitions) {
+-            auto fields = host.split('|');
++            auto fields = host.split(listenerKeySeparator);
+             if (fields.size() != 4)
+                 continue;
+             URL url { makeString(fields[2], "://"_s, fields[0], fields[3]) };
+-            if (!url.isValid() || !soup_cookie_domain_matches(cookie, fields[0].utf8().data()) || !soup_cookie_applies_to_uri(cookie, urlToSoupURI(url).get()))
++            auto uri = urlToSoupURI(url);
++            if (!uri || !soup_cookie_domain_matches(cookie, g_uri_get_host(uri.get())) || !soup_cookie_applies_to_uri(lasting.get(), uri.get()))
+                 continue;
+             if (partition.isEmpty() ? cookiePartitionIdentifier(url) != fields[1] : partition != fields[1])
+                 continue;
+@@ -610,6 +669,9 @@
+         if (!cookie)
+             continue;
+ 
++        if (m_partitions)
++            PartitionedCookieStore::Attributes(cookieString.utf8().data()).applyDefaults(cookie.get());
++
+         // Make sure the cookie is not httpOnly since such cookies should not be set from JavaScript.
+         if (soup_cookie_get_http_only(cookie.get()))
+             continue;
+@@ -943,7 +1005,8 @@
  
      if (includeSecureCookies == IncludeSecureCookies::Yes && session.allowsPartitionedCookies(firstParty, url, isKnownCrossSiteTracker)) {
          for (auto& cookie : session.partitionCookies(firstParty, sameSiteInfo, url, forHTTPHeader == ForHTTPHeader::Yes)) {
@@ -91,7 +251,22 @@ Subject: [PATCH] LDS: deliver partition expiry events and honor frame grant loss
  
  namespace WebCore {
  
-@@ -85,36 +86,56 @@ public:
+@@ -72,12 +73,14 @@
+         bool domain { false };
+         bool root { false };
+         bool secure { false };
++        bool sameSite { false };
+ 
+         explicit Attributes(SoupCookie* cookie)
+             : partitioned(true)
+             , domain(*soup_cookie_get_domain(cookie) == '.')
+             , root(!strcmp(soup_cookie_get_path(cookie), "/"))
+             , secure(soup_cookie_get_secure(cookie))
++            , sameSite(true)
+         {
+         }
+ 
+@@ -85,36 +88,65 @@
          {
              // Attributes are case insensitive. Never pass a Partitioned cookie
              // through to Soup's ordinary jar, even if parsing later fails.
@@ -130,10 +305,19 @@ Subject: [PATCH] LDS: deliver partition expiry events and honor frame grant loss
                      secure = true;
 -                else if (!g_ascii_strcasecmp(key, "Path"))
 -                    root = value && !strcmp(g_strstrip(value), "/");
++                else if (matches("SameSite"))
++                    sameSite = true;
 +                else if (matches("Path"))
 +                    root = equals != std::string_view::npos && trim(attribute.substr(equals + 1)) == "/";
              }
          }
++
++        // Soup takes a cookie that names no SameSite policy for a Lax one; WebKit sets no limit to it.
++        void applyDefaults(SoupCookie* cookie) const
++        {
++            if (!sameSite)
++                soup_cookie_set_same_site_policy(cookie, SOUP_SAME_SITE_POLICY_NONE);
++        }
      };
  
 +    // SQLite filters reads even while the main loop is suspended. When it
@@ -164,11 +348,10 @@ Subject: [PATCH] LDS: deliver partition expiry events and honor frame grant loss
              bind(stmt, 1, top);
          while (sqlite3_step(stmt) == SQLITE_ROW) {
              auto text = [stmt](int i) { return reinterpret_cast<const char*>(sqlite3_column_text(stmt, i)); };
-@@ -135,6 +156,22 @@ public:
-         }
+@@ -136,6 +168,22 @@
      }
  
-+    template<typename Visit>
+     template<typename Visit>
 +    void expire(Visit&& callback)
 +    {
 +        if (!execute("BEGIN IMMEDIATE"))
@@ -184,10 +367,17 @@ Subject: [PATCH] LDS: deliver partition expiry events and honor frame grant loss
 +            execute("ROLLBACK");
 +    }
 +
-     template<typename Visit>
++    template<typename Visit>
      void lookup(const char* top, GUri* uri, bool http, bool sameSite, bool safeNavigation, Visit&& callback)
      {
-@@ -186,9 +223,10 @@ public:
+         if (!top || !*top || !uri || g_ascii_strcasecmp(g_uri_get_scheme(uri), "https"))
+@@ -181,14 +229,16 @@
+             || !soup_cookie_domain_matches(cookie, g_uri_get_host(uri)))
+             return Result::Rejected;
+ 
++        attributes.applyDefaults(cookie);
+         const char* domain = soup_cookie_get_domain(cookie);
+         const char* name = soup_cookie_get_name(cookie);
          const char* value = soup_cookie_get_value(cookie);
          const char* path = soup_cookie_get_path(cookie);
          auto httpOnly = soup_cookie_get_http_only(cookie);
@@ -200,6 +390,59 @@ Subject: [PATCH] LDS: deliver partition expiry events and honor frame grant loss
              || (startsWith(name, "__Host-") && (attributes.domain || !attributes.root || strcmp(path, "/")))
              || ((startsWith(name, "__Http-") || startsWith(name, "__Host-Http-")) && !httpOnly)
              || (!*name && (startsWith(value, "__Host-") || startsWith(value, "__Secure-") || startsWith(value, "__Http-"))))
+@@ -212,14 +262,35 @@
+             return rollback();
+         bool replaced = sqlite3_changes(m_db);
+         if (!deleting) {
+-            // Bound both the per-site-pair and total footprint. A conflicting
+-            // HttpOnly cookie remains in place and the unique index rejects INSERT.
+-            auto query = prepare(R"SQL(
+-                INSERT INTO live SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,unixepoch(),?10
+-                WHERE (SELECT count(*) FROM live)<3000 AND
+-                    (SELECT count(*) FROM live WHERE top=?1 AND site=?2)<180 AND
+-                    (SELECT coalesce(sum(length(cast(name||value AS BLOB))),0) FROM live WHERE top=?1 AND site=?2)+?11<=10240
++            // Bound both the per-site-pair and total footprint: the cookies set
++            // the longest ago make room, so that one page cannot close the store
++            // to the others. A cookie still there under this name is an HttpOnly
++            // one, which no script replaces, by filling the store either.
++            auto same = prepare("SELECT 1 FROM live WHERE top=? AND domain=? AND path=? AND name=?");
++            if (!same)
++                return rollback();
++            bind(same.get(), 1, top);
++            bind(same.get(), 2, domain);
++            bind(same.get(), 3, path);
++            bind(same.get(), 4, name);
++            if (sqlite3_step(same.get()) != SQLITE_DONE)
++                return rollback();
++            auto room = prepare(R"SQL(
++                DELETE FROM live WHERE rowid IN (
++                    SELECT id FROM (SELECT rowid AS id, row_number() OVER newest AS place,
++                        sum(length(cast(name||value AS BLOB))) OVER newest AS bytes
++                        FROM live WHERE top=?1 AND site=?2 WINDOW newest AS (ORDER BY modified DESC,rowid DESC))
++                    WHERE place>179 OR bytes+?3>10240)
+             )SQL");
++            if (!room)
++                return rollback();
++            bind(room.get(), 1, top);
++            bind(room.get(), 2, site);
++            sqlite3_bind_int64(room.get(), 3, strlen(name) + strlen(value));
++            if (sqlite3_step(room.get()) != SQLITE_DONE
++                || !execute("DELETE FROM live WHERE rowid IN (SELECT rowid FROM live ORDER BY modified DESC,rowid DESC LIMIT -1 OFFSET 2999)"))
++                return rollback();
++            auto query = prepare("INSERT INTO live SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,unixepoch(),?10");
+             auto* stmt = query.get();
+             if (!stmt)
+                 return rollback();
+@@ -234,8 +305,7 @@
+             sqlite3_bind_int(stmt, 8, httpOnly);
+             sqlite3_bind_int(stmt, 9, soup_cookie_get_same_site_policy(cookie));
+             sqlite3_bind_int(stmt, 10, script);
+-            sqlite3_bind_int64(stmt, 11, strlen(name) + strlen(value));
+-            if (sqlite3_step(stmt) != SQLITE_DONE || !sqlite3_changes(m_db))
++            if (sqlite3_step(stmt) != SQLITE_DONE)
+                 return rollback();
+         }
+         if (!execute("COMMIT"))
 --- a/Source/WebKit/NetworkProcess/soup/NetworkDataTaskSoup.cpp
 +++ b/Source/WebKit/NetworkProcess/soup/NetworkDataTaskSoup.cpp
 @@ -67,6 +67,8 @@ NetworkDataTaskSoup::NetworkDataTaskSoup(NetworkSession& session, NetworkDataTas

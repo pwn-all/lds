@@ -9,9 +9,9 @@ static const char* a = "https://first.test";
 static const char* b = "https://second.test";
 static const char* target = "https://frame.embed.test/sub/file";
 
-static auto put(Store& store, const char* top, const std::string& pair, bool script = true, const char* url = target)
+static auto put(Store& store, const char* top, const std::string& pair, bool script = true, const char* url = target, const char* policy = "; SameSite=None")
 {
-    auto field = pair + "; SameSite=None; pArTiTiOnEd";
+    auto field = pair + policy + "; pArTiTiOnEd";
     g_autoptr(GUri) uri = g_uri_parse(url, G_URI_FLAGS_NONE, nullptr);
     g_autoptr(SoupCookie) cookie = soup_cookie_parse(field.c_str(), uri);
     return store.set(top, "embed.test", uri, cookie, script, Store::Attributes(field.c_str()), false);
@@ -79,7 +79,35 @@ int main(int argc, char** argv)
         assert(get(store, a, true).ends_with("h=private"));
         assert(put(store, b, "z=" + std::string(4096, 'x') + "; Secure") == Result::Rejected);
         for (int i = 0; i < 3; ++i)
-            assert(put(store, b, "z" + std::to_string(i) + "=" + std::string(4000, 'x') + "; Secure") == (i < 2 ? Result::Added : Result::Rejected));
+            assert(put(store, b, "z" + std::to_string(i) + "=" + std::string(4000, 'x') + "; Secure") == Result::Added);
+        // 10 KiB for a pair of sites: the oldest made room, the other pair kept its own
+        assert(get(store, b).find("p=separate") == std::string::npos && get(store, b).find("z0=") == std::string::npos);
+        assert(get(store, b).find("z1=") != std::string::npos && get(store, b).find("z2=") != std::string::npos);
+        assert(get(store, a).find("p=new") != std::string::npos);
+    }
+    {
+        // a cookie that names no policy is not a Lax one: a frame of another site keeps and sends it
+        Store store;
+        assert(put(store, a, "plain=1; Secure", true, target, "") == Result::Added);
+        assert(put(store, a, "lax=1; Secure", true, target, "; SameSite=Lax") == Result::Rejected);
+        assert(put(store, a, "strict=1; Secure", true, target, "; sameSite = Strict") == Result::Rejected);
+        assert(get(store, a) == "plain=1");
+    }
+    {
+        // 180 cookies for a pair, 3000 in all: the oldest go; a script does not replace an HttpOnly cookie that way
+        Store store;
+        assert(put(store, a, "kept=1; Secure; HttpOnly", false) == Result::Added);
+        for (int i = 0; i < 179; ++i)
+            assert(put(store, a, "c" + std::to_string(i) + "=; Secure") == Result::Added);
+        auto count = [&](const char* top) { int n = 0; store.visit(top, [&](auto*, auto*, SoupCookie*, bool) { ++n; }); return n; };
+        assert(count(a) == 180 && put(store, a, "kept=2; Secure") == Result::Rejected && count(a) == 180);
+        assert(put(store, a, "one=more; Secure") == Result::Added && count(a) == 180);
+        assert(get(store, a, true).find("kept=") == std::string::npos && get(store, a).find("one=more") != std::string::npos);
+        for (int site = 0; site < 17; ++site) {
+            for (int i = 0; i < 180; ++i)
+                assert(put(store, ("https://t" + std::to_string(site) + ".test").c_str(), "c" + std::to_string(i) + "=; Secure") == Result::Added);
+        }
+        assert(count(nullptr) == 3000 && !count(a) && put(store, a, "back=1; Secure") == Result::Added && count(a) == 1);
     }
     {
         Store store(argv[1]);

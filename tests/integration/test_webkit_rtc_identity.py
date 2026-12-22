@@ -117,7 +117,7 @@ def stable(sdp):
     return ["o=-" if s.startswith("o=- ") else s for s in sdp.splitlines() if not s.startswith(transient)]
 
 
-def run(address, script, device=None, version="27.3", **more):
+def run(address, script, device=None, version="27.3", webrtc_relay=1, **more):
     safari.needs("safari_rtc", "0126")
     safari.needs("ice_ports", "0125")
     # Two peers in the same web process, no external STUN or TURN server.
@@ -130,7 +130,7 @@ def run(address, script, device=None, version="27.3", **more):
         action="call_async",
         timeout_ms=60000,
         build_features=("webrtc",),
-        webrtc_relay=1,
+        webrtc_relay=webrtc_relay,
         **more,
     )
     return json.loads(result["result"])
@@ -244,7 +244,8 @@ return JSON.stringify([before, await hosts(), await hosts()]);
 def test_home_address_after_capture_permission(url):
     """0237: an mDNS name until the page may use a microphone, then the profile's own address, and the peers connect."""
     safari.needs("safari_lan_candidates", "0237")
-    before, *after = run(url, ADDRESSES, permissions={"microphone": "granted"})
+    device = {"safari_rtc": True, "capture_devices": [("microphone", "MacBook Air Microphone", "")]}
+    before, *after = run(url, ADDRESSES, device, permissions={"microphone": "granted"})
     assert len(before[0]) == 2 and all(name.endswith(".local") for name in before[0] + before[1])
     assert before[2] == "loopback"
     for hosts, lines, message in after:

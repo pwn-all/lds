@@ -1,0 +1,158 @@
+Subject: webrtc: offers that go on from the description in force
+
+An offer that nobody applied left its sections and names behind: the next one had to repeat them, and a second one with
+other names stopped the process. A data section went away with its last channel. As in libwebrtc, offers and answers go
+on from the applied local description, an offer made before the last one can be applied, and a rollback takes the names
+it brought away.
+
+--- a/ext/webrtc/gstwebrtcbin.c
++++ b/ext/webrtc/gstwebrtcbin.c
+@@ -32,7 +32,9 @@
+ #include "webrtcsctptransport.h"
+ 
+ #include "gst/webrtc/webrtc-priv.h"
+-#include <gst/webrtc/nice/nice.h>
++/* LDS: nice.h wants libnice's headers for this alone */
++typedef struct _GstWebRTCNice GstWebRTCNice;
++GstWebRTCNice *gst_webrtc_nice_new (const gchar * name);
+ #include <gst/rtp/rtp.h>
+ 
+ #include <stdio.h>
+@@ -3828,12 +3830,15 @@
+       && gst_sdp_message_medias_len (msg) != bundle_idx;
+   guint last_data_index = G_MAXUINT;
+ 
++  if (last_offer)
++    last_data_index = _message_get_datachannel_index (last_offer);
++
+   /* add data channel support */
+-  if (webrtc->priv->data_channels->len == 0)
++  /* LDS: a section in force stays without an open channel */
++  if (webrtc->priv->data_channels->len == 0 && last_data_index == G_MAXUINT)
+     return FALSE;
+ 
+   if (last_offer) {
+-    last_data_index = _message_get_datachannel_index (last_offer);
+     if (last_data_index < G_MAXUINT) {
+       g_assert (last_data_index < gst_sdp_message_medias_len (last_offer));
+       /* XXX: is this always true when recycling transceivers?
+@@ -6347,35 +6352,20 @@
+   return NULL;
+ }
+ 
+-static GstWebRTCSessionDescription *
+-get_last_generated_description (GstWebRTCBin * webrtc, SDPSource source,
+-    GstWebRTCSDPType type)
++/* https://w3c.github.io/webrtc-pc/#set-description (steps in 4.6.10.) */
++static gboolean
++_description_has_mid (GstWebRTCSessionDescription * desc, const gchar * mid)
+ {
+-  switch (type) {
+-    case GST_WEBRTC_SDP_TYPE_OFFER:
+-      if (source == SDP_REMOTE)
+-        return webrtc->priv->last_generated_answer;
+-      else
+-        return webrtc->priv->last_generated_offer;
+-      break;
+-    case GST_WEBRTC_SDP_TYPE_PRANSWER:
+-    case GST_WEBRTC_SDP_TYPE_ANSWER:
+-      if (source == SDP_LOCAL)
+-        return webrtc->priv->last_generated_answer;
+-      else
+-        return webrtc->priv->last_generated_offer;
+-    case GST_WEBRTC_SDP_TYPE_ROLLBACK:
+-      return NULL;
+-    default:
+-      /* other values mean memory corruption/uninitialized! */
+-      g_assert_not_reached ();
+-      break;
+-  }
++  guint i;
+ 
+-  return NULL;
++  for (i = 0; desc && i < gst_sdp_message_medias_len (desc->sdp); i++) {
++    if (!g_strcmp0 (gst_sdp_media_get_attribute_val (gst_sdp_message_get_media
++                (desc->sdp, i), "mid"), mid))
++      return TRUE;
++  }
++  return FALSE;
+ }
+ 
+-/* https://w3c.github.io/webrtc-pc/#set-description (steps in 4.6.10.) */
+ static gboolean
+ _create_and_associate_transceivers_from_sdp (GstWebRTCBin * webrtc,
+     struct set_description *sd, GError ** error)
+@@ -6399,8 +6389,22 @@
+      * Restore the value of connection's [[ sctpTransport]] internal slot
+      * to its value at the last stable signaling state.
+      */
+-    GST_FIXME_OBJECT (webrtc,
+-        "Rolling back transceiver associations is not implemented");
++    /* LDS: the names go, transceivers made for the peer's sections stay */
++    for (i = 0; i < webrtc->priv->transceivers->len; i++) {
++      GstWebRTCRTPTransceiver *trans =
++          g_ptr_array_index (webrtc->priv->transceivers, i);
++
++      if (!trans->mid || _description_has_mid (webrtc->current_local_description,
++              trans->mid)
++          || _description_has_mid (webrtc->current_remote_description,
++              trans->mid))
++        continue;
++      g_clear_pointer (&trans->mid, g_free);
++      g_clear_pointer (&WEBRTC_TRANSCEIVER (trans)->pending_mid, g_free);
++      if (!WEBRTC_TRANSCEIVER (trans)->mline_locked)
++        trans->mline = -1;
++      g_object_notify (G_OBJECT (trans), "mid");
++    }
+     return TRUE;
+   }
+ 
+@@ -6454,6 +6458,19 @@
+         /* Let transceiver be the RTCRtpTransceiver used to create the media description. */
+         trans = _find_transceiver_for_pending_mid (webrtc, mid);
+         if (!trans) {
++          /* LDS: an offer made before the last one has other names. New
++           * sections stand in the order of their transceivers. */
++          GstWebRTCKind kind = _get_kind_from_media (media);
++          guint j;
++
++          for (j = 0; !trans && j < webrtc->priv->transceivers->len; j++) {
++            GstWebRTCRTPTransceiver *next =
++                g_ptr_array_index (webrtc->priv->transceivers, j);
++            if (!next->mid && !next->stopped && next->kind == kind)
++              trans = next;
++          }
++        }
++        if (!trans) {
+           g_set_error (error, GST_WEBRTC_ERROR,
+               GST_WEBRTC_ERROR_INVALID_STATE,
+               "Transceiver used to created media with mid %s not found", mid);
+@@ -6657,7 +6674,8 @@
+     if ((sd->sdp->type == GST_WEBRTC_SDP_TYPE_PRANSWER ||
+             sd->sdp->type == GST_WEBRTC_SDP_TYPE_ANSWER) &&
+         transceivers_media_num_cmp (webrtc,
+-            get_last_generated_description (webrtc, sd->source, sd->sdp->type),
++            sd->source == SDP_LOCAL ? webrtc->pending_remote_description :
++            webrtc->pending_local_description,
+             sd->sdp) != 0) {
+       g_set_error_literal (&error, GST_WEBRTC_ERROR,
+           GST_WEBRTC_ERROR_SDP_SYNTAX_ERROR,
+--- a/ext/webrtc/utils.c
++++ b/ext/webrtc/utils.c
+@@ -94,10 +94,12 @@
+ GstSDPMessage *
+ _get_latest_self_generated_sdp (GstWebRTCBin * webrtc)
+ {
+-  if (webrtc->priv->last_generated_answer)
+-    return webrtc->priv->last_generated_answer->sdp;
+-  if (webrtc->priv->last_generated_offer)
+-    return webrtc->priv->last_generated_offer->sdp;
++  /* LDS: libwebrtc goes on from the description in force. One that was made
++   * and not applied leaves no trace. */
++  if (webrtc->pending_local_description)
++    return webrtc->pending_local_description->sdp;
++  if (webrtc->current_local_description)
++    return webrtc->current_local_description->sdp;
+ 
+   return NULL;
+ }

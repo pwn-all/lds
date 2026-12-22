@@ -145,7 +145,7 @@ Subject: [PATCH] LDS: arm relaxed simd
          // https://www.felixcloutier.com/x86/pmaddubsw
 --- a/Source/JavaScriptCore/assembler/MacroAssemblerX86_64.h
 +++ b/Source/JavaScriptCore/assembler/MacroAssemblerX86_64.h
-@@ -8326,9 +8326,70 @@
+@@ -8326,9 +8326,95 @@
          }
      }
  
@@ -202,6 +202,31 @@ Subject: [PATCH] LDS: arm relaxed simd
 +            m_assembler.vpslld_i8rr(22, temp, temp);
 +        }
 +        m_assembler.vorps_rrr(temp, dest, dest);
++        if (arity != 3)
++            return;
++        // Infinity times zero gives the default NaN even with a quiet NaN
++        // as the addend, but not with a signaling one.
++        if (wide)
++            m_assembler.vmulpd_rrr(a, b, temp);
++        else
++            m_assembler.vmulps_rrr(a, b, temp);
++        compareFloatingPointVectorUnordered(info, temp, temp, mask);
++        compareFloatingPointVectorUnordered(info, a, b, temp);
++        m_assembler.vandnps_rrr(mask, temp, mask);
++        if (wide)
++            m_assembler.vpsllq_i8rr(12, c, temp);
++        else
++            m_assembler.vpslld_i8rr(9, c, temp);
++        m_assembler.vandps_rrr(temp, mask, mask);
++        m_assembler.vpcmpeqd_rrr(temp, temp, temp);
++        if (wide) {
++            m_assembler.vpsrlq_i8rr(52, temp, temp);
++            m_assembler.vpsllq_i8rr(51, temp, temp);
++        } else {
++            m_assembler.vpsrld_i8rr(23, temp, temp);
++            m_assembler.vpslld_i8rr(22, temp, temp);
++        }
++        blend(temp);
 +    }
 +
      void vectorFusedMulAdd(SIMDInfo simdInfo, FPRegisterID mul1, FPRegisterID mul2, FPRegisterID addend, FPRegisterID dest, FPRegisterID scratch)
@@ -216,7 +241,7 @@ Subject: [PATCH] LDS: arm relaxed simd
          vectorMul(simdInfo, mul1, mul2, scratch);
          vectorAdd(simdInfo, addend, scratch, dest);
      }
-@@ -8336,10 +8397,31 @@
+@@ -8336,10 +8422,31 @@
      void vectorFusedNegMulAdd(SIMDInfo simdInfo, FPRegisterID mul1, FPRegisterID mul2, FPRegisterID addend, FPRegisterID dest, FPRegisterID scratch)
      {
          ASSERT(scalarTypeIsFloatingPoint(simdInfo.lane));
@@ -248,7 +273,7 @@ Subject: [PATCH] LDS: arm relaxed simd
      void vectorRelaxedMin(SIMDInfo simdInfo, FPRegisterID left, FPRegisterID right, FPRegisterID dest)
      {
          RELEASE_ASSERT(supportsAVX());
-@@ -8371,8 +8453,10 @@
+@@ -8371,8 +8478,10 @@
          m_assembler.vpmulhrsw_rrr(b, a, dest);
      }
  
@@ -260,7 +285,7 @@ Subject: [PATCH] LDS: arm relaxed simd
          // Dot product of i8x16 producing i16x8
          // vpmaddubsw treats first source (VEX.vvvv) as unsigned, second (ModRM) as signed
          // b is i7x16 (0-127) → unsigned, a is i8x16 → signed
-@@ -8396,6 +8480,22 @@
+@@ -8396,6 +8505,22 @@
          ASSERT(scratch2 != b);
          ASSERT(scratch2 != addend);
          ASSERT(scratch2 != dest);
@@ -402,20 +427,11 @@ Subject: [PATCH] LDS: arm relaxed simd
      addd ft0, ft1
      pushFloat64(ft1)
      advancePC(1)
-@@ -2945,16 +2961,134 @@
+@@ -2945,6 +2961,136 @@
      nextIPIntInstruction()
  end)
  
--reservedOpcode(0xc5)
--reservedOpcode(0xc6)
--reservedOpcode(0xc7)
--reservedOpcode(0xc8)
--reservedOpcode(0xc9)
--reservedOpcode(0xca)
--reservedOpcode(0xcb)
--reservedOpcode(0xcc)
--reservedOpcode(0xcd)
--reservedOpcode(0xce)
++if X86_64
 +ipintOp(_reserved_0xc5, macro()
 +    # f32.sqrt
 +    popFloat32(ft0)
@@ -544,10 +560,19 @@ Subject: [PATCH] LDS: arm relaxed simd
 +    advancePC(1)
 +    nextIPIntInstruction()
 +end)
++else
+ reservedOpcode(0xc5)
+ reservedOpcode(0xc6)
+ reservedOpcode(0xc7)
+@@ -2955,6 +3101,7 @@
+ reservedOpcode(0xcc)
+ reservedOpcode(0xcd)
+ reservedOpcode(0xce)
++end
  reservedOpcode(0xcf)
  
      #####################
-@@ -7938,7 +8072,11 @@
+@@ -7938,7 +8085,11 @@
      if ARM64 or ARM64E
          emit "fsqrt v16.4s, v16.4s"
      elsif X86_64
@@ -560,7 +585,7 @@ Subject: [PATCH] LDS: arm relaxed simd
      else
          break # Not implemented
      end
-@@ -7954,7 +8092,11 @@
+@@ -7954,7 +8105,11 @@
      if ARM64 or ARM64E
          emit "fadd v16.4s, v16.4s, v17.4s"
      elsif X86_64
@@ -573,7 +598,7 @@ Subject: [PATCH] LDS: arm relaxed simd
      else
          break # Not implemented
      end
-@@ -7970,7 +8112,11 @@
+@@ -7970,7 +8125,11 @@
      if ARM64 or ARM64E
          emit "fsub v16.4s, v16.4s, v17.4s"
      elsif X86_64
@@ -586,7 +611,7 @@ Subject: [PATCH] LDS: arm relaxed simd
      else
          break # Not implemented
      end
-@@ -7986,7 +8132,11 @@
+@@ -7986,7 +8145,11 @@
      if ARM64 or ARM64E
          emit "fmul v16.4s, v16.4s, v17.4s"
      elsif X86_64
@@ -599,7 +624,7 @@ Subject: [PATCH] LDS: arm relaxed simd
      else
          break # Not implemented
      end
-@@ -8002,7 +8152,11 @@
+@@ -8002,7 +8165,11 @@
      if ARM64 or ARM64E
          emit "fdiv v16.4s, v16.4s, v17.4s"
      elsif X86_64
@@ -612,7 +637,7 @@ Subject: [PATCH] LDS: arm relaxed simd
      else
          break # Not implemented
      end
-@@ -8018,6 +8172,17 @@
+@@ -8018,6 +8185,17 @@
      if ARM64 or ARM64E
          emit "fmin v16.4s, v16.4s, v17.4s"
      elsif X86_64
@@ -630,7 +655,7 @@ Subject: [PATCH] LDS: arm relaxed simd
          # Wasm differs from X86_64 in terms of signed zero values and propagating NaNs
          # so some special handling of those cases are needed.
          # Compute result in both directions to handle NaN asymmetry
-@@ -8032,6 +8197,7 @@
+@@ -8032,6 +8210,7 @@
          emit "vorps %xmm0, %xmm2, %xmm2"        # xmm2 |= NaN mask
          emit "vpsrld $10, %xmm0, %xmm0"         # Shift mask to clear mantissa bits (f32 uses 10)
          emit "vpandn %xmm2, %xmm0, %xmm0"       # Clear mantissa to canonicalize NaN
@@ -638,7 +663,7 @@ Subject: [PATCH] LDS: arm relaxed simd
      else
          break # Not implemented
      end
-@@ -8047,6 +8213,17 @@
+@@ -8047,6 +8226,17 @@
      if ARM64 or ARM64E
          emit "fmax v16.4s, v16.4s, v17.4s"
      elsif X86_64
@@ -656,7 +681,7 @@ Subject: [PATCH] LDS: arm relaxed simd
          # Wasm differs from X86_64 in terms of signed zero values and propagating NaNs
          # so some special handling of those cases are needed.
          # Compute result in both directions to handle NaN asymmetry
-@@ -8066,6 +8243,7 @@
+@@ -8066,6 +8256,7 @@
          emit "vcmpunordps %xmm2, %xmm0, %xmm0" # xmm0 = NaN mask (all 1's where NaN)
          emit "vpsrld $10, %xmm0, %xmm0"         # Shift mask to clear mantissa bits (f32 uses 10)
          emit "vpandn %xmm2, %xmm0, %xmm0"       # Clear mantissa to canonicalize NaN
@@ -664,7 +689,7 @@ Subject: [PATCH] LDS: arm relaxed simd
      else
          break # Not implemented
      end
-@@ -8162,7 +8340,11 @@
+@@ -8162,7 +8353,11 @@
      if ARM64 or ARM64E
          emit "fsqrt v16.2d, v16.2d"
      elsif X86_64
@@ -677,7 +702,7 @@ Subject: [PATCH] LDS: arm relaxed simd
      else
          break # Not implemented
      end
-@@ -8178,7 +8360,11 @@
+@@ -8178,7 +8373,11 @@
      if ARM64 or ARM64E
          emit "fadd v16.2d, v16.2d, v17.2d"
      elsif X86_64
@@ -690,7 +715,7 @@ Subject: [PATCH] LDS: arm relaxed simd
      else
          break # Not implemented
      end
-@@ -8194,7 +8380,11 @@
+@@ -8194,7 +8393,11 @@
      if ARM64 or ARM64E
          emit "fsub v16.2d, v16.2d, v17.2d"
      elsif X86_64
@@ -703,7 +728,7 @@ Subject: [PATCH] LDS: arm relaxed simd
      else
          break # Not implemented
      end
-@@ -8210,7 +8400,11 @@
+@@ -8210,7 +8413,11 @@
      if ARM64 or ARM64E
          emit "fmul v16.2d, v16.2d, v17.2d"
      elsif X86_64
@@ -716,7 +741,7 @@ Subject: [PATCH] LDS: arm relaxed simd
      else
          break # Not implemented
      end
-@@ -8226,7 +8420,11 @@
+@@ -8226,7 +8433,11 @@
      if ARM64 or ARM64E
          emit "fdiv v16.2d, v16.2d, v17.2d"
      elsif X86_64
@@ -729,7 +754,7 @@ Subject: [PATCH] LDS: arm relaxed simd
      else
          break # Not implemented
      end
-@@ -8242,6 +8440,17 @@
+@@ -8242,6 +8453,17 @@
      if ARM64 or ARM64E
          emit "fmin v16.2d, v16.2d, v17.2d"
      elsif X86_64
@@ -747,7 +772,7 @@ Subject: [PATCH] LDS: arm relaxed simd
          # Wasm differs from X86_64 in terms of signed zero values and propagating NaNs
          # so some special handling of those cases are needed.
          # Compute result in both directions to handle NaN asymmetry
-@@ -8256,6 +8465,7 @@
+@@ -8256,6 +8478,7 @@
          emit "vorpd %xmm0, %xmm2, %xmm2"        # xmm2 |= NaN mask
          emit "vpsrlq $13, %xmm0, %xmm0"         # Shift mask to clear mantissa bits
          emit "vpandn %xmm2, %xmm0, %xmm0"       # Clear mantissa to canonicalize NaN
@@ -755,7 +780,7 @@ Subject: [PATCH] LDS: arm relaxed simd
      else
          break # Not implemented
      end
-@@ -8271,6 +8481,17 @@
+@@ -8271,6 +8494,17 @@
      if ARM64 or ARM64E
          emit "fmax v16.2d, v16.2d, v17.2d"
      elsif X86_64
@@ -773,7 +798,7 @@ Subject: [PATCH] LDS: arm relaxed simd
          # Wasm differs from X86_64 in terms of signed zero values and propagating NaNs
          # so some special handling of those cases are needed.
          # Compute result in both directions to handle NaN asymmetry
-@@ -8290,6 +8511,7 @@
+@@ -8290,6 +8524,7 @@
          emit "vcmpunordpd %xmm2, %xmm0, %xmm0" # xmm0 = NaN mask (all 1's where NaN)
          emit "vpsrlq $13, %xmm0, %xmm0"         # Shift mask to clear mantissa bits
          emit "vpandn %xmm2, %xmm0, %xmm0"       # Clear mantissa to canonicalize NaN
@@ -781,7 +806,7 @@ Subject: [PATCH] LDS: arm relaxed simd
      else
          break # Not implemented
      end
-@@ -8558,6 +8780,10 @@
+@@ -8558,6 +8793,10 @@
      ###################################
  
  ipintOp(_simd_i8x16_relaxed_swizzle, macro()
@@ -792,7 +817,7 @@ Subject: [PATCH] LDS: arm relaxed simd
      # i8x16.relaxed_swizzle - swizzle bytes (relaxed semantics: out-of-range indices are implementation defined)
      popVec(v1)  # indices
      popVec(v0)  # table
-@@ -8577,6 +8803,10 @@
+@@ -8577,6 +8816,10 @@
  end)
  
  ipintOp(_simd_i32x4_relaxed_trunc_f32x4_s, macro()
@@ -803,7 +828,7 @@ Subject: [PATCH] LDS: arm relaxed simd
      # i32x4.relaxed_trunc_f32x4_s - truncate f32 to signed i32 (relaxed: NaN/overflow is implementation defined)
      popVec(v0)
      if ARM64 or ARM64E
-@@ -8592,6 +8822,10 @@
+@@ -8592,6 +8835,10 @@
  end)
  
  ipintOp(_simd_i32x4_relaxed_trunc_f32x4_u, macro()
@@ -814,7 +839,7 @@ Subject: [PATCH] LDS: arm relaxed simd
      # i32x4.relaxed_trunc_f32x4_u - truncate f32 to unsigned i32 (relaxed semantics)
      popVec(v0)
      if ARM64 or ARM64E
-@@ -8616,6 +8850,10 @@
+@@ -8616,6 +8863,10 @@
  end)
  
  ipintOp(_simd_i32x4_relaxed_trunc_f64x2_s_zero, macro()
@@ -825,7 +850,7 @@ Subject: [PATCH] LDS: arm relaxed simd
      # i32x4.relaxed_trunc_f64x2_s_zero - truncate 2 f64 to signed i32, zero upper lanes
      popVec(v0)
      if ARM64 or ARM64E
-@@ -8632,6 +8870,10 @@
+@@ -8632,6 +8883,10 @@
  end)
  
  ipintOp(_simd_i32x4_relaxed_trunc_f64x2_u_zero, macro()
@@ -836,7 +861,7 @@ Subject: [PATCH] LDS: arm relaxed simd
      # i32x4.relaxed_trunc_f64x2_u_zero - truncate 2 f64 to unsigned i32, zero upper lanes
      popVec(v0)
      if ARM64 or ARM64E
-@@ -8667,11 +8909,40 @@
+@@ -8667,11 +8922,40 @@
          emit "fmla v18.4s, v16.4s, v17.4s"
          emit "mov v16.16b, v18.16b"
      elsif X86_64
@@ -877,7 +902,7 @@ Subject: [PATCH] LDS: arm relaxed simd
      else
          break # Not implemented
      end
-@@ -8691,9 +8962,38 @@
+@@ -8691,9 +8975,38 @@
          emit "fmls v18.4s, v16.4s, v17.4s"
          emit "mov v16.16b, v18.16b"
      elsif X86_64
@@ -916,7 +941,7 @@ Subject: [PATCH] LDS: arm relaxed simd
      else
          break # Not implemented
      end
-@@ -8711,8 +9011,37 @@
+@@ -8711,8 +9024,37 @@
          emit "fmla v18.2d, v16.2d, v17.2d"
          emit "mov v16.16b, v18.16b"
      elsif X86_64
@@ -954,7 +979,7 @@ Subject: [PATCH] LDS: arm relaxed simd
      else
          break # Not implemented
      end
-@@ -8730,8 +9059,37 @@
+@@ -8730,8 +9072,37 @@
          emit "fmls v18.2d, v16.2d, v17.2d"
          emit "mov v16.16b, v18.16b"
      elsif X86_64
@@ -992,7 +1017,7 @@ Subject: [PATCH] LDS: arm relaxed simd
      else
          break # Not implemented
      end
-@@ -8741,6 +9099,10 @@
+@@ -8741,6 +9112,10 @@
  end)
  
  ipintOp(_simd_i8x16_relaxed_laneselect, macro()
@@ -1003,7 +1028,7 @@ Subject: [PATCH] LDS: arm relaxed simd
      # i8x16.relaxed_laneselect - select lanes based on mask (relaxed: may use top bit only)
      popVec(v2)  # mask (c)
      popVec(v1)  # b (false lanes)
-@@ -8763,6 +9125,10 @@
+@@ -8763,6 +9138,10 @@
  end)
  
  ipintOp(_simd_i16x8_relaxed_laneselect, macro()
@@ -1014,7 +1039,7 @@ Subject: [PATCH] LDS: arm relaxed simd
      # i16x8.relaxed_laneselect - same as i8x16 (works on bits)
      popVec(v2)  # mask
      popVec(v1)  # b
-@@ -8781,6 +9147,10 @@
+@@ -8781,6 +9160,10 @@
  end)
  
  ipintOp(_simd_i32x4_relaxed_laneselect, macro()
@@ -1025,7 +1050,7 @@ Subject: [PATCH] LDS: arm relaxed simd
      # i32x4.relaxed_laneselect - same as i8x16 (works on bits)
      popVec(v2)  # mask
      popVec(v1)  # b
-@@ -8799,6 +9169,10 @@
+@@ -8799,6 +9182,10 @@
  end)
  
  ipintOp(_simd_i64x2_relaxed_laneselect, macro()
@@ -1036,7 +1061,7 @@ Subject: [PATCH] LDS: arm relaxed simd
      # i64x2.relaxed_laneselect - same as i8x16 (works on bits)
      popVec(v2)  # mask
      popVec(v1)  # b
-@@ -8823,7 +9197,19 @@
+@@ -8823,7 +9210,19 @@
      if ARM64 or ARM64E
          emit "fmin v16.4s, v16.4s, v17.4s"
      elsif X86_64
@@ -1056,7 +1081,7 @@ Subject: [PATCH] LDS: arm relaxed simd
      else
          break # Not implemented
      end
-@@ -8839,7 +9225,19 @@
+@@ -8839,7 +9238,19 @@
      if ARM64 or ARM64E
          emit "fmax v16.4s, v16.4s, v17.4s"
      elsif X86_64
@@ -1076,7 +1101,7 @@ Subject: [PATCH] LDS: arm relaxed simd
      else
          break # Not implemented
      end
-@@ -8855,7 +9253,19 @@
+@@ -8855,7 +9266,19 @@
      if ARM64 or ARM64E
          emit "fmin v16.2d, v16.2d, v17.2d"
      elsif X86_64
@@ -1096,7 +1121,7 @@ Subject: [PATCH] LDS: arm relaxed simd
      else
          break # Not implemented
      end
-@@ -8871,7 +9281,19 @@
+@@ -8871,7 +9294,19 @@
      if ARM64 or ARM64E
          emit "fmax v16.2d, v16.2d, v17.2d"
      elsif X86_64
@@ -1116,7 +1141,7 @@ Subject: [PATCH] LDS: arm relaxed simd
      else
          break # Not implemented
      end
-@@ -8881,6 +9303,10 @@
+@@ -8881,6 +9316,10 @@
  end)
  
  ipintOp(_simd_i16x8_relaxed_q15mulr_s, macro()
@@ -1127,7 +1152,7 @@ Subject: [PATCH] LDS: arm relaxed simd
      # i16x8.relaxed_q15mulr_s - Q15 multiply with rounding (relaxed: saturation behavior is implementation defined)
      popVec(v1)
      popVec(v0)
-@@ -8909,9 +9335,23 @@
+@@ -8909,9 +9348,23 @@
          emit "smull2 v19.8h, v16.16b, v17.16b"
          emit "addp v16.8h, v18.8h, v19.8h"
      elsif X86_64
@@ -1151,7 +1176,7 @@ Subject: [PATCH] LDS: arm relaxed simd
      else
          break # Not implemented
      end
-@@ -8934,6 +9374,23 @@
+@@ -8934,6 +9387,23 @@
          emit "saddlp v19.4s, v19.8h"
          emit "add v16.4s, v19.4s, v18.4s"
      elsif X86_64
@@ -1175,7 +1200,7 @@ Subject: [PATCH] LDS: arm relaxed simd
          # vpmaddubsw + vpmaddwd + vpaddd
          emit "vpmaddubsw %xmm0, %xmm1, %xmm0"
          # vpmaddwd to extend i16 pairs to i32
-@@ -8941,6 +9398,7 @@
+@@ -8941,6 +9411,7 @@
          emit "vpsrlw $15, %xmm3, %xmm3"
          emit "vpmaddwd %xmm3, %xmm0, %xmm0"
          emit "vpaddd %xmm2, %xmm0, %xmm0"
@@ -1183,7 +1208,7 @@ Subject: [PATCH] LDS: arm relaxed simd
      else
          break # Not implemented
      end
-@@ -12946,3 +13404,177 @@
+@@ -12946,3 +13417,199 @@
      loadp [cfr], cfr
      jmp ws1
  end
@@ -1243,6 +1268,17 @@ Subject: [PATCH] LDS: arm relaxed simd
 +        emit "vpslld $9, %xmm2, %xmm6"
 +        emit "vandnps %xmm5, %xmm6, %xmm5"
 +        emit "vblendvps %xmm5, %xmm2, %xmm3, %xmm3"
++        # Infinity times zero wins over a quiet NaN addend.
++        emit "vmulps %xmm1, %xmm0, %xmm5"
++        emit "vcmpunordps %xmm5, %xmm5, %xmm5"
++        emit "vcmpunordps %xmm1, %xmm0, %xmm6"
++        emit "vandnps %xmm5, %xmm6, %xmm5"
++        emit "vpslld $9, %xmm2, %xmm6"
++        emit "vandps %xmm5, %xmm6, %xmm5"
++        emit "vpcmpeqd %xmm6, %xmm6, %xmm6"
++        emit "vpsrld $23, %xmm6, %xmm6"
++        emit "vpslld $22, %xmm6, %xmm6"
++        emit "vblendvps %xmm5, %xmm6, %xmm3, %xmm3"
 +_ipint_lds_f32x4_quiet:
 +        emit "vpsrld $31, %xmm4, %xmm4"
 +        emit "vpslld $22, %xmm4, %xmm4"
@@ -1300,6 +1336,17 @@ Subject: [PATCH] LDS: arm relaxed simd
 +        emit "vpsllq $12, %xmm2, %xmm6"
 +        emit "vandnps %xmm5, %xmm6, %xmm5"
 +        emit "vblendvpd %xmm5, %xmm2, %xmm3, %xmm3"
++        # Infinity times zero wins over a quiet NaN addend.
++        emit "vmulpd %xmm1, %xmm0, %xmm5"
++        emit "vcmpunordpd %xmm5, %xmm5, %xmm5"
++        emit "vcmpunordpd %xmm1, %xmm0, %xmm6"
++        emit "vandnps %xmm5, %xmm6, %xmm5"
++        emit "vpsllq $12, %xmm2, %xmm6"
++        emit "vandps %xmm5, %xmm6, %xmm5"
++        emit "vpcmpeqd %xmm6, %xmm6, %xmm6"
++        emit "vpsrlq $52, %xmm6, %xmm6"
++        emit "vpsllq $51, %xmm6, %xmm6"
++        emit "vblendvpd %xmm5, %xmm6, %xmm3, %xmm3"
 +_ipint_lds_f64x2_quiet:
 +        emit "vpsrlq $63, %xmm4, %xmm4"
 +        emit "vpsllq $51, %xmm4, %xmm4"

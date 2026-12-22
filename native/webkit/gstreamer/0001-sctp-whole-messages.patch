@@ -1,0 +1,34 @@
+Subject: sctp: deliver a data channel message whole
+
+A message over 64 KiB reached the page as two or more messages: usrsctp's partial delivery point stayed at half of its
+default buffer, and the association takes each partial delivery for a message. Safari takes up to 262144 bytes in one.
+
+--- a/ext/sctp/sctpassociation.c
++++ b/ext/sctp/sctpassociation.c
+@@ -580,6 +580,7 @@
+   struct sctp_event event;
+   struct sctp_assoc_value stream_reset;
+   int buf_size = 1024 * 1024;
++  uint32_t delivery_point = buf_size / 2;
+   int value = 1;
+   guint16 event_types[] = {
+     SCTP_ASSOC_CHANGE,
+@@ -620,6 +621,18 @@
+         errno, g_strerror (errno));
+     goto error;
+   }
++
++  /* LDS: usrsctp hands over what has arrived of a message once it holds this
++   * much (64 KiB from its own buffer size, not from the one set above), and
++   * receive_cb() passes each part on as a message. Half of the receive buffer
++   * is the most it takes, twice the size of the largest message a peer may
++   * send (a=max-message-size:262144). */
++  if (usrsctp_setsockopt (sock, IPPROTO_SCTP, SCTP_PARTIAL_DELIVERY_POINT,
++          (const void *) &delivery_point, sizeof (delivery_point)) < 0) {
++    GST_ERROR_OBJECT (self, "Could not set the partial delivery point: (%u) %s",
++        errno, g_strerror (errno));
++    goto error;
++  }
+ 
+   /* Properly return errors */
+   if (usrsctp_set_non_blocking (sock, 1) < 0) {

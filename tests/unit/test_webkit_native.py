@@ -1,6 +1,7 @@
 """Contract tests over the LDS WebKitGTK sources (native/webkit), without a build: the patch series, the build script's
 options and manifest, and the backend's names for both agree; the README lists every patch and every build feature."""
 
+import hashlib
 import importlib.util
 import math
 import os
@@ -760,28 +761,46 @@ apt-cache() {
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux") or not shutil.which("c++"), reason="Linux C++ header probe")
-@pytest.mark.parametrize("cached", [False, True])
-@pytest.mark.parametrize("invalid", [None, "proto", "io"])
+@pytest.mark.parametrize("cached", [None, "other patches", "these patches"])
+@pytest.mark.parametrize("invalid", [None, "proto", "io", "role"])
 def test_librice_requires_usable_declarations_before_accepting_the_cache(tmp_path, cached, invalid):
     include = tmp_path / "root/include/rice"
     include.mkdir(parents=True)
     proto = "struct RiceAgent; struct RiceAddress; RiceAgent* rice_agent_new(bool, bool);"
     if invalid != "proto":
         proto += " RiceAddress* rice_address_new_from_string(const char*);"
+    if invalid != "role":  # native/webkit/rice adds it
+        proto += " void rice_agent_set_controlling(const RiceAgent*, bool);"
     io = "struct RiceSockets; RiceSockets* rice_sockets_new_with_notify(void*, void*, void*);"
     (include / "rice-proto.h").write_text(proto)
     (include / "rice-io.h").write_text("/* RiceSockets */" if invalid == "io" else io)
+    patches = b"".join(p.read_bytes() for p in sorted((NATIVE / "rice").glob("*.patch")))
+    current = f"0.4.3 {hashlib.sha256(patches).hexdigest()}\n"
     stamp = tmp_path / ".done"
     if cached:
-        stamp.touch()
+        stamp.write_text(current if cached == "these patches" else "0.4.3 0\n")
     # Replace just the download and cargo loop with the headers above. Exercise both sides of the cache guard.
     block = BUILD.split('RICE="$DEPS/rice"\n', 1)[1].split("export PKG_CONFIG_PATH=", 1)[0]
-    script = "set -euo pipefail\n" + block.splitlines()[0] + "\n  :\n" + block.split("  done\n", 1)[1]
-    result = subprocess.run(["bash", "-c", script], env={**os.environ, "RICE": str(tmp_path)}, text=True, capture_output=True)
+    guard, build = block.split('\n  [ -d "$HOME/.cargo/bin" ]', 1)
+    script = "set -euo pipefail\n" + guard + "\n  echo built\n" + build.split("\n  done\n", 1)[1]
+    env = {**os.environ, "RICE": str(tmp_path), "RICE_VERSION": "0.4.3", "HERE": str(NATIVE), "DEST": str(tmp_path / "opt")}
+    result = subprocess.run(["bash", "-c", script], env=env, text=True, capture_output=True)
     assert result.returncode == (1 if invalid else 0), result.stderr
-    assert stamp.exists() == (invalid is None)
+    assert (result.stdout == "built\n") == (cached != "these patches")
+    assert (stamp.read_text() if stamp.exists() else None) == (None if invalid else current)
     if invalid:
         assert "librice header check failed" in result.stderr
+
+
+def test_an_older_librice_in_the_prefix_stops_the_build(tmp_path):
+    """The run path of the binaries is the prefix: its librice is the one the build's own programs load."""
+    library = tmp_path / "lib/librice-proto.so.0"
+    library.parent.mkdir()
+    guard = BUILD[BUILD.index('if [ -e "$DEST/lib/librice-proto.so.0" ]') :].split("\nfi\n", 1)[0] + "\nfi\n"
+    for text, code in (("rice_agent_new", 1), ("rice_agent_new rice_agent_set_controlling", 0)):
+        library.write_text(text)
+        result = subprocess.run(["bash", "-c", guard], env={**os.environ, "DEST": str(tmp_path)}, text=True, capture_output=True)
+        assert result.returncode == code, result.stderr
 
 
 def test_relay_environment_and_lookup_socket_contract():

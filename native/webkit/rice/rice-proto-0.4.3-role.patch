@@ -1,0 +1,61 @@
+Subject: proto: let the caller set the role
+
+An agent has the role its caller gives it when it is made, before a call has a side: WebKit's always controls, and two
+of them resolve the conflict with an extra round trip. The side of the first offer has it (RFC 8445 Section 6.1.1).
+
+--- a/src/agent.rs
++++ b/src/agent.rs
+@@ -322,6 +322,11 @@
+         self.checklistset.controlling()
+     }
+ 
++    /// Set the controlling state of this ICE agent, which the side that made the first offer has.
++    pub fn set_controlling(&mut self, controlling: bool) {
++        self.checklistset.set_controlling(controlling)
++    }
++
+     /// Add a STUN server by address and transport to use for gathering potential candidates
+     #[tracing::instrument(
+         name = "ice_add_stun_server",
+--- a/src/capi.rs
++++ b/src/capi.rs
+@@ -347,6 +347,19 @@
+     }
+ }
+ 
++/// Set the controlling state of the `RiceAgent`, which the side that made the first offer has.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn rice_agent_set_controlling(agent: *const RiceAgent, controlling: bool) {
++    unsafe {
++        let agent = Arc::from_raw(agent);
++        let mut proto_agent = agent.proto_agent.lock().unwrap();
++        proto_agent.set_controlling(controlling);
++
++        drop(proto_agent);
++        core::mem::forget(agent);
++    }
++}
++
+ /// Return value of `rice_agent_poll()`.
+ #[derive(Debug)]
+ #[repr(C)]
+--- a/src/conncheck.rs
++++ b/src/conncheck.rs
+@@ -2176,6 +2176,17 @@
+         self.controlling
+     }
+ 
++    /// Take the role the signalling gives this side (RFC 8445 Section 6.1.1), before any check is made.
++    pub fn set_controlling(&mut self, controlling: bool) {
++        if self.controlling == controlling {
++            return;
++        }
++        self.controlling = controlling;
++        for l in self.checklists.iter_mut() {
++            l.set_controlling(controlling);
++        }
++    }
++
+     /// Set the minimum amount of time between subsequent STUN requests sent.
+     ///
+     /// This is known as the Ta value in the ICE specification.

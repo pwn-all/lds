@@ -134,7 +134,7 @@ LDS-Features: external_texture
      m_errors.append({ type, WTF::move(message) });
 --- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUDeviceImpl.cpp
 +++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUDeviceImpl.cpp
-@@ -97,8 +97,7 @@ WTF_MAKE_TZONE_ALLOCATED_IMPL(DeviceImpl);
+@@ -97,8 +97,7 @@
  
  #if USE(DAWN)
  // LDS (0068): the device on Dawn's webgpu.h. Labels and names are string views of UTF-8 copies kept alive for the call;
@@ -144,11 +144,13 @@ LDS-Features: external_texture
  static WGPUStringView dawnStringView(const CString& string)
  {
      return { string.data(), string.length() };
-@@ -358,15 +357,112 @@ RefPtr<Sampler> DeviceImpl::createSampler(const SamplerDescriptor& descriptor)
+@@ -358,15 +357,119 @@
      return SamplerImpl::create(adoptWebGPU(wgpuDeviceCreateSampler(m_backing.get(), &backingDescriptor)), convertToBackingContext);
  }
  
 -RefPtr<ExternalTexture> DeviceImpl::importExternalTexture(const ExternalTextureDescriptor&)
+-{
+-    return nullptr; // shortcut: no video frames as external textures on Dawn yet (importExternalTexture throws)
 +#if PLATFORM(GTK)
 +// Safari's BindGroup.mm uses a 4x3 matrix with columns Y, Cb, Cr and
 +// translation. Dawn takes three consecutive groups of four coefficients.
@@ -161,9 +163,10 @@ LDS-Features: external_texture
 +    { 1, 0, 1.4746f, -.74019137f, 1, -.16455310f, -.57135310f, .36939605f, 1, 1.8814f, 0, -.94438902f }
 +}};
 +
-+static WebGPUPtr<WGPUTextureView> uploadExternalPlane(WGPUDevice device, WGPUQueue queue, WGPUTextureFormat format, uint32_t width, uint32_t height, uint32_t stride, std::span<const uint8_t> data)
++static WebGPUPtr<WGPUTextureView> uploadExternalPlane(WGPUDevice device, WGPUQueue queue, WGPUTextureFormat format, uint32_t width, uint32_t height, uint32_t stride, std::span<const uint8_t> data, Vector<WebGPUPtr<WGPUTexture>>& planes)
 +{
 +    WGPUTextureDescriptor desc = WGPU_TEXTURE_DESCRIPTOR_INIT;
++    desc.label = WGPUStringView { "External texture plane", WGPU_STRLEN }; // named in the errors of a destroyed import
 +    desc.dimension = WGPUTextureDimension_2D;
 +    desc.format = format;
 +    desc.size = { width, height, 1 };
@@ -177,10 +180,12 @@ LDS-Features: external_texture
 +    layout.bytesPerRow = stride;
 +    layout.rowsPerImage = height;
 +    wgpuQueueWriteTexture(queue, &destination, data.data(), data.size(), &layout, &desc.size);
-+    return adoptWebGPU(wgpuTextureCreateView(texture.get(), nullptr));
++    auto view = adoptWebGPU(wgpuTextureCreateView(texture.get(), nullptr));
++    planes.append(WTF::move(texture));
++    return view;
 +}
 +
-+static WebGPUPtr<WGPUExternalTexture> importExternalFrame(WGPUDevice device, const ExternalTextureDescriptor& descriptor)
++static WebGPUPtr<WGPUExternalTexture> importExternalFrame(WGPUDevice device, const ExternalTextureDescriptor& descriptor, Vector<WebGPUPtr<WGPUTexture>>& planes)
 +{
 +    auto& frame = descriptor.frame;
 +    if (!frame.valid())
@@ -192,10 +197,10 @@ LDS-Features: external_texture
 +    auto queue = adoptWebGPU(wgpuDeviceGetQueue(device));
 +    auto data = frame.pixels->span();
 +    auto stride = width * (yuv ? 1 : 4);
-+    auto plane0 = uploadExternalPlane(device, queue.get(), format, width, height, stride, data.first(stride * height));
++    auto plane0 = uploadExternalPlane(device, queue.get(), format, width, height, stride, data.first(stride * height), planes);
 +    WebGPUPtr<WGPUTextureView> plane1;
 +    if (yuv)
-+        plane1 = uploadExternalPlane(device, queue.get(), WGPUTextureFormat_RG8Unorm, (width + 1) / 2, (height + 1) / 2, 2 * ((width + 1) / 2), data.subspan(stride * height));
++        plane1 = uploadExternalPlane(device, queue.get(), WGPUTextureFormat_RG8Unorm, (width + 1) / 2, (height + 1) / 2, 2 * ((width + 1) / 2), data.subspan(stride * height), planes);
 +    if (!plane0 || (yuv && !plane1))
 +        return adoptWebGPU(wgpuDeviceCreateErrorExternalTexture(device));
 +
@@ -240,11 +245,14 @@ LDS-Features: external_texture
 +#endif
 +
 +RefPtr<ExternalTexture> DeviceImpl::importExternalTexture(const ExternalTextureDescriptor& descriptor)
- {
--    return nullptr; // shortcut: no video frames as external textures on Dawn yet (importExternalTexture throws)
++{
 +#if PLATFORM(GTK)
-+    if (getenv("LDS_EXTERNAL_TEXTURE"))
-+        return ExternalTextureImpl::create(importExternalFrame(m_backing.get(), descriptor), descriptor, m_convertToBackingContext);
++    if (getenv("LDS_EXTERNAL_TEXTURE")) {
++        Vector<WebGPUPtr<WGPUTexture>> planes;
++        Ref texture = ExternalTextureImpl::create(importExternalFrame(m_backing.get(), descriptor, planes), descriptor, m_convertToBackingContext);
++        texture->setPlanes(WTF::move(planes));
++        return texture;
++    }
 +#else
 +    UNUSED_PARAM(descriptor);
 +#endif
@@ -259,7 +267,7 @@ LDS-Features: external_texture
      auto backingEntries = WTF::map(descriptor.entries, [&](auto& entry) {
          WGPUBindGroupLayoutEntry backingEntry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
          backingEntry.binding = entry.binding;
-@@ -378,6 +474,8 @@ RefPtr<BindGroupLayout> DeviceImpl::createBindGroupLayout(const BindGroupLayoutD
+@@ -378,6 +481,8 @@
          }
          if (entry.sampler)
              backingEntry.sampler.type = convertToBackingContext->convertToBacking(entry.sampler->type);
@@ -268,7 +276,7 @@ LDS-Features: external_texture
          if (entry.texture && !entry.externalTexture) {
              backingEntry.texture.sampleType = convertToBackingContext->convertToBacking(entry.texture->sampleType);
              backingEntry.texture.viewDimension = convertToBackingContext->convertToBacking(entry.texture->viewDimension);
-@@ -446,6 +544,8 @@ RefPtr<BindGroup> DeviceImpl::createBindGroup(const BindGroupDescriptor& descrip
+@@ -446,6 +551,8 @@
      auto label = descriptor.label.utf8();
      Ref convertToBackingContext = m_convertToBackingContext;
      Vector<WebGPUPtr<WGPUTextureView>> defaultViews;
@@ -277,7 +285,7 @@ LDS-Features: external_texture
      auto backingEntries = descriptor.entries.map([&](const auto& bindGroupEntry) {
          WGPUBindGroupEntry backingEntry = WGPU_BIND_GROUP_ENTRY_INIT;
          backingEntry.binding = bindGroupEntry.binding;
-@@ -460,7 +560,13 @@ RefPtr<BindGroup> DeviceImpl::createBindGroup(const BindGroupDescriptor& descrip
+@@ -460,7 +567,13 @@
              backingEntry.textureView = defaultViews.last().get();
          }, [&](const std::reference_wrapper<TextureView>& textureView) {
              backingEntry.textureView = convertToBackingContext->convertToBacking(textureView.get());
@@ -292,7 +300,7 @@ LDS-Features: external_texture
          });
          return backingEntry;
      });
-@@ -957,7 +1063,7 @@ void DeviceImpl::popErrorScope(CompletionHandler<void(bool, std::optional<Error>
+@@ -957,7 +1070,7 @@
              return;
          }
  #if PLATFORM(GTK)
@@ -366,7 +374,7 @@ LDS-Features: external_texture
  } // namespace WebCore::WebGPU
 --- /dev/null
 +++ b/Source/WebCore/Modules/WebGPU/LDSExternalFrame.h
-@@ -0,0 +1,151 @@
+@@ -0,0 +1,153 @@
 +// Local Device Studio: convert GStreamer samples to the shared WebGPU plane layout.
 +#pragma once
 +
@@ -390,7 +398,9 @@ LDS-Features: external_texture
 +    bool native = format == GST_VIDEO_FORMAT_I420 || format == GST_VIDEO_FORMAT_NV12 || format == GST_VIDEO_FORMAT_YV12
 +        || format == GST_VIDEO_FORMAT_RGBA || format == GST_VIDEO_FORMAT_BGRA || format == GST_VIDEO_FORMAT_RGBx || format == GST_VIDEO_FORMAT_BGRx;
 +    if (!native || frame->memoryType() != VideoFrameGStreamer::MemoryType::System) {
-+        sample = frame->downloadSample(native ? static_cast<GstVideoFormat>(format) : GST_VIDEO_FORMAT_RGBA);
++        auto target = native ? static_cast<GstVideoFormat>(format) : GST_VIDEO_FORMAT_RGBA;
++        auto* info = gst_video_format_get_info(target);
++        sample = frame->convert(target, frame->presentationSize(), GST_VIDEO_FORMAT_INFO_IS_YUV(info) ? std::optional { source.colorSpace() } : std::nullopt);
 +        if (!sample)
 +            return false;
 +    }
@@ -520,11 +530,10 @@ LDS-Features: external_texture
 +} // namespace WebCore
 --- a/Source/WebCore/Modules/webcodecs/WebCodecsVideoFrame.cpp
 +++ b/Source/WebCore/Modules/webcodecs/WebCodecsVideoFrame.cpp
-@@ -29,6 +29,11 @@
+@@ -29,6 +29,10 @@
  #if ENABLE(WEB_CODECS)
  
  #include "CSSStyleImageValue.h"
-+#include "DeprecatedGlobalSettings.h"
 +#if USE(DAWN) && PLATFORM(GTK)
 +#include "GPUExternalTexture.h"
 +#include "WebGPUDevice.h"
@@ -532,134 +541,16 @@ LDS-Features: external_texture
  #include "CachedImage.h"
  #include "ContextDestructionObserverInlines.h"
  #include "DOMRectReadOnly.h"
-@@ -306,25 +311,49 @@ ExceptionOr<Ref<WebCodecsVideoFrame>> WebCodecsVideoFrame::create(ScriptExecutio
-     if (data.byteLength() < layout.allocationSize)
-         return Exception { ExceptionCode::TypeError, makeString("Data is too small "_s, data.byteLength(), " / "_s, layout.allocationSize) };
- 
-+    // The GStreamer constructors allocate the supplied dimensions. Preserve
-+    // all coded rows so a nonzero visible origin can be applied at sampling.
-+    auto bytes = data.span();
-+    Vector<uint8_t> packed;
-+    if (DeprecatedGlobalSettings::ldsExternalTextureEnabled()) {
-+        parsedRect = defaultRect;
-+        if (init.layout) {
-+            auto tight = computeLayoutAndAllocationSize(defaultRect, std::nullopt, pixelFormat);
-+            if (tight.hasException())
-+                return tight.releaseException();
-+            auto target = tight.releaseReturnValue();
-+            if (!packed.tryGrow(target.allocationSize))
-+                return Exception { ExceptionCode::TypeError, "Unable to create internal resource from data"_s };
-+            for (size_t i = 0; i < layout.computedLayouts.size(); ++i) {
-+                auto& plane = layout.computedLayouts[i];
-+                auto& output = target.computedLayouts[i];
-+                for (size_t y = 0; y < plane.sourceHeight; ++y)
-+                    memcpySpan(packed.mutableSpan().subspan(output.destinationOffset + y * output.destinationStride, plane.sourceWidthBytes), bytes.subspan(plane.destinationOffset + y * plane.destinationStride, plane.sourceWidthBytes));
-+            }
-+            layout = WTF::move(target);
-+            bytes = packed.mutableSpan();
-+        }
-+    }
-+
-     auto colorSpace = videoFramePickColorSpace(init.colorSpace, pixelFormat);
-     RefPtr<VideoFrame> videoFrame;
-     switch (pixelFormat) {
-     case VideoPixelFormat::NV12:
--        videoFrame = VideoFrame::createNV12(data.span(), parsedRect.width, parsedRect.height, layout.computedLayouts[0], layout.computedLayouts[1], WTF::move(colorSpace));
-+        videoFrame = VideoFrame::createNV12(bytes, parsedRect.width, parsedRect.height, layout.computedLayouts[0], layout.computedLayouts[1], WTF::move(colorSpace));
-         break;
-     case VideoPixelFormat::RGBA:
-     case VideoPixelFormat::RGBX:
--        videoFrame = VideoFrame::createRGBA(data.span(), parsedRect.width, parsedRect.height, layout.computedLayouts[0], WTF::move(colorSpace));
-+        videoFrame = VideoFrame::createRGBA(bytes, parsedRect.width, parsedRect.height, layout.computedLayouts[0], WTF::move(colorSpace));
-         break;
-     case VideoPixelFormat::BGRA:
-     case VideoPixelFormat::BGRX:
--        videoFrame = VideoFrame::createBGRA(data.span(), parsedRect.width, parsedRect.height, layout.computedLayouts[0], WTF::move(colorSpace));
-+        videoFrame = VideoFrame::createBGRA(bytes, parsedRect.width, parsedRect.height, layout.computedLayouts[0], WTF::move(colorSpace));
-         break;
-     case VideoPixelFormat::I420:
--        videoFrame = VideoFrame::createI420(data.span(), parsedRect.width, parsedRect.height, layout.computedLayouts[0], layout.computedLayouts[1], layout.computedLayouts[2], WTF::move(colorSpace));
-+        videoFrame = VideoFrame::createI420(bytes, parsedRect.width, parsedRect.height, layout.computedLayouts[0], layout.computedLayouts[1], layout.computedLayouts[2], WTF::move(colorSpace));
-         break;
-     case VideoPixelFormat::I420A:
--        videoFrame = VideoFrame::createI420A(data.span(), parsedRect.width, parsedRect.height, layout.computedLayouts[0], layout.computedLayouts[1], layout.computedLayouts[2], layout.computedLayouts[3], WTF::move(colorSpace));
-+        videoFrame = VideoFrame::createI420A(bytes, parsedRect.width, parsedRect.height, layout.computedLayouts[0], layout.computedLayouts[1], layout.computedLayouts[2], layout.computedLayouts[3], WTF::move(colorSpace));
-         break;
-     default:
-         return Exception { ExceptionCode::NotSupportedError, "VideoPixelFormat is not supported"_s };
-@@ -346,6 +375,9 @@ Ref<WebCodecsVideoFrame> WebCodecsVideoFrame::create(ScriptExecutionContext& con
-     ASSERT(isValidVideoFrameBufferInit(init));
- 
-     auto result = adoptRef(*new WebCodecsVideoFrame(context));
-+#if USE(DAWN) && PLATFORM(GTK)
-+    result->setExternalOrientation(init.rotation, init.flip);
-+#endif
-     result->m_data.internalFrame = WTF::move(videoFrame);
-     result->m_data.format = init.format;
- 
-@@ -356,6 +388,10 @@ Ref<WebCodecsVideoFrame> WebCodecsVideoFrame::create(ScriptExecutionContext& con
-     result->m_data.visibleTop = 0;
- 
-     if (init.visibleRect) {
-+        if (DeprecatedGlobalSettings::ldsExternalTextureEnabled()) {
-+            result->m_data.visibleLeft = init.visibleRect->x;
-+            result->m_data.visibleTop = init.visibleRect->y;
-+        }
-         result->m_data.visibleWidth = init.visibleRect->width;
-         result->m_data.visibleHeight = init.visibleRect->height;
-     } else {
-@@ -405,6 +441,9 @@ ExceptionOr<Ref<WebCodecsVideoFrame>> WebCodecsVideoFrame::initializeFrameFromOt
-         return Exception { ExceptionCode::TypeError,  "VideoFrameInit is not valid"_s };
- 
-     auto result = adoptRef(*new WebCodecsVideoFrame(context));
-+#if USE(DAWN) && PLATFORM(GTK)
-+    result->setExternalOrientation(init.rotation, init.flip, videoFrame.ptr());
-+#endif
-     result->m_data.internalFrame = videoFrame->m_data.internalFrame;
-     if (videoFrame->m_data.format)
-         result->m_data.format = format;
-@@ -431,6 +470,9 @@ ExceptionOr<Ref<WebCodecsVideoFrame>> WebCodecsVideoFrame::initializeFrameFromOt
-         return Exception { ExceptionCode::TypeError,  "VideoFrameInit is not valid"_s };
- 
-     auto result = adoptRef(*new WebCodecsVideoFrame(context));
-+#if USE(DAWN) && PLATFORM(GTK)
-+    result->setExternalOrientation(init.rotation, init.flip);
-+#endif
-     result->m_data.internalFrame = WTF::move(internalVideoFrame);
-     result->m_data.format = format;
-     result->m_data.codedWidth = codedWidth;
-@@ -460,6 +502,9 @@ ExceptionOr<Ref<WebCodecsVideoFrame>> WebCodecsVideoFrame::initializeFrameWithRe
-         return Exception { ExceptionCode::TypeError,  "VideoFrameInit is not valid"_s };
- 
-     auto result = adoptRef(*new WebCodecsVideoFrame(context));
-+#if USE(DAWN) && PLATFORM(GTK)
-+    result->setExternalOrientation(init.rotation, init.flip);
-+#endif
-     result->m_data.internalFrame = WTF::move(internalVideoFrame);
-     result->m_data.format = format;
-     result->m_data.codedWidth = codedWidth;
-@@ -535,13 +580,32 @@ ExceptionOr<Ref<WebCodecsVideoFrame>> WebCodecsVideoFrame::clone(ScriptExecution
-     clone->m_codedRect = codedRect();
-     clone->m_visibleRect = visibleRect();
-     clone->m_isDetached = m_isDetached;
-+#if USE(DAWN) && PLATFORM(GTK)
-+    clone->setExternalOrientation(0, false, this);
-+#endif
- 
-     return clone;
- }
- 
-+#if USE(DAWN) && PLATFORM(GTK)
-+void WebCodecsVideoFrame::setExternalOrientation(double rotation, bool flip, const WebCodecsVideoFrame* source)
-+{
-+    int turns = static_cast<int>(std::floor((std::fmod(rotation, 360.) + 45.) / 90.));
-+    if (source && source->m_externalFlip)
-+        turns = -turns;
-+    m_externalRotation = ((source ? source->m_externalRotation : 0) + 360 + turns * 90) % 360;
-+    m_externalFlip = flip != (source && source->m_externalFlip);
-+}
-+#endif
-+
+@@ -211,7 +215,7 @@
+                 return Exception { ExceptionCode::InvalidStateError,  "Video element has no video frame"_s };
+ #if USE(GSTREAMER)
+             if (ldsSafari() && is<VideoFrameGStreamer>(*videoFrame))
+-                videoFrame = downcast<VideoFrameGStreamer>(*videoFrame).asSafariDecodedFrame();
++                videoFrame = downcast<VideoFrameGStreamer>(*videoFrame).asSafariDecodedFrame(!video->hasMediaStreamSrcObject());
+ #endif
+             return initializeFrameFromOtherFrame(context, videoFrame.releaseNonNull(), WTF::move(init), VideoFrame::ShouldCloneWithDifferentTimestamp::No);
+         },
+@@ -542,6 +546,11 @@
  // https://w3c.github.io/webcodecs/#close-videoframe
  void WebCodecsVideoFrame::close()
  {
@@ -673,7 +564,7 @@ LDS-Features: external_texture
      m_isDetached = true;
 --- a/Source/WebCore/Modules/webcodecs/WebCodecsVideoFrame.h
 +++ b/Source/WebCore/Modules/webcodecs/WebCodecsVideoFrame.h
-@@ -49,6 +49,10 @@ class NativeImage;
+@@ -49,6 +49,10 @@
  class OffscreenCanvas;
  class SVGImageElement;
  class VideoColorSpace;
@@ -684,25 +575,7 @@ LDS-Features: external_texture
  
  template<typename> class ExceptionOr;
  
-@@ -85,6 +89,8 @@ public:
- 
-         std::optional<size_t> displayWidth;
-         std::optional<size_t> displayHeight;
-+        double rotation { 0 };
-+        bool flip { false };
-     };
-     struct BufferInit {
-         std::optional<VideoPixelFormat> format;
-@@ -101,6 +107,8 @@ public:
-         std::optional<size_t> displayHeight { };
- 
-         std::optional<VideoColorSpaceInit> colorSpace { };
-+        double rotation { 0 };
-+        bool flip { false };
-     };
- 
-     static ExceptionOr<Ref<WebCodecsVideoFrame>> create(ScriptExecutionContext&, CanvasImageSource&&, Init&&);
-@@ -154,6 +162,15 @@ private:
+@@ -154,6 +158,12 @@
      static ExceptionOr<Ref<WebCodecsVideoFrame>> initializeFrameFromOtherFrame(ScriptExecutionContext&, Ref<VideoFrame>&&, Init&&, VideoFrame::ShouldCloneWithDifferentTimestamp);
      static ExceptionOr<Ref<WebCodecsVideoFrame>> initializeFrameWithResourceAndSize(ScriptExecutionContext&, Ref<NativeImage>&&, Init&&);
  
@@ -710,34 +583,11 @@ LDS-Features: external_texture
 +    friend class GPUDevice;
 +    // Keep the remote object until close(), even if only a bind group still uses it.
 +    Vector<std::pair<Ref<WebGPU::Device>, Ref<GPUExternalTexture>>> m_externalTextures;
-+    unsigned m_externalRotation { 0 };
-+    bool m_externalFlip { false };
-+    void setExternalOrientation(double, bool, const WebCodecsVideoFrame* = nullptr);
 +#endif
 +
      WebCodecsVideoFrameData m_data;
      mutable RefPtr<VideoColorSpace> m_colorSpace;
      mutable RefPtr<DOMRectReadOnly> m_codedRect;
---- a/Source/WebCore/Modules/webcodecs/WebCodecsVideoFrame.idl
-+++ b/Source/WebCore/Modules/webcodecs/WebCodecsVideoFrame.idl
-@@ -77,6 +77,8 @@ typedef (HTMLImageElement
- 
-     [EnforceRange] unsigned long displayWidth;
-     [EnforceRange] unsigned long displayHeight;
-+    [EnabledByDeprecatedGlobalSetting=ldsExternalTextureEnabled] double rotation = 0;
-+    [EnabledByDeprecatedGlobalSetting=ldsExternalTextureEnabled] boolean flip = false;
- };
- 
- [
-@@ -96,6 +98,8 @@ typedef (HTMLImageElement
-     [EnforceRange] unsigned long displayHeight;
- 
-     VideoColorSpaceInit colorSpace;
-+    [EnabledByDeprecatedGlobalSetting=ldsExternalTextureEnabled] double rotation = 0;
-+    [EnabledByDeprecatedGlobalSetting=ldsExternalTextureEnabled] boolean flip = false;
- };
- 
- [
 --- a/Source/WebCore/page/DeprecatedGlobalSettings.cpp
 +++ b/Source/WebCore/page/DeprecatedGlobalSettings.cpp
 @@ -173,6 +173,16 @@ bool DeprecatedGlobalSettings::ldsPartitionedCookiesEnabled()
@@ -891,3 +741,62 @@ LDS-Features: external_texture
      return nullptr;
  #endif
      auto identifier = WebGPUIdentifier::generate();
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUExternalTextureImpl.cpp
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUExternalTextureImpl.cpp
+@@ -57,6 +57,12 @@
+ void ExternalTextureImpl::destroy()
+ {
+     wgpuExternalTextureDestroy(m_backing.get());
++#if USE(DAWN) && PLATFORM(GTK)
++    // Dawn only marks an external texture as gone. A page that imports a video for every frame would keep every
++    // frame's copy until its wrappers are collected; nothing brings a destroyed import back here.
++    for (auto& plane : std::exchange(m_planes, { }))
++        wgpuTextureDestroy(plane.get());
++#endif
+ }
+ 
+ void ExternalTextureImpl::undestroy()
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUExternalTextureImpl.h
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUExternalTextureImpl.h
+@@ -36,6 +36,7 @@
+ #include <WebGPU/WebGPUExt.h>
+ #endif
+ #include <wtf/TZoneMalloc.h>
++#include <wtf/Vector.h>
+ 
+ namespace WebCore::WebGPU {
+ 
+@@ -54,6 +55,9 @@
+ 
+     WGPUExternalTexture backing() const { return m_backing.get(); };
+     bool isExternalTextureImpl() const final { return true; }
++#if USE(DAWN) && PLATFORM(GTK)
++    void setPlanes(Vector<WebGPUPtr<WGPUTexture>>&& planes) { m_planes = WTF::move(planes); }
++#endif
+ 
+ private:
+     friend class DowncastConvertToBackingContext;
+@@ -75,6 +79,9 @@
+     const Ref<ConvertToBackingContext> m_convertToBackingContext;
+ 
+     WebGPUPtr<WGPUExternalTexture> m_backing;
++#if USE(DAWN) && PLATFORM(GTK)
++    Vector<WebGPUPtr<WGPUTexture>> m_planes; // this import's own copy of the frame
++#endif
+     PredefinedColorSpace m_colorSpace;
+ };
+ 
+--- a/Source/WebCore/platform/unix/SharedMemoryUnix.cpp
++++ b/Source/WebCore/platform/unix/SharedMemoryUnix.cpp
+@@ -149,6 +149,11 @@
+     // FIXME: https://bugs.webkit.org/show_bug.cgi?id=305633
+     ASSERT_UNUSED(copyOnWrite, copyOnWrite == CopyOnWrite::No);
+ 
++    // The size is the sender's word; a page beyond the end of the file would end this process.
++    struct stat file;
++    if (fstat(handle.m_handle.value(), &file) || (S_ISREG(file.st_mode) && static_cast<uint64_t>(file.st_size) < handle.size()))
++        return nullptr;
++
+     void* data = mmap(0, handle.size(), accessModeMMap(protection), MAP_SHARED, handle.m_handle.value(), 0);
+     if (data == MAP_FAILED)
+         return nullptr;

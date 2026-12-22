@@ -15,7 +15,7 @@ LDS-Features: safari_image_decoder
      Modules/webcodecs/WebCodecsVideoDecoderSupport.idl
 --- /dev/null
 +++ b/Source/WebCore/Modules/webcodecs/WebCodecsImageDecoder.cpp
-@@ -0,0 +1,342 @@
+@@ -0,0 +1,365 @@
 +#include "config.h"
 +#include "WebCodecsImageDecoder.h"
 +
@@ -231,10 +231,30 @@ LDS-Features: safari_image_decoder
 +        // obsolete pixels while building the timeline, even on a long seek.
 +        bool ready = true;
 +        if (m_tracks->selectedTrack()->animated()) {
++            auto kept = m_rewindFrames.findIf([&](auto& frame) { return frame.first == index; });
++            if (kept != notFound) {
++                auto frame = makeFrame(Ref { m_rewindFrames[kept].second }, index);
++                if (frame.hasException())
++                    request.promise->reject(frame.releaseException());
++                else
++                    request.promise->resolve<IDLDictionary<Result>>(Result { frame.releaseReturnValue(), true });
++                continue;
++            }
++            m_rewindFrames.clear();
++            bool rewind = index < m_frameEndTimes.size();
++            // Every pass starts at the first frame. Keep the last frames of a
++            // pass back, so that a walk to the start takes few of them.
++            size_t firstKept = index;
++            if (rewind) {
++                constexpr uint64_t maxBytes = 64 * MB;
++                auto frames = std::clamp<uint64_t>(maxBytes / (decoder->size().area<RecordOverflow>().value() * 4 + 1), 1, 32);
++                firstKept = index - std::min<size_t>(index, frames);
++                m_frameEndTimes.clear();
++            }
 +            // Compositing decoders only evict frames before their cursor.
 +            // Start a fresh pass on rewind to release later frames and rebuild
 +            // dependencies one at a time. HEIF and AVIF manage a single slot.
-+            if (index < m_frameEndTimes.size() && decoder->filenameExtension() != "heic"_s && decoder->filenameExtension() != "avif"_s) {
++            if (rewind && decoder->filenameExtension() != "heic"_s && decoder->filenameExtension() != "avif"_s) {
 +                auto replacement = createDecoder();
 +                if (!replacement || replacement->filenameExtension() != decoder->filenameExtension()) {
 +                    request.promise->reject(ExceptionCode::EncodingError);
@@ -248,14 +268,15 @@ LDS-Features: safari_image_decoder
 +                }
 +                m_decoder = WTF::move(replacement);
 +                decoder = *m_decoder;
-+                m_frameEndTimes.clear();
 +            }
 +            while (m_frameEndTimes.size() < index) {
 +                auto i = m_frameEndTimes.size();
 +                auto duration = decoder->frameDurationAtIndex(i);
-+                if (!duration) {
-+                    decoder->createNativeImageAtIndex(i, SubsamplingLevel::Default, DecodingOptions(DecodingMode::Synchronous));
++                if (!duration || i >= firstKept) {
++                    auto image = decoder->createNativeImageAtIndex(i, SubsamplingLevel::Default, DecodingOptions(DecodingMode::Synchronous));
 +                    duration = decoder->frameDurationAtIndex(i);
++                    if (image && i >= firstKept && decoder->frameIsCompleteAtIndex(i))
++                        m_rewindFrames.append({ i, WTF::move(std::get<0>(*image)) });
 +                    decoder->clearFrameBufferCache(i);
 +                    if (!duration) {
 +                        ready = false;
@@ -296,12 +317,13 @@ LDS-Features: safari_image_decoder
 +    if (!context || !m_decoder || !m_tracks->selectedTrack())
 +        return Exception { ExceptionCode::InvalidStateError };
 +    WebCodecsVideoFrame::Init init;
-+    init.timestamp = 0;
++    int64_t start = 0;
 +    if (m_tracks->selectedTrack()->animated()) {
 +        if (index)
-+            init.timestamp = m_frameEndTimes[index - 1];
-+        init.duration = m_decoder->frameDurationAtIndex(index).microsecondsAs<uint64_t>();
++            start = m_frameEndTimes[index - 1];
++        init.duration = index < m_frameEndTimes.size() ? static_cast<uint64_t>(m_frameEndTimes[index] - start) : m_decoder->frameDurationAtIndex(index).microsecondsAs<uint64_t>();
 +    }
++    init.timestamp = start;
 +    if (m_size && *m_size != image->size()) {
 +        auto buffer = ImageBitmap::createImageBuffer(*context, *m_size, image->colorSpace());
 +        if (!buffer)
@@ -351,6 +373,7 @@ LDS-Features: safari_image_decoder
 +    m_decoder = nullptr;
 +    m_input.reset();
 +    m_frameEndTimes.clear();
++    m_rewindFrames.clear();
 +    m_tracks->clear();
 +    m_requests.clear();
 +    m_type = { };
@@ -360,7 +383,7 @@ LDS-Features: safari_image_decoder
 +#endif
 --- /dev/null
 +++ b/Source/WebCore/Modules/webcodecs/WebCodecsImageDecoder.h
-@@ -0,0 +1,85 @@
+@@ -0,0 +1,87 @@
 +#pragma once
 +
 +#if ENABLE(WEB_CODECS)
@@ -436,6 +459,8 @@ LDS-Features: safari_image_decoder
 +    SharedBufferBuilder m_input;
 +    RefPtr<ImageDecoder> m_decoder;
 +    Vector<int64_t> m_frameEndTimes;
++    // Frames before the last one asked for, kept while going backward.
++    Vector<std::pair<size_t, Ref<NativeImage>>> m_rewindFrames;
 +    struct Request {
 +        Options options;
 +        Ref<DeferredPromise> promise;
@@ -671,7 +696,88 @@ LDS-Features: safari_image_decoder
  } // namespace WebCore
 --- a/Source/WebCore/platform/image-decoders/LDSExtraImageDecoders.h
 +++ b/Source/WebCore/platform/image-decoders/LDSExtraImageDecoders.h
-@@ -514,7 +514,10 @@
+@@ -239,7 +239,7 @@
+ inline bool heifSequenceAvailable() { return libHeif().sequenceAvailable; }
+ inline bool tiffAvailable() { return libTiff().available; }
+ 
+-#ifdef LDS_EXTRA_IMAGE_DECODERS_IMPL
++WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
+ 
+ inline bool isBrand(std::span<const uint8_t> brand, std::string_view fourcc)
+ {
+@@ -250,6 +250,37 @@
+         && brand[3] == static_cast<uint8_t>(fourcc[3]);
+ }
+ 
++inline uint32_t heifUInt32(std::span<const uint8_t> data)
++{
++    return (uint32_t(data[0]) << 24) | (uint32_t(data[1]) << 16) | (uint32_t(data[2]) << 8) | data[3];
++}
++
++inline std::span<const uint8_t> takeHeifBox(std::span<const uint8_t>& data, std::string_view type)
++{
++    while (data.size() >= 8) {
++        uint64_t size = heifUInt32(data);
++        size_t header = 8;
++        if (size == 1) {
++            if (data.size() < 16)
++                return { };
++            size = (uint64_t(heifUInt32(data.subspan(8))) << 32) | heifUInt32(data.subspan(12));
++            header = 16;
++        } else if (!size)
++            size = data.size();
++        if (size < header || size > data.size())
++            return { };
++        auto box = data.first(size);
++        data = data.subspan(size);
++        if (isBrand(box.subspan(4), type))
++            return box.subspan(header);
++    }
++    return { };
++}
++
++WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
++
++#ifdef LDS_EXTRA_IMAGE_DECODERS_IMPL
++
+ inline bool isAVIFBrand(std::span<const uint8_t> brand)
+ {
+     return isBrand(brand, "avif") || isBrand(brand, "avis");
+@@ -315,33 +346,6 @@
+ 
+ // libheif exposes a sequential reader but no sample count. Match the
+ // selected track by ID and read its ISO BMFF time-to-sample table.
+-inline uint32_t heifUInt32(std::span<const uint8_t> data)
+-{
+-    return (uint32_t(data[0]) << 24) | (uint32_t(data[1]) << 16) | (uint32_t(data[2]) << 8) | data[3];
+-}
+-
+-inline std::span<const uint8_t> takeHeifBox(std::span<const uint8_t>& data, std::string_view type)
+-{
+-    while (data.size() >= 8) {
+-        uint64_t size = heifUInt32(data);
+-        size_t header = 8;
+-        if (size == 1) {
+-            if (data.size() < 16)
+-                return { };
+-            size = (uint64_t(heifUInt32(data.subspan(8))) << 32) | heifUInt32(data.subspan(12));
+-            header = 16;
+-        } else if (!size)
+-            size = data.size();
+-        if (size < header || size > data.size())
+-            return { };
+-        auto box = data.first(size);
+-        data = data.subspan(size);
+-        if (isBrand(box.subspan(4), type))
+-            return box.subspan(header);
+-    }
+-    return { };
+-}
+-
+ inline std::span<const uint8_t> heifSampleTable(std::span<const uint8_t> data, uint32_t trackID)
+ {
+     auto movie = takeHeifBox(data, "moov");
+@@ -514,7 +518,10 @@
              return;
          }
  
@@ -683,7 +789,7 @@ LDS-Features: safari_image_decoder
              if (HeifTrack* track = api.contextGetTrack(ctx, 0)) {
                  uint16_t tw = 0, th = 0;
                  if (api.trackGetImageResolution(track, &tw, &th).code == HeifErrorOk && tw > 0 && th > 0) {
-@@ -539,8 +542,8 @@
+@@ -539,8 +546,8 @@
              }
          }
  
@@ -696,7 +802,15 @@ LDS-Features: safari_image_decoder
              setFailed();
 --- a/Source/WebCore/platform/image-decoders/avif/AVIFImageReader.cpp
 +++ b/Source/WebCore/platform/image-decoders/avif/AVIFImageReader.cpp
-@@ -37,7 +37,8 @@
+@@ -30,6 +30,7 @@
+ 
+ #include "AVIFImageReader.h"
+ #include "AVIFImageDecoder.h"
++#include "LDSExtraImageDecoders.h"
+ #include <wtf/TZoneMallocInlines.h>
+ 
+ namespace WebCore {
+@@ -37,7 +38,8 @@
  WTF_MAKE_TZONE_ALLOCATED_IMPL(AVIFImageReader);
  
  AVIFImageReader::AVIFImageReader(RefPtr<AVIFImageDecoder>&& decoder)
@@ -706,7 +820,7 @@ LDS-Features: safari_image_decoder
      , m_avifDecoder(avifDecoderCreate())
  {
      // Allow the PixelInformationProperty ('pixi') to be missing in AV1 image
-@@ -55,8 +56,18 @@
+@@ -55,8 +57,18 @@
      if (avifDecoderSetIOMemory(m_avifDecoder.get(), dataSpan.data(), dataSpan.size()) != AVIF_RESULT_OK)
          return allDataReceived ? m_decoder->setFailed() : false;
  
@@ -727,16 +841,49 @@ LDS-Features: safari_image_decoder
          return allDataReceived ? m_decoder->setFailed() : false;
  
      if (!m_dataParsed && allDataReceived)
-@@ -125,6 +136,14 @@
+@@ -125,6 +137,47 @@
      buffer.setDecodingStatus(DecodingStatus::Complete);
  }
  
-+Seconds AVIFImageReader::sampleDuration(size_t index) const
++// avifDecoderNthImageTiming() adds up the samples before the one it is asked
++// for, so read the time-to-sample table of the selected track once instead.
++Vector<Seconds> AVIFImageReader::sampleDurations(const SharedBuffer& data) const
 +{
-+    avifImageTiming timing;
-+    if (avifDecoderNthImageTiming(m_avifDecoder.get(), index, &timing) != AVIF_RESULT_OK)
-+        return 0_s;
-+    return Seconds(timing.duration);
++    size_t count = imageCount();
++    avifImageTiming first;
++    if (avifDecoderNthImageTiming(m_avifDecoder.get(), 0, &first) != AVIF_RESULT_OK)
++        return { };
++    Vector<Seconds> durations;
++    durations.reserveInitialCapacity(count);
++    auto file = data.span();
++    auto movie = LDSExtraImageDecoders::takeHeifBox(file, "moov");
++    while (!movie.empty() && count > 1) {
++        auto track = LDSExtraImageDecoders::takeHeifBox(movie, "trak");
++        if (track.empty())
++            break;
++        auto media = LDSExtraImageDecoders::takeHeifBox(track, "mdia");
++        auto header = LDSExtraImageDecoders::takeHeifBox(media, "mdhd");
++        size_t offset = !header.empty() && header[0] ? 20 : 12;
++        if (header.size() < offset + 4 || LDSExtraImageDecoders::heifUInt32(header.subspan(offset)) != first.timescale)
++            continue;
++        auto info = LDSExtraImageDecoders::takeHeifBox(media, "minf");
++        auto samples = LDSExtraImageDecoders::takeHeifBox(info, "stbl");
++        auto runs = LDSExtraImageDecoders::takeHeifBox(samples, "stts");
++        if (runs.size() < 16 || LDSExtraImageDecoders::heifUInt32(runs.subspan(12)) != first.durationInTimescales)
++            continue;
++        size_t entries = std::min<size_t>(LDSExtraImageDecoders::heifUInt32(runs.subspan(4)), (runs.size() - 8) / 8);
++        for (size_t i = 0; i < entries && durations.size() < count; ++i) {
++            auto run = runs.subspan(8 + i * 8);
++            Seconds duration(LDSExtraImageDecoders::heifUInt32(run.subspan(4)) / static_cast<double>(first.timescale));
++            for (size_t left = LDSExtraImageDecoders::heifUInt32(run); left && durations.size() < count; --left)
++                durations.append(duration);
++        }
++        break;
++    }
++    // The last entry covers the samples the table leaves out.
++    while (durations.size() < count)
++        durations.append(durations.isEmpty() ? Seconds(first.duration) : durations.last());
++    return durations;
 +}
 +
  size_t AVIFImageReader::imageCount() const
@@ -793,14 +940,12 @@ LDS-Features: safari_image_decoder
      for (size_t i = findFirstRequiredFrameToDecode(index); i <= index; ++i) {
          if (m_frameBufferCache[i].isComplete())
              continue;
-@@ -115,6 +126,10 @@
+@@ -115,6 +126,8 @@
          return;
  
      m_frameCount = m_reader->imageCount();
-+    if (isForWebCodecs()) {
-+        for (size_t i = 0; i < m_frameCount; ++i)
-+            m_sampleDurations.append(m_reader->sampleDuration(i));
-+    }
++    if (isForWebCodecs())
++        m_sampleDurations = m_reader->sampleDurations(*m_data);
  
      m_repetitionCount = m_frameCount > 1 ? RepetitionCountInfinite : RepetitionCountNone;
  }
@@ -820,7 +965,7 @@ LDS-Features: safari_image_decoder
      bool parseHeader(const SharedBuffer&, bool allDataReceived);
      void decodeFrame(size_t index, ScalableImageDecoderFrame&, const SharedBuffer&);
      size_t imageCount() const;
-+    Seconds sampleDuration(size_t) const;
++    Vector<Seconds> sampleDurations(const SharedBuffer&) const;
  
  private:
 -    RefPtr<WebCore::AVIFImageDecoder> m_decoder;

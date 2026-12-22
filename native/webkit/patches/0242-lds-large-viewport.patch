@@ -1,0 +1,38 @@
+Subject: [PATCH] LDS: large viewport units follow the browser's bars
+
+LDS-Features: large_viewport
+
+--- a/Source/WebCore/page/LocalFrameView.cpp
++++ b/Source/WebCore/page/LocalFrameView.cpp
+@@ -1293,8 +1293,10 @@
+     }
+     auto firstLayout = !layoutContext().didFirstLayout();
+     if (firstLayout) {
+-        m_lastViewportSize = sizeForResizeEvent();
+-        m_lastUsedZoomFactor = layoutRoot->style().usedZoom();
++        if (!m_loadedWhileHidden) {
++            m_lastViewportSize = sizeForResizeEvent();
++            m_lastUsedZoomFactor = layoutRoot->style().usedZoom();
++        }
+         m_firstLayoutCallbackPending = true;
+     }
+     adjustScrollbarsForLayout(firstLayout);
+@@ -7083,7 +7085,17 @@
+ 
+ FloatSize LocalFrameView::sizeForCSSLargeViewportUnits() const
+ {
+-    return calculateSizeForCSSViewportUnitsOverride(m_largeViewportSizeOverride);
++    auto size = calculateSizeForCSSViewportUnitsOverride(m_largeViewportSizeOverride);
++    // LDS_LARGE_VIEWPORT=<width>x<height>: at a layout width of <width>, a phone browser's bars take <height> of the page's
++    // large viewport when they are shown, as here (lvh is larger than svh and dvh by that much).
++    static const auto bars = []() -> std::pair<float, float> {
++        std::pair<float, float> result;
++        const char* value = getenv("LDS_LARGE_VIEWPORT");
++        return value && sscanf(value, "%fx%f", &result.first, &result.second) == 2 && result.first > 0 ? result : std::pair<float, float> { };
++    }();
++    if (bars.second > 0 && m_frame->isMainFrame())
++        size.expand(0, bars.second * size.width() / bars.first);
++    return size;
+ }
+ 
+ FloatSize LocalFrameView::calculateSizeForCSSViewportUnitsOverride(std::optional<OverrideViewportSize> override) const

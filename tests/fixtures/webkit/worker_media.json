@@ -1,0 +1,827 @@
+{
+ "prelude": "const M = self.__media ??= (() => {\n    function lib() {\n        const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));\n        const on = (target, name, ms = 10000) => new Promise((resolve, reject) => {\n            const timer = setTimeout(() => reject(new Error('no ' + name + ' event')), ms);\n            target.addEventListener(name, event => { clearTimeout(timer); resolve(event); }, { once: true });\n        });\n        const until = async (test, ms = 8000) => {\n            for (const end = Date.now() + ms; Date.now() < end; await sleep(25)) {\n                if (await test())\n                    return true;\n            }\n            return false;\n        };\n        const ranges = list => Array.from({ length: list.length }, (_, i) => [+list.start(i).toFixed(2), +list.end(i).toFixed(2)]);\n        const fail = test => { try { test(); return 'nothing thrown'; } catch (e) { return [e.name, e.message]; } };\n        const record = (log, target, names) => { for (const name of names) target.addEventListener(name, () => log.push(name)); return log; };\n        const append = async (buffer, data) => { const done = on(buffer, 'updateend'); buffer.appendBuffer(data); await done; };\n        const remove = async (buffer, start, end) => { const done = on(buffer, 'updateend'); buffer.remove(start, end); await done; };\n        // A fragmented MP4 as [the initialization segment, the media segments...].\n        const split = bytes => {\n            const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length), starts = [];\n            for (let at = 0; at < bytes.length; at += view.getUint32(at)) {\n                const type = String.fromCharCode(...bytes.subarray(at + 4, at + 8));\n                if (type === 'moof' || type === 'mfra')\n                    starts.push(at);\n            }\n            return [0, ...starts.slice(0, -1)].map((start, i) => bytes.slice(start, starts[i]));\n        };\n        const types = { v1: 'video/mp4; codecs=\"avc1.42C00A\"', v2: 'video/mp4; codecs=\"avc1.4D400B\"', a1: 'audio/mp4; codecs=\"mp4a.40.2\"' };\n        return { sleep, on, until, ranges, fail, record, append, remove, split, types };\n    }\n    const tools = lib();\n    // v1: 64x48, 4 s, a key frame and a segment each second, red, lime, blue, white. v2: 96x64, 2 s, yellow. v3: 64x48, 4 s, 25 frames a second, red. a1: 4 s of sound.\n    const media = Object.fromEntries(Object.entries({\"v3\":\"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\",\"v1\":\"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\",\"v2\":\"AAAAHGZ0eXBpc281AAACAGlzbzVpc282bXA0MQAAAudtb292AAAAbG12aGQAAAAAAAAAAAAAAAAAAAPoAAAAAAABAAABAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAAB6nRyYWsAAABcdGtoZAAAAAMAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAYAAAAEAAAAAAAYZtZGlhAAAAIG1kaGQAAAAAAAAAAAAAAAAAACgAAAAAAFXEAAAAAAAtaGRscgAAAAAAAAAAdmlkZQAAAAAAAAAAAAAAAFZpZGVvSGFuZGxlcgAAAAExbWluZgAAABR2bWhkAAAAAQAAAAAAAAAAAAAAJGRpbmYAAAAcZHJlZgAAAAAAAAABAAAADHVybCAAAAABAAAA8XN0YmwAAAClc3RzZAAAAAAAAAABAAAAlWF2YzEAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAYABAAEgAAABIAAAAAAAAAAEVTGF2YzYxLjE5LjEwMSBsaWJ4MjY0AAAAAAAAAAAAAAAY//8AAAAvYXZjQwFNQAv/4QAXZ01AC9kGJsBEAAADAAQAAAMAUDxQqSABAAVo68PLIAAAABBwYXNwAAAAAQAAAAEAAAAQc3R0cwAAAAAAAAAAAAAAEHN0c2MAAAAAAAAAAAAAABRzdHN6AAAAAAAAAAAAAAAAAAAAEHN0Y28AAAAAAAAAAAAAAChtdmV4AAAAIHRyZXgAAAAAAAAAAQAAAAEAAAAAAAAAAAAAAAAAAABhdWR0YQAAAFltZXRhAAAAAAAAACFoZGxyAAAAAAAAAABtZGlyYXBwbAAAAAAAAAAAAAAAACxpbHN0AAAAJKl0b28AAAAcZGF0YQAAAAEAAAAATGF2ZjYxLjcuMTAzAAAAkG1vb2YAAAAQbWZoZAAAAAAAAAABAAAAeHRyYWYAAAAcdGZoZAACADgAAAABAAAEAAAAAC4BAQAAAAAAFHRmZHQBAAAAAAAAAAAAAAAAAABAdHJ1bgAAAgUAAAAKAAAAmAIAAAAAAAAuAAAADgAAABIAAAATAAAAEwAAABMAAAATAAAAEwAAABMAAAATAAAA221kYXQAAAAqZYiED//+5nX4FNhuWJLED1Cn1TFXKecBd1zdtxJM8PI/GjwQaOWXC1WrAAAACkGaOxD//qmWWkAAAAAOQZpPCGTKYQ///qmWWkEAAAAPQZpyeEPJlMCH//6pllpAAAAAD0GaknhDyZTAh//+qZZaQQAAAA9BmrJ4Q8mUwIf//qmWWkEAAAAPQZrSeEPJlMCH//6pllpBAAAAD0Ga8nhDyZTAh//+qZZaQQAAAA9BmxJ4Q8mUwIf//qmWWkAAAAAPQZsyeEPJlMCH//6pllpAAAAAkG1vb2YAAAAQbWZoZAAAAAAAAAACAAAAeHRyYWYAAAAcdGZoZAACADgAAAABAAAEAAAAADABAQAAAAAAFHRmZHQBAAAAAAAAAAAAKAAAAABAdHJ1bgAAAgUAAAAKAAAAmAIAAAAAAAAwAAAADgAAABIAAAATAAAAEwAAABMAAAATAAAAEwAAABMAAAATAAAA3W1kYXQAAAAsZYiCAS/+6Mn8yy1g5zUaiuhZ/2mnHMI9HTDq9PBYc3/Xg7N4DYZmPl7dMkEAAAAKQZo7EP/+qZZaQAAAAA5Bmk8IZMphD//+qZZaQAAAAA9BmnJ4Q8mUwIf//qmWWkEAAAAPQZqSeEPJlMCH//6pllpBAAAAD0GasnhDyZTAh//+qZZaQQAAAA9BmtJ4Q8mUwIf//qmWWkAAAAAPQZryeEPJlMCH//6pllpAAAAAD0GbEnhDyZTAh3/+qZZaQQAAAA9BmzJ4Q8mUwIb//qeEqYAAAABWbWZyYQAAAD50ZnJhAQAAAAAAAAEAAAAAAAAAAgAAAAAAAAAAAAAAAAAAAwMBAQEAAAAAAAAoAAAAAAAAAARuAQEBAAAAEG1mcm8AAAAAAAAAVg==\",\"a1\":\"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\"}).map(([name, text]) => [name, tools.split(Uint8Array.from(atob(text), c => c.charCodeAt(0)))]));\n    const workerSource = `\n        const T = Object.assign((${lib})(), { Source: self.MediaSource ?? self.ManagedMediaSource });\n        onmessage = async ({ data: { id, code, argument, media } }) => {\n            if (media)\n                T.media = media;\n            try {\n                postMessage({ id, value: await (0, eval)('(' + code + ')')(T, argument) });\n            } catch (e) {\n                postMessage({ id, error: String(e) });\n            }\n        };`;\n    class Peer {\n        calls = new Map();\n        constructor() {\n            this.worker = new Worker(URL.createObjectURL(new Blob([workerSource], { type: 'text/javascript' })));\n            this.handle = new Promise(resolve => this.gotHandle = resolve);\n            this.worker.onmessage = ({ data }) => {\n                if (data.handle)\n                    return this.gotHandle(data.handle);\n                const { resolve, reject } = this.calls.get(data.id) ?? {};\n                this.calls.delete(data.id);\n                data.error ? reject?.(new Error(data.error)) : resolve?.(data.value);\n            };\n            this.worker.onerror = event => { for (const { reject } of this.calls.values()) reject(new Error('worker: ' + event.message)); };\n            this.run(() => { }, null, media);\n        }\n        // Runs the function in the worker, with the tools and one argument.\n        run(code, argument = null, media) {\n            const id = Peer.next = (Peer.next ?? 0) + 1;\n            return new Promise((resolve, reject) => {\n                this.calls.set(id, { resolve, reject });\n                this.worker.postMessage({ id, code: String(code), argument, media });\n            });\n        }\n    }\n    // The same calls on a source in the window, to compare with.\n    class Inline {\n        T = { ...tools, media, Source: self.MediaSource ?? self.ManagedMediaSource };\n        worker = { terminate() { } };\n        async run(code, argument = null) { return code(this.T, argument); }\n    }\n    const video = () => {\n        const element = document.createElement('video');\n        element.muted = element.playsInline = element.disableRemotePlayback = true;\n        document.body.append(element);\n        return element;\n    };\n    // A source, open in a worker, and the element which plays it.\n    const open = async ({ inline = self.__mediaInline, element = video(), source } = {}) => {\n        const peer = inline ? new Inline : new Peer;\n        if (inline)\n            await peer.run((T, name) => { T.ms = new (name ? self[name] : T.Source); T.opened = T.on(T.ms, 'sourceopen'); }, source);\n        else {\n            await peer.run((T, name) => {\n                T.ms = new (name ? self[name] : T.Source);\n                T.opened = T.on(T.ms, 'sourceopen');\n                postMessage({ handle: T.ms.handle }, [T.ms.handle]);\n            }, source);\n        }\n        const events = tools.record([], element, ['ended', 'error', 'abort', 'emptied', 'durationchange', 'seeked', 'waiting']);\n        if (inline)\n            element.src = URL.createObjectURL(peer.T.ms);\n        else\n            element.srcObject = await peer.handle;\n        await peer.run(async T => { await T.opened; });\n        return { peer, video: element, events, run: (...a) => peer.run(...a), close() { peer.worker.terminate(); element.remove(); } };\n    };\n    // The same with one SourceBuffer, T.sb, and the given media segments of v1.\n    const play = async (segments = [1, 2, 3, 4], options = {}) => {\n        const player = await open(options);\n        await player.run(async (T, segments) => {\n            T.sb = T.ms.addSourceBuffer(T.types.v1);\n            await T.append(T.sb, T.media.v1[0]);\n            for (const i of segments)\n                await T.append(T.sb, T.media.v1[i]);\n        }, segments);\n        await tools.until(() => player.video.readyState >= (segments.length ? 2 : 1));\n        return player;\n    };\n    const colours = { red: [255, 0, 0], lime: [0, 255, 0], blue: [0, 0, 255], white: [255, 255, 255], yellow: [255, 255, 0], black: [0, 0, 0] };\n    const colour = element => {\n        const canvas = new OffscreenCanvas(8, 8), context = canvas.getContext('2d');\n        context.drawImage(element, 0, 0, 8, 8);\n        const pixel = context.getImageData(4, 4, 1, 1).data;\n        const distance = name => colours[name].reduce((sum, value, i) => sum + Math.abs(value - pixel[i]), 0);\n        return pixel[3] ? Object.keys(colours).reduce((a, b) => distance(b) < distance(a) ? b : a) : 'nothing';\n    };\n    const shows = (element, name) => tools.until(() => colour(element) === name);\n    const seek = async (element, time) => { const done = tools.on(element, 'seeked'); element.currentTime = time; await done; };\n    // What a function of (T, player) says for a source in the window and for one in a worker.\n    const same = async (code, before = () => { }) => {\n        const answers = [];\n        for (const inline of [true, false]) {\n            const player = await open({ inline });\n            await before(player);\n            answers.push({ source: await player.run(code), error: player.video.error?.code ?? 0, duration: String(player.video.duration), size: [player.video.videoWidth, player.video.videoHeight] });\n            player.close();\n        }\n        return JSON.stringify(answers[0]) === JSON.stringify(answers[1]) || { window: answers[0], worker: answers[1] };\n    };\n    return { ...tools, media, Peer, video, open, play, colour, shows, seek, same };\n})();",
+ "cases": [
+  {
+   "name": "names in the window [Mac]",
+   "script": "const accessor = Object.getOwnPropertyDescriptor(MediaSource, 'canConstructInDedicatedWorker');\n    return [typeof MediaSourceHandle, MediaSource.canConstructInDedicatedWorker, 'handle' in MediaSource.prototype, accessor.set === undefined && accessor.enumerable && accessor.configurable,\n        M.fail(() => new MediaSourceHandle), String(MediaSourceHandle.prototype)];",
+   "answer": [
+    "function",
+    true,
+    false,
+    true,
+    [
+     "TypeError",
+     "Illegal constructor"
+    ],
+    "[object MediaSourceHandle]"
+   ]
+  },
+  {
+   "name": "names in a dedicated worker [Mac]",
+   "script": "const peer = new M.Peer;\n    const answer = await peer.run(() => ({\n        ...Object.fromEntries(['MediaSource', 'ManagedMediaSource', 'SourceBuffer', 'ManagedSourceBuffer', 'BufferedChangeEvent', 'MediaSourceHandle', 'SourceBufferList', 'TimeRanges'].map(name => [name, typeof self[name]])),\n        handle: 'handle' in MediaSource.prototype, canConstruct: MediaSource.canConstructInDedicatedWorker,\n        tracks: ['audioTracks', 'videoTracks', 'textTracks'].map(name => name in SourceBuffer.prototype),\n    }));\n    peer.worker.terminate();\n    return answer;",
+   "answer": {
+    "MediaSource": "function",
+    "ManagedMediaSource": "function",
+    "SourceBuffer": "function",
+    "ManagedSourceBuffer": "function",
+    "BufferedChangeEvent": "function",
+    "MediaSourceHandle": "function",
+    "SourceBufferList": "undefined",
+    "TimeRanges": "undefined",
+    "handle": true,
+    "canConstruct": true,
+    "tracks": [
+     false,
+     false,
+     false
+    ]
+   }
+  },
+  {
+   "name": "names in the window and in a dedicated worker [iPhone]",
+   "script": "const names = ['MediaSource', 'ManagedMediaSource', 'SourceBuffer', 'ManagedSourceBuffer', 'BufferedChangeEvent', 'MediaSourceHandle'];\n    const peer = new M.Peer;\n    const inWorker = await peer.run((T, names) => names.map(name => typeof self[name]), names);\n    const canConstruct = await peer.run(() => ManagedMediaSource.canConstructInDedicatedWorker);\n    peer.worker.terminate();\n    return [names.map(name => typeof self[name]), inWorker, canConstruct, ManagedMediaSource.canConstructInDedicatedWorker];",
+   "answer": [
+    [
+     "undefined",
+     "function",
+     "undefined",
+     "function",
+     "function",
+     "function"
+    ],
+    [
+     "undefined",
+     "function",
+     "undefined",
+     "function",
+     "function",
+     "function"
+    ],
+    true,
+    true
+   ]
+  },
+  {
+   "name": "no names in a session without a Safari profile [stock]",
+   "script": "const worker = new Worker(URL.createObjectURL(new Blob([`postMessage(${JSON.stringify(['MediaSource', 'ManagedMediaSource', 'SourceBuffer', 'ManagedSourceBuffer', 'BufferedChangeEvent', 'MediaSourceHandle'])}.map(name => typeof self[name]))`])));\n    const { data } = await M.on(worker, 'message');\n    worker.terminate();\n    return [typeof MediaSourceHandle, 'canConstructInDedicatedWorker' in MediaSource, data];",
+   "answer": [
+    "undefined",
+    false,
+    [
+     "undefined",
+     "undefined",
+     "undefined",
+     "undefined",
+     "undefined",
+     "undefined"
+    ]
+   ]
+  },
+  {
+   "name": "no names in a shared worker",
+   "script": "const worker = new SharedWorker(URL.createObjectURL(new Blob([`onconnect = e => e.ports[0].postMessage(${JSON.stringify(['MediaSource', 'ManagedMediaSource', 'SourceBuffer', 'ManagedSourceBuffer', 'BufferedChangeEvent', 'MediaSourceHandle'])}.map(name => typeof self[name]))`])));\n    const answer = M.on(worker.port, 'message');\n    worker.port.start();\n    return (await answer).data;",
+   "answer": [
+    "undefined",
+    "undefined",
+    "undefined",
+    "undefined",
+    "undefined",
+    "undefined"
+   ]
+  },
+  {
+   "name": "isTypeSupported answers as in the window",
+   "script": "const types = ['', 'foo/bar', 'video/mp4', 'video/mp4; codecs=\"avc1.42E01E\"', 'video/mp4; codecs=\"avc1.42E01E, mp4a.40.2\"', 'video/mp4; codecs=\"hvc1.1.6.L93.B0\"', 'video/mp4; codecs=\"av01.0.04M.08\"', 'video/mp4; codecs=\"bogus\"',\n        'video/webm', 'video/webm; codecs=\"vp8\"', 'video/webm; codecs=\"vp9\"', 'audio/webm; codecs=\"opus\"', 'audio/mp4; codecs=\"mp4a.40.2\"', 'audio/mp4; codecs=\"ec-3\"', 'audio/mpeg', 'audio/aac', 'audio/ogg', 'video/mp2t'];\n    const peer = new M.Peer, Source = self.MediaSource ?? ManagedMediaSource;\n    // In the worker first, so that its answers aren't the window's from the cache; twice, for its own ones.\n    const inWorker = await peer.run((T, types) => [1, 2].map(() => types.map(type => T.Source.isTypeSupported(type))), types);\n    peer.worker.terminate();\n    const inWindow = types.map(type => Source.isTypeSupported(type));\n    return JSON.stringify(inWorker) === JSON.stringify([inWindow, inWindow]) || [types, inWindow, inWorker];",
+   "answer": true
+  },
+  {
+   "name": "a new source in a worker",
+   "script": "const peer = new M.Peer;\n    const answer = await peer.run(T => {\n        const ms = new T.Source;\n        return [ms.readyState, String(ms.duration), ms.sourceBuffers.length, ms.activeSourceBuffers.length, ms.handle === ms.handle, ms.handle instanceof MediaSourceHandle, String(ms.handle), T.fail(() => new MediaSourceHandle)];\n    });\n    peer.worker.terminate();\n    return answer;",
+   "answer": [
+    "closed",
+    "NaN",
+    0,
+    0,
+    true,
+    true,
+    "[object MediaSourceHandle]",
+    [
+     "TypeError",
+     "Illegal constructor"
+    ]
+   ]
+  },
+  {
+   "name": "errors of a closed source",
+   "script": "const peer = new M.Peer;\n    const answer = await peer.run(T => {\n        const ms = new T.Source;\n        return [T.fail(() => ms.addSourceBuffer('')), T.fail(() => ms.addSourceBuffer('foo/bar')), T.fail(() => ms.addSourceBuffer(T.types.v1)), T.fail(() => ms.endOfStream()), T.fail(() => ms.duration = 1),\n            T.fail(() => ms.duration = -1), T.fail(() => ms.duration = NaN), T.fail(() => ms.setLiveSeekableRange(0, 1)), T.fail(() => ms.clearLiveSeekableRange())];\n    });\n    peer.worker.terminate();\n    return answer;",
+   "answer": [
+    [
+     "TypeError",
+     "Type error"
+    ],
+    [
+     "NotSupportedError",
+     "The operation is not supported."
+    ],
+    [
+     "InvalidStateError",
+     "The object is in an invalid state."
+    ],
+    [
+     "InvalidStateError",
+     "The object is in an invalid state."
+    ],
+    [
+     "InvalidStateError",
+     "The object is in an invalid state."
+    ],
+    [
+     "TypeError",
+     "Type error"
+    ],
+    [
+     "TypeError",
+     "Type error"
+    ],
+    [
+     "InvalidStateError",
+     "The object is in an invalid state."
+    ],
+    [
+     "InvalidStateError",
+     "The object is in an invalid state."
+    ]
+   ]
+  },
+  {
+   "name": "transfers of a handle in the worker",
+   "script": "const peer = new M.Peer;\n    const answer = await peer.run(T => {\n        const { handle } = T.ms = new T.Source, { port1 } = new MessageChannel;\n        return [T.fail(() => port1.postMessage(handle)), T.fail(() => port1.postMessage(handle, [handle, handle])), T.fail(() => port1.postMessage(handle, [handle])), T.fail(() => port1.postMessage(handle, [handle])), T.ms.handle === handle];\n    });\n    peer.worker.terminate();\n    return answer;",
+   "answer": [
+    [
+     "DataCloneError",
+     "The object can not be cloned."
+    ],
+    [
+     "DataCloneError",
+     "Duplicate transferable for structured clone"
+    ],
+    "nothing thrown",
+    [
+     "DataCloneError",
+     "The object can not be cloned."
+    ],
+    true
+   ]
+  },
+  {
+   "name": "a handle in the window",
+   "script": "const { peer, video, close } = await M.open();\n    const handle = await peer.handle;\n    const answer = [handle instanceof MediaSourceHandle, video.srcObject === handle, M.fail(() => structuredClone(handle)), M.fail(() => new MessageChannel().port1.postMessage(handle, [handle]))];\n    close();\n    return answer;",
+   "answer": [
+    true,
+    true,
+    [
+     "DataCloneError",
+     "The object can not be cloned."
+    ],
+    [
+     "DataCloneError",
+     "The object can not be cloned."
+    ]
+   ]
+  },
+  {
+   "name": "a handle passed on in the window plays, its old object does not",
+   "script": "const peer = new M.Peer;\n    await peer.run(T => { T.ms = new T.Source; postMessage({ handle: T.ms.handle }, [T.ms.handle]); });\n    const handle = await peer.handle, { port1, port2 } = new MessageChannel;\n    const arrived = M.on(port2, 'message');\n    port2.start();\n    port1.postMessage(handle, [handle]);\n    const second = (await arrived).data, a = M.video(), b = M.video();\n    const failed = M.on(a, 'error');\n    a.srcObject = handle;\n    await failed;\n    b.srcObject = second;\n    const state = await peer.run(async T => { await T.until(() => T.ms.readyState === 'open'); return T.ms.readyState; });\n    peer.worker.terminate();\n    a.remove(), b.remove();\n    return [a.error.code, state];",
+   "answer": [
+    4,
+    "open"
+   ]
+  },
+  {
+   "name": "a used handle fails in a second element and the first one goes on",
+   "script": "const player = await M.play(), second = M.video();\n    const failed = M.on(second, 'error');\n    second.srcObject = await player.peer.handle;\n    await failed;\n    const answer = [second.error.code, await player.run(T => T.ms.readyState), player.video.error, await M.shows(player.video, 'red')];\n    second.remove();\n    player.close();\n    return answer;",
+   "answer": [
+    4,
+    "open",
+    null,
+    true
+   ]
+  },
+  {
+   "name": "events, buffered ranges and state of appends in the worker",
+   "script": "const player = await M.open();\n    const answer = await player.run(async T => {\n        const sb = T.ms.addSourceBuffer(T.types.v1), log = T.record([], sb, ['updatestart', 'update', 'updateend', 'error', 'abort']), [init, first, second, third] = T.media.v1;\n        T.ms.duration = 4;\n        await T.append(sb, init);\n        const empty = T.ranges(sb.buffered);\n        await T.append(sb, first);\n        const events = [...log], one = T.ranges(sb.buffered);\n        await T.append(sb, second);\n        const two = T.ranges(sb.buffered);\n        await T.remove(sb, 1, 2);\n        await T.append(sb, third);\n        return [events, empty, one, two, sb.buffered.length, [T.ms.sourceBuffers.length, T.ms.activeSourceBuffers.length], T.ms.duration, T.ms.readyState];\n    });\n    player.close();\n    return answer;",
+   "answer": [
+    [
+     "updatestart",
+     "update",
+     "updateend",
+     "updatestart",
+     "update",
+     "updateend"
+    ],
+    [],
+    [
+     [
+      0,
+      1
+     ]
+    ],
+    [
+     [
+      0,
+      2
+     ]
+    ],
+    2,
+    [
+     1,
+     1
+    ],
+    4,
+    "open"
+   ]
+  },
+  {
+   "name": "events of the source buffer lists in the worker",
+   "script": "const player = await M.open();\n    const answer = await player.run(async T => {\n        const log = [], sb = T.sb = T.ms.addSourceBuffer(T.types.v1);\n        for (const name of ['addsourcebuffer', 'removesourcebuffer']) {\n            T.ms.sourceBuffers.addEventListener(name, () => log.push(name));\n            T.ms.activeSourceBuffers.addEventListener(name, () => log.push('active ' + name));\n        }\n        const same = T.ms.sourceBuffers[0] === sb;\n        await T.append(sb, T.media.v1[0]);\n        await T.sleep(50);\n        T.ms.removeSourceBuffer(sb);\n        await T.until(() => log.length > 3, 2000);\n        return [log.sort((a, b) => (a.includes('remove') - b.includes('remove')) || a.length - b.length), same];\n    });\n    player.close();\n    return answer;",
+   "answer": [
+    [
+     "addsourcebuffer",
+     "active addsourcebuffer",
+     "removesourcebuffer",
+     "active removesourcebuffer"
+    ],
+    true
+   ]
+  },
+  {
+   "name": "errors while updating",
+   "script": "const player = await M.open();\n    const answer = await player.run(async T => {\n        const sb = T.ms.addSourceBuffer(T.types.v1), [init, first] = T.media.v1;\n        await T.append(sb, init);\n        const done = T.on(sb, 'updateend');\n        sb.appendBuffer(first);\n        const { updating } = sb;\n        const errors = [() => sb.appendBuffer(first), () => sb.remove(0, 1), () => sb.changeType(T.types.v2), () => sb.timestampOffset = 1, () => sb.appendWindowStart = 1, () => sb.appendWindowEnd = 9, () => sb.mode = 'sequence',\n            () => T.ms.duration = 9, () => T.ms.endOfStream()].map(T.fail);\n        await done;\n        return [...errors, updating, sb.updating];\n    });\n    player.close();\n    return answer;",
+   "answer": [
+    [
+     "InvalidStateError",
+     "The object is in an invalid state."
+    ],
+    [
+     "InvalidStateError",
+     "The object is in an invalid state."
+    ],
+    [
+     "InvalidStateError",
+     "The object is in an invalid state."
+    ],
+    [
+     "InvalidStateError",
+     "The object is in an invalid state."
+    ],
+    [
+     "InvalidStateError",
+     "The object is in an invalid state."
+    ],
+    [
+     "InvalidStateError",
+     "The object is in an invalid state."
+    ],
+    [
+     "InvalidStateError",
+     "The object is in an invalid state."
+    ],
+    [
+     "InvalidStateError",
+     "The object is in an invalid state."
+    ],
+    [
+     "InvalidStateError",
+     "The object is in an invalid state."
+    ],
+    true,
+    false
+   ]
+  },
+  {
+   "name": "errors of arguments",
+   "script": "const player = await M.play();\n    const answer = await player.run(T => {\n        const { ms, sb } = T;\n        return [() => sb.remove(-1, 1), () => sb.remove(2, 1), () => sb.remove(0, NaN), () => ms.duration = NaN, () => sb.changeType(''), () => sb.changeType('foo/bar'), () => sb.appendWindowStart = -1, () => sb.appendWindowEnd = 0,\n            () => ms.endOfStream('bogus'), () => ms.duration = 1].map(T.fail);\n    });\n    player.close();\n    return answer;",
+   "answer": [
+    [
+     "TypeError",
+     "Type error"
+    ],
+    [
+     "TypeError",
+     "Type error"
+    ],
+    [
+     "TypeError",
+     "Type error"
+    ],
+    [
+     "TypeError",
+     "Type error"
+    ],
+    [
+     "TypeError",
+     "Type error"
+    ],
+    [
+     "NotSupportedError",
+     "The operation is not supported."
+    ],
+    [
+     "TypeError",
+     "Type error"
+    ],
+    [
+     "TypeError",
+     "Type error"
+    ],
+    [
+     "TypeError",
+     "Argument 1 ('error') to MediaSource.endOfStream must be one of: \"network\", \"decode\""
+    ],
+    [
+     "InvalidStateError",
+     "The object is in an invalid state."
+    ]
+   ]
+  },
+  {
+   "name": "a removed source buffer",
+   "script": "const player = await M.play();\n    const before = player.video.videoTracks.length;\n    const answer = await player.run(async T => {\n        const { ms, sb } = T;\n        ms.removeSourceBuffer(sb);\n        return [() => sb.buffered, () => sb.appendBuffer(T.media.v1[1]), () => sb.remove(0, 1), () => sb.abort()].map(T.fail).concat([ms.sourceBuffers.length], [T.fail(() => ms.removeSourceBuffer(sb))]);\n    });\n    await M.until(() => !player.video.videoTracks.length);\n    answer.push(before === 1 ? player.video.videoTracks.length : 'no track before');\n    player.close();\n    return answer;",
+   "answer": [
+    [
+     "InvalidStateError",
+     "The object is in an invalid state."
+    ],
+    [
+     "InvalidStateError",
+     "The object is in an invalid state."
+    ],
+    [
+     "InvalidStateError",
+     "The object is in an invalid state."
+    ],
+    [
+     "InvalidStateError",
+     "The object is in an invalid state."
+    ],
+    0,
+    [
+     "NotFoundError",
+     "The object can not be found here."
+    ],
+    0
+   ]
+  },
+  {
+   "name": "the element sees what the worker appends",
+   "script": "const player = await M.open(), { video } = player;\n    await player.run(async T => {\n        T.sb = T.ms.addSourceBuffer(T.types.v1);\n        T.ms.duration = 4;\n        for (const data of T.media.v1)\n            await T.append(T.sb, data);\n    });\n    await M.until(() => video.readyState > 2 && M.ranges(video.buffered)[0]?.[1] === 4);\n    const track = video.videoTracks[0];\n    const answer = [M.ranges(video.buffered), video.videoWidth, video.videoHeight, video.duration, video.readyState > 2, video.videoTracks.length, track?.selected, track?.kind || 'main', video.error];\n    player.close();\n    return answer;",
+   "answer": [
+    [
+     [
+      0,
+      4
+     ]
+    ],
+    64,
+    48,
+    4,
+    true,
+    1,
+    true,
+    "main",
+    null
+   ]
+  },
+  {
+   "name": "plays to the end",
+   "script": "const player = await M.play(), { video } = player;\n    const first = await M.until(() => M.colour(video) === 'red') && 'red';\n    await player.run(T => { T.log = T.record([], T.ms, ['sourceended', 'sourceopen', 'sourceclose']); T.ms.endOfStream(); });\n    const ended = M.on(video, 'ended', 15000), started = performance.now();\n    await video.play();\n    await ended;\n    const time = performance.now() - started;\n    const [state, log] = await player.run(T => [T.ms.readyState, T.log]);\n    await M.sleep(300);\n    const answer = [video.ended, time > 3000 && time < 9000, +video.currentTime.toFixed(1), state, log, await M.shows(video, 'white'), first];\n    player.close();\n    return answer;",
+   "answer": [
+    true,
+    true,
+    4,
+    "ended",
+    [
+     "sourceended"
+    ],
+    true,
+    "red"
+   ]
+  },
+  {
+   "name": "the position stays at the end, in the window and in a worker",
+   "script": "const answer = [];\n    for (const inline of [true, false]) {\n        const player = await M.play([4], { inline }), { video } = player;\n        await player.run(T => { T.ms.duration = 4; T.ms.endOfStream(); });\n        await M.seek(video, 3.2);\n        const ended = M.on(video, 'ended', 15000);\n        await video.play();\n        await ended;\n        video.pause();\n        await M.sleep(300);\n        answer.push([video.currentTime, video.ended, video.paused, video.readyState]);\n        player.close();\n    }\n    return answer;",
+   "answer": [
+    [
+     4,
+     true,
+     true,
+     2
+    ],
+    [
+     4,
+     true,
+     true,
+     2
+    ]
+   ]
+  },
+  {
+   "name": "plays while the worker is busy",
+   "script": "const player = await M.play(), { video } = player;\n    await video.play();\n    const busy = player.run(() => { for (const end = Date.now() + 1500; Date.now() < end;); return true; });\n    await M.sleep(200);\n    const from = video.currentTime;\n    await M.sleep(1000);\n    const answer = [video.currentTime - from > 0.5, await busy];\n    player.close();\n    return answer;",
+   "answer": [
+    true,
+    true
+   ]
+  },
+  {
+   "name": "seeks within the buffered ranges",
+   "script": "const player = await M.play(), { video } = player, answer = [];\n    for (const [time, name] of [[2.5, 'blue'], [1.5, 'lime'], [3.5, 'white'], [0.5, 'red']]) {\n        await M.seek(video, time);\n        answer.push(await M.shows(video, name));\n    }\n    answer.push(video.currentTime);\n    player.close();\n    return answer;",
+   "answer": [
+    true,
+    true,
+    true,
+    true,
+    0.5
+   ]
+  },
+  {
+   "name": "a seek waits for the media the worker appends",
+   "script": "const player = await M.play([1]), { video } = player;\n    await player.run(T => { T.ms.duration = 4; });\n    const seeked = M.on(video, 'seeked');\n    let early = false;\n    video.addEventListener('seeked', () => early = true, { once: true });\n    video.currentTime = 2.5;\n    await M.sleep(700);\n    const waiting = [video.seeking, early];\n    const buffered = await player.run(async T => { for (const i of [3, 4]) await T.append(T.sb, T.media.v1[i]); return T.ranges(T.sb.buffered); });\n    await seeked;\n    const answer = [...waiting, buffered, await M.shows(video, 'blue')];\n    player.close();\n    return answer;",
+   "answer": [
+    true,
+    false,
+    [
+     [
+      0,
+      1
+     ],
+     [
+      2,
+      4
+     ]
+    ],
+    true
+   ]
+  },
+  {
+   "name": "the worker feeds the element as it plays",
+   "script": "const player = await M.play([1]), { video } = player;\n    await player.run(T => { T.ms.duration = 4; });\n    const ended = M.on(video, 'ended', 20000);\n    await video.play();\n    for (const i of [2, 3, 4]) {\n        await M.until(() => video.currentTime > i - 1.4);\n        await player.run((T, i) => T.append(T.sb, T.media.v1[i]), i);\n    }\n    await player.run(T => T.ms.endOfStream());\n    await ended;\n    const answer = [video.ended, Math.abs(video.currentTime - 4) < 0.15, await M.shows(video, 'white')];\n    player.close();\n    return answer;",
+   "answer": [
+    true,
+    true,
+    true
+   ]
+  },
+  {
+   "name": "playback stalls and goes on",
+   "script": "const player = await M.open(), { video } = player;\n    await player.run(async T => { T.sb = T.ms.addSourceBuffer(T.types.v1); for (const i of [0, 1]) await T.append(T.sb, T.media.v3[i]); T.ms.duration = 4; });\n    await video.play();\n    const stalled = await M.until(() => video.currentTime > 0.7 && video.readyState === 2);\n    await player.run(async T => { for (const i of [2, 3, 4]) await T.append(T.sb, T.media.v3[i]); });\n    const resumed = await M.until(() => video.currentTime > 1.2), time = video.currentTime;\n    const answer = [stalled, player.events.includes('waiting'), resumed, time < 1.6];\n    player.close();\n    return answer;",
+   "answer": [
+    true,
+    true,
+    true,
+    true
+   ]
+  },
+  {
+   "name": "endOfStream and an append which opens the source again",
+   "script": "const player = await M.play([1, 2]), { video } = player;\n    const first = await player.run(T => {\n        T.log = T.record([], T.ms, ['sourceended', 'sourceopen', 'sourceclose']);\n        T.ms.endOfStream();\n        return [T.ms.readyState, T.ms.duration, T.fail(() => T.ms.endOfStream()), T.fail(() => T.ms.duration = 9)];\n    });\n    await M.sleep(200);\n    const second = await player.run(async T => {\n        await T.append(T.sb, T.media.v1[3]);\n        await T.append(T.sb, T.media.v1[4]);\n        const state = T.ms.readyState, buffered = T.ranges(T.sb.buffered);\n        T.ms.endOfStream();\n        await T.sleep(50);\n        return [state, buffered, T.log, T.ms.readyState, T.ms.duration];\n    });\n    await M.until(() => video.duration === 4);\n    await M.seek(video, 3.5);\n    const answer = [first, second, await M.shows(video, 'white')];\n    player.close();\n    return answer;",
+   "answer": [
+    [
+     "ended",
+     2,
+     [
+      "InvalidStateError",
+      "The object is in an invalid state."
+     ],
+     [
+      "InvalidStateError",
+      "The object is in an invalid state."
+     ]
+    ],
+    [
+     "open",
+     [
+      [
+       0,
+       4
+      ]
+     ],
+     [
+      "sourceended",
+      "sourceopen",
+      "sourceended"
+     ],
+     "ended",
+     4
+    ],
+    true
+   ]
+  },
+  {
+   "name": "endOfStream with an error",
+   "script": "const answer = [];\n    for (const error of ['network', 'decode']) {\n        const player = await M.play();\n        const state = await player.run((T, error) => { T.ms.endOfStream(error); return T.ms.readyState; }, error);\n        await M.until(() => player.video.error);\n        answer.push([state, player.video.error?.code]);\n        player.close();\n    }\n    return answer;",
+   "answer": [
+    [
+     "ended",
+     2
+    ],
+    [
+     "ended",
+     3
+    ]
+   ]
+  },
+  {
+   "name": "duration changes",
+   "script": "const player = await M.play(), { video } = player, answer = [];\n    const set = async (value, expected = value) => { const inWorker = await player.run((T, value) => { T.ms.duration = value; return T.ms.duration; }, value); await M.until(() => video.duration === expected); return [inWorker, video.duration]; };\n    answer.push(await set(9));\n    answer.push(await player.run(T => T.fail(() => T.ms.duration = 2)));\n    answer.push(await set(6.5));\n    answer.push(await set(3.95, 4));\n    await player.run(T => T.remove(T.sb, 1, 4));\n    answer.push(await set(1));\n    player.close();\n    return answer;",
+   "answer": [
+    [
+     9,
+     9
+    ],
+    [
+     "InvalidStateError",
+     "The object is in an invalid state."
+    ],
+    [
+     6.5,
+     6.5
+    ],
+    [
+     4,
+     4
+    ],
+    [
+     1,
+     1
+    ]
+   ]
+  },
+  {
+   "name": "removal",
+   "script": "const player = await M.play(), { video } = player;\n    const inWorker = await player.run(async T => { await T.remove(T.sb, 1, 2); return T.ranges(T.sb.buffered); });\n    await M.until(() => video.buffered.length === 2);\n    const inWindow = M.ranges(video.buffered);\n    const all = await player.run(async T => { await T.remove(T.sb, 0, Infinity); return T.ranges(T.sb.buffered); });\n    const answer = [inWorker, inWindow, all, await M.until(() => !video.buffered.length)];\n    player.close();\n    return answer;",
+   "answer": [
+    [
+     [
+      0,
+      1
+     ],
+     [
+      2,
+      4
+     ]
+    ],
+    [
+     [
+      0,
+      1
+     ],
+     [
+      2,
+      4
+     ]
+    ],
+    [],
+    true
+   ]
+  },
+  {
+   "name": "timestamp offset, append window, sequence mode",
+   "script": "const player = await M.play([]);\n    const answer = await player.run(async T => {\n        const { sb, media: { v1 } } = T, answer = [];\n        sb.timestampOffset = 10;\n        await T.append(sb, v1[1]);\n        answer.push(T.ranges(sb.buffered));\n        sb.timestampOffset = 19;\n        sb.appendWindowStart = 20;\n        sb.appendWindowEnd = 20.5;\n        await T.append(sb, v1[2]);\n        answer.push(T.ranges(sb.buffered));\n        await T.remove(sb, 0, Infinity);\n        sb.abort();\n        sb.mode = 'sequence';\n        sb.timestampOffset = 0;\n        await T.append(sb, v1[4]);\n        await T.append(sb, v1[2]);\n        return [...answer, sb.mode, T.ranges(sb.buffered)];\n    });\n    player.close();\n    return answer;",
+   "answer": [
+    [
+     [
+      10,
+      11
+     ]
+    ],
+    [
+     [
+      10,
+      11
+     ],
+     [
+      20,
+      20.5
+     ]
+    ],
+    "sequence",
+    [
+     [
+      0,
+      2
+     ]
+    ]
+   ]
+  },
+  {
+   "name": "abort()",
+   "script": "const player = await M.play([]);\n    const answer = await player.run(async T => {\n        const { sb, media: { v1 } } = T, log = T.record([], sb, ['updatestart', 'update', 'updateend', 'abort', 'error']);\n        sb.appendWindowEnd = 3;\n        const done = T.on(sb, 'updateend');\n        sb.appendBuffer(v1[2]);\n        sb.abort();\n        const { updating } = sb;\n        await done;\n        const events = [...log], window = [sb.appendWindowStart, String(sb.appendWindowEnd)];\n        await T.remove(sb, 0, Infinity);\n        await T.append(sb, v1[1]);\n        return [events, updating, window, T.ranges(sb.buffered)];\n    });\n    player.close();\n    return answer;",
+   "answer": [
+    [
+     "updatestart",
+     "abort",
+     "updateend"
+    ],
+    false,
+    [
+     0,
+     "Infinity"
+    ],
+    [
+     [
+      0,
+      1
+     ]
+    ]
+   ]
+  },
+  {
+   "name": "changeType()",
+   "script": "const player = await M.play(), { video } = player;\n    const buffered = await player.run(async T => {\n        const { sb, media: { v2 } } = T;\n        sb.changeType(T.types.v2);\n        sb.timestampOffset = 4;\n        for (const data of v2)\n            await T.append(sb, data);\n        return T.ranges(sb.buffered);\n    });\n    await M.seek(video, 5);\n    const yellow = await M.shows(video, 'yellow'), size = [video.videoWidth, video.videoHeight];\n    await M.seek(video, 2.5);\n    const answer = [buffered, yellow, size, await M.shows(video, 'blue'), [video.videoWidth, video.videoHeight]];\n    player.close();\n    return answer;",
+   "answer": [
+    [
+     [
+      0,
+      6
+     ]
+    ],
+    true,
+    [
+     96,
+     64
+    ],
+    true,
+    [
+     64,
+     48
+    ]
+   ]
+  },
+  {
+   "name": "sound and picture in two source buffers",
+   "script": "const player = await M.open(), { video } = player;\n    await player.run(async T => {\n        T.sb = T.ms.addSourceBuffer(T.types.v1);\n        T.audio = T.ms.addSourceBuffer(T.types.a1);\n        await Promise.all([[T.sb, T.media.v1], [T.audio, T.media.a1]].map(async ([buffer, list]) => { for (const data of list) await T.append(buffer, data); }));\n        T.ms.endOfStream();\n    });\n    await M.until(() => video.readyState > 2);\n    const tracks = [video.videoTracks.length, video.audioTracks.length], states = [video.videoTracks[0]?.selected, video.audioTracks[0]?.enabled];\n    await video.play();\n    const plays = await M.until(() => video.currentTime > 1);\n    // The state of the element's tracks reaches the source buffers in the worker, and back.\n    const active = [await player.run(T => T.ms.activeSourceBuffers.length - 1)];\n    video.audioTracks[0].enabled = false;\n    await M.until(async () => await player.run(T => T.ms.activeSourceBuffers.length) === 1);\n    active.push(await player.run(T => T.ms.activeSourceBuffers.length - 1));\n    video.audioTracks[0].enabled = true;\n    await M.until(async () => await player.run(T => T.ms.activeSourceBuffers.length) === 2);\n    active.push(await player.run(T => T.ms.activeSourceBuffers.length - 1));\n    const answer = [await player.run(T => T.ms.sourceBuffers.length), tracks, states, plays, active, await M.until(() => video.currentTime > 2)];\n    player.close();\n    return answer;",
+   "answer": [
+    2,
+    [
+     1,
+     1
+    ],
+    [
+     true,
+     true
+    ],
+    true,
+    [
+     1,
+     0,
+     1
+    ],
+    true
+   ]
+  },
+  {
+   "name": "the element lets go of the source",
+   "script": "const player = await M.play(), { video } = player;\n    await player.run(T => { T.log = T.record([], T.ms, ['sourceended', 'sourceopen', 'sourceclose']); });\n    video.srcObject = null;\n    video.removeAttribute('src');\n    const answer = await player.run(async T => {\n        await T.until(() => T.log.length, 3000);\n        return [T.ms.readyState, T.log, T.ms.sourceBuffers.length, T.fail(() => T.sb.appendBuffer(T.media.v1[1])), String(T.ms.duration), T.fail(() => T.ms.addSourceBuffer(T.types.v1))];\n    });\n    player.close();\n    return answer;",
+   "answer": [
+    "closed",
+    [
+     "sourceclose"
+    ],
+    0,
+    [
+     "InvalidStateError",
+     "The object is in an invalid state."
+    ],
+    "NaN",
+    [
+     "InvalidStateError",
+     "The object is in an invalid state."
+    ]
+   ]
+  },
+  {
+   "name": "live seekable range",
+   "script": "const player = await M.play(), { video } = player;\n    await player.run(T => { T.ms.duration = Infinity; T.ms.setLiveSeekableRange(5, 8); });\n    await M.until(() => M.ranges(video.seekable).flat().includes(5));\n    const live = M.ranges(video.seekable).filter(range => range[0] === 5 || range[1] === 8).map(() => [5, 8]);\n    await player.run(T => T.ms.clearLiveSeekableRange());\n    await M.until(() => M.ranges(video.seekable)[0]?.[1] === 4);\n    const answer = [live, M.ranges(video.seekable), await player.run(T => T.fail(() => T.ms.setLiveSeekableRange(3, 2)))];\n    player.close();\n    return answer;",
+   "answer": [
+    [
+     [
+      5,
+      8
+     ]
+    ],
+    [
+     [
+      0,
+      4
+     ]
+    ],
+    [
+     "TypeError",
+     "Type error"
+    ]
+   ]
+  },
+  {
+   "name": "ManagedMediaSource in a worker",
+   "script": "const player = await M.open({ source: 'ManagedMediaSource' }), { video } = player;\n    const answer = await player.run(async T => {\n        const { ms } = T, log = [];\n        const streaming = ms.streaming || await T.on(ms, 'startstreaming').then(() => ms.streaming);\n        const sb = T.sb = ms.addSourceBuffer(T.types.v1);\n        await T.append(sb, T.media.v1[0]);\n        sb.addEventListener('bufferedchange', event => log.push([event.type, T.ranges(event.addedRanges), T.ranges(event.removedRanges)]));\n        await T.append(sb, T.media.v1[1]);\n        await T.until(() => log.length, 3000);\n        return [ms instanceof ManagedMediaSource, sb instanceof ManagedSourceBuffer, streaming, log];\n    });\n    await M.until(() => video.buffered.length);\n    answer.push(video.buffered.length);\n    player.close();\n    return answer;",
+   "answer": [
+    true,
+    true,
+    true,
+    [
+     [
+      "bufferedchange",
+      [
+       [
+        0,
+        1
+       ]
+      ],
+      []
+     ]
+    ],
+    1
+   ]
+  },
+  {
+   "name": "two sources in one worker",
+   "script": "const peer = new M.Peer, handles = [];\n    peer.worker.addEventListener('message', ({ data }) => data.handle && handles.push(data.handle));\n    await peer.run(T => { T.sources = [new T.Source, new T.Source]; for (const ms of T.sources) postMessage({ handle: ms.handle }, [ms.handle]); });\n    await M.until(() => handles.length === 2);\n    const videos = handles.map(handle => { const video = M.video(); video.srcObject = handle; return video; });\n    const buffered = await peer.run(async T => {\n        await T.until(() => T.sources.every(ms => ms.readyState === 'open'));\n        T.buffers = T.sources.map(ms => ms.addSourceBuffer(T.types.v1));\n        await Promise.all(T.buffers.map(async (sb, i) => { for (const data of T.media.v1.slice(0, 3 - i)) await T.append(sb, data); }));\n        return T.buffers.map(sb => T.ranges(sb.buffered));\n    });\n    const answer = [await M.shows(videos[0], 'red'), await M.shows(videos[1], 'red'), ...buffered];\n    peer.worker.terminate();\n    videos.forEach(video => video.remove());\n    return answer;",
+   "answer": [
+    true,
+    true,
+    [
+     [
+      0,
+      2
+     ]
+    ],
+    [
+     [
+      0,
+      1
+     ]
+    ]
+   ]
+  },
+  {
+   "name": "terminate() while playing",
+   "script": "const player = await M.play(), { video, events } = player;\n    await video.play();\n    await M.until(() => video.currentTime > 0.5);\n    player.peer.worker.terminate();\n    await M.until(() => video.error && events.includes('abort'));\n    const answer = [video.error?.code, events.includes('abort'), !events.includes('ended'), video.readyState];\n    // The element is as good as new.\n    const next = await M.open({ element: video });\n    await next.run(async T => { T.sb = T.ms.addSourceBuffer(T.types.v1); for (const data of T.media.v1) await T.append(T.sb, data); });\n    await video.play();\n    answer.push(await M.until(() => video.currentTime > 0.5) ? 'plays again' : 'stays');\n    next.close();\n    return answer;",
+   "answer": [
+    1,
+    true,
+    true,
+    0,
+    "plays again"
+   ]
+  },
+  {
+   "name": "close() in the worker while playing",
+   "script": "const player = await M.play(), { video, events } = player;\n    await video.play();\n    player.peer.worker.postMessage({ id: 0, code: '() => { close(); }' });\n    await M.until(() => video.error && events.includes('abort'));\n    const answer = [video.error?.code, events.includes('abort')];\n    player.close();\n    return answer;",
+   "answer": [
+    1,
+    true
+   ]
+  },
+  {
+   "name": "workers which end at any point",
+   "script": "for (let i = 0; i < 24; ++i) {\n        const peer = new M.Peer, video = M.video();\n        const started = peer.run(async T => {\n            T.ms = new T.Source;\n            postMessage({ handle: T.ms.handle }, [T.ms.handle]);\n            await T.on(T.ms, 'sourceopen');\n            const sb = T.ms.addSourceBuffer(T.types.v1);\n            for (const data of T.media.v1)\n                await T.append(sb, data);\n            T.ms.endOfStream();\n        });\n        started.catch(() => { });\n        video.srcObject = await peer.handle;\n        if (i % 3)\n            video.play().catch(() => { });\n        if (i % 4 === 3)\n            video.currentTime = 2;\n        await M.sleep(i * 9);\n        if (i % 5 === 4)\n            video.srcObject = null;\n        peer.worker.terminate();\n        if (i % 2)\n            video.remove();\n    }\n    await M.sleep(500);\n    const player = await M.play();\n    const alive = await M.shows(player.video, 'red');\n    player.close();\n    document.querySelectorAll('video').forEach(video => video.remove());\n    return alive && 'alive';",
+   "answer": "alive"
+  },
+  {
+   "name": "workers which end between changeType(), appends and removals",
+   "script": "for (let i = 0; i < 12; ++i) {\n        const player = await M.play([1]);\n        player.run(async T => {\n            for (let n = 0; ; ++n) {\n                T.sb.changeType(n % 2 ? T.types.v1 : T.types.v2);\n                await T.append(T.sb, n % 2 ? T.media.v1[0] : T.media.v2[0]);\n                await T.append(T.sb, n % 2 ? T.media.v1[1] : T.media.v2[1]);\n                await T.remove(T.sb, 0.5, 1);\n            }\n        }).catch(() => { });\n        player.video.play().catch(() => { });\n        await M.sleep(50 + i * 11);\n        player.close();\n    }\n    const player = await M.play();\n    const alive = await M.shows(player.video, 'red');\n    player.close();\n    return alive && 'alive';",
+   "answer": "alive"
+  },
+  {
+   "name": "documents which go away",
+   "script": "for (let i = 0; i < 8; ++i) {\n        const frame = document.createElement('iframe');\n        document.body.append(frame);\n        const element = frame.contentDocument.createElement('video');\n        element.muted = element.playsInline = element.disableRemotePlayback = true;\n        frame.contentDocument.body.append(element);\n        const player = await M.play([1, 2], { element });\n        element.play().catch(() => { });\n        await M.sleep(i * 20);\n        frame.remove();\n        const state = await player.run(T => { try { T.ms.endOfStream(); } catch { } return T.ms.readyState; });\n        if (!['open', 'ended', 'closed'].includes(state))\n            return state;\n        player.peer.worker.terminate();\n    }\n    return 'alive';",
+   "answer": "alive"
+  },
+  {
+   "name": "as in the window: a full run",
+   "script": "return M.same(async T => {\n    const { ms } = T, log = T.record([], ms, ['sourceopen', 'sourceended', 'sourceclose']), sb = ms.addSourceBuffer(T.types.v1), answer = [String(ms.duration), sb.mode, sb.timestampOffset];\n    T.record(log, sb, ['updatestart', 'update', 'updateend', 'abort', 'error']);\n    await T.append(sb, T.media.v1[0]);\n    answer.push(String(ms.duration), ms.activeSourceBuffers.length);\n    for (const data of T.media.v1.slice(1)) {\n        await T.append(sb, data);\n        answer.push(T.ranges(sb.buffered));\n    }\n    await T.remove(sb, 0.5, 1.5);\n    answer.push(T.ranges(sb.buffered));\n    ms.endOfStream();\n    answer.push(ms.duration, ms.readyState);\n    sb.timestampOffset = 4;\n    answer.push(ms.readyState);\n    await T.append(sb, T.media.v1[1]);\n    ms.endOfStream();\n    await T.sleep(400);\n    return [...answer, T.ranges(sb.buffered), ms.duration, log];\n});",
+   "answer": true
+  },
+  {
+   "name": "as in the window: garbage",
+   "script": "return M.same(async T => {\n    const { ms } = T, log = T.record([], ms, ['sourceended']), sb = ms.addSourceBuffer(T.types.v1);\n    T.record(log, sb, ['updatestart', 'update', 'updateend', 'abort', 'error']);\n    sb.appendBuffer(new Uint8Array(4096).fill(0xa5));\n    await T.until(() => log.includes('updateend'), 4000);\n    await T.sleep(300);\n    return [ms.readyState, sb.updating, log];\n});",
+   "answer": true
+  },
+  {
+   "name": "as in the window: a media segment first, a cut one, an empty one",
+   "script": "return M.same(async T => {\n    const { ms } = T, sb = ms.addSourceBuffer(T.types.v1), log = T.record([], sb, ['updatestart', 'update', 'updateend', 'abort', 'error']), [init, first] = T.media.v1, answer = [];\n    sb.appendBuffer(new Uint8Array);\n    await T.until(() => log.includes('updateend'), 3000);\n    await T.append(sb, init);\n    await T.append(sb, first.slice(0, 200));\n    answer.push(T.ranges(sb.buffered));\n    await T.append(sb, first.slice(200));\n    answer.push(T.ranges(sb.buffered), log);\n    return answer;\n});",
+   "answer": true
+  },
+  {
+   "name": "as in the window: a source buffer more after the tracks are known",
+   "script": "return M.same(async T => {\n    const sb = T.ms.addSourceBuffer(T.types.v1);\n    await T.append(sb, T.media.v1[0]);\n    await T.append(sb, T.media.v1[1]);\n    await T.sleep(300);\n    return [T.fail(() => T.ms.addSourceBuffer(T.types.a1)), T.ms.sourceBuffers.length];\n});",
+   "answer": true
+  },
+  {
+   "name": "as in the window: a full buffer",
+   "script": "return M.same(async T => {\n    const sb = T.ms.addSourceBuffer(T.types.v1);\n    await T.append(sb, T.media.v1[0]);\n    let error = 'nothing thrown';\n    // A media segment grown by free boxes, far beyond what a source buffer keeps.\n    const huge = new Uint8Array(400 << 20);\n    new DataView(huge.buffer).setUint32(0, huge.length);\n    huge.set([0x66, 0x72, 0x65, 0x65], 4);\n    for (let i = 0; i < 2 && error === 'nothing thrown'; ++i) {\n        error = T.fail(() => sb.appendBuffer(huge));\n        if (error === 'nothing thrown')\n            await T.on(sb, 'updateend', 20000);\n    }\n    return [error, T.ms.readyState];\n});",
+   "answer": true
+  }
+ ]
+}

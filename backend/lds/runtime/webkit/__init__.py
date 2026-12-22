@@ -40,6 +40,8 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import ctypes
+import ctypes.util
 import functools
 import hashlib
 import hmac
@@ -391,6 +393,7 @@ PRECISIONS = tuple(
 # read by libjavascriptcoregtk; the others' names are compiled into libwebkit2gtk, where every runner looks for those
 # it sets.
 PATCH_FEATURES = {
+    "large_viewport": "LDS_LARGE_VIEWPORT",  # 0242: lvh with a phone browser's bars shown
     "safari_platform": "LDS_SAFARI_PLATFORM",  # 0131: Mac, iPhone or iPad page defaults
     "partitioned_cookies": "LDS_PARTITIONED_COOKIES",  # 0230: Soup CHIPS
     "external_texture": "LDS_EXTERNAL_TEXTURE",  # 0231: Dawn video planes
@@ -434,7 +437,7 @@ PATCH_FEATURES = {
 CRIOS_HANDLERS = ("FrameBecameAvailable", "WindowErrorResultHandler")
 APPLE_PAY = ("can-pay", "cannot-pay")  # LDS_APPLE_PAY's values: the device's ApplePaySession.canMakePayments()
 MATH_LIBRARY = "cr"  # lds-math/libcr.so in the prefix: CORE-MATH's correctly rounded functions (build.sh)
-APPLE_MATH = "apple"  # lds-math/libapple.so: with Apple silicon's acosh, asinh and atanh; 0180 adds its hypot
+APPLE_MATH = "apple"  # lds-math/libapple.so: Apple silicon's tan, acos, atan, acosh, asinh, atanh; 0180 adds its hypot
 # Features of the manifest that are neither WebKit feature switches nor a parameter of their own: Apple's ICU in the
 # prefix (build.sh) and 0045's Safari control metrics, which 0037's LDS_RENDER_THEME switches on (its LDS-Features).
 # 0059's speakers in LDS_CAPTURE_LIST (0056's parameter), which also needs WebKit's speaker preferences (SPEAKERS).
@@ -619,6 +622,17 @@ def check_zone(where: Path | None, zone: str | None) -> None:
             hint="rebuild the WebKit prefix (native/webkit/build.sh takes ICU's current zone data), or set a zone it "
             "has",
         )
+
+
+@functools.cache
+def plays_usac() -> bool:
+    """Whether this host's FFmpeg, WebKitGTK's AAC decoder (gst-libav), decodes xHE-AAC: libavcodec 61.19 (7.1) on."""
+    if WINDOWS or MAC or not (name := ctypes.util.find_library("avcodec")):
+        return False
+    try:
+        return ctypes.CDLL(name).avcodec_version() >= 61 << 16 | 19 << 8
+    except (OSError, AttributeError):
+        return False
 
 
 def runner_env(where: Path) -> dict[str, str]:
@@ -1055,6 +1069,8 @@ def device_env(device: dict[str, Any], features: Collection[str] = ()) -> dict[s
                                                for fit in ("auto", "cover"))  # fmt: skip
     if types := device.get("media_types"):  # 0033
         out["LDS_MEDIA_TYPES"] = str(types)
+        if "mp4a.40" in out["LDS_MEDIA_TYPES"] and plays_usac():  # every Safari since iOS 13 plays xHE-AAC
+            out["WEBKIT_GST_CAN_PLAY_USAC"] = "true"
     if types := device.get("media_encode_types"):
         out["LDS_MEDIA_ENCODE_TYPES"] = str(types)
     if types := device.get("media_source_types"):  # 0104
@@ -1108,6 +1124,8 @@ def device_env(device: dict[str, Any], features: Collection[str] = ()) -> dict[s
         out["WEBKIT_GST_ENABLE_HLS_SUPPORT"] = "1"
     if isinstance(stack := device.get("js_stack_bytes"), int) and stack > 0:  # JSC's own option, every library
         out["JSC_maxPerThreadStackUsage"] = str(stack)  # the device's JS stack: how deep a recursion goes
+    if (bars := device.get("large_viewport")) and "large_viewport" in features:  # 0242: 100lvh is 100svh and the bars
+        out["LDS_LARGE_VIEWPORT"] = "x".join(f"{n:g}" for n in bars)
     if (ids := device.get("crios_scripts")) and "crios_globals" in features:  # 0051: Chrome for iOS's feature ids
         out["LDS_CRIOS_SCRIPTS"] = ",".join(ids)
     if answers := device.get("webauthn"):  # 0042: {uvpaa, conditional, hybrid[, capabilities]}, Chromium 0048's
@@ -1219,6 +1237,7 @@ SAFARI273_KEYS = (
     "ExplicitResourceManagement", "CSSCornerShape", "CSSObjectViewBox", "NativeUserSelect", "NativeLines",
     "NativeQuota", "HeadingOffset", "LdsGPC", "CSSTextDecorationInset", "CSSWhiteSpaceTrim", "CSSWrapInside",
     "CloseWatcher", "Temporal", "CSSFunctionAtRule", "IndexedDBGetAllRecordsAndGetAllOptions", "OriginAgentCluster",
+    "ImportDefer", "PopoverHint", "SVGExternalResources", "MetaViewportInteractiveWidget",
 )  # fmt: skip
 # Safari 27.2 (an iPhone) had these and none of the next; Safari 27.3 (a Mac) has both.
 SAFARI272_MEMBERS = (
@@ -1258,6 +1277,7 @@ def _safari_features(device: dict[str, Any]) -> dict[str, bool]:
             EnvironmentLegacyKeys=True,
             NativeBrowserReadonly=True,
             WebTransport=True,
+            MediaStreamTrackProcessing=True,
             ModelElement=modern or platform == "ios",
             NativeTouchGeometry=platform == "ios",
             NativeTouchGesture=platform == "ios",
@@ -1356,8 +1376,7 @@ def device_switches(device: dict[str, Any], have: Collection[str] = ()) -> tuple
     else:
         known = {f for _, _, f in STOCK_KEY_FEATURES}
         selected = {k: bool(on) for k, on in (device.get("key_features") or {}).items() if k in known}
-    # Only AVFoundation implements WebKit's thread-safe MediaSource contract.
-    if sys.platform == "darwin" and "media_source_workers" in have and selected.get("EnvironmentMediaWorker"):
+    if "media_source_workers" in have and selected.get("EnvironmentMediaWorker"):
         features.add("media_source_workers")
     if "legacy_encrypted_media" in have and selected.get("EnvironmentLegacyKeys"):
         features.add("legacy_encrypted_media")

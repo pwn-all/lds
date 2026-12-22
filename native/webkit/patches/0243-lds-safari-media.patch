@@ -1,0 +1,570 @@
+Subject: [PATCH] LDS: recorder, decoders and media answers of Safari
+
+--- a/Source/WebCore/platform/audio/gstreamer/AudioDecoderGStreamer.cpp
++++ b/Source/WebCore/platform/audio/gstreamer/AudioDecoderGStreamer.cpp
+@@ -81,6 +81,7 @@
+     GRefPtr<GstCaps> m_inputCaps;
+     GRefPtr<GstBuffer> m_header;
+     bool m_isClosed { false };
++    bool m_isOpus { false };
+     CString m_id;
+ };
+ 
+@@ -199,6 +200,7 @@
+     } else if (codecName == "mp3"_s) {
+         m_inputCaps = adoptGRef(gst_caps_new_simple("audio/mpeg", "mpegversion", G_TYPE_INT, 1, "layer", G_TYPE_INT, 3, "rate", G_TYPE_INT, config.sampleRate, "channels", G_TYPE_INT, config.numberOfChannels, "parsed", G_TYPE_BOOLEAN, TRUE, nullptr));
+     } else if (codecName == "opus"_s) {
++        m_isOpus = true;
+         int channelMappingFamily = config.numberOfChannels <= 2 ? 0 : 1;
+         m_inputCaps = adoptGRef(gst_caps_new_simple("audio/x-opus", "channel-mapping-family", G_TYPE_INT, channelMappingFamily, nullptr));
+         m_header = wrapSpanData(config.description);
+@@ -349,6 +351,13 @@
+         GST_BUFFER_DURATION(encodedData.get()) = ldsSafari() ? gst_util_uint64_scale(*duration, GST_USECOND, 1) : *duration;
+ 
+     auto result = m_harness->pushSample(adoptGRef(gst_sample_new(encodedData.get(), m_inputCaps.get(), &segment, nullptr)));
++    if (!result && ldsSafari()) {
++        // Apple's Opus decoder skips a broken packet, its other ones fail.
++        if (!m_isOpus)
++            return AudioDecoder::DecodePromise::createAndReject("InternalAudioDecoderCocoa decoding failed"_s);
++        m_harness->reset();
++        return AudioDecoder::DecodePromise::createAndResolve();
++    }
+     if (!result)
+         return AudioDecoder::DecodePromise::createAndReject("Decode error"_s);
+ 
+--- a/Source/WebCore/platform/graphics/gstreamer/GStreamerRegistryScanner.cpp
++++ b/Source/WebCore/platform/graphics/gstreamer/GStreamerRegistryScanner.cpp
+@@ -200,6 +200,9 @@
+ {
+     if (codec == listed || (codec.startsWith(listed) && codec.length() > listed.length() && codec[listed.length()] == '.'))
+         return true;
++    // "vp8" and "vp9", WebM's own names, stand for the codec's long name too.
++    if ((listed == "vp8"_s && codec.startsWith("vp08"_s)) || (listed == "vp9"_s && codec.startsWith("vp09"_s)))
++        return true;
+     if (ldsSafariMediaCapabilities() && (listed == "hvc1"_s || listed == "hev1"_s)
+         && (codec.startsWith("dvh1."_s) || codec.startsWith("dvhe."_s)))
+         return true;
+--- a/Source/WebCore/platform/graphics/gstreamer/LDSMediaGrid.h
++++ b/Source/WebCore/platform/graphics/gstreamer/LDSMediaGrid.h
+@@ -6,6 +6,7 @@
+ 
+ #pragma once
+ 
++#include "PlatformMediaCapabilitiesInfo.h"
+ #include <algorithm>
+ #include <array>
+ #include <cstdlib>
+@@ -78,6 +79,29 @@
+     return { };
+ }
+ 
++// What the captured device's decoder of a profile is: nullopt when it has none (every size refused) or was not asked.
++inline std::optional<PlatformMediaCapabilitiesInfo> decoder(ASCIILiteral profile, ASCIILiteral query = "decode"_s)
++{
++    auto row = rows().getOptional(makeString(query, '/', profile));
++    if (!row)
++        return std::nullopt;
++    PlatformMediaCapabilitiesInfo info;
++    for (auto cell : StringView(*row).codeUnits()) {
++        info.supported |= cell == 's' || cell == 'S' || cell == 'e' || cell == 'E';
++        info.smooth |= cell == 'S' || cell == 'E';
++        info.powerEfficient |= cell == 'e' || cell == 'E';
++    }
++    return info.supported ? std::optional { info } : std::nullopt;
++}
++
++// The answer captured for a file, which was asked for one size and an ordinary level.
++inline std::optional<PlatformMediaCapabilitiesInfo> file(ASCIILiteral profile)
++{
++    if (!rows().contains(makeString("file/"_s, profile)))
++        return std::nullopt;
++    return decoder(profile, "file"_s).value_or(PlatformMediaCapabilitiesInfo { });
++}
++
+ // The measured size that stands for the asked one: the next frame rate up, there the next size up (else the largest).
+ inline std::optional<Answer> lookup(ASCIILiteral query, ASCIILiteral profile, uint32_t width, uint32_t height, double framesPerSecond)
+ {
+--- a/Source/WebCore/platform/graphics/gstreamer/PlatformMediaEngineConfigurationFactoryGStreamer.cpp
++++ b/Source/WebCore/platform/graphics/gstreamer/PlatformMediaEngineConfigurationFactoryGStreamer.cpp
+@@ -30,13 +30,16 @@
+ 
+ #if USE(GSTREAMER)
+ 
++#include "AV1Utilities.h"
+ #include "ContentType.h"
+ #include "GStreamerRegistryScanner.h"
++#include "HEVCUtilities.h"
+ #include "LDSMediaGrid.h"
+ #include "PlatformMediaCapabilitiesDecodingInfo.h"
+ #include "PlatformMediaCapabilitiesEncodingInfo.h"
+ #include "PlatformMediaDecodingConfiguration.h"
+ #include "PlatformMediaEncodingConfiguration.h"
++#include "VP9Utilities.h"
+ #include <cstdlib>
+ #include <cstring>
+ #include <wtf/Function.h>
+@@ -56,6 +59,105 @@
+     return enabled;
+ }
+ 
++// Safari 27's answer for a video it can play at all (PlatformMediaEngineConfigurationFactoryCocoa.cpp, with
++// VP9UtilitiesCocoa.mm, AV1UtilitiesCocoa.mm, HEVCUtilitiesCocoa.mm): each codec by its own limits, the level a codec
++// string names among them. What the device's decoders are comes from the captured answers (LDS_MEDIA_GRID).
++static std::optional<PlatformMediaCapabilitiesInfo> ldsSafariVideoDecoding(const PlatformMediaCapabilitiesVideoConfiguration& video)
++{
++    auto codecs = ContentType(video.contentType).codecs();
++    if (codecs.size() != 1)
++        return std::nullopt;
++    auto& codec = codecs[0];
++    bool hdr = video.colorGamut || video.hdrMetadataType || video.transferFunction;
++    bool alpha = video.alphaChannel.value_or(false);
++    auto pixels = static_cast<uint64_t>(video.width) * video.height;
++
++    // The software decoder of VP8, and of VP9 where the device has no other.
++    auto softwareSmooth = [&] {
++        return !(video.height <= 1080 && video.framerate > 60) && !(video.height <= 2160 && video.framerate > 30);
++    };
++
++    PlatformMediaCapabilitiesInfo info;
++    info.supported = true;
++
++    if (codec.startsWith("avc1"_s) || codec.startsWith("avc3"_s) || codec.startsWith("mp4v"_s)) {
++        if (alpha || hdr)
++            return std::nullopt;
++        info.smooth = true;
++        info.powerEfficient = !codec.startsWith("mp4v"_s);
++        return info;
++    }
++
++    if (codec.startsWith("hvc1"_s) || codec.startsWith("hev1"_s)) {
++        auto parameters = parseHEVCCodecParameters(codec);
++        if (!parameters)
++            return std::nullopt;
++        if (hdr && (parameters->generalProfileSpace || (parameters->generalProfileIDC != 2 && parameters->generalProfileCompatibilityFlags != 1)))
++            return std::nullopt;
++        ASCIILiteral row = parameters->generalProfileIDC == 1 ? "hevc"_s : parameters->generalProfileIDC == 2 ? "hevc_10"_s : parameters->generalProfileIDC == 4 ? "hevc_422"_s : ""_s;
++        return row.isEmpty() ? std::nullopt : LDSMediaGrid::decoder(row);
++    }
++
++    if (codec.startsWith("dvh1"_s) || codec.startsWith("dvhe"_s)) {
++        auto parameters = parseDoViCodecParameters(codec);
++        if (!parameters || alpha)
++            return std::nullopt;
++        if (hdr && parameters->bitstreamProfileID != 4 && parameters->bitstreamProfileID != 5 && parameters->bitstreamProfileID != 7 && parameters->bitstreamProfileID != 8)
++            return std::nullopt;
++        return LDSMediaGrid::decoder("dovi"_s);
++    }
++
++    if (codec.startsWith("vp8"_s) || codec.startsWith("vp08"_s)) {
++        auto record = parseVPCodecParameters(codec);
++        if (!record || record->profile || record->chromaSubsampling > VPConfigurationChromaSubsampling::Subsampling_420_Colocated || record->bitDepth > 8 || alpha || hdr)
++            return std::nullopt;
++        info.smooth = softwareSmooth();
++        return info;
++    }
++
++    if (codec.startsWith("vp09"_s)) {
++        auto record = parseVPCodecParameters(codec);
++        if (!record || (record->profile && record->profile != 2) || record->chromaSubsampling > VPConfigurationChromaSubsampling::Subsampling_420_Colocated
++            || record->bitDepth > 10 || record->level > VPConfigurationLevel::Level_6)
++            return std::nullopt;
++        if (video.transferFunction) {
++            auto transfer = record->transferCharacteristics;
++            if ((*video.transferFunction == PlatformMediaCapabilitiesTransferFunction::SRGB && transfer > 15)
++                || (*video.transferFunction == PlatformMediaCapabilitiesTransferFunction::PQ && transfer != 16)
++                || (*video.transferFunction == PlatformMediaCapabilitiesTransferFunction::HLG && transfer != 18))
++                return std::nullopt;
++        }
++        if (video.colorGamut && *video.colorGamut == PlatformMediaCapabilitiesColorGamut::Rec2020 && record->colorPrimaries != 9)
++            return std::nullopt;
++        auto captured = LDSMediaGrid::file("vp9"_s);
++        if (captured && !captured->supported)
++            return std::nullopt;
++        if (captured && !captured->powerEfficient) {
++            info.smooth = softwareSmooth();
++            return info;
++        }
++        if (alpha || pixels > 7680 * 4320)
++            return std::nullopt;
++        info.powerEfficient = true;
++        info.smooth = pixels > 4096 * 2160 ? video.framerate <= 30 : video.framerate <= 120;
++        return info;
++    }
++
++    if (codec.startsWith("av01"_s)) {
++        auto record = parseAV1CodecParameters(codec);
++        if (!record || !validateAV1ConfigurationRecord(*record) || !validateAV1PerLevelConstraints(*record, video))
++            return std::nullopt;
++        // Apple's decoders are hardware, of the main profile, 4:2:0 or monochrome in 8 or 10 bits.
++        if (!LDSMediaGrid::decoder("av1"_s) || record->profile != AV1ConfigurationProfile::Main || record->chromaSubsampling / 10 != 11 || record->bitDepth > 10)
++            return std::nullopt;
++        info.smooth = true;
++        info.powerEfficient = true;
++        return info;
++    }
++
++    return std::nullopt;
++}
++
+ void createMediaPlayerDecodingConfigurationGStreamer(PlatformMediaDecodingConfiguration&& configuration, Function<void(PlatformMediaCapabilitiesDecodingInfo&&)>&& callback)
+ {
+     bool isMediaSource = configuration.type == PlatformMediaDecodingType::MediaSource;
+@@ -74,16 +176,11 @@
+     info.powerEfficient = lookupResult.isUsingHardware;
+     info.smooth = lookupResult.isSupported;
+ 
+-    if (info.supported && configuration.video) {
+-        const auto& video = *configuration.video;
+-        for (const auto& codec : ContentType(video.contentType).codecs()) {
+-            auto answer = LDSMediaGrid::lookup(isMediaSource ? "decode"_s : "file"_s, LDSMediaGrid::profileFor(codec), video.width, video.height, video.framerate);
+-            if (!answer)
+-                continue;
+-            info.supported = answer->supported;
+-            info.smooth = answer->smooth;
+-            info.powerEfficient = answer->powerEfficient;
+-        }
++    if (info.supported && configuration.video && ldsSafariMediaCapabilities()) {
++        auto answer = ldsSafariVideoDecoding(*configuration.video);
++        info.supported = !!answer;
++        info.smooth = answer && answer->smooth;
++        info.powerEfficient = answer && answer->powerEfficient;
+     }
+ 
+     if (configuration.audio && configuration.audio->spatialRendering.value_or(false)) {
+--- a/Source/WebCore/platform/graphics/gstreamer/VideoDecoderGStreamer.cpp
++++ b/Source/WebCore/platform/graphics/gstreamer/VideoDecoderGStreamer.cpp
+@@ -89,6 +89,8 @@
+     int64_t m_timestamp;
+     std::optional<uint64_t> m_duration;
+     bool m_isClosed { false };
++    std::optional<bool> m_needsVPXKeyFrame; // true for VP9
++    bool m_isVPX { false };
+     GRefPtr<GstCaps> m_inputCaps;
+     GRefPtr<GstCaps> m_outputCaps;
+     std::optional<VideoFrameGStreamer::Info> m_videoInfo;
+@@ -212,9 +214,11 @@
+         // vaav1dec requires a profile field and av1dec (libaom) requires TU alignment; av1parse provides both.
+         if (!gst_element_factory_can_sink_all_caps(factory, m_inputCaps.get()))
+             parser = "av1parse"_s;
+-    } else if (codecName.startsWith("vp8"_s))
++    } else if (codecName.startsWith("vp8"_s)) {
++        m_needsVPXKeyFrame = false;
+         m_inputCaps = adoptGRef(gst_caps_new_empty_simple("video/x-vp8"));
+-    else if (codecName.startsWith("vp09"_s)) {
++    } else if (codecName.startsWith("vp09"_s)) {
++        m_needsVPXKeyFrame = true;
+         m_inputCaps = adoptGRef(gst_caps_new_empty_simple("video/x-vp9"));
+         parser = "vp9parse"_s;
+     } else if (codecName.startsWith("hvc1"_s)) {
+@@ -338,6 +342,19 @@
+     }));
+ }
+ 
++static bool isVPXKeyFrame(std::span<const uint8_t> data, bool isVP9)
++{
++    if (!isVP9) // a cleared low bit, then the start code and the size
++        return data.size() >= 10 && !(data[0] & 1) && data[3] == 0x9d && data[4] == 0x01 && data[5] == 0x2a;
++    // Frame marker 2, the profile, no repeated frame, the key frame type; then the sync code, which a reserved bit of
++    // profile 3 shifts.
++    if (data.size() < 4 || data[0] >> 6 != 2)
++        return false;
++    if ((data[0] & 0x30) == 0x30)
++        return !(data[0] & 0x0e);
++    return !(data[0] & 0x0c) && data[1] == 0x49 && data[2] == 0x83 && data[3] == 0x42;
++}
++
+ Ref<VideoDecoder::DecodePromise> GStreamerInternalVideoDecoder::decode(std::span<const uint8_t> frameData, bool isKeyFrame, int64_t timestamp, std::optional<uint64_t> duration)
+ {
+     GST_DEBUG_OBJECT(m_harness->element(), "Decoding%s frame", isKeyFrame ? " key" : "");
+@@ -345,6 +362,14 @@
+     if (!buffer)
+         return VideoDecoder::DecodePromise::createAndReject("Empty frame"_s);
+ 
++    // Local Device Studio: libvpx refuses what comes before the first key frame, which GStreamer drops in silence.
++    if (ldsSafari() && m_needsVPXKeyFrame) {
++        if (!isVPXKeyFrame(frameData, *m_needsVPXKeyFrame))
++            return VideoDecoder::DecodePromise::createAndReject("VPx decoding failed with error -1"_s);
++        m_needsVPXKeyFrame = std::nullopt;
++        m_isVPX = true;
++    }
++
+     m_timestamp = timestamp;
+     m_duration = duration;
+ 
+@@ -360,7 +385,7 @@
+     // FIXME: Maybe configure segment here, could be useful for reverse playback.
+     auto result = m_harness->pushSample(adoptGRef(gst_sample_new(buffer.get(), m_inputCaps.get(), nullptr, nullptr)));
+     if (!result)
+-        return VideoDecoder::DecodePromise::createAndReject("Decode error"_s);
++        return VideoDecoder::DecodePromise::createAndReject(m_isVPX ? "VPx decoding failed with error -1"_s : "Decode error"_s);
+ 
+     m_harness->processOutputSamples();
+     return VideoDecoder::DecodePromise::createAndResolve();
+--- a/Source/WebCore/platform/graphics/gstreamer/eme/CDMFactoryGStreamer.cpp
++++ b/Source/WebCore/platform/graphics/gstreamer/eme/CDMFactoryGStreamer.cpp
+@@ -31,6 +31,7 @@
+ 
+ #if ENABLE(ENCRYPTED_MEDIA)
+ 
++#include "CDMClearKey.h"
+ #include "CDMProxy.h"
+ #include "LDSCDMFairPlay.h"
+ 
+@@ -43,8 +44,10 @@
+ void CDMFactory::platformRegisterFactories(Vector<WeakRef<CDMFactory>>& factories)
+ {
+     // LDS device-lab: Safari's FairPlay Streaming key system, only with LDS_EME=fairplay (LDSCDMFairPlay.cpp).
+-    if (auto* ldsFairPlay = ldsCDMFactoryFairPlay())
++    if (auto* ldsFairPlay = ldsCDMFactoryFairPlay()) {
++        factories.append(CDMFactoryClearKey::singleton()); // Safari has WebKit's own Clear Key as well
+         factories.append(*ldsFairPlay);
++    }
+ #if ENABLE(THUNDER)
+     factories.append(CDMFactoryThunder::singleton());
+ #endif
+--- a/Source/WebCore/platform/mediarecorder/MediaRecorderPrivateGStreamer.cpp
++++ b/Source/WebCore/platform/mediarecorder/MediaRecorderPrivateGStreamer.cpp
+@@ -30,6 +30,7 @@
+ #include "IntSize.h"
+ #include "MediaRecorderPrivateOptions.h"
+ #include "MediaStreamPrivate.h"
++#include "VideoEncoderGStreamer.h"
+ #include "VideoEncoderPrivateGStreamer.h"
+ #include <wtf/Scope.h>
+ #include <wtf/TZoneMallocInlines.h>
+@@ -55,10 +56,99 @@
+     return safari;
+ }
+ 
+-// Safari's H.264 name; its encoder gets Baseline at a level every camera mode fits (Level 1.0 is 176x144)
++// Safari's H.264 name; its encoder gets Baseline at a level every camera mode fits (Level 1.0 is 176x144). Its AV1 name
++// says Level 2.1 the same way.
+ static String ldsEncoderCodec(const String& codec)
+ {
+-    return ldsSafariRecorder() && codec == "avc1.42000a"_s ? "avc1.42002a"_s : codec;
++    if (!ldsSafariRecorder())
++        return codec;
++    if (codec == "avc1.42000a"_s)
++        return "avc1.42002a"_s;
++    return codec == "av01.0.01M.08"_s ? "av01.0.08M.08"_s : codec;
++}
++
++static bool ldsRecordsHEVC()
++{
++    static const bool available = [] {
++        ensureGStreamerInitialized();
++        return !!adoptGRef(gst_element_factory_find("x265enc"));
++    }();
++    return available;
++}
++
++static bool ldsRecordsAV1()
++{
++    static const bool available = GStreamerRegistryScanner::singleton().isContentTypeSupported(GStreamerRegistryScanner::Configuration::Encoding,
++        ContentType("video/mp4; codecs=\"av01.0.04M.08\""_s), { }) != MediaPlayerEnums::SupportsType::IsNotSupported;
++    return available;
++}
++
++// MediaRecorderPrivateAVFImpl::isTypeSupported, which looks at the start of each name only. AV1 differs between the
++// devices (Safari has it, WKWebView does not): the device's own list says.
++static bool ldsSafariRecords(const ContentType& type)
++{
++    auto container = type.containerType();
++    if (container.isEmpty())
++        return true;
++    if (equalLettersIgnoringASCIICase(container, "audio/mp4"_s) || equalLettersIgnoringASCIICase(container, "video/mp4"_s)) {
++        for (auto& codec : type.codecs()) {
++            if (startsWithLettersIgnoringASCIICase(codec, "avc1"_s) || startsWithLettersIgnoringASCIICase(codec, "mp4a"_s))
++                continue;
++            if (codec == "opus"_s || codec == "pcm"_s || codec == "alac"_s)
++                continue;
++            if ((codec.startsWith("hev1."_s) || codec.startsWith("hvc1."_s)) && ldsRecordsHEVC())
++                continue;
++            if (codec.startsWith("av01."_s) && ldsRecordsAV1())
++                continue;
++            return false;
++        }
++        return true;
++    }
++    if (!equalLettersIgnoringASCIICase(container, "audio/webm"_s) && !equalLettersIgnoringASCIICase(container, "video/webm"_s))
++        return false;
++    for (auto& codec : type.codecs()) {
++        if (!codec.startsWith("vp09"_s) && codec != "vp9"_s && codec != "vp9.0"_s && !codec.startsWith("vp08"_s) && codec != "vp8"_s
++            && codec != "vp8.0"_s && codec != "opus"_s)
++            return false;
++    }
++    return true;
++}
++
++// MediaRecorderPrivateEncoder::initialize: the codecs that names select, by the names the recorder then has. The AAC
++// profiles other than LC have none.
++static bool ldsSafariCodecs(const ContentType& type, String& video, String& audio)
++{
++    bool webm = type.containerType().endsWithIgnoringASCIICase("/webm"_s);
++    video = webm ? "vp8"_s : "avc1.42000a"_s;
++    audio = webm ? "opus"_s : "mp4a.40.2"_s;
++    for (auto& codec : type.codecs()) {
++        if (codec == "opus"_s || codec == "pcm"_s)
++            audio = codec;
++        else if (startsWithLettersIgnoringASCIICase(codec, "avc1"_s))
++            video = "avc1.42000a"_s;
++        else if (webm) {
++            if (codec.startsWith("vp09.02"_s))
++                video = "vp09.02.30.10"_s;
++            else if (codec.startsWith("vp09"_s) || codec == "vp9"_s || codec == "vp9.0"_s)
++                video = "vp09.00.10.08"_s;
++            else if (codec.startsWith("vp08"_s) || codec == "vp8"_s || codec == "vp8.0"_s)
++                video = "vp8"_s;
++            else
++                return false;
++        } else if (codec == "alac"_s)
++            audio = codec;
++        else if (codec.startsWith("hev1."_s) || codec.startsWith("hvc1."_s))
++            video = "hev1.1.6.L93.B0"_s;
++        else if (codec.startsWith("av01.0"_s))
++            video = "av01.0.01M.08"_s;
++        else if (codec.startsWith("mp4a.40.5"_s) || codec.startsWith("mp4a.40.23"_s) || codec.startsWith("mp4a.40.29"_s) || codec.startsWith("mp4a.40.39"_s))
++            audio = emptyString();
++        else if (startsWithLettersIgnoringASCIICase(codec, "mp4a"_s))
++            audio = "mp4a.40.2"_s;
++        else
++            return false;
++    }
++    return true;
+ }
+ 
+ std::unique_ptr<MediaRecorderPrivateGStreamer> MediaRecorderPrivateGStreamer::create(MediaStreamPrivate& stream, const MediaRecorderPrivateOptions& options)
+@@ -124,6 +214,9 @@
+ 
+ bool MediaRecorderPrivateGStreamer::isTypeSupported(const ContentType& contentType)
+ {
++    if (ldsSafariRecorder())
++        return ldsSafariRecords(contentType);
++
+     auto& scanner = GStreamerRegistryScanner::singleton();
+     bool isSupported = scanner.isContentTypeSupported(GStreamerRegistryScanner::Configuration::Encoding, contentType, { }, GStreamerRegistryScanner::CaseSensitiveCodecName::No) > MediaPlayerEnums::SupportsType::IsNotSupported;
+ 
+@@ -148,6 +241,17 @@
+     auto contentType = ContentType(options.mimeType);
+     auto containerType = contentType.containerType();
+     auto codecs = contentType.codecs();
++    if (ldsSafariRecorder()) {
++        // MediaRecorderPrivateEncoder keeps the page's container and names one codec for each kind of track.
++        if (containerType.isEmpty())
++            containerType = selectedTracks.videoTrack ? "video/mp4"_s : "audio/mp4"_s;
++        String video, audio;
++        m_ldsUnsupported = !ldsSafariCodecs(contentType, video, audio);
++        m_videoCodec = selectedTracks.videoTrack ? video : String();
++        m_ldsAudioCodec = selectedTracks.audioTrack ? audio : String();
++        m_mimeType = makeString(containerType, "; codecs="_s, m_videoCodec, selectedTracks.videoTrack && selectedTracks.audioTrack ? ","_s : ""_s, m_ldsAudioCodec);
++        return;
++    }
+     if (containerType.endsWith("webm"_s)) {
+         containerType = selectedTracks.videoTrack ? "video/webm"_s : "audio/webm"_s;
+         if (codecs.isEmpty()) {
+@@ -160,9 +264,9 @@
+         containerType = selectedTracks.videoTrack ? "video/mp4"_s : "audio/mp4"_s;
+         if (codecs.isEmpty()) {
+             if (selectedTracks.videoTrack)
+-                codecs.append(ldsSafariRecorder() ? "avc1.42000a"_s : "avc1.4d002a"_s);
++                codecs.append("avc1.4d002a"_s);
+             if (selectedTracks.audioTrack)
+-                codecs.append(ldsSafariRecorder() ? "mp4a.40.2"_s : "mp4a"_s);
++                codecs.append("mp4a"_s);
+         }
+     }
+ 
+@@ -339,7 +443,7 @@
+     GST_DEBUG("Creating container profile for mime-type %s", mimeType.ascii().data());
+     auto contentType = ContentType(mimeType);
+     auto& scanner = GStreamerRegistryScanner::singleton();
+-    if (scanner.isContentTypeSupported(GStreamerRegistryScanner::Configuration::Encoding, contentType, { }) == MediaPlayerEnums::SupportsType::IsNotSupported)
++    if (ldsSafariRecorder() ? m_ldsUnsupported : scanner.isContentTypeSupported(GStreamerRegistryScanner::Configuration::Encoding, contentType, { }) == MediaPlayerEnums::SupportsType::IsNotSupported)
+         return nullptr;
+ 
+     static bool isobmffPluginFound = false;
+@@ -352,8 +456,10 @@
+     });
+ 
+     auto mp4Variant = isobmffPluginFound ? "iso-fragmented"_s : "iso"_s;
++    if (m_ldsAudioCodec == "pcm"_s)
++        mp4Variant = "apple"_s; // mp4mux takes no PCM, qtmux does
+     StringBuilder containerCapsDescriptionBuilder;
+-    auto containerType = contentType.containerType();
++    auto containerType = contentType.containerType().convertToASCIILowercase();
+     if (containerType.endsWith("mp4"_s))
+         containerCapsDescriptionBuilder.append("video/quicktime, variant="_s, mp4Variant);
+     else if (containerType.endsWith("webm"_s))
+@@ -371,6 +477,8 @@
+         propertiesBuilder.append("element-properties-map, map={["_s);
+         if (mp4Variant == "iso-fragmented"_s)
+             propertiesBuilder.append("isofmp4mux,fragment-duration=100000000,write-mfra=1"_s);
++        else if (mp4Variant == "apple"_s)
++            propertiesBuilder.append("qtmux,fragment-duration=1000,fragment-mode=0,streamable=0"_s);
+         else {
+             GST_WARNING("isofmp4mux (shipped by gst-plugins-rs fmp4 (deprecated) and isobmff plugins) is not available, falling back to mp4mux, duration on resulting file will be invalid");
+             propertiesBuilder.append("mp4mux,fragment-duration=1000,fragment-mode=0,streamable=0,force-create-timecode-trak=1"_s);
+@@ -382,7 +490,9 @@
+ 
+     auto codecs = contentType.codecs();
+     if (selectedTracks.videoTrack) {
+-        if (codecs.isEmpty()) {
++        if (ldsSafariRecorder()) {
++            // m_videoCodec is set
++        } else if (codecs.isEmpty()) {
+             if (containerType.endsWith("mp4"_s))
+                 m_videoCodec = "avc1.4d002a"_s;
+             else if (containerType.endsWith("webm"_s))
+@@ -394,13 +504,29 @@
+         } else
+             m_videoCodec = codecs.first();
+         auto [_, videoCaps] = GStreamerCodecUtilities::capsFromCodecString(ldsEncoderCodec(m_videoCodec), { });
++        if (ldsSafariRecorder() && (gst_caps_get_size(videoCaps.get()) == 1)) {
++            // The picture gives the level, as it does in Safari.
++            videoCaps = adoptGRef(gst_caps_make_writable(videoCaps.leakRef()));
++            auto* structure = gst_caps_get_structure(videoCaps.get(), 0);
++            gst_structure_remove_fields(structure, "level", "tier", nullptr);
++            if (gstStructureGetString(structure, "profile"_s) == "baseline"_s) // what the encoder says of its stream
++                gst_structure_set(structure, "profile", G_TYPE_STRING, "constrained-baseline", nullptr);
++        }
+         GST_DEBUG("Creating video encoding profile for caps %" GST_PTR_FORMAT, videoCaps.get());
+         gst_encoding_container_profile_add_profile(profile.get(), GST_ENCODING_PROFILE(gst_encoding_video_profile_new(videoCaps.get(), nullptr, nullptr, 1)));
+     }
+ 
+     if (RefPtr audioTrack = selectedTracks.audioTrack.get()) {
+         String audioCapsName;
+-        if (codecs.contains("vorbis"_s))
++        if (ldsSafariRecorder()) {
++            audioCapsName = "audio/mpeg, mpegversion=4"_s;
++            if (m_ldsAudioCodec == "opus"_s)
++                audioCapsName = "audio/x-opus"_s;
++            else if (m_ldsAudioCodec == "alac"_s)
++                audioCapsName = "audio/x-alac"_s;
++            else if (m_ldsAudioCodec == "pcm"_s)
++                audioCapsName = "audio/x-raw, format=S16LE, layout=interleaved"_s;
++        } else if (codecs.contains("vorbis"_s))
+             audioCapsName = "audio/x-vorbis"_s;
+         else if (codecs.contains("opus"_s))
+             audioCapsName = "audio/x-opus"_s;
+@@ -515,7 +641,9 @@
+ void MediaRecorderPrivateBackend::configureVideoEncoder(GstElement* element)
+ {
+     auto encoder = WEBKIT_VIDEO_ENCODER(element);
+-    videoEncoderSetCodec(encoder, { ldsEncoderCodec(m_videoCodec), false }, { }, { }, true);
++    videoEncoderSetCodec(encoder, { ldsEncoderCodec(m_videoCodec), false, ldsSafariRecorder() }, { }, { }, true);
++    if (ldsSafariRecorder())
++        ldsPrepareRecordingEncoder(element, m_videoCodec);
+ 
+     auto bitrate = [options = m_options]() -> unsigned {
+         if (options.videoBitsPerSecond)
+--- a/Source/WebCore/platform/mediarecorder/MediaRecorderPrivateGStreamer.h
++++ b/Source/WebCore/platform/mediarecorder/MediaRecorderPrivateGStreamer.h
+@@ -80,6 +80,8 @@
+ 
+     GRefPtr<GstEncodingProfile> m_audioEncodingProfile;
+     String m_videoCodec;
++    String m_ldsAudioCodec;
++    bool m_ldsUnsupported { false };
+     GRefPtr<GstElement> m_pipeline;
+     GRefPtr<GstElement> m_src;
+     GRefPtr<GstElement> m_sink;

@@ -22,14 +22,12 @@ onmessage = async ({data, origin}) => {
     const blank = document.createElement('iframe');
     document.body.append(blank);
     const inherited = blank.contentDocument.cookie;
-    const changes = [];
-    cookieStore.onchange = e => changes.push(...e.changed, ...e.deleted);
+    let api = null;
     if (data) {
       document.cookie = 'plain=bad; Secure; SameSite=None; Path=/';
       document.cookie = 'unsafe=bad; SameSite=None; Partitioned; Path=/';
       document.cookie = 'dom='+data+'; Secure; SameSite=None; Partitioned; Path=/; Max-Age=900000';
-      await cookieStore.set({name:'api', value:data, partitioned:true, sameSite:'none'});
-      await cookieStore.delete({name:'api', partitioned:true});
+      api = await cookieStore.set({name:'api', value:data, sameSite:'none', partitioned:true}).catch(e => e.name);
       await fetch('/set?'+data, {credentials:'include'});
     }
     await fetch('/set?X', {credentials:'omit'});
@@ -63,7 +61,7 @@ onmessage = async ({data, origin}) => {
        sandbox.onload=()=>sandbox.contentWindow.postMessage(1,'*');
        onmessage=e=>ok(e.data); document.body.append(sandbox);
     });
-    parent.postMessage({before,inherited,first,opaque,after,sent,omitted,x,w,list,h,changes,ws,upgraded:document.cookie,
+    parent.postMessage({before,inherited,first,opaque,after,sent,omitted,x,w,list,h,api,ws,upgraded:document.cookie,
                         nested:nestedCookies}, '*');
   } catch (e) { parent.postMessage({error:String(e)}, '*'); }
 };
@@ -79,7 +77,7 @@ onmessage = async () => {
     document.cookie = 'plain=1; Secure; Partitioned; Path=/';
     const stored = document.cookie;
     await sleep(300);
-    await cookieStore.delete({name:'plain', partitioned:true});
+    document.cookie = 'plain=; Max-Age=0; Secure; Partitioned; Path=/';
     document.cookie = 'plain=2; Secure; Partitioned; Path=/';
     await sleep(300);
     await fetch('/drop', {credentials:'include'});
@@ -265,8 +263,9 @@ def test_top_site_cookie_jar(tmp_path, monkeypatch):
             assert set(got["upgraded"].split("; ")) == names | {"upgrade=yes"}
             assert got["omitted"] == "" and got["h"] is None
             assert {c["name"] for c in got["list"]} == {"dom", "server"}
-            if value:
-                assert [c.get("value") for c in got["changes"] if c["name"] == "api"] == [value, None]
+            # Safari's cookieStore has no partitioned cookies: it does not read the option, and a foreign frame may not
+            # set another cookie
+            assert got["api"] == ("TypeError" if value else None)
         profile = tmp_path / "profile"
         backup = webkit_cookies.export_profile(profile)
         assert len(json.loads(backup)["cookies"]) == 6

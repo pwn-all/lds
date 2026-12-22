@@ -140,13 +140,14 @@ def test_touch_bindings(url, modern):  # noqa: F811
     if modern:
         assert values == ["undefined", "undefined"]
     else:
-        assert values == [True, 2, 30, "touchstart", True, 1.5, 90, "direct", 0, False, True, True, True, True, True]
+        # Safari reads neither the scale nor the rotation from the constructor's options.
+        assert values == [True, 1, 0, "touchstart", True, 1.5, 90, "direct", 0, False, True, True, True, True, True]
 
 
 @pytest.mark.parametrize("modern", [True, False])
 def test_worker_media_source(url, modern):  # noqa: F811
     needs("media_source_workers", "0164")
-    device = profile(modern) | {"managed_media_source": True, "key_features": {"MediaSource": modern}}
+    device = profile(modern) | {"managed_media_source": True} | ({} if modern else {"media_source": "managed"})
     values = page(
         url,
         """
@@ -163,7 +164,8 @@ def test_worker_media_source(url, modern):  # noqa: F811
         """,
         device=device,
     )
-    assert values == ["undefined", None, "undefined", "undefined", "undefined"]
+    source, managed = ("function", "function") if modern else ("undefined", "function")
+    assert values == ["function", True if modern else None, source, managed, "function"]
 
 
 def test_legacy_media_keys(url):  # noqa: F811
@@ -263,6 +265,7 @@ def test_transport(url, modern):  # noqa: F811
 
 @pytest.mark.parametrize("modern", [True, False])
 def test_image_decoder_window_and_worker(url, modern):  # noqa: F811
+    """As in Safari's sources: the wanted size and the alpha option have no effect, a track stays selected."""
     needs("safari_image_decoder", "0170")
     got = page(
         url,
@@ -278,7 +281,7 @@ def test_image_decoder_window_and_worker(url, modern):  # noqa: F811
             await Promise.all([d.tracks.ready, d.completed]);
             const track = d.tracks[0];
             const values = [api, await ImageDecoder.isTypeSupported('image/png'),
-                await ImageDecoder.isTypeSupported('image/unknown'), d.type, d.complete,
+                await name(ImageDecoder.isTypeSupported('image/unknown')), d.type, d.complete,
                 d.tracks.length, d.tracks.selectedIndex, track === d.tracks.selectedTrack,
                 [...d.tracks][0] === track, track.frameCount, track.animated, track.repetitionCount, await pending];
             const first = await d.decode({frameIndex:0,completeFramesOnly:true});
@@ -321,8 +324,8 @@ def test_image_decoder_window_and_worker(url, modern):  # noqa: F811
         device=profile(modern),
     )
     expected = [
-        ["function"] * 3, True, False, "image/png", True, 1, 0, True, True, 1, False, 0, "AbortError",
-        True, True, 2, 2, True, "RangeError", -1, "InvalidStateError", 0, "InvalidStateError", True, 4, 3,
+        ["function"] * 3, True, "TypeError", "image/png", True, 1, 0, True, True, 1, False, 0, "AbortError",
+        True, True, 2, 2, True, "DataError", 0, "", 0, "InvalidStateError", True, 2, 2,
     ] if modern else ["undefined"] * 3
     assert got == [expected, expected]
 
@@ -376,60 +379,3 @@ async def test_touch_contact_and_rotation(url):  # noqa: F811
         assert contacts[-1] == [2, 11, 11, 0, "direct", 2, 90]
     finally:
         await live.close()
-
-
-def test_gstreamer_worker_media_source_gate(url):  # noqa: F811
-    """Even a caller explicitly setting the worker preference cannot bypass the platform check."""
-    needs("media_source_workers", "0164")
-    script = """
-    function run() {
-        const C = self.MediaSource || self.ManagedMediaSource;
-        if (!C) return postMessage("blocked");
-        const ms = new C(), handle = ms.handle;
-        postMessage(handle, [handle]);
-        ms.onsourceopen = async () => {
-            const types = ['audio/mp4; codecs="mp4a.40.2"', 'video/mp4; codecs="mp4a.40.2"'];
-            const sb = ms.addSourceBuffer(types[0]);
-            const segment = await new Promise(resolve => onmessage = e => resolve(e.data));
-            const update = fn => new Promise((resolve, reject) => {
-                sb.onupdateend = resolve;
-                sb.onerror = () => reject(Error("append"));
-                fn();
-            });
-            sb.mode = 'sequence';
-            for (let i = 0; ; ++i) {
-                sb.changeType(types[i % 2]);
-                if (i === 8) sb.onupdatestart = () => postMessage("appending");
-                await update(() => sb.appendBuffer(segment));
-                if (i > 2) await update(() => sb.remove(0, sb.buffered.end(0) - 0.5));
-            }
-        };
-    }
-    const v = document.querySelector('video');
-    v.muted = true;
-    const w = new Worker(URL.createObjectURL(new Blob(['('+run.toString()+')()'], {type:'text/javascript'})));
-    const result = await new Promise((resolve, reject) => {
-        w.onerror = e => reject(Error(e.message));
-        w.onmessage = async ({data}) => {
-            if (typeof data === 'string') {
-                w.terminate();
-                v.srcObject = null;
-                return resolve(data);
-            }
-            v.srcObject = data;
-            v.play().catch(() => {});
-            const stream = new AudioContext().createMediaStreamDestination().stream;
-            const recorder = new MediaRecorder(stream, {mimeType:'audio/mp4'});
-            const chunks = [];
-            recorder.ondataavailable = e => chunks.push(e.data);
-            recorder.onstop = async () => w.postMessage(await new Blob(chunks).arrayBuffer());
-            recorder.start();
-            setTimeout(() => recorder.stop(), 1000);
-        };
-    });
-    return JSON.stringify([MediaSource.canConstructInDedicatedWorker, result]);
-    """
-    out = webkit.run(
-        {}, url, action="call_async", script=script, device=profile(True), build_features={"media_source_workers"}
-    )
-    assert out["result"] == '[false,"blocked"]'

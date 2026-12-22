@@ -1,0 +1,4201 @@
+Subject: [PATCH] LDS: interfaces and language behaviour per Safari release
+
+--- a/Source/JavaScriptCore/builtins/BuiltinNames.h
++++ b/Source/JavaScriptCore/builtins/BuiltinNames.h
+@@ -209,6 +209,7 @@
+     macro(endsWith) \
+     macro(getOwnPropertyDescriptor) \
+     macro(ldsOwnKeys) \
++    macro(stack) \
+     macro(getOwnPropertyNames) \
+     macro(getOwnPropertySymbols) \
+     macro(hasOwn) \
+--- a/Source/JavaScriptCore/builtins/JSIteratorConstructor.js
++++ b/Source/JavaScriptCore/builtins/JSIteratorConstructor.js
+@@ -52,6 +52,30 @@
+     return iterator;
+ }
+ 
++@linkTimeConstant
++function getIteratorSync(obj)
++{
++    "use strict";
++
++    // GetIterator(obj, SYNC):
++    // 1. (The ASYNC kind is not applicable here.)
++    // 2.a. Let method be ? GetMethod(obj, %Symbol.iterator%).
++    var method = obj.@@iterator;
++
++    // 3. If method is undefined, throw a TypeError exception.
++    if (@isUndefinedOrNull(method))
++        @throwTypeError("Symbol.iterator is not defined");
++    if (!@isCallable(method))
++        @throwTypeError("Symbol.iterator is not callable");
++
++    // 4. Return ? GetIteratorFromMethod(obj, method).
++    var iterator = method.@call(obj);
++    if (!@isObject(iterator))
++        @throwTypeError("Iterator is not an object");
++    return iterator;
++}
++
++
+ // https://tc39.es/proposal-iterator-helpers/#sec-iterator.from
+ function from(value)
+ {
+@@ -118,150 +142,553 @@
+     return @iteratorHelperCreate(generator, null);
+ }
+ 
+-// Iterator.zip / zipKeyed acquire their iterators immediately, then step them
+-// together from an Iterator Helper. Close live iterators in reverse order.
++// Safari 27.3's Iterator.zip and zipKeyed.
+ @linkTimeConstant
+-function ldsZipIterators(inputs, options, keyed)
++function iteratorZip(iters, nextMethods, mode, padding, finishResults)
+ {
+     "use strict";
+ 
+-    if (!@isObject(inputs))
+-        @throwTypeError("Iterator.zip requires an object");
+-    if (options !== @undefined && !@isObject(options))
+-        @throwTypeError("Iterator.zip options must be an object");
+-    var mode = options === @undefined ? @undefined : options.mode;
+-    if (mode === @undefined)
+-        mode = "shortest";
+-    if (mode !== "shortest" && mode !== "longest" && mode !== "strict")
+-        @throwTypeError("Invalid Iterator.zip mode");
+-    var padding = mode === "longest" && options !== @undefined ? options.padding : @undefined;
+-    if (padding !== @undefined && !@isObject(padding))
+-        @throwTypeError("Iterator.zip padding must be an object");
+-
+-    var records = [];
+-    var append = function(value, key) {
+-        var iterator = @getIteratorFlattenable(value, true);
+-        @arrayPush(records, { iterator, key, next: iterator.next, pad: @undefined });
++    // 1. Let iterCount be the number of elements in iters.
++    var iterCount = iters.length;
++
++    // 2. Let openIters be a copy of iters.
++    var openIters = [];
++    for (var i = 0; i < iterCount; ++i)
++        @arrayPush(openIters, iters[i]);
++
++    // 4-6. The resulting Iterator Helper's single underlying iterator is a synthetic
++    // object whose return() closes every still-open iterator. It stands in for the
++    // spec's [[UnderlyingIterators]] List: closing the zip result (including via
++    // return() before the first next(), when the closure body has never run) then
++    // closes all of them. This is invoked with a return completion, so a failing
++    // return() propagates.
++    var underlyingIterators = @Object.@create(null);
++    underlyingIterators.return = function () {
++        @iteratorCloseAllNormal(openIters);
++        return { done: true, value: @undefined };
+     };
+-    var close = function(abrupt) {
+-        var failed = false;
+-        var reason;
+-        for (var i = records.length - 1; i >= 0; --i) {
+-            var iterator = records[i].iterator;
+-            if (iterator !== null) {
+-                records[i].iterator = null;
+-                try {
+-                    @iteratorGenericClose(iterator);
+-                } catch (error) {
+-                    if (!failed)
+-                        reason = error;
+-                    failed = true;
++
++    // 3. Let closure be a new Abstract Closure with no parameters that captures iters,
++    //    iterCount, openIters, mode, padding, and finishResults, and performs the
++    //    following steps when called:
++    var generator = (function*() {
++        // 3.a. If iterCount = 0, return ReturnCompletion(undefined).
++        if (iterCount === 0)
++            return;
++
++        // 3.b. Repeat,
++        for (;;) {
++            // 3.b.i. Let results be a new empty List.
++            var results = [];
++
++            // 3.b.ii. Assert: openIters is not empty.
++
++            // 3.b.iii. For each integer i such that 0 ≤ i < iterCount, in ascending order, do
++            for (var i = 0; i < iterCount; ++i) {
++                // 3.b.iii.1. Let iter be iters[i].
++                var iter = iters[i];
++                var result;
++
++                // 3.b.iii.2. If iter is null, then
++                if (iter === null) {
++                    // 3.b.iii.2.a. Assert: mode is "longest".
++                    // 3.b.iii.2.b. Let result be padding[i].
++                    result = padding[i];
++                } else {
++                    // 3.b.iii.3.a. Let result be Completion(IteratorStepValue(iter)).
++                    var stepDone;
++                    var stepValue;
++                    try {
++                        var stepResult = @iteratorGenericNext(nextMethods[i], iter);
++                        stepDone = stepResult.done;
++                        if (!stepDone)
++                            stepValue = stepResult.value;
++                    } catch (e) {
++                        // 3.b.iii.3.b. If result is an abrupt completion, then
++                        // 3.b.iii.3.b.i. Remove iter from openIters.
++                        @removeFirstFromList(openIters, iter);
++                        // 3.b.iii.3.b.ii. Return ? IteratorCloseAll(openIters, result).
++                        @closeAllIterators(openIters);
++                        throw e;
++                    }
++
++                    // 3.b.iii.3.c. Set result to ! result.
++                    // 3.b.iii.3.d. If result is DONE, then
++                    if (stepDone) {
++                        // 3.b.iii.3.d.i. Remove iter from openIters.
++                        @removeFirstFromList(openIters, iter);
++
++                        // 3.b.iii.3.d.ii. If mode is "shortest", then
++                        if (mode === "shortest") {
++                            // Return ? IteratorCloseAll(openIters, ReturnCompletion(undefined)).
++                            @iteratorCloseAllNormal(openIters);
++                            return;
++                        }
++
++                        // 3.b.iii.3.d.iii. Else if mode is "strict", then
++                        if (mode === "strict") {
++                            // 3.b.iii.3.d.iii.i. If i ≠ 0, then
++                            if (i !== 0) {
++                                // Return ? IteratorCloseAll(openIters, ThrowCompletion(a newly created TypeError object)).
++                                @closeAllIterators(openIters);
++                                @throwTypeError("Iterator.zip strict mode requires all iterables to have the same number of elements");
++                            }
++
++                            // 3.b.iii.3.d.iii.ii. For each integer k such that 1 ≤ k < iterCount, in ascending order, do
++                            for (var k = 1; k < iterCount; ++k) {
++                                // 3.b.iii.3.d.iii.ii.i. Assert: iters[k] is not null.
++                                var otherIter = iters[k];
++                                var otherDone;
++                                try {
++                                    // 3.b.iii.3.d.iii.ii.ii. Let open be Completion(IteratorStep(iters[k])). (Value is not read.)
++                                    var otherResult = @iteratorGenericNext(nextMethods[k], otherIter);
++                                    otherDone = otherResult.done;
++                                } catch (e) {
++                                    // 3.b.iii.3.d.iii.ii.iii. If open is an abrupt completion, then
++                                    // 3.b.iii.3.d.iii.ii.iii.i. Remove iters[k] from openIters.
++                                    @removeFirstFromList(openIters, otherIter);
++                                    // 3.b.iii.3.d.iii.ii.iii.ii. Return ? IteratorCloseAll(openIters, open).
++                                    @closeAllIterators(openIters);
++                                    throw e;
++                                }
++
++                                // 3.b.iii.3.d.iii.ii.v. If open is DONE, then
++                                if (otherDone) {
++                                    // 3.b.iii.3.d.iii.ii.v.i. Remove iters[k] from openIters.
++                                    @removeFirstFromList(openIters, otherIter);
++                                } else {
++                                    // 3.b.iii.3.d.iii.ii.vi.i. Return ? IteratorCloseAll(openIters, ThrowCompletion(a newly created TypeError object)).
++                                    @closeAllIterators(openIters);
++                                    @throwTypeError("Iterator.zip strict mode requires all iterables to have the same number of elements");
++                                }
++                            }
++
++                            // 3.b.iii.3.d.iii.iii. Return ReturnCompletion(undefined).
++                            return;
++                        }
++
++                        // 3.b.iii.3.d.iv. Else (mode is "longest"),
++                        // 3.b.iii.3.d.iv.ii. If openIters is empty, return ReturnCompletion(undefined).
++                        if (openIters.length === 0)
++                            return;
++                        // 3.b.iii.3.d.iv.iii. Set iters[i] to null.
++                        iters[i] = null;
++                        // 3.b.iii.3.d.iv.iv. Set result to padding[i].
++                        result = padding[i];
++                    } else {
++                        result = stepValue;
++                    }
+                 }
++
++                // 3.b.iii.4. Append result to results.
++                @arrayPush(results, result);
+             }
++
++            // 3.b.iv. Set results to finishResults(results).
++            results = finishResults(results);
++
++            // 3.b.v. Let completion be Completion(Yield(results)).
++            // 3.b.vi. If completion is an abrupt completion, then
++            // 3.b.vi.1. Return ? IteratorCloseAll(openIters, completion).
++            @ifAbruptCloseIterator(underlyingIterators, (
++                yield results
++            ));
+         }
+-        if (failed && !abrupt)
+-            throw reason;
+-        return {};
+-    };
++    })();
+ 
+-    try {
+-        if (keyed) {
+-            var keys = @Object.@ldsOwnKeys(inputs);
+-            for (var i = 0; i < keys.length; ++i) {
+-                var key = keys[i];
+-                var descriptor = @Object.@getOwnPropertyDescriptor(inputs, key);
+-                if (descriptor && descriptor.enumerable) {
+-                    var input = inputs[key];
+-                    if (input !== @undefined)
+-                        append(input, key);
+-                }
++    // 4. Let gen be CreateIteratorFromClosure(closure, "Iterator Helper", %IteratorHelperPrototype%, « [[UnderlyingIterators]] »).
++    // 5. Set gen.[[UnderlyingIterators]] to openIters.
++    // 6. Return gen.
++    return @iteratorHelperCreate(generator, underlyingIterators);
++}
++
++@linkTimeConstant
++function getOptionsObject(options)
++{
++    // 1. If options is undefined, then
++    if (options === @undefined) {
++        // 1.a. Return OrdinaryObjectCreate(null).
++        return @Object.@create(null);
++    }
++
++    // 2. If options is an Object, then
++    if (@isObject(options)) {
++        // 2.a. Return options.
++        return options;
++    }
++
++    // 3. Throw a TypeError exception.
++    @throwTypeError("Expected object or null for options argument");
++}
++
++@linkTimeConstant
++function closeAllIterators(openIters)
++{
++    "use strict";
++
++    for (var i = openIters.length - 1; i >= 0; --i) {
++        try {
++            @iteratorGenericClose(openIters[i]);
++        } catch (e) { }
++    }
++}
++
++@linkTimeConstant
++function iteratorCloseAllNormal(openIters)
++{
++    "use strict";
++
++    var error;
++    var hasError = false;
++    for (var i = openIters.length - 1; i >= 0; --i) {
++        try {
++            @iteratorGenericClose(openIters[i]);
++        } catch (e) {
++            if (!hasError) {
++                hasError = true;
++                error = e;
++            }
++        }
++    }
++    if (hasError)
++        throw error;
++}
++
++// Removes the first occurrence of |value| from |list| (an Array used as a spec List),
++// preserving the order of the remaining elements.
++@linkTimeConstant
++function removeFirstFromList(list, value)
++{
++    "use strict";
++
++    var length = list.length;
++    var shifting = false;
++    for (var i = 0; i < length; ++i) {
++        if (shifting)
++            @putByValDirect(list, i - 1, list[i]);
++        else if (list[i] === value)
++            shifting = true;
++    }
++    if (shifting)
++        list.length = length - 1;
++}
++
++function zip(iterables /*, options */)
++{
++    "use strict";
++
++    var options = @argument(1);
++
++    // 1. If iterables is not an Object, throw a TypeError exception.
++    if (!@isObject(iterables))
++        @throwTypeError("Iterator.zip expects its first argument to be an object");
++
++    // 2. Set options to ? GetOptionsObject(options).
++    options = @getOptionsObject(options);
++
++    // 3. Let mode be ? Get(options, "mode").
++    var mode = options.mode;
++
++    // 4. If mode is undefined, set mode to "shortest".
++    if (mode === @undefined)
++        mode = "shortest";
++
++    // 5. If mode is not one of "shortest", "longest", or "strict", throw a TypeError exception.
++    if (mode !== "shortest" && mode !== "longest" && mode !== "strict")
++        @throwTypeError("Expected \"shortest\", \"longest\" or \"strict\" for options.mode");
++
++    // 6. Let paddingOption be undefined.
++    var paddingOption = @undefined;
++
++    // 7. If mode is "longest", then
++    if (mode === "longest") {
++        // 7.a. Set paddingOption to ? Get(options, "padding").
++        paddingOption = options.padding;
++        // 7.b. If paddingOption is not undefined and paddingOption is not an Object, throw a TypeError exception.
++        if (paddingOption !== @undefined && !@isObject(paddingOption))
++            @throwTypeError("Expected options.padding to be an object");
++    }
++
++    // 8. Let iters be a new empty List.
++    var iters = [];
++    var nextMethods = [];
++
++    // 9. Let padding be a new empty List.
++    var padding = [];
++
++    // 10. Let inputIter be ? GetIterator(iterables, SYNC).
++    var inputIter = @getIteratorSync(iterables);
++    var inputIterNextMethod = inputIter.next;
++
++    // 11. Let next be NOT-STARTED.
++    // 12. Repeat, while next is not DONE,
++    for (;;) {
++        var done;
++        var value;
++        try {
++            // 12.a. Set next to Completion(IteratorStepValue(inputIter)).
++            var result = @iteratorGenericNext(inputIterNextMethod, inputIter);
++            done = result.done;
++            if (!done)
++                value = result.value;
++        } catch (e) {
++            // 12.b. IfAbruptCloseIterators(next, iters).
++            @closeAllIterators(iters);
++            throw e;
++        }
++
++        // 12.c. If next is not DONE, then
++        if (done)
++            break;
++
++        var iter;
++        var iterNextMethod;
++        try {
++            // 12.c.i. Let iter be Completion(GetIteratorFlattenable(next, REJECT-PRIMITIVES)).
++            iter = @getIteratorFlattenable(value, /* rejectStrings: */ true);
++            iterNextMethod = iter.next;
++        } catch (e) {
++            // 12.c.ii. IfAbruptCloseIterators(iter, the list-concatenation of « inputIter » and iters).
++            @closeAllIterators(iters);
++            try {
++                @iteratorGenericClose(inputIter);
++            } catch (e2) { }
++            throw e;
++        }
++
++        // 12.c.iii. Append iter to iters.
++        @arrayPush(iters, iter);
++        @arrayPush(nextMethods, iterNextMethod);
++    }
++
++    // 13. Let iterCount be the number of elements in iters.
++    var iterCount = iters.length;
++
++    // 14. If mode is "longest", then
++    if (mode === "longest") {
++        // 14.a. If paddingOption is undefined, then
++        if (paddingOption === @undefined) {
++            // 14.a.i. Perform the following steps iterCount times:
++            for (var i = 0; i < iterCount; ++i) {
++                // 14.a.i.1. Append undefined to padding.
++                @arrayPush(padding, @undefined);
+             }
+         } else {
+-            for (var item of inputs) {
++            // 14.b.i. Let paddingIter be Completion(GetIterator(paddingOption, SYNC)).
++            var paddingIter;
++            var paddingIterNextMethod;
++            try {
++                paddingIter = @getIteratorSync(paddingOption);
++                paddingIterNextMethod = paddingIter.next;
++            } catch (e) {
++                // 14.b.ii. IfAbruptCloseIterators(paddingIter, iters).
++                @closeAllIterators(iters);
++                throw e;
++            }
++
++            // 14.b.iii. Let usingIterator be true.
++            var usingIterator = true;
++
++            // 14.b.iv. Perform the following steps iterCount times:
++            for (var i = 0; i < iterCount; ++i) {
++                // 14.b.iv.1. If usingIterator is true, then
++                if (usingIterator) {
++                    var paddingDone;
++                    var paddingValue;
++                    try {
++                        // 14.b.iv.1.a. Set next to Completion(IteratorStepValue(paddingIter)).
++                        var paddingResult = @iteratorGenericNext(paddingIterNextMethod, paddingIter);
++                        paddingDone = paddingResult.done;
++                        if (!paddingDone)
++                            paddingValue = paddingResult.value;
++                    } catch (e) {
++                        // 14.b.iv.1.b. IfAbruptCloseIterators(next, iters).
++                        @closeAllIterators(iters);
++                        throw e;
++                    }
++
++                    // 14.b.iv.1.c. If next is DONE, then
++                    if (paddingDone) {
++                        // 14.b.iv.1.c.i. Set usingIterator to false.
++                        usingIterator = false;
++                    } else {
++                        // 14.b.iv.1.d.i. Append next to padding.
++                        @arrayPush(padding, paddingValue);
++                    }
++                }
++
++                // 14.b.iv.2. If usingIterator is false, append undefined to padding.
++                if (!usingIterator)
++                    @arrayPush(padding, @undefined);
++            }
++
++            // 14.b.v. If usingIterator is true, then
++            if (usingIterator) {
+                 try {
+-                    append(item, records.length);
+-                } catch (error) {
+-                    // Close the collected iterators before for-of closes inputs.
+-                    close(true);
+-                    throw error;
++                    // 14.b.v.1. Let completion be Completion(IteratorClose(paddingIter, NormalCompletion(UNUSED))).
++                    @iteratorGenericClose(paddingIter);
++                } catch (e) {
++                    // 14.b.v.2. IfAbruptCloseIterators(completion, iters).
++                    @closeAllIterators(iters);
++                    throw e;
+                 }
+             }
+         }
+-        if (padding !== @undefined) {
+-            if (keyed) {
+-                for (var i = 0; i < records.length; ++i)
+-                    records[i].pad = padding[records[i].key];
+-            } else {
+-                var paddingIterator = padding.@@iterator.@call(padding);
+-                if (!@isObject(paddingIterator))
+-                    @throwTypeError("Iterator.zip padding must be iterable");
+-                var next = paddingIterator.next;
+-                for (var i = 0; i < records.length; ++i) {
+-                    var result = @iteratorGenericNext(next, paddingIterator);
+-                    if (result.done)
+-                        break;
+-                    records[i].pad = result.value;
++    }
++
++    // 15. Let finishResults be a new Abstract Closure with parameters (results) that captures nothing and performs the following steps when called:
++    var finishResults = (results) => {
++        // 15.a. Return CreateArrayFromList(results).
++        return results;
++    };
++
++    // 16. Return IteratorZip(iters, mode, padding, finishResults).
++    return @iteratorZip(iters, nextMethods, mode, padding, finishResults);
++}
++
++function zipKeyed(iterables /*, options */)
++{
++    "use strict";
++
++    var options = @argument(1);
++
++    // 1. If iterables is not an Object, throw a TypeError exception.
++    if (!@isObject(iterables))
++        @throwTypeError("Iterator.zipKeyed expects its first argument to be an object");
++
++    // 2. Set options to ? GetOptionsObject(options).
++    options = @getOptionsObject(options);
++
++    // 3. Let mode be ? Get(options, "mode").
++    var mode = options.mode;
++
++    // 4. If mode is undefined, set mode to "shortest".
++    if (mode === @undefined)
++        mode = "shortest";
++
++    // 5. If mode is not one of "shortest", "longest", or "strict", throw a TypeError exception.
++    if (mode !== "shortest" && mode !== "longest" && mode !== "strict")
++        @throwTypeError("Expected \"shortest\", \"longest\" or \"strict\" for options.mode");
++
++    // 6. Let paddingOption be undefined.
++    var paddingOption = @undefined;
++
++    // 7. If mode is "longest", then
++    if (mode === "longest") {
++        // 7.a. Set paddingOption to ? Get(options, "padding").
++        paddingOption = options.padding;
++        // 7.b. If paddingOption is not undefined and paddingOption is not an Object, throw a TypeError exception.
++        if (paddingOption !== @undefined && !@isObject(paddingOption))
++            @throwTypeError("Expected options.padding to be an object");
++    }
++
++    // 8. Let iters be a new empty List.
++    var iters = [];
++    var nextMethods = [];
++
++    // 9. Let padding be a new empty List.
++    var padding = [];
++
++    // 10. Let allKeys be ? iterables.[[OwnPropertyKeys]]().
++    var allKeys = @Object.@ldsOwnKeys(iterables);
++
++    // 11. Let keys be a new empty List.
++    var keys = [];
++
++    // 12. For each element key of allKeys, do
++    var allKeysCount = allKeys.length;
++    for (var k = 0; k < allKeysCount; ++k) {
++        var key = allKeys[k];
++
++        // 12.a. Let desc be Completion(iterables.[[GetOwnProperty]](key)).
++        var desc;
++        try {
++            desc = @Object.@getOwnPropertyDescriptor(iterables, key);
++        } catch (e) {
++            // 12.b. IfAbruptCloseIterators(desc, iters).
++            @closeAllIterators(iters);
++            throw e;
++        }
++
++        // 12.c. If desc is not undefined and desc.[[Enumerable]] is true, then
++        if (desc !== @undefined && desc.enumerable) {
++            // 12.c.i. Let value be Completion(Get(iterables, key)).
++            var value;
++            try {
++                value = iterables[key];
++            } catch (e) {
++                // 12.c.ii. IfAbruptCloseIterators(value, iters).
++                @closeAllIterators(iters);
++                throw e;
++            }
++
++            // 12.c.iii. If value is not undefined, then
++            if (value !== @undefined) {
++                // 12.c.iii.1. Append key to keys.
++                @arrayPush(keys, key);
++
++                // 12.c.iii.2. Let iter be Completion(GetIteratorFlattenable(value, REJECT-PRIMITIVES)).
++                var iter;
++                var iterNextMethod;
++                try {
++                    iter = @getIteratorFlattenable(value, /* rejectStrings: */ true);
++                    iterNextMethod = iter.next;
++                } catch (e) {
++                    // 12.c.iii.3. IfAbruptCloseIterators(iter, iters).
++                    @closeAllIterators(iters);
++                    throw e;
+                 }
+-                if (i === records.length)
+-                    @iteratorGenericClose(paddingIterator);
++
++                // 12.c.iii.4. Append iter to iters.
++                @arrayPush(iters, iter);
++                @arrayPush(nextMethods, iterNextMethod);
+             }
+         }
+-    } catch (error) {
+-        close(true);
+-        throw error;
+     }
+ 
+-    var generator = (function*() {
+-        var active = records.length;
+-        try {
+-            while (active) {
+-                var row = keyed ? @Object.@create(null) : [];
+-                for (var i = 0; i < records.length; ++i) {
+-                    var record = records[i];
+-                    var value = record.pad;
+-                    var iterator = record.iterator;
+-                    if (iterator !== null) {
+-                        record.iterator = null;
+-                        var result = @iteratorGenericNext(record.next, iterator);
+-                        if (result.done) {
+-                            --active;
+-                            if (mode === "shortest")
+-                                return;
+-                            if (mode === "strict" && active !== records.length - i - 1)
+-                                @throwTypeError("Iterator.zip inputs have different lengths");
+-                        } else {
+-                            if (mode === "strict" && active !== records.length) {
+-                                // A mismatch check steps without reading value.
+-                                record.iterator = iterator;
+-                                @throwTypeError("Iterator.zip inputs have different lengths");
+-                            }
+-                            value = result.value;
+-                            record.iterator = iterator;
+-                        }
+-                    }
+-                    @putByValDirect(row, record.key, value);
++    // 13. Let iterCount be the number of elements in iters.
++    var iterCount = iters.length;
++
++    // 14. If mode is "longest", then
++    if (mode === "longest") {
++        // 14.a. If paddingOption is undefined, then
++        if (paddingOption === @undefined) {
++            // 14.a.i. Perform the following steps iterCount times:
++            for (var i = 0; i < iterCount; ++i) {
++                // 14.a.i.1. Append undefined to padding.
++                @arrayPush(padding, @undefined);
++            }
++        } else {
++            // 14.b.i. For each element key of keys, do
++            for (var i = 0; i < iterCount; ++i) {
++                // 14.b.i.1. Let value be Completion(Get(paddingOption, key)).
++                var paddingValue;
++                try {
++                    paddingValue = paddingOption[keys[i]];
++                } catch (e) {
++                    // 14.b.i.2. IfAbruptCloseIterators(value, iters).
++                    @closeAllIterators(iters);
++                    throw e;
+                 }
+-                if (active)
+-                    yield row;
++                // 14.b.i.3. Append value to padding.
++                @arrayPush(padding, paddingValue);
+             }
+-        } catch (error) {
+-            close(true);
+-            throw error;
+-        } finally {
+-            close(false);
+         }
+-    })();
+-    return @iteratorHelperCreate(generator, { return: function() { return close(false); } });
+-}
++    }
+ 
+-function zip(iterables)
+-{
+-    "use strict";
+-    return @ldsZipIterators(iterables, arguments[1], false);
+-}
++    // 15. Let finishResults be a new Abstract Closure with parameters (results) that captures keys and iterCount and performs the following steps when called:
++    var finishResults = (results) => {
++        // 15.a. Let obj be OrdinaryObjectCreate(null).
++        var obj = @Object.@create(null);
++        // 15.b. For each integer i such that 0 ≤ i < iterCount, in ascending order, do
++        for (var i = 0; i < iterCount; ++i) {
++            // 15.b.i. Perform ! CreateDataPropertyOrThrow(obj, keys[i], results[i]).
++            @putByValDirect(obj, keys[i], results[i]);
++        }
++        // 15.c. Return obj.
++        return obj;
++    };
+ 
+-function zipKeyed(iterables)
+-{
+-    "use strict";
+-    return @ldsZipIterators(iterables, arguments[1], true);
++    // 16. Return IteratorZip(iters, mode, padding, finishResults).
++    return @iteratorZip(iters, nextMethods, mode, padding, finishResults);
+ }
+--- a/Source/JavaScriptCore/builtins/JSIteratorPrototype.js
++++ b/Source/JavaScriptCore/builtins/JSIteratorPrototype.js
+@@ -395,13 +395,21 @@
+     if (!@isObject(this))
+         @throwTypeError("Iterator.prototype.chunks requires that |this| be an Object.");
+ 
+-    var numChunkSize = @toNumber(chunkSize);
+-    if (numChunkSize !== numChunkSize)
+-        @throwRangeError("Iterator.prototype.chunks requires that first argument not be NaN.");
+-
+-    var intChunkSize = @toIntegerOrInfinity(numChunkSize);
+-    if (intChunkSize < 1 || intChunkSize > @MAX_ARRAY_INDEX)
+-        @throwRangeError("Iterator.prototype.chunks requires that first argument be between 1 and 2**32 - 1.");
++    if (typeof chunkSize !== "number" || chunkSize % 1 !== 0) {
++        try {
++            @iteratorGenericClose(this);
++        } finally {
++            @throwTypeError("Iterator.prototype.chunks requires that first argument be an integral Number.");
++        }
++    }
++
++    if (chunkSize < 1 || chunkSize > 4294967295) {
++        try {
++            @iteratorGenericClose(this);
++        } finally {
++            @throwRangeError("Iterator.prototype.chunks requires that first argument be between 1 and 2**32 - 1.");
++        }
++    }
+ 
+     var iterated = this;
+     var iteratedNextMethod = this.next;
+@@ -419,7 +427,7 @@
+ 
+             @arrayPush(buffer, result.value);
+ 
+-            if (buffer.length === intChunkSize) {
++            if (buffer.length === chunkSize) {
+                 @ifAbruptCloseIterator(iterated, (
+                     yield buffer
+                 ));
+@@ -440,17 +448,32 @@
+     if (!@isObject(this))
+         @throwTypeError("Iterator.prototype.windows requires that |this| be an Object.");
+ 
+-    var numWindowSize = @toNumber(windowSize);
+-    if (numWindowSize !== numWindowSize)
+-        @throwRangeError("Iterator.prototype.windows requires that first argument not be NaN.");
+-
+-    var intWindowSize = @toIntegerOrInfinity(numWindowSize);
+-    if (intWindowSize < 1 || intWindowSize > @MAX_ARRAY_INDEX)
+-        @throwRangeError("Iterator.prototype.windows requires that first argument be between 1 and 2**32 - 1.");
+-
+-    var undersized = @argument(1) ?? "only-full";
+-    if (undersized !== "only-full" && undersized !== "allow-partial")
+-        @throwTypeError("Iterator.prototype.windows requires that second argument be \"only-full\" or \"allow-partial\".");
++    if (typeof windowSize !== "number" || windowSize % 1 !== 0) {
++        try {
++            @iteratorGenericClose(this);
++        } finally {
++            @throwTypeError("Iterator.prototype.windows requires that first argument be an integral Number.");
++        }
++    }
++
++    if (windowSize < 1 || windowSize > 4294967295) {
++        try {
++            @iteratorGenericClose(this);
++        } finally {
++            @throwRangeError("Iterator.prototype.windows requires that first argument be between 1 and 2**32 - 1.");
++        }
++    }
++
++    var undersized = @argument(1);
++    if (undersized === @undefined)
++        undersized = "only-full";
++    else if (undersized !== "only-full" && undersized !== "allow-partial") {
++        try {
++            @iteratorGenericClose(this);
++        } finally {
++            @throwTypeError("Iterator.prototype.windows requires that second argument be \"only-full\" or \"allow-partial\".");
++        }
++    }
+ 
+     var iterated = this;
+     var iteratedNextMethod = this.next;
+@@ -461,19 +484,19 @@
+         for (;;) {
+             var result = @iteratorGenericNext(iteratedNextMethod, iterated);
+             if (result.done) {
+-                if (undersized === "allow-partial" && buffer.length && buffer.length < intWindowSize)
++                if (undersized === "allow-partial" && buffer.length && buffer.length < windowSize)
+                     yield buffer;
+                 return;
+             }
+ 
+-            if (buffer.length === intWindowSize) {
++            if (buffer.length === windowSize) {
+                 for (var i = 0; i < buffer.length - 1; ++i)
+                     buffer[i] = buffer[i + 1];
+                 buffer[buffer.length - 1] = result.value;
+             } else
+                 @arrayPush(buffer, result.value);
+ 
+-            if (buffer.length === intWindowSize) {
++            if (buffer.length === windowSize) {
+                 var copy = @newArrayWithSize(buffer.length);
+                 for (var i = 0; i < buffer.length; ++i)
+                     copy[i] = buffer[i];
+--- a/Source/JavaScriptCore/builtins/PromiseConstructor.js
++++ b/Source/JavaScriptCore/builtins/PromiseConstructor.js
+@@ -34,6 +34,16 @@
+     for (var i = 1; i < @argumentCount(); i++)
+         @putByValDirect(args, i - 1, arguments[i]);
+ 
++    if (@ldsSafari27) {
++        // Safari 27.3: a promise of this constructor is returned as it is.
++        try {
++            var result = callback.@apply(@undefined, args);
++        } catch (error) {
++            return @promiseReject(this, error);
++        }
++        return @promiseResolve(this, result);
++    }
++
+     var promiseCapability = @newPromiseCapability(this);
+     try {
+         var value = callback.@apply(@undefined, args);
+--- a/Source/JavaScriptCore/bytecode/BytecodeIntrinsicRegistry.cpp
++++ b/Source/JavaScriptCore/bytecode/BytecodeIntrinsicRegistry.cpp
+@@ -73,6 +73,7 @@
+     m_iterationKindKey.set(m_vm, jsNumber(static_cast<unsigned>(IterationKind::Keys)));
+     m_iterationKindValue.set(m_vm, jsNumber(static_cast<unsigned>(IterationKind::Values)));
+     m_iterationKindEntries.set(m_vm, jsNumber(static_cast<unsigned>(IterationKind::Entries)));
++    m_ldsSafari27.set(m_vm, jsBoolean(Options::ldsSafari27()));
+     m_MAX_ARRAY_INDEX.set(m_vm, jsNumber(MAX_ARRAY_INDEX));
+     m_MAX_STRING_LENGTH.set(m_vm, jsNumber(JSString::MaxLength));
+     m_MAX_SAFE_INTEGER.set(m_vm, jsDoubleNumber(maxSafeInteger()));
+--- a/Source/JavaScriptCore/bytecode/BytecodeIntrinsicRegistry.h
++++ b/Source/JavaScriptCore/bytecode/BytecodeIntrinsicRegistry.h
+@@ -113,6 +113,7 @@
+     macro(iterationKindKey) \
+     macro(iterationKindValue) \
+     macro(iterationKindEntries) \
++    macro(ldsSafari27) \
+     macro(MAX_ARRAY_INDEX) \
+     macro(MAX_STRING_LENGTH) \
+     macro(MAX_SAFE_INTEGER) \
+--- a/Source/JavaScriptCore/parser/SourceProvider.h
++++ b/Source/JavaScriptCore/parser/SourceProvider.h
+@@ -54,6 +54,7 @@
+     Module,
+     WebAssembly,
+     JSON,
++    Text,
+     ImportMap,
+ };
+ 
+@@ -90,7 +91,7 @@
+ 
+     TextPosition startPosition() const { return m_startPosition; }
+     SourceProviderSourceType sourceType() const { return m_sourceType; }
+-    bool isModuleType() const { return m_sourceType == SourceProviderSourceType::Module || m_sourceType == SourceProviderSourceType::JSON; }
++    bool isModuleType() const { return m_sourceType == SourceProviderSourceType::Module || m_sourceType == SourceProviderSourceType::JSON || m_sourceType == SourceProviderSourceType::Text; }
+ 
+     SourceID asID()
+     {
+--- a/Source/JavaScriptCore/runtime/AbstractModuleRecord.cpp
++++ b/Source/JavaScriptCore/runtime/AbstractModuleRecord.cpp
+@@ -1416,8 +1416,8 @@
+ {
+     if (is<JSModuleRecord>(this))
+         return ScriptFetchParameters::JavaScript;
+-    if (is<SyntheticModuleRecord>(this))
+-        return ScriptFetchParameters::JSON;
++    if (auto* synthetic = dynamicDowncast<SyntheticModuleRecord>(this))
++        return synthetic->syntheticModuleType();
+ #if ENABLE(WEBASSEMBLY)
+     if (is<WebAssemblyModuleRecord>(this))
+         return ScriptFetchParameters::WebAssembly;
+--- a/Source/JavaScriptCore/runtime/CloneSerializerBase.h
++++ b/Source/JavaScriptCore/runtime/CloneSerializerBase.h
+@@ -431,7 +431,8 @@
+             dumpBigIntData(bigIntValue);
+             return true;
+         }
+-        if (auto* errorInstance = dynamicDowncast<ErrorInstance>(obj)) {
++        // An embedder's error (DOMException) is Derived's to write.
++        if (auto* errorInstance = dynamicDowncast<ErrorInstance>(obj); errorInstance && errorInstance->classInfo() == ErrorInstance::info()) {
+             auto errorInformation = extractErrorInformationFromErrorInstance(m_lexicalGlobalObject, *errorInstance);
+             if (!errorInformation)
+                 return false;
+--- a/Source/JavaScriptCore/runtime/Completion.cpp
++++ b/Source/JavaScriptCore/runtime/Completion.cpp
+@@ -203,6 +203,8 @@
+     switch (source.provider()->sourceType()) {
+     case SourceProviderSourceType::JSON:
+         return ScriptFetchParameters::Type::JSON;
++    case SourceProviderSourceType::Text:
++        return ScriptFetchParameters::Type::Text;
+     case SourceProviderSourceType::WebAssembly:
+         return ScriptFetchParameters::Type::WebAssembly;
+     case SourceProviderSourceType::Module:
+--- a/Source/JavaScriptCore/runtime/ErrorInstance.cpp
++++ b/Source/JavaScriptCore/runtime/ErrorInstance.cpp
+@@ -176,6 +176,31 @@
+         putDirect(vm, vm.propertyNames->cause, jsString(vm, WTF::move(cause)), static_cast<unsigned>(PropertyAttribute::DontEnum));
+ }
+ 
++void ErrorInstance::finishCreationForEmbedderError(VM& vm, IsError isError)
++{
++    Base::finishCreation(vm);
++    ASSERT(inherits(info()));
++
++    if (isError == IsError::No) {
++        m_errorInfoMaterialized = true;
++        return;
++    }
++
++    // Read the frames now: the garbage collector does not visit the weak frames of the embedder's cells.
++    if (auto stackTrace = getStackTrace(vm, this, true); stackTrace && !stackTrace->isEmpty()) {
++        getLineColumnAndSource(vm, stackTrace.get(), m_lineColumn, m_sourceURL);
++        m_stackString = Interpreter::stackTraceAsString(vm, *stackTrace);
++    }
++}
++
++void ErrorInstance::setErrorInfoForEmbedderError(LineColumn lineColumn, String&& sourceURL, String&& stackString)
++{
++    ASSERT(!m_errorInfoMaterialized);
++    m_lineColumn = lineColumn;
++    m_sourceURL = WTF::move(sourceURL);
++    m_stackString = WTF::move(stackString);
++}
++
+ // Based on ErrorPrototype's errorProtoFuncToString(), but is modified to
+ // have no observable side effects to the user (i.e. does not call proxies,
+ // and getters).
+--- a/Source/JavaScriptCore/runtime/ErrorInstance.h
++++ b/Source/JavaScriptCore/runtime/ErrorInstance.h
+@@ -114,20 +114,27 @@
+             m_stackPropertyAlreadyMaterialized = true;
+     }
+ 
++    // Safari 27.3: a cloned DOMException keeps its original's line, column, sourceURL and stack.
++    JS_EXPORT_PRIVATE void setErrorInfoForEmbedderError(LineColumn, String&& sourceURL, String&& stackString);
++
+     void finalizeUnconditionally(VM&, CollectionScope);
+ 
+ protected:
+-    explicit ErrorInstance(VM&, Structure*, ErrorType);
++    JS_EXPORT_PRIVATE explicit ErrorInstance(VM&, Structure*, ErrorType);
+ 
+     void finishCreation(VM&, const String& message, JSValue cause, SourceAppender = nullptr, RuntimeType = TypeNothing, bool useCurrentFrame = true, JSCell* subclassCaller = nullptr);
+     void finishCreation(VM&, const String& message, JSValue cause, JSCell* owner, CallLinkInfo*);
+     void finishCreation(VM&, String&& message, LineColumn, String&& sourceURL, String&& stackString, String&& cause);
+ 
+-    static bool getOwnPropertySlot(JSObject*, JSGlobalObject*, PropertyName, PropertySlot&);
+-    static void getOwnSpecialPropertyNames(JSObject*, JSGlobalObject*, PropertyNameArrayBuilder&, DontEnumPropertiesMode);
+-    static bool defineOwnProperty(JSObject*, JSGlobalObject*, PropertyName, const PropertyDescriptor&, bool shouldThrow);
+-    static bool put(JSCell*, JSGlobalObject*, PropertyName, JSValue, PutPropertySlot&);
+-    static bool deleteProperty(JSCell*, JSGlobalObject*, PropertyName, DeletePropertySlot&);
++    // For DOMException's wrappers: an error with a stack (Safari 27.3) or a plain object (IsError::No), "message" is the embedder's.
++    enum class IsError : bool { No, Yes };
++    JS_EXPORT_PRIVATE void finishCreationForEmbedderError(VM&, IsError);
++
++    JS_EXPORT_PRIVATE static bool getOwnPropertySlot(JSObject*, JSGlobalObject*, PropertyName, PropertySlot&);
++    JS_EXPORT_PRIVATE static void getOwnSpecialPropertyNames(JSObject*, JSGlobalObject*, PropertyNameArrayBuilder&, DontEnumPropertiesMode);
++    JS_EXPORT_PRIVATE static bool defineOwnProperty(JSObject*, JSGlobalObject*, PropertyName, const PropertyDescriptor&, bool shouldThrow);
++    JS_EXPORT_PRIVATE static bool put(JSCell*, JSGlobalObject*, PropertyName, JSValue, PutPropertySlot&);
++    JS_EXPORT_PRIVATE static bool deleteProperty(JSCell*, JSGlobalObject*, PropertyName, DeletePropertySlot&);
+ 
+     void computeErrorInfo(VM&);
+ 
+--- a/Source/JavaScriptCore/runtime/IntlDurationFormat.cpp
++++ b/Source/JavaScriptCore/runtime/IntlDurationFormat.cpp
+@@ -602,7 +602,7 @@
+                 bool needsFormatMinutes = (needsFormatHours && needsFormatSeconds) || duration[TemporalUnit::Minute] || durationFormat->units()[static_cast<unsigned>(TemporalUnit::Minute)].display() != IntlDurationFormat::Display::Auto;
+ 
+                 bool needsFormat = (unit == TemporalUnit::Hour && needsFormatHours) || (unit == TemporalUnit::Minute && needsFormatMinutes) || (unit == TemporalUnit::Second && needsFormatSeconds);
+-                bool needsSeparator = (unit == TemporalUnit::Hour && needsFormatHours && needsFormatMinutes) || (unit == TemporalUnit::Minute && needsFormatSeconds);
++                bool needsSeparator = (unit == TemporalUnit::Hour && needsFormatHours && needsFormatMinutes) || (unit == TemporalUnit::Minute && needsFormatSeconds && (needsFormatMinutes || !Options::ldsSafari27()));
+ 
+                 if (needsFormat) {
+                     adjustSignDisplay();
+--- a/Source/JavaScriptCore/runtime/IntlLocale.cpp
++++ b/Source/JavaScriptCore/runtime/IntlLocale.cpp
+@@ -861,6 +861,10 @@
+         return nullptr;
+     }
+ 
++    // Safari 27.3 sorts the list.
++    if (Options::ldsSafari27())
++        std::ranges::sort(elements, WTF::codePointCompareLessThan);
++
+     RELEASE_AND_RETURN(scope, createArrayFromStringVector(globalObject, WTF::move(elements)));
+ }
+ 
+@@ -970,6 +974,10 @@
+         return { };
+     }
+ 
++    // Safari 27.3 sorts the list.
++    if (Options::ldsSafari27())
++        std::ranges::sort(elements, WTF::codePointCompareLessThan);
++
+     RELEASE_AND_RETURN(scope, createArrayFromStringVector(globalObject, WTF::move(elements)));
+ }
+ 
+--- a/Source/JavaScriptCore/runtime/IntlPluralRules.cpp
++++ b/Source/JavaScriptCore/runtime/IntlPluralRules.cpp
+@@ -271,6 +271,34 @@
+     return jsString(vm, String(WTF::move(buffer)));
+ }
+ 
++JSValue IntlPluralRules::select(JSGlobalObject* globalObject, IntlMathematicalValue&& targetValue) const
++{
++    ASSERT(m_pluralRules);
++
++    VM& vm = globalObject->vm();
++    auto scope = DECLARE_THROW_SCOPE(vm);
++
++    if (targetValue.numberType() == IntlMathematicalValue::NumberType::NaN || targetValue.numberType() == IntlMathematicalValue::NumberType::Infinity)
++        return jsNontrivialString(vm, "other"_s);
++
++    targetValue.ensureNonDouble();
++    const auto& string = targetValue.getString();
++
++    UErrorCode status = U_ZERO_ERROR;
++
++    auto formattedNumber = std::unique_ptr<UFormattedNumber, ICUDeleter<unumf_closeResult>>(unumf_openResult(&status));
++    if (U_FAILURE(status))
++        return throwTypeError(globalObject, scope, "failed to select plural value"_s);
++    unumf_formatDecimal(m_numberFormatter.get(), string.data(), string.length(), formattedNumber.get(), &status);
++    if (U_FAILURE(status))
++        return throwTypeError(globalObject, scope, "failed to select plural value"_s);
++    Vector<char16_t, 32> buffer;
++    status = callBufferProducingFunction(uplrules_selectFormatted, m_pluralRules.get(), formattedNumber.get(), buffer);
++    if (U_FAILURE(status))
++        return throwTypeError(globalObject, scope, "failed to select plural value"_s);
++    return jsString(vm, String(WTF::move(buffer)));
++}
++
+ JSValue IntlPluralRules::selectRange(JSGlobalObject* globalObject, double start, double end) const
+ {
+     ASSERT(m_numberRangeFormatter);
+@@ -290,6 +318,38 @@
+     if (U_FAILURE(status))
+         return throwTypeError(globalObject, scope, "failed to select range of plural value"_s);
+ 
++    Vector<char16_t, 32> buffer;
++    status = callBufferProducingFunction(uplrules_selectForRange, m_pluralRules.get(), range.get(), buffer);
++    if (U_FAILURE(status))
++        return throwTypeError(globalObject, scope, "failed to select plural value"_s);
++    return jsString(vm, String(WTF::move(buffer)));
++}
++
++JSValue IntlPluralRules::selectRange(JSGlobalObject* globalObject, IntlMathematicalValue&& start, IntlMathematicalValue&& end) const
++{
++    ASSERT(m_numberRangeFormatter);
++
++    VM& vm = globalObject->vm();
++    auto scope = DECLARE_THROW_SCOPE(vm);
++
++    if (start.numberType() == IntlMathematicalValue::NumberType::NaN || end.numberType() == IntlMathematicalValue::NumberType::NaN)
++        return throwRangeError(globalObject, scope, "Passed numbers are out of range"_s);
++
++    start.ensureNonDouble();
++    end.ensureNonDouble();
++
++    const auto& startString = start.getString();
++    const auto& endString = end.getString();
++
++    UErrorCode status = U_ZERO_ERROR;
++    auto range = std::unique_ptr<UFormattedNumberRange, ICUDeleter<unumrf_closeResult>>(unumrf_openResult(&status));
++    if (U_FAILURE(status))
++        return throwTypeError(globalObject, scope, "failed to select range of plural value"_s);
++
++    unumrf_formatDecimalRange(m_numberRangeFormatter.get(), startString.data(), startString.length(), endString.data(), endString.length(), range.get(), &status);
++    if (U_FAILURE(status))
++        return throwTypeError(globalObject, scope, "failed to select range of plural value"_s);
++
+     Vector<char16_t, 32> buffer;
+     status = callBufferProducingFunction(uplrules_selectForRange, m_pluralRules.get(), range.get(), buffer);
+     if (U_FAILURE(status))
+--- a/Source/JavaScriptCore/runtime/IntlPluralRules.h
++++ b/Source/JavaScriptCore/runtime/IntlPluralRules.h
+@@ -73,6 +73,8 @@
+ 
+     void initializePluralRules(JSGlobalObject*, JSValue locales, JSValue options);
+     JSValue select(JSGlobalObject*, double value) const;
++    JSValue select(JSGlobalObject*, IntlMathematicalValue&&) const;
++    JSValue selectRange(JSGlobalObject*, IntlMathematicalValue&& start, IntlMathematicalValue&& end) const;
+     JSValue selectRange(JSGlobalObject*, double start, double end) const;
+     JSObject* resolvedOptions(JSGlobalObject*) const;
+ 
+--- a/Source/JavaScriptCore/runtime/IntlPluralRulesPrototype.cpp
++++ b/Source/JavaScriptCore/runtime/IntlPluralRulesPrototype.cpp
+@@ -27,6 +27,7 @@
+ #include "config.h"
+ #include "IntlPluralRulesPrototype.h"
+ 
++#include "IntlNumberFormatInlines.h"
+ #include "IntlPluralRules.h"
+ #include "JSCInlines.h"
+ 
+@@ -89,6 +90,15 @@
+     if (!pluralRules) [[unlikely]]
+         return JSValue::encode(throwTypeError(globalObject, scope, "Intl.PluralRules.prototype.select called on value that's not a PluralRules"_s));
+ 
++    if (Options::ldsSafari27()) {
++        // Safari 27.3 takes BigInts and decimal strings with all their digits.
++        auto value = toIntlMathematicalValue(globalObject, callFrame->argument(0));
++        RETURN_IF_EXCEPTION(scope, { });
++        if (auto number = value.tryGetDouble()) [[likely]]
++            RELEASE_AND_RETURN(scope, JSValue::encode(pluralRules->select(globalObject, *number)));
++        RELEASE_AND_RETURN(scope, JSValue::encode(pluralRules->select(globalObject, WTF::move(value))));
++    }
++
+     double value = callFrame->argument(0).toNumber(globalObject);
+     RETURN_IF_EXCEPTION(scope, encodedJSValue());
+ 
+@@ -111,6 +121,18 @@
+     if (startValue.isUndefined() || endValue.isUndefined())
+         return throwVMTypeError(globalObject, scope, "start or end is undefined"_s);
+ 
++    if (Options::ldsSafari27()) {
++        auto start = toIntlMathematicalValue(globalObject, startValue);
++        RETURN_IF_EXCEPTION(scope, { });
++        auto end = toIntlMathematicalValue(globalObject, endValue);
++        RETURN_IF_EXCEPTION(scope, { });
++        auto startNumber = start.tryGetDouble();
++        auto endNumber = end.tryGetDouble();
++        if (startNumber && endNumber) [[likely]]
++            RELEASE_AND_RETURN(scope, JSValue::encode(pluralRules->selectRange(globalObject, *startNumber, *endNumber)));
++        RELEASE_AND_RETURN(scope, JSValue::encode(pluralRules->selectRange(globalObject, WTF::move(start), WTF::move(end))));
++    }
++
+     double start = startValue.toNumber(globalObject);
+     RETURN_IF_EXCEPTION(scope, { });
+ 
+--- a/Source/JavaScriptCore/runtime/JSArrayBufferPrototype.cpp
++++ b/Source/JavaScriptCore/runtime/JSArrayBufferPrototype.cpp
+@@ -288,7 +288,7 @@
+     if (!thisObject->impl()->isResizableOrGrowableShared()) [[unlikely]]
+         return throwVMTypeError(globalObject, scope, "ArrayBuffer is not resizable"_s);
+ 
+-    double newLength = callFrame->argument(0).toIntegerOrInfinity(globalObject);
++    double newLength = Options::ldsSafari27() ? static_cast<double>(callFrame->argument(0).toIndex(globalObject, "newLength"_s)) : callFrame->argument(0).toIntegerOrInfinity(globalObject); // Safari 27.3 converts the length with ToIndex.
+     RETURN_IF_EXCEPTION(scope, { });
+ 
+     if (thisObject->impl()->isDetached()) [[unlikely]]
+@@ -503,7 +503,7 @@
+     if (!thisObject->impl()->isResizableOrGrowableShared())
+         return throwVMTypeError(globalObject, scope, "SharedArrayBuffer is not growable"_s);
+ 
+-    double newLength = callFrame->argument(0).toIntegerOrInfinity(globalObject);
++    double newLength = Options::ldsSafari27() ? static_cast<double>(callFrame->argument(0).toIndex(globalObject, "newLength"_s)) : callFrame->argument(0).toIntegerOrInfinity(globalObject); // Safari 27.3 converts the length with ToIndex.
+     RETURN_IF_EXCEPTION(scope, { });
+ 
+     if (!std::isfinite(newLength) || newLength < 0)
+--- a/Source/JavaScriptCore/runtime/JSModuleLoader.cpp
++++ b/Source/JavaScriptCore/runtime/JSModuleLoader.cpp
+@@ -355,13 +355,18 @@
+     ScriptFetchParameters::Type type = parameters ? parameters->type() : ScriptFetchParameters::Type::JavaScript;
+ 
+     if (ModuleRegistryEntry* entry = getRegisteredMayBeNull(specifier, type)) {
+-        JSValue error = entry->error(globalObject);
+-        RETURN_IF_EXCEPTION(scope, nullptr);
+-        if (error)
+-            return JSPromise::rejectedPromise(globalObject, error);
++        // Safari 27.3: a module which could not be fetched is fetched again.
++        if (Options::ldsSafari27() && entry->fetchError())
++            removeFailedFetchEntry(entry);
++        else {
++            JSValue error = entry->error(globalObject);
++            RETURN_IF_EXCEPTION(scope, nullptr);
++            if (error)
++                return JSPromise::rejectedPromise(globalObject, error);
+ 
+-        if (entry->status() != ModuleRegistryEntry::Status::New)
+-            promise = entry->ensureFetchPromise(globalObject);
++            if (entry->status() != ModuleRegistryEntry::Status::New)
++                promise = entry->ensureFetchPromise(globalObject);
++        }
+     }
+ 
+     if (!promise) {
+@@ -980,6 +985,15 @@
+     return entry;
+ }
+ 
++void JSModuleLoader::removeFailedFetchEntry(ModuleRegistryEntry* entry)
++{
++    auto iter = m_moduleMap.find(ModuleMapKey { entry->key().impl(), entry->moduleType() });
++    if (iter == m_moduleMap.end() || iter->value.get() != entry)
++        return;
++    Locker locker { cellLock() };
++    m_moduleMap.remove(iter);
++}
++
+ ModuleRegistryEntry* JSModuleLoader::getRegisteredMayBeNull(const Identifier& key, ScriptFetchParameters::Type type)
+ {
+     if (auto iter = m_moduleMap.find({ key.impl(), type }); iter != m_moduleMap.end())
+@@ -1060,6 +1074,14 @@
+         RETURN_IF_EXCEPTION(scope, promise->rejectWithCaughtException(vm, scope));
+         scope.release();
+         promise->fulfill(vm, moduleRecord);
++        return promise;
++    }
++    if (sourceCode.provider()->sourceType() == SourceProviderSourceType::Text) {
++        auto* moduleRecord = SyntheticModuleRecord::createTextModule(globalObject, moduleKey, SourceCode { sourceCode });
++        attachErrorInfo(globalObject, scope, moduleRecord, moduleKey, ScriptFetchParameters::Text, ModuleFailure::Kind::Evaluation);
++        RETURN_IF_EXCEPTION(scope, promise->rejectWithCaughtException(vm, scope));
++        scope.release();
++        promise->fulfill(vm, moduleRecord);
+         return promise;
+     }
+ 
+--- a/Source/JavaScriptCore/runtime/ScriptFetchParameters.h
++++ b/Source/JavaScriptCore/runtime/ScriptFetchParameters.h
+@@ -25,6 +25,7 @@
+ 
+ #pragma once
+ 
++#include <JavaScriptCore/Options.h>
+ #include <wtf/Ref.h>
+ #include <wtf/RefCounted.h>
+ #include <wtf/text/WTFString.h>
+@@ -38,6 +39,7 @@
+         JavaScript,
+         WebAssembly,
+         JSON,
++        Text,
+     };
+ 
+     ScriptFetchParameters(Type type)
+@@ -63,6 +65,9 @@
+             return Type::JSON;
+         if (string == "webassembly"_s)
+             return Type::WebAssembly;
++        // Safari 27.3: text modules.
++        if (string == "text"_s && Options::ldsSafari27())
++            return Type::Text;
+         return std::nullopt;
+     }
+ 
+--- a/Source/JavaScriptCore/runtime/StringRecursionChecker.h
++++ b/Source/JavaScriptCore/runtime/StringRecursionChecker.h
+@@ -21,6 +21,7 @@
+ 
+ #include "CallFrame.h"
+ #include "GetVM.h"
++#include "Options.h"
+ #include "VMInlines.h"
+ #include <wtf/StackStats.h>
+ 
+@@ -53,6 +54,10 @@
+     if (!vm.isSafeToRecurseSoft()) [[unlikely]]
+         return throwStackOverflowError();
+ 
++    // Safari 27.3 has no cycle detection: an array nested in itself overflows the stack when it is converted to a string.
++    if (Options::ldsSafari27())
++        return JSValue();
++
+     bool alreadyVisited = false;
+     if (!vm.stringRecursionCheckFirstObject)
+         vm.stringRecursionCheckFirstObject = m_thisObject;
+@@ -80,7 +85,7 @@
+ 
+ inline StringRecursionChecker::~StringRecursionChecker()
+ {
+-    if (m_earlyReturnValue)
++    if (m_earlyReturnValue || Options::ldsSafari27())
+         return;
+ 
+     VM& vm = getVM(m_globalObject);
+--- a/Source/JavaScriptCore/runtime/StructuredCloneTags.h
++++ b/Source/JavaScriptCore/runtime/StructuredCloneTags.h
+@@ -431,7 +431,7 @@
+     return ErrorType::Error;
+ }
+ 
+-constexpr unsigned CurrentMajorVersion = 15;
++constexpr unsigned CurrentMajorVersion = 16;
+ constexpr unsigned CurrentMinorVersion = 0;
+ inline constexpr unsigned NODELETE majorVersionFor(unsigned version) { return version & 0x00FFFFFF; }
+ inline constexpr unsigned NODELETE minorVersionFor(unsigned version) { return version >> 24; }
+@@ -462,6 +462,7 @@
+  * Version 13. added support for ErrorInstance objects.
+  * Version 14. encode booleans as uint8_t instead of int32_t.
+  * Version 15. changed the terminator of the indexed property section in array.
++ * Version 16. added line/column/sourceURL/stack information to DOMException.
+  */
+ // FIXME: We should have two versions one for JSC version changes and one for WebCore version changes.
+ inline constexpr unsigned NODELETE currentVersion() { return makeVersion(CurrentMajorVersion, CurrentMinorVersion); }
+--- a/Source/JavaScriptCore/runtime/SyntheticModuleRecord.cpp
++++ b/Source/JavaScriptCore/runtime/SyntheticModuleRecord.cpp
+@@ -152,4 +152,14 @@
+     RELEASE_AND_RETURN(scope, SyntheticModuleRecord::tryCreateDefaultExportSyntheticModule(globalObject, moduleKey, result));
+ }
+ 
++SyntheticModuleRecord* SyntheticModuleRecord::createTextModule(JSGlobalObject* globalObject, const Identifier& moduleKey, SourceCode&& sourceCode)
++{
++    // https://tc39.es/proposal-import-text/#sec-create-text-module
++    VM& vm = globalObject->vm();
++    auto* moduleRecord = SyntheticModuleRecord::tryCreateDefaultExportSyntheticModule(globalObject, moduleKey, jsString(vm, sourceCode.view()));
++    if (moduleRecord)
++        moduleRecord->m_syntheticModuleType = ScriptFetchParameters::Text;
++    return moduleRecord;
++}
++
+ } // namespace JSC
+--- a/Source/JavaScriptCore/runtime/SyntheticModuleRecord.h
++++ b/Source/JavaScriptCore/runtime/SyntheticModuleRecord.h
+@@ -56,6 +56,9 @@
+     static SyntheticModuleRecord* create(JSGlobalObject*, VM&, Structure*, const Identifier& moduleKey);
+ 
+     static SyntheticModuleRecord* parseJSONModule(JSGlobalObject*, const Identifier& moduleKey, SourceCode&&);
++    static SyntheticModuleRecord* createTextModule(JSGlobalObject*, const Identifier& moduleKey, SourceCode&&);
++
++    ScriptFetchParameters::Type syntheticModuleType() const { return m_syntheticModuleType; }
+ 
+     Synchronousness link(JSGlobalObject*, RefPtr<ScriptFetcher> = nullptr);
+     JS_EXPORT_PRIVATE JSValue NODELETE evaluate(JSGlobalObject*);
+@@ -67,6 +70,8 @@
+     static SyntheticModuleRecord* tryCreateWithExportNamesAndValues(JSGlobalObject*, const Identifier& moduleKey, const Vector<Identifier, 4>& exportNames, const MarkedArgumentBuffer& exportValues);
+ 
+     void finishCreation(JSGlobalObject*, VM&);
++
++    ScriptFetchParameters::Type m_syntheticModuleType { ScriptFetchParameters::JSON };
+ };
+ 
+ } // namespace JSC
+--- a/Source/JavaScriptCore/wasm/js/WebAssemblyExceptionConstructor.cpp
++++ b/Source/JavaScriptCore/wasm/js/WebAssemblyExceptionConstructor.cpp
+@@ -28,6 +28,8 @@
+ 
+ #if ENABLE(WEBASSEMBLY)
+ 
++#include "BuiltinNames.h"
++#include "Interpreter.h"
+ #include "IteratorOperations.h"
+ #include "JITOpaqueByproducts.h"
+ #include "JSCInlines.h"
+@@ -80,11 +82,31 @@
+         RETURN_IF_EXCEPTION(scope, { });
+     }
+ 
++    // Safari 27.3 reads the options.
++    bool traceStack = false;
++    JSValue optionsValue = callFrame->argument(2);
++    if (Options::ldsSafari27() && !optionsValue.isUndefinedOrNull()) {
++        if (!optionsValue.isObject())
++            return throwVMTypeError(globalObject, scope, "WebAssembly.Exception expects its third argument to be an object"_s);
++        JSValue traceStackValue = optionsValue.get(globalObject, Identifier::fromString(vm, "traceStack"_s));
++        RETURN_IF_EXCEPTION(scope, { });
++        traceStack = traceStackValue.toBoolean(globalObject);
++        RETURN_IF_EXCEPTION(scope, { });
++    }
++
+     JSObject* newTarget = asObject(callFrame->newTarget());
+     Structure* structure = JSC_GET_DERIVED_STRUCTURE(vm, webAssemblyExceptionStructure, newTarget, callFrame->jsCallee());
+     RETURN_IF_EXCEPTION(scope, { });
+ 
+-    RELEASE_AND_RETURN(scope, JSValue::encode(JSWebAssemblyException::create(vm, structure, tag->tag(), WTF::move(payload))));
++    auto* exception = JSWebAssemblyException::create(vm, structure, tag->tag(), WTF::move(payload));
++    if (traceStack) {
++        Vector<StackFrame> stackTrace;
++        constexpr size_t framesToSkip = 1;
++        vm.interpreter.getStackTrace(exception, stackTrace, framesToSkip, globalObject->stackTraceLimit().value_or(0));
++        exception->putDirect(vm, vm.propertyNames->builtinNames().stackPrivateName(), jsString(vm, Interpreter::stackTraceAsString(vm, stackTrace)), static_cast<unsigned>(PropertyAttribute::DontEnum | PropertyAttribute::ReadOnly | PropertyAttribute::DontDelete));
++    }
++
++    return JSValue::encode(exception);
+ }
+ 
+ JSC_DEFINE_HOST_FUNCTION(callJSWebAssemblyException, (JSGlobalObject* globalObject, CallFrame*))
+@@ -108,7 +130,7 @@
+ 
+ void WebAssemblyExceptionConstructor::finishCreation(VM& vm, WebAssemblyExceptionPrototype* prototype)
+ {
+-    Base::finishCreation(vm, 1, "Exception"_s, PropertyAdditionMode::WithoutStructureTransition);
++    Base::finishCreation(vm, Options::ldsSafari27() ? 2 : 1, "Exception"_s, PropertyAdditionMode::WithoutStructureTransition);
+     putDirectWithoutTransition(vm, vm.propertyNames->prototype, prototype, PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum | PropertyAttribute::DontDelete);
+ }
+ 
+--- a/Source/JavaScriptCore/wasm/js/WebAssemblyExceptionPrototype.cpp
++++ b/Source/JavaScriptCore/wasm/js/WebAssemblyExceptionPrototype.cpp
+@@ -29,6 +29,8 @@
+ #if ENABLE(WEBASSEMBLY)
+ 
+ #include "AuxiliaryBarrierInlines.h"
++#include "BuiltinNames.h"
++#include "CustomGetterSetter.h"
+ #include "JSCInlines.h"
+ #include "JSWebAssemblyException.h"
+ #include "JSWebAssemblyHelpers.h"
+@@ -38,6 +40,7 @@
+ namespace JSC {
+ static JSC_DECLARE_HOST_FUNCTION(webAssemblyExceptionProtoFuncGetArg);
+ static JSC_DECLARE_HOST_FUNCTION(webAssemblyExceptionProtoFuncIs);
++static JSC_DECLARE_CUSTOM_GETTER(webAssemblyExceptionProtoGetterStack);
+ }
+ 
+ #include "WebAssemblyExceptionPrototype.lut.h"
+@@ -69,6 +72,9 @@
+ {
+     Base::finishCreation(vm);
+     ASSERT(inherits(info()));
++    // Safari 27.3: the stack of an exception created with { traceStack: true }.
++    if (Options::ldsSafari27())
++        putDirectCustomGetterSetterWithoutTransition(vm, vm.propertyNames->stack, CustomGetterSetter::create(vm, webAssemblyExceptionProtoGetterStack, nullptr), PropertyAttribute::ReadOnly | PropertyAttribute::CustomAccessor);
+     JSC_TO_STRING_TAG_WITHOUT_TRANSITION();
+ }
+ 
+@@ -142,6 +148,20 @@
+     RELEASE_AND_RETURN(throwScope, JSValue::encode(jsBoolean(jsException->tag() == tag->tag())));
+ }
+ 
++JSC_DEFINE_CUSTOM_GETTER(webAssemblyExceptionProtoGetterStack, (JSGlobalObject* globalObject, EncodedJSValue thisValue, PropertyName))
++{
++    VM& vm = globalObject->vm();
++    auto throwScope = DECLARE_THROW_SCOPE(vm);
++
++    JSWebAssemblyException* jsException = getException(globalObject, JSValue::decode(thisValue));
++    RETURN_IF_EXCEPTION(throwScope, { });
++
++    JSValue stack = jsException->getDirect(vm, vm.propertyNames->builtinNames().stackPrivateName());
++    if (!stack)
++        return JSValue::encode(jsUndefined());
++    return JSValue::encode(stack);
++}
++
+ } // namespace JSC
+ 
+ #endif // ENABLE(WEBASSEMBLY)
+--- a/Source/JavaScriptCore/wasm/js/WebAssemblyMemoryConstructor.cpp
++++ b/Source/JavaScriptCore/wasm/js/WebAssemblyMemoryConstructor.cpp
+@@ -63,7 +63,8 @@
+             if (addressTypeString == "i64")
+                 addressType = Wasm::AddressType { Wasm::AddressType::I64 };
+             else if (addressTypeString != "i32") {
+-                throwException(globalObject, throwScope, createError(globalObject, "WebAssembly.Memory 'address' must be a string of value 'i32' or 'i64'"_s));
++                constexpr auto message = "WebAssembly.Memory 'address' must be a string of value 'i32' or 'i64'"_s;
++                throwException(globalObject, throwScope, Options::ldsSafari27() ? createTypeError(globalObject, message) : createError(globalObject, message));
+                 return { };
+             }
+         }
+--- a/Source/JavaScriptCore/wasm/js/WebAssemblyTablePrototype.cpp
++++ b/Source/JavaScriptCore/wasm/js/WebAssemblyTablePrototype.cpp
+@@ -81,6 +81,9 @@
+ 
+     JSWebAssemblyTable* table = getTable(globalObject, vm, JSValue::decode(thisValue));
+     RETURN_IF_EXCEPTION(throwScope, encodedJSValue());
++    // Safari 27.3: the length of a 64-bit table is a BigInt.
++    if (Options::ldsSafari27() && table->table()->addressType().is64Bit())
++        RELEASE_AND_RETURN(throwScope, JSValue::encode(JSBigInt::createFrom(globalObject, static_cast<uint64_t>(table->length()))));
+     return JSValue::encode(jsNumber(table->length()));
+ }
+ 
+--- a/Source/JavaScriptCore/yarr/YarrParser.h
++++ b/Source/JavaScriptCore/yarr/YarrParser.h
+@@ -27,6 +27,7 @@
+ 
+ #pragma once
+ 
++#include <JavaScriptCore/Options.h>
+ #include <JavaScriptCore/Yarr.h>
+ #include <JavaScriptCore/YarrPattern.h>
+ #include <JavaScriptCore/YarrUnicodeProperties.h>
+@@ -445,6 +446,8 @@
+         bool nestedClassEnd()
+         {
+             flushCachedCharacterIfNeeded();
++            if (Options::ldsSafari27())
++                m_processingEscape = false;
+ 
+             if (m_inverted && m_mayContainStrings)
+                 m_errorCode = ErrorCode::NegatedClassSetMayContainStrings;
+@@ -543,6 +546,8 @@
+         void afterSetOperand()
+         {
+             flushCachedCharacterIfNeeded();
++            if (Options::ldsSafari27())
++                m_processingEscape = false;
+             m_state = ClassSetConstructionState::AfterSetOperand;
+         }
+ 
+@@ -669,10 +674,12 @@
+                 if (!unionOpActive)
+                     m_errorCode = ErrorCode::InvalidClassSetOperation;
+ 
+-                if (ch == '-')
++                // Safari 27.3 takes an escaped hyphen after a nested class, and does not add the previous character again.
++                if (ch == '-' && !(processingEscape && Options::ldsSafari27()))
+                     m_errorCode = ErrorCode::InvalidClassSetOperation;
+                 else {
+-                    m_delegate.atomCharacterClassAtom(m_character);
++                    if (!Options::ldsSafari27())
++                        m_delegate.atomCharacterClassAtom(m_character);
+                     switchFromDefaultOpToUnionOpIfNeeded();
+                     processCharacter();
+                 }
+--- a/Source/WebCore/Modules/WebGPU/GPUAdapter.cpp
++++ b/Source/WebCore/Modules/WebGPU/GPUAdapter.cpp
+@@ -26,6 +26,7 @@
+ #include "config.h"
+ #include "GPUAdapter.h"
+ 
++#include "DeprecatedGlobalSettings.h"
+ #include "Exception.h"
+ #include "JSDOMPromiseDeferred.h"
+ #include "JSGPUAdapterInfo.h"
+@@ -34,6 +35,7 @@
+ #include <wtf/HashSet.h>
+ #include <wtf/HashTraits.h>
+ #include <wtf/SortedArrayMap.h>
++#include <wtf/text/MakeString.h>
+ 
+ namespace WebCore {
+ 
+@@ -122,6 +124,13 @@
+ 
+ void GPUAdapter::requestDevice(ScriptExecutionContext& scriptExecutionContext, const std::optional<GPUDeviceDescriptor>& deviceDescriptor, RequestDevicePromise&& promise)
+ {
++    if (deviceDescriptor && !DeprecatedGlobalSettings::ldsSafari273Enabled()) {
++        for (auto& requiredLimit : deviceDescriptor->requiredLimits) {
++            if (std::holds_alternative<std::monostate>(requiredLimit.value))
++                return promise.reject(Exception { ExceptionCode::TypeError, makeString("Value "_s, std::numeric_limits<double>::quiet_NaN(), " is outside the range ["_s, 0.0, ", "_s, JSC::maxSafeInteger(), ']') });
++        }
++    }
++
+     auto& existingFeatures = m_backing->features().features();
+     if (deviceDescriptor && !isSubset(deviceDescriptor->requiredFeatures, existingFeatures)) {
+         promise.reject(Exception(ExceptionCode::TypeError));
+--- a/Source/WebCore/Modules/WebGPU/GPUDeviceDescriptor.h
++++ b/Source/WebCore/Modules/WebGPU/GPUDeviceDescriptor.h
+@@ -40,17 +40,23 @@
+ struct GPUDeviceDescriptor : public GPUObjectDescriptorBase {
+     WebGPU::DeviceDescriptor convertToBacking() const
+     {
++        Vector<KeyValuePair<String, uint64_t>> specifiedLimits;
++        for (auto& requiredLimit : requiredLimits) {
++            if (auto* value = std::get_if<uint64_t>(&requiredLimit.value))
++                specifiedLimits.append({ requiredLimit.key, *value });
++        }
++
+         return {
+             { label },
+             requiredFeatures.map([](const auto& requiredFeature) {
+                 return WebCore::convertToBacking(requiredFeature);
+             }),
+-            requiredLimits,
++            WTF::move(specifiedLimits),
+         };
+     }
+ 
+     Vector<GPUFeatureName> requiredFeatures;
+-    Vector<KeyValuePair<String, uint64_t>> requiredLimits;
++    Vector<KeyValuePair<String, Variant<uint64_t, std::monostate>>> requiredLimits;
+     GPUQueueDescriptor defaultQueue;
+ };
+ 
+--- a/Source/WebCore/Modules/WebGPU/GPUDeviceDescriptor.idl
++++ b/Source/WebCore/Modules/WebGPU/GPUDeviceDescriptor.idl
+@@ -31,7 +31,6 @@
+     EnabledBySetting=WebGPUEnabled,
+ ] dictionary GPUDeviceDescriptor : GPUObjectDescriptorBase {
+     sequence<GPUFeatureName> requiredFeatures = [];
+-    // FIXME: This should have type `record<DOMString, (GPUSize64 or undefined)>`.
+-    record<DOMString, GPUSize64> requiredLimits = {};
++    record<DOMString, (GPUSize64 or undefined)> requiredLimits = {}; // before Safari 27.3 an undefined value is an error (GPUAdapter::requestDevice)
+     GPUQueueDescriptor defaultQueue = {};
+ };
+--- a/Source/WebCore/Modules/WebGPU/GPUTexture.h
++++ b/Source/WebCore/Modules/WebGPU/GPUTexture.h
+@@ -32,6 +32,7 @@
+ #include "GPUTextureDimension.h"
+ #include "GPUTextureFormat.h"
+ #include "WebGPUTexture.h"
++#include <JavaScriptCore/JSCJSValue.h>
+ #include <optional>
+ #include <wtf/Ref.h>
+ #include <wtf/RefCountedAndCanMakeWeakPtr.h>
+@@ -66,7 +67,7 @@
+     WebGPU::Texture& backing() { return m_backing; }
+     const WebGPU::Texture& backing() const { return m_backing; }
+     // The core WebGPU profile has no compatibility-mode view restriction.
+-    std::optional<GPUTextureViewDimension> textureBindingViewDimension() const { return std::nullopt; }
++    JSC::JSValue textureBindingViewDimension() const { return JSC::jsUndefined(); }
+     GPUTextureFormat format() const { return m_format; }
+ 
+     GPUIntegerCoordinateOut NODELETE width() const;
+--- a/Source/WebCore/Modules/WebGPU/GPUTexture.idl
++++ b/Source/WebCore/Modules/WebGPU/GPUTexture.idl
+@@ -41,7 +41,7 @@
+     readonly attribute GPUIntegerCoordinateOut mipLevelCount;
+     readonly attribute GPUSize32Out sampleCount;
+     readonly attribute GPUTextureDimension dimension;
+-    [EnabledByDeprecatedGlobalSetting=LdsGPUViewEnabled] readonly attribute GPUTextureViewDimension? textureBindingViewDimension;
++    [EnabledByDeprecatedGlobalSetting=LdsGPUViewEnabled] readonly attribute any textureBindingViewDimension; // undefined outside the compatibility mode
+     readonly attribute GPUTextureFormat format;
+     readonly attribute GPUFlagsConstant usage;
+ };
+--- a/Source/WebCore/Modules/fetch/FetchRequest.cpp
++++ b/Source/WebCore/Modules/fetch/FetchRequest.cpp
+@@ -31,6 +31,7 @@
+ #include "FetchRequest.h"
+ 
+ #include "ContextDestructionObserverInlines.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "DocumentQuirks.h"
+ #include "HTTPParsers.h"
+ #include "JSAbortSignal.h"
+@@ -168,6 +169,8 @@
+     auto exception = buildOptions(m_options, m_request, m_referrer, m_priority, *protect(scriptExecutionContext()), init);
+     if (exception)
+         return WTF::move(exception.value());
++    if (init.duplex)
++        m_duplex = init.duplex;
+ 
+     if (m_options.mode == FetchOptions::Mode::NoCors) {
+         const String& method = m_request.httpMethod();
+@@ -247,6 +250,7 @@
+     m_options = input.m_options;
+     m_referrer = input.m_referrer;
+     m_priority = input.m_priority;
++    m_duplex = input.m_duplex;
+     m_enableContentExtensionsCheck = input.m_enableContentExtensionsCheck;
+ 
+     auto optionsResult = initializeOptions(init);
+@@ -294,6 +298,10 @@
+     if (result.hasException())
+         return result;
+ 
++    // Safari 27.3 uploads streams, and asks for the option.
++    if (isReadableStreamBody() && !m_duplex && DeprecatedGlobalSettings::ldsSafari273Enabled())
++        return Exception { ExceptionCode::TypeError, "Request with a ReadableStream body requires the 'duplex' option to be set"_s };
++
+     if (m_options.keepAlive && hasReadableStreamBody())
+         return Exception { ExceptionCode::TypeError, "Request cannot have a ReadableStream body and keepalive set to true"_s };
+     return { };
+@@ -314,6 +322,10 @@
+         request.setDisturbed();
+     }
+ 
++    // Safari 27.3 uploads streams, and asks for the option.
++    if (isReadableStreamBody() && !m_duplex && DeprecatedGlobalSettings::ldsSafari273Enabled())
++        return Exception { ExceptionCode::TypeError, "Request with a ReadableStream body requires the 'duplex' option to be set"_s };
++
+     if (m_options.keepAlive && hasReadableStreamBody())
+         return Exception { ExceptionCode::TypeError, "Request cannot have a ReadableStream body and keepalive set to true"_s };
+     return { };
+@@ -387,6 +399,7 @@
+     clone->suspendIfNeeded();
+     clone->cloneBody(globalObject, *this);
+     clone->setNavigationPreloadIdentifier(m_navigationPreloadIdentifier);
++    clone->m_duplex = m_duplex;
+     clone->m_enableContentExtensionsCheck = m_enableContentExtensionsCheck;
+     if (auto* document = dynamicDowncast<Document>(*context); document && document->settings().localNetworkAccessEnabled())
+         clone->m_targetAddressSpace = m_targetAddressSpace;
+--- a/Source/WebCore/Modules/fetch/FetchRequest.h
++++ b/Source/WebCore/Modules/fetch/FetchRequest.h
+@@ -111,6 +111,7 @@
+     URLKeepingBlobAlive m_requestURL;
+     FetchOptions m_options;
+     RequestPriority m_priority { RequestPriority::Auto };
++    std::optional<Init::Duplex> m_duplex;
+     String m_referrer;
+     const Ref<AbortSignal> m_signal;
+     Markable<FetchIdentifier> m_navigationPreloadIdentifier;
+--- a/Source/WebCore/Modules/fetch/FetchRequestDestination.idl
++++ b/Source/WebCore/Modules/fetch/FetchRequestDestination.idl
+@@ -51,5 +51,6 @@
+     "track",
+     "video",
+     "worker",
+-    "xslt"
++    "xslt",
++    "text"
+ };
+--- a/Source/WebCore/Modules/fetch/FetchResponse.cpp
++++ b/Source/WebCore/Modules/fetch/FetchResponse.cpp
+@@ -31,6 +31,7 @@
+ #include "FetchResponse.h"
+ 
+ #include "ContextDestructionObserverInlines.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "DocumentQuirks.h"
+ #include "FetchRequest.h"
+ #include "FetchResponseBodyLoader.h"
+@@ -273,7 +274,8 @@
+ 
+ void FetchResponse::fetch(ScriptExecutionContext& context, FetchRequest& request, NotificationCallback&& responseCallback, const String& initiator)
+ {
+-    if (request.isReadableStreamBody()) {
++    // Safari 27.3 uploads a stream; here it is read to its end first and sent as one body.
++    if (request.isReadableStreamBody() && !DeprecatedGlobalSettings::ldsSafari273Enabled()) {
+         responseCallback(Exception { ExceptionCode::NotSupportedError, "ReadableStream uploading is not supported"_s });
+         return;
+     }
+--- a/Source/WebCore/Modules/streams/WritableStreamDefaultWriter.js
++++ b/Source/WebCore/Modules/streams/WritableStreamDefaultWriter.js
+@@ -34,7 +34,7 @@
+         stream = internalStream;
+ 
+     if (!@isWritableStream(stream))
+-        @throwTypeError("WritableStreamDefaultWriter constructor takes a WritableStream");
++        throw @makeThisTypeError("WritableStreamDefaultWriter", arguments.length ? "constructor" : "constructor()"); // the text depends on the release
+ 
+     @setUpWritableStreamDefaultWriter(this, stream);
+     return this;
+--- a/Source/WebCore/Modules/url-pattern/URLPatternComponent.cpp
++++ b/Source/WebCore/Modules/url-pattern/URLPatternComponent.cpp
+@@ -27,6 +27,7 @@
+ #include "config.h"
+ #include "URLPatternComponent.h"
+ 
++#include "DeprecatedGlobalSettings.h"
+ #include "ExceptionOr.h"
+ #include "URLPatternCanonical.h"
+ #include "URLPatternParser.h"
+@@ -83,7 +84,7 @@
+     JSC::Yarr::ErrorCode errorCode = JSC::Yarr::ErrorCode::NoError;
+     JSC::Yarr::YarrPattern yarrPattern(regularExpressionString, flags, errorCode);
+     if (JSC::Yarr::hasError(errorCode))
+-        return Exception { ExceptionCode::TypeError, makeString("Unable to create RegExp object regular expression from provided URLPattern string: "_s, JSC::Yarr::errorMessage(errorCode)) };
++        return Exception { ExceptionCode::TypeError, DeprecatedGlobalSettings::ldsSafari272Enabled() ? "Unable to create RegExp object regular expression from provided URLPattern string."_str : makeString("Unable to create RegExp object regular expression from provided URLPattern string: "_s, JSC::Yarr::errorMessage(errorCode)) };
+ 
+     auto allocator = makeUniqueRef<WTF::BumpPointerAllocator>();
+     auto bytecode = JSC::Yarr::byteCompile(yarrPattern, allocator.ptr(), errorCode, nullptr);
+--- a/Source/WebCore/Modules/webaudio/AudioContext.cpp
++++ b/Source/WebCore/Modules/webaudio/AudioContext.cpp
+@@ -31,6 +31,7 @@
+ #include "AudioContextOptions.h"
+ #include "AudioTimestamp.h"
+ #include "DOMAudioSession.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "DocumentPage.h"
+ #include "DocumentQuirks.h"
+ #include "JSDOMPromiseDeferred.h"
+@@ -233,6 +234,12 @@
+ 
+ void AudioContext::close(DOMPromiseDeferred<void>&& promise)
+ {
++    // Safari 27.3: closing twice is an error.
++    if (DeprecatedGlobalSettings::ldsSafari273Enabled() && (isStopped() || state() == State::Closed)) {
++        promise.reject(Exception { ExceptionCode::InvalidStateError, "Context is closed"_s });
++        return;
++    }
++
+     if (isStopped()) {
+         promise.reject(ExceptionCode::InvalidStateError);
+         return;
+--- a/Source/WebCore/Modules/webaudio/AudioParamTimeline.cpp
++++ b/Source/WebCore/Modules/webaudio/AudioParamTimeline.cpp
+@@ -30,6 +30,7 @@
+ #if ENABLE(WEB_AUDIO)
+ 
+ #include "AudioUtilities.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "ExceptionOr.h"
+ #include "FloatConversion.h"
+ #include "VectorMath.h"
+@@ -554,10 +555,13 @@
+     if (writeIndex >= 1)
+         value = values[writeIndex - 1];
+ 
++    // Safari 27.2 on Apple Silicon fuses the last multiply and add, 27.3 writes them as two statements.
++    const bool fused = AudioUtilities::ldsAppleArithmetic() && DeprecatedGlobalSettings::ldsSafari272Enabled();
++
+     // Serially process remaining values.
+     for (; writeIndex < currentState.fillToFrame; ++writeIndex) {
+         float x = (currentFrame * currentState.samplingPeriod - currentState.time1.value()) * k;
+-        value = currentState.value1 + valueDelta * x;
++        value = fused ? std::fma(valueDelta, x, currentState.value1) : currentState.value1 + valueDelta * x;
+         values[writeIndex] = value;
+         ++currentFrame;
+     }
+@@ -574,6 +578,30 @@
+     }
+ 
+     auto deltaTime = currentState.time2 - currentState.time1;
++
++    // Safari 27.3 computes the ramp in double precision, and a ramp without a duration is its end value.
++    if (DeprecatedGlobalSettings::ldsSafari273Enabled()) {
++        if (deltaTime.value() <= std::numeric_limits<float>::min()) {
++            value = currentState.value2;
++            fillWithValue(values, value, currentState.fillToFrame, writeIndex);
++            return;
++        }
++
++        double numSampleFrames = deltaTime.value() * currentState.sampleRate;
++        double ratio = currentState.value2 / static_cast<double>(currentState.value1);
++        double multiplier = std::pow(ratio, 1 / numSampleFrames);
++        double currentValue = currentState.value1 * std::pow(ratio, (currentFrame * currentState.samplingPeriod - currentState.time1.value()) / deltaTime.value());
++        for (; writeIndex < currentState.fillToFrame; ++writeIndex) {
++            values[writeIndex] = currentValue;
++            currentValue *= multiplier;
++            ++currentFrame;
++        }
++        if (writeIndex >= 1)
++            currentValue /= multiplier;
++        value = currentValue;
++        return;
++    }
++
+     float numSampleFrames = deltaTime.value() * currentState.sampleRate;
+     // The value goes exponentially from value1 to value2 in a duration of deltaTime seconds (corresponding to numSampleFrames).
+     // Compute the per-sample multiplier.
+--- a/Source/WebCore/Modules/webaudio/AudioWorkletGlobalScope.cpp
++++ b/Source/WebCore/Modules/webaudio/AudioWorkletGlobalScope.cpp
+@@ -37,6 +37,7 @@
+ #include "AudioWorkletProcessorConstructionData.h"
+ #include "BaseAudioContext.h"
+ #include "CommonVM.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "JSAudioWorkletProcessor.h"
+ #include "JSAudioWorkletProcessorConstructor.h"
+ #include "JSDOMConvertDictionary.h"
+@@ -66,6 +67,7 @@
+ 
+ AudioWorkletGlobalScope::AudioWorkletGlobalScope(AudioWorkletThread& thread, Ref<JSC::VM>&& vm, const WorkletParameters& parameters)
+     : WorkletGlobalScope(thread, WTF::move(vm), parameters)
++    , m_currentFrame(parameters.currentFrame)
+     , m_sampleRate(parameters.sampleRate)
+ {
+     ASSERT(!isMainThread());
+@@ -111,13 +113,14 @@
+ 
+         HashSet<String> paramNames;
+         for (auto& descriptor : parameterDescriptors) {
++            auto& reportedName = DeprecatedGlobalSettings::ldsSafari273Enabled() ? descriptor.name : name; // 27.2 reports the processor's
+             auto addResult = paramNames.add(descriptor.name);
+             if (!addResult.isNewEntry)
+-                return Exception { ExceptionCode::NotSupportedError, makeString("parameterDescriptors contain duplicate AudioParam name: "_s, name) };
++                return Exception { ExceptionCode::NotSupportedError, makeString("parameterDescriptors contain duplicate AudioParam name: "_s, reportedName) };
+             if (descriptor.defaultValue < descriptor.minValue)
+-                return Exception { ExceptionCode::InvalidStateError, makeString("AudioParamDescriptor with name '"_s, name, "' has a defaultValue that is less than the minValue"_s) };
++                return Exception { ExceptionCode::InvalidStateError, makeString("AudioParamDescriptor with name '"_s, reportedName, "' has a defaultValue that is less than the minValue"_s) };
+             if (descriptor.defaultValue > descriptor.maxValue)
+-                return Exception { ExceptionCode::InvalidStateError, makeString("AudioParamDescriptor with name '"_s, name, "' has a defaultValue that is greater than the maxValue"_s) };
++                return Exception { ExceptionCode::InvalidStateError, makeString("AudioParamDescriptor with name '"_s, reportedName, "' has a defaultValue that is greater than the maxValue"_s) };
+         }
+     }
+ 
+--- a/Source/WebCore/Modules/webaudio/AudioWorkletNode.cpp
++++ b/Source/WebCore/Modules/webaudio/AudioWorkletNode.cpp
+@@ -47,6 +47,7 @@
+ #include "AudioWorkletProcessor.h"
+ #include "BaseAudioContext.h"
+ #include "ContextDestructionObserverInlines.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "ErrorEvent.h"
+ #include "EventNames.h"
+ #include "JSAudioWorkletNodeOptions.h"
+@@ -221,9 +222,20 @@
+     }
+ 
+     // If the input is not connected, pass nullptr to the processor.
++    bool hasActiveInputs = false;
+     for (unsigned i = 0; i < numberOfInputs(); ++i) {
+         CheckedPtr currentInput = input(i);
+         m_inputs[i] = currentInput->isConnected() ? &currentInput->bus() : nullptr;
++        if (m_inputs[i] && !m_inputs[i]->isSilent())
++            hasActiveInputs = true;
++    }
++
++    // Safari 27.3: a processor whose process() returned false is still called while an input has sound.
++    bool activeInputsKeepProcessing = DeprecatedGlobalSettings::ldsSafari273Enabled();
++    if (activeInputsKeepProcessing && !m_isActiveSource && !hasActiveInputs) {
++        didFinishProcessingOnRenderingThread(std::nullopt);
++        zeroOutput();
++        return;
+     }
+     for (unsigned i = 0; i < numberOfOutputs(); ++i)
+         m_outputs[i] = output(i)->bus();
+@@ -249,16 +261,17 @@
+             std::ranges::fill(paramValues->span().first(framesToProcess), audioParam->finalValue());
+     }
+ 
+-    bool threwException = false;
++    std::optional<ExceptionDetails> exceptionDetails;
+     m_processor->setLDSNoise(context().isOfflineContext() || ldsNoiseRealtimeInputs()); // Local Device Studio: LDSNoise.h
+-    if (!m_processor->process(m_inputs, m_outputs, m_paramValuesMap, threwException))
+-        didFinishProcessingOnRenderingThread(threwException);
++    m_isActiveSource = m_processor->process(m_inputs, m_outputs, m_paramValuesMap, exceptionDetails);
++    if ((!m_isActiveSource && !(activeInputsKeepProcessing && hasActiveInputs)) || exceptionDetails)
++        didFinishProcessingOnRenderingThread(WTF::move(exceptionDetails));
+ }
+ 
+-void AudioWorkletNode::didFinishProcessingOnRenderingThread(bool threwException)
++void AudioWorkletNode::didFinishProcessingOnRenderingThread(std::optional<ExceptionDetails>&& exceptionDetails)
+ {
+-    if (threwException)
+-        fireProcessorErrorOnMainThread(ProcessorError::ProcessError);
++    if (exceptionDetails)
++        fireProcessorErrorOnMainThread(ProcessorError::ProcessError, WTF::move(exceptionDetails));
+ 
+     m_processor = nullptr;
+     m_tailTime = 0;
+@@ -307,14 +320,20 @@
+     updatePullStatus();
+ }
+ 
+-void AudioWorkletNode::fireProcessorErrorOnMainThread(ProcessorError error)
++void AudioWorkletNode::fireProcessorErrorOnMainThread(ProcessorError error, std::optional<ExceptionDetails>&& exceptionDetails)
+ {
+     ASSERT(!isMainThread());
+ 
+     // Heap allocations are forbidden on the audio thread for performance reasons so we need to
+     // explicitly allow the following allocation(s).
+     DisableMallocRestrictionsForCurrentThreadScope disableMallocRestrictions;
+-    callOnMainThread([this, protectedThis = Ref { *this }, error]() mutable {
++    // Safari 27.3: the event says where process() threw.
++    if (!DeprecatedGlobalSettings::ldsSafari273Enabled())
++        exceptionDetails = std::nullopt;
++    String sourceURL = exceptionDetails ? exceptionDetails->sourceURL.isolatedCopy() : String { };
++    unsigned lineNumber = exceptionDetails ? exceptionDetails->lineNumber : 0;
++    unsigned columnNumber = exceptionDetails ? exceptionDetails->columnNumber : 0;
++    callOnMainThread([this, protectedThis = Ref { *this }, error, sourceURL = WTF::move(sourceURL), lineNumber, columnNumber]() mutable {
+         String errorMessage;
+         switch (error) {
+         case ProcessorError::ConstructorError:
+@@ -324,7 +343,7 @@
+             errorMessage = "An error was thrown from AudioWorkletProcessor::process() method"_s;
+             break;
+         }
+-        queueTaskToDispatchEvent(*this, TaskSource::MediaElement, ErrorEvent::create(eventNames().processorerrorEvent, errorMessage, { }, 0, 0));
++        queueTaskToDispatchEvent(*this, TaskSource::MediaElement, ErrorEvent::create(eventNames().processorerrorEvent, errorMessage, sourceURL, lineNumber, columnNumber));
+     });
+ }
+ 
+--- a/Source/WebCore/Modules/webaudio/AudioWorkletNode.h
++++ b/Source/WebCore/Modules/webaudio/AudioWorkletNode.h
+@@ -32,6 +32,7 @@
+ 
+ #include "ActiveDOMObject.h"
+ #include "AudioNode.h"
++#include "ExceptionDetails.h"
+ #include <wtf/Lock.h>
+ #include <wtf/RobinHoodHashMap.h>
+ 
+@@ -76,8 +77,9 @@
+     AudioWorkletNode(BaseAudioContext&, const String& name, AudioWorkletNodeOptions&&, Ref<MessagePort>&&);
+ 
+     enum class ProcessorError { ConstructorError, ProcessError };
+-    void fireProcessorErrorOnMainThread(ProcessorError);
+-    void didFinishProcessingOnRenderingThread(bool threwException);
++    void fireProcessorErrorOnMainThread(ProcessorError, std::optional<ExceptionDetails>&& = std::nullopt);
++    void didFinishProcessingOnRenderingThread(std::optional<ExceptionDetails>&&);
++    bool m_isActiveSource { true }; // what process() returned last
+ 
+     // AudioNode.
+     void process(size_t framesToProcess) final;
+--- a/Source/WebCore/Modules/webaudio/BaseAudioContext.cpp
++++ b/Source/WebCore/Modules/webaudio/BaseAudioContext.cpp
+@@ -40,6 +40,7 @@
+ #include "AudioNodeInput.h"
+ #include "AudioNodeOutput.h"
+ #include "AudioParamDescriptor.h"
++#include "AudioScheduledSourceNode.h"
+ #include "AudioSession.h"
+ #include "AudioWorklet.h"
+ #include "BiquadFilterNode.h"
+@@ -53,6 +54,7 @@
+ #include "ConvolverNode.h"
+ #include "DelayNode.h"
+ #include "DelayOptions.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "DocumentPage.h"
+ #include "DocumentSecurityOrigin.h"
+ #include "DynamicsCompressorNode.h"
+@@ -232,6 +234,12 @@
+         // leaving nodes in m_referencedSourceNodes. Now that the audio thread is gone, make sure we deref those nodes
+         // before the BaseAudioContext gets destroyed.
+         derefFinishedSourceNodes();
++        if (DeprecatedGlobalSettings::ldsSafari273Enabled()) {
++            for (auto& node : m_referencedSourceNodes) {
++                if (is<AudioScheduledSourceNode>(node.get()))
++                    removeAutomaticPullNode(node.get());
++            }
++        }
+         m_renderingAutomaticPullNodes.clear();
+     }
+ 
+@@ -553,7 +561,14 @@
+     if (!m_hasFinishedAudioSourceNodes)
+         return;
+ 
+-    m_referencedSourceNodes.removeAllMatching([](auto& node) { return node->isFinishedSourceNode(); });
++    DisableMallocRestrictionsForCurrentThreadScope disableMallocRestrictions; // removeAutomaticPullNode() may allocate
++    m_referencedSourceNodes.removeAllMatching([&](auto& node) {
++        if (!node->isFinishedSourceNode())
++            return false;
++        if (is<AudioScheduledSourceNode>(node.get()) && DeprecatedGlobalSettings::ldsSafari273Enabled())
++            removeAutomaticPullNode(Ref { node.get() });
++        return true;
++    });
+     m_hasFinishedAudioSourceNodes = false;
+ }
+ 
+@@ -1001,6 +1016,10 @@
+     ASSERT(!m_referencedSourceNodes.contains(&node));
+     // Reference source node to keep it alive and playing even if its JS wrapper gets garbage collected.
+     m_referencedSourceNodes.append(node);
++
++    // Safari 27.3 renders a started source that is not connected too, so that it ends and fires "ended".
++    if (is<AudioScheduledSourceNode>(node) && DeprecatedGlobalSettings::ldsSafari273Enabled())
++        addAutomaticPullNode(node);
+ }
+ 
+ void BaseAudioContext::sourceNodeDidFinishPlayback(AudioNode& node)
+--- a/Source/WebCore/Modules/webaudio/OscillatorNode.cpp
++++ b/Source/WebCore/Modules/webaudio/OscillatorNode.cpp
+@@ -32,6 +32,7 @@
+ #include "AudioParam.h"
+ #include "AudioUtilities.h"
+ #if !PLATFORM(COCOA)
++#include "DeprecatedGlobalSettings.h"
+ #include "LDSAppleLibm.h" // LDS (patch 0090)
+ #endif
+ #include "ExceptionOr.h"
+@@ -430,13 +431,15 @@
+     // start at quantumFrameOffset, but just past that time. Adjust destination and n
+     // to reflect that, and adjust virtualReadIndex to start the value at
+     // startFrameOffset.
++    // Safari 27.3: with sample-accurate values the first step is phaseIncrements[0] (|frequency| is 0 then).
++    double firstPhaseIncrement = hasSampleAccurateValues && DeprecatedGlobalSettings::ldsSafari273Enabled() ? phaseIncrements[0] : frequency * rateScale;
+     if (startFrameOffset > 0) {
+         skip(destination, 1);
+         --n;
+-        virtualReadIndex += (1 - startFrameOffset) * frequency * rateScale;
++        virtualReadIndex += (1 - startFrameOffset) * firstPhaseIncrement;
+         ASSERT(virtualReadIndex < m_periodicWave->periodicWaveSize());
+     } else if (startFrameOffset < 0)
+-        virtualReadIndex = -startFrameOffset * frequency * rateScale;
++        virtualReadIndex = -startFrameOffset * firstPhaseIncrement;
+ 
+     if (hasSampleAccurateValues)
+         virtualReadIndex = processARate(n, destination, virtualReadIndex, phaseIncrements);
+--- a/Source/WebCore/Modules/webtransport/WebTransport.cpp
++++ b/Source/WebCore/Modules/webtransport/WebTransport.cpp
+@@ -70,9 +70,50 @@
+ #include <JavaScriptCore/JSGlobalObject.h>
+ #include <wtf/CompletionHandler.h>
+ #include <wtf/RunLoop.h>
++#include <wtf/text/StringBuilder.h>
+ 
+ namespace WebCore {
+ 
++// Safari 27.3 takes any printable string as a protocol, sent as a quoted string (RFC 8941, 3.3.3).
++static std::optional<String> escapeProtocol(const String& protocol)
++{
++    StringBuilder builder;
++    for (char16_t codeUnit : StringView(protocol).codeUnits()) {
++        if (codeUnit < 0x20 || codeUnit > 0x7E)
++            return std::nullopt;
++        if (codeUnit == '"' || codeUnit == '\\')
++            builder.append('\\');
++        builder.append(codeUnit);
++    }
++    return builder.toString();
++}
++
++// Safari 27.3: the "headers" option; the handshake never leaves this port, so the headers are only checked.
++static ExceptionOr<void> validateHeaders(const FetchHeaders::Init& init)
++{
++    auto validate = [](const String& name, const String& value) -> ExceptionOr<void> {
++        if (!isValidHTTPToken(name) || !isValidHTTPHeaderValue(value.trim(isASCIIWhitespaceWithoutFF<char16_t>)))
++            return Exception { ExceptionCode::TypeError };
++        if (equalLettersIgnoringASCIICase(name, "wt-available-protocols"_s))
++            return Exception { ExceptionCode::TypeError, "The 'wt-available-protocols' header cannot be set."_s };
++        return { };
++    };
++    if (auto* sequence = std::get_if<Vector<Vector<String>>>(&init)) {
++        for (auto& header : *sequence) {
++            if (header.size() != 2)
++                return Exception { ExceptionCode::TypeError, "Header sub-sequence must contain exactly two items"_s };
++            if (auto result = validate(header[0], header[1]); result.hasException())
++                return result.releaseException();
++        }
++        return { };
++    }
++    for (auto& header : std::get<Vector<KeyValuePair<String, String>>>(init)) {
++        if (auto result = validate(header.key, header.value); result.hasException())
++            return result.releaseException();
++    }
++    return { };
++}
++
+ ExceptionOr<Ref<WebTransport>> WebTransport::create(ScriptExecutionContext& context, String&& url, WebTransportOptions&& options)
+ {
+     URL parsedURL(WTF::move(url));
+@@ -83,8 +124,19 @@
+     if (!dedicated && !options.serverCertificateHashes.isEmpty())
+         return Exception { ExceptionCode::NotSupportedError };
+ 
++    if (options.datagramsReadableMode)
++        options.datagramsReadableType = options.datagramsReadableMode;
++
+     HashSet<String> uniqueProtocols;
+     for (auto& protocol : options.protocols) {
++        if (DeprecatedGlobalSettings::ldsSafari273Enabled()) {
++            auto escapedProtocol = escapeProtocol(protocol);
++            if (!escapedProtocol || escapedProtocol->isEmpty() || escapedProtocol->length() > 512 || !uniqueProtocols.add(*escapedProtocol).isNewEntry)
++                return Exception { ExceptionCode::SyntaxError };
++            protocol = WTF::move(*escapedProtocol);
++            continue;
++        }
++
+         if (!isValidHTTPToken(protocol))
+             return Exception { ExceptionCode::SyntaxError };
+ 
+@@ -96,6 +148,11 @@
+             return Exception { ExceptionCode::SyntaxError };
+     }
+ 
++    if (options.headersInit) {
++        if (auto result = validateHeaders(*options.headersInit); result.hasException())
++            return result.releaseException();
++    }
++
+     auto* globalObject = context.globalObject();
+     if (!globalObject) {
+         ASSERT_NOT_REACHED();
+--- a/Source/WebCore/Modules/webtransport/WebTransportConnectionStats.idl
++++ b/Source/WebCore/Modules/webtransport/WebTransportConnectionStats.idl
+@@ -36,14 +36,14 @@
+     // [ImplementationDefaultValue=0] unsigned long long bytesSentOverhead;
+     // FIXME: Add support for `bytesAcknowledged`.
+     // [ImplementationDefaultValue=0] unsigned long long bytesAcknowledged;
+-    [ImplementationDefaultValue=0] unsigned long long packetsSent;
+-    [ImplementationDefaultValue=0] unsigned long long bytesLost;
+-    [ImplementationDefaultValue=0] unsigned long long packetsLost;
++    [EnabledByDeprecatedGlobalSetting=LdsBeforeSafari273Enabled, ImplementationDefaultValue=0] unsigned long long packetsSent;
++    [EnabledByDeprecatedGlobalSetting=LdsBeforeSafari273Enabled, ImplementationDefaultValue=0] unsigned long long bytesLost;
++    [EnabledByDeprecatedGlobalSetting=LdsBeforeSafari273Enabled, ImplementationDefaultValue=0] unsigned long long packetsLost;
+     [ImplementationDefaultValue=0] unsigned long long bytesReceived;
+-    [ImplementationDefaultValue=0] unsigned long long packetsReceived;
+-    required DOMHighResTimeStamp smoothedRtt;
+-    required DOMHighResTimeStamp rttVariation;
+-    required DOMHighResTimeStamp minRtt;
++    [EnabledByDeprecatedGlobalSetting=LdsBeforeSafari273Enabled, ImplementationDefaultValue=0] unsigned long long packetsReceived;
++    [EnabledByDeprecatedGlobalSetting=LdsBeforeSafari273Enabled] required DOMHighResTimeStamp smoothedRtt;
++    [EnabledByDeprecatedGlobalSetting=LdsBeforeSafari273Enabled] required DOMHighResTimeStamp rttVariation;
++    [EnabledByDeprecatedGlobalSetting=LdsBeforeSafari273Enabled] required DOMHighResTimeStamp minRtt;
+     required WebTransportDatagramStats datagrams;
+     unsigned long long? estimatedSendRate = null;
+     boolean atSendCapacity = false;
+--- a/Source/WebCore/Modules/webtransport/WebTransportDatagramDuplexStream.cpp
++++ b/Source/WebCore/Modules/webtransport/WebTransportDatagramDuplexStream.cpp
+@@ -26,6 +26,7 @@
+ #include "config.h"
+ #include "WebTransportDatagramDuplexStream.h"
+ 
++#include "DeprecatedGlobalSettings.h"
+ #include "ExceptionOr.h"
+ #include "JSDOMPromise.h"
+ #include "ReadableStream.h"
+@@ -44,6 +45,29 @@
+ WebTransportDatagramDuplexStream::WebTransportDatagramDuplexStream(Ref<ReadableStream>&& readable)
+     : m_readable(WTF::move(readable))
+ {
++    if (DeprecatedGlobalSettings::ldsSafari273Enabled())
++        m_incomingMaxBufferedDatagrams = m_outgoingMaxBufferedDatagrams = 1;
++}
++
++unsigned WebTransportDatagramDuplexStream::maxDatagramSize() const
++{
++    return DeprecatedGlobalSettings::ldsSafari273Enabled() ? 1024 : std::numeric_limits<uint16_t>::max();
++}
++
++ExceptionOr<void> WebTransportDatagramDuplexStream::setIncomingHighWaterMark(double mark)
++{
++    if (std::isnan(mark) || mark < 0)
++        return Exception { ExceptionCode::RangeError };
++    m_incomingHighWaterMark = std::max(mark, 1.0);
++    return { };
++}
++
++ExceptionOr<void> WebTransportDatagramDuplexStream::setOutgoingHighWaterMark(double mark)
++{
++    if (std::isnan(mark) || mark < 0)
++        return Exception { ExceptionCode::RangeError };
++    m_outgoingHighWaterMark = std::max(mark, 1.0);
++    return { };
+ }
+ 
+ WebTransportDatagramDuplexStream::~WebTransportDatagramDuplexStream() = default;
+--- a/Source/WebCore/Modules/webtransport/WebTransportDatagramDuplexStream.h
++++ b/Source/WebCore/Modules/webtransport/WebTransportDatagramDuplexStream.h
+@@ -51,13 +51,17 @@
+ 
+     ReadableStream& readable() { return m_readable; }
+     ExceptionOr<Ref<WebTransportDatagramsWritable>> createWritable(ScriptExecutionContext&, WebTransportSendOptions&&);
+-    unsigned maxDatagramSize() const { return std::numeric_limits<uint16_t>::max(); }
++    unsigned maxDatagramSize() const;
+     std::optional<double> incomingMaxAge() const { return m_incomingMaxAge; }
+     std::optional<double> outgoingMaxAge() const { return m_outgoingMaxAge; }
+     uint32_t incomingMaxBufferedDatagrams() const { return m_incomingMaxBufferedDatagrams; }
+     uint32_t outgoingMaxBufferedDatagrams() const { return m_outgoingMaxBufferedDatagrams; }
+     ExceptionOr<void> setIncomingMaxAge(std::optional<double>);
+     ExceptionOr<void> setOutgoingMaxAge(std::optional<double>);
++    double incomingHighWaterMark() const { return m_incomingHighWaterMark; }
++    double outgoingHighWaterMark() const { return m_outgoingHighWaterMark; }
++    ExceptionOr<void> setIncomingHighWaterMark(double);
++    ExceptionOr<void> setOutgoingHighWaterMark(double);
+     void setIncomingMaxBufferedDatagrams(uint32_t);
+     void setOutgoingMaxBufferedDatagrams(uint32_t);
+ 
+@@ -71,6 +75,8 @@
+     const Ref<ReadableStream> m_readable;
+     uint32_t m_incomingMaxBufferedDatagrams { std::numeric_limits<uint32_t>::max() };
+     uint32_t m_outgoingMaxBufferedDatagrams { std::numeric_limits<uint32_t>::max() };
++    double m_incomingHighWaterMark { 1 }; // Safari 27.2's name and type of the two above.
++    double m_outgoingHighWaterMark { 1 };
+     std::optional<double> m_incomingMaxAge;
+     std::optional<double> m_outgoingMaxAge;
+     ThreadSafeWeakPtr<WebTransport> m_transport;
+--- a/Source/WebCore/Modules/webtransport/WebTransportDatagramDuplexStream.idl
++++ b/Source/WebCore/Modules/webtransport/WebTransportDatagramDuplexStream.idl
+@@ -35,7 +35,7 @@
+     attribute unrestricted double? incomingMaxAge;
+     attribute unrestricted double? outgoingMaxAge;
+     [EnabledByDeprecatedGlobalSetting=LdsBufferedDatagramsEnabled] attribute unsigned long incomingMaxBufferedDatagrams;
+-    [EnabledByDeprecatedGlobalSetting=LdsNoBufferedDatagramsEnabled, ImplementedAs=incomingMaxBufferedDatagrams] attribute unsigned long incomingHighWaterMark;
++    [EnabledByDeprecatedGlobalSetting=LdsNoBufferedDatagramsEnabled] attribute unrestricted double incomingHighWaterMark;
+     [EnabledByDeprecatedGlobalSetting=LdsBufferedDatagramsEnabled] attribute unsigned long outgoingMaxBufferedDatagrams;
+-    [EnabledByDeprecatedGlobalSetting=LdsNoBufferedDatagramsEnabled, ImplementedAs=outgoingMaxBufferedDatagrams] attribute unsigned long outgoingHighWaterMark;
++    [EnabledByDeprecatedGlobalSetting=LdsNoBufferedDatagramsEnabled] attribute unrestricted double outgoingHighWaterMark;
+ };
+--- a/Source/WebCore/Modules/webtransport/WebTransportDatagramStats.idl
++++ b/Source/WebCore/Modules/webtransport/WebTransportDatagramStats.idl
+@@ -29,8 +29,8 @@
+     JSGenerateToJSObject,
+     JSGenerateToNativeObject,
+ ] dictionary WebTransportDatagramStats {
+-    [ImplementationDefaultValue=0] unsigned long long droppedIncoming;
+-    [ImplementationDefaultValue=0] unsigned long long expiredIncoming;
+-    [ImplementationDefaultValue=0] unsigned long long expiredOutgoing;
+-    [ImplementationDefaultValue=0] unsigned long long lostOutgoing;
++    [EnabledByDeprecatedGlobalSetting=LdsBeforeSafari273Enabled, ImplementationDefaultValue=0] unsigned long long droppedIncoming;
++    [EnabledByDeprecatedGlobalSetting=LdsBeforeSafari273Enabled, ImplementationDefaultValue=0] unsigned long long expiredIncoming;
++    [EnabledByDeprecatedGlobalSetting=LdsBeforeSafari273Enabled, ImplementationDefaultValue=0] unsigned long long expiredOutgoing;
++    [EnabledByDeprecatedGlobalSetting=LdsBeforeSafari273Enabled, ImplementationDefaultValue=0] unsigned long long lostOutgoing;
+ };
+--- a/Source/WebCore/Modules/webtransport/WebTransportOptions.h
++++ b/Source/WebCore/Modules/webtransport/WebTransportOptions.h
+@@ -25,6 +25,7 @@
+ 
+ #pragma once
+ 
++#include <WebCore/FetchHeaders.h>
+ #include <WebCore/ReadableStreamType.h>
+ #include <WebCore/WebTransportCongestionControl.h>
+ #include <WebCore/WebTransportHash.h>
+@@ -40,6 +41,8 @@
+     std::optional<uint16_t> anticipatedConcurrentIncomingBidirectionalStreams;
+     Vector<String> protocols { };
+     std::optional<ReadableStreamType> datagramsReadableType;
++    std::optional<ReadableStreamType> datagramsReadableMode { };
++    std::optional<FetchHeaders::Init> headersInit { };
+ };
+ 
+ }
+--- a/Source/WebCore/Modules/webtransport/WebTransportOptions.idl
++++ b/Source/WebCore/Modules/webtransport/WebTransportOptions.idl
+@@ -23,6 +23,8 @@
+  * THE POSSIBILITY OF SUCH DAMAGE.
+  */
+ 
++typedef (sequence<sequence<ByteString>> or record<ByteString, ByteString>) HeadersInit;
++
+ // https://w3c.github.io/webtransport/#dictdef-webtransportoptions
+ [
+     EnabledBySetting=WebTransportEnabled,
+@@ -34,5 +36,7 @@
+     [EnforceRange] unsigned short? anticipatedConcurrentIncomingUnidirectionalStreams = null;
+     [EnforceRange] unsigned short? anticipatedConcurrentIncomingBidirectionalStreams = null;
+     sequence<DOMString> protocols = [];
+-    ReadableStreamType datagramsReadableType;
++    [EnabledByDeprecatedGlobalSetting=LdsNotSafari272Enabled] ReadableStreamType datagramsReadableType;
++    [EnabledByDeprecatedGlobalSetting=LdsSafari272Enabled] ReadableStreamType datagramsReadableMode; // Safari 27.2 has the older name.
++    [EnabledByDeprecatedGlobalSetting=LdsSafari273Enabled, ImplementedAs=headersInit] HeadersInit headers;
+ };
+--- a/Source/WebCore/animation/CSSAnimation.cpp
++++ b/Source/WebCore/animation/CSSAnimation.cpp
+@@ -265,16 +265,20 @@
+     StyleOriginatedAnimation::setBindingsTimeline(WTF::move(timeline));
+ }
+ 
+-void CSSAnimation::setBindingsRangeStart(TimelineRangeValue&& range)
++ExceptionOr<void> CSSAnimation::setBindingsRangeStart(TimelineRangeValue&& range)
+ {
+-    m_overriddenProperties.add(Property::RangeStart);
+-    StyleOriginatedAnimation::setBindingsRangeStart(WTF::move(range));
++    auto result = StyleOriginatedAnimation::setBindingsRangeStart(WTF::move(range));
++    if (!result.hasException())
++        m_overriddenProperties.add(Property::RangeStart);
++    return result;
+ }
+ 
+-void CSSAnimation::setBindingsRangeEnd(TimelineRangeValue&& range)
++ExceptionOr<void> CSSAnimation::setBindingsRangeEnd(TimelineRangeValue&& range)
+ {
+-    m_overriddenProperties.add(Property::RangeEnd);
+-    StyleOriginatedAnimation::setBindingsRangeEnd(WTF::move(range));
++    auto result = StyleOriginatedAnimation::setBindingsRangeEnd(WTF::move(range));
++    if (!result.hasException())
++        m_overriddenProperties.add(Property::RangeEnd);
++    return result;
+ }
+ 
+ ExceptionOr<void> CSSAnimation::bindingsPlay()
+--- a/Source/WebCore/animation/CSSAnimation.h
++++ b/Source/WebCore/animation/CSSAnimation.h
+@@ -78,8 +78,8 @@
+     void setBindingsEffect(RefPtr<AnimationEffect>&&) final;
+     ExceptionOr<void> setBindingsStartTime(const std::optional<WebAnimationTime>&) final;
+     ExceptionOr<void> bindingsReverse() final;
+-    void setBindingsRangeStart(TimelineRangeValue&&) final;
+-    void setBindingsRangeEnd(TimelineRangeValue&&) final;
++    ExceptionOr<void> setBindingsRangeStart(TimelineRangeValue&&) final;
++    ExceptionOr<void> setBindingsRangeEnd(TimelineRangeValue&&) final;
+ 
+     enum class Property : uint16_t {
+         Name = 1 << 0,
+--- a/Source/WebCore/animation/ViewTimeline.idl
++++ b/Source/WebCore/animation/ViewTimeline.idl
+@@ -28,6 +28,7 @@
+     Exposed=Window
+ ] interface ViewTimeline : ScrollTimeline {
+     [CallWith=CurrentDocument] constructor(optional ViewTimelineOptions options = {});
++    [CallWith=CurrentDocument, LdsVariant=LdsSafari273Enabled] constructor(ViewTimelineOptions options);
+     // FIXME: `subject` should not be nullable.
+     readonly attribute Element? subject;
+     readonly attribute CSSNumericValue startOffset;
+--- a/Source/WebCore/animation/ViewTimelineOptions.idl
++++ b/Source/WebCore/animation/ViewTimelineOptions.idl
+@@ -27,7 +27,7 @@
+ 
+ // https://drafts.csswg.org/scroll-animations/#dictdef-viewtimelineoptions
+ dictionary ViewTimelineOptions {
+-    Element subject;
++    [LdsRequired=LdsSafari273Enabled] Element subject;
+     ScrollAxis axis = "block";
+     (DOMString or sequence<(CSSNumericValue or CSSOMKeywordish)>) inset = "auto";
+ };
+--- a/Source/WebCore/animation/WebAnimation.cpp
++++ b/Source/WebCore/animation/WebAnimation.cpp
+@@ -41,6 +41,7 @@
+ #include "ContainerNodeInlines.h"
+ #include "ContextDestructionObserverInlines.h"
+ #include "DOMPromiseProxy.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "DocumentPage.h"
+ #include "DocumentTimeline.h"
+ #include "Element.h"
+@@ -269,7 +270,8 @@
+ AnimationTimeline* WebAnimation::bindingsTimeline() const
+ {
+     RefPtr scrollTimeline = dynamicDowncast<ScrollTimeline>(m_timeline);
+-    if (scrollTimeline && scrollTimeline->isInactiveStyleOriginatedTimeline())
++    // Safari 27.2 shows the placeholder of an unresolved name.
++    if (scrollTimeline && scrollTimeline->isInactiveStyleOriginatedTimeline() && !DeprecatedGlobalSettings::ldsSafari272Enabled())
+         return nullptr;
+     return m_timeline.get();
+ }
+@@ -1252,14 +1254,21 @@
+     // 7. If has finite timeline and auto-rewind is true:
+     // Set the flag auto align start time to true.
+     // Set hold time to previous current time.
+-    if (hasFiniteTimeline && autoRewind == AutoRewind::Yes) {
++    // Safari 27.2 does so for an unresolved previous current time instead and leaves the hold time.
++    if (DeprecatedGlobalSettings::ldsSafari272Enabled())
++        m_autoAlignStartTime |= hasFiniteTimeline && !previousCurrentTime;
++    else if (hasFiniteTimeline && autoRewind == AutoRewind::Yes) {
+         m_autoAlignStartTime = true;
+         m_holdTime = previousCurrentTime;
+     }
+ 
+     // 8. If animation’s hold time is resolved, let its start time be unresolved.
+-    if (m_holdTime)
++    if (m_holdTime) {
+         m_startTime = std::nullopt;
++        // Safari 27.3 forgets the start time an earlier pause() recorded too.
++        if (DeprecatedGlobalSettings::ldsSafari273Enabled())
++            m_pendingStartTime = std::nullopt;
++    }
+ 
+     // 9. If animation has a pending play task or a pending pause task,
+     //     - Cancel that task.
+@@ -1559,8 +1568,9 @@
+     // 7. Set start time to start offset if effective playback rate ≥ 0, and end offset otherwise.
+     auto previousStartTime = std::exchange(m_startTime, effectivePlaybackRate() >= 0 ? startOffset : endOffset);
+ 
+-    // 8. Apply any pending playback rate on animation.
+-    applyPendingPlaybackRate();
++    // 8. Apply any pending playback rate on animation (Safari 27.2 does not).
++    if (!DeprecatedGlobalSettings::ldsSafari272Enabled())
++        applyPendingPlaybackRate();
+ 
+     // 9. Clear hold time.
+     m_holdTime = std::nullopt;
+@@ -2022,34 +2032,72 @@
+     return std::min(std::max(*currentTime / endTime, 0.0), 1.0);
+ }
+ 
+-void WebAnimation::setBindingsRangeStart(TimelineRangeValue&& rangeStartValue)
++template<typename Edge> static std::optional<Edge> validateRange(TimelineRangeValue&& value, const Document& document)
+ {
++    constexpr auto type = std::is_same_v<Edge, Style::SingleAnimationRangeStart> ? Style::SingleAnimationRangeType::Start : Style::SingleAnimationRangeType::End;
++    RefPtr cssValue = convertToAbsoluteCSSValue(WTF::move(value), document, type);
++    if (!cssValue)
++        return std::nullopt;
++
++    auto dummyStyle = Style::ComputedStyle::create();
++    auto dummyState = Style::BuilderState::create(dummyStyle, Style::BuilderContext { document });
++    return Style::toStyleFromCSSValue<Edge>(*CheckedPtr { dummyState.ptr() }, *cssValue);
++}
++
++ExceptionOr<void> WebAnimation::setBindingsRangeStart(TimelineRangeValue&& rangeStartValue)
++{
++    if (DeprecatedGlobalSettings::ldsSafari273Enabled()) {
++        // Safari 27.3 checks and keeps the range without an effect too.
++        RefPtr document = dynamicDowncast<Document>(scriptExecutionContext());
++        if (!document)
++            return { };
++        auto rangeStart = validateRange<Style::SingleAnimationRangeStart>(WTF::move(rangeStartValue), *document);
++        if (!rangeStart)
++            return Exception { ExceptionCode::TypeError };
++        setRangeStart(WTF::move(*rangeStart), Style::ZoomFactor::none());
++        return { };
++    }
++
+     RefPtr keyframeEffect = this->keyframeEffect();
+     if (!keyframeEffect)
+-        return;
++        return { };
+ 
+     auto rangeStart = convertToCSSValue(WTF::move(rangeStartValue), keyframeEffect->target(), Style::SingleAnimationRangeType::Start);
+     if (m_specifiedRangeStart == rangeStart)
+-        return;
++        return { };
+ 
+     m_specifiedRangeStart = WTF::move(rangeStart);
+     if (auto* effect = this->effect())
+         effect->animationRangeDidChange();
++    return { };
+ }
+ 
+-void WebAnimation::setBindingsRangeEnd(TimelineRangeValue&& rangeEndValue)
++ExceptionOr<void> WebAnimation::setBindingsRangeEnd(TimelineRangeValue&& rangeEndValue)
+ {
++    if (DeprecatedGlobalSettings::ldsSafari273Enabled()) {
++        // Safari 27.3 checks and keeps the range without an effect too.
++        RefPtr document = dynamicDowncast<Document>(scriptExecutionContext());
++        if (!document)
++            return { };
++        auto rangeEnd = validateRange<Style::SingleAnimationRangeEnd>(WTF::move(rangeEndValue), *document);
++        if (!rangeEnd)
++            return Exception { ExceptionCode::TypeError };
++        setRangeEnd(WTF::move(*rangeEnd), Style::ZoomFactor::none());
++        return { };
++    }
++
+     RefPtr keyframeEffect = this->keyframeEffect();
+     if (!keyframeEffect)
+-        return;
++        return { };
+ 
+     auto rangeEnd = convertToCSSValue(WTF::move(rangeEndValue), keyframeEffect->target(), Style::SingleAnimationRangeType::End);
+     if (m_specifiedRangeEnd == rangeEnd)
+-        return;
++        return { };
+ 
+     m_specifiedRangeEnd = WTF::move(rangeEnd);
+     if (auto* effect = this->effect())
+         effect->animationRangeDidChange();
++    return { };
+ }
+ 
+ void WebAnimation::setRangeStart(Style::SingleAnimationRangeStart&& start, Style::ZoomFactor startZoom)
+--- a/Source/WebCore/animation/WebAnimation.h
++++ b/Source/WebCore/animation/WebAnimation.h
+@@ -152,8 +152,8 @@
+ 
+     TimelineRangeValue bindingsRangeStart() const { return m_timelineRange.start.toTimelineRangeValue(m_timelineRange.startZoom); }
+     TimelineRangeValue bindingsRangeEnd() const { return m_timelineRange.end.toTimelineRangeValue(m_timelineRange.endZoom); }
+-    virtual void setBindingsRangeStart(TimelineRangeValue&&);
+-    virtual void setBindingsRangeEnd(TimelineRangeValue&&);
++    virtual ExceptionOr<void> setBindingsRangeStart(TimelineRangeValue&&);
++    virtual ExceptionOr<void> setBindingsRangeEnd(TimelineRangeValue&&);
+     void setRangeStart(Style::SingleAnimationRangeStart&&, Style::ZoomFactor);
+     void setRangeEnd(Style::SingleAnimationRangeEnd&&, Style::ZoomFactor);
+     const ResolvableTimelineRange& range() LIFETIME_BOUND;
+--- a/Source/WebCore/bindings/js/CachedModuleScriptLoader.cpp
++++ b/Source/WebCore/bindings/js/CachedModuleScriptLoader.cpp
+@@ -63,7 +63,11 @@
+     ASSERT(m_promise);
+     ASSERT(!m_cachedScript);
+     String integrity = m_parameters ? m_parameters->integrity() : String { };
+-    auto destination = m_parameters && m_parameters->type() == JSC::ScriptFetchParameters::Type::JSON ? FetchOptionsDestination::Json : FetchOptionsDestination::Script;
++    auto destination = FetchOptionsDestination::Script;
++    if (m_parameters && m_parameters->type() == JSC::ScriptFetchParameters::Type::JSON)
++        destination = FetchOptionsDestination::Json;
++    else if (m_parameters && m_parameters->type() == JSC::ScriptFetchParameters::Type::Text)
++        destination = FetchOptionsDestination::Text;
+     m_cachedScript = protect(scriptFetcher())->requestModuleScript(document, sourceURL, destination, WTF::move(integrity), serviceWorkersMode);
+     if (!m_cachedScript)
+         return false;
+--- a/Source/WebCore/bindings/js/CachedScriptFetcher.cpp
++++ b/Source/WebCore/bindings/js/CachedScriptFetcher.cpp
+@@ -62,7 +62,7 @@
+     options.fetchPriority = m_fetchPriority;
+     options.nonce = m_nonce;
+     options.destination = destination;
+-    ASSERT(destination == FetchOptionsDestination::Script || destination == FetchOptionsDestination::Json);
++    ASSERT(destination == FetchOptionsDestination::Script || destination == FetchOptionsDestination::Json || destination == FetchOptionsDestination::Text);
+ 
+     auto request = createPotentialAccessControlRequest(URL { sourceURL }, WTF::move(options), document, crossOriginMode);
+     request.upgradeInsecureRequestIfNeeded(document);
+--- a/Source/WebCore/bindings/js/JSDOMExceptionHandling.cpp
++++ b/Source/WebCore/bindings/js/JSDOMExceptionHandling.cpp
+@@ -68,10 +68,11 @@
+     // FIXME: <http://webkit.org/b/115087> Web Inspector: WebCore::reportException should not evaluate JavaScript handling exceptions
+     // If this is a custom exception object, call toString on it to try and get a nice string representation for the exception.
+     String errorMessage;
+-    if (auto* error = dynamicDowncast<ErrorInstance>(exception))
+-        errorMessage = error->sanitizedMessageString(&lexicalGlobalObject);
+-    else if (auto* error = dynamicDowncast<JSDOMException>(exception))
++    // A DOMException's wrapper is an ErrorInstance too (JSDOMErrorWrapper): its name and message are the wrapped object's.
++    if (auto* error = dynamicDowncast<JSDOMException>(exception))
+         errorMessage = error->wrapped().message();
++    else if (auto* error = dynamicDowncast<ErrorInstance>(exception))
++        errorMessage = error->sanitizedMessageString(&lexicalGlobalObject);
+     else
+         errorMessage = exception.toWTFString(&lexicalGlobalObject);
+ 
+@@ -87,7 +88,14 @@
+     // FIXME: <http://webkit.org/b/115087> Web Inspector: WebCore::reportException should not evaluate JavaScript handling exceptions
+     // If this is a custom exception object, call toString on it to try and get a nice string representation for the exception.
+     String errorMessage;
+-    if (auto* error = dynamicDowncast<ErrorInstance>(exception))
++    if (auto* domException = dynamicDowncast<JSDOMException>(exception)) {
++        if (domException->isErrorInstance()) {
++            // Safari 27.3 does not call the page's toString().
++            auto& wrapped = domException->wrapped();
++            errorMessage = makeString(wrapped.name(), wrapped.name().isEmpty() || wrapped.message().isEmpty() ? ""_s : ": "_s, wrapped.message());
++        } else
++            errorMessage = exception.toWTFString(&lexicalGlobalObject);
++    } else if (auto* error = dynamicDowncast<ErrorInstance>(exception))
+         errorMessage = error->sanitizedToString(&lexicalGlobalObject);
+     else
+         errorMessage = exception.toWTFString(&lexicalGlobalObject);
+--- a/Source/WebCore/bindings/js/JSDOMGlobalObject.cpp
++++ b/Source/WebCore/bindings/js/JSDOMGlobalObject.cpp
+@@ -137,6 +137,20 @@
+     scope.assertNoException();
+     auto functionName = callFrame->uncheckedArgument(1).getString(globalObject);
+     scope.assertNoException();
++    // Safari 27.3 has WritableStreamDefaultWriter as an ordinary interface, with the messages of one.
++    if (interfaceName == "WritableStreamDefaultWriter"_s) {
++        bool isInterface = DeprecatedGlobalSettings::ldsSafari273Enabled();
++        if (functionName == "constructor()"_s && isInterface)
++            return JSValue::encode(createNotEnoughArgumentsError(globalObject));
++        if (functionName.startsWith("constructor"_s))
++            return JSValue::encode(createTypeError(globalObject, isInterface ? "Argument 1 ('stream') to the WritableStreamDefaultWriter constructor must be an instance of WritableStream"_s : "WritableStreamDefaultWriter constructor takes a WritableStream"_s));
++        if (isInterface && (functionName == "desiredSize"_s || functionName == "ready"_s)) {
++            auto error = uncheckedDowncast<ErrorInstance>(createTypeError(globalObject, JSC::makeDOMAttributeGetterTypeErrorMessage(interfaceName.utf8().data(), functionName)));
++            error->setNativeGetterTypeError();
++            return JSValue::encode(error);
++        }
++    }
++
+     return JSValue::encode(createTypeError(globalObject, makeThisTypeErrorMessage(interfaceName.utf8().data(), functionName.utf8().data())));
+ }
+ 
+--- a/Source/WebCore/bindings/js/JSDOMWrapper.cpp
++++ b/Source/WebCore/bindings/js/JSDOMWrapper.cpp
+@@ -27,6 +27,7 @@
+ #include "JSDOMWrapper.h"
+ 
+ #include "DOMWrapperWorld.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "JSDOMWindow.h"
+ #include "LocalDOMWindow.h"
+ #include "SerializedScriptValue.h"
+@@ -38,6 +39,11 @@
+ 
+ STATIC_ASSERT_IS_TRIVIALLY_DESTRUCTIBLE(JSDOMObject);
+ 
++bool ldsDOMExceptionIsError()
++{
++    return DeprecatedGlobalSettings::ldsSafari273Enabled();
++}
++
+ JSDOMObject::JSDOMObject(JSC::Structure* structure, JSC::JSGlobalObject& globalObject)
+     : Base(globalObject.vm(), structure)
+ {
+--- a/Source/WebCore/bindings/js/JSDOMWrapper.h
++++ b/Source/WebCore/bindings/js/JSDOMWrapper.h
+@@ -21,6 +21,7 @@
+ 
+ #pragma once
+ 
++#include <JavaScriptCore/ErrorInstance.h>
+ #include <JavaScriptCore/JSDestructibleObject.h>
+ #include <JavaScriptCore/JSEmbedderArrayLike.h>
+ #include <WebCore/JSDOMGlobalObject.h>
+@@ -122,4 +123,38 @@
+         : Base(globalObject.vm(), structure, WTF::move(impl)) { }
+ };
+ 
++// Safari 27.3: a DOMException is an error: Error.isError() accepts it and it has a stack of its own from the start.
++WEBCORE_EXPORT bool ldsDOMExceptionIsError();
++inline JSC::JSType domExceptionJSType() { return ldsDOMExceptionIsError() ? JSC::ErrorInstanceType : JSC::ObjectType; }
++
++template<typename ImplementationClass>
++class JSDOMErrorWrapper : public JSC::ErrorInstance {
++public:
++    using Base = JSC::ErrorInstance;
++    using DOMWrapped = ImplementationClass;
++
++    template<typename, JSC::SubspaceAccess>
++    static void subspaceFor(JSC::VM&) { RELEASE_ASSERT_NOT_REACHED(); }
++
++    JSDOMGlobalObject* realm() const { return uncheckedDowncast<JSDOMGlobalObject>(JSC::JSNonFinalObject::realm()); }
++    ScriptExecutionContext* scriptExecutionContext() const { return realm()->scriptExecutionContext(); }
++
++    ImplementationClass& wrapped() const LIFETIME_BOUND { return m_wrapped; }
++    static constexpr ptrdiff_t offsetOfWrapped() { return OBJECT_OFFSETOF(JSDOMErrorWrapper, m_wrapped); }
++    constexpr static bool hasCustomPtrTraits() { return false; }
++
++protected:
++    JSDOMErrorWrapper(JSC::Structure* structure, JSC::JSGlobalObject& globalObject, Ref<ImplementationClass>&& impl)
++        : Base(globalObject.vm(), structure, JSC::ErrorType::Error)
++        , m_wrapped(WTF::move(impl)) { }
++
++    void finishCreation(JSC::VM& vm)
++    {
++        Base::finishCreationForEmbedderError(vm, ldsDOMExceptionIsError() ? IsError::Yes : IsError::No);
++    }
++
++private:
++    const Ref<ImplementationClass> m_wrapped;
++};
++
+ } // namespace WebCore
+--- a/Source/WebCore/bindings/js/ScriptModuleLoader.cpp
++++ b/Source/WebCore/bindings/js/ScriptModuleLoader.cpp
+@@ -34,6 +34,7 @@
+ #include "FrameDestructionObserverInlines.h"
+ #include "JSDOMBinding.h"
+ #include "JSDOMPromiseDeferred.h"
++#include "LDSSafari.h"
+ #include "LoadableModuleScript.h"
+ #include "LocalFrame.h"
+ #include "MIMETypeRegistry.h"
+@@ -318,6 +319,15 @@
+     return JSC::jsUndefined();
+ }
+ 
++static FetchOptions::Destination moduleFetchDestination(JSC::ScriptFetchParameters::Type type)
++{
++    if (type == JSC::ScriptFetchParameters::Type::JSON)
++        return FetchOptions::Destination::Json;
++    if (type == JSC::ScriptFetchParameters::Type::Text)
++        return FetchOptions::Destination::Text;
++    return FetchOptions::Destination::Script;
++}
++
+ static JSC::JSPromise* rejectPromise(ScriptExecutionContext& context, JSDOMGlobalObject& globalObject, ExceptionCode ec, String message)
+ {
+     auto* jsPromise = JSC::JSPromise::create(globalObject.vm(), globalObject.promiseStructure());
+@@ -370,7 +380,7 @@
+         } else {
+             // https://html.spec.whatwg.org/multipage/webappapis.html#default-classic-script-fetch-options
+             baseURL = protect(m_context)->url();
+-            auto destination = type == JSC::ScriptFetchParameters::JSON ? FetchOptions::Destination::Json : FetchOptions::Destination::Script;
++            auto destination = moduleFetchDestination(type);
+             scriptFetcher = WorkerScriptFetcher::create(*parameters, FetchOptions::Credentials::SameOrigin, destination, ReferrerPolicy::EmptyString);
+         }
+     } else {
+@@ -382,7 +392,7 @@
+ 
+         URL moduleURL = globalObject.importMap().resolve(specifier, baseURL);
+         parameters = ModuleFetchParameters::create(type, globalObject.importMap().integrityForURL(moduleURL), /* isTopLevelModule */ true);
+-        auto destination = type == JSC::ScriptFetchParameters::JSON ? FetchOptions::Destination::Json : FetchOptions::Destination::Script;
++        auto destination = moduleFetchDestination(type);
+ 
+         if (sourceOrigin.fetcher()) {
+             scriptFetcher = sourceOrigin.fetcher();
+@@ -507,13 +517,18 @@
+         auto requestedType = loader.parameters() ? loader.parameters()->type() : JSC::ScriptFetchParameters::Type::None;
+ 
+         switch (requestedType) {
++        case JSC::ScriptFetchParameters::Type::Text:
++            // Text modules accept any MIME type.
++            type = ModuleType::Text;
++            break;
++
+         case JSC::ScriptFetchParameters::Type::JSON:
+             if (MIMETypeRegistry::isSupportedJSONMIMEType(mimeType)) {
+                 type = ModuleType::JSON;
+                 break;
+             }
+ 
+-            rejectWithFetchError(*context, WTF::move(promise), ExceptionCode::TypeError, makeString('\'', cachedScript->response().mimeType(), "' is not a valid JSON MIME type for module script."_s));
++            rejectWithFetchError(*context, WTF::move(promise), ExceptionCode::TypeError, makeString('\'', cachedScript->response().mimeType(), ldsSafari() ? makeString("' is not a valid JSON MIME type for module script '"_s, sourceURL.string(), "'."_s) : String { "' is not a valid JSON MIME type for module script."_s }));
+             return;
+ 
+         // FIXME: figure out if we need to harden checks for these types too.
+@@ -567,6 +582,9 @@
+         case ModuleType::JSON:
+             sourceCode = JSC::SourceCode { ScriptSourceCode { cachedScript.ptr(), JSC::SourceProviderSourceType::JSON, loader.scriptFetcher() }.jsSourceCode() };
+             break;
++        case ModuleType::Text:
++            sourceCode = JSC::SourceCode { ScriptSourceCode { cachedScript.ptr(), JSC::SourceProviderSourceType::Text, loader.scriptFetcher() }.jsSourceCode() };
++            break;
+         default:
+             RELEASE_ASSERT_NOT_REACHED();
+         }
+@@ -596,13 +614,18 @@
+         auto requestedType = loader.parameters() ? loader.parameters()->type() : JSC::ScriptFetchParameters::Type::None;
+ 
+         switch (requestedType) {
++        case JSC::ScriptFetchParameters::Type::Text:
++            // Text modules accept any MIME type.
++            type = ModuleType::Text;
++            break;
++
+         case JSC::ScriptFetchParameters::Type::JSON:
+             if (MIMETypeRegistry::isSupportedJSONMIMEType(mimeType)) {
+                 type = ModuleType::JSON;
+                 break;
+             }
+ 
+-            rejectWithFetchError(*context, WTF::move(promise), ExceptionCode::TypeError, makeString('\'', loader.responseMIMEType(), "' is not a valid JSON MIME type for module script."_s));
++            rejectWithFetchError(*context, WTF::move(promise), ExceptionCode::TypeError, makeString('\'', loader.responseMIMEType(), ldsSafari() ? makeString("' is not a valid JSON MIME type for module script '"_s, sourceURL.string(), "'."_s) : String { "' is not a valid JSON MIME type for module script."_s }));
+             return;
+ 
+         case JSC::ScriptFetchParameters::Type::JavaScript:
+@@ -653,6 +676,9 @@
+         case ModuleType::JSON:
+             sourceCode = JSC::SourceCode { ScriptSourceCode { loader.script(), WTF::move(responseURL), WTF::move(sourceURL), { }, JSC::SourceProviderSourceType::JSON, loader.scriptFetcher() }.jsSourceCode() };
+             break;
++        case ModuleType::Text:
++            sourceCode = JSC::SourceCode { ScriptSourceCode { loader.script(), WTF::move(responseURL), WTF::move(sourceURL), { }, JSC::SourceProviderSourceType::Text, loader.scriptFetcher() }.jsSourceCode() };
++            break;
+         default:
+             RELEASE_ASSERT_NOT_REACHED();
+         }
+--- a/Source/WebCore/bindings/js/ScriptModuleLoader.h
++++ b/Source/WebCore/bindings/js/ScriptModuleLoader.h
+@@ -59,7 +59,7 @@
+     WTF_MAKE_NONCOPYABLE(ScriptModuleLoader);
+ public:
+     enum class OwnerType : uint8_t { Document, WorkerOrWorklet };
+-    enum class ModuleType : uint8_t { Invalid, JavaScript, WebAssembly, JSON };
++    enum class ModuleType : uint8_t { Invalid, JavaScript, WebAssembly, JSON, Text };
+     explicit ScriptModuleLoader(ScriptExecutionContext*, OwnerType);
+     ~ScriptModuleLoader();
+ 
+--- a/Source/WebCore/bindings/js/SerializedScriptValue.cpp
++++ b/Source/WebCore/bindings/js/SerializedScriptValue.cpp
+@@ -1174,6 +1174,14 @@
+             write(DOMExceptionTag);
+             write(exception->message());
+             write(exception->name());
++            // Safari 27.3: a clone reports the stack of its original.
++            std::optional<ErrorInformation> information;
++            if (obj->isErrorInstance())
++                information = extractErrorInformationFromErrorInstance(m_lexicalGlobalObject, *uncheckedDowncast<ErrorInstance>(obj));
++            write(information ? static_cast<uint32_t>(information->line) : 0u);
++            write(information ? static_cast<uint32_t>(information->column) : 0u);
++            writeNullableString(information ? information->sourceURL : String());
++            writeNullableString(information ? information->stack : String());
+             return;
+         }
+ 
+@@ -3473,8 +3481,18 @@
+         CachedStringRef name;
+         if (!readStringData(name))
+             return JSValue();
++        uint32_t line = 0;
++        uint32_t column = 0;
++        String sourceURL;
++        String stack;
++        bool hasErrorInformation = m_majorVersion >= 16;
++        if (hasErrorInformation && (!read(line) || !read(column) || !readNullableString(sourceURL) || !readNullableString(stack)))
++            return JSValue();
+         auto exception = DOMException::create(message->string(), name->string());
+-        return getJSValue(exception);
++        JSValue result = getJSValue(exception);
++        if (auto* object = result.getObject(); hasErrorInformation && object && object->isErrorInstance())
++            uncheckedDowncast<ErrorInstance>(object)->setErrorInfoForEmbedderError(LineColumn { line, column }, WTF::move(sourceURL), WTF::move(stack));
++        return result;
+     }
+ 
+     JSValue readFileSystemHandle()
+--- a/Source/WebCore/bindings/js/WebCoreJSClientData.cpp
++++ b/Source/WebCore/bindings/js/WebCoreJSClientData.cpp
+@@ -33,15 +33,19 @@
+ #include "JSAudioWorkletGlobalScope.h"
+ #include "JSDOMBinding.h"
+ #include "JSDOMBuiltinConstructorBase.h"
++#include "JSDOMException.h"
+ #include "JSDOMWindow.h"
+ #include "JSDOMWindowProperties.h"
+ #include "JSDedicatedWorkerGlobalScope.h"
++#include "JSGPUPipelineError.h"
+ #include "JSIDBSerializationGlobalObject.h"
+ #include "JSObservableArray.h"
+ #include "JSPaintWorkletGlobalScope.h"
++#include "JSQuotaExceededError.h"
+ #include "JSServiceWorkerGlobalScope.h"
+ #include "JSShadowRealmGlobalScope.h"
+ #include "JSSharedWorkerGlobalScope.h"
++#include "JSWebTransportError.h"
+ #include "JSWindowProxy.h"
+ #include "JSWorkerGlobalScope.h"
+ #include "JSWorkletGlobalScope.h"
+@@ -64,6 +68,14 @@
+ #include "objc_runtime.h"
+ #endif
+ 
++#if ENABLE(MEDIA_STREAM)
++#include "JSOverconstrainedError.h"
++#endif
++
++#if ENABLE(WEB_RTC)
++#include "JSRTCError.h"
++#endif
++
+ namespace WebCore {
+ using namespace JSC;
+ 
+@@ -89,6 +101,16 @@
+     , m_heapCellTypeForJSAudioWorkletGlobalScope(JSC::IsoHeapCellType::Args<JSAudioWorkletGlobalScope>())
+ #endif
+     , m_heapCellTypeForJSIDBSerializationGlobalObject(JSC::IsoHeapCellType::Args<JSIDBSerializationGlobalObject>())
++    , m_heapCellTypeForJSDOMException(JSC::IsoHeapCellType::Args<JSDOMException>())
++    , m_heapCellTypeForJSQuotaExceededError(JSC::IsoHeapCellType::Args<JSQuotaExceededError>())
++#if ENABLE(WEB_RTC)
++    , m_heapCellTypeForJSRTCError(JSC::IsoHeapCellType::Args<JSRTCError>())
++#endif
++#if ENABLE(MEDIA_STREAM)
++    , m_heapCellTypeForJSOverconstrainedError(JSC::IsoHeapCellType::Args<JSOverconstrainedError>())
++#endif
++    , m_heapCellTypeForJSGPUPipelineError(JSC::IsoHeapCellType::Args<JSGPUPipelineError>())
++    , m_heapCellTypeForJSWebTransportError(JSC::IsoHeapCellType::Args<JSWebTransportError>())
+     , m_domBuiltinConstructorSpace ISO_SUBSPACE_INIT(heap, heap.cellHeapCellType, JSDOMBuiltinConstructorBase)
+     , m_domConstructorSpace ISO_SUBSPACE_INIT(heap, heap.cellHeapCellType, JSDOMConstructorBase)
+     , m_domNamespaceObjectSpace ISO_SUBSPACE_INIT(heap, heap.cellHeapCellType, JSDOMObject)
+--- a/Source/WebCore/bindings/js/WebCoreJSClientData.h
++++ b/Source/WebCore/bindings/js/WebCoreJSClientData.h
+@@ -88,6 +88,17 @@
+     JSC::IsoHeapCellType m_heapCellTypeForJSAudioWorkletGlobalScope;
+ #endif
+     JSC::IsoHeapCellType m_heapCellTypeForJSIDBSerializationGlobalObject;
++    // DOMException and its subclasses are JSC::ErrorInstance cells (JSDOMErrorWrapper).
++    JSC::IsoHeapCellType m_heapCellTypeForJSDOMException;
++    JSC::IsoHeapCellType m_heapCellTypeForJSQuotaExceededError;
++#if ENABLE(WEB_RTC)
++    JSC::IsoHeapCellType m_heapCellTypeForJSRTCError;
++#endif
++#if ENABLE(MEDIA_STREAM)
++    JSC::IsoHeapCellType m_heapCellTypeForJSOverconstrainedError;
++#endif
++    JSC::IsoHeapCellType m_heapCellTypeForJSGPUPipelineError;
++    JSC::IsoHeapCellType m_heapCellTypeForJSWebTransportError;
+ 
+ private:
+     JSC::IsoSubspace m_domBuiltinConstructorSpace;
+--- a/Source/WebCore/bindings/js/WorkerModuleScriptLoader.cpp
++++ b/Source/WebCore/bindings/js/WorkerModuleScriptLoader.cpp
+@@ -99,6 +99,9 @@
+         if (shouldEnforceScriptSrc) {
+             cspCheckFailed = contentSecurityPolicy && !contentSecurityPolicy->allowScriptFromSource(m_sourceURL, WTF::move(sourcePosition));
+             contentSecurityPolicyEnforcement = ContentSecurityPolicyEnforcement::EnforceScriptSrcDirective;
++        } else if (fetchOptions.destination == FetchOptions::Destination::Text) {
++            cspCheckFailed = contentSecurityPolicy && !contentSecurityPolicy->allowConnectToSource(m_sourceURL, WTF::move(sourcePosition));
++            contentSecurityPolicyEnforcement = ContentSecurityPolicyEnforcement::EnforceConnectSrcDirective;
+         } else {
+             cspCheckFailed = contentSecurityPolicy && !contentSecurityPolicy->allowWorkerFromSource(m_sourceURL, WTF::move(sourcePosition));
+             contentSecurityPolicyEnforcement = ContentSecurityPolicyEnforcement::EnforceWorkerSrcDirective;
+--- a/Source/WebCore/bindings/scripts/CodeGeneratorJS.pm
++++ b/Source/WebCore/bindings/scripts/CodeGeneratorJS.pm
+@@ -527,6 +527,7 @@
+     return $interface->extendedAttributes->{JSLegacyParent} if $interface->extendedAttributes->{JSLegacyParent};
+     return "JSDOMObject" unless NeedsImplementationClass($interface);
+     return "JS" . $interface->parentType->name if $interface->parentType;
++    return "JSDOMErrorWrapper<" . GetImplClassName($interface) . ">" if $interface->extendedAttributes->{Exception};
+     return "JSDOMEmbedderArrayLikeWrapper<" . GetImplClassName($interface) . ">" if $interface->extendedAttributes->{EmbedderArrayLike};
+     return "JSDOMWrapper<" . GetImplClassName($interface) . ", SignedPtrTraits<" . GetImplClassName($interface) . ", " . GetImplClassPtrTag($interface) . ">>" if HasTaggedWrapperForInterface($interface);
+     return "JSDOMWrapper<" . GetImplClassName($interface) . ">";
+@@ -2939,8 +2940,12 @@
+     # But we are going to handle step 4.5 first.
+ 
+     # 4.5. [...] if value is undefined and the dictionary member is a required dictionary member, then throw a TypeError.
+-    if ($member->isRequired) {
+-        $memberConversion .= "${indent}    if (${key}Value.isUndefined()) {\n";
++    # [LdsRequired=Setting]: required only in the releases of that setting.
++    my $ldsRequired = $member->extendedAttributes->{LdsRequired};
++    AddToImplIncludes("DeprecatedGlobalSettings.h", $conditional) if $ldsRequired;
++    if ($member->isRequired || $ldsRequired) {
++        my $ldsCondition = $ldsRequired ? " && DeprecatedGlobalSettings::" . ToMethodName($ldsRequired) . "()" : "";
++        $memberConversion .= "${indent}    if (${key}Value.isUndefined()${ldsCondition}) {\n";
+         $memberConversion .= "${indent}        throwRequiredMemberTypeError(lexicalGlobalObject, throwScope, \"". $member->name ."\"_s, \"$name\"_s, \"". GetTypeNameForDisplayInException($type) ."\"_s);\n";
+         $memberConversion .= "${indent}        return ConversionResultException { };\n";
+         $memberConversion .= "${indent}    }\n";
+@@ -3400,7 +3405,8 @@
+         push(@headerContent, "    static size_t estimatedSize(JSCell*, JSC::VM&);\n");
+     }
+     
+-    if (!$hasParent) {
++    # Each [Exception] class has its own heap cell type, so its own destroy.
++    if (!$hasParent || $codeGenerator->InheritsExtendedAttribute($interface, "Exception")) {
+         push(@headerContent, "    static void destroy(JSC::JSCell*);\n");
+     }
+ 
+@@ -4041,6 +4047,14 @@
+ {
+     my ($operation, $interface, $overloadFunctionPrefix, $overloadFunctionSuffix, $parametersToForward) = @_;
+     
++    if (my $variant = GetLdsVariant($operation)) {
++        AddToImplIncludes("DeprecatedGlobalSettings.h");
++        push(@implContent, "    if (DeprecatedGlobalSettings::" . ToMethodName($variant->extendedAttributes->{LdsVariant}) . "())\n");
++        push(@implContent, "        RELEASE_AND_RETURN(throwScope, (${overloadFunctionPrefix}2${overloadFunctionSuffix}(${parametersToForward})));\n");
++        push(@implContent, "    RELEASE_AND_RETURN(throwScope, (${overloadFunctionPrefix}1${overloadFunctionSuffix}(${parametersToForward})));\n");
++        return;
++    }
++
+     my %allSets = ComputeEffectiveOverloadSet($operation->{overloads});
+ 
+     my $generateOverloadCallIfNecessary = sub {
+@@ -4228,6 +4242,7 @@
+     };
+ 
+     my $length = &$getOverloadLength($operation);
++    return $length if GetLdsVariant($operation);
+     foreach my $overload (@{$operation->{overloads}}) {
+         my $newLength = &$getOverloadLength($overload);
+         $length = $newLength if $newLength < $length;
+@@ -5047,6 +5062,16 @@
+             push(@implContent, "#endif\n") if $conditionalString;
+         }
+ 
++        foreach my $operation (@{$interface->operations}) {
++            my $variant = GetLdsVariant($operation);
++            next unless $variant && $operation->{overloadIndex} == 1 && !$operation->isStatic;
++            my $length = LdsVariantLength($variant);
++            next if $length == GetFunctionLength($operation);
++            AddToImplIncludes("DeprecatedGlobalSettings.h");
++            push(@implContent, "    if (DeprecatedGlobalSettings::" . ToMethodName($variant->extendedAttributes->{LdsVariant}) . "())\n");
++            push(@implContent, "        putDirectNativeFunction(vm, realm(), Identifier::fromString(vm, \"" . $operation->name . "\"_s), $length, " . GetFunctionName($interface, $className, $operation) . ", ImplementationVisibility::Public, NoIntrinsic, 0);\n");
++        }
++
+         foreach my $attribute (@runtimeEnabledAttributes) {
+             if (NeedsRuntimeReadWriteCheck($interface, $attribute)) {
+                 AddToImplIncludes("WebCoreJSClientData.h");
+@@ -5350,6 +5375,8 @@
+         push(@implContent, "    return JSC::Structure::create(vm, globalObject, prototype, JSC::TypeInfo(JSC::JSType($type), StructureFlags), info(), $indexingModeIncludingHistory);\n");
+     } elsif ($codeGenerator->InheritsInterface($interface, "Event")) {
+         push(@implContent, "    return JSC::Structure::create(vm, globalObject, prototype, JSC::TypeInfo(JSC::JSType(JSEventType), StructureFlags), info(), $indexingModeIncludingHistory);\n");
++    } elsif ($codeGenerator->InheritsExtendedAttribute($interface, "Exception")) {
++        push(@implContent, "    return JSC::Structure::create(vm, globalObject, prototype, JSC::TypeInfo(domExceptionJSType(), StructureFlags), info(), $indexingModeIncludingHistory);\n");
+     } elsif ($interface->extendedAttributes->{EmbedderArrayLike}) {
+         push(@implContent, "    return JSC::Structure::create(vm, globalObject, prototype, JSC::TypeInfo(JSC::JSType(JSEmbedderArrayLikeType), StructureFlags), info(), $indexingModeIncludingHistory);\n");
+     } else {
+@@ -5399,7 +5426,7 @@
+         }
+     }
+ 
+-    if (!$hasParent) {
++    if (!$hasParent || $codeGenerator->InheritsExtendedAttribute($interface, "Exception")) {
+         push(@implContent, "void ${className}::destroy(JSC::JSCell* cell)\n");
+         push(@implContent, "{\n");
+         push(@implContent, "    SUPPRESS_MEMORY_UNSAFE_CAST ${className}* thisObject = static_cast<${className}*>(cell);\n");
+@@ -5472,12 +5499,13 @@
+     push(@implContent, "{\n");
+ 
+     my $isGlobal = IsDOMGlobalObject($interface);
+-    push(@implContent, "    return WebCore::subspaceForImpl<${className}, UseCustomHeapCellType::" . ($isGlobal ? "Yes" : "No") . ">(vm, \"${className}\"_s,\n");
++    my $usesCustomHeapCellType = $isGlobal || $codeGenerator->InheritsExtendedAttribute($interface, "Exception");
++    push(@implContent, "    return WebCore::subspaceForImpl<${className}, UseCustomHeapCellType::" . ($usesCustomHeapCellType ? "Yes" : "No") . ">(vm, \"${className}\"_s,\n");
+     push(@implContent, "        [] (auto& spaces) { return spaces.m_clientSubspaceFor${interfaceName}.get(); },\n");
+     push(@implContent, "        [] (auto& spaces, auto&& space) { spaces.m_clientSubspaceFor${interfaceName} = std::forward<decltype(space)>(space); },\n");
+     push(@implContent, "        [] (auto& spaces) { return spaces.m_subspaceFor${interfaceName}.get(); },\n");
+-    push(@implContent, "        [] (auto& spaces, auto&& space) { spaces.m_subspaceFor${interfaceName} = std::forward<decltype(space)>(space); }" . ($isGlobal ? "," : "") . "\n");
+-    push(@implContent, "        [] (auto& server) -> JSC::HeapCellType& { return server.m_heapCellTypeFor${className}; }\n") if $isGlobal;
++    push(@implContent, "        [] (auto& spaces, auto&& space) { spaces.m_subspaceFor${interfaceName} = std::forward<decltype(space)>(space); }" . ($usesCustomHeapCellType ? "," : "") . "\n");
++    push(@implContent, "        [] (auto& server) -> JSC::HeapCellType& { return server.m_heapCellTypeFor${className}; }\n") if $usesCustomHeapCellType;
+     push(@implContent, "    );\n");
+     push(@implContent, "}\n\n");
+ 
+@@ -6862,13 +6890,33 @@
+     return @callWithArgs;
+ }
+ 
++# [LdsVariant=Setting] on the second of two declarations: the releases of that setting have it instead of the first,
++# so each keeps its own argument conversion and errors instead of taking part in overload resolution.
++sub GetLdsVariant
++{
++    my ($operation) = @_;
++    return unless $operation->{overloads} && @{$operation->{overloads}} == 2;
++    return $operation->{overloads}[1]->extendedAttributes->{LdsVariant} ? $operation->{overloads}[1] : undef;
++}
++
++sub LdsVariantLength
++{
++    my ($variant) = @_;
++    my $length = 0;
++    foreach my $argument (@{$variant->arguments}) {
++        last if $argument->isOptional || $argument->isVariadic;
++        $length++;
++    }
++    return $length;
++}
++
+ sub GenerateArgumentsCountCheck
+ {
+     my ($outputArray, $operation, $interface, $indent) = @_;
+ 
+     # Overloaded operations don't need to check the argument count since the 
+     # dispatch function does for them.
+-    return if $operation->{overloads} && @{$operation->{overloads}} > 1;
++    return if $operation->{overloads} && @{$operation->{overloads}} > 1 && !GetLdsVariant($operation);
+ 
+     my $numMandatoryArguments = @{$operation->arguments};
+     foreach my $argument (reverse(@{$operation->arguments})) {
+@@ -8954,6 +9002,10 @@
+             my $constructorLength = GetFunctionLength($constructor);
+             $leastConstructorLength = $constructorLength if ($constructorLength < $leastConstructorLength);
+         }
++        if (my $variant = GetLdsVariant($interface->constructors->[0])) {
++            AddToImplIncludes("DeprecatedGlobalSettings.h");
++            $leastConstructorLength = "DeprecatedGlobalSettings::" . ToMethodName($variant->extendedAttributes->{LdsVariant}) . "() ? " . LdsVariantLength($variant) . " : " . GetFunctionLength($interface->constructors->[0]);
++        }
+     } else {
+         $leastConstructorLength = 0;
+     }
+--- a/Source/WebCore/bindings/scripts/IDLAttributes.json
++++ b/Source/WebCore/bindings/scripts/IDLAttributes.json
+@@ -187,6 +187,14 @@
+             "values": ["*"],
+             "supportsConjunction": true
+         },
++        "LdsVariant": {
++            "contextsAllowed": ["operation"],
++            "values": ["*"]
++        },
++        "LdsRequired": {
++            "contextsAllowed": ["dictionary-member"],
++            "values": ["*"]
++        },
+         "EnabledByDeprecatedGlobalSetting": {
+             "contextsAllowed": ["dictionary-member", "interface", "namespace", "dictionary", "enum", "attribute", "operation", "constant", "iterable", "includes"],
+             "values": ["*"],
+--- a/Source/WebCore/css/DOMMatrixReadOnly.cpp
++++ b/Source/WebCore/css/DOMMatrixReadOnly.cpp
+@@ -49,6 +49,15 @@
+ WTF_MAKE_TZONE_ALLOCATED_IMPL(DOMMatrixReadOnly);
+ 
+ // https://drafts.fxtf.org/geometry/#dom-dommatrixreadonly-dommatrixreadonly
++ExceptionOr<AffineTransform> DOMMatrixReadOnly::toAffineTransform(DOMMatrix2DInit& init)
++{
++    auto validation = validateAndFixup(init);
++    if (validation.hasException())
++        return validation.releaseException();
++
++    return AffineTransform { init.m11.value(), init.m12.value(), init.m21.value(), init.m22.value(), init.m41.value(), init.m42.value() };
++}
++
+ ExceptionOr<Ref<DOMMatrixReadOnly>> DOMMatrixReadOnly::create(ScriptExecutionContext& scriptExecutionContext, std::optional<Variant<String, Vector<double>>>&& init)
+ {
+     if (!init)
+--- a/Source/WebCore/css/DOMMatrixReadOnly.h
++++ b/Source/WebCore/css/DOMMatrixReadOnly.h
+@@ -25,6 +25,7 @@
+ 
+ #pragma once
+ 
++#include "AffineTransform.h"
+ #include "DOMMatrixInit.h"
+ #include "ExceptionOr.h"
+ #include "ScriptWrappable.h"
+@@ -73,6 +74,7 @@
+ 
+     static ExceptionOr<void> validateAndFixup(DOMMatrix2DInit&);
+     static ExceptionOr<void> validateAndFixup(DOMMatrixInit&);
++    static ExceptionOr<AffineTransform> toAffineTransform(DOMMatrix2DInit&);
+ 
+     double a() const { return m_matrix.a(); }
+     double b() const { return m_matrix.b(); }
+--- a/Source/WebCore/dom/ContainerNode.cpp
++++ b/Source/WebCore/dom/ContainerNode.cpp
+@@ -33,6 +33,7 @@
+ #include "ContainerNodeAlgorithms.h"
+ #include "ContainerNodeInlines.h"
+ #include "CustomElementReactionQueue.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "DocumentInlines.h"
+ #include "DocumentQuirks.h"
+ #include "Editor.h"
+@@ -542,7 +543,7 @@
+     return true;
+ }
+ 
+-static bool containsIncludingHostElements(const Node& possibleAncestor, const Node& node)
++bool containsIncludingHostElements(const Node& possibleAncestor, const Node& node)
+ {
+     const Node* currentNode = &node;
+     do {
+@@ -1358,7 +1359,7 @@
+ 
+ ExceptionOr<void> ContainerNode::append(FixedVector<NodeOrString>&& vector)
+ {
+-    auto result = convertNodesOrStringsIntoNodeVector(WTF::move(vector));
++    auto result = convertNodesOrStringsIntoNodeVector(WTF::move(vector), *this);
+     if (result.hasException())
+         return result.releaseException();
+ 
+@@ -1378,7 +1379,7 @@
+ 
+ ExceptionOr<void> ContainerNode::prepend(FixedVector<NodeOrString>&& vector)
+ {
+-    auto result = convertNodesOrStringsIntoNodeVector(WTF::move(vector));
++    auto result = convertNodesOrStringsIntoNodeVector(WTF::move(vector), *this);
+     if (result.hasException())
+         return result.releaseException();
+ 
+@@ -1400,12 +1401,14 @@
+ // https://dom.spec.whatwg.org/#dom-parentnode-replacechildren
+ ExceptionOr<void> ContainerNode::replaceChildren(FixedVector<NodeOrString>&& vector)
+ {
+-    auto result = convertNodesOrStringsIntoNodeVector(WTF::move(vector));
++    auto result = convertNodesOrStringsIntoNodeVector(WTF::move(vector), *this);
+     if (result.hasException())
+         return result.releaseException();
+     auto newChildren = result.releaseReturnValue();
+ 
+-    if (auto checkResult = ensurePreInsertionValidityForPhantomDocumentFragment(newChildren, nullptr, AcceptChildOperation::ReplaceAll); checkResult.hasException())
++    // Safari 27.2: document.replaceChildren(element) throws while the document has an element.
++    auto operation = DeprecatedGlobalSettings::ldsSafari272Enabled() ? AcceptChildOperation::InsertOrAdd : AcceptChildOperation::ReplaceAll;
++    if (auto checkResult = ensurePreInsertionValidityForPhantomDocumentFragment(newChildren, nullptr, operation); checkResult.hasException())
+         return checkResult;
+ 
+     Ref protectedThis { *this };
+--- a/Source/WebCore/dom/ContainerNode.h
++++ b/Source/WebCore/dom/ContainerNode.h
+@@ -195,6 +195,8 @@
+     CheckedPtr<Node> m_lastChild;
+ };
+ 
++bool containsIncludingHostElements(const Node& possibleAncestor, const Node&);
++
+ } // namespace WebCore
+ 
+ SPECIALIZE_TYPE_TRAITS_BEGIN(WebCore::ContainerNode)
+--- a/Source/WebCore/dom/DOMException.cpp
++++ b/Source/WebCore/dom/DOMException.cpp
+@@ -29,9 +29,6 @@
+ #include "config.h"
+ #include "DOMException.h"
+ 
+-#include "DeprecatedGlobalSettings.h"
+-#include "QuotaExceededError.h"
+-
+ #include "Exception.h"
+ 
+ namespace WebCore {
+@@ -96,8 +93,7 @@
+ Ref<DOMException> DOMException::create(ExceptionCode ec, const String& message)
+ {
+     auto& description = DOMException::description(ec);
+-    if (ec == ExceptionCode::QuotaExceededError && DeprecatedGlobalSettings::ldsQuotaEnabled())
+-        return QuotaExceededError::create(message.isEmpty() ? description.message : message);
++    // Safari 27.3 has the QuotaExceededError interface, but what the engine itself throws is still a plain DOMException.
+     return adoptRef(*new DOMException(description.legacyCode, description.name, !message.isEmpty() ? message : description.message));
+ }
+ 
+--- a/Source/WebCore/dom/DataTransfer.cpp
++++ b/Source/WebCore/dom/DataTransfer.cpp
+@@ -252,7 +252,17 @@
+ 
+ String DataTransfer::getData(Document& document, const String& type) const
+ {
+-    return getDataForItem(document, normalizeType(type));
++    auto data = getDataForItem(document, normalizeType(type));
++    if (!DeprecatedGlobalSettings::ldsSafari273Enabled() || !equalLettersIgnoringASCIICase(StringView { type }.trim(isASCIIWhitespace), "url"_s))
++        return data;
++
++    // Safari 27.3: "url" is the first URL of the text/uri-list data.
++    for (auto line : StringView { data }.split('\n')) {
++        auto url = line.trim(isASCIIWhitespace);
++        if (!url.isEmpty() && !url.startsWith('#'))
++            return url.toString();
++    }
++    return emptyString();
+ }
+ 
+ bool DataTransfer::shouldSuppressGetAndSetDataToAvoidExposingFilePaths() const
+--- a/Source/WebCore/dom/DataTransferItem.cpp
++++ b/Source/WebCore/dom/DataTransferItem.cpp
+@@ -34,6 +34,7 @@
+ 
+ #include "DOMFileSystem.h"
+ #include "DataTransferItemList.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "Document.h"
+ #include "File.h"
+ #include "FileSystemDirectoryEntry.h"
+@@ -84,6 +85,9 @@
+ 
+ String DataTransferItem::kind() const
+ {
++    if (DeprecatedGlobalSettings::ldsSafari273Enabled() && isInDisabledMode())
++        return { };
++
+     switch (m_kind) {
+     case Kind::String:
+         return "string"_s;
+--- a/Source/WebCore/dom/DataTransferItemList.cpp
++++ b/Source/WebCore/dom/DataTransferItemList.cpp
+@@ -26,6 +26,7 @@
+ #include "config.h"
+ #include "DataTransferItemList.h"
+ 
++#include "DeprecatedGlobalSettings.h"
+ #include "ContextDestructionObserver.h"
+ #include "ContextDestructionObserverInlines.h"
+ #include "DataTransferItem.h"
+@@ -132,6 +133,9 @@
+ void DataTransferItemList::clear()
+ {
+     Ref dataTransfer = m_dataTransfer.get();
++    if (DeprecatedGlobalSettings::ldsSafari273Enabled() && !dataTransfer->canWriteData())
++        return;
++
+     dataTransfer->pasteboard().clear();
+     bool removedItemContainingFile = false;
+     if (m_items) {
+--- a/Source/WebCore/dom/Element.cpp
++++ b/Source/WebCore/dom/Element.cpp
+@@ -48,6 +48,7 @@
+ #include "DOMRect.h"
+ #include "DOMRectList.h"
+ #include "DOMTokenList.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "DocumentFullscreen.h"
+ #include "DocumentInlines.h"
+ #include "DocumentQuirks.h"
+@@ -399,6 +400,7 @@
+     if (hasAttributes() && isAnyOf<HTMLScriptElement, SVGScriptElement>(*this)) {
+         static constexpr auto scriptString = "<script"_s;
+         static constexpr auto styleString = "<style"_s;
++        static constexpr auto linkString = "<link"_s;
+ 
+         for (auto& attribute : attributes()) {
+             auto name = attribute.localNameLowercase();
+@@ -408,6 +410,9 @@
+                 || value.containsIgnoringASCIICase(scriptString)
+                 || value.containsIgnoringASCIICase(styleString))
+                 return false;
++            // Safari 27.3 looks for "<link" too.
++            if (DeprecatedGlobalSettings::ldsSafari273Enabled() && (name.contains(linkString) || value.containsIgnoringASCIICase(linkString)))
++                return false;
+         }
+     }
+ 
+@@ -1431,7 +1436,11 @@
+     if (canShortCircuitScroll())
+         return;
+ 
+-    document->updateLayoutIgnorePendingStylesheets(LayoutOptions::UpdateCompositingLayers);
++    // Safari 27.3: a scroller inside content-visibility: hidden can be scrolled too.
++    OptionSet<LayoutOptions> layoutOptions { LayoutOptions::UpdateCompositingLayers };
++    if (DeprecatedGlobalSettings::ldsSafari273Enabled())
++        layoutOptions.add({ LayoutOptions::TreatContentVisibilityHiddenAsVisible, LayoutOptions::TreatContentVisibilityAutoAsVisible });
++    document->updateLayoutIgnorePendingStylesheets(layoutOptions);
+ 
+     if (document->scrollingElement() == this) {
+         // If the element is the scrolling element and is not potentially scrollable,
+@@ -1859,8 +1868,12 @@
+         return 0;
+     }
+ 
+-    if (CheckedPtr renderer = renderBox())
++    if (CheckedPtr renderer = renderBox()) {
++        // Safari 27.3: rounded under CSS zoom like clientWidth.
++        if (DeprecatedGlobalSettings::ldsSafari273Enabled())
++            return convertToNonSubpixelValue(Style::adjustLayoutUnitForAbsoluteZoom(LayoutUnit { renderer->scrollWidth() }, *renderer).toDouble());
+         return Style::adjustForAbsoluteZoom(renderer->scrollWidth(), *renderer);
++    }
+     return 0;
+ }
+ 
+@@ -1877,8 +1890,11 @@
+         return 0;
+     }
+ 
+-    if (CheckedPtr renderer = renderBox())
++    if (CheckedPtr renderer = renderBox()) {
++        if (DeprecatedGlobalSettings::ldsSafari273Enabled())
++            return convertToNonSubpixelValue(Style::adjustLayoutUnitForAbsoluteZoom(LayoutUnit { renderer->scrollHeight() }, *renderer).toDouble());
+         return Style::adjustForAbsoluteZoom(renderer->scrollHeight(), *renderer);
++    }
+     return 0;
+ }
+ 
+@@ -1909,6 +1925,19 @@
+     return false;
+ }
+ 
++// Safari 27.3: nothing inside <defs>, <mask> and the like has a box.
++static bool isInNonRenderedSVGSubtree(const Element& element)
++{
++    if (!element.isSVGElement() || !DeprecatedGlobalSettings::ldsSafari273Enabled())
++        return false;
++
++    for (CheckedPtr<const RenderObject> renderer = element.renderer(); renderer && !renderer->isRenderOrLegacyRenderSVGRoot(); renderer = renderer->parent()) {
++        if (renderer->isRenderSVGHiddenContainer() || renderer->isLegacyRenderSVGHiddenContainer())
++            return true;
++    }
++    return false;
++}
++
+ IntRect Element::boundsInRootViewSpace()
+ {
+     Ref document = this->document();
+@@ -2073,6 +2102,9 @@
+ {
+     protect(document())->updateLayoutIgnorePendingStylesheets({ LayoutOptions::TreatContentVisibilityHiddenAsVisible, LayoutOptions::TreatContentVisibilityAutoAsVisible }, this);
+ 
++    if (isInNonRenderedSVGSubtree(*this))
++        return DOMRectList::create();
++
+     CheckedPtr renderer = this->renderer();
+ 
+     Vector<FloatQuad> quads;
+@@ -2097,6 +2129,9 @@
+ 
+ std::optional<std::pair<CheckedPtr<RenderElement>, FloatRect>> Element::boundingAbsoluteRectWithoutLayout() const
+ {
++    if (isInNonRenderedSVGSubtree(*this))
++        return std::nullopt;
++
+     CheckedPtr renderer = this->renderer();
+     Vector<FloatQuad> quads;
+     if (RefPtr svgElement = elementWithSVGLayoutBox(*this)) {
+@@ -3267,7 +3302,8 @@
+         if (isInTopLayer()) [[unlikely]]
+             removeFromTopLayer();
+ 
+-        if (oldDocument->cssTarget() == this)
++        // Safari 27.3: a removed element stays the :target element.
++        if (oldDocument->cssTarget() == this && !DeprecatedGlobalSettings::ldsSafari273Enabled())
+             oldDocument->setCSSTarget(nullptr);
+ 
+         if (isDefinedCustomElement()) [[unlikely]]
+@@ -4282,8 +4318,11 @@
+         newTarget = findFocusDelegateForTarget(*root, options.trigger);
+         if (!newTarget)
+             return;
+-    } else if (!isProgramaticallyFocusable(*newTarget))
++    } else if (!isProgramaticallyFocusable(*newTarget)) {
++        if (this == document->documentElement() && DeprecatedGlobalSettings::ldsSafari273Enabled())
++            document->setFocusedElement(nullptr); // Safari 27.3: focusing the root element blurs the focused one
+         return;
++    }
+ 
+     if (RefPtr page = document->page()) {
+         Ref frame = *document->frame();
+@@ -6333,8 +6372,10 @@
+     if (timeline)
+         animation->setTimeline(timeline->get());
+     animation->setBindingsFrameRate(WTF::move(frameRate));
+-    animation->setBindingsRangeStart(WTF::move(animationRangeStart));
+-    animation->setBindingsRangeEnd(WTF::move(animationRangeEnd));
++    if (auto result = animation->setBindingsRangeStart(WTF::move(animationRangeStart)); result.hasException())
++        return result.releaseException();
++    if (auto result = animation->setBindingsRangeEnd(WTF::move(animationRangeEnd)); result.hasException())
++        return result.releaseException();
+ 
+     auto animationPlayResult = animation->play();
+     if (animationPlayResult.hasException())
+--- a/Source/WebCore/dom/Node.cpp
++++ b/Source/WebCore/dom/Node.cpp
+@@ -36,6 +36,7 @@
+ #include "ContextMenuController.h"
+ #include "CustomElementRegistry.h"
+ #include "DataTransfer.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "DocumentInlines.h"
+ #include "DocumentQuirks.h"
+ #include "DocumentType.h"
+@@ -620,7 +621,7 @@
+ }
+ 
+ // https://dom.spec.whatwg.org/#converting-nodes-into-a-node except this returns a NodeVector
+-ExceptionOr<NodeVector> Node::convertNodesOrStringsIntoNodeVector(FixedVector<NodeOrString>&& nodeOrStringVector)
++ExceptionOr<NodeVector> Node::convertNodesOrStringsIntoNodeVector(FixedVector<NodeOrString>&& nodeOrStringVector, const Node& parent)
+ {
+     if (nodeOrStringVector.isEmpty())
+         return NodeVector { };
+@@ -638,6 +639,8 @@
+         RefPtr node = WTF::move(std::get<Ref<Node>>(variant));
+         ASSERT(node);
+         if (RefPtr fragment = dynamicDowncast<DocumentFragment>(node.get()); fragment) [[unlikely]] {
++            if (DeprecatedGlobalSettings::ldsSafari273Enabled() && containsIncludingHostElements(*fragment, parent))
++                return Exception { ExceptionCode::HierarchyRequestError };
+             for (RefPtr child = fragment->firstChild(); child; child = child->nextSibling())
+                 nodeVector.append(*child);
+         } else
+@@ -676,7 +679,7 @@
+     auto nodeSet = nodeSetPreTransformedFromNodeOrStringVector(nodeOrStringVector);
+     RefPtr viablePreviousSibling = firstPrecedingSiblingNotInNodeSet(*this, nodeSet);
+ 
+-    auto result = convertNodesOrStringsIntoNodeVector(WTF::move(nodeOrStringVector));
++    auto result = convertNodesOrStringsIntoNodeVector(WTF::move(nodeOrStringVector), *parent);
+     if (result.hasException())
+         return result.releaseException();
+ 
+@@ -696,7 +699,7 @@
+     auto nodeSet = nodeSetPreTransformedFromNodeOrStringVector(nodeOrStringVector);
+     RefPtr viableNextSibling = firstFollowingSiblingNotInNodeSet(*this, nodeSet);
+ 
+-    auto result = convertNodesOrStringsIntoNodeVector(WTF::move(nodeOrStringVector));
++    auto result = convertNodesOrStringsIntoNodeVector(WTF::move(nodeOrStringVector), *parent);
+     if (result.hasException())
+         return result.releaseException();
+ 
+--- a/Source/WebCore/dom/Node.h
++++ b/Source/WebCore/dom/Node.h
+@@ -769,7 +769,7 @@
+ 
+     // FIXME: Replace all uses of convertNodesOrStringsIntoNode by convertNodesOrStringsIntoNodeVector.
+     ExceptionOr<RefPtr<Node>> convertNodesOrStringsIntoNode(FixedVector<NodeOrString>&&);
+-    ExceptionOr<NodeVector> convertNodesOrStringsIntoNodeVector(FixedVector<NodeOrString>&&);
++    ExceptionOr<NodeVector> convertNodesOrStringsIntoNodeVector(FixedVector<NodeOrString>&&, const Node& parent);
+ 
+ private:
+     Node(ClangVTableWorkaroundTag, Document&);
+--- a/Source/WebCore/dom/QuotaExceededError.h
++++ b/Source/WebCore/dom/QuotaExceededError.h
+@@ -21,7 +21,7 @@
+ 
+ private:
+     QuotaExceededError(const String& message, const Options& options)
+-        : DOMException(22, "QuotaExceededError"_s, message, Type::QuotaExceededError)
++        : DOMException(22, "QuotaExceededError"_s, message.isEmpty() ? "The quota has been exceeded."_s : message, Type::QuotaExceededError)
+         , m_options(options)
+     {
+     }
+--- a/Source/WebCore/html/HTMLDialogElement.cpp
++++ b/Source/WebCore/html/HTMLDialogElement.cpp
+@@ -31,6 +31,7 @@
+ #include "CommonAtomStrings.h"
+ #include "ContainerNodeInlines.h"
+ #include "CSSSelector.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "DocumentPage.h"
+ #include "EventNames.h"
+ #include "FocusOptions.h"
+@@ -210,6 +211,9 @@
+         if (renderer)
+             containingBlockBeforeStyleResolution = renderer->containingBlock();
+ 
++        // Safari 27.3: a dialog left in the top layer (its open attribute was removed) moves to the end of it.
++        if (isInTopLayer() && DeprecatedGlobalSettings::ldsSafari273Enabled())
++            removeFromTopLayer();
+         if (!isInTopLayer())
+             addToTopLayer();
+ 
+@@ -244,7 +248,8 @@
+ 
+     removeAttribute(openAttr);
+ 
+-    if (isModal())
++    bool wasModal = isModal();
++    if (wasModal)
+         removeFromTopLayer();
+ 
+     setIsModal(false);
+@@ -253,9 +258,13 @@
+         m_returnValue = result;
+ 
+     if (RefPtr element = std::exchange(m_previouslyFocusedElement, nullptr).get()) {
+-        FocusOptions options;
+-        options.preventScroll = true;
+-        element->focus(options);
++        // Safari 27.3: a non-modal dialog gives the focus back only when it has it.
++        RefPtr focusedElement = document().focusedElement();
++        if (wasModal || !DeprecatedGlobalSettings::ldsSafari273Enabled() || isShadowIncludingInclusiveAncestorOf(focusedElement.get())) {
++            FocusOptions options;
++            options.preventScroll = true;
++            element->focus(options);
++        }
+     }
+ 
+     queueTaskToDispatchEvent(TaskSource::UserInteraction, Event::create(eventNames().closeEvent, Event::CanBubble::No, Event::IsCancelable::No));
+--- a/Source/WebCore/html/HTMLElement.cpp
++++ b/Source/WebCore/html/HTMLElement.cpp
+@@ -42,6 +42,7 @@
+ #include "CommonAtomStrings.h"
+ #include "CustomElementReactionQueue.h"
+ #include "DOMTokenList.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "DocumentFragment.h"
+ #include "DocumentInlines.h"
+ #include "DocumentPage.h"
+@@ -1180,7 +1181,7 @@
+ {
+     // A scripted showPopover() during another popover's show/hide (e.g. from a beforetoggle
+     // handler) is not allowed. See popover-open-in-beforetoggle.html.
+-    if (document().isRunningPopoverShowOrHide())
++    if (document().isRunningPopoverShowOrHide() && !DeprecatedGlobalSettings::ldsSafari272Enabled())
+         return Exception { ExceptionCode::InvalidStateError, "Cannot show a popover while a popover is being shown or hidden"_s };
+     return showPopoverInternal(options.source.get());
+ }
+@@ -1440,7 +1441,7 @@
+         if (returnValue.hasException())
+             return returnValue.releaseException();
+     } else if (!isPopoverShowing() && force.value_or(true)) {
+-        if (document().isRunningPopoverShowOrHide())
++        if (document().isRunningPopoverShowOrHide() && !DeprecatedGlobalSettings::ldsSafari272Enabled())
+             return Exception { ExceptionCode::InvalidStateError, "Cannot show a popover while a popover is being shown or hidden"_s };
+         auto returnValue = showPopoverInternal(source);
+         if (returnValue.hasException())
+@@ -1455,7 +1456,7 @@
+ 
+ void HTMLElement::popoverAttributeChanged(const AtomString& value)
+ {
+-    auto computePopoverState = [hintEnabled = document().settings().popoverHintEnabled()](const AtomString& value) -> PopoverState {
++    auto computePopoverState = [hintEnabled = document().settings().popoverHintEnabled() || DeprecatedGlobalSettings::ldsSafari273Enabled()](const AtomString& value) -> PopoverState {
+         if (!value || value.isNull())
+             return PopoverState::None;
+ 
+--- a/Source/WebCore/html/HTMLMediaElement.cpp
++++ b/Source/WebCore/html/HTMLMediaElement.cpp
+@@ -1593,11 +1593,11 @@
+     if (m_videoFullscreenMode == VideoFullscreenModePictureInPicture && protect(document())->quirks().requiresUserGestureToLoadInPictureInPicture() && !protect(document())->processingUserGestureForMedia())
+         return;
+ 
+-    prepareForLoad();
++    prepareForLoad(true);
+     queueCancellableTaskKeepingObjectAlive(*this, TaskSource::MediaElement, m_resourceSelectionTaskCancellationGroup, [](auto& element) { element.prepareToPlay(); });
+ }
+ 
+-void HTMLMediaElement::prepareForLoad()
++void HTMLMediaElement::prepareForLoad(bool isExplicitLoad)
+ {
+     // https://html.spec.whatwg.org/multipage/embedded-content.html#media-element-load-algorithm
+     // The Media Element Load Algorithm
+@@ -1692,6 +1692,12 @@
+         updateActiveTextTrackCues(MediaTime::zeroTime());
+     }
+ 
++    // Safari 27.3: load() pauses an element whose networkState is NETWORK_EMPTY too.
++    if (isExplicitLoad && !paused() && DeprecatedGlobalSettings::ldsSafari273Enabled()) {
++        setPaused(true);
++        setPlaying(false);
++    }
++
+     // 7 - Set the playbackRate attribute to the value of the defaultPlaybackRate attribute.
+     setPlaybackRate(defaultPlaybackRate());
+ 
+@@ -4099,8 +4105,10 @@
+     }
+     time = seekableRanges->ranges().nearest(time);
+ 
+-    m_sentEndEvent = false;
+     m_lastSeekTime = time;
++    // Safari 27: a seek to the end does not fire "ended" a second time.
++    if (!DeprecatedGlobalSettings::ldsSafariEnabled() || !endedPlayback())
++        m_sentEndEvent = false;
+     m_pendingSeekType = thisSeekType;
+     setSeeking(true);
+ 
+@@ -5335,6 +5343,14 @@
+         m_textTracks->remove(track, scheduleEvent);
+ }
+ 
++ExceptionOr<void> HTMLMediaElement::removeTextTrackForBindings(TextTrack& track)
++{
++    if (track.trackType() != TextTrack::AddTrack || !m_textTracks || !m_textTracks->contains(track))
++        return Exception { ExceptionCode::NotFoundError };
++    removeTextTrack(track);
++    return { };
++}
++
+ void HTMLMediaElement::removeTextTrack(TrackID trackID, bool scheduleEvent)
+ {
+     if (!m_textTracks)
+--- a/Source/WebCore/html/HTMLMediaElement.h
++++ b/Source/WebCore/html/HTMLMediaElement.h
+@@ -410,6 +410,7 @@
+     void removeAudioTrack(AudioTrack&);
+     void removeAudioTrack(TrackID);
+     void removeTextTrack(TextTrack&, bool scheduleEvent = true);
++    ExceptionOr<void> removeTextTrackForBindings(TextTrack&); // Safari 27.3: only a track of addTextTrack() of this element
+     void removeTextTrack(TrackID, bool scheduleEvent = true);
+     void removeVideoTrack(VideoTrack&);
+     void removeVideoTrack(TrackID);
+@@ -1014,7 +1015,7 @@
+     void pauseInternal();
+     void completePlayInternal();
+ 
+-    void prepareForLoad();
++    void prepareForLoad(bool isExplicitLoad = false);
+     void allowVideoRendering();
+ 
+     bool processingMediaPlayerCallback() const { return m_processingMediaPlayerCallback > 0; }
+--- a/Source/WebCore/html/HTMLMediaElement.idl
++++ b/Source/WebCore/html/HTMLMediaElement.idl
+@@ -119,7 +119,7 @@
+     [Conditional=ENCRYPTED_MEDIA, EnabledBySetting=EncryptedMediaAPIEnabled, DisabledByQuirk=hasBrokenEncryptedMediaAPISupport] Promise<undefined> setMediaKeys(MediaKeys? mediaKeys);
+ 
+     // tracks
+-    [EnabledBySetting=LdsRemoveTrackEnabled] undefined removeTextTrack(TextTrack track);
++    [EnabledBySetting=LdsRemoveTrackEnabled, ImplementedAs=removeTextTrackForBindings] undefined removeTextTrack(TextTrack track);
+     TextTrack addTextTrack([AtomString] DOMString kind, optional [AtomString] DOMString label = "", optional [AtomString] DOMString language = "");
+     [SameObject, ImplementedAs=ensureAudioTracks] readonly attribute AudioTrackList audioTracks;
+     [SameObject, ImplementedAs=ensureTextTracks] readonly attribute TextTrackList textTracks;
+--- a/Source/WebCore/html/HTMLNameCollection.cpp
++++ b/Source/WebCore/html/HTMLNameCollection.cpp
+@@ -23,6 +23,7 @@
+ #include "config.h"
+ #include "HTMLNameCollection.h"
+ 
++#include "DeprecatedGlobalSettings.h"
+ #include "Element.h"
+ #include "HTMLEmbedElement.h"
+ #include "HTMLFormElement.h"
+@@ -86,10 +87,11 @@
+     // Note: elementMatchesIfNameAttributeMatch/elementMatchesIfIdAttributeMatch intentionally
+     // do not check isExposed() because they are used for supportedPropertyNames enumeration,
+     // where browsers include all object elements unconditionally.
++    // Safari 27.3 matches all of them.
+     if (auto* object = dynamicDowncast<HTMLObjectElement>(element))
+-        return object->isExposed() && (element.getNameAttribute() == name || element.getIdAttribute() == name);
++        return (object->isExposed() || DeprecatedGlobalSettings::ldsSafari273Enabled()) && (element.getNameAttribute() == name || element.getIdAttribute() == name);
+     if (auto* embed = dynamicDowncast<HTMLEmbedElement>(element))
+-        return embed->isExposed() && element.getNameAttribute() == name;
++        return (embed->isExposed() || DeprecatedGlobalSettings::ldsSafari273Enabled()) && element.getNameAttribute() == name;
+ 
+     if (is<HTMLImageElement>(element)) {
+         const auto& nameValue = element.getNameAttribute();
+--- a/Source/WebCore/html/OffscreenCanvas.cpp
++++ b/Source/WebCore/html/OffscreenCanvas.cpp
+@@ -33,6 +33,7 @@
+ #include "CanvasRenderingContext.h"
+ #include "ContextDestructionObserverInlines.h"
+ #include "Chrome.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "Document.h"
+ #include "EventDispatcher.h"
+ #include "EventNames.h"
+@@ -285,8 +286,11 @@
+ {
+     if (m_detached || !m_context)
+         return Exception { ExceptionCode::InvalidStateError };
+-    if (size().isEmpty())
++    if (size().isEmpty()) {
++        if (DeprecatedGlobalSettings::ldsSafari273Enabled())
++            return Exception { ExceptionCode::InvalidStateError };
+         return { RefPtr<ImageBitmap> { nullptr } };
++    }
+     clearCopiedImage();
+     bool bitmapOriginClean = originClean();
+     RefPtr buffer = m_context->transferToImageBuffer();
+--- a/Source/WebCore/html/canvas/GPUCanvasContext.cpp
++++ b/Source/WebCore/html/canvas/GPUCanvasContext.cpp
+@@ -30,6 +30,8 @@
+ #include <wtf/TZoneMallocInlines.h>
+ 
+ #if USE(DAWN)
++#include "DeprecatedGlobalSettings.h"
++#include "EventLoop.h"
+ #include "GPU.h"
+ #include "GPUCanvasConfiguration.h"
+ #include "GPUCompositorIntegration.h"
+@@ -138,7 +140,7 @@
+     ExceptionOr<Ref<GPUTexture>> getCurrentTexture() final
+     {
+         if (!m_configuration)
+-            return Exception { ExceptionCode::InvalidStateError, "GPUCanvasContext.getCurrentTexture: canvas is not configured"_s };
++            return Exception { ExceptionCode::InvalidStateError, "GPUCanvasContextCocoa::getCurrentTexture: canvas is not configured"_s };
+         if (RefPtr currentTexture = m_currentTexture)
+             return currentTexture.releaseNonNull();
+         m_compositingResultsNeedsUpdating = true;
+@@ -147,6 +149,14 @@
+         m_currentTexture = m_presentationContext->getCurrentTexture(0);
+         if (!m_currentTexture)
+             return Exception { ExceptionCode::OperationError, "GPUCanvasContext.getCurrentTexture: no texture"_s };
++        // Safari 27.3: the texture ends with the task it was handed out in, even when the canvas is not displayed yet.
++        if (RefPtr scriptExecutionContext = protect(canvasBase())->scriptExecutionContext(); scriptExecutionContext && DeprecatedGlobalSettings::ldsSafari273Enabled()) {
++            protect(scriptExecutionContext->eventLoop())->queueTask(TaskSource::WebGPU, [weakThis = WeakPtr { *this }, texture = m_currentTexture] {
++                RefPtr protectedThis = weakThis.get();
++                if (protectedThis && protectedThis->m_currentTexture == texture)
++                    protectedThis->readDisplayBuffer();
++            });
++        }
+         return Ref { *m_currentTexture };
+     }
+ 
+@@ -165,7 +175,7 @@
+         if (m_configuration)
+             unconfigure();
+         if (configuration.usage & GPUTextureUsage::TRANSIENT_ATTACHMENT)
+-            return Exception { ExceptionCode::TypeError, "GPUCanvasContext.configure: Can not configure a canvas with a transient backing"_s };
++            return Exception { ExceptionCode::TypeError, "GPUCanvasContextCocoa::configure: Can not configure a canvas with a transient backing"_s };
+         if (auto error = protect(configuration.device)->errorValidatingSupportedFormat(configuration.format))
+             return Exception { ExceptionCode::TypeError, makeString("GPUCanvasContext.configure: Unsupported texture format: "_s, *error) };
+         for (auto viewFormat : configuration.viewFormats) {
+--- a/Source/WebCore/loader/FetchOptions.h
++++ b/Source/WebCore/loader/FetchOptions.h
+@@ -152,7 +152,8 @@
+         WebCore::FetchOptions::Destination::Track,
+         WebCore::FetchOptions::Destination::Video,
+         WebCore::FetchOptions::Destination::Worker,
+-        WebCore::FetchOptions::Destination::Xslt
++        WebCore::FetchOptions::Destination::Xslt,
++        WebCore::FetchOptions::Destination::Text
+     >;
+ };
+ 
+--- a/Source/WebCore/loader/FetchOptionsDestination.h
++++ b/Source/WebCore/loader/FetchOptionsDestination.h
+@@ -52,7 +52,8 @@
+     Track,
+     Video,
+     Worker,
+-    Xslt
++    Xslt,
++    Text
+ };
+     
+ } // namespace WebCore
+--- a/Source/WebCore/loader/LinkLoader.cpp
++++ b/Source/WebCore/loader/LinkLoader.cpp
+@@ -40,6 +40,7 @@
+ #include "ContainerNode.h"
+ #include "CrossOriginAccessControl.h"
+ #include "DefaultResourceLoadPriority.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "DocumentLoader.h"
+ #include "DocumentPage.h"
+ #include "DocumentResourceLoader.h"
+@@ -150,8 +151,9 @@
+ {
+     if (equalLettersIgnoringASCIICase(as, "fetch"_s))
+         return CachedResource::Type::RawResource;
+-    auto destination = parseEnumerationFromString<FetchRequestDestination>(as);
+-    if (!destination) {
++    auto destination = parseEnumerationFromString<FetchRequestDestination>(DeprecatedGlobalSettings::ldsSafari273Enabled() ? as.convertToASCIILowercase() : as);
++    // Safari 27.3 knows "text" and ignores the case of the value.
++    if (!destination || (*destination == FetchRequestDestination::Text && !DeprecatedGlobalSettings::ldsSafari273Enabled())) {
+         if (shouldLogError == ShouldLog::Yes)
+             document.addConsoleMessage(MessageSource::Other, MessageLevel::Error, "<link rel=preload> must have a valid `as` value"_s);
+         return std::nullopt;
+@@ -205,6 +207,10 @@
+         return CachedResource::Type::Script;
+     case FetchRequestDestination::Style:
+         return CachedResource::Type::CSSStyleSheet;
++    case FetchRequestDestination::Text:
++        if (isModulePreload == IsModulePreload::Yes)
++            return CachedResource::Type::JSON;
++        return std::nullopt;
+     case FetchRequestDestination::Track:
+ #if ENABLE(VIDEO)
+         return CachedResource::Type::TextTrackResource;
+--- a/Source/WebCore/loader/cache/CachedResourceLoader.cpp
++++ b/Source/WebCore/loader/cache/CachedResourceLoader.cpp
+@@ -341,7 +341,7 @@
+ ResourceErrorOr<Ref<CachedScript>> CachedResourceLoader::requestScript(CachedResourceRequest&& request)
+ {
+     return castCachedResourceTo<CachedScript>(requestResource(
+-        request.options().destination == FetchOptionsDestination::Json ? CachedResource::Type::JSON : CachedResource::Type::Script, WTF::move(request)));
++        request.options().destination == FetchOptionsDestination::Json || request.options().destination == FetchOptionsDestination::Text ? CachedResource::Type::JSON : CachedResource::Type::Script, WTF::move(request)));
+ }
+ 
+ #if ENABLE(XSLT)
+--- a/Source/WebCore/loader/cache/CachedScript.cpp
++++ b/Source/WebCore/loader/cache/CachedScript.cpp
+@@ -39,7 +39,7 @@
+ namespace WebCore {
+ 
+ CachedScript::CachedScript(CachedResourceRequest&& request, PAL::SessionID sessionID, const CookieJar* cookieJar, ScriptTrackingPrivacyProtectionsEnabled requiresPrivacyProtections)
+-    : CachedResource(WTF::move(request), request.options().destination == FetchOptionsDestination::Json ? Type::JSON : Type::Script, sessionID, cookieJar)
++    : CachedResource(WTF::move(request), request.options().destination == FetchOptionsDestination::Json || request.options().destination == FetchOptionsDestination::Text ? Type::JSON : Type::Script, sessionID, cookieJar)
+     , m_requiresPrivacyProtections(requiresPrivacyProtections == ScriptTrackingPrivacyProtectionsEnabled::Yes)
+     , m_decoder(TextResourceDecoder::create("text/javascript"_s, request.charset()))
+ {
+--- a/Source/WebCore/page/DOMSelection.cpp
++++ b/Source/WebCore/page/DOMSelection.cpp
+@@ -32,6 +32,7 @@
+ 
+ #include "CommonAtomStrings.h"
+ #include "ContainerNodeInlines.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "DocumentQuirks.h"
+ #include "DocumentView.h"
+ #include "Editing.h"
+@@ -188,7 +189,7 @@
+         return { };
+     CheckedRef selection = frame->selection();
+     if (selection->isNone())
+-        return Exception { ExceptionCode::InvalidStateError };
++        return Exception { ExceptionCode::InvalidStateError, DeprecatedGlobalSettings::ldsSafari273Enabled() ? "collapseToEnd() requires a Range to be associated with Selection"_s : ""_s };
+     selection->disassociateLiveRange();
+     selection->moveTo(selection->selection().uncanonicalizedEnd(), Affinity::Downstream);
+     return { };
+@@ -201,7 +202,7 @@
+         return { };
+     CheckedRef selection = frame->selection();
+     if (selection->isNone())
+-        return Exception { ExceptionCode::InvalidStateError };
++        return Exception { ExceptionCode::InvalidStateError, DeprecatedGlobalSettings::ldsSafari273Enabled() ? "collapseToStart() requires a Range to be associated with Selection"_s : ""_s };
+     selection->disassociateLiveRange();
+     selection->moveTo(selection->selection().uncanonicalizedStart(), Affinity::Downstream);
+     return { };
+--- a/Source/WebCore/page/DeprecatedGlobalSettings.cpp
++++ b/Source/WebCore/page/DeprecatedGlobalSettings.cpp
+@@ -303,6 +303,17 @@
+     return enabled;
+ }
+ 
++// The first release with ImageDecoder is 27.3: what else it changed goes with it.
++bool DeprecatedGlobalSettings::ldsSafari273Enabled()
++{
++    return ldsImageDecoderEnabled();
++}
++
++bool DeprecatedGlobalSettings::ldsSafariEnabled()
++{
++    return ldsSafari();
++}
++
+ bool DeprecatedGlobalSettings::ldsImageDecoderEnabled()
+ {
+     static const bool enabled = ldsSafariKey("+NativeImageDecoder,", "-NativeImageDecoder,", false);
+--- a/Source/WebCore/page/DeprecatedGlobalSettings.h
++++ b/Source/WebCore/page/DeprecatedGlobalSettings.h
+@@ -139,6 +139,11 @@
+     static bool ldsNoBufferedDatagramsEnabled() { return !ldsBufferedDatagramsEnabled(); }
+     static bool ldsTransportOverrideEnabled();
+     static bool ldsTransportTimeoutEnabled();
++    static bool ldsSafari273Enabled();
++    static bool ldsBeforeSafari273Enabled() { return !ldsSafari273Enabled(); }
++    static bool ldsSafariEnabled(); // LDS_SAFARI_PLATFORM: any Safari 27
++    static bool ldsSafari272Enabled() { return ldsSafariEnabled() && !ldsSafari273Enabled(); } // a Safari 27 before 27.3
++    static bool ldsNotSafari272Enabled() { return !ldsSafari272Enabled(); }
+     static bool ldsImageDecoderEnabled();
+     static bool ldsBrowserGetterEnabled();
+     static bool ldsSVGEnabled();
+--- a/Source/WebCore/page/LocalDOMWindow.cpp
++++ b/Source/WebCore/page/LocalDOMWindow.cpp
+@@ -51,6 +51,7 @@
+ #include "DOMStringList.h"
+ #include "DOMTimer.h"
+ #include "DOMTokenList.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "DeviceMotionController.h"
+ #include "DeviceMotionData.h"
+ #include "DeviceMotionEvent.h"
+@@ -2933,6 +2934,9 @@
+     if (created == CreatedNewPage::Yes)
+         activeWindow.consumeTransientActivation();
+ 
++    // Safari 27.3: window.open(url, "_self", "noopener") gives the window itself.
++    bool shouldReturnNull = noopener && (created == CreatedNewPage::Yes || !isSelfTargetFrameName(frameName) || !DeprecatedGlobalSettings::ldsSafari273Enabled());
++
+     if (!noopener) {
+         ASSERT(!newFrame->opener() || newFrame->opener() == &openerFrame);
+         if (auto* page = newFrame->page())
+@@ -2949,7 +2953,7 @@
+ 
+     RefPtr window = newFrame->window();
+     if (window && window->isInsecureScriptAccess(activeWindow, completedURL))
+-        return noopener ? RefPtr<Frame> { nullptr } : newFrame;
++        return shouldReturnNull ? RefPtr<Frame> { nullptr } : newFrame;
+ 
+     RefPtr localNewFrame = dynamicDowncast<LocalFrame>(newFrame);
+     if (prepareDialogFunction && localNewFrame)
+@@ -2970,7 +2974,7 @@
+     if (!newFrame->page())
+         return RefPtr<Frame> { nullptr };
+ 
+-    return noopener ? RefPtr<Frame> { nullptr } : newFrame;
++    return shouldReturnNull ? RefPtr<Frame> { nullptr } : newFrame;
+ }
+ 
+ #if PLATFORM(IOS_FAMILY)
+--- a/Source/WebCore/page/NavigationHistoryEntry.cpp
++++ b/Source/WebCore/page/NavigationHistoryEntry.cpp
+@@ -27,6 +27,7 @@
+ #include "NavigationHistoryEntry.h"
+ 
+ #include "ContextDestructionObserverInlines.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "DocumentEventLoop.h"
+ #include "DocumentView.h"
+ #include "DocumentWindow.h"
+@@ -98,8 +99,8 @@
+ const String& NavigationHistoryEntry::url() const
+ {
+     RefPtr document = dynamicDowncast<Document>(scriptExecutionContext());
+-    if (!document || !document->isFullyActive())
+-        return nullString();
++    if (!document || !document->isFullyActive()) // Safari 27.3: "" instead of null.
++        return DeprecatedGlobalSettings::ldsSafari273Enabled() ? emptyString() : nullString();
+     // https://html.spec.whatwg.org/#dom-navigationhistoryentry-url (Step 4)
+     if (document->identifier() != m_originalDocumentState.identifier && (m_originalDocumentState.referrerPolicy == ReferrerPolicy::NoReferrer || m_originalDocumentState.referrerPolicy == ReferrerPolicy::Origin))
+         return nullString();
+--- a/Source/WebCore/page/scrolling/ScrollSnapOffsetsInfo.cpp
++++ b/Source/WebCore/page/scrolling/ScrollSnapOffsetsInfo.cpp
+@@ -28,6 +28,7 @@
+ #include "config.h"
+ #include "ScrollSnapOffsetsInfo.h"
+ 
++#include "DeprecatedGlobalSettings.h"
+ #include "ElementChildIteratorInlines.h"
+ #include "FloatQuad.h"
+ #include "LayoutRect.h"
+@@ -54,9 +55,11 @@
+ {
+     if (!snapOffset.hasSnapAreaLargerThanViewport)
+         return false;
++    // Safari 27.3: snap offsets can be fractional, scroll offsets are whole numbers.
++    UnitType tolerance { DeprecatedGlobalSettings::ldsSafari273Enabled() ? 0.5f : 0.f };
+     for (auto areaIndex : snapOffset.snapAreaIndices) {
+         auto [areaMin, areaMax] = rangeForAxis<UnitType>(snapAreas[areaIndex], axis);
+-        if (areaMin <= axisOffset && areaMax >= axisOffset + viewportLength)
++        if (areaMin - tolerance <= axisOffset && areaMax + tolerance >= axisOffset + viewportLength)
+             return true;
+     }
+     return false;
+@@ -316,6 +319,9 @@
+ // https://drafts.csswg.org/css-scroll-snap-1/#scroll-snap-align
+ void adjustScrollAlignmentForScrollSnapAlign(const RenderElement& renderer, ScrollAlignment* alignX, ScrollAlignment* alignY)
+ {
++    if (DeprecatedGlobalSettings::ldsSafari272Enabled())
++        return; // Safari 27.2 does not look at scroll-snap-align here
++
+     if (!alignX && !alignY)
+         return;
+ 
+--- a/Source/WebCore/svg/SVGAngleValue.cpp
++++ b/Source/WebCore/svg/SVGAngleValue.cpp
+@@ -22,6 +22,13 @@
+ #include "config.h"
+ #include "SVGAngleValue.h"
+ 
++#include "CSSParserContext.h"
++#include "CSSParserTokenRange.h"
++#include "CSSPropertyParserConsumer+AngleDefinitions.h"
++#include "CSSPropertyParserConsumer+MetaConsumer.h"
++#include "CSSPropertyParserConsumer+NumberDefinitions.h"
++#include "CSSTokenizer.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "ExceptionOr.h"
+ #include "SVGParserUtilities.h"
+ #include <wtf/MathExtras.h>
+@@ -114,6 +121,62 @@
+     return SVGAngleValue::SVG_ANGLETYPE_UNKNOWN;
+ }
+ 
++static inline SVGAngleValue::Type NODELETE cssAngleUnitToSVGAngleType(CSS::AngleUnit unit)
++{
++    switch (unit) {
++    case CSS::AngleUnit::Deg:   return SVGAngleValue::SVG_ANGLETYPE_DEG;
++    case CSS::AngleUnit::Rad:   return SVGAngleValue::SVG_ANGLETYPE_RAD;
++    case CSS::AngleUnit::Grad:  return SVGAngleValue::SVG_ANGLETYPE_GRAD;
++    case CSS::AngleUnit::Turn:  return SVGAngleValue::SVG_ANGLETYPE_TURN;
++    }
++    ASSERT_NOT_REACHED();
++    return SVGAngleValue::SVG_ANGLETYPE_UNKNOWN;
++}
++
++// Safari 27.3 reads the value with the CSS parser: spaces around it and units in any case are allowed.
++static std::optional<std::pair<SVGAngleValue::Type, float>> parseAngleWithCSSParser(const String& value)
++{
++    // Unresolved CSS primitive numeric types always hold their value as a double, and
++    // CSS::All neither rejects nor clamps, so guard against values that are not
++    // representable as the float this stores.
++    auto isFloatOverflow = [](double value) {
++        return value > FLT_MAX || value < -FLT_MAX;
++    };
++
++    auto parserContext = CSSParserContext { SVGAttributeMode };
++    auto parserState = CSS::PropertyParserState {
++        .context = parserContext
++    };
++
++    CSSTokenizer tokenizer(value);
++    auto tokenRange = tokenizer.tokenRange();
++
++    // Leading whitespace is allowed; the consumers below take care of the trailing
++    // whitespace by way of CSSParserTokenRange::consumeIncludingWhitespace().
++    tokenRange.consumeWhitespace();
++
++    // A unitless value must stay SVG_ANGLETYPE_UNSPECIFIED rather than becoming
++    // SVG_ANGLETYPE_DEG, so consume <number> ahead of <angle>. The raw types are used
++    // so that calc() is not consumed at all.
++    // FIXME: Add support for calculated angles.
++    auto parsedValue = CSSPropertyParserHelpers::MetaConsumer<CSS::NumberRaw<>, CSS::AngleRaw<>>::consume(tokenRange, parserState, { });
++    if (!parsedValue || !tokenRange.atEnd())
++        return std::nullopt;
++
++    return WTF::switchOn(*parsedValue,
++        [&](const CSS::NumberRaw<>& number) -> std::optional<std::pair<SVGAngleValue::Type, float>> {
++            if (isFloatOverflow(number.value))
++                return std::nullopt;
++            return std::pair { SVGAngleValue::SVG_ANGLETYPE_UNSPECIFIED, static_cast<float>(number.value) };
++        },
++        [&](const CSS::AngleRaw<>& angle) -> std::optional<std::pair<SVGAngleValue::Type, float>> {
++            if (isFloatOverflow(angle.value))
++                return std::nullopt;
++            return std::pair { cssAngleUnitToSVGAngleType(angle.unit), static_cast<float>(angle.value) };
++        }
++    );
++}
++
+ ExceptionOr<void> SVGAngleValue::setValueAsString(const String& value)
+ {
+     if (value.isEmpty()) {
+@@ -121,6 +184,14 @@
+         return { };
+     }
+ 
++    if (DeprecatedGlobalSettings::ldsSafari273Enabled()) {
++        auto parsed = parseAngleWithCSSParser(value);
++        if (!parsed)
++            return Exception { ExceptionCode::SyntaxError };
++        std::tie(m_unitType, m_valueInSpecifiedUnits) = *parsed;
++        return { };
++    }
++
+     return readCharactersForParsing(value, [&](auto buffer) -> ExceptionOr<void> {
+         auto valueInSpecifiedUnits = parseNumber(buffer, SuffixSkippingPolicy::DontSkip);
+         if (!valueInSpecifiedUnits)
+--- a/Source/WebCore/svg/SVGMatrix.h
++++ b/Source/WebCore/svg/SVGMatrix.h
+@@ -26,6 +26,8 @@
+ #pragma once
+ 
+ #include "AffineTransform.h"
++#include "DOMMatrix2DInit.h"
++#include "DOMMatrixReadOnly.h"
+ #include "ExceptionOr.h"
+ #include "SVGValueProperty.h"
+ 
+@@ -152,6 +154,16 @@
+         return SVGMatrix::create(copy);
+     }
+ 
++    ExceptionOr<Ref<SVGMatrix>> multiply(DOMMatrix2DInit&& secondMatrix) const
++    {
++        auto other = DOMMatrixReadOnly::toAffineTransform(secondMatrix);
++        if (other.hasException())
++            return other.releaseException();
++        auto copy = m_value;
++        copy.multiply(other.returnValue());
++        return SVGMatrix::create(copy);
++    }
++
+     ExceptionOr<Ref<SVGMatrix>> inverse() const
+     {
+         auto inverse = m_value.inverse();
+--- a/Source/WebCore/svg/SVGMatrix.idl
++++ b/Source/WebCore/svg/SVGMatrix.idl
+@@ -37,6 +37,7 @@
+     attribute double f;
+ 
+     [NewObject] SVGMatrix multiply(SVGMatrix secondMatrix);
++    [NewObject, LdsVariant=LdsSafari273Enabled] SVGMatrix multiply(optional DOMMatrix2DInit secondMatrix = {});
+     [NewObject] SVGMatrix inverse();
+     [NewObject] SVGMatrix translate(float x, float y);
+     [NewObject] SVGMatrix scale(float scaleFactor);
+--- a/Source/WebKit/NetworkProcess/NetworkLoadChecker.cpp
++++ b/Source/WebKit/NetworkProcess/NetworkLoadChecker.cpp
+@@ -438,6 +438,7 @@
+     case FetchOptions::Destination::Sharedworker:
+         return contentSecurityPolicy->allowWorkerFromSource(request.url(), { }, redirectResponseReceived, preRedirectURL);
+     case FetchOptions::Destination::Json:
++    case FetchOptions::Destination::Text:
+     case FetchOptions::Destination::Script:
+     case FetchOptions::Destination::Speculationrules:
+         if (request.requester() == ResourceRequestRequester::ImportScripts && !contentSecurityPolicy->allowScriptFromSource(request.url(), { }, redirectResponseReceived, preRedirectURL))
+--- a/Source/WebKit/NetworkProcess/NetworkResourceLoader.cpp
++++ b/Source/WebKit/NetworkProcess/NetworkResourceLoader.cpp
+@@ -531,6 +531,7 @@
+         case WebCore::FetchOptions::Destination::Iframe:
+             return ResourceLoadInfo::Type::Document;
+         case WebCore::FetchOptions::Destination::Json:
++        case WebCore::FetchOptions::Destination::Text:
+             return ResourceLoadInfo::Type::Script;
+         case WebCore::FetchOptions::Destination::Embed:
+             return ResourceLoadInfo::Type::Object;
+--- a/Source/WebKit/NetworkProcess/webtransport/WebTransport.serialization.in
++++ b/Source/WebKit/NetworkProcess/webtransport/WebTransport.serialization.in
+@@ -67,6 +67,8 @@
+     std::optional<uint16_t> anticipatedConcurrentIncomingBidirectionalStreams
+     Vector<String> protocols
+     std::optional<WebCore::ReadableStreamType> datagramsReadableType;
++    [NotSerialized] std::optional<WebCore::ReadableStreamType> datagramsReadableMode;
++    [NotSerialized] std::optional<WebCore::FetchHeaders::Init> headersInit;
+ };
+ 
+ enum class WebCore::WebTransportCongestionControl : uint8_t {
+--- a/Source/WebKit/Shared/WebCoreArgumentCoders.serialization.in
++++ b/Source/WebKit/Shared/WebCoreArgumentCoders.serialization.in
+@@ -824,8 +824,8 @@
+ };
+ #endif
+ 
+-struct WebCore::PublicKeyCredentialCreationOptions {
+ #if ENABLE(WEB_AUTHN)
++struct WebCore::PublicKeyCredentialCreationOptions {
+     WebCore::PublicKeyCredentialRpEntity rp;
+     WebCore::PublicKeyCredentialUserEntity user;
+ 
+@@ -837,11 +837,11 @@
+     std::optional<WebCore::AuthenticatorSelectionCriteria> authenticatorSelection;
+     WebCore::AttestationConveyancePreference attestation;
+     std::optional<WebCore::AuthenticationExtensionsClientInputs> extensions;
+-#endif // ENABLE(WEB_AUTHN)
+ };
++#endif // ENABLE(WEB_AUTHN)
+ 
+-struct WebCore::PublicKeyCredentialRequestOptions {
+ #if ENABLE(WEB_AUTHN)
++struct WebCore::PublicKeyCredentialRequestOptions {
+     WebCore::BufferSource challenge;
+     std::optional<unsigned> timeout;
+     String rpId;
+@@ -849,8 +849,8 @@
+     WebCore::UserVerificationRequirement userVerification;
+     std::optional<WebCore::AuthenticationExtensionsClientInputs> extensions;
+     [NotSerialized] std::optional<WebCore::AuthenticatorAttachment> authenticatorAttachment;
+-#endif // ENABLE(WEB_AUTHN)
+ };
++#endif // ENABLE(WEB_AUTHN)
+ 
+ [CreateUsing=fromRawString] class WebCore::RegistrableDomain {
+     String string()
+@@ -2155,7 +2155,8 @@
+     Track,
+     Video,
+     Worker,
+-    Xslt
++    Xslt,
++    Text
+ };
+ 
+ enum class WebCore::FetchOptionsMode : uint8_t {
+--- a/Source/WebKit/WebProcess/WebCoreSupport/WebPermissionController.cpp
++++ b/Source/WebKit/WebProcess/WebCoreSupport/WebPermissionController.cpp
+@@ -34,6 +34,7 @@
+ #include "WebPermissionControllerProxyMessages.h"
+ #include "WebProcess.h"
+ #include <WebCore/Document.h>
++#include <WebCore/LDSSafari.h>
+ #include <WebCore/Page.h>
+ #include <WebCore/PermissionObserver.h>
+ #include <WebCore/PermissionQuerySource.h>
+@@ -95,6 +96,12 @@
+     }
+ 
+     if (descriptor.name == WebCore::PermissionName::StorageAccess) {
++        // Safari 27 answers "prompt" until access is granted; this port has no tracking statistics to ask and says "denied".
++        if (WebCore::ldsSafari()) {
++            completionHandler = [completionHandler = WTF::move(completionHandler)](std::optional<WebCore::PermissionState> state) mutable {
++                completionHandler(state == WebCore::PermissionState::Denied ? WebCore::PermissionState::Prompt : state);
++            };
++        }
+         Ref networkProcess = WebProcess::singleton().ensureNetworkProcessConnection().connection();
+         networkProcess->sendWithAsyncReply(Messages::NetworkConnectionToWebProcess::QueryStorageAccessPermission(WebCore::RegistrableDomain { origin.clientOrigin }, WebCore::RegistrableDomain { origin.topOrigin }, proxyIdentifier), WTF::move(completionHandler));
+         return;

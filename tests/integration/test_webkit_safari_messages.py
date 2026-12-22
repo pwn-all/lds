@@ -233,7 +233,6 @@ async function run() {
     return out;
 }
 """
-    prefix = "ComputePassEncoder.endPass failure, m_debugGroupStackSize = 0, isValid = 0, error = "
     failures = {
         **dict.fromkeys(["size", "usage", "mapUsage", "write", "sampler", "uncaptured"], "Validation failure."),
         "texture": "createTexture: descriptor.size.width/height/depth is zero",
@@ -242,9 +241,9 @@ async function run() {
         "pipeline": "Compute library failed creation",
         "mismatch": "Shader is incompatible with layout pipeline: variableAddressSpace != entryAddressSpace",
         "override": "override x is used in shader but not provided",
-        "encoder": "Invalid CommandEncoder.",
-        "dispatch": prefix + "pipeline is not set prior to dispatch",
-        "unbound": prefix + "can not find bind group in pipeline for bindGroup index 0",
+        "encoder": "Invalid CommandEncoder",
+        "dispatch": "pipeline is not set prior to dispatch",
+        "unbound": "can not find bind group in pipeline for bindGroup index 0",
         "clear": "CommandEncoder::clearBuffer(): offset > buffer.size",
         "stack": "GPUCommandEncoder.finish: encoder stack size '2'",
         "submit": "Command buffer appears twice.",

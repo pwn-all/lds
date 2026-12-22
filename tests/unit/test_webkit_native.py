@@ -742,22 +742,28 @@ def test_webkit_release_pins_agree_with_the_platform_recipes():
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Linux package selection uses bash")
-@pytest.mark.parametrize("package", ["libx264-164", "libx264-165", ""])
-def test_runtime_packages_use_the_x264_dependency_of_the_plugin(package):
+@pytest.mark.parametrize("missing", ["", "libx264", "libx265"])
+@pytest.mark.parametrize("x264, x265", [("libx264-164", "libx265-215"), ("libx264-165", "libx265-216")])
+def test_runtime_packages_use_the_encoder_dependencies_of_the_plugins(x264, x265, missing):
+    """The H.264 and HEVC encoders' package names change with each release: they come from their plugins' packages."""
     block = BUILD[BUILD.index("RUNTIME_DEBS=(") : BUILD.index("RUNTIME_PLUGINS=(")]
     script = """
 set -euo pipefail
 apt-cache() {
-  [[ "$*" == "depends gstreamer1.0-plugins-ugly" ]] || return 1
-  printf 'gstreamer1.0-plugins-ugly\\n  Depends: libc6\\n  Depends: %s\\n' "$package"
+  case "$*" in
+    "depends gstreamer1.0-plugins-ugly") printf 'gstreamer1.0-plugins-ugly\\n  Depends: libc6\\n  Depends: %s\\n' "$x264" ;;
+    "depends gstreamer1.0-plugins-bad") printf 'gstreamer1.0-plugins-bad\\n  Depends: libc6\\n  Depends: %s\\n' "$x265" ;;
+    *) return 1 ;;
+  esac
 }
 """ + block + 'printf "%s\\n" "${RUNTIME_DEBS[@]}"'
-    result = subprocess.run(["bash", "-c", script], env={**os.environ, "package": package}, text=True, capture_output=True)
-    if package:
-        assert result.returncode == 0, result.stderr
-        assert [p for p in result.stdout.splitlines() if p.startswith("libx264-")] == [package]
+    names = {"x264": "" if missing == "libx264" else x264, "x265": "" if missing == "libx265" else x265}
+    result = subprocess.run(["bash", "-c", script], env={**os.environ, **names}, text=True, capture_output=True)
+    if missing:
+        assert result.returncode == 1 and f"could not find {missing}" in result.stderr
     else:
-        assert result.returncode == 1 and "could not find libx264" in result.stderr
+        assert result.returncode == 0, result.stderr
+        assert [p for p in result.stdout.splitlines() if p.startswith("libx26")] == [x264, x265]
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux") or not shutil.which("c++"), reason="Linux C++ header probe")

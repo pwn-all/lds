@@ -1,0 +1,1089 @@
+Subject: [PATCH] LDS: media sources in dedicated workers
+
+--- a/Source/WebCore/Modules/mediasource/BufferedChangeEvent.cpp
++++ b/Source/WebCore/Modules/mediasource/BufferedChangeEvent.cpp
+@@ -30,6 +30,7 @@
+ 
+ #include "Event.h"
+ #include "EventNames.h"
++#include "MediaSource.h"
+ #include "TimeRanges.h"
+ #include <wtf/TZoneMallocInlines.h>
+ 
+@@ -53,6 +54,11 @@
+ 
+ BufferedChangeEvent::~BufferedChangeEvent() = default;
+ 
++bool BufferedChangeEvent::enabledForContext(ScriptExecutionContext& context)
++{
++    return MediaSource::enabledForContext(context);
++}
++
+ RefPtr<TimeRanges> BufferedChangeEvent::addedRanges() const
+ {
+     return m_added;
+--- a/Source/WebCore/Modules/mediasource/BufferedChangeEvent.h
++++ b/Source/WebCore/Modules/mediasource/BufferedChangeEvent.h
+@@ -31,6 +31,7 @@
+ 
+ namespace WebCore {
+ 
++class ScriptExecutionContext;
+ class TimeRanges;
+ 
+ class BufferedChangeEvent final : public Event {
+@@ -53,6 +54,8 @@
+         return adoptRef(*new BufferedChangeEvent(type, WTF::move(init)));
+     }
+ 
++    static bool enabledForContext(ScriptExecutionContext&);
++
+     RefPtr<TimeRanges> NODELETE addedRanges() const;
+     RefPtr<TimeRanges> NODELETE removedRanges() const;
+ 
+--- a/Source/WebCore/Modules/mediasource/BufferedChangeEvent.idl
++++ b/Source/WebCore/Modules/mediasource/BufferedChangeEvent.idl
+@@ -28,6 +28,7 @@
+     Conditional=MEDIA_SOURCE,
+     ConditionalForWorker=MEDIA_SOURCE_IN_WORKERS,
+     EnabledBySetting=ManagedMediaSourceEnabled,
++    EnabledForContext,
+     Exposed=(Window,DedicatedWorker)
+ ] interface BufferedChangeEvent : Event {
+   constructor([AtomString] DOMString type, BufferedChangeEventInit eventInitDict);
+--- /dev/null
++++ b/Source/WebCore/Modules/mediasource/LDSWorkerTracks.h
+@@ -0,0 +1,306 @@
++/*
++ * Local Device Studio: the tracks of a SourceBuffer which lives in a worker.
++ *
++ * The tracks of the media player are used on the main thread only: their clients, their strings and the pipeline behind
++ * them all belong to it. A SourceBuffer in a worker is given these instead. They are made on the main thread, carry the
++ * worker's own copies of what the player's tracks said at that time, and pass the changes of the enabled and selected
++ * state on in both directions. The media element uses the player's tracks themselves.
++ */
++
++#pragma once
++
++#if ENABLE(MEDIA_SOURCE)
++
++#include "AudioTrackPrivate.h"
++#include "InbandTextTrackPrivate.h"
++#include "ScriptExecutionContext.h"
++#include "VideoTrackPrivate.h"
++#include <wtf/CrossThreadCopier.h>
++#include <wtf/MainThread.h>
++#include <wtf/TZoneMallocInlines.h>
++
++namespace WebCore {
++
++template<typename Track>
++class WorkerTrackPrivate : public Track {
++public:
++    ~WorkerTrackPrivate()
++    {
++        // The last reference to the player's track can't be dropped in the worker.
++        callOnMainThread([track = WTF::move(m_track)] { });
++    }
++
++    Track& track() const { return *m_track; }
++
++    TrackID id() const final { return m_id; }
++    String label() const final { return m_label; }
++    String language() const final { return m_language; }
++    std::optional<String> trackUID() const final { return m_trackUID; }
++    int trackIndex() const final { return m_trackIndex; }
++    std::optional<bool> defaultEnabled() const final { return m_defaultEnabled; }
++    MediaTime startTimeVariance() const final { return m_startTimeVariance; }
++    typename Track::Kind kind() const final { return m_kind; }
++
++protected:
++    template<typename... Arguments>
++    explicit WorkerTrackPrivate(Track& track, Arguments&&... arguments)
++        : Track(std::forward<Arguments>(arguments)...)
++        , m_track(&track)
++        , m_id(track.id())
++        , m_label(track.label().isolatedCopy())
++        , m_language(track.language().isolatedCopy())
++        , m_trackUID(crossThreadCopy(track.trackUID()))
++        , m_trackIndex(track.trackIndex())
++        , m_defaultEnabled(track.defaultEnabled())
++        , m_startTimeVariance(track.startTimeVariance())
++        , m_kind(track.kind())
++    {
++        ASSERT(isMainThread());
++    }
++
++    void changeId(TrackID id)
++    {
++        if (m_id == id)
++            return;
++        m_id = id;
++        this->notifyClients([id](auto& client) {
++            client.idChanged(id);
++        });
++    }
++
++private:
++    RefPtr<Track> m_track;
++    TrackID m_id;
++    const String m_label;
++    const String m_language;
++    const std::optional<String> m_trackUID;
++    const int m_trackIndex;
++    const std::optional<bool> m_defaultEnabled;
++    const MediaTime m_startTimeVariance;
++    const typename Track::Kind m_kind;
++};
++
++// Listens to the player's track on the main thread and tells the worker's one.
++template<typename WorkerTrack, typename Track, typename Client>
++class WorkerTrackObserver : public ThreadSafeRefCounted<WorkerTrackObserver<WorkerTrack, Track, Client>, WTF::DestructionThread::Main>, public Client {
++    WTF_DEPRECATED_MAKE_FAST_ALLOCATED(WorkerTrackObserver);
++public:
++    void ref() const final { ThreadSafeRefCounted<WorkerTrackObserver, WTF::DestructionThread::Main>::ref(); }
++    void deref() const final { ThreadSafeRefCounted<WorkerTrackObserver, WTF::DestructionThread::Main>::deref(); }
++
++    void start(Track& track)
++    {
++        m_track = &track;
++        m_registration = track.addObserver(*this);
++    }
++
++    void stop()
++    {
++        if (RefPtr track = std::exchange(m_track, nullptr))
++            track->removeClient(m_registration);
++    }
++
++protected:
++    WorkerTrackObserver(WorkerTrack& workerTrack, ScriptExecutionContextIdentifier identifier)
++        : m_workerTrack(workerTrack)
++        , m_identifier(identifier)
++    {
++    }
++
++    void tellWorker(Function<void(WorkerTrack&)>&& function)
++    {
++        ScriptExecutionContext::postTaskTo(m_identifier, [weakTrack = m_workerTrack, function = WTF::move(function)](auto&) {
++            if (RefPtr workerTrack = weakTrack.get())
++                function(*workerTrack);
++        });
++    }
++
++private:
++    void idChanged(TrackID id) final
++    {
++        tellWorker([id](auto& workerTrack) {
++            workerTrack.playerTrackIdChanged(id);
++        });
++    }
++    void labelChanged(const String&) final { }
++    void languageChanged(const String&) final { }
++    void willRemove() final { }
++
++    const ThreadSafeWeakPtr<WorkerTrack> m_workerTrack;
++    const ScriptExecutionContextIdentifier m_identifier;
++    RefPtr<Track> m_track;
++    size_t m_registration { 0 };
++};
++
++class WorkerAudioTrackPrivate final : public WorkerTrackPrivate<AudioTrackPrivate> {
++    WTF_MAKE_TZONE_ALLOCATED_INLINE(WorkerAudioTrackPrivate);
++public:
++    static Ref<WorkerAudioTrackPrivate> create(AudioTrackPrivate& track, ScriptExecutionContextIdentifier identifier)
++    {
++        Ref workerTrack = adoptRef(*new WorkerAudioTrackPrivate(track));
++        workerTrack->m_observer = Observer::create(workerTrack, identifier);
++        protect(workerTrack->m_observer)->start(track);
++        return workerTrack;
++    }
++
++    ~WorkerAudioTrackPrivate()
++    {
++        callOnMainThread([observer = WTF::move(m_observer)] {
++            observer->stop();
++        });
++    }
++
++    void setEnabled(bool enabled) final
++    {
++        if (this->enabled() == enabled)
++            return;
++        AudioTrackPrivate::setEnabled(enabled);
++        callOnMainThread([track = Ref { track() }, enabled] {
++            track->setEnabled(enabled);
++        });
++    }
++
++    void playerTrackEnabledChanged(bool enabled) { AudioTrackPrivate::setEnabled(enabled); }
++    void playerTrackIdChanged(TrackID id) { changeId(id); }
++
++private:
++    class Observer final : public WorkerTrackObserver<WorkerAudioTrackPrivate, AudioTrackPrivate, AudioTrackPrivateClient> {
++        WTF_MAKE_TZONE_ALLOCATED_INLINE(Observer);
++    public:
++        static Ref<Observer> create(WorkerAudioTrackPrivate& workerTrack, ScriptExecutionContextIdentifier identifier) { return adoptRef(*new Observer(workerTrack, identifier)); }
++
++    private:
++        using WorkerTrackObserver::WorkerTrackObserver;
++
++        void enabledChanged(bool enabled) final
++        {
++            tellWorker([enabled](auto& workerTrack) {
++                workerTrack.playerTrackEnabledChanged(enabled);
++            });
++        }
++        void configurationChanged(const PlatformAudioTrackConfiguration&) final { }
++    };
++
++    explicit WorkerAudioTrackPrivate(AudioTrackPrivate& track)
++        : WorkerTrackPrivate(track)
++    {
++        AudioTrackPrivate::setEnabled(track.enabled());
++        auto configuration = track.configuration();
++        configuration.codec = track.configuration().codec.isolatedCopy();
++        setConfiguration(WTF::move(configuration));
++    }
++
++    RefPtr<Observer> m_observer;
++};
++
++class WorkerVideoTrackPrivate final : public WorkerTrackPrivate<VideoTrackPrivate> {
++    WTF_MAKE_TZONE_ALLOCATED_INLINE(WorkerVideoTrackPrivate);
++public:
++    static Ref<WorkerVideoTrackPrivate> create(VideoTrackPrivate& track, ScriptExecutionContextIdentifier identifier)
++    {
++        Ref workerTrack = adoptRef(*new WorkerVideoTrackPrivate(track));
++        workerTrack->m_observer = Observer::create(workerTrack, identifier);
++        protect(workerTrack->m_observer)->start(track);
++        return workerTrack;
++    }
++
++    ~WorkerVideoTrackPrivate()
++    {
++        callOnMainThread([observer = WTF::move(m_observer)] {
++            observer->stop();
++        });
++    }
++
++    void setSelected(bool selected) final
++    {
++        if (this->selected() == selected)
++            return;
++        VideoTrackPrivate::setSelected(selected);
++        callOnMainThread([track = Ref { track() }, selected] {
++            track->setSelected(selected);
++        });
++    }
++
++    void playerTrackSelectedChanged(bool selected) { VideoTrackPrivate::setSelected(selected); }
++    void playerTrackIdChanged(TrackID id) { changeId(id); }
++
++private:
++    class Observer final : public WorkerTrackObserver<WorkerVideoTrackPrivate, VideoTrackPrivate, VideoTrackPrivateClient> {
++        WTF_MAKE_TZONE_ALLOCATED_INLINE(Observer);
++    public:
++        static Ref<Observer> create(WorkerVideoTrackPrivate& workerTrack, ScriptExecutionContextIdentifier identifier) { return adoptRef(*new Observer(workerTrack, identifier)); }
++
++    private:
++        using WorkerTrackObserver::WorkerTrackObserver;
++
++        void selectedChanged(bool selected) final
++        {
++            tellWorker([selected](auto& workerTrack) {
++                workerTrack.playerTrackSelectedChanged(selected);
++            });
++        }
++        void configurationChanged(const PlatformVideoTrackConfiguration&) final { }
++    };
++
++    explicit WorkerVideoTrackPrivate(VideoTrackPrivate& track)
++        : WorkerTrackPrivate(track)
++    {
++        VideoTrackPrivate::setSelected(track.selected());
++        auto configuration = track.configuration();
++        configuration.codec = track.configuration().codec.isolatedCopy();
++        // Holds a JSON value, which isn't for several threads; no script can see it in a worker.
++        configuration.immersiveVideoMetadata = std::nullopt;
++        setConfiguration(WTF::move(configuration));
++    }
++
++    RefPtr<Observer> m_observer;
++};
++
++// The mode stays apart: the one which decides what is shown is set through the media element's text track.
++class WorkerInbandTextTrackPrivate final : public WorkerTrackPrivate<InbandTextTrackPrivate> {
++    WTF_MAKE_TZONE_ALLOCATED_INLINE(WorkerInbandTextTrackPrivate);
++public:
++    static Ref<WorkerInbandTextTrackPrivate> create(InbandTextTrackPrivate& track, ScriptExecutionContextIdentifier) { return adoptRef(*new WorkerInbandTextTrackPrivate(track)); }
++
++    bool isClosedCaptions() const final { return m_isClosedCaptions; }
++    bool isSDH() const final { return m_isSDH; }
++    bool containsOnlyForcedSubtitles() const final { return m_containsOnlyForcedSubtitles; }
++    bool isMainProgramContent() const final { return m_isMainProgramContent; }
++    bool isEasyToRead() const final { return m_isEasyToRead; }
++    bool isDefault() const final { return m_isDefault; }
++    bool isMachineGenerated() const final { return m_isMachineGenerated; }
++    String inBandMetadataTrackDispatchType() const final { return m_inBandMetadataTrackDispatchType; }
++
++private:
++    explicit WorkerInbandTextTrackPrivate(InbandTextTrackPrivate& track)
++        : WorkerTrackPrivate(track, track.cueFormat())
++        , m_isClosedCaptions(track.isClosedCaptions())
++        , m_isSDH(track.isSDH())
++        , m_containsOnlyForcedSubtitles(track.containsOnlyForcedSubtitles())
++        , m_isMainProgramContent(track.isMainProgramContent())
++        , m_isEasyToRead(track.isEasyToRead())
++        , m_isDefault(track.isDefault())
++        , m_isMachineGenerated(track.isMachineGenerated())
++        , m_inBandMetadataTrackDispatchType(track.inBandMetadataTrackDispatchType().isolatedCopy())
++    {
++        setMode(track.mode());
++    }
++
++    const bool m_isClosedCaptions;
++    const bool m_isSDH;
++    const bool m_containsOnlyForcedSubtitles;
++    const bool m_isMainProgramContent;
++    const bool m_isEasyToRead;
++    const bool m_isDefault;
++    const bool m_isMachineGenerated;
++    const String m_inBandMetadataTrackDispatchType;
++};
++
++// The player's track behind one which a SourceBuffer in a worker was given.
++inline Ref<AudioTrackPrivate> playerTrack(AudioTrackPrivate& track) { return static_cast<WorkerAudioTrackPrivate&>(track).track(); }
++inline Ref<VideoTrackPrivate> playerTrack(VideoTrackPrivate& track) { return static_cast<WorkerVideoTrackPrivate&>(track).track(); }
++inline Ref<InbandTextTrackPrivate> playerTrack(InbandTextTrackPrivate& track) { return static_cast<WorkerInbandTextTrackPrivate&>(track).track(); }
++
++} // namespace WebCore
++
++#endif // ENABLE(MEDIA_SOURCE)
+--- a/Source/WebCore/Modules/mediasource/ManagedSourceBuffer.idl
++++ b/Source/WebCore/Modules/mediasource/ManagedSourceBuffer.idl
+@@ -28,6 +28,7 @@
+     Conditional=MEDIA_SOURCE,
+     ConditionalForWorker=MEDIA_SOURCE_IN_WORKERS,
+     EnabledBySetting=ManagedMediaSourceEnabled,
++    EnabledForContext,
+     ExportMacro=WEBCORE_EXPORT,
+     GenerateAddOpaqueRoot,
+     Exposed=(Window,DedicatedWorker),
+--- a/Source/WebCore/Modules/mediasource/MediaSource.cpp
++++ b/Source/WebCore/Modules/mediasource/MediaSource.cpp
+@@ -41,6 +41,7 @@
+ #include "ContentTypeUtilities.h"
+ #include "MediaSourceTypeSupportedCache.h"
+ #include "ContextDestructionObserverInlines.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "DocumentQuirks.h"
+ #include "Event.h"
+ #include "EventNames.h"
+@@ -1039,8 +1040,15 @@
+         return *cached;
+ 
+     MediaPlayer::SupportsType supported;
+-    callOnMainThreadAndWait([&] {
+-        supported = MediaPlayer::supportsType(parameters);
++    callOnMainThreadAndWait([&, isWorker = !isMainThread()] {
++        if (!isWorker) {
++            supported = MediaPlayer::supportsType(parameters);
++            return;
++        }
++        // The media engines keep and make atoms of the type's strings, which a string of another thread can't become.
++        auto mainThreadParameters = parameters;
++        mainThreadParameters.type = parameters.type.isolatedCopy();
++        supported = MediaPlayer::supportsType(mainThreadParameters);
+     });
+ 
+     bool isSupported;
+@@ -1561,7 +1569,7 @@
+ 
+ bool MediaSource::canConstructInDedicatedWorker(ScriptExecutionContext& context)
+ {
+-    return context.settingsValues().mediaSourceInWorkerEnabled && platformStrategies()->mediaStrategy()->hasThreadSafeMediaSourceSupport();
++    return DeprecatedGlobalSettings::ldsSafariEnabled() && context.settingsValues().mediaSourceInWorkerEnabled && platformStrategies()->mediaStrategy()->hasThreadSafeMediaSourceSupport();
+ }
+ 
+ #endif
+--- a/Source/WebCore/Modules/mediasource/MediaSource.idl
++++ b/Source/WebCore/Modules/mediasource/MediaSource.idl
+@@ -52,7 +52,7 @@
+ 
+     [EnabledBySetting=DetachableMediaSourceEnabled] readonly attribute boolean detachable;
+ 
+-    [SameObject, Exposed=DedicatedWorker, Conditional=MEDIA_SOURCE_IN_WORKERS, EnabledBySetting=MediaSourceInWorkerEnabled]
++    [SameObject, Exposed=DedicatedWorker, Conditional=MEDIA_SOURCE_IN_WORKERS, EnabledByDeprecatedGlobalSetting=LdsSafariEnabled, EnabledBySetting=MediaSourceInWorkerEnabled]
+     readonly attribute MediaSourceHandle handle;
+ 
+     // All the source buffers created by this object.
+@@ -67,7 +67,7 @@
+     attribute EventHandler onsourceended;
+     attribute EventHandler onsourceclose;
+ 
+-    [Conditional=MEDIA_SOURCE_IN_WORKERS, EnabledBySetting=MediaSourceInWorkerEnabled, CallWith=CurrentScriptExecutionContext]
++    [Conditional=MEDIA_SOURCE_IN_WORKERS, EnabledByDeprecatedGlobalSetting=LdsSafariEnabled, EnabledBySetting=MediaSourceInWorkerEnabled, CallWith=CurrentScriptExecutionContext]
+     static readonly attribute boolean canConstructInDedicatedWorker;
+ 
+     [NewObject] SourceBuffer addSourceBuffer(DOMString type);
+--- a/Source/WebCore/Modules/mediasource/MediaSourceHandle.cpp
++++ b/Source/WebCore/Modules/mediasource/MediaSourceHandle.cpp
+@@ -26,7 +26,7 @@
+ #include "config.h"
+ #include "MediaSourceHandle.h"
+ 
+-#if ENABLE(MEDIA_SOURCE_IN_WORKERS)
++#if ENABLE(MEDIA_SOURCE)
+ 
+ #include "MediaSource.h"
+ #include "MediaSourcePrivate.h"
+@@ -102,6 +102,11 @@
+ 
+ MediaSourceHandle::~MediaSourceHandle() = default;
+ 
++bool MediaSourceHandle::enabledForContext(ScriptExecutionContext& context)
++{
++    return MediaSource::enabledForContext(context);
++}
++
+ bool MediaSourceHandle::canDetach() const
+ {
+     return !isDetached() && !m_private->m_hasEverBeenAssignedAsSrcObject;
+@@ -149,4 +154,4 @@
+ 
+ } // namespace WebCore
+ 
+-#endif // MEDIA_SOURCE_IN_WORKERS
++#endif // MEDIA_SOURCE
+--- a/Source/WebCore/Modules/mediasource/MediaSourceHandle.h
++++ b/Source/WebCore/Modules/mediasource/MediaSourceHandle.h
+@@ -24,7 +24,7 @@
+  */
+ 
+ #pragma once
+-#if ENABLE(MEDIA_SOURCE_IN_WORKERS)
++#if ENABLE(MEDIA_SOURCE)
+ 
+ #include <wtf/Forward.h>
+ #include <wtf/Function.h>
+@@ -39,6 +39,7 @@
+ class MediaSource;
+ class MediaSourcePrivate;
+ class MediaSourcePrivateClient;
++class ScriptExecutionContext;
+ 
+ class MediaSourceHandle
+     : public RefCounted<MediaSourceHandle> {
+@@ -49,6 +50,8 @@
+ 
+     virtual ~MediaSourceHandle();
+ 
++    static bool enabledForContext(ScriptExecutionContext&);
++
+     bool isDetached() const { return m_detached; }
+     bool NODELETE canDetach() const;
+     bool detachable() const { return m_detachable; }
+@@ -84,4 +87,4 @@
+ 
+ } // namespace WebCore
+ 
+-#endif // MEDIA_SOURCE_IN_WORKERS
++#endif // MEDIA_SOURCE
+--- a/Source/WebCore/Modules/mediasource/MediaSourceHandle.idl
++++ b/Source/WebCore/Modules/mediasource/MediaSourceHandle.idl
+@@ -25,7 +25,9 @@
+ 
+ [
+     JSGenerateToNativeObject,
+-    Conditional=MEDIA_SOURCE_IN_WORKERS,
+-    EnabledBySetting=MediaSourceInWorkerEnabled,
++    Conditional=MEDIA_SOURCE,
++    ConditionalForWorker=MEDIA_SOURCE_IN_WORKERS,
++    EnabledByDeprecatedGlobalSetting=LdsSafariEnabled,
++    EnabledForContext,
+     Exposed=(Window,DedicatedWorker)
+ ] interface MediaSourceHandle {};
+--- a/Source/WebCore/Modules/mediasource/MediaSourceInterfaceWorker.cpp
++++ b/Source/WebCore/Modules/mediasource/MediaSourceInterfaceWorker.cpp
+@@ -52,6 +52,8 @@
+ void MediaSourceInterfaceWorker::monitorSourceBuffers()
+ {
+     ASSERT(m_handle->hasEverBeenAssignedAsSrcObject());
++    if (RefPtr mediaSourcePrivate = m_handle->mediaSourcePrivate())
++        mediaSourcePrivate->updatePlaybackPosition();
+     m_handle->ensureOnDispatcher([](MediaSource& mediaSource) {
+         mediaSource.monitorSourceBuffers();
+     });
+--- a/Source/WebCore/Modules/mediasource/SourceBuffer.cpp
++++ b/Source/WebCore/Modules/mediasource/SourceBuffer.cpp
+@@ -48,6 +48,7 @@
+ #include "HTMLMediaElement.h"
+ #include "InbandTextTrack.h"
+ #include "InbandTextTrackPrivate.h"
++#include "LDSWorkerTracks.h"
+ #include "Logging.h"
+ #include "MediaDescription.h"
+ #include "MediaSource.h"
+@@ -86,6 +87,7 @@
+         MediaPromise::AutoRejectProducer producer(PlatformMediaError::BufferRemoved);
+         auto promise = producer.promise();
+ 
++        replaceTracksForWorker(segment);
+         ensureWeakOnDispatcher([producer = WTF::move(producer), segment = WTF::move(segment)](SourceBuffer& parent) mutable {
+             parent.sourceBufferPrivateDidReceiveInitializationSegment(WTF::move(segment))->chainTo(WTF::move(producer));
+         });
+@@ -151,6 +153,7 @@
+         MediaPromise::AutoRejectProducer producer(PlatformMediaError::BufferRemoved);
+         auto promise = producer.promise();
+ 
++        replaceTracksForWorker(segment);
+         ensureWeakOnDispatcher([producer = WTF::move(producer), segment = WTF::move(segment)](SourceBuffer& parent) mutable {
+             parent.sourceBufferPrivateDidAttach(WTF::move(segment))->chainTo(WTF::move(producer));
+         });
+@@ -161,11 +164,42 @@
+     explicit SourceBufferClientImpl(SourceBuffer& parent)
+         : m_parent(parent)
+         , m_identifier(parent.scriptExecutionContext()->identifier())
++        , m_isInWorker(!isMainThread())
+     {
+     }
+ 
++    template<typename WorkerTrack, typename Information>
++    void replaceTracks(Vector<Information>& informations, Vector<Ref<WorkerTrack>>& workerTracks)
++    {
++        // A track which was in the previous segment too keeps what the worker has for it.
++        workerTracks = WTF::map(informations, [&](auto& information) {
++            Ref track = *information.track;
++            auto index = workerTracks.findIf([&](auto& workerTrack) {
++                return &workerTrack->track() == track.ptr();
++            });
++            Ref workerTrack = index == notFound ? WorkerTrack::create(track, m_identifier) : workerTracks[index].copyRef();
++            information.track = workerTrack.ptr();
++            return workerTrack;
++        });
++    }
++
++    void replaceTracksForWorker(InitializationSegment& segment)
++    {
++        if (!m_isInWorker)
++            return;
++        ASSERT(isMainThread());
++        replaceTracks(segment.audioTracks, m_workerAudioTracks);
++        replaceTracks(segment.videoTracks, m_workerVideoTracks);
++        replaceTracks(segment.textTracks, m_workerTextTracks);
++    }
++
+     WeakPtr<SourceBuffer> m_parent;
+     const ScriptExecutionContextIdentifier m_identifier;
++    const bool m_isInWorker;
++    // Used on the main thread.
++    Vector<Ref<WorkerAudioTrackPrivate>> m_workerAudioTracks;
++    Vector<Ref<WorkerVideoTrackPrivate>> m_workerVideoTracks;
++    Vector<Ref<WorkerInbandTextTrackPrivate>> m_workerTextTracks;
+ };
+ 
+ Ref<SourceBuffer> SourceBuffer::create(Ref<SourceBufferPrivate>&& sourceBufferPrivate, MediaSource& source)
+@@ -943,7 +977,7 @@
+                 // Let mirrored audio track be a new AudioTrack object.
+                 // Assign the same property values to mirrored audio track as were determined for new audio track.
+                 // Add mirrored audio track to the audioTracks attribute on the HTMLMediaElement.
+-                source->addAudioTrackMirrorToElement(audioTrackPrivate.get(), enabled);
++                source->addAudioTrackMirrorToElement(playerTrack(audioTrackPrivate.get()), enabled);
+             }
+ 
+             m_audioCodecs.append(audioTrackInfo.description->codec().toAtomString());
+@@ -992,7 +1026,7 @@
+                 // Let mirrored audio track be a new VideoTrack object.
+                 // Assign the same property values to mirrored video track as were determined for new video track.
+                 // Add mirrored video track to the videoTracks attribute on the HTMLMediaElement.
+-                source->addVideoTrackMirrorToElement(videoTrackPrivate.get(), selected);
++                source->addVideoTrackMirrorToElement(playerTrack(videoTrackPrivate.get()), selected);
+             }
+ 
+             m_videoCodecs.append(videoTrackInfo.description->codec().toAtomString());
+@@ -1034,7 +1068,7 @@
+                 // Let mirrored text track be a new TextTrack object.
+                 // Assign the same property values to mirrored text track as were determined for new text track.
+                 // Add mirrored text track to the textTracks attribute on the HTMLMediaElement.
+-                source->addTextTrackMirrorToElement(textTrackPrivate.get());
++                source->addTextTrackMirrorToElement(playerTrack(textTrackPrivate.get()));
+             }
+ 
+             m_textCodecs.append(textTrackInfo.description->codec().toAtomString());
+@@ -1464,14 +1498,7 @@
+ 
+ bool SourceBuffer::enabledForContext(ScriptExecutionContext& context)
+ {
+-    UNUSED_PARAM(context);
+-#if ENABLE(MEDIA_SOURCE_IN_WORKERS)
+-    if (context.isWorkerGlobalScope())
+-        return context.settingsValues().mediaSourceInWorkerEnabled;
+-#endif
+-
+-    ASSERT(context.isDocument());
+-    return true;
++    return MediaSource::enabledForContext(context);
+ }
+ 
+ size_t SourceBuffer::evictableSize() const
+@@ -1515,7 +1542,7 @@
+             // Let mirrored audio track be a new AudioTrack object.
+             // Assign the same property values to mirrored audio track as were determined for new audio track.
+             // Add mirrored audio track to the audioTracks attribute on the HTMLMediaElement.
+-            source->addAudioTrackMirrorToElement(audioTrackPrivate.get(), audioTrack->enabled());
++            source->addAudioTrackMirrorToElement(playerTrack(audioTrackPrivate.get()), audioTrack->enabled());
+         }
+     }
+ 
+@@ -1538,7 +1565,7 @@
+             // Let mirrored audio track be a new VideoTrack object.
+             // Assign the same property values to mirrored video track as were determined for new video track.
+             // Add mirrored video track to the videoTracks attribute on the HTMLMediaElement.
+-            source->addVideoTrackMirrorToElement(videoTrackPrivate.get(), videoTrack->selected());
++            source->addVideoTrackMirrorToElement(playerTrack(videoTrackPrivate.get()), videoTrack->selected());
+         }
+     }
+ 
+@@ -1561,7 +1588,7 @@
+             // Let mirrored text track be a new TextTrack object.
+             // Assign the same property values to mirrored text track as were determined for new text track.
+             // Add mirrored text track to the textTracks attribute on the HTMLMediaElement.
+-            source->addTextTrackMirrorToElement(textTrackPrivate.get());
++            source->addTextTrackMirrorToElement(playerTrack(textTrackPrivate.get()));
+         }
+     }
+ 
+--- a/Source/WebCore/platform/graphics/MediaSourcePrivate.cpp
++++ b/Source/WebCore/platform/graphics/MediaSourcePrivate.cpp
+@@ -211,6 +211,7 @@
+         if (!m_pendingSeekTarget)
+             return;
+         target = *std::exchange(m_pendingSeekTarget, std::nullopt);
++        m_lastCurrentTime = target.time;
+     }
+     auto producer = std::exchange(m_waitForTargetPromise, std::nullopt);
+ 
+@@ -607,6 +608,11 @@
+         if (m_pendingSeekTarget)
+             return m_pendingSeekTarget->time;
+     }
++    return platformCurrentTime();
++}
++
++MediaTime MediaSourcePrivate::platformCurrentTime() const
++{
+     if (RefPtr player = this->player())
+         return player->currentOrPendingSeekTime();
+     return MediaTime::zeroTime();
+--- a/Source/WebCore/platform/graphics/MediaSourcePrivate.h
++++ b/Source/WebCore/platform/graphics/MediaSourcePrivate.h
+@@ -72,7 +72,12 @@
+ };
+ 
+ class WEBCORE_EXPORT MediaSourcePrivate
++#if USE(GSTREAMER)
++    // The last reference may go with a worker's MediaSource, and what this one holds belongs to the main thread.
++    : public ThreadSafeRefCountedAndCanMakeThreadSafeWeakPtr<MediaSourcePrivate, WTF::DestructionThread::Main> {
++#else
+     : public ThreadSafeRefCountedAndCanMakeThreadSafeWeakPtr<MediaSourcePrivate> {
++#endif
+ public:
+     typedef Vector<String> CodecsArray;
+ 
+@@ -87,8 +92,11 @@
+     virtual void setPlayer(MediaPlayerPrivateInterface*) = 0;
+     void shutdown();
+     // Implementation override must be thread-safe. For the base implementation to be thread-safe, player() must be a ThreadSafeRefCounted object.
+-    virtual MediaTime currentTime() const;
++    MediaTime currentTime() const;
+     virtual bool timeIsProgressing() const;
++    // Called on the main thread before a worker is asked to look at the playback position, for the ports whose player
++    // only answers there.
++    virtual void updatePlaybackPosition() { }
+ 
+     virtual constexpr MediaPlatformType platformType() const = 0;
+     virtual AddStatus addSourceBuffer(const ContentType&, const MediaSourceConfiguration&, RefPtr<SourceBufferPrivate>&) = 0;
+@@ -194,7 +202,12 @@
+     void ensureOnDispatcher(Function<void()>&&) const;
+     void ensureOnDispatcherSync(NOESCAPE Function<void()>&&) const;
+ 
++    // The playback position when no seek is waiting for its data.
++    virtual MediaTime platformCurrentTime() const;
++
+     mutable Lock m_lock;
++    // The playback position as the main thread last saw it.
++    mutable MediaTime m_lastCurrentTime WTF_GUARDED_BY_LOCK(m_lock) { MediaTime::zeroTime() };
+     // FIXME: This should be a Vector<Ref<SourceBufferPrivate>>
+     Vector<RefPtr<SourceBufferPrivate>> m_sourceBuffers WTF_GUARDED_BY_LOCK(m_lock);
+     Vector<SourceBufferPrivate*> m_activeSourceBuffers WTF_GUARDED_BY_CAPABILITY(m_dispatcher.get());
+--- a/Source/WebCore/platform/graphics/MediaSourceTypeSupportedCache.cpp
++++ b/Source/WebCore/platform/graphics/MediaSourceTypeSupportedCache.cpp
+@@ -53,7 +53,7 @@
+ 
+     {
+         Locker locker { m_lock };
+-        auto result = m_cache.add(type, isSupported);
++        auto result = m_cache.add(type.isolatedCopy(), isSupported);
+         if (!result.isNewEntry)
+             return;
+         if (m_callback)
+--- a/Source/WebCore/platform/graphics/SourceBufferPrivate.h
++++ b/Source/WebCore/platform/graphics/SourceBufferPrivate.h
+@@ -75,7 +75,12 @@
+ };
+ 
+ class SourceBufferPrivate
++#if USE(GSTREAMER)
++    // The last reference may go with a worker's SourceBuffer, and what this one holds belongs to the main thread.
++    : public ThreadSafeRefCountedAndCanMakeThreadSafeWeakPtr<SourceBufferPrivate, WTF::DestructionThread::Main>
++#else
+     : public ThreadSafeRefCountedAndCanMakeThreadSafeWeakPtr<SourceBufferPrivate>
++#endif
+ #if !RELEASE_LOG_DISABLED
+     , public LoggerHelper
+ #endif
+--- a/Source/WebCore/platform/graphics/TrackPrivateBase.cpp
++++ b/Source/WebCore/platform/graphics/TrackPrivateBase.cpp
+@@ -101,9 +101,22 @@
+ 
+ size_t TrackPrivateBase::addClient(TrackPrivateBaseClient::Dispatcher&& dispatcher, TrackPrivateBaseClient& client)
+ {
++    return addClient(WTF::move(dispatcher), client, isMainThread());
++}
++
++size_t TrackPrivateBase::addObserver(TrackPrivateBaseClient& client)
++{
++    ASSERT(isMainThread());
++    return addClient([](TrackPrivateBaseClient::Task&& task) {
++        ensureOnMainThread(WTF::move(task));
++    }, client, false);
++}
++
++size_t TrackPrivateBase::addClient(TrackPrivateBaseClient::Dispatcher&& dispatcher, TrackPrivateBaseClient& client, bool isMainThreadClient)
++{
+     Locker locker { m_lock };
+     size_t index = m_clients.size();
+-    m_clients.append(std::make_tuple(SharedDispatcher::create(WTF::move(dispatcher)), WeakPtr { client }, isMainThread()));
++    m_clients.append(std::make_tuple(SharedDispatcher::create(WTF::move(dispatcher)), WeakPtr { client }, isMainThreadClient));
+     return index;
+ }
+ 
+--- a/Source/WebCore/platform/graphics/TrackPrivateBase.h
++++ b/Source/WebCore/platform/graphics/TrackPrivateBase.h
+@@ -56,6 +56,8 @@
+     virtual ~TrackPrivateBase() = default;
+ 
+     size_t addClient(TrackPrivateBaseClient::Dispatcher&&, TrackPrivateBaseClient&);
++    // On the main thread, for a client which isn't the one notifyMainThreadClient() is meant for.
++    size_t addObserver(TrackPrivateBaseClient&);
+     void removeClient(uint32_t); // Can be called multiple times with the same id.
+ 
+     virtual TrackID id() const { return 0; }
+@@ -109,6 +111,7 @@
+     };
+     using SharedDispatcher = Shared<TrackPrivateBaseClient::Dispatcher>;
+ 
++    size_t addClient(TrackPrivateBaseClient::Dispatcher&&, TrackPrivateBaseClient&, bool isMainThreadClient);
+     bool hasClients() const;
+     bool hasOneClient() const;
+     mutable Lock m_lock;
+--- a/Source/WebCore/platform/graphics/gstreamer/mse/MediaSourcePrivateGStreamer.cpp
++++ b/Source/WebCore/platform/graphics/gstreamer/mse/MediaSourcePrivateGStreamer.cpp
+@@ -161,6 +161,9 @@
+ 
+     {
+         Locker locker { m_lock };
++        // Playback may have started on the main thread since the check above when called from a worker.
++        if (m_hasAllTracks)
++            return MediaSourcePrivateGStreamer::AddStatus::ReachedIdLimit;
+         m_sourceBuffers.append(SourceBufferPrivateGStreamer::create(*this, contentType));
+         sourceBufferPrivate = m_sourceBuffers.last();
+     }
+@@ -185,7 +188,17 @@
+ 
+ void MediaSourcePrivateGStreamer::durationChanged(const MediaTime& duration)
+ {
+-    ASSERT(isMainThread());
++    if (!isMainThread()) {
++        // The worker reads the new duration right away, the player picks it up on its own thread.
++        MediaSourcePrivate::durationChanged(duration);
++        if (!duration.isValid() || duration.isNegativeInfinite())
++            return;
++        ensureOnMainThread([protectedThis = Ref { *this }] {
++            if (RefPtr player = protectedThis->platformPlayer())
++                player->durationChanged();
++        });
++        return;
++    }
+ 
+     RefPtr player = platformPlayer();
+     if (!player)
+@@ -200,11 +213,12 @@
+ 
+ void MediaSourcePrivateGStreamer::markEndOfStream(EndOfStreamStatus endOfStreamStatus)
+ {
+-    ASSERT(isMainThread());
+-
+     MediaSourcePrivate::markEndOfStream(endOfStreamStatus);
+ 
+ #ifndef GST_DISABLE_GST_DEBUG
++    if (!isMainThread())
++        return;
++
+     RefPtr player = platformPlayer();
+     if (!player)
+         return;
+@@ -227,7 +241,15 @@
+ 
+ void MediaSourcePrivateGStreamer::unmarkEndOfStream()
+ {
+-    ASSERT(isMainThread());
++    if (!isMainThread()) {
++        MediaSourcePrivate::unmarkEndOfStream();
++        ensureOnMainThread([protectedThis = Ref { *this }] {
++            if (RefPtr player = protectedThis->platformPlayer())
++                player->rebuildPipeline();
++        });
++        return;
++    }
++
+     RefPtr player = platformPlayer();
+     if (!player)
+         return;
+@@ -255,10 +277,11 @@
+                 return;
+             }
+         }
++        // Along with the check: a worker may be adding a SourceBuffer.
++        m_hasAllTracks = true;
+     }
+ 
+     GST_DEBUG_OBJECT(player->pipeline(), "All SourceBuffers have an initialization segment, starting source.");
+-    m_hasAllTracks = true;
+ 
+     Vector<RefPtr<MediaSourceTrackGStreamer>> tracks;
+     {
+@@ -319,9 +342,40 @@
+ 
+ void MediaSourcePrivateGStreamer::detach()
+ {
++    ASSERT(isMainThread());
++    Locker locker { m_lock };
+     m_hasAllTracks = false;
+ }
+ 
++MediaTime MediaSourcePrivateGStreamer::platformCurrentTime() const
++{
++    if (!isMainThread()) {
++        Locker locker { m_lock };
++        return m_lastCurrentTime;
++    }
++
++    auto currentTime = MediaSourcePrivate::platformCurrentTime();
++    Locker locker { m_lock };
++    m_lastCurrentTime = currentTime;
++    return currentTime;
++}
++
++bool MediaSourcePrivateGStreamer::timeIsProgressing() const
++{
++    if (isMainThread())
++        return MediaSourcePrivate::timeIsProgressing();
++
++    return !m_isPlayerPaused && hasFutureTime(platformCurrentTime());
++}
++
++void MediaSourcePrivateGStreamer::updatePlaybackPosition()
++{
++    ASSERT(isMainThread());
++    platformCurrentTime();
++    RefPtr player = platformPlayer();
++    m_isPlayerPaused = !player || player->paused();
++}
++
+ #if !RELEASE_LOG_DISABLED
+ WTFLogChannel& MediaSourcePrivateGStreamer::logChannel() const
+ {
+--- a/Source/WebCore/platform/graphics/gstreamer/mse/MediaSourcePrivateGStreamer.h
++++ b/Source/WebCore/platform/graphics/gstreamer/mse/MediaSourcePrivateGStreamer.h
+@@ -72,6 +72,9 @@
+ 
+     void notifyActiveSourceBuffersChanged() final;
+ 
++    bool timeIsProgressing() const final;
++    void updatePlaybackPosition() final;
++
+     void startPlaybackIfHasAllTracks();
+     bool hasAllTracks() const { return m_hasAllTracks; }
+ 
+@@ -120,9 +123,13 @@
+ private:
+     MediaSourcePrivateGStreamer(MediaSourcePrivateClient&, MediaPlayerPrivateGStreamerMSE&);
+     RefPtr<MediaPlayerPrivateGStreamerMSE> platformPlayer() const;
++    MediaTime platformCurrentTime() const final;
+ 
++    // The player and all of GStreamer stay on the main thread. A MediaSource in a worker calls this object from there:
++    // what it changes in the player is posted to the main thread, which is also this object's dispatcher.
+     ThreadSafeWeakPtr<MediaPlayerPrivateGStreamerMSE> m_playerPrivate;
+-    bool m_hasAllTracks { false };
++    std::atomic<bool> m_hasAllTracks { false }; // Changed with m_lock held.
++    std::atomic<bool> m_isPlayerPaused { true }; // As the main thread last saw it.
+ #if !RELEASE_LOG_DISABLED
+     const Ref<const Logger> m_logger;
+     const uint64_t m_logIdentifier;
+--- a/Source/WebCore/platform/graphics/gstreamer/mse/SourceBufferPrivateGStreamer.cpp
++++ b/Source/WebCore/platform/graphics/gstreamer/mse/SourceBufferPrivateGStreamer.cpp
+@@ -84,13 +84,17 @@
+ 
+ Ref<SourceBufferPrivateGStreamer> SourceBufferPrivateGStreamer::create(MediaSourcePrivateGStreamer& mediaSource, const ContentType& contentType)
+ {
+-    return adoptRef(*new SourceBufferPrivateGStreamer(mediaSource, contentType));
++    Ref sourceBuffer = adoptRef(*new SourceBufferPrivateGStreamer(mediaSource, contentType));
++    // Right away on the main thread. A worker doesn't wait for it: what it asks of the pipeline is posted after this.
++    sourceBuffer->ensureOnDispatcher([sourceBuffer] {
++        sourceBuffer->createAppendPipelineIfNeeded();
++    });
++    return sourceBuffer;
+ }
+ 
+ SourceBufferPrivateGStreamer::SourceBufferPrivateGStreamer(MediaSourcePrivateGStreamer& mediaSource, const ContentType& contentType)
+     : SourceBufferPrivate(mediaSource)
+-    , m_type(contentType)
+-    , m_appendPipeline(makeUnique<AppendPipeline>(*this))
++    , m_type(contentType.isolatedCopy())
+ #if !RELEASE_LOG_DISABLED
+     , m_logger(mediaSource.logger())
+     , m_logIdentifier(mediaSource.nextSourceBufferLogIdentifier())
+@@ -100,8 +104,20 @@
+     std::call_once(debugRegisteredFlag, [] {
+         GST_DEBUG_CATEGORY_INIT(webkit_mse_sourcebuffer_debug, "webkitmsesourcebuffer", 0, "WebKit MSE SourceBuffer");
+     });
++}
++
++void SourceBufferPrivateGStreamer::createAppendPipelineIfNeeded()
++{
++    ASSERT(isMainThread());
++    if (m_appendPipeline || m_hasBeenRemovedFromMediaSource)
++        return;
++
++    // The media element may have let go of its player by the time a worker's SourceBuffer gets here.
++    if (!player())
++        return;
+ 
+-    GST_DEBUG_OBJECT(m_appendPipeline ? m_appendPipeline->pipeline() : nullptr, "SourceBufferPrivate created");
++    m_appendPipeline = makeUnique<AppendPipeline>(*this);
++    GST_DEBUG_OBJECT(m_appendPipeline->pipeline(), "SourceBufferPrivate created");
+ }
+ 
+ SourceBufferPrivateGStreamer::~SourceBufferPrivateGStreamer()
+@@ -122,6 +138,13 @@
+ 
+     ASSERT(!m_appendPromise);
+     m_appendPromise.emplace();
++
++    createAppendPipelineIfNeeded();
++    if (!m_appendPipeline) {
++        // Without a player this SourceBuffer is about to be removed or detached by its worker: the append settles with it.
++        return *m_appendPromise;
++    }
++
+     gpointer bufferData = const_cast<uint8_t*>(data->span().data());
+     auto bufferLength = data->size();
+     GRefPtr<GstBuffer> buffer = adoptGRef(gst_buffer_new_wrapped_full(static_cast<GstMemoryFlags>(0), bufferData, bufferLength, 0, bufferLength, &data.leakRef(),
+@@ -147,13 +170,19 @@
+ 
+ void SourceBufferPrivateGStreamer::removedFromMediaSource()
+ {
+-    ASSERT(isMainThread());
++    if (!isMainThread()) {
++        ensureOnDispatcher([protectedThis = Ref { *this }] {
++            protectedThis->removedFromMediaSource();
++        });
++        return;
++    }
+ 
+     for (auto& [_, track] : tracks())
+         track->remove();
+     m_hasBeenRemovedFromMediaSource = true;
+ 
+-    m_appendPipeline->stopParser();
++    if (m_appendPipeline)
++        m_appendPipeline->stopParser();
+ 
+     // Release the resources used by the AppendPipeline. This effectively makes the
+     // SourceBufferPrivate useless. Ideally the entire instance should be destroyed. For now we
+@@ -166,6 +195,19 @@
+ 
+ bool SourceBufferPrivateGStreamer::canSwitchToType(const ContentType& type)
+ {
++    if (!isMainThread()) {
++        if (!isContentTypeSupported(type))
++            return false;
++
++        // SourceBuffer::changeType() resets the parser before it calls startChangingType(). On the main thread the
++        // reset is a task of its own and finds the change started; a worker's calls all are tasks, in their order.
++        ensureOnDispatcher([protectedThis = Ref { *this }, type = type.isolatedCopy()]() mutable {
++            protectedThis->m_type = WTF::move(type);
++            protectedThis->startChangingType();
++        });
++        return true;
++    }
++
+     RefPtr player = this->player();
+ 
+     if (isContentTypeSupported(type)) {
+@@ -181,9 +223,15 @@
+ 
+ void SourceBufferPrivateGStreamer::startChangingType()
+ {
+-    ASSERT(isMainThread());
++    if (!isMainThread()) {
++        ensureOnDispatcher([protectedThis = Ref { *this }] {
++            protectedThis->startChangingType();
++        });
++        return;
++    }
+ 
+-    m_appendPipeline->startChangingType();
++    if (m_appendPipeline)
++        m_appendPipeline->startChangingType();
+     m_pendingInitializationSegmentForChangeType = true;
+ }
+ 
+@@ -496,6 +544,13 @@
+ 
+ void SourceBufferPrivateGStreamer::detach()
+ {
++    if (!isMainThread()) {
++        ensureOnDispatcher([protectedThis = Ref { *this }] {
++            protectedThis->detach();
++        });
++        return;
++    }
++
+     for (auto& track : m_tracks)
+         flush(track.first);
+ 
+--- a/Source/WebCore/platform/graphics/gstreamer/mse/SourceBufferPrivateGStreamer.h
++++ b/Source/WebCore/platform/graphics/gstreamer/mse/SourceBufferPrivateGStreamer.h
+@@ -113,6 +113,8 @@
+ 
+     void detach() final;
+ 
++    void createAppendPipelineIfNeeded();
++
+     bool m_hasBeenRemovedFromMediaSource { false };
+     ContentType m_type;
+     std::unique_ptr<AppendPipeline> m_appendPipeline;
+--- a/Source/WebKit/WebProcess/GPU/media/WebMediaStrategy.cpp
++++ b/Source/WebKit/WebProcess/GPU/media/WebMediaStrategy.cpp
+@@ -142,7 +142,7 @@
+ 
+ bool WebMediaStrategy::hasThreadSafeMediaSourceSupport() const
+ {
+-#if USE(AVFOUNDATION)
++#if USE(AVFOUNDATION) || USE(GSTREAMER)
+     return true;
+ #else
+     return false;

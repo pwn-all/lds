@@ -333,3 +333,39 @@ def test_0123_media_capabilities_and_webcodecs_answers(server):
     assert res["decAv14k60"] is False
     assert res["wcH264_10"] is False
     assert res["wcEnc8k"] is True
+
+
+# contentType: decodingInfo's supported, smooth and powerEfficient for 1920x1080 at 30 frames a second, on a Mac
+DECODES = {
+    'video/webm; codecs="vp8"': (True, True, False),
+    'video/webm; codecs="vp09.00.10.08"': (True, True, True),
+    'video/mp4; codecs="vp09.00.40.08"': (True, True, True),
+    'video/mp4; codecs="avc1.42E01E"': (True, True, True),
+    'video/mp4; codecs="av01.0.16M.08"': (True, True, True),
+    "video/mp4; codecs=hvc1.1.6.L93.B0": (True, None, True),  # smooth on a Mac, not on an iPhone
+    'video/webm; codecs="vp9"': (False,) * 3,  # Safari reads the parameters of the long name only
+    'video/webm; codecs="vp09.00.61.08"': (False,) * 3,
+    'video/mp4; codecs="vp8"': (False,) * 3,
+    'video/mp4; codecs="av01.0.04M.08"': (False,) * 3,  # Level 3.0 and 3.1 end below 1920x1080
+    'video/mp4; codecs="av01.0.05M.08"': (False,) * 3,
+    'video/webm; codecs="av01.0.16M.08"': (False,) * 3,
+}
+
+
+@needs_webkit
+def test_0123_decoding_answers_follow_the_codecs_parameters(server):
+    needs("safari_media_capabilities", "0123")
+    base_url, _ = server
+    script = f"""const out = {{}};
+      for (const contentType of {json.dumps(list(DECODES))}) for (const type of ['file', 'media-source']) {{
+        const r = await navigator.mediaCapabilities.decodingInfo({{type, video: {{contentType, width: 1920, height: 1080,
+          bitrate: 5e6, framerate: 30}}}});
+        (out[contentType] ??= []).push([r.supported, r.smooth, r.powerEfficient]);
+      }}
+      return JSON.stringify(out);"""
+    device = MAC27 | {"media_types": MAC27["media_types"] + " video/webm:vp8 video/mp4:vp9 video/mp4:hvc1"}  # not in the fixture
+    got = page(f"{base_url}/", script, device=device)
+    for name, (supported, smooth, efficient) in DECODES.items():
+        for answer in got[name]:
+            assert (answer[0], answer[2]) == (supported, efficient) and answer[1] in (True, False), (name, answer)
+            assert smooth is None or answer[1] is smooth, (name, answer)

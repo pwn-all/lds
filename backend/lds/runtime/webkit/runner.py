@@ -420,6 +420,10 @@ def main() -> None:
             return True
 
         manager.connect("start", start)
+    # prefers-color-scheme and prefers-reduced-motion: the device's, never this desktop's
+    desktop = Gtk.Settings.get_default()
+    desktop.set_property("gtk-application-prefer-dark-theme", env.get("color_scheme") == "dark")
+    desktop.set_property("gtk-enable-animations", env.get("reduced_motion") != "reduce")
     settings = WebKit2.Settings()
     if req.get("mock_capture"):  # patch 0039 names them as the device's cameras and microphones
         settings.set_property("enable-mock-capture-devices", True)

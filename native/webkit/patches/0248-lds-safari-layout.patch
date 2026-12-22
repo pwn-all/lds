@@ -1,0 +1,3190 @@
+Subject: [PATCH] LDS: layout per Safari release
+
+--- a/Source/WebCore/animation/AnimationEffectTiming.cpp
++++ b/Source/WebCore/animation/AnimationEffectTiming.cpp
+@@ -26,6 +26,7 @@
+ #include "config.h"
+ #include "AnimationEffectTiming.h"
+ 
++#include "DeprecatedGlobalSettings.h"
+ #include "WebAnimationUtilities.h"
+ 
+ namespace WebCore {
+@@ -167,6 +168,9 @@
+             // Set unlimited current time based on the first matching condition:
+             // - start time is resolved: (timeline time - start time) × playback rate
+             // - Otherwise: animation's current time
++            // Safari 27.3: never at the boundary while the timeline has no time.
++            if (data.startTime && !data.timelineTime && DeprecatedGlobalSettings::ldsSafari273Enabled())
++                return false;
+             auto unlimitedCurrentTime = (data.startTime && data.timelineTime) ? (*data.timelineTime - *data.startTime) * data.playbackRate : *data.localTime;
+             // Let effective timeline time be unlimited current time / animation’s playback rate + effective start time
+             auto effectiveTimelineTime = unlimitedCurrentTime / data.playbackRate + effectiveStartTime;
+--- a/Source/WebCore/animation/KeyframeEffect.cpp
++++ b/Source/WebCore/animation/KeyframeEffect.cpp
+@@ -43,6 +43,7 @@
+ #include "CSSValue.h"
+ #include "CSSValueKeywords.h"
+ #include "CSSValuePool.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "DocumentQuirks.h"
+ #include "DocumentView.h"
+ #include "Element.h"
+@@ -1363,6 +1364,9 @@
+ 
+     checkForMatchingTransformFunctionLists();
+ 
++    // Safari 27.3 computes the offsets of the new keyframes right away.
++    if (DeprecatedGlobalSettings::ldsSafari273Enabled())
++        updateComputedKeyframeOffsetsIfNeeded();
+     updateAcceleratedAnimationIfNecessary();
+ }
+ 
+--- a/Source/WebCore/animation/StyleOriginatedTimelinesController.cpp
++++ b/Source/WebCore/animation/StyleOriginatedTimelinesController.cpp
+@@ -29,6 +29,7 @@
+ #include "AnimationEventBase.h"
+ #include "CSSAnimation.h"
+ #include "CSSTransition.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "Document.h"
+ #include "DocumentTimeline.h"
+ #include "ElementInlines.h"
+@@ -49,6 +50,7 @@
+ 
+ #if ENABLE(THREADED_ANIMATIONS)
+ #include "AcceleratedEffectStackUpdater.h"
++#include "WebAnimationUtilities.h"
+ #endif
+ 
+ namespace WebCore {
+@@ -90,8 +92,17 @@
+     return timelines.last();
+ }
+ 
+-ScrollTimeline* StyleOriginatedTimelinesController::determineTreeOrder(const Vector<Ref<ScrollTimeline>>& ancestorTimelines, const Styleable& styleable, const Element* timelineScopeElement)
++ScrollTimeline* StyleOriginatedTimelinesController::determineTreeOrder(const Vector<Ref<ScrollTimeline>>& ancestorTimelines, const Styleable& styleable, const Element* timelineScopeElement, const Vector<WeakStyleable>& timelineScopeElements)
+ {
++    bool isSafari272 = DeprecatedGlobalSettings::ldsSafari272Enabled();
++    bool isSafari273 = DeprecatedGlobalSettings::ldsSafari273Enabled();
++    auto isTimelineScope = [&](const Element* element) {
++        // Safari 27.2 stops at any element with a matching timeline-scope, the target included.
++        if (isSafari272)
++            return timelineScopeElements.containsIf([&](auto& entry) { return entry.element() == element; });
++        return timelineScopeElement == element;
++    };
++
+     RefPtr element = styleable.element;
+     while (element) {
+         Vector<Ref<ScrollTimeline>> matchedTimelines;
+@@ -100,12 +111,22 @@
+                 matchedTimelines.append(timeline);
+         }
+         if (!matchedTimelines.isEmpty()) {
+-            if (timelineScopeElement == element.get()) {
++            if (isTimelineScope(element.get())) {
+                 // Naming conflict due to timeline-scope, see if the element declares a non-deferred timeline.
+                 for (auto& matchedTimeline : matchedTimelines) {
+                     if (element == originatingElement(matchedTimeline).element().get())
+                         return matchedTimeline.unsafePtr();
+                 }
++                // Safari 27.2: several deferred timelines leave the animation without an active one.
++                if (isSafari272 && matchedTimelines.size() > 1)
++                    return &inactiveNamedTimeline(matchedTimelines.first()->name());
++                // Safari 27.3 prefers the nearest timeline in the hierarchy of the target.
++                if (isSafari273) {
++                    for (auto& matchedTimeline : matchedTimelines | std::views::reverse) {
++                        if (RefPtr timelineElement = originatingElement(matchedTimeline).element(); timelineElement && styleable.element.isComposedTreeDescendantOf(*timelineElement))
++                            return matchedTimeline.unsafePtr();
++                    }
++                }
+                 // Otherwise return the last of the matching timelines per https://github.com/w3c/csswg-drafts/issues/12581.
+                 return matchedTimelines.last().unsafePtr();
+             }
+@@ -116,16 +137,44 @@
+             return matchedTimelines.last().unsafePtr();
+         }
+         // Has blocking timeline scope element
+-        if (timelineScopeElement == element.get())
+-            return nullptr;
++        if (isTimelineScope(element.get()))
++            return isSafari273 ? &inactiveNamedTimeline(ancestorTimelines.first()->name()) : nullptr;
+         element = element->parentElementInComposedTree();
+     }
+ 
++    // Safari 27.3: names match in the whole tree, the first one in tree order wins.
++    if (isSafari273) {
++        auto sortedTimelines = ancestorTimelines;
++        std::ranges::stable_sort(sortedTimelines, [](auto& a, auto& b) {
++            auto aStyleable = originatingElement(a).styleable();
++            auto bStyleable = originatingElement(b).styleable();
++            if (!aStyleable || !bStyleable)
++                return false;
++            if (aStyleable == bStyleable)
++                return !is<ViewTimeline>(a) && is<ViewTimeline>(b);
++            return compareStyleablePositionsInDocumentTreeOrder(*aStyleable, *bStyleable);
++        });
++        return sortedTimelines.first().unsafePtr();
++    }
++
+     ASSERT_NOT_REACHED();
+     return nullptr;
+ }
+ 
+-ScrollTimeline* StyleOriginatedTimelinesController::determineTimelineForElement(const Vector<Ref<ScrollTimeline>>& timelines, const Styleable& styleable, const Element* timelineScopeElement)
++// Whether a name declared for the timeline's element is seen by the target: in the same tree scope or in a shadow tree below it.
++static bool isTimelineInTreeScopeOfTarget(const Ref<ScrollTimeline>& timeline, const Element& target)
++{
++    RefPtr timelineElement = originatingElement(timeline).element();
++    if (!timelineElement)
++        return false;
++    for (RefPtr element = &target; element; element = element->shadowHost()) {
++        if (&element->treeScope() == &timelineElement->treeScope())
++            return true;
++    }
++    return false;
++}
++
++ScrollTimeline* StyleOriginatedTimelinesController::determineTimelineForElement(const Vector<Ref<ScrollTimeline>>& timelines, const Styleable& styleable, const Element* timelineScopeElement, const Vector<WeakStyleable>& timelineScopeElements)
+ {
+     // https://drafts.csswg.org/scroll-animations-1/#timeline-scoping
+     // A named scroll progress timeline or view progress timeline is referenceable by:
+@@ -134,7 +183,12 @@
+     // If multiple elements have declared the same timeline name, the matching timeline is the one declared on the nearest element in tree order.
+     // In case of a name conflict on the same element, names declared later in the naming property (scroll-timeline-name, view-timeline-name) take
+     // precedence, and scroll progress timelines take precedence over view progress timelines.
++    bool isSafari273 = DeprecatedGlobalSettings::ldsSafari273Enabled();
++    if (isSafari273 && !styleable.element.isConnected())
++        return nullptr;
++
+     Vector<Ref<ScrollTimeline>> matchedTimelines;
++    Vector<Ref<ScrollTimeline>> timelinesOutsideTargetHierarchy;
+     for (auto& timeline : timelines) {
+         auto styleableForTimeline = originatingStyleableIncludingTimelineScope(timeline).styleable();
+         if (!styleableForTimeline)
+@@ -142,10 +196,21 @@
+         Ref protectedElementForTimeline { styleableForTimeline->element };
+         if (&styleableForTimeline->element == &styleable.element || styleable.element.isComposedTreeDescendantOf(protectedElementForTimeline.get()))
+             matchedTimelines.append(timeline);
++        else if (isSafari273)
++            timelinesOutsideTargetHierarchy.append(timeline);
++    }
++    if (isSafari273) {
++        // Safari 27.3: a timeline outside the hierarchy of the target matches when none inside it does.
++        auto isNotInScope = [&](auto& timeline) { return !isTimelineInTreeScopeOfTarget(timeline, styleable.element); };
++        matchedTimelines.removeAllMatching(isNotInScope);
++        if (matchedTimelines.isEmpty()) {
++            timelinesOutsideTargetHierarchy.removeAllMatching(isNotInScope);
++            matchedTimelines = WTF::move(timelinesOutsideTargetHierarchy);
++        }
+     }
+     if (matchedTimelines.isEmpty())
+         return nullptr;
+-    return determineTreeOrder(matchedTimelines, styleable, timelineScopeElement);
++    return determineTreeOrder(matchedTimelines, styleable, timelineScopeElement, timelineScopeElements);
+ }
+ 
+ Vector<Ref<ScrollTimeline>>& StyleOriginatedTimelinesController::timelinesForName(const AtomString& name)
+@@ -201,10 +266,19 @@
+         newScrollTimeline->setSource(source);
+         updateTimelineForTimelineScope(newScrollTimeline, name);
+         timelines.append(WTF::move(newScrollTimeline));
+-        updateCSSAnimationsAssociatedWithNamedTimeline(name);
++        namedTimelinesDidChange(name);
+     }
+ }
+ 
++void StyleOriginatedTimelinesController::namedTimelinesDidChange(const AtomString& name)
++{
++    // Safari 27.3 updates the animations once the style of the document is resolved.
++    if (DeprecatedGlobalSettings::ldsSafari273Enabled())
++        m_timelineNamesPendingAnimationUpdate.add(name);
++    else
++        updateCSSAnimationsAssociatedWithNamedTimeline(name);
++}
++
+ void StyleOriginatedTimelinesController::updateCSSAnimationsAssociatedWithNamedTimeline(const AtomString& name)
+ {
+     // First, we need to gather all CSS Animations attached to existing timelines
+@@ -237,6 +311,9 @@
+ 
+ void StyleOriginatedTimelinesController::documentDidResolveStyle()
+ {
++    for (auto& name : std::exchange(m_timelineNamesPendingAnimationUpdate, { }))
++        updateCSSAnimationsAssociatedWithNamedTimeline(name);
++
+     auto cssAnimationsPendingAttachment = std::exchange(m_cssAnimationsPendingAttachment, { });
+     for (auto& cssAnimationPendingAttachment : cssAnimationsPendingAttachment) {
+         if (cssAnimationPendingAttachment->owningElement())
+@@ -281,7 +358,7 @@
+     }
+ 
+     if (!hasExistingTimeline)
+-        updateCSSAnimationsAssociatedWithNamedTimeline(name);
++        namedTimelinesDidChange(name);
+ }
+ 
+ void StyleOriginatedTimelinesController::unregisterNamedTimeline(const AtomString& name, const Styleable& styleable)
+@@ -320,7 +397,7 @@
+     if (timelines.isEmpty())
+         m_nameToTimelineMap.remove(it);
+     else
+-        updateCSSAnimationsAssociatedWithNamedTimeline(name);
++        namedTimelinesDidChange(name);
+ }
+ 
+ void StyleOriginatedTimelinesController::attachAnimation(CSSAnimation& animation)
+@@ -342,8 +419,9 @@
+ 
+     LOG_WITH_STREAM(Animations, stream << "StyleOriginatedTimelinesController::attachAnimation: " << timelineName->value << " target: " << *target);
+ 
++    bool isSafari272 = DeprecatedGlobalSettings::ldsSafari272Enabled();
++    auto timelineScopeElements = relatedTimelineScopeElements(*timelineName);
+     auto relevantTimelineScopeElement = [&] -> RefPtr<Element> {
+-        auto timelineScopeElements = relatedTimelineScopeElements(*timelineName);
+         if (timelineScopeElements.isEmpty())
+             return nullptr;
+         // Find the nearest parent within timelineScopeElements.
+@@ -359,7 +437,7 @@
+     auto it = m_nameToTimelineMap.find(timelineName->value);
+     auto hasNamedTimeline = it != m_nameToTimelineMap.end() && it->value.containsIf([&](auto& timeline) {
+         auto timelineScope = timeline->timelineScopeDeclaredElement();
+-        if (timelineScope && timelineScope.get() != relevantTimelineScopeElement.get())
++        if (!isSafari272 && timelineScope && timelineScope.get() != relevantTimelineScopeElement.get())
+             return false;
+         return !timeline->isInactiveStyleOriginatedTimeline();
+     });
+@@ -379,13 +457,15 @@
+         //     1. the name is within scope and we should create a placeholder inactive
+         //        scroll timeline, or,
+         //     2. the name is not within scope and the timeline is null.
+-        if (relevantTimelineScopeElement)
++        // Safari 27.2 counts a timeline-scope of the target itself; Safari 27.3 always creates the placeholder.
++        bool isTargetTimelineScope = isSafari272 && timelineScopeElements.containsIf([&](auto& entry) { return entry.styleable() == *target; });
++        if (relevantTimelineScopeElement || isTargetTimelineScope || DeprecatedGlobalSettings::ldsSafari273Enabled())
+             protectedAnimation->setTimeline(&inactiveNamedTimeline(timelineName->value));
+         else
+             protectedAnimation->setTimeline(nullptr);
+     } else {
+         auto& timelines = it->value;
+-        RefPtr timeline = determineTimelineForElement(timelines, *target, relevantTimelineScopeElement.get());
++        RefPtr timeline = determineTimelineForElement(timelines, *target, relevantTimelineScopeElement.get(), timelineScopeElements);
+         LOG_WITH_STREAM(Animations, stream << "StyleOriginatedTimelinesController::attachAnimation: " << timelineName->value << " styleable: " << *target << " attaching to timeline of element: " << originatingElement(*timeline));
+         // A deferred inactive timeline means there was a conflict with multiple timelines existing within
+         // a parent element with a "timeline-scope" property. In that case, we must reconsider timeline attachment
+@@ -403,13 +483,21 @@
+         m_cssAnimationsPendingAttachment.append(animation);
+ }
+ 
+-static void updateTimelinesForTimelineScope(Vector<Ref<ScrollTimeline>> entries, const Styleable& styleable)
++static void updateTimelinesForTimelineScope(StyleOriginatedTimelinesController& controller, Vector<Ref<ScrollTimeline>> entries, const Styleable& styleable)
+ {
+     for (auto& entry : entries) {
+         if (auto entryElement = originatingElementExcludingTimelineScope(entry).styleable()) {
+             Ref protectedElement { styleable.element };
+-            if (entryElement->element.isComposedTreeDescendantOf(protectedElement.get()))
++            if (entryElement->element.isComposedTreeDescendantOf(protectedElement.get())) {
+                 entry->setTimelineScopeElement(protectedElement.get());
++                // Safari 27.3: the scope may change which timeline the attached animations use.
++                if (!DeprecatedGlobalSettings::ldsSafari273Enabled())
++                    continue;
++                for (Ref animation : copyToVector(entry->relevantAnimations())) {
++                    if (RefPtr cssAnimation = dynamicDowncast<CSSAnimation>(animation))
++                        controller.attachAnimation(*cssAnimation);
++                }
++            }
+         }
+     }
+ }
+@@ -422,11 +510,14 @@
+     // This property declares the scope of the specified timeline names to extend across this element’s subtree. This allows a named timeline
+     // (such as a named scroll progress timeline or named view progress timeline) to be referenced by elements outside the timeline-defining element’s
+     // subtree—​for example, by siblings, cousins, or ancestors.
++    bool isSafari273 = DeprecatedGlobalSettings::ldsSafari273Enabled();
+     switch (scope.type) {
+     case Style::NameScope::Type::None: {
+         HashSet<Ref<ScrollTimeline>> namedTimelinesToUnregister;
+         for (auto& entry : m_nameToTimelineMap) {
+             for (auto& timeline : entry.value) {
++                if (isSafari273 && timeline->timelineScopeDeclaredElement() != &styleable.element)
++                    namedTimelinesToUnregister.add(timeline.get());
+                 if (timeline->timelineScopeDeclaredElement() == &styleable.element) {
+                     timeline->clearTimelineScopeDeclaredElement();
+                     // Make sure to track this time to be unregistered in a separate
+@@ -440,6 +531,14 @@
+         });
+         // We need to unregister all timelines that are no longer within this scope.
+         for (auto& timeline : namedTimelinesToUnregister) {
++            // Safari 27.3 keeps the timelines and only looks again for the ones the animations use.
++            if (isSafari273) {
++                for (Ref animation : copyToVector(timeline->relevantAnimations())) {
++                    if (RefPtr cssAnimation = dynamicDowncast<CSSAnimation>(animation); cssAnimation && cssAnimation->owningElement())
++                        cssAnimation->syncStyleOriginatedTimeline();
++                }
++                continue;
++            }
+             if (auto associatedElement = originatingElement(timeline).styleable())
+                 unregisterNamedTimeline(timeline->name(), *associatedElement);
+         }
+@@ -447,14 +546,14 @@
+     }
+     case Style::NameScope::Type::All:
+         for (auto& entry : m_nameToTimelineMap)
+-            updateTimelinesForTimelineScope(entry.value, styleable);
++            updateTimelinesForTimelineScope(*this, entry.value, styleable);
+         m_timelineScopeEntries.append(std::make_pair(scope, styleable));
+         break;
+     case Style::NameScope::Type::Ident:
+         for (auto& name : scope.names) {
+             auto it = m_nameToTimelineMap.find(name.value);
+             if (it != m_nameToTimelineMap.end())
+-                updateTimelinesForTimelineScope(it->value, styleable);
++                updateTimelinesForTimelineScope(*this, it->value, styleable);
+         }
+         m_timelineScopeEntries.append(std::make_pair(scope, styleable));
+         break;
+@@ -496,6 +595,12 @@
+ 
+ void StyleOriginatedTimelinesController::styleableWasRemoved(const Styleable& styleable)
+ {
++    if (DeprecatedGlobalSettings::ldsSafari273Enabled()) {
++        m_timelineScopeEntries.removeAllMatching([&](auto& entry) {
++            return entry.second == styleable;
++        });
++    }
++
+     for (Ref timeline : m_removedTimelines) {
+         if (originatingElement(timeline) != styleable)
+             continue;
+--- a/Source/WebCore/animation/StyleOriginatedTimelinesController.h
++++ b/Source/WebCore/animation/StyleOriginatedTimelinesController.h
+@@ -80,17 +80,19 @@
+     Vector<Ref<ScrollTimeline>>& timelinesForName(const AtomString&) LIFETIME_BOUND;
+     Vector<WeakStyleable> relatedTimelineScopeElements(const Style::CustomIdent&);
+     void updateCSSAnimationsAssociatedWithNamedTimeline(const AtomString&);
++    void namedTimelinesDidChange(const AtomString&);
+ 
+     enum class AllowsDeferral : bool { No, Yes };
+     void attachAnimation(CSSAnimation&, AllowsDeferral);
+-    ScrollTimeline* determineTimelineForElement(const Vector<Ref<ScrollTimeline>>&, const Styleable&, const Element*);
+-    ScrollTimeline* determineTreeOrder(const Vector<Ref<ScrollTimeline>>&, const Styleable&, const Element*);
++    ScrollTimeline* determineTimelineForElement(const Vector<Ref<ScrollTimeline>>&, const Styleable&, const Element*, const Vector<WeakStyleable>&);
++    ScrollTimeline* determineTreeOrder(const Vector<Ref<ScrollTimeline>>&, const Styleable&, const Element*, const Vector<WeakStyleable>&);
+     ScrollTimeline& inactiveNamedTimeline(const AtomString&);
+ 
+     Vector<Ref<CSSAnimation>> m_cssAnimationsPendingAttachment;
+     Vector<std::pair<Style::NameScope, WeakStyleable>> m_timelineScopeEntries;
+     HashMap<AtomString, Vector<Ref<ScrollTimeline>>> m_nameToTimelineMap;
+     HashSet<Ref<ScrollTimeline>> m_removedTimelines;
++    HashSet<AtomString> m_timelineNamesPendingAnimationUpdate;
+ };
+ 
+ } // namespace WebCore
+--- a/Source/WebCore/animation/TimelineRangeValue.cpp
++++ b/Source/WebCore/animation/TimelineRangeValue.cpp
+@@ -26,10 +26,15 @@
+ #include "config.h"
+ #include "TimelineRangeValue.h"
+ 
++#include "CSSKeywordValue.h"
+ #include "CSSNumericFactory.h"
++#include "CSSPrimitiveNumericUnits.h"
++#include "CSSPrimitiveValue.h"
+ #include "CSSPropertyParserConsumer+Timeline.h"
++#include "CSSUnitValue.h"
+ #include "CSSValuePair.h"
+ #include "CSSValuePool.h"
++#include "ComputedStyleDependencies.h"
+ #include "Document.h"
+ #include "Element.h"
+ #include "NodeDocument.h"
+@@ -66,5 +71,57 @@
+         }
+     );
+ }
++
++RefPtr<CSSValue> convertToAbsoluteCSSValue(const CSSNumericValue& value)
++{
++    if (RefPtr unitValue = dynamicDowncast<CSSUnitValue>(value)) {
++        auto unit = CSS::toLengthPercentageUnit(unitValue->unitEnum());
++        if (!unit || CSS::conversionToCanonicalUnitRequiresConversionData(*unit))
++            return nullptr;
++        return unitValue->toCSSValue();
++    }
++
++    RefPtr calcValue = dynamicDowncast<CSSPrimitiveValue>(value.toCSSValue());
++    if (!calcValue || !calcValue->isCalculated() || !(calcValue->isLength() || calcValue->isPercentage() || calcValue->isCalculatedPercentageWithLength()))
++        return nullptr;
++    auto dependencies = calcValue->computedStyleDependencies();
++    if (!dependencies.isComputationallyIndependent() || dependencies.viewportDimensions)
++        return nullptr;
++    return calcValue;
++}
++
++static RefPtr<CSSValue> parseTimelineRangeName(const String& name, const Document& document, Style::SingleAnimationRangeType type)
++{
++    return dynamicDowncast<CSSKeywordValue>(CSSPropertyParserHelpers::parseSingleAnimationRange(name, document.cssParserContext(), type));
++}
++
++RefPtr<CSSValue> convertToAbsoluteCSSValue(TimelineRangeValue&& value, const Document& document, Style::SingleAnimationRangeType type)
++{
++    return WTF::switchOn(value,
++        [&](String& rangeString) -> RefPtr<CSSValue> {
++            return CSSPropertyParserHelpers::parseSingleAnimationRange(rangeString, document.cssParserContext(), type, true);
++        },
++        [&](TimelineRangeOffset& rangeOffset) -> RefPtr<CSSValue> {
++            RefPtr<CSSValue> offset;
++            if (RefPtr numericOffset = rangeOffset.offset) {
++                offset = convertToAbsoluteCSSValue(*numericOffset);
++                if (!offset)
++                    return nullptr;
++            }
++            if (rangeOffset.rangeName.isNull())
++                return offset;
++            RefPtr name = rangeOffset.rangeName == "normal"_s ? nullptr : parseTimelineRangeName(rangeOffset.rangeName, document, type);
++            if (!name || !offset)
++                return name;
++            return CSSValuePair::createNoncoalescing(name.releaseNonNull(), offset.releaseNonNull());
++        },
++        [&](Ref<CSSOMKeywordValue>& rangeKeyword) -> RefPtr<CSSValue> {
++            return parseTimelineRangeName(rangeKeyword->value(), document, type);
++        },
++        [&](Ref<CSSNumericValue>& rangeValue) -> RefPtr<CSSValue> {
++            return convertToAbsoluteCSSValue(rangeValue);
++        }
++    );
++}
+ 
+ } // namespace WebCore
+--- a/Source/WebCore/animation/TimelineRangeValue.h
++++ b/Source/WebCore/animation/TimelineRangeValue.h
+@@ -37,11 +37,16 @@
+ enum class SingleAnimationRangeType : bool;
+ }
+ 
++class Document;
+ class Element;
+ 
+ using TimelineRangeValue = Variant<TimelineRangeOffset, Ref<CSSNumericValue>, Ref<CSSOMKeywordValue>, String>;
+ 
+ RefPtr<CSSValue> convertToCSSValue(TimelineRangeValue&&, RefPtr<Element>, Style::SingleAnimationRangeType);
+ 
++// Safari 27.3 reads ranges and insets without an element: null for anything but keywords, percentages and absolute lengths.
++RefPtr<CSSValue> convertToAbsoluteCSSValue(const CSSNumericValue&);
++RefPtr<CSSValue> convertToAbsoluteCSSValue(TimelineRangeValue&&, const Document&, Style::SingleAnimationRangeType);
++
+ } // namespace WebCore
+ 
+--- a/Source/WebCore/animation/ViewTimeline.cpp
++++ b/Source/WebCore/animation/ViewTimeline.cpp
+@@ -31,6 +31,7 @@
+ #include "CSSNumericFactory.h"
+ #include "CSSPropertyParserConsumer+Timeline.h"
+ #include "CSSValuePair.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "Document.h"
+ #include "Element.h"
+ #include "FloatQuad.h"
+@@ -51,6 +52,7 @@
+ #include "StylePrimitiveNumericTypes+Logging.h"
+ #include "StyleScrollPadding.h"
+ #include "StyleSingleAnimationRange.h"
++#include "TimelineRangeValue.h"
+ #include "WebAnimation.h"
+ 
+ namespace WebCore {
+@@ -63,7 +65,7 @@
+     if (RefPtr keywordValue = dynamicDowncast<CSSKeywordValue>(*inset))
+         return keywordValue->valueID() == CSSValueAuto;
+     if (RefPtr primitiveValue = dynamicDowncast<CSSPrimitiveValue>(*inset))
+-        return primitiveValue->isLength() || primitiveValue->isPercentage();
++        return primitiveValue->isLength() || primitiveValue->isPercentage() || (primitiveValue->isCalculatedPercentageWithLength() && DeprecatedGlobalSettings::ldsSafari273Enabled());
+ 
+     return false;
+ }
+@@ -117,7 +119,7 @@
+     if (auto* insetString = std::get_if<String>(&inset)) {
+         if (insetString->isEmpty())
+             return Exception { ExceptionCode::TypeError };
+-        auto consumedInset = CSSPropertyParserHelpers::parseSingleViewTimelineInsetItem(*insetString, Ref { document }->cssParserContext());
++        auto consumedInset = CSSPropertyParserHelpers::parseSingleViewTimelineInsetItem(*insetString, Ref { document }->cssParserContext(), DeprecatedGlobalSettings::ldsSafari273Enabled());
+         if (!consumedInset)
+             return Exception { ExceptionCode::TypeError };
+ 
+@@ -127,6 +129,12 @@
+     }
+ 
+     auto cssValueForCSSNumericValue = [&](Ref<CSSNumericValue> numericValue) -> ExceptionOr<RefPtr<CSSValue>> {
++        if (DeprecatedGlobalSettings::ldsSafari273Enabled()) {
++            RefPtr inset = convertToAbsoluteCSSValue(numericValue);
++            if (!inset)
++                return Exception { ExceptionCode::TypeError };
++            return inset;
++        }
+         if (RefPtr insetValue = dynamicDowncast<CSSUnitValue>(numericValue))
+             return upcast<CSSValue>(dynamicDowncast<CSSPrimitiveValue>(insetValue->toCSSValue()));
+         return nullptr;
+@@ -223,7 +231,7 @@
+         float subjectPositionInScroller = stickyBoxStuckPosition + subjectOffset - stickyBoxStaticPosition;
+         if (subjectPositionInScroller > scrollContainerSize)
+             return StickinessLocation::BeforeEntry;
+-        if (subjectPositionInScroller < 0 && subjectPositionInScroller + subjectSize > scrollContainerSize)
++        if (!DeprecatedGlobalSettings::ldsSafari272Enabled() && subjectPositionInScroller < 0 && subjectPositionInScroller + subjectSize > scrollContainerSize)
+             return StickinessLocation::WhileCovering;
+         if (subjectPositionInScroller + subjectSize > scrollContainerSize)
+             return StickinessLocation::DuringEntry;
+@@ -276,23 +284,31 @@
+     return exitDistanceAdjustment;
+ }
+ 
++// Safari 27.3 keeps the fraction of a range adjustment, which was cut off before.
++static void addRangeAdjustment(float& total, float adjustment)
++{
++    total += adjustment;
++    if (!DeprecatedGlobalSettings::ldsSafari273Enabled())
++        total = std::trunc(total);
++}
++
+ float StickinessAdjustmentData::rangeStartAdjustment() const
+ {
+-    auto rangeStartAdjustment = 0;
++    float rangeStartAdjustment = 0;
+     if (topOrLeftAdjustmentLocation == StickinessLocation::BeforeEntry)
+-        rangeStartAdjustment += stickyTopOrLeftAdjustment;
++        addRangeAdjustment(rangeStartAdjustment, stickyTopOrLeftAdjustment);
+     if (bottomOrRightAdjustmentLocation != StickinessLocation::BeforeEntry)
+-        rangeStartAdjustment += stickyBottomOrRightAdjustment;
++        addRangeAdjustment(rangeStartAdjustment, stickyBottomOrRightAdjustment);
+     return rangeStartAdjustment;
+ }
+ 
+ float StickinessAdjustmentData::rangeEndAdjustment() const
+ {
+-    auto rangeEndAdjustment = 0;
++    float rangeEndAdjustment = 0;
+     if (topOrLeftAdjustmentLocation != StickinessLocation::AfterExit)
+-        rangeEndAdjustment += stickyTopOrLeftAdjustment;
++        addRangeAdjustment(rangeEndAdjustment, stickyTopOrLeftAdjustment);
+     if (bottomOrRightAdjustmentLocation == StickinessLocation::AfterExit)
+-        rangeEndAdjustment += stickyBottomOrRightAdjustment;
++        addRangeAdjustment(rangeEndAdjustment, stickyBottomOrRightAdjustment);
+     return rangeEndAdjustment;
+ }
+ 
+@@ -347,7 +363,10 @@
+                     return subjectRenderer->objectBoundingBox();
+                 return std::nullopt;
+             }();
+-            if (svgLocalBounds)
++            // Safari 27.2 takes the size of the local box.
++            if (svgLocalBounds && DeprecatedGlobalSettings::ldsSafari272Enabled() && !is<RenderBoxModelObject>(subjectRenderer.get()))
++                return svgLocalBounds->size();
++            if (svgLocalBounds && !DeprecatedGlobalSettings::ldsSafari272Enabled())
+                 return subjectRenderer->localToContainerQuad(FloatQuad { *svgLocalBounds }, sourceRenderer.get(), options).boundingBox().size();
+             if (CheckedPtr subjectRenderBoxModelObject = dynamicDowncast<RenderBoxModelObject>(subjectRenderer.get()))
+                 return subjectRenderBoxModelObject->borderBoundingBox().size();
+@@ -430,6 +449,7 @@
+     }();
+ 
+     auto metricsChanged = previousCurrentTimeData.scrollContainerSize != m_cachedCurrentTimeData.scrollContainerSize
++        || (previousCurrentTimeData.maxScrollOffset != m_cachedCurrentTimeData.maxScrollOffset && DeprecatedGlobalSettings::ldsSafari273Enabled())
+         || previousCurrentTimeData.subjectOffset != m_cachedCurrentTimeData.subjectOffset
+         || previousCurrentTimeData.subjectSize != m_cachedCurrentTimeData.subjectSize
+         || previousCurrentTimeData.insetStart != m_cachedCurrentTimeData.insetStart
+--- a/Source/WebCore/animation/WebAnimationUtilities.cpp
++++ b/Source/WebCore/animation/WebAnimationUtilities.cpp
+@@ -50,7 +50,7 @@
+ 
+ namespace WebCore {
+ 
+-static bool compareStyleOriginatedAnimationOwningElementPositionsInDocumentTreeOrder(const Styleable& a, const Styleable& b)
++bool compareStyleablePositionsInDocumentTreeOrder(const Styleable& a, const Styleable& b)
+ {
+     // We should not ever be calling this function with two Elements that are the same. If that were the case,
+     // then comparing objects of this kind would yield inconsistent results when comparing A == B and B == A.
+@@ -149,7 +149,7 @@
+ 
+     // If the owning element of A and B differs, sort A and B by tree order of their corresponding owning elements.
+     if (*aOwningElement != *bOwningElement)
+-        return compareStyleOriginatedAnimationOwningElementPositionsInDocumentTreeOrder(*aOwningElement, *bOwningElement);
++        return compareStyleablePositionsInDocumentTreeOrder(*aOwningElement, *bOwningElement);
+ 
+     // Otherwise, if A and B have different transition generation values, sort by their corresponding transition generation in ascending order.
+     if (a.generationTime() != b.generationTime())
+@@ -170,7 +170,7 @@
+ 
+     // If the owning element of A and B differs, sort A and B by tree order of their corresponding owning elements.
+     if (*aOwningElement != *bOwningElement)
+-        return compareStyleOriginatedAnimationOwningElementPositionsInDocumentTreeOrder(*aOwningElement, *bOwningElement);
++        return compareStyleablePositionsInDocumentTreeOrder(*aOwningElement, *bOwningElement);
+ 
+     // Sort A and B based on their position in the computed value of the animation-name property of the (common) owning element.
+     auto& cssAnimationList = aOwningElement->ensureKeyframeEffectStack().cssAnimationList();
+@@ -249,7 +249,7 @@
+ 
+     auto aStyleable = Styleable(*downcast<Element>(aTarget), aAsDStyleOriginatedAnimationEventAnimationEvent->pseudoElementIdentifier());
+     auto bStyleable = Styleable(*downcast<Element>(bTarget), bAsDStyleOriginatedAnimationEventAnimationEvent->pseudoElementIdentifier());
+-    return compareStyleOriginatedAnimationOwningElementPositionsInDocumentTreeOrder(aStyleable, bStyleable);
++    return compareStyleablePositionsInDocumentTreeOrder(aStyleable, bStyleable);
+ }
+ 
+ bool compareAnimationEventsByCompositeOrder(const AnimationEventBase& a, const AnimationEventBase& b)
+--- a/Source/WebCore/animation/WebAnimationUtilities.h
++++ b/Source/WebCore/animation/WebAnimationUtilities.h
+@@ -61,6 +61,7 @@
+ 
+ const auto timeEpsilon = Seconds::fromMilliseconds(0.001);
+ 
++bool compareStyleablePositionsInDocumentTreeOrder(const Styleable&, const Styleable&);
+ bool compareAnimationsByCompositeOrder(const WebAnimation&, const WebAnimation&);
+ bool compareAnimationEventsByCompositeOrder(const AnimationEventBase&, const AnimationEventBase&);
+ String pseudoElementIdentifierAsString(const std::optional<Style::PseudoElementIdentifier>&);
+--- a/Source/WebCore/css/parser/CSSPropertyParserConsumer+Timeline.cpp
++++ b/Source/WebCore/css/parser/CSSPropertyParserConsumer+Timeline.cpp
+@@ -142,7 +142,7 @@
+     return startInset;
+ }
+ 
+-RefPtr<CSSValue> parseSingleViewTimelineInsetItem(const String& string, const CSSParserContext& context)
++RefPtr<CSSValue> parseSingleViewTimelineInsetItem(const String& string, const CSSParserContext& context, bool absoluteLengthUnitsOnly)
+ {
+     auto tokenizer = CSSTokenizer(string);
+     auto range = tokenizer.tokenRange();
+@@ -150,7 +150,7 @@
+     // Handle leading whitespace.
+     range.consumeWhitespace();
+ 
+-    auto state = CSS::PropertyParserState { .context = context };
++    auto state = CSS::PropertyParserState { .context = context, .absoluteLengthUnitsOnly = absoluteLengthUnitsOnly };
+     auto result = consumeSingleViewTimelineInsetItem(range, state);
+ 
+     // Handle trailing whitespace.
+@@ -206,7 +206,7 @@
+     return consumeSingleAnimationRange(range, state, Style::SingleAnimationRangeType::End);
+ }
+ 
+-RefPtr<CSSValue> parseSingleAnimationRange(const String& string, const CSSParserContext& context, Style::SingleAnimationRangeType type)
++RefPtr<CSSValue> parseSingleAnimationRange(const String& string, const CSSParserContext& context, Style::SingleAnimationRangeType type, bool absoluteLengthUnitsOnly)
+ {
+     auto tokenizer = CSSTokenizer(string);
+     auto range = tokenizer.tokenRange();
+@@ -214,7 +214,7 @@
+     // Handle leading whitespace.
+     range.consumeWhitespace();
+ 
+-    auto state = CSS::PropertyParserState { .context = context };
++    auto state = CSS::PropertyParserState { .context = context, .absoluteLengthUnitsOnly = absoluteLengthUnitsOnly };
+     auto result = consumeSingleAnimationRange(range, state, type);
+ 
+     // Handle trailing whitespace.
+--- a/Source/WebCore/css/parser/CSSPropertyParserConsumer+Timeline.h
++++ b/Source/WebCore/css/parser/CSSPropertyParserConsumer+Timeline.h
+@@ -59,14 +59,14 @@
+ // <single-view-timeline-inset-item> = <single-view-timeline-inset>{1,2}
+ // https://drafts.csswg.org/scroll-animations-1/#propdef-view-timeline-inset
+ RefPtr<CSSValue> consumeSingleViewTimelineInsetItem(CSSParserTokenRange&, CSS::PropertyParserState&);
+-RefPtr<CSSValue> parseSingleViewTimelineInsetItem(const String&, const CSSParserContext&);
++RefPtr<CSSValue> parseSingleViewTimelineInsetItem(const String&, const CSSParserContext&, bool absoluteLengthUnitsOnly = false);
+ 
+ // <single-animation-range> = normal | <length-percentage> | <timeline-range-name> <length-percentage>?
+ // https://drafts.csswg.org/scroll-animations-1/#propdef-animation-range-start
+ RefPtr<CSSValue> consumeSingleAnimationRange(CSSParserTokenRange&, CSS::PropertyParserState&, Style::SingleAnimationRangeType);
+ RefPtr<CSSValue> consumeSingleAnimationRangeStart(CSSParserTokenRange&, CSS::PropertyParserState&);
+ RefPtr<CSSValue> consumeSingleAnimationRangeEnd(CSSParserTokenRange&, CSS::PropertyParserState&);
+-RefPtr<CSSValue> parseSingleAnimationRange(const String&, const CSSParserContext&, Style::SingleAnimationRangeType);
++RefPtr<CSSValue> parseSingleAnimationRange(const String&, const CSSParserContext&, Style::SingleAnimationRangeType, bool absoluteLengthUnitsOnly = false);
+ 
+ } // namespace CSSPropertyParserHelpers
+ } // namespace WebCore
+--- a/Source/WebCore/layout/formattingContexts/flex/FlexFormattingContext.cpp
++++ b/Source/WebCore/layout/formattingContexts/flex/FlexFormattingContext.cpp
+@@ -26,6 +26,7 @@
+ #include "config.h"
+ #include "FlexFormattingContext.h"
+ 
++#include "DeprecatedGlobalSettings.h"
+ #include "FlexFormattingUtils.h"
+ #include "InspectorInstrumentation.h"
+ #include "RenderBoxInlines.h"
+@@ -512,6 +513,9 @@
+         LayoutUnit maxAscent;
+         LayoutUnit maxDescent = LayoutUnit::min();
+         LayoutUnit lastBaselineMaxAscent;
++        LayoutUnit lastBaselineMaxDescent = LayoutUnit::min();
++        // Safari 27.3: the last-baseline items of a line do not add up with the descent of its first-baseline items.
++        auto hasSeparateDescents = DeprecatedGlobalSettings::ldsSafari273Enabled();
+         for (auto flexItemIndex = lineRange.begin(); flexItemIndex < lineRange.end(); ++flexItemIndex) {
+             auto& flexItem = flexItems[flexItemIndex].renderer.get();
+             ASSERT(!flexItem.isOutOfFlowPositioned());
+@@ -521,13 +525,14 @@
+             if ((alignment == ItemPosition::Baseline || alignment == ItemPosition::LastBaseline) && !FlexFormattingUtils::hasAutoMarginsInCrossAxis(m_flexBox, flexItem)) {
+                 LayoutUnit ascent = flexFormattingUtils().marginBoxAscentForFlexItem(flexItem, flexFormattingUtils().crossAxisExtentForFlexItem(flexItem));
+                 LayoutUnit descent = (FlexFormattingUtils::crossAxisMarginExtentForFlexItem(m_flexBox, flexItem) + flexFormattingUtils().crossAxisExtentForFlexItem(flexItem)) - ascent;
+-                maxDescent = std::max(maxDescent, descent);
++                auto& maxDescentForAlignment = alignment == ItemPosition::LastBaseline && hasSeparateDescents ? lastBaselineMaxDescent : maxDescent;
++                maxDescentForAlignment = std::max(maxDescentForAlignment, descent);
+                 if (alignment == ItemPosition::Baseline) {
+                     maxAscent = std::max(maxAscent, ascent);
+-                    flexItemCrossAxisMarginBoxExtent = maxAscent + maxDescent;
++                    flexItemCrossAxisMarginBoxExtent = maxAscent + maxDescentForAlignment;
+                 } else {
+                     lastBaselineMaxAscent = std::max(lastBaselineMaxAscent, ascent);
+-                    flexItemCrossAxisMarginBoxExtent = lastBaselineMaxAscent + maxDescent;
++                    flexItemCrossAxisMarginBoxExtent = lastBaselineMaxAscent + maxDescentForAlignment;
+                 }
+             } else
+                 flexItemCrossAxisMarginBoxExtent = flexItemsHypotheticalCrossSizeList[flexItemIndex] + FlexFormattingUtils::crossAxisMarginExtentForFlexItem(m_flexBox, flexItem);
+@@ -867,7 +872,8 @@
+     if (flexLines.ranges.isEmpty())
+         return;
+ 
+-    auto isWrapReverse = m_constraints.isWrapReverse;
++    // Safari 27.3: the counts are in logical order, as the baseline lookup expects them.
++    auto isWrapReverse = m_constraints.isWrapReverse && !DeprecatedGlobalSettings::ldsSafari273Enabled();
+     auto firstLineItemsCountInOriginalOrder = flexLines.ranges.first().distance();
+     auto lastLineItemsCountInOriginalOrder = flexLines.ranges.last().distance();
+ 
+@@ -1359,6 +1365,8 @@
+ 
+ bool FlexFormattingContext::canFitItemWithTrimmedMarginEnd(const FlexLayoutItem& flexLayoutItem, LayoutUnit hypotheticalMainContentSize, LayoutUnit sumHypotheticalMainSize, LayoutUnit mainAxisAvailableSpace) const
+ {
++    if (DeprecatedGlobalSettings::ldsSafari273Enabled())
++        return false; // Safari 27.3: margin-trim applies to block containers only.
+     auto marginTrim = m_constraints.style.marginTrim();
+     if ((m_constraints.isHorizontalFlow && marginTrim.contains(Style::MarginTrimSide::InlineEnd)) || (m_constraints.isColumnFlow && marginTrim.contains(Style::MarginTrimSide::BlockEnd)))
+         return sumHypotheticalMainSize + flexLayoutItem.hypotheticalMainAxisMarginBoxSize(hypotheticalMainContentSize) - flexFormattingUtils().flowAwareMarginEndForFlexItem(flexLayoutItem.renderer) <= mainAxisAvailableSpace;
+--- a/Source/WebCore/layout/formattingContexts/flex/FlexFormattingUtils.cpp
++++ b/Source/WebCore/layout/formattingContexts/flex/FlexFormattingUtils.cpp
+@@ -26,6 +26,7 @@
+ #include "config.h"
+ #include "FlexFormattingUtils.h"
+ 
++#include "DeprecatedGlobalSettings.h"
+ #include "RenderBoxInlines.h"
+ #include "RenderBoxModelObjectInlines.h"
+ #include "RenderChildIterator.h"
+@@ -477,8 +478,11 @@
+     return std::nullopt;
+ }
+ 
++// Safari 27.3: margin-trim applies to block containers only.
+ bool FlexFormattingUtils::shouldTrimMainAxisMarginStart() const
+ {
++    if (DeprecatedGlobalSettings::ldsSafari273Enabled())
++        return false;
+     if (isHorizontalFlow(flexBox()))
+         return flexBox().style().marginTrim().contains(Style::MarginTrimSide::InlineStart);
+     return flexBox().style().marginTrim().contains(Style::MarginTrimSide::BlockStart);
+@@ -486,6 +490,8 @@
+ 
+ bool FlexFormattingUtils::shouldTrimMainAxisMarginEnd() const
+ {
++    if (DeprecatedGlobalSettings::ldsSafari273Enabled())
++        return false;
+     if (isHorizontalFlow(flexBox()))
+         return flexBox().style().marginTrim().contains(Style::MarginTrimSide::InlineEnd);
+     return flexBox().style().marginTrim().contains(Style::MarginTrimSide::BlockEnd);
+@@ -493,6 +499,8 @@
+ 
+ bool FlexFormattingUtils::shouldTrimCrossAxisMarginStart() const
+ {
++    if (DeprecatedGlobalSettings::ldsSafari273Enabled())
++        return false;
+     if (isHorizontalFlow(flexBox()))
+         return flexBox().style().marginTrim().contains(Style::MarginTrimSide::BlockStart);
+     return flexBox().style().marginTrim().contains(Style::MarginTrimSide::InlineStart);
+@@ -500,6 +508,8 @@
+ 
+ bool FlexFormattingUtils::shouldTrimCrossAxisMarginEnd() const
+ {
++    if (DeprecatedGlobalSettings::ldsSafari273Enabled())
++        return false;
+     if (isHorizontalFlow(flexBox()))
+         return flexBox().style().marginTrim().contains(Style::MarginTrimSide::BlockEnd);
+     return flexBox().style().marginTrim().contains(Style::MarginTrimSide::InlineEnd);
+--- a/Source/WebCore/layout/formattingContexts/inline/InlineLineBoxBuilder.cpp
++++ b/Source/WebCore/layout/formattingContexts/inline/InlineLineBoxBuilder.cpp
+@@ -27,6 +27,7 @@
+ #include "config.h"
+ #include "InlineLineBoxBuilder.h"
+ 
++#include "DeprecatedGlobalSettings.h"
+ #include "InlineLevelBoxInlines.h"
+ #include "InlineLineBoxVerticalAligner.h"
+ #include "InlineLineBuilder.h"
+@@ -556,7 +557,9 @@
+             auto inlineBoxWidth = blockRun.logicalWidth() ? lineLayoutResult.lineGeometry.logicalWidth : 0.f;
+             auto lineSpanningInlineBox = InlineLevelBox::createInlineBox(run.layoutBox(), run.layoutBox().style(), lineLayoutResult.contentGeometry.logicalLeft, inlineBoxWidth, InlineLevelBox::LineSpanningInlineBox::Yes);
+             setVerticalPropertiesForInlineLevelBox(lineBox, lineSpanningInlineBox);
+-            lineSpanningInlineBox.setLogicalTop(blockGeometry.marginBefore());
++            // Safari 27.3: a logical top is relative to the parent inline box, so only the outermost box carries the margin.
++            auto hasBlockOffset = !DeprecatedGlobalSettings::ldsSafari273Enabled() || &run.layoutBox().parent() == &rootBox();
++            lineSpanningInlineBox.setLogicalTop(hasBlockOffset ? InlineLayoutUnit(blockGeometry.marginBefore()) : 0.f);
+             lineSpanningInlineBox.setLogicalHeight(InlineLayoutUnit(blockGeometry.borderBoxHeight()));
+             lineBox.addInlineLevelBox(WTF::move(lineSpanningInlineBox));
+             continue;
+@@ -712,7 +715,8 @@
+             setVerticalPropertiesForInlineLevelBox(lineBox, inlineLevelBox);
+         else if (inlineLevelBox.isAtomicInlineBox()) {
+             auto inlineLevelBoxHeight = inlineLevelBox.logicalHeight();
+-            InlineLayoutUnit ideographicBaseline = roundToInt(inlineLevelBoxHeight / 2);
++            // Safari 27.3 does not round here.
++            InlineLayoutUnit ideographicBaseline = DeprecatedGlobalSettings::ldsSafari273Enabled() ? inlineLevelBoxHeight / 2 : InlineLayoutUnit(roundToInt(inlineLevelBoxHeight / 2));
+             // Move the baseline position but keep the same logical height.
+             inlineLevelBox.setAscentAndDescent({ ideographicBaseline, inlineLevelBoxHeight - ideographicBaseline });
+             inlineLevelBox.setLayoutBounds({ ideographicBaseline, inlineLevelBoxHeight - ideographicBaseline });
+--- a/Source/WebCore/layout/formattingContexts/inline/InlineLineBuilder.cpp
++++ b/Source/WebCore/layout/formattingContexts/inline/InlineLineBuilder.cpp
+@@ -27,6 +27,7 @@
+ #include "InlineLineBuilder.h"
+ 
+ #include "ComplexTextController.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "InlineContentAligner.h"
+ #include "InlineFormattingContext.h"
+ #include "InlineFormattingUtils.h"
+@@ -690,7 +691,9 @@
+                 // Text is justified according to the method specified by the text-justify property,
+                 // in order to exactly fill the line box. Unless otherwise specified by text-align-last,
+                 // the last line before a forced break or the end of the block is start-aligned.
+-                auto hasTextAlignJustify = (isLastInlineContent || m_line.runs().last().isLineBreak()) ? rootStyle.textAlignLast() == Style::TextAlignLast::Justify : rootStyle.textAlign() == Style::TextAlign::Justify;
++                // Safari 27.3: a line which ends before block content counts as ending with a forced break.
++                auto endsBeforeBlockContent = lineContent->lineBreakReason == LineContent::LineBreakReason::ForcedLineBreakByBlockContent && DeprecatedGlobalSettings::ldsSafari273Enabled();
++                auto hasTextAlignJustify = (isLastInlineContent || endsBeforeBlockContent || m_line.runs().last().isLineBreak()) ? rootStyle.textAlignLast() == Style::TextAlignLast::Justify : rootStyle.textAlign() == Style::TextAlign::Justify;
+                 if (hasTextAlignJustify) {
+                     // Detach trailing hanging whitespace into its own run so the text
+                     // shaper applies expansion only to inter-word spaces in the content run.
+--- a/Source/WebCore/layout/integration/LayoutIntegrationFormattingContextLayout.cpp
++++ b/Source/WebCore/layout/integration/LayoutIntegrationFormattingContextLayout.cpp
+@@ -27,6 +27,7 @@
+ #include "LayoutIntegrationFormattingContextLayout.h"
+ 
+ #include "BlockLayoutState.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "FloatingObjects.h"
+ #include "InlineLayoutState.h"
+ #include "LayoutIntegrationBoxGeometryUpdater.h"
+@@ -127,11 +128,24 @@
+         boxGeometry.setHorizontalMargin({ });
+         boxGeometry.setVerticalMargin({ });
+ 
++        auto borderBoxTopLeft = floatRect.location();
++        if (DeprecatedGlobalSettings::ldsSafari273Enabled()) {
++            // Safari 27.3: the item has the real border box and margins, shape-outside is relative to the border box.
++            auto borderBoxSize = floatingObject->renderer()->borderBoxSize();
++            auto marginOffset = floatingObject->marginOffset();
++            borderBoxTopLeft += marginOffset;
++            boxGeometry.setTopLeft(blockLogicalTopLeft + borderBoxTopLeft);
++            boxGeometry.setContentBoxWidth(borderBoxSize.width());
++            boxGeometry.setContentBoxHeight(borderBoxSize.height());
++            boxGeometry.setHorizontalMargin({ marginOffset.width(), floatRect.width() - marginOffset.width() - borderBoxSize.width() });
++            boxGeometry.setVerticalMargin({ marginOffset.height(), floatRect.height() - marginOffset.height() - borderBoxSize.height() });
++        }
++
+         auto shapeOutsideInfo = floatingObject->renderer()->shapeOutsideInfo();
+         RefPtr shape = shapeOutsideInfo ? &shapeOutsideInfo->computedShape() : nullptr;
+ 
+         auto usedPosition = Style::ComputedStyle::usedFloat(*floatingObject->renderer()) == UsedFloat::Left ? Layout::PlacedFloats::Item::Position::Start : Layout::PlacedFloats::Item::Position::End;
+-        placedFloats.add({ usedPosition, boxGeometry, floatRect.location(), WTF::move(shape) });
++        placedFloats.add({ usedPosition, boxGeometry, borderBoxTopLeft, WTF::move(shape) });
+     }
+ }
+ 
+@@ -209,7 +223,9 @@
+         blockGeometry.setTopLeft(LayoutPoint { blockGeometry.marginStart(), borderBoxTop });
+ 
+         updateIFCLineClamp(inlineLayoutState, renderTreeLayoutState);
+-        populateIFCWithNewlyPlacedFloats(blockRenderer.get(), placedFloats, blockLineLogicalTopLeft);
++        // Safari 27.3: floats of the block are relative to its border box, not to the line.
++        auto floatsLogicalTopLeft = DeprecatedGlobalSettings::ldsSafari273Enabled() ? blockLineLogicalTopLeft + LayoutSize { blockGeometry.marginStart(), borderBoxTop } : blockLineLogicalTopLeft;
++        populateIFCWithNewlyPlacedFloats(blockRenderer.get(), placedFloats, floatsLogicalTopLeft);
+         parentBlockLayoutState.marginState() = Layout::IntegrationUtils::toMarginState(positionAndMargin.marginInfo);
+     };
+     updateIFCAfterLayout();
+--- a/Source/WebCore/layout/integration/inline/LayoutIntegrationLineLayout.cpp
++++ b/Source/WebCore/layout/integration/inline/LayoutIntegrationLineLayout.cpp
+@@ -28,6 +28,7 @@
+ 
+ #include "BlockFormattingState.h"
+ #include "BlockLayoutState.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "EventRegion.h"
+ #include "FloatingObjects.h"
+ #include "FontCascadeInlines.h"
+@@ -768,18 +769,36 @@
+             return LayoutRect { logicalLeft, logicalTop, logicalWidth, logicalHeight };
+         }();
+ 
+-        boxGeometry.setTopLeft(logicalRect.location());
+-        boxGeometry.setContentBoxWidth(logicalRect.width());
+-        boxGeometry.setContentBoxHeight(logicalRect.height());
++        // Safari 27.3: the item has the real border box and margins, shape-outside is relative to the border box.
++        auto logicalMargin = [&]() -> Layout::BoxGeometry::Edges {
++            if (!DeprecatedGlobalSettings::ldsSafari273Enabled())
++                return { };
++            auto borderBoxLogicalSize = floatingObject->renderer()->borderBoxSize();
++            if (!isHorizontalWritingMode)
++                borderBoxLogicalSize = borderBoxLogicalSize.transposedSize();
++
++            auto marginOffset = floatingObject->marginOffset();
++            auto marginBefore = isHorizontalWritingMode ? marginOffset.height() : marginOffset.width();
++            auto marginOnLogicalLeft = isHorizontalWritingMode ? marginOffset.width() : marginOffset.height();
++            auto marginOnLogicalRight = logicalRect.width() - marginOnLogicalLeft - borderBoxLogicalSize.width();
++            if (!placedFloatsIsLeftToRight)
++                std::swap(marginOnLogicalLeft, marginOnLogicalRight);
++            return { { marginOnLogicalLeft, marginOnLogicalRight }, { marginBefore, logicalRect.height() - marginBefore - borderBoxLogicalSize.height() } };
++        }();
++        auto borderBoxLogicalTopLeft = logicalRect.location() + LayoutSize { logicalMargin.horizontal.start, logicalMargin.vertical.before };
++
++        boxGeometry.setTopLeft(borderBoxLogicalTopLeft);
++        boxGeometry.setContentBoxWidth(logicalRect.width() - logicalMargin.width());
++        boxGeometry.setContentBoxHeight(logicalRect.height() - logicalMargin.height());
+         boxGeometry.setBorder({ });
+         boxGeometry.setPadding({ });
+-        boxGeometry.setHorizontalMargin({ });
+-        boxGeometry.setVerticalMargin({ });
++        boxGeometry.setHorizontalMargin(logicalMargin.horizontal);
++        boxGeometry.setVerticalMargin(logicalMargin.vertical);
+ 
+         auto shapeOutsideInfo = floatingObject->renderer()->shapeOutsideInfo();
+         RefPtr shape = shapeOutsideInfo ? &shapeOutsideInfo->computedShape() : nullptr;
+ 
+-        placedFloats.add({ logicalPosition, boxGeometry, logicalRect.location(), WTF::move(shape) });
++        placedFloats.add({ logicalPosition, boxGeometry, borderBoxLogicalTopLeft, WTF::move(shape) });
+     }
+ }
+ 
+@@ -923,6 +942,14 @@
+     return rootRenderer.borderAndPaddingBefore() + baseline;
+ }
+ 
++static std::optional<LayoutUnit> baselineOfBlockInInline(const RenderBox& blockRenderer, std::optional<LayoutUnit> baseline)
++{
++    // Safari 27.3: the baseline is relative to the block container, not to the block inside the inline.
++    if (baseline && DeprecatedGlobalSettings::ldsSafari273Enabled())
++        return blockRenderer.logicalTop() + *baseline;
++    return baseline;
++}
++
+ std::optional<LayoutUnit> LineLayout::firstLineBaseline() const
+ {
+     if (!m_inlineContent) {
+@@ -938,7 +965,7 @@
+         if (auto* blockLevelBox = m_inlineContent->blockLevelBoxForLine(line)) {
+             // For block-in-inline look for the baseline of the child box.
+             CheckedRef blockRenderer = downcast<RenderBox>(*blockLevelBox->layoutBox().rendererForIntegration());
+-            return blockRenderer->firstLineBaseline();
++            return baselineOfBlockInInline(blockRenderer, blockRenderer->firstLineBaseline());
+         }
+         return LayoutUnit { baselineForLine(line) };
+     };
+@@ -966,12 +993,16 @@
+         if (auto* blockLevelBox = m_inlineContent->blockLevelBoxForLine(line)) {
+             // For block-in-inline look for the baseline of the child box.
+             CheckedRef blockRenderer = downcast<RenderBox>(*blockLevelBox->layoutBox().rendererForIntegration());
+-            return blockRenderer->lastLineBaseline();
++            return baselineOfBlockInInline(blockRenderer, blockRenderer->lastLineBaseline());
+         }
+         return LayoutUnit { baselineForLine(line) };
+     };
+ 
++    auto skipsTruncatedLines = DeprecatedGlobalSettings::ldsSafari273Enabled();
+     for (auto& line : m_inlineContent->displayContent().lines | std::views::reverse) {
++        // Safari 27.3: a line which is clamped away has no baseline.
++        if (skipsTruncatedLines && line.isFullyTruncatedInBlockDirection() && !line.hasBlockLevelBox())
++            continue;
+         if (auto baseline = baselineForLineOrBlock(line))
+             return baseline;
+     }
+--- a/Source/WebCore/mathml/MathMLElement.cpp
++++ b/Source/WebCore/mathml/MathMLElement.cpp
+@@ -32,6 +32,7 @@
+ #if ENABLE(MATHML)
+ 
+ #include "ContainerNodeInlines.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "ElementInlines.h"
+ #include "EventHandler.h"
+ #include "FrameDestructionObserverInlines.h"
+@@ -81,6 +82,9 @@
+     if (!hasTagName(mtdTag))
+         return 1u;
+     auto& rowSpanValue = attributeWithoutSynchronization(MathMLNames::rowspanAttr);
++    // Safari 27.3: zero spans the remaining rows.
++    if (DeprecatedGlobalSettings::ldsSafari273Enabled())
++        return clampHTMLNonNegativeIntegerToRange(rowSpanValue, HTMLTableCellElement::minRowspan, HTMLTableCellElement::maxRowspan, HTMLTableCellElement::defaultRowspan);
+     return std::max(1u, std::min(limitToOnlyHTMLNonNegative(rowSpanValue, 1u), HTMLTableCellElement::maxRowspan));
+ }
+ 
+@@ -96,10 +100,10 @@
+             downcast<RenderTableCell>(*renderer()).colSpanOrRowSpanChanged();
+         break;
+     case AttributeNames::tabindexAttr:
+-        if (newValue.isEmpty())
+-            setTabIndexExplicitly(std::nullopt);
+-        else if (auto optionalTabIndex = parseHTMLInteger(newValue))
++        if (auto optionalTabIndex = parseHTMLInteger(newValue))
+             setTabIndexExplicitly(optionalTabIndex.value());
++        else if (newValue.isEmpty() || DeprecatedGlobalSettings::ldsSafari273Enabled()) // Safari 27.3: any invalid value removes the tab index.
++            setTabIndexExplicitly(std::nullopt);
+         break;
+     default:
+         if (auto& eventName = HTMLElement::eventNameForEventHandlerAttribute(name); !eventName.isNull()) {
+--- a/Source/WebCore/mathml/MathMLOperatorDictionary.cpp
++++ b/Source/WebCore/mathml/MathMLOperatorDictionary.cpp
+@@ -31,6 +31,7 @@
+ #include <array>
+ #include <tuple>
+ #include <utility>
++#include "DeprecatedGlobalSettings.h"
+ 
+ namespace WebCore {
+ 
+@@ -58,6 +59,9 @@
+     property.leadingSpaceInMathUnit = entry.lspace;
+     property.trailingSpaceInMathUnit = entry.rspace;
+     property.flags = entry.flags;
++    // The double vertical line is not symmetric in Safari 27.2.
++    if (entry.character == 0x2016 && DeprecatedGlobalSettings::ldsSafari272Enabled())
++        property.flags &= ~Symmetric;
+     return property;
+ }
+ 
+--- a/Source/WebCore/mathml/MathMLOperatorElement.cpp
++++ b/Source/WebCore/mathml/MathMLOperatorElement.cpp
+@@ -30,6 +30,7 @@
+ #if ENABLE(MATHML)
+ 
+ #include "ContainerNodeInlines.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "ElementInlines.h"
+ #include "NodeName.h"
+ #include "RenderMathMLOperator.h"
+@@ -110,7 +111,8 @@
+ const MathMLOperatorElement::OperatorChar& MathMLOperatorElement::operatorChar()
+ {
+     if (!m_operatorChar)
+-        m_operatorChar = parseOperatorChar(textContent());
++        // Safari 27.3 looks an operator up only when it holds nothing but text.
++        m_operatorChar = firstElementChild() && DeprecatedGlobalSettings::ldsSafari273Enabled() ? OperatorChar { } : parseOperatorChar(textContent());
+     return m_operatorChar.value();
+ }
+ 
+--- a/Source/WebCore/rendering/BorderShape.cpp
++++ b/Source/WebCore/rendering/BorderShape.cpp
+@@ -34,8 +34,10 @@
+ #include "AffineTransform.h"
+ #include "BorderData.h"
+ #include "CornerShapeUtilities.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "FloatRoundedRect.h"
+ #include "GraphicsContext.h"
++#include "HitTestLocation.h"
+ #include "LayoutRect.h"
+ #include "LayoutRoundedRect.h"
+ #include "Path.h"
+@@ -207,6 +209,19 @@
+     return m_borderRect.contains(rect);
+ }
+ 
++bool BorderShape::shapeIntersectsHitTestLocation(const HitTestLocation& hitTestLocation, float deviceScaleFactor) const
++{
++    // Safari 27.3: hit testing follows corner-shape. Before, every corner counted as round.
++    if (!DeprecatedGlobalSettings::ldsSafari273Enabled() || !hasNonRoundCornerShape())
++        return hitTestLocation.intersects(m_borderRect);
++
++    if (!hitTestLocation.intersects(snappedOuterRect(deviceScaleFactor)))
++        return false;
++
++    // Non-zero winding, so overlapping concave corners read as covered rather than punching a hole.
++    return pathForOuterShape(deviceScaleFactor).contains(hitTestLocation.point());
++}
++
+ bool BorderShape::allCornersClippedOut(const LayoutRect& rect) const
+ {
+     if (!hasNonZeroRadii())
+--- a/Source/WebCore/rendering/BorderShape.h
++++ b/Source/WebCore/rendering/BorderShape.h
+@@ -40,6 +40,7 @@
+ class GraphicsContext;
+ class FloatRect;
+ class FloatRoundedRect;
++class HitTestLocation;
+ class Path;
+ 
+ namespace Style {
+@@ -83,6 +84,8 @@
+     bool innerShapeContains(const LayoutRect&) const;
+     bool outerShapeContains(const LayoutRect&) const;
+ 
++    bool shapeIntersectsHitTestLocation(const HitTestLocation&, float deviceScaleFactor) const;
++
+     // Returns true if no corner regions of the outer border intersect the given rect,
+     // meaning border painting can use simpler rectangular paths.
+     bool allCornersClippedOut(const LayoutRect&) const;
+--- a/Source/WebCore/rendering/BreakablePositions.h
++++ b/Source/WebCore/rendering/BreakablePositions.h
+@@ -21,6 +21,7 @@
+ 
+ #pragma once
+ 
++#include "DeprecatedGlobalSettings.h"
+ #include <unicode/ubrk.h>
+ #include <wtf/ASCIICType.h>
+ #include <wtf/StdLibExtras.h>
+@@ -240,8 +241,11 @@
+             nextBreak = factory.get().following(i - 1);
+         // Fast forward while our behavior matches ICU.
+         if (nextBreak && i < nextBreak.value()) {
+-            for (size_t max = std::min(nextBreak.value(), string.size() - 1); i < max; beforeBefore = before, before = after, ++i) {
+-                char16_t lookahead = string[i + 1];
++            // Safari 27.3: "after" follows the skipped characters. Before, the pair after them was looked up with a stale character.
++            const bool updatesAfter = DeprecatedGlobalSettings::ldsSafari273Enabled();
++            char16_t lookahead;
++            for (size_t max = std::min(nextBreak.value(), string.size() - 1); i < max; beforeBefore = before, before = after, after = updatesAfter ? CharacterInfo { lookahead } : after, ++i) {
++                lookahead = string[i + 1];
+                 if ((lookahead <= lineBreakTable.lastCharacter && !isASCIIAlpha(lookahead))
+                     || (nonBreakingSpaceBehavior == NoBreakSpaceBehavior::Break && lookahead == noBreakSpace))
+                     break;
+@@ -294,8 +298,12 @@
+             ? nextBreakableSpace<Latin1Character, spaces>(stringView.span8(), startPosition)
+             : nextBreakablePosition<Latin1Character, rules, words, spaces>(lineBreakIteratorFactory, stringView.span8(), startPosition);
+     }
+-    if constexpr (words == WordBreakBehavior::KeepAll)
++    if constexpr (words == WordBreakBehavior::KeepAll) {
++        // Safari 27.3: keep-all does not break after punctuation.
++        if (DeprecatedGlobalSettings::ldsSafari273Enabled())
++            return nextBreakableSpace<char16_t, spaces>(stringView.span16(), startPosition);
+         return nextBreakableSpace<char16_t, spaces, PunctuationBreaks::Yes>(stringView.span16(), startPosition);
++    }
+     return nextBreakablePosition<char16_t, rules, words, spaces>(lineBreakIteratorFactory, stringView.span16(), startPosition);
+ }
+ 
+--- a/Source/WebCore/rendering/FloatingObjects.cpp
++++ b/Source/WebCore/rendering/FloatingObjects.cpp
+@@ -24,6 +24,7 @@
+ #include "config.h"
+ #include "FloatingObjects.h"
+ 
++#include "DeprecatedGlobalSettings.h"
+ #include "LegacyRootInlineBox.h"
+ #include "PODIntervalTree.h"
+ #include "RenderBlockFlowInlines.h"
+@@ -444,7 +445,9 @@
+             removePlacedObject(floatBox.get());
+ 
+         floatBox->m_frameRect.move(shiftX, shiftY);
+-        floatBox->renderer()->move(shiftX, shiftY);
++        // Safari 27.3: only a float this container lays out moves with its content, an entry copied from another box does not.
++        if (!DeprecatedGlobalSettings::ldsSafari273Enabled() || floatBox->renderer()->containingBlock() == &renderer())
++            floatBox->renderer()->move(shiftX, shiftY);
+ 
+         if (isPlaced)
+             addPlacedObject(floatBox.get());
+--- a/Source/WebCore/rendering/GridTrackSizingAlgorithm.cpp
++++ b/Source/WebCore/rendering/GridTrackSizingAlgorithm.cpp
+@@ -29,6 +29,7 @@
+ #include "GridTrackSizingAlgorithm.h"
+ 
+ #include "AncestorSubgridIterator.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "Grid.h"
+ #include "GridArea.h"
+ #include "GridLayoutFunctions.h"
+@@ -1111,6 +1112,9 @@
+                 auto stretchedSize = !GridLayoutFunctions::isOrthogonalGridItem(*renderGrid(), gridItem) ? gridItem.constrainLogicalHeightByMinMax(rowSize, { }) : gridItem.constrainLogicalWidthByMinMax(rowSize, renderGrid()->contentBoxWidth(), *renderGrid());
+                 ScopedOverridingContentSizeForGridItem scope(*renderGrid(), gridItem, stretchedSize, Style::GridTrackSizingDirection::Rows);
+                 return gridItem.minContentLogicalWidthContribution();
++            } else if (shouldTreatGridAreaBlockSizeAsIndefinite(gridItem)) {
++                ScopedGridAreaContentLogicalHeight scope(gridItem, std::nullopt);
++                return gridItem.minContentLogicalWidthContribution();
+             }
+             return gridItem.minContentLogicalWidthContribution();
+         }();
+@@ -1168,6 +1172,9 @@
+                     ScopedGridAreaContentLogicalHeight scope(gridItem, rowsEstimate);
+                     return gridItem.maxContentLogicalWidthContribution();
+                 }
++            } else if (shouldTreatGridAreaBlockSizeAsIndefinite(gridItem)) {
++                ScopedGridAreaContentLogicalHeight scope(gridItem, std::nullopt);
++                return gridItem.maxContentLogicalWidthContribution();
+             }
+             return gridItem.maxContentLogicalWidthContribution();
+         }();
+@@ -1357,6 +1364,21 @@
+     }
+ }
+ 
++// Safari 27.3: in the first column pass the item still has the row size of the previous layout. When the spanned
++// rows are not definite its block size is indefinite (https://drafts.csswg.org/css-grid-2/#algo-grid-sizing).
++bool GridTrackSizingAlgorithmStrategy::shouldTreatGridAreaBlockSizeAsIndefinite(const RenderBox& gridItem) const
++{
++    if (!DeprecatedGlobalSettings::ldsSafari273Enabled())
++        return false;
++    if (sizingOperation() != SizingOperation::TrackSizing || sizingState() != GridTrackSizingAlgorithm::SizingState::ColumnSizingFirstIteration)
++        return false;
++    if (gridItem.parent() != renderGrid() || GridLayoutFunctions::isOrthogonalGridItem(*renderGrid(), gridItem))
++        return false;
++    if (renderGrid()->isMasonry() || renderGrid()->isSubgridRows())
++        return false;
++    return !m_algorithm.estimatedGridAreaBreadthForGridItem(gridItem, Style::GridTrackSizingDirection::Rows);
++}
++
+ bool GridTrackSizingAlgorithmStrategy::isComputingColumnIntrinsicWidthForNonOrthogonalItem(const RenderBox& gridItem) const
+ {
+     return sizingOperation() == SizingOperation::IntrinsicSizeComputation
+--- a/Source/WebCore/rendering/GridTrackSizingAlgorithm.h
++++ b/Source/WebCore/rendering/GridTrackSizingAlgorithm.h
+@@ -383,6 +383,7 @@
+     LayoutUnit logicalHeightForGridItem(RenderBox&, RenderGridLayoutState&) const;
+     bool updateOverridingContainingBlockContentSizeForGridItem(RenderBox&, Style::GridTrackSizingDirection, std::optional<LayoutUnit> = std::nullopt) const;
+     bool isComputingColumnIntrinsicWidthForNonOrthogonalItem(const RenderBox&) const;
++    bool shouldTreatGridAreaBlockSizeAsIndefinite(const RenderBox&) const;
+ 
+     // GridTrackSizingAlgorithm accessors for subclasses.
+     LayoutUnit computeTrackBasedSize() const { return m_algorithm.computeTrackBasedSize(); }
+--- a/Source/WebCore/rendering/RenderBlockFlow.cpp
++++ b/Source/WebCore/rendering/RenderBlockFlow.cpp
+@@ -27,6 +27,7 @@
+ 
+ #include "AXObjectCache.h"
+ #include "BlockStepSizing.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "DocumentView.h"
+ #include "Editor.h"
+ #include "ElementInlines.h"
+@@ -859,6 +860,9 @@
+             svgTextLayout->shiftLineBy(-space, 0);
+     } else {
+         for (CheckedPtr child = firstChildBox(); child; child = child->nextSiblingBox()) {
++            // Safari 27.3: floats are moved once, by shiftFloatsBy() below.
++            if (child->isFloating() && DeprecatedGlobalSettings::ldsSafari273Enabled())
++                continue;
+             setLogicalTopForChild(*child, logicalTopForChild(*child) + space);
+             if (child->isOutOfFlowPositioned() && child->style().hasStaticBlockPosition(isHorizontalWritingMode())) {
+                 ASSERT(child->layer());
+--- a/Source/WebCore/rendering/RenderBox.cpp
++++ b/Source/WebCore/rendering/RenderBox.cpp
+@@ -33,6 +33,7 @@
+ #include "ContainerNodeInlines.h"
+ #include "CSSFilter.h"
+ #include "CSSFontSelector.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "Document.h"
+ #include "EditingInlines.h"
+ #include "EventHandler.h"
+@@ -1717,8 +1718,7 @@
+     borderRect.moveBy(adjustedLocation);
+ 
+     auto borderShape = BorderShape::shapeForBorderRect(style(), borderRect);
+-    // To handle non-round corners, BorderShape should do the hit-testing.
+-    return hitTestLocation.intersects(borderShape.deprecatedRoundedRect());
++    return borderShape.shapeIntersectsHitTestLocation(hitTestLocation, style().deviceScaleFactor());
+ }
+ 
+ bool RenderBox::nodeAtPoint(const HitTestRequest& request, HitTestResult& result, const HitTestLocation& locationInContainer, const LayoutPoint& accumulatedOffset, HitTestAction action)
+@@ -2632,7 +2632,7 @@
+     if (auto* boxContainer = dynamicDowncast<RenderBox>(container))
+         offset -= toLayoutSize(boxContainer->scrollPosition());
+ 
+-    if (isAbsolutelyPositioned() && container.isInFlowPositioned()) {
++    if (isAbsolutelyPositioned() && (DeprecatedGlobalSettings::ldsSafari273Enabled() ? container.canContainAbsolutelyPositionedObjects() : container.isInFlowPositioned())) {
+         if (auto* inlineContainer = dynamicDowncast<RenderInline>(container))
+             offset += inlineContainer->offsetForInFlowPositionedInline(this);
+     }
+@@ -2753,7 +2753,7 @@
+ 
+     adjustedRects.move(locationOffset);
+ 
+-    if (position == PositionType::Absolute && localContainer->isInFlowPositioned() && is<RenderInline>(*localContainer)) {
++    if (position == PositionType::Absolute && (DeprecatedGlobalSettings::ldsSafari273Enabled() ? localContainer->canContainAbsolutelyPositionedObjects() : localContainer->isInFlowPositioned()) && is<RenderInline>(*localContainer)) {
+         auto offsetForInFlowPosition = downcast<RenderInline>(*localContainer).offsetForInFlowPositionedInline(this);
+         adjustedRects.move(offsetForInFlowPosition);
+     } else if (styleToUse.hasInFlowPosition() && layer()) {
+@@ -4547,7 +4547,8 @@
+             return adjustContentBoxLogicalHeightForBoxSizing(computeSizingKeywordLogicalContentHeightUsing(logicalHeight, contentLogicalHeight, blockConstraints.bordersPlusPadding()).value_or(0_lu));
+         if (logicalHeight.isStretch())
+             return blockConstraints.availableContentSpace();
+-        if (logicalHeight.isIntrinsic())
++        // Safari 27.3: intrinsic keywords behave as auto in the block axis, the aspect ratio wins.
++        if (logicalHeight.isIntrinsic() && !(fromAspectRatio && DeprecatedGlobalSettings::ldsSafari273Enabled()))
+             return adjustContentBoxLogicalHeightForBoxSizing(computeSizingKeywordLogicalContentHeightUsing(logicalHeight, contentLogicalHeight, blockConstraints.bordersPlusPadding()).value_or(0_lu));
+         if (fromAspectRatio) {
+             auto resolvedLogicalHeight = blockSizeFromAspectRatio(horizontalBorderAndPaddingExtent(), verticalBorderAndPaddingExtent(), style().logicalAspectRatio(), style().boxSizingForAspectRatio(), logicalWidth(), style().aspectRatio(), isRenderReplaced());
+--- a/Source/WebCore/rendering/RenderElement.cpp
++++ b/Source/WebCore/rendering/RenderElement.cpp
+@@ -30,6 +30,7 @@
+ #include "BorderShape.h"
+ #include "ContainerNodeInlines.h"
+ #include "ContentVisibilityDocumentState.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "DocumentPage.h"
+ #include "DocumentResourceLoader.h"
+ #include "DocumentView.h"
+@@ -2135,8 +2136,13 @@
+         } else if (is<RenderText>(*o) || o->isBlockLevelReplacedOrAtomicInline()) {
+             point = FloatPoint();
+             if (CheckedPtr textRenderer = dynamicDowncast<RenderText>(*o)) {
+-                if (auto run = InlineIterator::lineLeftmostTextBoxFor(*textRenderer))
+-                    point.move(textRenderer->linesBoundingBox().x(), run->lineBox()->contentLogicalTop());
++                if (auto run = InlineIterator::lineLeftmostTextBoxFor(*textRenderer)) {
++                    // Safari 27.3 takes the top of the text, not the top of the line it is on.
++                    if (DeprecatedGlobalSettings::ldsSafari273Enabled())
++                        point.moveBy(textRenderer->linesBoundingBox().location());
++                    else
++                        point.move(textRenderer->linesBoundingBox().x(), run->lineBox()->contentLogicalTop());
++                }
+             } else if (auto* box = dynamicDowncast<RenderBox>(*o))
+                 point.moveBy(box->location());
+             point = o->container()->localToAbsolute(point, MapCoordinatesMode::UseTransforms, &insideFixed);
+--- a/Source/WebCore/rendering/RenderFlexibleBox.cpp
++++ b/Source/WebCore/rendering/RenderFlexibleBox.cpp
+@@ -33,6 +33,7 @@
+ #include "RenderFlexibleBox.h"
+ 
+ #include "BaselineAlignment.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "FontBaseline.h"
+ #include "HitTestResult.h"
+ #include "InspectorInstrumentation.h"
+@@ -915,6 +916,8 @@
+ bool RenderFlexibleBox::isChildEligibleForMarginTrim(Style::MarginTrimSide marginTrimSide, const RenderBox& flexItem) const
+ {
+     ASSERT(style().marginTrim().contains(marginTrimSide));
++    if (DeprecatedGlobalSettings::ldsSafari273Enabled())
++        return false; // Safari 27.3: margin-trim applies to block containers only.
+     auto isMarginParallelWithMainAxis = [this](Style::MarginTrimSide marginTrimSide) {
+         if (FlexFormattingUtils::isHorizontalFlow(*this))
+             return marginTrimSide == Style::MarginTrimSide::BlockStart || marginTrimSide == Style::MarginTrimSide::BlockEnd;
+--- a/Source/WebCore/rendering/RenderGrid.cpp
++++ b/Source/WebCore/rendering/RenderGrid.cpp
+@@ -28,6 +28,7 @@
+ #include "RenderGrid.h"
+ 
+ #include "BaselineAlignmentInlines.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "GridArea.h"
+ #include "GridLayoutFunctions.h"
+ #include "GridMasonryLayout.h"
+@@ -1913,6 +1914,8 @@
+ bool RenderGrid::isChildEligibleForMarginTrim(Style::MarginTrimSide marginTrimSide, const RenderBox& gridItem) const
+ {
+     ASSERT(style().marginTrim().contains(marginTrimSide));
++    if (DeprecatedGlobalSettings::ldsSafari273Enabled())
++        return false; // Safari 27.3: margin-trim applies to block containers only.
+ 
+     auto isTrimmingBlockDirection = marginTrimSide == Style::MarginTrimSide::BlockStart || marginTrimSide == Style::MarginTrimSide::BlockEnd;
+     auto itemGridSpan = isTrimmingBlockDirection ? currentGrid().gridItemSpanIgnoringCollapsedTracks(gridItem, Style::GridTrackSizingDirection::Rows) : currentGrid().gridItemSpanIgnoringCollapsedTracks(gridItem, Style::GridTrackSizingDirection::Columns);
+@@ -2382,8 +2385,14 @@
+ 
+ ContentAlignmentData RenderGrid::computeContentPositionAndDistributionOffset(Style::GridTrackSizingDirection direction, const LayoutUnit& availableFreeSpace, unsigned numberOfGridTracks) const
+ {
+-    if (isSubgrid(direction))
++    if (isSubgrid(direction)) {
++        // Safari 27.3: a subgrid takes the distribution offset (not the position offset) of its parent grid.
++        if (DeprecatedGlobalSettings::ldsSafari273Enabled()) {
++            auto& parent = downcast<RenderGrid>(*this->parent());
++            return { 0_lu, parent.gridItemOffset(GridLayoutFunctions::flowAwareDirectionForParent(*this, parent, direction)) };
++        }
+         return { };
++    }
+ 
+     auto contentAlignmentData = contentAlignment(direction);
+     auto contentAlignmentDistribution = contentAlignmentData.distribution();
+--- a/Source/WebCore/rendering/RenderImage.cpp
++++ b/Source/WebCore/rendering/RenderImage.cpp
+@@ -31,6 +31,7 @@
+ #include "AXObjectCache.h"
+ #include "BitmapImage.h"
+ #include "CachedImage.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "DocumentView.h"
+ #include "FocusController.h"
+ #include "FontCache.h"
+@@ -475,6 +476,21 @@
+ 
+ // Per CSSWG resolution, we should respect 0px inline sizes.
+ // See: https://github.com/w3c/csswg-drafts/issues/11236#issuecomment-2718502765
++// Safari 27.3: an SVG image with a zero height and no width is empty instead of filling its container.
++bool RenderImage::shouldRespectZeroIntrinsicHeight() const
++{
++    if (!DeprecatedGlobalSettings::ldsSafari273Enabled())
++        return false;
++    RefPtr cachedImage = this->cachedImage();
++    if (!cachedImage)
++        return false;
++    if (RefPtr svgImage = dynamicDowncast<SVGImage>(cachedImage->image())) {
++        if (auto rootElement = svgImage->rootElement())
++            return rootElement->hasIntrinsicHeight() && !rootElement->hasIntrinsicWidth();
++    }
++    return false;
++}
++
+ bool RenderImage::shouldRespectZeroIntrinsicWidth() const
+ {
+     RefPtr cachedImage = this->cachedImage();
+--- a/Source/WebCore/rendering/RenderImage.h
++++ b/Source/WebCore/rendering/RenderImage.h
+@@ -77,6 +77,7 @@
+ 
+     virtual bool shouldDisplayBrokenImageIcon() const;
+     bool shouldRespectZeroIntrinsicWidth() const override;
++    bool shouldRespectZeroIntrinsicHeight() const override;
+ 
+     String accessibilityDescription() const { return imageResource().image()->accessibilityDescription(); }
+ 
+--- a/Source/WebCore/rendering/RenderInline.cpp
++++ b/Source/WebCore/rendering/RenderInline.cpp
+@@ -26,6 +26,7 @@
+ #include "RenderInline.h"
+ 
+ #include "Chrome.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "FloatQuad.h"
+ #include "FontCascadeInlines.h"
+ #include "FrameSelection.h"
+@@ -717,7 +718,8 @@
+ LayoutSize RenderInline::offsetForInFlowPositionedInline(const RenderBox* child) const
+ {
+     // FIXME: This function isn't right with mixed writing modes.
+-    if (!isInFlowPositioned()) {
++    // Safari 27.3: also for an inline which is a containing block for another reason, e.g. a filter.
++    if (DeprecatedGlobalSettings::ldsSafari273Enabled() ? !canContainAbsolutelyPositionedObjects() : !isInFlowPositioned()) {
+         ASSERT_NOT_REACHED();
+         return { };
+     }
+--- a/Source/WebCore/rendering/RenderLayer.cpp
++++ b/Source/WebCore/rendering/RenderLayer.cpp
+@@ -56,6 +56,7 @@
+ #include "Chrome.h"
+ #include "ContainerNodeInlines.h"
+ #include "DebugPageOverlays.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "Document.h"
+ #include "DocumentMarkerController.h"
+ #include "Editor.h"
+@@ -2230,7 +2231,7 @@
+             if (auto* positionedParentScrollableArea = positionedParent->scrollableArea())
+                 localPoint -= toLayoutSize(positionedParentScrollableArea->scrollPosition());
+         }
+-        if (positionedParent->renderer().isInFlowPositioned()) {
++        if (DeprecatedGlobalSettings::ldsSafari273Enabled() ? positionedParent->renderer().canContainAbsolutelyPositionedObjects() : positionedParent->renderer().isInFlowPositioned()) {
+             if (auto* inlinePositionedParent = dynamicDowncast<RenderInline>(positionedParent->renderer()))
+                 localPoint += inlinePositionedParent->offsetForInFlowPositionedInline(renderBox());
+         }
+--- a/Source/WebCore/rendering/RenderLayoutState.cpp
++++ b/Source/WebCore/rendering/RenderLayoutState.cpp
+@@ -26,6 +26,7 @@
+ #include "config.h"
+ #include "RenderLayoutState.h"
+ 
++#include "DeprecatedGlobalSettings.h"
+ #include "RenderBoxModelObjectInlines.h"
+ #include "RenderElementInlines.h"
+ #include "RenderFragmentedFlow.h"
+@@ -90,7 +91,7 @@
+ 
+     if (renderer.isOutOfFlowPositioned() && !fixed) {
+         if (CheckedPtr container = dynamicDowncast<RenderInline>(renderer.container())) {
+-            if (container && container->isInFlowPositioned())
++            if (container && (DeprecatedGlobalSettings::ldsSafari273Enabled() ? container->canContainAbsolutelyPositionedObjects() : container->isInFlowPositioned()))
+                 m_paintOffset += container->offsetForInFlowPositionedInline(&renderer);
+         }
+     }
+--- a/Source/WebCore/rendering/RenderReplaced.cpp
++++ b/Source/WebCore/rendering/RenderReplaced.cpp
+@@ -27,6 +27,7 @@
+ 
+ #include "BackgroundPainter.h"
+ #include "BorderShape.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "DocumentMarkerController.h"
+ #include "ElementRuleCollector.h"
+ #include "FloatRoundedRect.h"
+@@ -113,6 +114,11 @@
+ 
+ RenderReplaced::~RenderReplaced() = default;
+ 
++bool RenderReplaced::shouldRespectZeroIntrinsicHeight() const
++{
++    return false;
++}
++
+ bool RenderReplaced::shouldRespectZeroIntrinsicWidth() const
+ {
+     // Per CSSWG resolution, 0px intrinsic width should be respected for SVG
+@@ -780,7 +786,7 @@
+     if (style.logicalWidth().isAuto()) {
+         bool computedHeightIsAuto = style.logicalHeight().isAuto();
+         bool hasIntrinsicWidth = constrainedSize.width() > 0 || (!constrainedSize.width() && shouldRespectZeroIntrinsicWidth()) || shouldApplySizeOrInlineSizeContainment();
+-        bool hasIntrinsicHeight = constrainedSize.height() > 0 || shouldApplySizeContainment();
++        bool hasIntrinsicHeight = constrainedSize.height() > 0 || (!constrainedSize.height() && shouldRespectZeroIntrinsicHeight()) || shouldApplySizeContainment();
+ 
+         // For flex or grid items where the logical height has been overriden then we should use that size to compute the replaced width as long as the flex or
+         // grid item has an intrinsic size. It is possible (indeed, common) for an SVG graphic to have an intrinsic aspect ratio but not to have an intrinsic
+@@ -841,6 +847,10 @@
+                     // Still respect min-width, but ignore max-width if it's an intrinsic keyword.
+                     auto& logicalMinWidth = style.logicalMinWidth();
+                     auto minLogicalWidth = logicalMinWidth.isIntrinsic() ? 0_lu : computeReplacedLogicalWidthUsing(logicalMinWidth);
++                    // Safari 27.3: a max-width which is not such a keyword does apply.
++                    auto& logicalMaxWidth = style.logicalMaxWidth();
++                    if (!logicalMaxWidth.isIntrinsic() && !logicalMaxWidth.isNone() && DeprecatedGlobalSettings::ldsSafari273Enabled())
++                        constrainedLogicalWidth = std::min(constrainedLogicalWidth, computeReplacedLogicalWidthUsing(logicalMaxWidth));
+                     return std::max(minLogicalWidth, constrainedLogicalWidth);
+                 }
+ 
+@@ -875,7 +885,7 @@
+ 
+     bool widthIsAuto = style().logicalWidth().isAuto();
+     bool hasIntrinsicWidth = constrainedSize.width() > 0 || (!constrainedSize.width() && shouldRespectZeroIntrinsicWidth()) || shouldApplySizeOrInlineSizeContainment();
+-    bool hasIntrinsicHeight = constrainedSize.height() > 0 || shouldApplySizeContainment();
++    bool hasIntrinsicHeight = constrainedSize.height() > 0 || (!constrainedSize.height() && shouldRespectZeroIntrinsicHeight()) || shouldApplySizeContainment();
+ 
+     // See computeReplacedLogicalHeight() for a similar check for heights.
+     if (auto overridinglogicalWidth = (!intrinsicRatio.isEmpty() && (isFlexItem() || isGridItem()) && hasIntrinsicSize(embeddedSVGRoot(), hasIntrinsicWidth, hasIntrinsicHeight) ? overridingBorderBoxLogicalWidth() : std::nullopt))
+--- a/Source/WebCore/rendering/RenderReplaced.h
++++ b/Source/WebCore/rendering/RenderReplaced.h
+@@ -32,6 +32,7 @@
+     virtual ~RenderReplaced();
+ 
+     virtual bool shouldRespectZeroIntrinsicWidth() const;
++    virtual bool shouldRespectZeroIntrinsicHeight() const;
+ 
+     void computeReplacedOutOfFlowPositionedLogicalHeight(LogicalExtentComputedValues&) const;
+     void computeReplacedOutOfFlowPositionedLogicalWidth(LogicalExtentComputedValues&) const;
+--- a/Source/WebCore/rendering/RenderTable.cpp
++++ b/Source/WebCore/rendering/RenderTable.cpp
+@@ -32,6 +32,7 @@
+ #include "BorderPainter.h"
+ #include "BorderShape.h"
+ #include "CollapsedBorderValue.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "Document.h"
+ #include "FixedTableLayout.h"
+ #include "HitTestResult.h"
+@@ -404,23 +405,46 @@
+     );
+ }
+ 
++// Safari 27.3 measures a caption in the writing mode of the table everywhere.
++static LayoutUnit captionLogicalHeight(const RenderTableCaption& caption, WritingMode tableWritingMode)
++{
++    if (!DeprecatedGlobalSettings::ldsSafari273Enabled())
++        return caption.logicalHeight() + caption.marginBefore() + caption.marginAfter();
++    auto logicalHeight = caption.writingMode().isOrthogonal(tableWritingMode) ? caption.logicalWidth() : caption.logicalHeight();
++    return logicalHeight + caption.marginBefore(tableWritingMode) + caption.marginAfter(tableWritingMode);
++}
++
+ void RenderTable::layoutCaption(RenderTableCaption& caption)
+ {
+     LayoutRect captionRect(caption.borderBoxRectInContainer());
+ 
++    auto setCaptionLocation = [&] {
++        if (!DeprecatedGlobalSettings::ldsSafari273Enabled()) {
++            caption.setLogicalLocation(LayoutPoint(caption.marginStart(), caption.marginBefore() + logicalHeight()));
++            return;
++        }
++        auto logicalLocation = LayoutPoint { caption.marginStart(writingMode()), caption.marginBefore(writingMode()) + logicalHeight() };
++        caption.setLocation(writingMode().isHorizontal() ? logicalLocation : logicalLocation.transposedPoint());
++    };
++
+     if (caption.needsLayout()) {
+         // The margins may not be available but ensure the caption is at least located beneath any previous sibling caption
+         // so that it does not mistakenly think any floats in the previous caption intrude into it.
+-        caption.setLogicalLocation(LayoutPoint(caption.marginStart(), caption.marginBefore() + logicalHeight()));
++        setCaptionLocation();
+         // If RenderTableCaption ever gets a layout() function, use it here.
+         caption.layoutIfNeeded();
+     }
+     // Apply the margins to the location now that they are definitely available from layout
+-    caption.setLogicalLocation(LayoutPoint(caption.marginStart(), caption.marginBefore() + logicalHeight()));
++    setCaptionLocation();
+ 
+     if (!selfNeedsLayout() && caption.checkForRepaintDuringLayout())
+         caption.repaintDuringLayoutIfMoved(captionRect);
+ 
++    if (DeprecatedGlobalSettings::ldsSafari273Enabled()) {
++        setLogicalHeight(logicalHeight() + captionLogicalHeight(caption, writingMode()));
++        return;
++    }
++
+     // When caption has a different writing mode, we need to use the caption's size in the table's writing mode.
+     LayoutUnit captionLogicalHeightInTableWritingMode;
+     if (caption.writingMode().isOrthogonal(writingMode()))
+@@ -508,7 +532,7 @@
+ {
+     LayoutUnit height;
+     for (auto& caption : m_captions)
+-        height += caption->logicalHeight() + caption->marginBefore() + caption->marginAfter();
++        height += captionLogicalHeight(*caption, writingMode());
+     return height;
+ }
+ 
+@@ -561,7 +585,7 @@
+         for (auto& caption : m_captions) {
+             if (caption->style().captionSide() == CaptionSide::Bottom)
+                 continue;
+-            oldTableLogicalTop += caption->logicalHeight() + caption->marginBefore() + caption->marginAfter();
++            oldTableLogicalTop += captionLogicalHeight(*caption, writingMode());
+         }
+ 
+         bool collapsing = collapseBorders();
+@@ -930,16 +954,16 @@
+ void RenderTable::adjustBorderBoxRectForPainting(LayoutRect& rect)
+ {
+     for (auto& caption : m_captions) {
+-        LayoutUnit captionLogicalHeight = caption->logicalHeight() + caption->marginBefore() + caption->marginAfter();
++        auto captionLogicalHeightInTableWritingMode = captionLogicalHeight(*caption, writingMode());
+         bool captionIsBefore = (caption->style().captionSide() != CaptionSide::Bottom) ^ writingMode().isBlockFlipped();
+         if (writingMode().isHorizontal()) {
+-            rect.setHeight(rect.height() - captionLogicalHeight);
++            rect.setHeight(rect.height() - captionLogicalHeightInTableWritingMode);
+             if (captionIsBefore)
+-                rect.move(0_lu, captionLogicalHeight);
++                rect.move(0_lu, captionLogicalHeightInTableWritingMode);
+         } else {
+-            rect.setWidth(rect.width() - captionLogicalHeight);
++            rect.setWidth(rect.width() - captionLogicalHeightInTableWritingMode);
+             if (captionIsBefore)
+-                rect.move(captionLogicalHeight, 0_lu);
++                rect.move(captionLogicalHeightInTableWritingMode, 0_lu);
+         }
+     }
+     
+--- a/Source/WebCore/rendering/svg/RenderSVGTextPath.cpp
++++ b/Source/WebCore/rendering/svg/RenderSVGTextPath.cpp
+@@ -66,8 +66,17 @@
+     return dynamicDowncast<SVGGeometryElement>(WTF::move(target.element));
+ }
+ 
++bool RenderSVGTextPath::usesPathAttribute() const
++{
++    return protect(textPathElement())->hasPathAttributeSegments();
++}
++
+ Path RenderSVGTextPath::layoutPath() const
+ {
++    // The path attribute wins over href and is already in the user space of the <text>.
++    if (usesPathAttribute())
++        return protect(textPathElement())->pathForPathAttribute();
++
+     RefPtr element = targetElement();
+     if (!is<SVGGeometryElement>(element))
+         return { };
+--- a/Source/WebCore/rendering/svg/RenderSVGTextPath.h
++++ b/Source/WebCore/rendering/svg/RenderSVGTextPath.h
+@@ -39,6 +39,7 @@
+     SVGTextPathElement& NODELETE textPathElement() const;
+     RefPtr<SVGGeometryElement> targetElement() const;
+ 
++    bool usesPathAttribute() const;
+     Path layoutPath() const;
+     const SVGLengthValue& NODELETE startOffset() const LIFETIME_BOUND;
+ 
+--- a/Source/WebCore/rendering/svg/SVGTextLayoutEngine.cpp
++++ b/Source/WebCore/rendering/svg/SVGTextLayoutEngine.cpp
+@@ -173,7 +173,7 @@
+         m_textPathStartOffset = startOffset.valueAsPercentage() * m_textPathLength;
+     else {
+         m_textPathStartOffset = startOffset.valueInSpecifiedUnits();
+-        if (RefPtr targetElement = textPath.targetElement()) {
++        if (RefPtr targetElement = textPath.usesPathAttribute() ? nullptr : textPath.targetElement()) {
+             if (targetElement->hasAttribute(SVGNames::pathLengthAttr)) {
+                 float pathLength = targetElement->pathLength();
+                 if (pathLength > 0)
+--- a/Source/WebCore/rendering/svg/legacy/LegacyRenderSVGImage.cpp
++++ b/Source/WebCore/rendering/svg/legacy/LegacyRenderSVGImage.cpp
+@@ -25,6 +25,7 @@
+ 
+ #include "config.h"
+ #include "LegacyRenderSVGImage.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "LegacyRenderSVGModelObjectInlines.h"
+ 
+ #include "FloatQuad.h"
+@@ -82,11 +83,59 @@
+     return downcast<SVGImageElement>(LegacyRenderSVGModelObject::element());
+ }
+ 
++struct SVGImageIntrinsicSizing {
++    FloatSize size;
++    FloatSize ratio;
++};
++
++// Safari 27.3: 'auto' width and height follow the default sizing algorithm of CSS Images 3. An SVG source without
++// an aspect ratio of its own has none (the 300x150 default object size is not one), so 'ratio' may be empty.
++static SVGImageIntrinsicSizing resolveSVGImageIntrinsicSizing(CachedImage& cachedImage, float usedZoom)
++{
++    RefPtr image = cachedImage.image();
++    if (!image || !image->isSVGImage()) {
++        FloatSize size = cachedImage.imageSizeForRenderer(nullptr, usedZoom);
++        return { size, size };
++    }
++
++    float intrinsicWidth = 0;
++    float intrinsicHeight = 0;
++    FloatSize ratio;
++    cachedImage.computeIntrinsicDimensions(intrinsicWidth, intrinsicHeight, ratio);
++
++    if (intrinsicWidth > 0 && intrinsicHeight > 0)
++        return { { intrinsicWidth, intrinsicHeight }, { intrinsicWidth, intrinsicHeight } };
++
++    constexpr FloatSize defaultObjectSize { 300, 150 };
++    bool hasRatio = !ratio.isEmpty();
++    if (intrinsicWidth > 0)
++        return { { intrinsicWidth, hasRatio ? intrinsicWidth * ratio.height() / ratio.width() : defaultObjectSize.height() }, ratio };
++    if (intrinsicHeight > 0)
++        return { { hasRatio ? intrinsicHeight * ratio.width() / ratio.height() : defaultObjectSize.width(), intrinsicHeight }, ratio };
++    if (hasRatio) {
++        // Contain the ratio within the default object size.
++        float widthAtDefaultHeight = defaultObjectSize.height() * ratio.width() / ratio.height();
++        if (widthAtDefaultHeight <= defaultObjectSize.width())
++            return { { widthAtDefaultHeight, defaultObjectSize.height() }, ratio };
++        return { { defaultObjectSize.width(), defaultObjectSize.width() * ratio.height() / ratio.width() }, ratio };
++    }
++    return { defaultObjectSize, { } };
++}
++
+ FloatRect LegacyRenderSVGImage::calculateObjectBoundingBox() const
+ {
+-    LayoutSize intrinsicSize;
+-    if (RefPtr cachedImage = imageResource().cachedImage())
+-        intrinsicSize = cachedImage->imageSizeForRenderer(nullptr, style().usedZoom());
++    FloatSize intrinsicSize;
++    FloatSize intrinsicRatio;
++    if (RefPtr cachedImage = imageResource().cachedImage()) {
++        if (DeprecatedGlobalSettings::ldsSafari273Enabled()) {
++            auto sizing = resolveSVGImageIntrinsicSizing(*cachedImage, style().usedZoom());
++            intrinsicSize = sizing.size;
++            intrinsicRatio = sizing.ratio;
++        } else {
++            intrinsicSize = cachedImage->imageSizeForRenderer(nullptr, style().usedZoom());
++            intrinsicRatio = intrinsicSize;
++        }
++    }
+ 
+     Ref imageElement = this->imageElement();
+     SVGLengthContext lengthContext(imageElement.ptr());
+@@ -99,16 +148,16 @@
+     float concreteWidth;
+     if (!width.isAuto())
+         concreteWidth = lengthContext.valueForLength(width, usedZoom, SVGLengthMode::Width);
+-    else if (!height.isAuto() && !intrinsicSize.isEmpty())
+-        concreteWidth = lengthContext.valueForLength(height, usedZoom, SVGLengthMode::Height) * intrinsicSize.width() / intrinsicSize.height();
++    else if (!height.isAuto() && !intrinsicRatio.isEmpty())
++        concreteWidth = lengthContext.valueForLength(height, usedZoom, SVGLengthMode::Height) * intrinsicRatio.width() / intrinsicRatio.height();
+     else
+         concreteWidth = intrinsicSize.width();
+ 
+     float concreteHeight;
+     if (!height.isAuto())
+         concreteHeight = lengthContext.valueForLength(height, usedZoom, SVGLengthMode::Height);
+-    else if (!width.isAuto() && !intrinsicSize.isEmpty())
+-        concreteHeight = lengthContext.valueForLength(width, usedZoom, SVGLengthMode::Width) * intrinsicSize.height() / intrinsicSize.width();
++    else if (!width.isAuto() && !intrinsicRatio.isEmpty())
++        concreteHeight = lengthContext.valueForLength(width, usedZoom, SVGLengthMode::Width) * intrinsicRatio.height() / intrinsicRatio.width();
+     else
+         concreteHeight = intrinsicSize.height();
+ 
+--- a/Source/WebCore/style/AnchorPositionEvaluator.cpp
++++ b/Source/WebCore/style/AnchorPositionEvaluator.cpp
+@@ -29,6 +29,7 @@
+ #include "CSSValue.h"
+ #include "CSSValueKeywords.h"
+ #include "ContainerNodeInlines.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "Document.h"
+ #include "Element.h"
+ #include "Node.h"
+@@ -42,6 +43,7 @@
+ #include "RenderInline.h"
+ #include "RenderLayer.h"
+ #include "RenderLayerCompositor.h"
++#include "RenderLineBreak.h"
+ #include "RenderObjectInlines.h"
+ #include "RenderView.h"
+ #include "StyleBuilderState.h"
+@@ -475,8 +477,12 @@
+ static LayoutRect boxBoundingBoxInContainer(const RenderBoxModelObject& box, const RenderLayerModelObject& container)
+ {
+     bool wasFixed = false;
++    // Safari 27.3: the offset of an inline anchor goes through the transforms of its ancestors. Before, it was added after them.
++    CheckedPtr anchorInline = dynamicDowncast<RenderInline>(&box);
++    bool mapsInlineOffset = anchorInline && DeprecatedGlobalSettings::ldsSafari273Enabled();
++    auto localRect = mapsInlineOffset ? LayoutRect { anchorInline->linesBoundingBox() } : box.borderBoundingBox();
+     // FIXME: figure out if OverscrollClamp is still needed.
+-    auto boxQuadInContainer = box.localToContainerQuad(FloatQuad { box.borderBoundingBox() }, &container, { MapCoordinatesMode::UseTransforms, MapCoordinatesMode::ClampOverscroll }, &wasFixed);
++    auto boxQuadInContainer = box.localToContainerQuad(FloatQuad { FloatRect { localRect } }, &container, { MapCoordinatesMode::UseTransforms, MapCoordinatesMode::ClampOverscroll }, &wasFixed);
+     LayoutRect boundingBox { boxQuadInContainer.boundingBox() };
+ 
+     if (wasFixed) {
+@@ -484,10 +490,10 @@
+         boundingBox.moveBy(-box.frame().view()->scrollPositionRespectingCustomFixedPosition());
+     }
+ 
+-    if (CheckedPtr descendantInline = dynamicDowncast<RenderInline>(&box)) {
++    if (anchorInline && !mapsInlineOffset) {
+         // RenderInline objects do not automatically account for their offset above,
+         // so we incorporate this offset here.
+-        boundingBox.moveBy(descendantInline->linesBoundingBox().location());
++        boundingBox.moveBy(anchorInline->linesBoundingBox().location());
+     }
+     if (box.containingBlock() == container.containingBlock()) {
+         // Account for 'position: relative' inline containing blocks by shifting back down into them.
+@@ -1688,6 +1694,9 @@
+     auto localAnchorRect = [&] {
+         if (anchorBox)
+             return anchorBox->visualOverflowRect();
++        // A <br> is an acceptable anchor too.
++        if (CheckedPtr lineBreak = dynamicDowncast<RenderLineBreak>(*defaultAnchor))
++            return LayoutRect { lineBreak->linesBoundingBox() };
+         return downcast<RenderInline>(*defaultAnchor).linesVisualOverflowBoundingBox();
+     }();
+     auto* anchoredContainingBlock = anchoredBox.container();
+--- a/Source/WebCore/style/ElementRuleCollector.cpp
++++ b/Source/WebCore/style/ElementRuleCollector.cpp
+@@ -37,6 +37,7 @@
+ #include "CSSValueKeywords.h"
+ #include "ContainerQueryEvaluator.h"
+ #include "DeclarationOrigin.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "DocumentFullscreen.h"
+ #include "ElementInlines.h"
+ #include "ElementRareData.h"
+@@ -752,8 +753,12 @@
+                 }
+                 for (const auto& selector : selectorList) {
+                     auto appendIfMatch = [&] (std::optional<ScopingRootWithDistance> previousScopingRoot = { }) {
+-                        if (previousScopingRoot)
++                        if (previousScopingRoot) {
++                            // Safari 27.3: the root of a nested @scope can not be outside of the enclosing scope.
++                            if (distance > previousScopingRoot->distance && DeprecatedGlobalSettings::ldsSafari273Enabled())
++                                return;
+                             subContext.scope = previousScopingRoot->scopingRoot;
++                        }
+                         // Reset visited flag for each scoping root evaluation
+                         subContext.scopingRootMatchesVisited = false;
+                         subContext.isEvaluatingScopingRoot = true;
+--- a/Source/WebCore/style/StyleFontSizeFunctions.cpp
++++ b/Source/WebCore/style/StyleFontSizeFunctions.cpp
+@@ -30,6 +30,7 @@
+ #include "StyleFontSizeFunctions.h"
+ 
+ #include "CSSValueKeywords.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "DocumentSettingsValues.h"
+ #include "DocumentView.h"
+ #include "FontMetrics.h"
+@@ -75,8 +76,11 @@
+     // after zooming. The font size must either be relative to the user default or the original size
+     // must have been acceptable. In other words, we only apply the smart minimum whenever we're positive
+     // doing so won't disrupt the layout.
+-    if (minimumSizeRule == MinimumFontSizeRule::AbsoluteAndRelative && (specifiedSize >= minLogicalSize || !isAbsoluteSize))
+-        zoomedSize = std::max(zoomedSize, static_cast<float>(minLogicalSize));
++    if (minimumSizeRule == MinimumFontSizeRule::AbsoluteAndRelative && (specifiedSize >= minLogicalSize || !isAbsoluteSize)) {
++        // Safari 27.3 scales the smart minimum down together with the zoom.
++        float smartMinimum = zoomFactor < 1 && DeprecatedGlobalSettings::ldsSafari273Enabled() ? static_cast<float>(minLogicalSize) * zoomFactor : static_cast<float>(minLogicalSize);
++        zoomedSize = std::max(zoomedSize, smartMinimum);
++    }
+ 
+     // Also clamp to a reasonable maximum to prevent insane font sizes from causing crashes on various
+     // platforms. (I'm looking at you, Windows.)
+--- a/Source/WebCore/style/StyleResolveForFont.cpp
++++ b/Source/WebCore/style/StyleResolveForFont.cpp
+@@ -41,6 +41,7 @@
+ #include "CSSPropertyParserConsumer+Font.h"
+ #include "CSSValueList.h"
+ #include "CSSValuePair.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "Document.h"
+ #include "FontCascade.h"
+ #include "FontCascadeDescription.h"
+@@ -209,6 +210,12 @@
+     CSSValueID keyword;
+ };
+ 
++// 'larger' and 'smaller' use the ratio of 'font-size' in Safari 27.3, before they hardly changed the size.
++static float relativeKeywordScale()
++{
++    return DeprecatedGlobalSettings::ldsSafari273Enabled() ? 1.2f : 1.02f;
++}
++
+ static ResolvedFontSize fontSizeFromUnresolvedFontSize(const CSSPropertyParserHelpers::UnresolvedFontSize& unresolvedSize, float parentSize, const FontCascadeDescription& fontDescription, Ref<ScriptExecutionContext> context)
+ {
+     return WTF::switchOn(unresolvedSize,
+@@ -229,13 +236,13 @@
+ 
+             case CSSValueLarger:
+                 return {
+-                    .size = parentSize * 1.02f,
++                    .size = parentSize * relativeKeywordScale(),
+                     .keyword = CSSValueInvalid
+                 };
+ 
+             case CSSValueSmaller:
+                 return {
+-                    .size = parentSize / 1.02f,
++                    .size = parentSize / relativeKeywordScale(),
+                     .keyword = CSSValueInvalid
+                 };
+ 
+--- a/Source/WebCore/style/values/primitives/StyleLengthResolution.cpp
++++ b/Source/WebCore/style/values/primitives/StyleLengthResolution.cpp
+@@ -31,6 +31,7 @@
+ #include "CSSToLengthConversionData.h"
+ #include "ContainerNodeInlines.h"
+ #include "ContainerQueryEvaluator.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "Document.h"
+ #include "Element.h"
+ #include "FontCascadeInlines.h"
+@@ -97,6 +98,30 @@
+     return metric;
+ }
+ 
++// Safari 27.3: em and rem count from the computed font size, which the minimum font size does not touch.
++static double fontSizeForFontUnits(const FontCascadeDescription& fontDescription, CSS::RangeZoomOptions rangeZoomOption)
++{
++    if (!DeprecatedGlobalSettings::ldsSafari273Enabled())
++        return fontDescription.computedSizeForRangeZoomOption(rangeZoomOption);
++    if (fontDescription.evaluationTimeZoomEnabled() && rangeZoomOption == CSS::RangeZoomOptions::Unzoomed)
++        return fontDescription.specifiedSize();
++    return static_cast<double>(fontDescription.specifiedSize()) * fontDescription.usedZoomFactor();
++}
++
++static double unzoomedLineSpacing(const FontCascade& fontCascade)
++{
++    double lineSpacing = fontCascade.metricsOfPrimaryFont().lineSpacing();
++    auto usedZoomFactor = fontCascade.fontDescription().usedZoomFactor();
++    return usedZoomFactor > 0 ? lineSpacing / usedZoomFactor : lineSpacing;
++}
++
++// Safari 27.3: lh and rlh are the line height before zoom, counted from the computed font size.
++static double unzoomedLineHeightForLineHeightUnits(const ComputedStyle& style)
++{
++    LineHeightEvaluationContext context { style.fontDescription().specifiedSize(), static_cast<float>(unzoomedLineSpacing(style.fontCascade())) };
++    return evaluate<float>(style.lineHeight(), context, ZoomFactor { 1.0f });
++}
++
+ double computeUnzoomedNonCalcLengthDouble(double value, CSS::LengthUnit lengthUnit, CSSPropertyID propertyToCompute, const FontCascade* fontCascadeForUnit, CSS::RangeZoomOptions rangeZoomOption, const RenderView* renderView)
+ {
+     using enum CSS::LengthUnit;
+@@ -128,7 +153,7 @@
+     case Rem: {
+         ASSERT(fontCascadeForUnit);
+         auto& fontDescription = fontCascadeForUnit->fontDescription();
+-        return ((propertyToCompute == CSSPropertyFontSize) ? fontDescription.specifiedSize() :  fontDescription.computedSizeForRangeZoomOption(effectiveRangeZoomOption)) * value;
++        return ((propertyToCompute == CSSPropertyFontSize) ? fontDescription.specifiedSize() : fontSizeForFontUnits(fontDescription, effectiveRangeZoomOption)) * value;
+     }
+     case Ex:
+     case Rex: {
+@@ -137,7 +162,7 @@
+         auto& fontMetrics = fontCascadeForUnit->metricsOfPrimaryFont();
+         if (fontMetrics.xHeight())
+             return unzoomFontMetricIfNeeded(fontMetrics.xHeight().value(), fontDescription, effectiveRangeZoomOption) * value;
+-        return ((propertyToCompute == CSSPropertyFontSize) ? fontDescription.specifiedSize() : fontDescription.computedSizeForRangeZoomOption(effectiveRangeZoomOption)) / 2.0 * value;
++        return ((propertyToCompute == CSSPropertyFontSize) ? fontDescription.specifiedSize() : fontSizeForFontUnits(fontDescription, effectiveRangeZoomOption)) / 2.0 * value;
+     }
+     case Cap:
+     case Rcap: {
+@@ -328,7 +353,15 @@
+         break;
+ 
+     case Lh:
+-        if (conversionData.computingLineHeight() || conversionData.computingFontSize()) {
++        if (DeprecatedGlobalSettings::ldsSafari273Enabled()) {
++            bool usesParent = conversionData.computingLineHeight() || conversionData.computingFontSize();
++            if (auto* style = usesParent ? conversionData.parentStyle() : conversionData.style())
++                value *= unzoomedLineHeightForLineHeightUnits(*style);
++            else
++                value *= unzoomedLineSpacing(conversionData.fontCascadeForFontUnits());
++            if (!usesParent && conversionData.rangeZoomOption() != CSS::RangeZoomOptions::Unzoomed)
++                value *= conversionData.zoom();
++        } else if (conversionData.computingLineHeight() || conversionData.computingFontSize()) {
+             // Try to get the parent's computed line-height, or fall back to the initial line-height of this element's font spacing.
+             value *= conversionData.parentStyle() ? conversionData.parentStyle()->computedLineHeight() : conversionData.fontCascadeForFontUnits().metricsOfPrimaryFont().intLineSpacing();
+         } else {
+@@ -351,7 +384,14 @@
+         break;
+ 
+     case Rlh:
+-        if (auto* rootStyle = conversionData.rootStyle()) {
++        if (DeprecatedGlobalSettings::ldsSafari273Enabled()) {
++            if (auto* rootStyle = conversionData.rootStyle())
++                value *= unzoomedLineHeightForLineHeightUnits(*rootStyle);
++            else
++                value *= unzoomedLineSpacing(conversionData.fontCascadeForFontUnits());
++            if (!conversionData.computingLineHeight() && !conversionData.computingFontSize() && conversionData.rangeZoomOption() != CSS::RangeZoomOptions::Unzoomed)
++                value *= conversionData.zoom();
++        } else if (auto* rootStyle = conversionData.rootStyle()) {
+             if (conversionData.computingLineHeight() || conversionData.computingFontSize())
+                 value *= Style::evaluate<float>(rootStyle->specifiedLineHeight(), Style::LineHeightEvaluationContext { rootStyle->computedFontSize(), rootStyle->metricsOfPrimaryFont().lineSpacing() }, rootStyle->usedZoomForLength());
+             else {
+@@ -496,6 +536,11 @@
+     if (styleA.metricsOfPrimaryFont().zeroWidth() != styleB.metricsOfPrimaryFont().zeroWidth())
+         return false;
+ 
++    // Safari 27.3: styles which differ in the line height only no longer share the lengths in lh.
++    if (DeprecatedGlobalSettings::ldsSafari273Enabled()
++        && (styleA.metricsOfPrimaryFont().lineSpacing() != styleB.metricsOfPrimaryFont().lineSpacing() || styleA.lineHeight() != styleB.lineHeight()))
++        return false;
++
+     if (styleA.zoom() != styleB.zoom())
+         return false;
+ 
+@@ -509,7 +554,7 @@
+ 
+ double emToPxDouble(double value, const Style::ComputedStyle& style)
+ {
+-    return computeNonCalcLengthDouble(value, CSS::LengthUnit::Em, CSSToLengthConversionData(style, nullptr, nullptr, nullptr));
++    return value * style.fontDescription().computedSize();
+ }
+ 
+ } // namespace Style
+--- a/Source/WebCore/svg/SVGAnimateMotionElement.cpp
++++ b/Source/WebCore/svg/SVGAnimateMotionElement.cpp
+@@ -26,6 +26,7 @@
+ #include "AffineTransform.h"
+ #include "CommonAtomStrings.h"
+ #include "ContainerNodeInlines.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "ElementChildIteratorInlines.h"
+ #include "LegacyRenderSVGResource.h"
+ #include "PathTraversalState.h"
+@@ -192,7 +193,8 @@
+ 
+     float positionOnPath = m_animationPath.length() * percentage;
+     auto traversalState(m_animationPath.traversalStateAtLength(positionOnPath));
+-    if (!traversalState.success())
++    // Safari 27.3: a path without length still moves the target to its point.
++    if (!traversalState.success() && !DeprecatedGlobalSettings::ldsSafari273Enabled())
+         return;
+ 
+     FloatPoint position = traversalState.current();
+@@ -251,7 +253,8 @@
+         angle += 180;
+         break;
+     case RotateMode::Angle:
+-        angle = 0;
++        // Safari 27.3 applies a numeric rotate, which was ignored before.
++        angle = DeprecatedGlobalSettings::ldsSafari273Enabled() ? parseNumber(attributeWithoutSynchronization(SVGNames::rotateAttr)).value_or(0) : 0;
+         break;
+     }
+ 
+--- a/Source/WebCore/svg/SVGClipPathElement.cpp
++++ b/Source/WebCore/svg/SVGClipPathElement.cpp
+@@ -65,11 +65,8 @@
+ 
+ void SVGClipPathElement::attributeChanged(const QualifiedName& name, const AtomString& oldValue, const AtomString& newValue, AttributeModificationReason attributeModificationReason)
+ {
+-    if (name == SVGNames::clipPathUnitsAttr) {
+-        auto propertyValue = SVGPropertyTraits<SVGUnitTypes::SVGUnitType>::fromString(*this, newValue);
+-        if (propertyValue > 0)
+-            m_clipPathUnits->setBaseValInternal<SVGUnitTypes::SVGUnitType>(propertyValue);
+-    }
++    if (name == SVGNames::clipPathUnitsAttr)
++        protect(m_clipPathUnits)->parseBaseVal<SVGUnitTypes::SVGUnitType>(*this, newValue);
+ 
+     SVGGraphicsElement::attributeChanged(name, oldValue, newValue, attributeModificationReason);
+ }
+--- a/Source/WebCore/svg/SVGComponentTransferFunctionElement.cpp
++++ b/Source/WebCore/svg/SVGComponentTransferFunctionElement.cpp
+@@ -26,6 +26,7 @@
+ #include "SVGComponentTransferFunctionElementInlines.h"
+ #include "SVGFEComponentTransferElement.h"
+ #include "SVGNames.h"
++#include "SVGParserUtilities.h"
+ #include "SVGPropertyOwnerRegistry.h"
+ #include <wtf/NeverDestroyed.h>
+ #include <wtf/TZoneMallocInlines.h>
+@@ -53,29 +54,26 @@
+ void SVGComponentTransferFunctionElement::attributeChanged(const QualifiedName& name, const AtomString& oldValue, const AtomString& newValue, AttributeModificationReason attributeModificationReason)
+ {
+     switch (name.nodeName()) {
+-    case AttributeNames::typeAttr: {
+-        ComponentTransferType propertyValue = SVGPropertyTraits<ComponentTransferType>::fromString(*this, newValue);
+-        if (std::to_underlying(propertyValue))
+-            m_type->setBaseValInternal<ComponentTransferType>(propertyValue);
++    case AttributeNames::typeAttr:
++        protect(m_type)->parseBaseVal<ComponentTransferType>(*this, newValue);
+         break;
+-    }
+     case AttributeNames::tableValuesAttr:
+         protect(m_tableValues)->baseVal()->parse(newValue);
+         break;
+     case AttributeNames::slopeAttr:
+-        m_slope->setBaseValInternal(newValue.toFloat());
++        m_slope->setBaseValInternal(parseNumberAttribute(newValue));
+         break;
+     case AttributeNames::interceptAttr:
+-        m_intercept->setBaseValInternal(newValue.toFloat());
++        m_intercept->setBaseValInternal(parseNumberAttribute(newValue));
+         break;
+     case AttributeNames::amplitudeAttr:
+-        m_amplitude->setBaseValInternal(newValue.toFloat());
++        m_amplitude->setBaseValInternal(parseNumberAttribute(newValue));
+         break;
+     case AttributeNames::exponentAttr:
+-        m_exponent->setBaseValInternal(newValue.toFloat());
++        m_exponent->setBaseValInternal(parseNumberAttribute(newValue));
+         break;
+     case AttributeNames::offsetAttr:
+-        m_offset->setBaseValInternal(newValue.toFloat());
++        m_offset->setBaseValInternal(parseNumberAttribute(newValue));
+         break;
+     default:
+         break;
+--- a/Source/WebCore/svg/SVGElement.cpp
++++ b/Source/WebCore/svg/SVGElement.cpp
+@@ -29,6 +29,7 @@
+ 
+ #include "CSSPropertyParser.h"
+ #include "ContainerNodeInlines.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "Document.h"
+ #include "DocumentClasses.h"
+ #include "DocumentPage.h"
+@@ -536,10 +537,10 @@
+         m_className->setBaseValInternal(newValue);
+         break;
+     case AttributeNames::tabindexAttr:
+-        if (newValue.isEmpty())
+-            setTabIndexExplicitly(std::nullopt);
+-        else if (auto optionalTabIndex = parseHTMLInteger(newValue))
++        if (auto optionalTabIndex = parseHTMLInteger(newValue))
+             setTabIndexExplicitly(optionalTabIndex.value());
++        else if (newValue.isEmpty() || DeprecatedGlobalSettings::ldsSafari273Enabled()) // Safari 27.3: any invalid value removes the tab index.
++            setTabIndexExplicitly(std::nullopt);
+         break;
+     default:
+         if (auto& eventName = HTMLElement::eventNameForEventHandlerAttribute(name); !eventName.isNull())
+@@ -1025,6 +1026,9 @@
+     case AttributeNames::transform_originAttr:
+         return CSSPropertyTransformOrigin;
+     default:
++        // Safari 27.3: text-overflow is a presentation attribute.
++        if (DeprecatedGlobalSettings::ldsSafari273Enabled() && attrName.localName() == "text-overflow"_s)
++            return CSSPropertyTextOverflow;
+         break;
+     }
+ 
+--- a/Source/WebCore/svg/SVGFEBlendElement.cpp
++++ b/Source/WebCore/svg/SVGFEBlendElement.cpp
+@@ -23,6 +23,7 @@
+ #include "config.h"
+ #include "SVGFEBlendElement.h"
+ 
++#include "DeprecatedGlobalSettings.h"
+ #include "FEBlend.h"
+ #include "NodeName.h"
+ #include "SVGNames.h"
+@@ -57,7 +58,9 @@
+     switch (name.nodeName()) {
+     case AttributeNames::modeAttr: {
+         BlendMode mode = BlendMode::Normal;
+-        if (parseBlendMode(newValue, mode))
++        if (DeprecatedGlobalSettings::ldsSafari273Enabled())
++            protect(m_mode)->parseBaseVal<BlendMode>(*this, newValue);
++        else if (parseBlendMode(newValue, mode))
+         Ref { m_mode }->setBaseValInternal<BlendMode>(mode);
+         break;
+     }
+--- a/Source/WebCore/svg/SVGFEColorMatrixElement.cpp
++++ b/Source/WebCore/svg/SVGFEColorMatrixElement.cpp
+@@ -54,12 +54,9 @@
+ void SVGFEColorMatrixElement::attributeChanged(const QualifiedName& name, const AtomString& oldValue, const AtomString& newValue, AttributeModificationReason attributeModificationReason)
+ {
+     switch (name.nodeName()) {
+-    case AttributeNames::typeAttr: {
+-        auto propertyValue = SVGPropertyTraits<ColorMatrixType>::fromString(*this, newValue);
+-        if (std::to_underlying(propertyValue))
+-            Ref { m_type }->setBaseValInternal<ColorMatrixType>(propertyValue);
++    case AttributeNames::typeAttr:
++        protect(m_type)->parseBaseVal<ColorMatrixType>(*this, newValue);
+         break;
+-    }
+     case AttributeNames::inAttr:
+         Ref { m_in1 }->setBaseValInternal(newValue);
+         break;
+--- a/Source/WebCore/svg/SVGFECompositeElement.cpp
++++ b/Source/WebCore/svg/SVGFECompositeElement.cpp
+@@ -25,6 +25,7 @@
+ #include "FEComposite.h"
+ #include "NodeName.h"
+ #include "SVGNames.h"
++#include "SVGParserUtilities.h"
+ #include "SVGPropertyOwnerRegistry.h"
+ #include <wtf/TZoneMallocInlines.h>
+ 
+@@ -58,12 +59,9 @@
+ void SVGFECompositeElement::attributeChanged(const QualifiedName& name, const AtomString& oldValue, const AtomString& newValue, AttributeModificationReason attributeModificationReason)
+ {
+     switch (name.nodeName()) {
+-    case AttributeNames::operatorAttr: {
+-        CompositeOperationType propertyValue = SVGPropertyTraits<CompositeOperationType>::fromString(*this, newValue);
+-        if (std::to_underlying(propertyValue))
+-            Ref { m_svgOperator }->setBaseValInternal<CompositeOperationType>(propertyValue);
++    case AttributeNames::operatorAttr:
++        protect(m_svgOperator)->parseBaseVal<CompositeOperationType>(*this, newValue);
+         break;
+-    }
+     case AttributeNames::inAttr:
+         Ref { m_in1 }->setBaseValInternal(newValue);
+         break;
+@@ -71,16 +69,16 @@
+         Ref { m_in2 }->setBaseValInternal(newValue);
+         break;
+     case AttributeNames::k1Attr:
+-        m_k1->setBaseValInternal(newValue.toFloat());
++        m_k1->setBaseValInternal(parseNumberAttribute(newValue));
+         break;
+     case AttributeNames::k2Attr:
+-        m_k2->setBaseValInternal(newValue.toFloat());
++        m_k2->setBaseValInternal(parseNumberAttribute(newValue));
+         break;
+     case AttributeNames::k3Attr:
+-        m_k3->setBaseValInternal(newValue.toFloat());
++        m_k3->setBaseValInternal(parseNumberAttribute(newValue));
+         break;
+     case AttributeNames::k4Attr:
+-        m_k4->setBaseValInternal(newValue.toFloat());
++        m_k4->setBaseValInternal(parseNumberAttribute(newValue));
+         break;
+     default:
+         break;
+--- a/Source/WebCore/svg/SVGFEConvolveMatrixElement.cpp
++++ b/Source/WebCore/svg/SVGFEConvolveMatrixElement.cpp
+@@ -90,14 +90,10 @@
+         }
+         break;
+     }
+-    case AttributeNames::edgeModeAttr: {
+-        EdgeModeType propertyValue = SVGPropertyTraits<EdgeModeType>::fromString(*this, newValue);
+-        if (propertyValue != EdgeModeType::Unknown)
+-            Ref { m_edgeMode }->setBaseValInternal<EdgeModeType>(propertyValue);
+-        else
++    case AttributeNames::edgeModeAttr:
++        if (!protect(m_edgeMode)->parseBaseVal<EdgeModeType>(*this, newValue))
+             protect(protect(document())->svgExtensions())->reportWarning(makeString("feConvolveMatrix: problem parsing edgeMode=\""_s, newValue, "\". Filtered element will not be displayed."_s));
+         break;
+-    }
+     case AttributeNames::kernelMatrixAttr:
+         protect(m_kernelMatrix)->baseVal()->parse(newValue);
+         break;
+@@ -114,7 +110,7 @@
+         break;
+     }
+     case AttributeNames::biasAttr:
+-        m_bias->setBaseValInternal(newValue.toFloat());
++        m_bias->setBaseValInternal(parseNumberAttribute(newValue));
+         break;
+     case AttributeNames::targetXAttr:
+         m_targetX->setBaseValInternal(parseInteger<unsigned>(newValue).value_or(0));
+--- a/Source/WebCore/svg/SVGFEDiffuseLightingElement.cpp
++++ b/Source/WebCore/svg/SVGFEDiffuseLightingElement.cpp
+@@ -22,6 +22,7 @@
+ #include "SVGFEDiffuseLightingElement.h"
+ 
+ #include "ContainerNodeInlines.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "FEDiffuseLighting.h"
+ #include "NodeName.h"
+ #include "RenderElement.h"
+@@ -63,15 +64,19 @@
+         Ref { m_in1 }->setBaseValInternal(newValue);
+         break;
+     case AttributeNames::surfaceScaleAttr:
+-        m_surfaceScale->setBaseValInternal(newValue.toFloat());
++        m_surfaceScale->setBaseValInternal(parseNumberAttribute(newValue));
+         break;
+     case AttributeNames::diffuseConstantAttr:
+-        m_diffuseConstant->setBaseValInternal(newValue.toFloat());
++        m_diffuseConstant->setBaseValInternal(parseNumberAttribute(newValue));
+         break;
+     case AttributeNames::kernelUnitLengthAttr:
+         if (auto result = parseNumberOptionalNumber(newValue)) {
+             m_kernelUnitLengthX->setBaseValInternal(result->first);
+             m_kernelUnitLengthY->setBaseValInternal(result->second);
++        } else if (DeprecatedGlobalSettings::ldsSafari273Enabled()) {
++            // Safari 27.3: an invalid pair restores the initial values.
++            m_kernelUnitLengthX->setBaseValInternal(std::nullopt);
++            m_kernelUnitLengthY->setBaseValInternal(std::nullopt);
+         }
+         break;
+     default:
+--- a/Source/WebCore/svg/SVGFEDisplacementMapElement.cpp
++++ b/Source/WebCore/svg/SVGFEDisplacementMapElement.cpp
+@@ -25,6 +25,7 @@
+ #include "NodeName.h"
+ #include "SVGFilterRenderer.h"
+ #include "SVGNames.h"
++#include "SVGParserUtilities.h"
+ #include "SVGPropertyOwnerRegistry.h"
+ #include <wtf/TZoneMallocInlines.h>
+ 
+@@ -56,18 +57,12 @@
+ void SVGFEDisplacementMapElement::attributeChanged(const QualifiedName& name, const AtomString& oldValue, const AtomString& newValue, AttributeModificationReason attributeModificationReason)
+ {
+     switch (name.nodeName()) {
+-    case AttributeNames::xChannelSelectorAttr: {
+-        auto propertyValue = SVGPropertyTraits<ChannelSelectorType>::fromString(*this, newValue);
+-        if (std::to_underlying(propertyValue))
+-            Ref { m_xChannelSelector }->setBaseValInternal<ChannelSelectorType>(propertyValue);
++    case AttributeNames::xChannelSelectorAttr:
++        protect(m_xChannelSelector)->parseBaseVal<ChannelSelectorType>(*this, newValue);
+         break;
+-    }
+-    case AttributeNames::yChannelSelectorAttr: {
+-        auto propertyValue = SVGPropertyTraits<ChannelSelectorType>::fromString(*this, newValue);
+-        if (std::to_underlying(propertyValue))
+-            Ref { m_yChannelSelector }->setBaseValInternal<ChannelSelectorType>(propertyValue);
++    case AttributeNames::yChannelSelectorAttr:
++        protect(m_yChannelSelector)->parseBaseVal<ChannelSelectorType>(*this, newValue);
+         break;
+-    }
+     case AttributeNames::inAttr:
+         Ref { m_in1 }->setBaseValInternal(newValue);
+         break;
+@@ -75,7 +70,7 @@
+         Ref { m_in2 }->setBaseValInternal(newValue);
+         break;
+     case AttributeNames::scaleAttr:
+-        m_scale->setBaseValInternal(newValue.toFloat());
++        m_scale->setBaseValInternal(parseNumberAttribute(newValue));
+         break;
+     default:
+         break;
+--- a/Source/WebCore/svg/SVGFEDropShadowElement.cpp
++++ b/Source/WebCore/svg/SVGFEDropShadowElement.cpp
+@@ -22,6 +22,7 @@
+ #include "SVGFEDropShadowElement.h"
+ 
+ #include "ContainerNodeInlines.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "NodeName.h"
+ #include "RenderElement.h"
+ #include "SVGFilterRenderer.h"
+@@ -70,16 +71,20 @@
+         if (auto result = parseNumberOptionalNumber(newValue)) {
+             m_stdDeviationX->setBaseValInternal(result->first);
+             m_stdDeviationY->setBaseValInternal(result->second);
++        } else if (DeprecatedGlobalSettings::ldsSafari273Enabled()) {
++            // Safari 27.3: an invalid pair restores the initial values.
++            m_stdDeviationX->setBaseValInternal(std::nullopt);
++            m_stdDeviationY->setBaseValInternal(std::nullopt);
+         }
+         break;
+     case AttributeNames::inAttr:
+         Ref { m_in1 }->setBaseValInternal(newValue);
+         break;
+     case AttributeNames::dxAttr:
+-        m_dx->setBaseValInternal(newValue.toFloat());
++        m_dx->setBaseValInternal(parseNumberAttribute(newValue));
+         break;
+     case AttributeNames::dyAttr:
+-        m_dy->setBaseValInternal(newValue.toFloat());
++        m_dy->setBaseValInternal(parseNumberAttribute(newValue));
+         break;
+     default:
+         break;
+--- a/Source/WebCore/svg/SVGFEGaussianBlurElement.cpp
++++ b/Source/WebCore/svg/SVGFEGaussianBlurElement.cpp
+@@ -22,6 +22,7 @@
+ #include "config.h"
+ #include "SVGFEGaussianBlurElement.h"
+ 
++#include "DeprecatedGlobalSettings.h"
+ #include "FEGaussianBlur.h"
+ #include "NodeDocument.h"
+ #include "NodeName.h"
+@@ -70,19 +71,19 @@
+         if (auto result = parseNumberOptionalNumber(newValue)) {
+             m_stdDeviationX->setBaseValInternal(result->first);
+             m_stdDeviationY->setBaseValInternal(result->second);
++        } else if (DeprecatedGlobalSettings::ldsSafari273Enabled()) {
++            // Safari 27.3: an invalid pair restores the initial values.
++            m_stdDeviationX->setBaseValInternal(std::nullopt);
++            m_stdDeviationY->setBaseValInternal(std::nullopt);
+         }
+         break;
+     case AttributeNames::inAttr:
+         Ref { m_in1 }->setBaseValInternal(newValue);
+         break;
+-    case AttributeNames::edgeModeAttr: {
+-        auto propertyValue = SVGPropertyTraits<EdgeModeType>::fromString(*this, newValue);
+-        if (propertyValue != EdgeModeType::Unknown)
+-            Ref { m_edgeMode }->setBaseValInternal<EdgeModeType>(propertyValue);
+-        else
++    case AttributeNames::edgeModeAttr:
++        if (!protect(m_edgeMode)->parseBaseVal<EdgeModeType>(*this, newValue))
+             protect(protect(document())->svgExtensions())->reportWarning(makeString("feGaussianBlur: problem parsing edgeMode=\""_s, newValue, "\". Filtered element will not be displayed."_s));
+         break;
+-    }
+     default:
+         break;
+     }
+--- a/Source/WebCore/svg/SVGFELightElement.cpp
++++ b/Source/WebCore/svg/SVGFELightElement.cpp
+@@ -37,6 +37,7 @@
+ #include "SVGFilterElement.h"
+ #include "SVGFilterPrimitiveStandardAttributes.h"
+ #include "SVGNames.h"
++#include "SVGParserUtilities.h"
+ #include <wtf/TZoneMallocInlines.h>
+ 
+ namespace WebCore {
+@@ -75,34 +76,34 @@
+ {
+     switch (name.nodeName()) {
+     case AttributeNames::azimuthAttr:
+-        m_azimuth->setBaseValInternal(newValue.toFloat());
++        m_azimuth->setBaseValInternal(parseNumberAttribute(newValue));
+         break;
+     case AttributeNames::elevationAttr:
+-        m_elevation->setBaseValInternal(newValue.toFloat());
++        m_elevation->setBaseValInternal(parseNumberAttribute(newValue));
+         break;
+     case AttributeNames::xAttr:
+-        m_x->setBaseValInternal(newValue.toFloat());
++        m_x->setBaseValInternal(parseNumberAttribute(newValue));
+         break;
+     case AttributeNames::yAttr:
+-        m_y->setBaseValInternal(newValue.toFloat());
++        m_y->setBaseValInternal(parseNumberAttribute(newValue));
+         break;
+     case AttributeNames::zAttr:
+-        m_z->setBaseValInternal(newValue.toFloat());
++        m_z->setBaseValInternal(parseNumberAttribute(newValue));
+         break;
+     case AttributeNames::pointsAtXAttr:
+-        m_pointsAtX->setBaseValInternal(newValue.toFloat());
++        m_pointsAtX->setBaseValInternal(parseNumberAttribute(newValue));
+         break;
+     case AttributeNames::pointsAtYAttr:
+-        m_pointsAtY->setBaseValInternal(newValue.toFloat());
++        m_pointsAtY->setBaseValInternal(parseNumberAttribute(newValue));
+         break;
+     case AttributeNames::pointsAtZAttr:
+-        m_pointsAtZ->setBaseValInternal(newValue.toFloat());
++        m_pointsAtZ->setBaseValInternal(parseNumberAttribute(newValue));
+         break;
+     case AttributeNames::specularExponentAttr:
+-        m_specularExponent->setBaseValInternal(newValue.toFloat());
++        m_specularExponent->setBaseValInternal(parseNumberAttribute(newValue));
+         break;
+     case AttributeNames::limitingConeAngleAttr:
+-        m_limitingConeAngle->setBaseValInternal(newValue.toFloat());
++        m_limitingConeAngle->setBaseValInternal(parseNumberAttribute(newValue));
+         break;
+     default:
+         break;
+--- a/Source/WebCore/svg/SVGFEMorphologyElement.cpp
++++ b/Source/WebCore/svg/SVGFEMorphologyElement.cpp
+@@ -22,6 +22,7 @@
+ #include "config.h"
+ #include "SVGFEMorphologyElement.h"
+ 
++#include "DeprecatedGlobalSettings.h"
+ #include "FEMorphology.h"
+ #include "NodeName.h"
+ #include "SVGFilterRenderer.h"
+@@ -56,12 +57,9 @@
+ void SVGFEMorphologyElement::attributeChanged(const QualifiedName& name, const AtomString& oldValue, const AtomString& newValue, AttributeModificationReason attributeModificationReason)
+ {
+     switch (name.nodeName()) {
+-    case AttributeNames::operatorAttr: {
+-        MorphologyOperatorType propertyValue = SVGPropertyTraits<MorphologyOperatorType>::fromString(*this, newValue);
+-        if (propertyValue != MorphologyOperatorType::Unknown)
+-            Ref { m_svgOperator }->setBaseValInternal<MorphologyOperatorType>(propertyValue);
++    case AttributeNames::operatorAttr:
++        protect(m_svgOperator)->parseBaseVal<MorphologyOperatorType>(*this, newValue);
+         break;
+-    }
+     case AttributeNames::inAttr:
+         Ref { m_in1 }->setBaseValInternal(newValue);
+         break;
+@@ -69,6 +67,10 @@
+         if (auto result = parseNumberOptionalNumber(newValue)) {
+             m_radiusX->setBaseValInternal(result->first);
+             m_radiusY->setBaseValInternal(result->second);
++        } else if (DeprecatedGlobalSettings::ldsSafari273Enabled()) {
++            // Safari 27.3: an invalid pair restores the initial values.
++            m_radiusX->setBaseValInternal(std::nullopt);
++            m_radiusY->setBaseValInternal(std::nullopt);
+         }
+         break;
+     default:
+--- a/Source/WebCore/svg/SVGFEOffsetElement.cpp
++++ b/Source/WebCore/svg/SVGFEOffsetElement.cpp
+@@ -26,6 +26,7 @@
+ #include "NodeName.h"
+ #include "SVGFilterRenderer.h"
+ #include "SVGNames.h"
++#include "SVGParserUtilities.h"
+ #include "SVGPropertyOwnerRegistry.h"
+ #include <wtf/TZoneMallocInlines.h>
+ 
+@@ -56,10 +57,10 @@
+ {
+     switch (name.nodeName()) {
+     case AttributeNames::dxAttr:
+-        m_dx->setBaseValInternal(newValue.toFloat());
++        m_dx->setBaseValInternal(parseNumberAttribute(newValue));
+         break;
+     case AttributeNames::dyAttr:
+-        m_dy->setBaseValInternal(newValue.toFloat());
++        m_dy->setBaseValInternal(parseNumberAttribute(newValue));
+         break;
+     case AttributeNames::inAttr:
+         Ref { m_in1 }->setBaseValInternal(newValue);
+--- a/Source/WebCore/svg/SVGFESpecularLightingElement.cpp
++++ b/Source/WebCore/svg/SVGFESpecularLightingElement.cpp
+@@ -24,6 +24,7 @@
+ #include "SVGFESpecularLightingElement.h"
+ 
+ #include "ContainerNodeInlines.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "FESpecularLighting.h"
+ #include "NodeName.h"
+ #include "RenderElement.h"
+@@ -66,18 +67,22 @@
+         Ref { m_in1 }->setBaseValInternal(newValue);
+         break;
+     case AttributeNames::surfaceScaleAttr:
+-        m_surfaceScale->setBaseValInternal(newValue.toFloat());
++        m_surfaceScale->setBaseValInternal(parseNumberAttribute(newValue));
+         break;
+     case AttributeNames::specularConstantAttr:
+-        m_specularConstant->setBaseValInternal(newValue.toFloat());
++        m_specularConstant->setBaseValInternal(parseNumberAttribute(newValue));
+         break;
+     case AttributeNames::specularExponentAttr:
+-        m_specularExponent->setBaseValInternal(newValue.toFloat());
++        m_specularExponent->setBaseValInternal(parseNumberAttribute(newValue));
+         break;
+     case AttributeNames::kernelUnitLengthAttr:
+         if (auto result = parseNumberOptionalNumber(newValue)) {
+             m_kernelUnitLengthX->setBaseValInternal(result->first);
+             m_kernelUnitLengthY->setBaseValInternal(result->second);
++        } else if (DeprecatedGlobalSettings::ldsSafari273Enabled()) {
++            // Safari 27.3: an invalid pair restores the initial values.
++            m_kernelUnitLengthX->setBaseValInternal(std::nullopt);
++            m_kernelUnitLengthY->setBaseValInternal(std::nullopt);
+         }
+         break;
+     default:
+--- a/Source/WebCore/svg/SVGFETurbulenceElement.cpp
++++ b/Source/WebCore/svg/SVGFETurbulenceElement.cpp
+@@ -22,6 +22,7 @@
+ #include "config.h"
+ #include "SVGFETurbulenceElement.h"
+ 
++#include "DeprecatedGlobalSettings.h"
+ #include "NodeDocument.h"
+ #include "NodeName.h"
+ #include "SVGDocumentExtensions.h"
+@@ -59,26 +60,24 @@
+ void SVGFETurbulenceElement::attributeChanged(const QualifiedName& name, const AtomString& oldValue, const AtomString& newValue, AttributeModificationReason attributeModificationReason)
+ {
+     switch (name.nodeName()) {
+-    case AttributeNames::typeAttr: {
+-        TurbulenceType propertyValue = SVGPropertyTraits<TurbulenceType>::fromString(*this, newValue);
+-        if (propertyValue != TurbulenceType::Unknown)
+-            Ref { m_type }->setBaseValInternal<TurbulenceType>(propertyValue);
++    case AttributeNames::typeAttr:
++        protect(m_type)->parseBaseVal<TurbulenceType>(*this, newValue);
+         break;
+-    }
+-    case AttributeNames::stitchTilesAttr: {
+-        SVGStitchOptions propertyValue = SVGPropertyTraits<SVGStitchOptions>::fromString(*this, newValue);
+-        if (propertyValue > 0)
+-            Ref { m_stitchTiles }->setBaseValInternal<SVGStitchOptions>(propertyValue);
++    case AttributeNames::stitchTilesAttr:
++        protect(m_stitchTiles)->parseBaseVal<SVGStitchOptions>(*this, newValue);
+         break;
+-    }
+     case AttributeNames::baseFrequencyAttr:
+         if (auto result = parseNumberOptionalNumber(newValue)) {
+             m_baseFrequencyX->setBaseValInternal(result->first);
+             m_baseFrequencyY->setBaseValInternal(result->second);
++        } else if (DeprecatedGlobalSettings::ldsSafari273Enabled()) {
++            // Safari 27.3: an invalid pair restores the initial values.
++            m_baseFrequencyX->setBaseValInternal(std::nullopt);
++            m_baseFrequencyY->setBaseValInternal(std::nullopt);
+         }
+         break;
+     case AttributeNames::seedAttr:
+-        m_seed->setBaseValInternal(newValue.toFloat());
++        m_seed->setBaseValInternal(parseNumberAttribute(newValue));
+         break;
+     case AttributeNames::numOctavesAttr: {
+         auto result = parseInteger<int>(newValue);
+--- a/Source/WebCore/svg/SVGFilterElement.cpp
++++ b/Source/WebCore/svg/SVGFilterElement.cpp
+@@ -72,18 +72,12 @@
+     auto parseError = SVGParsingError::None;
+ 
+     switch (name.nodeName()) {
+-    case AttributeNames::filterUnitsAttr: {
+-        SVGUnitTypes::SVGUnitType propertyValue = SVGPropertyTraits<SVGUnitTypes::SVGUnitType>::fromString(*this, newValue);
+-        if (propertyValue > 0)
+-            protect(m_filterUnits)->setBaseValInternal<SVGUnitTypes::SVGUnitType>(propertyValue);
++    case AttributeNames::filterUnitsAttr:
++        protect(m_filterUnits)->parseBaseVal<SVGUnitTypes::SVGUnitType>(*this, newValue);
+         break;
+-    }
+-    case AttributeNames::primitiveUnitsAttr: {
+-        SVGUnitTypes::SVGUnitType propertyValue = SVGPropertyTraits<SVGUnitTypes::SVGUnitType>::fromString(*this, newValue);
+-        if (propertyValue > 0)
+-            protect(m_primitiveUnits)->setBaseValInternal<SVGUnitTypes::SVGUnitType>(propertyValue);
++    case AttributeNames::primitiveUnitsAttr:
++        protect(m_primitiveUnits)->parseBaseVal<SVGUnitTypes::SVGUnitType>(*this, newValue);
+         break;
+-    }
+     case AttributeNames::xAttr:
+         protect(m_x)->setBaseValInternal(SVGLengthValue::construct(SVGLengthMode::Width, newValue, parseError, SVGLengthNegativeValuesMode::Allow, "-10%"_s));
+         break;
+--- a/Source/WebCore/svg/SVGGeometryElement.cpp
++++ b/Source/WebCore/svg/SVGGeometryElement.cpp
+@@ -30,6 +30,7 @@
+ #include "NodeDocument.h"
+ #include "RenderSVGShape.h"
+ #include "SVGDocumentExtensions.h"
++#include "SVGParserUtilities.h"
+ #include "SVGPathUtilities.h"
+ #include "SVGPoint.h"
+ #include "SVGPropertyOwnerRegistry.h"
+@@ -141,7 +142,7 @@
+ {
+     if (name == SVGNames::pathLengthAttr) {
+         Ref pathLength = m_pathLength;
+-        pathLength->setBaseValInternal(newValue.toFloat());
++        pathLength->setBaseValInternal(parseNumberAttribute(newValue));
+         if (pathLength->baseVal() < 0)
+             protect(protect(document())->svgExtensions())->reportError("A negative value for path attribute <pathLength> is not allowed"_s);
+     }
+--- a/Source/WebCore/svg/SVGGradientElement.cpp
++++ b/Source/WebCore/svg/SVGGradientElement.cpp
+@@ -57,21 +57,15 @@
+ void SVGGradientElement::attributeChanged(const QualifiedName& name, const AtomString& oldValue, const AtomString& newValue, AttributeModificationReason attributeModificationReason)
+ {
+     switch (name.nodeName()) {
+-    case AttributeNames::gradientUnitsAttr: {
+-        auto propertyValue = SVGPropertyTraits<SVGUnitTypes::SVGUnitType>::fromString(*this, newValue);
+-        if (propertyValue > 0)
+-            protect(m_gradientUnits)->setBaseValInternal<SVGUnitTypes::SVGUnitType>(propertyValue);
++    case AttributeNames::gradientUnitsAttr:
++        protect(m_gradientUnits)->parseBaseVal<SVGUnitTypes::SVGUnitType>(*this, newValue);
+         break;
+-    }
+     case AttributeNames::gradientTransformAttr:
+         protect(m_gradientTransform)->baseVal()->parse(newValue);
+         break;
+-    case AttributeNames::spreadMethodAttr: {
+-        auto propertyValue = SVGPropertyTraits<SVGSpreadMethodType>::fromString(*this, newValue);
+-        if (propertyValue > 0)
+-            protect(m_spreadMethod)->setBaseValInternal<SVGSpreadMethodType>(propertyValue);
++    case AttributeNames::spreadMethodAttr:
++        protect(m_spreadMethod)->parseBaseVal<SVGSpreadMethodType>(*this, newValue);
+         break;
+-    }
+     default:
+         break;
+     }
+--- a/Source/WebCore/svg/SVGLengthContext.cpp
++++ b/Source/WebCore/svg/SVGLengthContext.cpp
+@@ -27,6 +27,7 @@
+ #include "ContainerNodeInlines.h"
+ #include "CSSToLengthConversionData.h"
+ #include "CSSUnits.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "FontCascade.h"
+ #include "FontMetrics.h"
+ #include "LegacyRenderSVGRoot.h"
+@@ -380,6 +381,14 @@
+     };
+ }
+ 
++static float xHeightForLengthResolving(const Style::ComputedStyle& style)
++{
++    float xHeight = style.metricsOfPrimaryFont().xHeight().value_or(0);
++    // Safari 27.3: 'ex' uses the exact x-height. Before, ceil was there for a pixel match to the W3Cs expected
++    // output of coords-units-03-b.svg.
++    return DeprecatedGlobalSettings::ldsSafari273Enabled() ? xHeight : std::ceil(xHeight);
++}
++
+ ExceptionOr<float> SVGLengthContext::convertValueFromUserUnitsToEXS(float value) const
+ {
+     auto* style = renderStyleForLengthResolving(m_context.get());
+@@ -391,9 +400,7 @@
+         return value / initialXHeightPx;
+     }
+ 
+-    // Use of ceil allows a pixel match to the W3Cs expected output of coords-units-03-b.svg
+-    // if this causes problems in real world cases maybe it would be best to remove this
+-    float xHeight = std::ceil(style->metricsOfPrimaryFont().xHeight().value_or(0));
++    float xHeight = xHeightForLengthResolving(*style);
+     if (!xHeight)
+         return Exception { ExceptionCode::NotSupportedError };
+ 
+@@ -411,9 +418,7 @@
+         return value * initialXHeightPx;
+     }
+ 
+-    // Use of ceil allows a pixel match to the W3Cs expected output of coords-units-03-b.svg
+-    // if this causes problems in real world cases maybe it would be best to remove this
+-    return value * std::ceil(style->metricsOfPrimaryFont().xHeight().value_or(0));
++    return value * xHeightForLengthResolving(*style);
+ }
+ 
+ std::optional<FloatSize> SVGLengthContext::viewportSize() const
+--- a/Source/WebCore/svg/SVGLengthValue.cpp
++++ b/Source/WebCore/svg/SVGLengthValue.cpp
+@@ -32,6 +32,7 @@
+ #include "CSSToLengthConversionData.h"
+ #include "CSSTokenizer.h"
+ #include "CSSUnits.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "ExceptionOr.h"
+ #include "SVGElement.h"
+ #include "SVGLengthContext.h"
+@@ -138,6 +139,10 @@
+     if (!fallbackValue.isNull() && parseError != SVGParsingError::None)
+         return SVGLengthValue(lengthMode, fallbackValue);
+ 
++    // Safari 27.3: a forbidden negative value is ignored without a fallback too.
++    if (parseError == SVGParsingError::ForbiddenNegativeValue && DeprecatedGlobalSettings::ldsSafari273Enabled())
++        return SVGLengthValue(lengthMode);
++
+     return length;
+ }
+ 
+--- a/Source/WebCore/svg/SVGMarkerElement.cpp
++++ b/Source/WebCore/svg/SVGMarkerElement.cpp
+@@ -25,6 +25,7 @@
+ #include "SVGMarkerElement.h"
+ 
+ #include "ContainerNodeInlines.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "LegacyRenderSVGResourceMarker.h"
+ #include "NodeDocument.h"
+ #include "NodeName.h"
+@@ -71,16 +72,15 @@
+ {
+     auto parseError = SVGParsingError::None;
+     switch (name.nodeName()) {
+-    case AttributeNames::markerUnitsAttr: {
+-        auto propertyValue = SVGPropertyTraits<SVGMarkerUnitsType>::fromString(*this, newValue);
+-        if (propertyValue != SVGMarkerUnitsType::Unknown)
+-            Ref { m_markerUnits }->setBaseValInternal<SVGMarkerUnitsType>(propertyValue);
++    case AttributeNames::markerUnitsAttr:
++        protect(m_markerUnits)->parseBaseVal<SVGMarkerUnitsType>(*this, newValue);
+         break;
+-    }
+     case AttributeNames::orientAttr: {
+         auto pair = SVGPropertyTraits<std::pair<SVGAngleValue, SVGMarkerOrientType>>::fromString(*this, newValue);
+         m_orientAngle->setBaseValInternal(pair.first);
+-        Ref { m_orientType }->setBaseValInternal(pair.second);
++        // Safari 27.3: an invalid orientation is the initial one, an angle.
++        bool isInvalid = pair.second == SVGMarkerOrientUnknown && DeprecatedGlobalSettings::ldsSafari273Enabled();
++        Ref { m_orientType }->setBaseValInternal(isInvalid ? SVGMarkerOrientAngle : pair.second);
+         break;
+     }
+     case AttributeNames::refXAttr:
+--- a/Source/WebCore/svg/SVGMaskElement.cpp
++++ b/Source/WebCore/svg/SVGMaskElement.cpp
+@@ -77,18 +77,12 @@
+ {
+     auto parseError = SVGParsingError::None;
+     switch (name.nodeName()) {
+-    case AttributeNames::maskUnitsAttr: {
+-        auto propertyValue = SVGPropertyTraits<SVGUnitTypes::SVGUnitType>::fromString(*this, newValue);
+-        if (propertyValue > 0)
+-            Ref { m_maskUnits }->setBaseValInternal<SVGUnitTypes::SVGUnitType>(propertyValue);
++    case AttributeNames::maskUnitsAttr:
++        protect(m_maskUnits)->parseBaseVal<SVGUnitTypes::SVGUnitType>(*this, newValue);
+         break;
+-    }
+-    case AttributeNames::maskContentUnitsAttr: {
+-        auto propertyValue = SVGPropertyTraits<SVGUnitTypes::SVGUnitType>::fromString(*this, newValue);
+-        if (propertyValue > 0)
+-            Ref { m_maskContentUnits }->setBaseValInternal<SVGUnitTypes::SVGUnitType>(propertyValue);
++    case AttributeNames::maskContentUnitsAttr:
++        protect(m_maskContentUnits)->parseBaseVal<SVGUnitTypes::SVGUnitType>(*this, newValue);
+         break;
+-    }
+     case AttributeNames::xAttr:
+         Ref { m_x }->setBaseValInternal(SVGLengthValue::construct(SVGLengthMode::Width, newValue, parseError, SVGLengthNegativeValuesMode::Allow, "-10%"_s));
+         break;
+--- a/Source/WebCore/svg/SVGParserUtilities.cpp
++++ b/Source/WebCore/svg/SVGParserUtilities.cpp
+@@ -24,6 +24,7 @@
+ #include "config.h"
+ #include "SVGParserUtilities.h"
+ 
++#include "DeprecatedGlobalSettings.h"
+ #include "Document.h"
+ #include "FloatRect.h"
+ #include <limits>
+@@ -163,6 +164,9 @@
+ std::optional<float> parseNumber(StringView string, SuffixSkippingPolicy skip)
+ {
+     return readCharactersForParsing(string, [skip](auto buffer) -> std::optional<float> {
++        // Safari 27.3: spaces before the number are allowed.
++        if (DeprecatedGlobalSettings::ldsSafari273Enabled())
++            skipOptionalSVGSpaces(buffer);
+         auto result = genericParseNumber(buffer, skip);
+         if (!buffer.atEnd())
+             return std::nullopt;
+@@ -170,6 +174,13 @@
+     });
+ }
+ 
++std::optional<float> parseNumberAttribute(const AtomString& value)
++{
++    if (DeprecatedGlobalSettings::ldsSafari273Enabled())
++        return parseNumber(value);
++    return value.toFloat();
++}
++
+ // only used to parse largeArcFlag and sweepFlag which must be a "0" or "1"
+ // and might not have any whitespace/comma after it
+ template <typename CharacterType> std::optional<bool> NODELETE genericParseArcFlag(StringParsingBuffer<CharacterType>& buffer)
+@@ -208,7 +219,11 @@
+     if (string.isEmpty())
+         return std::nullopt;
+ 
+-    return readCharactersForParsing(string, [](auto buffer) -> std::optional<std::pair<float, float>> {
++    return readCharactersForParsing(string, [allowsSpaces = DeprecatedGlobalSettings::ldsSafari273Enabled()](auto buffer) -> std::optional<std::pair<float, float>> {
++        // Safari 27.3: spaces around the pair are allowed.
++        if (allowsSpaces)
++            skipOptionalSVGSpaces(buffer);
++
+         auto x = parseNumber(buffer);
+         if (!x)
+             return std::nullopt;
+@@ -220,6 +235,8 @@
+         if (!y)
+             return std::nullopt;
+ 
++        if (allowsSpaces)
++            skipOptionalSVGSpaces(buffer);
+         if (!buffer.atEnd())
+             return std::nullopt;
+ 
+--- a/Source/WebCore/svg/SVGParserUtilities.h
++++ b/Source/WebCore/svg/SVGParserUtilities.h
+@@ -41,6 +41,9 @@
+ std::optional<float> NODELETE parseNumber(StringParsingBuffer<char16_t>&, SuffixSkippingPolicy = SuffixSkippingPolicy::Skip);
+ std::optional<float> parseNumber(StringView, SuffixSkippingPolicy = SuffixSkippingPolicy::Skip);
+ 
++// The value of a <number> attribute. Safari 27.3: nothing for an absent or invalid value (the attribute's initial value applies); before, the number it starts with or 0.
++std::optional<float> parseNumberAttribute(const AtomString&);
++
+ std::optional<std::pair<float, float>> parseNumberOptionalNumber(StringView);
+ 
+ std::optional<bool> NODELETE parseArcFlag(StringParsingBuffer<Latin1Character>&);
+--- a/Source/WebCore/svg/SVGPatternElement.cpp
++++ b/Source/WebCore/svg/SVGPatternElement.cpp
+@@ -78,18 +78,12 @@
+ {
+     auto parseError = SVGParsingError::None;
+     switch (name.nodeName()) {
+-    case AttributeNames::patternUnitsAttr: {
+-        auto propertyValue = SVGPropertyTraits<SVGUnitTypes::SVGUnitType>::fromString(*this, newValue);
+-        if (propertyValue > 0)
+-            Ref { m_patternUnits }->setBaseValInternal<SVGUnitTypes::SVGUnitType>(propertyValue);
++    case AttributeNames::patternUnitsAttr:
++        protect(m_patternUnits)->parseBaseVal<SVGUnitTypes::SVGUnitType>(*this, newValue);
+         break;
+-    }
+-    case AttributeNames::patternContentUnitsAttr: {
+-        auto propertyValue = SVGPropertyTraits<SVGUnitTypes::SVGUnitType>::fromString(*this, newValue);
+-        if (propertyValue > 0)
+-            Ref { m_patternContentUnits }->setBaseValInternal<SVGUnitTypes::SVGUnitType>(propertyValue);
++    case AttributeNames::patternContentUnitsAttr:
++        protect(m_patternContentUnits)->parseBaseVal<SVGUnitTypes::SVGUnitType>(*this, newValue);
+         break;
+-    }
+     case AttributeNames::patternTransformAttr: {
+         protect(m_patternTransform)->baseVal()->parse(newValue);
+         break;
+--- a/Source/WebCore/svg/SVGSVGElement.cpp
++++ b/Source/WebCore/svg/SVGSVGElement.cpp
+@@ -27,6 +27,7 @@
+ #include "ContainerNodeInlines.h"
+ #include "DOMMatrix2DInit.h"
+ #include "DOMWrapperWorld.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "DocumentPage.h"
+ #include "ElementIterator.h"
+ #include "EventNames.h"
+@@ -132,8 +133,10 @@
+ {
+     // When asking from inside an embedded SVG document, a scale value of 1 seems reasonable, as it doesn't
+     // know anything about the parent scale.
+-    auto frame = frameForCurrentScale();
+-    return frame ? frame->pageZoomFactor() : 1;
++    if (auto frame = frameForCurrentScale())
++        return frame->pageZoomFactor();
++    // Safari 27.3: any other outermost svg element keeps the scale it was given.
++    return isOutermostSVGSVGElement() ? m_currentScale : 1;
+ }
+ 
+ void SVGSVGElement::setCurrentScale(float scale)
+@@ -141,6 +144,8 @@
+     ASSERT(std::isfinite(scale));
+     if (auto frame = frameForCurrentScale())
+         frame->setPageZoomFactor(scale);
++    else if (isOutermostSVGSVGElement() && DeprecatedGlobalSettings::ldsSafari273Enabled())
++        m_currentScale = scale;
+ }
+ 
+ void SVGSVGElement::setCurrentTranslate(const FloatPoint& translation)
+--- a/Source/WebCore/svg/SVGSVGElement.h
++++ b/Source/WebCore/svg/SVGSVGElement.h
+@@ -165,6 +165,8 @@
+ 
+     mutable std::optional<FloatSize> m_cachedViewportSizeExcludingZoom;
+ 
++    float m_currentScale { 1 };
++
+     const Ref<SVGAnimatedLength> m_x { SVGAnimatedLength::create(this, SVGLengthMode::Width) };
+     const Ref<SVGAnimatedLength> m_y { SVGAnimatedLength::create(this, SVGLengthMode::Height) };
+     const Ref<SVGAnimatedLength> m_width { SVGAnimatedLength::create(this, SVGLengthMode::Width, "100%"_s) };
+--- a/Source/WebCore/svg/SVGTextContentElement.cpp
++++ b/Source/WebCore/svg/SVGTextContentElement.cpp
+@@ -172,11 +172,9 @@
+ {
+     auto parseError = SVGParsingError::None;
+ 
+-    if (name == SVGNames::lengthAdjustAttr) {
+-        auto propertyValue = SVGPropertyTraits<SVGLengthAdjustType>::fromString(*this, newValue);
+-        if (propertyValue > 0)
+-            m_lengthAdjust->setBaseValInternal<SVGLengthAdjustType>(propertyValue);
+-    } else if (name == SVGNames::textLengthAttr)
++    if (name == SVGNames::lengthAdjustAttr)
++        protect(m_lengthAdjust)->parseBaseVal<SVGLengthAdjustType>(*this, newValue);
++    else if (name == SVGNames::textLengthAttr)
+         m_textLength->setBaseValInternal(SVGLengthValue::construct(SVGLengthMode::Other, newValue, parseError, SVGLengthNegativeValuesMode::Forbid));
+ 
+     reportAttributeParsingError(parseError, name, newValue);
+--- a/Source/WebCore/svg/SVGTextPathElement.cpp
++++ b/Source/WebCore/svg/SVGTextPathElement.cpp
+@@ -24,6 +24,7 @@
+ #include "SVGTextPathElement.h"
+ 
+ #include "ContainerNodeInlines.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "LegacyRenderSVGResource.h"
+ #include "NodeName.h"
+ #include "RenderSVGTextPath.h"
+@@ -53,6 +54,9 @@
+         PropertyRegistry::registerProperty<SVGNames::startOffsetAttr, &SVGTextPathElement::m_startOffset>();
+         PropertyRegistry::registerProperty<SVGNames::methodAttr, SVGTextPathMethodType, &SVGTextPathElement::m_method>();
+         PropertyRegistry::registerProperty<SVGNames::spacingAttr, SVGTextPathSpacingType, &SVGTextPathElement::m_spacing>();
++        // Safari 27.3: the path attribute holds the path itself.
++        if (DeprecatedGlobalSettings::ldsSafari273Enabled())
++            PropertyRegistry::registerProperty<SVGNames::pathAttr, &SVGTextPathElement::m_pathAttribute>();
+     }
+ }
+ 
+@@ -79,18 +83,21 @@
+     case AttributeNames::startOffsetAttr:
+         Ref { m_startOffset }->setBaseValInternal(SVGLengthValue::construct(SVGLengthMode::Other, newValue, parseError));
+         break;
+-    case AttributeNames::methodAttr: {
+-        SVGTextPathMethodType propertyValue = SVGPropertyTraits<SVGTextPathMethodType>::fromString(*this, newValue);
+-        if (propertyValue > 0)
+-            Ref { m_method }->setBaseValInternal<SVGTextPathMethodType>(propertyValue);
++    case AttributeNames::methodAttr:
++        protect(m_method)->parseBaseVal<SVGTextPathMethodType>(*this, newValue);
+         break;
+-    }
+-    case AttributeNames::spacingAttr: {
+-        SVGTextPathSpacingType propertyValue = SVGPropertyTraits<SVGTextPathSpacingType>::fromString(*this, newValue);
+-        if (propertyValue > 0)
+-            Ref { m_spacing }->setBaseValInternal<SVGTextPathSpacingType>(propertyValue);
++    case AttributeNames::spacingAttr:
++        protect(m_spacing)->parseBaseVal<SVGTextPathSpacingType>(*this, newValue);
++        break;
++    case AttributeNames::pathAttr:
++        // parse() keeps the segments before the first error.
++        if (!DeprecatedGlobalSettings::ldsSafari273Enabled())
++            break;
++        if (newValue.isEmpty())
++            protect(m_pathAttribute)->baseVal()->clearByteStreamData();
++        else
++            protect(m_pathAttribute)->baseVal()->parse(newValue);
+         break;
+-    }
+     default:
+         break;
+     }
+@@ -121,6 +128,16 @@
+     SVGTextContentElement::svgAttributeChanged(attrName);
+ }
+ 
++bool SVGTextPathElement::hasPathAttributeSegments() const
++{
++    return !Ref { m_pathAttribute }->currentPathByteStream().isEmpty();
++}
++
++Path SVGTextPathElement::pathForPathAttribute() const
++{
++    return Ref { m_pathAttribute }->currentPath();
++}
++
+ RenderPtr<RenderElement> SVGTextPathElement::createElementRenderer(Style::ComputedStyle&& style, const RenderTreePosition&)
+ {
+     return createRenderer<RenderSVGTextPath>(*this, WTF::move(style));
+--- a/Source/WebCore/svg/SVGTextPathElement.h
++++ b/Source/WebCore/svg/SVGTextPathElement.h
+@@ -21,6 +21,7 @@
+ #pragma once
+ 
+ #include "CommonAtomStrings.h"
++#include "Path.h"
+ #include "SVGNames.h"
+ #include "SVGTextContentElement.h"
+ #include "SVGURIReference.h"
+@@ -118,6 +119,9 @@
+     SVGTextPathMethodType method() const { return m_method->currentValue<SVGTextPathMethodType>(); }
+     SVGTextPathSpacingType spacing() const { return m_spacing->currentValue<SVGTextPathSpacingType>(); }
+ 
++    bool hasPathAttributeSegments() const;
++    Path pathForPathAttribute() const;
++
+     SVGAnimatedLength& startOffsetAnimated() { return m_startOffset; }
+     SVGAnimatedEnumeration& methodAnimated() { return m_method; }
+     SVGAnimatedEnumeration& spacingAnimated() { return m_spacing; }
+@@ -147,6 +151,7 @@
+     const Ref<SVGAnimatedLength> m_startOffset { SVGAnimatedLength::create(this, SVGLengthMode::Other) };
+     const Ref<SVGAnimatedEnumeration> m_method { SVGAnimatedEnumeration::create(this, SVGTextPathMethodAlign) };
+     const Ref<SVGAnimatedEnumeration> m_spacing { SVGAnimatedEnumeration::create(this, SVGTextPathSpacingExact) };
++    const Ref<SVGAnimatedPathSegList> m_pathAttribute { SVGAnimatedPathSegList::create(this) };
+ };
+ 
+ } // namespace WebCore
+--- a/Source/WebCore/svg/animation/SVGSMILElement.cpp
++++ b/Source/WebCore/svg/animation/SVGSMILElement.cpp
+@@ -28,6 +28,7 @@
+ #include "SVGSMILElement.h"
+ 
+ #include "CSSPropertyNames.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "Document.h"
+ #include "DocumentPage.h"
+ #include "Event.h"
+@@ -1265,7 +1266,9 @@
+ 
+         // Coalesce the skipped repeat iterations into a single event instead of one per interval.
+         if (repeat > 1 || (repeat && m_activeState == Inactive)) {
+-            m_pendingRepeatIterations.append(repeat);
++            // Safari 27 does not tell repeat(n) conditions which repetition the event is for.
++            if (!DeprecatedGlobalSettings::ldsSafariEnabled())
++                m_pendingRepeatIterations.append(repeat);
+             smilEventSender().dispatchEventSoon(*this, eventNames().repeatEventEvent);
+         }
+     }
+--- a/Source/WebCore/svg/properties/SVGAnimatedDecoratedProperty.h
++++ b/Source/WebCore/svg/properties/SVGAnimatedDecoratedProperty.h
+@@ -25,8 +25,10 @@
+ 
+ #pragma once
+ 
++#include "DeprecatedGlobalSettings.h"
+ #include "SVGAnimatedProperty.h"
+ #include "SVGDecoratedProperty.h"
++#include "SVGPropertyTraits.h"
+ 
+ namespace WebCore {
+ 
+@@ -35,12 +37,6 @@
+     using Base = SVGAnimatedProperty<SVGAnimatedDecoratedProperty<DecoratedProperty, DecorationType>>;
+ public:
+     template<typename PropertyType, typename AnimatedProperty = SVGAnimatedDecoratedProperty>
+-    static Ref<AnimatedProperty> create(SVGElement* contextElement)
+-    {
+-        return adoptRef(*new AnimatedProperty(contextElement, adoptRef(*new DecoratedProperty<DecorationType, PropertyType>())));
+-    }
+-
+-    template<typename PropertyType, typename AnimatedProperty = SVGAnimatedDecoratedProperty>
+     static Ref<AnimatedProperty> create(SVGElement* contextElement, const PropertyType& value)
+     {
+         return adoptRef(*new AnimatedProperty(contextElement, DecoratedProperty<DecorationType, PropertyType>::create(value)));
+@@ -49,6 +45,7 @@
+     SVGAnimatedDecoratedProperty(SVGElement* contextElement, Ref<SVGDecoratedProperty<DecorationType>>&& baseVal)
+         : Base(contextElement)
+         , m_baseVal(WTF::move(baseVal))
++        , m_initialValue(m_baseVal->value())
+     {
+     }
+ 
+@@ -70,6 +67,23 @@
+             m_animVal->setValueInternal(static_cast<DecorationType>(baseVal));
+     }
+ 
++    // Used by SVGElement::parseAttribute(). Returns whether the value is one of the attribute's keywords.
++    // Safari 27.3: an absent or invalid value restores the initial value; before, it was ignored.
++    template<typename EnumType>
++    bool parseBaseVal(SVGElement& contextElement, const AtomString& value)
++    {
++        bool restoresInitialValue = DeprecatedGlobalSettings::ldsSafari273Enabled();
++        auto parsedValue = SVGPropertyTraits<EnumType>::fromString(contextElement, value);
++        auto decoratedValue = static_cast<DecorationType>(parsedValue);
++        if (!decoratedValue || (restoresInitialValue && decoratedValue > SVGPropertyTraits<EnumType>::highestEnumValue())) {
++            if (restoresInitialValue)
++                setBaseValInternal<DecorationType>(m_initialValue);
++            return false;
++        }
++        setBaseValInternal<EnumType>(parsedValue);
++        return true;
++    }
++
+     DecorationType baseVal() const { return m_baseVal->value(); }
+ 
+     // Used by SVGAnimator::progress.
+@@ -152,6 +166,7 @@
+ protected:
+     const Ref<SVGDecoratedProperty<DecorationType>> m_baseVal;
+     RefPtr<SVGDecoratedProperty<DecorationType>> m_animVal;
++    const DecorationType m_initialValue;
+     SVGPropertyState m_state { SVGPropertyState::Clean };
+ };
+ 
+--- a/Source/WebCore/svg/properties/SVGAnimatedPrimitiveProperty.h
++++ b/Source/WebCore/svg/properties/SVGAnimatedPrimitiveProperty.h
+@@ -56,7 +56,8 @@
+     }
+ 
+     // Used by SVGElement::parseAttribute().
+-    void setBaseValInternal(const PropertyType& baseVal) { m_baseVal->setValue(baseVal); }
++    // Safari 27.3: no value (the attribute is absent or invalid) restores the initial value.
++    void setBaseValInternal(const std::optional<PropertyType>& baseVal) { m_baseVal->setValue(baseVal ? *baseVal : m_initialValue); }
+     const PropertyType& baseVal() const LIFETIME_BOUND { return m_baseVal->value(); }
+ 
+     // Used by SVGAttributeAnimator::progress.
+@@ -138,12 +139,14 @@
+     SVGAnimatedPrimitiveProperty(SVGElement* contextElement)
+         : Base(contextElement)
+         , m_baseVal(SVGSharedPrimitiveProperty<PropertyType>::create())
++        , m_initialValue(m_baseVal->value())
+     {
+     }
+ 
+     SVGAnimatedPrimitiveProperty(SVGElement* contextElement, const PropertyType& value)
+         : Base(contextElement)
+         , m_baseVal(SVGSharedPrimitiveProperty<PropertyType>::create(value))
++        , m_initialValue(value)
+     {
+     }
+ 
+@@ -156,6 +159,7 @@
+ 
+     const Ref<SVGSharedPrimitiveProperty<PropertyType>> m_baseVal;
+     mutable RefPtr<SVGSharedPrimitiveProperty<PropertyType>> m_animVal;
++    const PropertyType m_initialValue;
+ };
+ 
+ }

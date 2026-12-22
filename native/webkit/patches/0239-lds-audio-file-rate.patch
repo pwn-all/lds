@@ -1,0 +1,357 @@
+Subject: [PATCH] LDS: decode audio files at their own rate as Safari does
+
+--- a/Source/WebCore/platform/audio/gstreamer/AudioFileReaderGStreamer.cpp
++++ b/Source/WebCore/platform/audio/gstreamer/AudioFileReaderGStreamer.cpp
+@@ -25,11 +25,15 @@
+ #include "AudioBus.h"
+ #include "GStreamerCommon.h"
+ #include "GStreamerQuirks.h"
++#include "LDSSafari.h"
+ #include <gio/gio.h>
+ #include <gst/app/gstappsink.h>
+ #include <gst/audio/audio-info.h>
+ #include <gst/gst.h>
++#include <numbers>
++#include <numeric>
+ #include <wtf/MainThread.h>
++#include <wtf/MathExtras.h>
+ #include <wtf/Noncopyable.h>
+ #include <wtf/PrintStream.h>
+ #include <wtf/RunLoop.h>
+@@ -53,6 +57,16 @@
+ GST_DEBUG_CATEGORY(webkit_audio_file_reader_debug);
+ #define GST_CAT_DEFAULT webkit_audio_file_reader_debug
+ 
++// LDS: what Safari leaves out of a decoded file.
++struct LDSPadding {
++    enum class Codec : uint8_t { Other, MP3, ADTS, AAC, Vorbis };
++    Codec codec { Codec::Other };
++    bool isWatched { false };
++    GstClockTime segmentStart { 0 }, segmentStop { GST_CLOCK_TIME_NONE };
++    GstClockTime first { GST_CLOCK_TIME_NONE }, end { 0 }; // of the encoded stream
++    size_t firstBufferSize { 0 }; // in frames
++};
++
+ class AudioFileReader : public CanMakeWeakPtr<AudioFileReader, WeakPtrFactoryInitialization::Eager> {
+     WTF_MAKE_TZONE_ALLOCATED_INLINE(AudioFileReader);
+     WTF_MAKE_NONCOPYABLE(AudioFileReader);
+@@ -76,18 +90,221 @@
+ 
+     RunLoop& m_runLoop;
+     std::span<const uint8_t> m_data;
++    Vector<uint8_t> m_ldsMarkedData;
+     float m_sampleRate { 0 };
+     int m_channels { 0 };
+     HashMap<int, GRefPtr<GstBufferList>> m_buffers;
+     GRefPtr<GstElement> m_pipeline;
+     std::optional<int> m_firstChannelType;
+     unsigned m_channelSize { 0 };
++    int m_fileSampleRate { 0 }; // LDS: Safari changes the rate after decoding
++    LDSPadding m_ldsPadding;
+     GRefPtr<GstElement> m_decodebin;
+     GRefPtr<GstElement> m_deInterleave;
+     bool m_errorOccurred { false };
+ };
+ 
+-static unsigned decodebinAutoplugSelectCallback(GstElement*, GstPad*, GstCaps*, GstElementFactory* factory, gpointer)
++// LDS: the rate conversion of Safari's decodeAudioData(), AudioConverter's: a sinc cut at 0.9 of the lower rate's half, 32 input samples long
++// under a Kaiser window of 90 dB, without delay. GStreamer's starts an eighth of a sample late and leaves out the last frame.
++static double ldsBessel(double x)
++{
++    double sum = 1, term = 1;
++    for (unsigned k = 1; term > sum * 1e-17; ++k) {
++        term *= (x / 2 / k) * (x / 2 / k);
++        sum += term;
++    }
++    return sum;
++}
++
++static Ref<AudioBus> ldsConvertSampleRate(const AudioBus& source, int sourceRate, float sampleRate)
++{
++    double ratio = static_cast<double>(sampleRate) / sourceRate;
++    size_t length = source.length() * ratio;
++    Ref bus = AudioBus::create(source.numberOfChannels(), length, true);
++    bus->setSampleRate(sampleRate);
++
++    // The fractions of whole rates repeat: 320 of them from 22050 to 48000 Hz.
++    uint64_t numerator = sourceRate, denominator = sampleRate;
++    uint64_t divisor = std::gcd(numerator, denominator);
++    numerator /= divisor;
++    denominator /= divisor;
++    bool isWhole = std::trunc(sampleRate) == sampleRate, isRepeating = isWhole && denominator <= 4096;
++
++    constexpr size_t taps = 32, reach = taps / 2;
++    double cutoff = 0.9 * std::min(1., ratio), halfWidth = isWhole ? reach - 1. / denominator : reach;
++    constexpr double beta = 0.1102 * (90 - 8.7);
++    double window = ldsBessel(beta);
++    auto setKernel = [&](std::span<double> kernel, double fraction) {
++        for (size_t i = 0; i < taps; ++i) {
++            double distance = std::abs(static_cast<double>(i) + 1 - reach - fraction), angle = std::numbers::pi * cutoff * distance;
++            double share = distance / halfWidth;
++            kernel[i] = share < 1 + 1e-9 ? cutoff * (angle ? std::sin(angle) / angle : 1) * ldsBessel(beta * std::sqrt(std::max(0., 1 - share * share))) / window : 0;
++        }
++    };
++
++    std::array<double, taps> kernel;
++    Vector<double> kernels;
++    if (isRepeating) {
++        kernels.grow(taps * denominator);
++        for (uint64_t i = 0; i < denominator; ++i)
++            setKernel(kernels.mutableSpan().subspan(i * taps, taps), static_cast<double>(i) / denominator);
++    }
++
++    for (unsigned channel = 0; channel < source.numberOfChannels(); ++channel) {
++        Vector<float> input(FillWith { }, source.length() + 2 * taps + 1, 0.f);
++        memcpySpan(input.mutableSpan().subspan(taps), source.channel(channel)->span().first(source.length()));
++        auto output = bus->channel(channel)->mutableSpan();
++        for (size_t n = 0; n < length; ++n) {
++            size_t whole;
++            std::span<const double> weights;
++            if (isRepeating) {
++                whole = n * numerator / denominator;
++                weights = kernels.span().subspan(n * numerator % denominator * taps, taps);
++            } else {
++                double position = n / ratio;
++                whole = position;
++                setKernel(kernel, position - whole);
++                weights = kernel;
++            }
++            auto samples = input.span().subspan(std::min<size_t>(whole, source.length()) + taps + 1 - reach, taps);
++            std::array<double, 8> sums { };
++            for (size_t i = 0; i < taps; i += 8) {
++                for (size_t j = 0; j < 8; ++j)
++                    sums[j] += weights[i + j] * samples[i + j];
++            }
++            output[n] = std::accumulate(sums.begin(), sums.end(), 0.);
++        }
++    }
++    return bus;
++}
++
++// LDS: the demuxer's segment would cut the decoded sound; Safari's reader counts whole packets and leaves out its own share of them.
++static void ldsWatchPadding(LDSPadding& padding, GstPad* pad, GstCaps* caps)
++{
++    if (padding.isWatched)
++        return;
++
++    auto* structure = gst_caps_get_structure(caps, 0);
++    if (gst_structure_has_name(structure, "audio/x-vorbis"))
++        padding.codec = LDSPadding::Codec::Vorbis;
++    else if (gst_structure_has_name(structure, "audio/mpeg")) {
++        int version = 0, layer = 0;
++        gst_structure_get_int(structure, "mpegversion", &version);
++        gst_structure_get_int(structure, "layer", &layer);
++        if (version == 1 && layer == 3)
++            padding.codec = LDSPadding::Codec::MP3;
++        else if (version == 2 || version == 4)
++            padding.codec = g_strcmp0(gst_structure_get_string(structure, "stream-format"), "raw") ? LDSPadding::Codec::ADTS : LDSPadding::Codec::AAC;
++    }
++    if (padding.codec == LDSPadding::Codec::Other)
++        return;
++
++    padding.isWatched = true;
++    if (padding.codec != LDSPadding::Codec::AAC && padding.codec != LDSPadding::Codec::Vorbis)
++        return;
++
++    // decodebin gives its own pad in front of the demuxer's, which it takes away when it links the parser.
++    GRefPtr<GstPad> demuxerPad = GST_IS_GHOST_PAD(pad) ? adoptGRef(gst_ghost_pad_get_target(GST_GHOST_PAD(pad))) : GRefPtr<GstPad>(pad);
++    if (!demuxerPad)
++        return;
++
++    gst_pad_add_probe(demuxerPad.get(), static_cast<GstPadProbeType>(GST_PAD_PROBE_TYPE_BUFFER | GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM), [](GstPad*, GstPadProbeInfo* info, gpointer userData) -> GstPadProbeReturn {
++        auto& padding = *static_cast<LDSPadding*>(userData);
++        if (GST_IS_BUFFER(GST_PAD_PROBE_INFO_DATA(info))) {
++            auto* buffer = GST_PAD_PROBE_INFO_BUFFER(info);
++            if (!GST_BUFFER_PTS_IS_VALID(buffer))
++                return GST_PAD_PROBE_OK;
++            if (!GST_CLOCK_TIME_IS_VALID(padding.first))
++                padding.first = GST_BUFFER_PTS(buffer);
++            padding.end = std::max(padding.end, GST_BUFFER_PTS(buffer) + (GST_BUFFER_DURATION_IS_VALID(buffer) ? GST_BUFFER_DURATION(buffer) : 0));
++            return GST_PAD_PROBE_OK;
++        }
++        auto* event = GST_PAD_PROBE_INFO_EVENT(info);
++        if (GST_EVENT_TYPE(event) != GST_EVENT_SEGMENT)
++            return GST_PAD_PROBE_OK;
++        GstSegment segment;
++        gst_event_copy_segment(event, &segment);
++        if (segment.format != GST_FORMAT_TIME)
++            return GST_PAD_PROBE_OK;
++        padding.segmentStart = segment.start;
++        padding.segmentStop = segment.stop;
++        segment.start = segment.time = segment.position = 0;
++        segment.stop = GST_CLOCK_TIME_NONE;
++        auto* whole = gst_event_new_segment(&segment);
++        gst_event_set_seqnum(whole, gst_event_get_seqnum(event));
++        gst_event_unref(event);
++        GST_PAD_PROBE_INFO_DATA(info) = whole;
++        return GST_PAD_PROBE_OK;
++    }, &padding, nullptr);
++}
++
++// LDS: qtdemux takes packets of one size for uncompressed sound, so an ALAC file of a single packet comes out empty. A compression id
++// of -2 tells it that they are packets.
++static Vector<uint8_t> ldsMarkPackets(std::span<const uint8_t> data)
++{
++    constexpr size_t codec = 12, compressionId = 36; // after the letters "stsd"
++    if (data.size() < 12 || !spanHasPrefix(data.subspan(4), "ftyp"_span))
++        return { };
++    for (size_t offset = 8, found; (found = find(data.subspan(offset), "stsd"_span)) != notFound; offset += found + 4) {
++        auto description = data.subspan(offset + found + 4);
++        if (description.size() < compressionId + 2 || !spanHasPrefix(description.subspan(codec), "alac"_span))
++            continue;
++        Vector<uint8_t> marked { data };
++        marked[offset + found + 4 + compressionId] = 0xff;
++        marked[offset + found + 4 + compressionId + 1] = 0xfe;
++        return marked;
++    }
++    return { };
++}
++
++static RefPtr<AudioBus> ldsLeaveOutPadding(const AudioBus& source, int sampleRate, const LDSPadding& padding)
++{
++    auto frames = [&](GstClockTime time) -> size_t {
++        return gst_util_uint64_scale_round(time, sampleRate, GST_SECOND);
++    };
++    size_t start = 0, length = source.length();
++    switch (padding.codec) {
++    case LDSPadding::Codec::Other:
++        break;
++    case LDSPadding::Codec::MP3:
++        start = 529; // the decoder's own delay, made up for at the end
++        break;
++    case LDSPadding::Codec::ADTS:
++        start = 2112; // what Apple's encoder puts ahead of the sound
++        length -= std::min(length, start);
++        break;
++    case LDSPadding::Codec::AAC:
++        // The edit list; its end only counts against the track's length, and the last packet is a whole one.
++        if (GST_CLOCK_TIME_IS_VALID(padding.first) && padding.segmentStart > padding.first)
++            start = frames(padding.segmentStart - padding.first);
++        length -= std::min(length, start);
++        if (GST_CLOCK_TIME_IS_VALID(padding.segmentStop) && padding.end > padding.segmentStop)
++            length -= std::min(length, frames(padding.end - padding.segmentStop));
++        break;
++    case LDSPadding::Codec::Vorbis:
++        // The first packet has no sound of its own but counts, and what the packets hold beyond the last page's position goes at the start.
++        if (GST_CLOCK_TIME_IS_VALID(padding.segmentStop) && padding.segmentStop > padding.segmentStart) {
++            size_t counted = length + padding.firstBufferSize, position = frames(padding.segmentStop - padding.segmentStart);
++            start = counted > position ? counted - position : 0;
++        }
++        length -= std::min(length, start);
++        break;
++    }
++    if (!length)
++        return nullptr;
++
++    Ref bus = AudioBus::create(source.numberOfChannels(), length, true);
++    start = std::min<size_t>(start, source.length());
++    size_t held = std::min(length, source.length() - start);
++    for (unsigned channel = 0; channel < source.numberOfChannels(); ++channel) {
++        auto output = bus->channel(channel)->mutableSpan();
++        memcpySpan(output, source.channel(channel)->span().subspan(start, held));
++        zeroSpan(output.subspan(held));
++    }
++    return bus;
++}
++
++static unsigned decodebinAutoplugSelectCallback(GstElement*, GstPad* pad, GstCaps* caps, GstElementFactory* factory, gpointer userData)
+ {
+     static auto tryAutoPlug = *gstGetAutoplugSelectResult("try"_s);
+     static auto skipAutoPlug = *gstGetAutoplugSelectResult("skip"_s);
+@@ -97,6 +314,9 @@
+         pluginsToSkip = GStreamerQuirksManager::singleton().disallowedWebAudioDecoders();
+     });
+ 
++    if (ldsSafari())
++        ldsWatchPadding(*static_cast<LDSPadding*>(userData), pad, caps);
++
+     auto factoryName = StringView::fromLatin1(gst_plugin_feature_get_name(GST_PLUGIN_FEATURE_CAST(factory)));
+ 
+ #if ENABLE(ENCRYPTED_MEDIA) && ENABLE(THUNDER)
+@@ -143,6 +363,11 @@
+     : m_runLoop(RunLoop::currentSingleton())
+     , m_data(data)
+ {
++    if (!ldsSafari())
++        return;
++    m_ldsMarkedData = ldsMarkPackets(data);
++    if (!m_ldsMarkedData.isEmpty())
++        m_data = m_ldsMarkedData.span();
+ }
+ 
+ AudioFileReader::~AudioFileReader()
+@@ -231,6 +456,10 @@
+         GstAudioInfo info;
+         gst_audio_info_from_caps(&info, caps);
+         m_channelSize += gst_buffer_get_size(buffer) / info.bpf;
++        if (!m_fileSampleRate)
++            m_fileSampleRate = info.rate;
++        if (!m_ldsPadding.firstBufferSize)
++            m_ldsPadding.firstBufferSize = gst_buffer_get_size(buffer) / info.bpf;
+     }
+ 
+     // Shift hash table key values by one, otherwise we would hit an ASSERT here when channelType is
+@@ -364,6 +593,8 @@
+ 
+     GRefPtr caps = adoptGRef(gst_caps_new_simple("audio/x-raw", "rate", G_TYPE_INT, static_cast<int>(m_sampleRate),
+         "format", G_TYPE_STRING, GST_AUDIO_NE(F32), "layout", G_TYPE_STRING, "interleaved", nullptr));
++    if (ldsSafari())
++        gst_structure_remove_field(gst_caps_get_structure(caps.get(), 0), "rate");
+     g_object_set(capsFilter, "caps", caps.get(), nullptr);
+ 
+     gst_bin_add_many(GST_BIN(m_pipeline.get()), audioConvert, audioResample, capsFilter, m_deInterleave.get(), nullptr);
+@@ -371,6 +602,17 @@
+     GRefPtr sinkPad = adoptGRef(gst_element_get_static_pad(audioConvert, "sink"));
+     gst_pad_link_full(pad, sinkPad.get(), GST_PAD_LINK_CHECK_NOTHING);
+ 
++    // LDS: a stream that ends before its first sample leaves deinterleave without pads, and nothing would say that it ended.
++    gst_pad_add_probe(sinkPad.get(), static_cast<GstPadProbeType>(GST_PAD_PROBE_TYPE_BUFFER | GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM), [](GstPad* pad, GstPadProbeInfo* info, gpointer) -> GstPadProbeReturn {
++        if (GST_IS_EVENT(GST_PAD_PROBE_INFO_DATA(info)) && GST_EVENT_TYPE(GST_PAD_PROBE_INFO_EVENT(info)) != GST_EVENT_EOS)
++            return GST_PAD_PROBE_OK;
++        if (GST_IS_EVENT(GST_PAD_PROBE_INFO_DATA(info))) {
++            GRefPtr element = adoptGRef(gst_pad_get_parent_element(pad));
++            GST_ELEMENT_ERROR(element.get(), STREAM, DECODE, ("No samples in the stream"), (nullptr));
++        }
++        return GST_PAD_PROBE_REMOVE;
++    }, nullptr, nullptr);
++
+     gst_element_link_pads_full(audioConvert, "src", audioResample, "sink", GST_PAD_LINK_CHECK_NOTHING);
+     gst_element_link_pads_full(audioResample, "src", capsFilter, "sink", GST_PAD_LINK_CHECK_NOTHING);
+     gst_element_link_pads_full(capsFilter, "src", m_deInterleave.get(), "sink", GST_PAD_LINK_CHECK_NOTHING);
+@@ -416,7 +658,7 @@
+     g_object_set(source, "stream", memoryStream.get(), nullptr);
+ 
+     m_decodebin = makeGStreamerElement("decodebin"_s, "decodebin"_s);
+-    g_signal_connect(m_decodebin.get(), "autoplug-select", G_CALLBACK(decodebinAutoplugSelectCallback), nullptr);
++    g_signal_connect(m_decodebin.get(), "autoplug-select", G_CALLBACK(decodebinAutoplugSelectCallback), &m_ldsPadding);
+     g_signal_connect_swapped(m_decodebin.get(), "pad-added", G_CALLBACK(decodebinPadAddedCallback), this);
+ 
+     gst_bin_add_many(GST_BIN(m_pipeline.get()), source, m_decodebin.get(), nullptr);
+@@ -451,7 +693,7 @@
+     }
+ 
+     GST_DEBUG("Decoding done, transfering data to audio bus containing %d channels, each with %u frames", m_channels, m_channelSize);
+-    auto audioBus = AudioBus::create(m_channels, m_channelSize, true);
++    Ref audioBus = AudioBus::create(m_channels, m_channelSize, true);
+     audioBus->setSampleRate(m_sampleRate);
+ 
+     for (auto& [key, buffer] : m_buffers)
+@@ -459,6 +701,18 @@
+ 
+     m_buffers.clear();
+ 
++    if (ldsSafari() && m_fileSampleRate) {
++        if (m_ldsPadding.codec != LDSPadding::Codec::Other) {
++            RefPtr bus = ldsLeaveOutPadding(audioBus.get(), m_fileSampleRate, m_ldsPadding);
++            if (!bus)
++                return nullptr;
++            audioBus = bus.releaseNonNull();
++            audioBus->setSampleRate(m_sampleRate);
++        }
++        if (m_fileSampleRate != m_sampleRate)
++            audioBus = ldsConvertSampleRate(audioBus.get(), m_fileSampleRate, m_sampleRate);
++    }
++
+     if (mixToMono)
+         return AudioBus::createByMixingToMono(audioBus);
+     return audioBus;

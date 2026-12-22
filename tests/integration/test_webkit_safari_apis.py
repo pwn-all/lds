@@ -506,3 +506,17 @@ def test_ellipses_and_strokes_follow_coregraphics(url):
         [188.8837890625, 27.588191986083984, 64.36990356445312],
         25,
     ]
+
+
+@needs_webkit
+@pytest.mark.parametrize("dark", [True, False])
+def test_a_page_sees_the_devices_appearance_and_motion(url, dark):
+    """The profile's, whatever this host's desktop has; a page that follows neither keeps a white canvas."""
+    script = """const mq = q => matchMedia(q).matches, probe = document.body.appendChild(document.createElement('p'));
+      const color = scheme => { probe.style.cssText = `color-scheme: ${scheme}; color: CanvasText; background: Canvas`;
+        const s = getComputedStyle(probe); return [s.color, s.backgroundColor] };
+      return JSON.stringify([mq('(prefers-color-scheme: dark)'), mq('(prefers-reduced-motion: reduce)'),
+        color('light dark').join() === color('dark').join(), color('normal').join() === color('light').join()]);"""
+    env = {"color_scheme": "dark" if dark else "light", "reduced_motion": "reduce" if dark else "no-preference"}
+    for device in (IPHONE, MAC):
+        assert page(url, script, env=env, device=device) == [dark, dark, dark, True]

@@ -259,6 +259,76 @@ def test_transports_have_the_sides_and_certificates_of_the_description(reported)
         assert reported["remote"][side] == [1, printed[1 - side]]
 
 
+REPORTS = """
+const tone = () => {
+    const ac = new AudioContext(), d = ac.createMediaStreamDestination(), o = ac.createOscillator();
+    o.connect(d); o.start(); ac.resume(); return d.stream.getAudioTracks()[0];
+};
+const connected = async () => { for (let i = 0; i < 200 && [a, b].some(p => p.connectionState !== 'connected'); ++i) await sleep(50) };
+const reports = async p => Object.fromEntries([...(await p.getStats()).values()].filter(s => /^remote-(in|out)bound/.test(s.type)).map(s =>
+    [s.type.slice(7, -4) + ' ' + s.ssrc, [s.reportsSent ?? null, s.roundTripTimeMeasurements ?? 0, s.fractionLost ?? null, s.kind]]));
+// every stream has been reported on and measured, or 20 s have passed
+const heard = async (atA, atB) => {
+    for (let i = 0; i < 40; ++i) {
+        out.reports = [await reports(a), await reports(b)];
+        if ([atA, atB].every((n, k) => Object.values(out.reports[k]).filter(s => s[1] > 0).length >= n)) break;
+        await sleep(500);
+    }
+    out.rtp = [await rtp(a), await rtp(b)];
+};
+"""
+
+
+def test_each_stream_has_its_own_reports(signalling):
+    """A side that only receives measures the way too, and two senders of one kind do not share their reports."""
+    got = loopback(
+        signalling,
+        REPORTS
+        + "a.addTrack(tone(), stream); a.addTrack(tone(), stream); a.addTrack(t, stream); await negotiate(a, b); await connected(); await heard(3, 3);",
+    )
+    sent = {ssrc for _, ssrc, _ in got["rtp"][0]["sent"]}
+    assert len(sent) == 3
+    of_a, of_b = got["reports"]
+    assert set(of_a) == {f"inbound {ssrc}" for ssrc in sent} and set(of_b) == {f"outbound {ssrc}" for ssrc in sent}
+    for reports, measured, lost, _ in of_a.values():
+        assert reports is None and measured > 0 and lost == 0
+    for reports, measured, lost, _ in of_b.values():
+        assert reports > 0 and measured > 0 and lost is None
+    # video has a report every second, audio every five
+    sent = {kind: max(count for count, _, _, k in of_b.values() if k == kind) for kind in ("audio", "video")}
+    assert sent["video"] > 2 * sent["audio"]
+
+
+def test_reports_without_a_bundle(signalling):
+    got = loopback(
+        signalling,
+        REPORTS
+        + """
+const strip = d => ({type: d.type, sdp: d.sdp.replace(/a=group:BUNDLE[^\\r\\n]*\\r\\n/, '')});
+a.addTrack(tone(), stream); a.addTrack(t, stream); await a.setLocalDescription(); await b.setRemoteDescription(strip(a.localDescription));
+await b.setLocalDescription(); await a.setRemoteDescription(strip(b.localDescription)); await connected();
+out.transports = new Set(b.getTransceivers().map(x => x.receiver.transport)).size; await heard(2, 2);""",
+    )
+    assert got["transports"] == 2
+    assert all(measured > 0 for side in got["reports"] for _, measured, _, _ in side.values())
+    assert [len(side) for side in got["reports"]] == [2, 2]
+
+
+@pytest.mark.parametrize("number", [0xFFFFFFFE, 0xFFFFFFFF])
+def test_the_last_stream_numbers(signalling, number):
+    """A page may write any number into its description."""
+    got = loopback(
+        signalling,
+        """
+a.addTrack(t, stream); const o = await a.createOffer();
+await a.setLocalDescription({type: 'offer', sdp: o.sdp.split(/a=ssrc:(\\d+) /.exec(o.sdp)[1]).join('NUMBER')});
+await b.setRemoteDescription(a.localDescription); await b.setLocalDescription(); await a.setRemoteDescription(b.localDescription);
+await flows(1, 0);""".replace("NUMBER", str(number)),
+    )
+    assert f"a=ssrc:{number} cname" in got["sdp"][0]
+    assert [mid for mid, ssrc, frames in got["rtp"][1]["received"] if frames > 5] == ["0"]
+
+
 CERTIFICATES = """
 const make = extra => RTCPeerConnection.generateCertificate({...extra});
 const own = await make({name: 'ECDSA', namedCurve: 'P-256', expires: 100000}), now = Date.now();
@@ -376,9 +446,11 @@ PLANS = {
     # how often the peer's reports come, and what became of the lost packets
     "losses": "if (me === 'caller') { tracks(); await offer() } else await answer(tracks); await media();"
     " const last = {}; out.reports = {video: 0, audio: 0};"
-    " for (const end = performance.now() + 9000; performance.now() < end; await sleep(50))"
+    " const start = performance.now(), passed = () => (performance.now() - start) / 1000;"
+    " for (; passed() < 9 || (!out.reports.audio && passed() < 25); await sleep(50))"
     " for (const s of (await pc.getStats()).values()) if (s.type === 'remote-inbound-rtp' && last[s.kind] !== s.timestamp)"
     " { last[s.kind] = s.timestamp; ++out.reports[s.kind] }"
+    " out.reports.seconds = passed();"
     " for (const s of (await pc.getStats()).values()) if (/^(in|out)bound-rtp$/.test(s.type)) out[s.type[0] + s.kind] = s;",
 }
 
@@ -495,5 +567,5 @@ async def test_call_that_loses_packets(signalling):
     assert ours["iaudio"]["packetsLost"] > 0 and ours["iaudio"]["concealedSamples"] > 0
     assert ours["ivideo"]["packetsLost"] > 0 and ours["ivideo"]["nackCount"] > 0
     assert ours["ivideo"]["framesDecoded"] > 150  # of 25 a second
-    for side in (theirs, ours):
-        assert side["reports"]["video"] >= 5 and 1 <= side["reports"]["audio"] <= 4, side["reports"]
+    for reports in (theirs["reports"], ours["reports"]):  # audio's come 2.5 to 7.5 s apart, and some of them are lost
+        assert reports["video"] >= 5 and 1 <= reports["audio"] <= reports["seconds"] / 2.5 + 1, reports

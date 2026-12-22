@@ -93,18 +93,20 @@ FEATURES=(
 # GStreamer's WebRTC library (gst-plugins-bad) is not a build dependency of the package. Without its -dev package on
 # the host, the Ubuntu packages are unpacked into the build directory, and what runs is installed into the prefix (no
 # package of the host changes).
-DEV_PC=(gstreamer-webrtc-1.0)
-DEV_DEBS=(libgstreamer-plugins-bad1.0-0 libgstreamer-plugins-bad1.0-dev)
+# libaom is Safari's AV1 encoder of WebCodecs (LDSLibaomEncoder.cpp); GStreamer's plugin of the runtime needs the same
+# library.
+DEV_PC=(gstreamer-webrtc-1.0 aom)
+DEV_DEBS=(libgstreamer-plugins-bad1.0-0 libgstreamer-plugins-bad1.0-dev libaom3 libaom-dev)
 
 DEPS="$BUILD/lds-deps"
 DEPS_LIB=""
 if ! pkg-config --exists "${DEV_PC[@]}"; then
-  if [ ! -e "$DEPS/.done" ]; then
+  if [ "$(cat "$DEPS/.done" 2>/dev/null)" != "${DEV_DEBS[*]}" ]; then
     rm -rf "$DEPS" && mkdir -p "$DEPS/debs"
     (cd "$DEPS/debs" && apt-get download "${DEV_DEBS[@]}")
     for d in "$DEPS"/debs/*.deb; do dpkg-deb -x "$d" "$DEPS/root"; done
     for pc in "$DEPS"/root/usr/lib/*/pkgconfig/*.pc; do sed -i "s|^prefix=.*|prefix=$DEPS/root/usr|" "$pc"; done
-    touch "$DEPS/.done"
+    echo "${DEV_DEBS[*]}" > "$DEPS/.done"
   fi
   DEPS_LIB="$(dirname "$(ls -d "$DEPS"/root/usr/lib/*/pkgconfig)")"
   export PKG_CONFIG_PATH="$DEPS_LIB/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
@@ -202,10 +204,14 @@ RUNTIME_DEBS=(gstreamer1.0-plugins-bad libgstreamer-plugins-bad1.0-0 gstreamer1.
 X264_DEB="$(apt-cache depends gstreamer1.0-plugins-ugly | awk '/Depends: libx264-[0-9]+/{print $2; exit}')"
 [ -n "$X264_DEB" ] || { echo "could not find libx264 package for gstreamer1.0-plugins-ugly" >&2; exit 1; }
 RUNTIME_DEBS+=("$X264_DEB")
-RUNTIME_PLUGINS=(webrtc srtp nice libav videoparsersbad aom opusparse mpegtsdemux x264 hls transcode
+# HEVC encoding: every Apple device records it (MediaRecorder) and encodes it (WebCodecs).
+X265_DEB="$(apt-cache depends gstreamer1.0-plugins-bad | awk '/Depends: libx265-[0-9]+/{print $2; exit}')"
+[ -n "$X265_DEB" ] || { echo "could not find libx265 package for gstreamer1.0-plugins-bad" >&2; exit 1; }
+RUNTIME_DEBS+=("$X265_DEB")
+RUNTIME_PLUGINS=(webrtc srtp nice libav videoparsersbad aom opusparse mpegtsdemux x264 x265 hls transcode
                  opengl)
 RUNTIME_LIBS=(libgstwebrtc-1.0 libgstwebrtcnice-1.0 libgstsctp-1.0 libnice libsrtp2 libgupnp-igd-1.6 libgupnp-1.6
-              libgssdp-1.6 libgstcodecparsers-1.0 libx264 libgstmpegts-1.0 libgstadaptivedemux-1.0 libgsturidownloader-1.0
+              libgssdp-1.6 libgstcodecparsers-1.0 libx264 libx265 libgstmpegts-1.0 libgstadaptivedemux-1.0 libgsturidownloader-1.0
               libgraphene-1.0)
 # Ubuntu 26.04 moved libgstcodecparsers out of libgstreamer-plugins-bad1.0-0.
 if apt-cache show libgstreamer-plugins-extra1.0-0 >/dev/null 2>&1; then
@@ -333,11 +339,12 @@ if [ ! -e "$CORE_MATH/.done-$CORE_MATH_COMMIT" ]; then
   "${CC:-cc}" -shared -Wl,-soname,libcr.so -o "$CORE_MATH/libcr.so" "$CORE_MATH"/obj/*.o -lm
   touch "$CORE_MATH/.done-$CORE_MATH_COMMIT"
 fi
-# The library "apple" (JSC_ldsMathLibrary=apple, patch 0180): the same functions, with Apple's own inverse hyperbolic
-# ones (math/apple.c; without contraction: each fused multiply-add is written out there).
+# The library "apple" (JSC_ldsMathLibrary=apple, patch 0180): the same functions, with Apple's own acos, atan, tan and
+# inverse hyperbolic ones (math/apple.c; without contraction: each fused multiply-add is written out there).
 nice -n 10 "${CC:-cc}" -O2 -fPIC -std=gnu11 -ffp-contract=off -Wall -c "$HERE/math/apple.c" -o "$CORE_MATH/apple.o"
 "${CC:-cc}" -shared -Wl,-soname,libapple.so -Wl,-z,defs -o "$CORE_MATH/libapple.so" "$CORE_MATH/apple.o" \
-  $(find "$CORE_MATH/obj" -name '*.o' ! -name acosh.o ! -name asinh.o ! -name atanh.o | sort) -lm
+  $(find "$CORE_MATH/obj" -name '*.o' ! -name acos.o ! -name acosh.o ! -name asinh.o ! -name atan.o ! -name atanh.o \
+    ! -name tan.o | sort) -lm
 
 # GitHub's archive of a commit (its SHA-256 pinned) unpacked into a directory: archive URL DIR SHA256
 github_archive() {

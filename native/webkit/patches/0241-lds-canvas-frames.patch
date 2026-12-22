@@ -1,0 +1,147 @@
+Subject: [PATCH] LDS: keep a canvas's context when its frames are read
+
+--- a/Source/WebCore/platform/VideoFrame.h
++++ b/Source/WebCore/platform/VideoFrame.h
+@@ -78,6 +78,9 @@
+ 
+     static RefPtr<VideoFrame> fromNativeImage(NativeImage&);
+     static RefPtr<VideoFrame> createFromPixelBuffer(Ref<PixelBuffer>&&, PlatformVideoColorSpace&& = { });
++#if USE(GSTREAMER)
++    WEBCORE_EXPORT static RefPtr<VideoFrame> createFromCanvasImage(NativeImage&);
++#endif
+     static RefPtr<VideoFrame> createNV12(std::span<const uint8_t>, size_t width, size_t height, const ComputedPlaneLayout&, const ComputedPlaneLayout&, PlatformVideoColorSpace&&);
+     static RefPtr<VideoFrame> createRGBA(std::span<const uint8_t>, size_t width, size_t height, const ComputedPlaneLayout&, PlatformVideoColorSpace&&);
+     static RefPtr<VideoFrame> createBGRA(std::span<const uint8_t>, size_t width, size_t height, const ComputedPlaneLayout&, PlatformVideoColorSpace&&);
+--- a/Source/WebCore/platform/graphics/gstreamer/VideoFrameGStreamer.cpp
++++ b/Source/WebCore/platform/graphics/gstreamer/VideoFrameGStreamer.cpp
+@@ -27,7 +27,9 @@
+ #include "BitmapImage.h"
+ #include "GLContext.h"
+ #include "GStreamerCommon.h"
++#include "TypedArrayPixelBuffer.h"
+ #include "GStreamerVideoFrameConverter.h"
++#include "LDSSafari.h"
+ #include "GraphicsContext.h"
+ #include "ImageGStreamer.h"
+ #include "ImageOrientation.h"
+@@ -144,8 +146,15 @@
+     return { videoInfo, { } };
+ }
+ 
+-RefPtr<VideoFrame> VideoFrame::createFromPixelBuffer(Ref<PixelBuffer>&& pixelBuffer, PlatformVideoColorSpace&&)
++RefPtr<VideoFrame> VideoFrame::createFromPixelBuffer(Ref<PixelBuffer>&& pixelBuffer, PlatformVideoColorSpace&& colorSpace)
+ {
++    // Local Device Studio: Safari's frame has the colour space of its caller, which gives a canvas none.
++    if (ldsSafari()) {
++        RefPtr frame = VideoFrameGStreamer::createFromPixelBuffer(WTF::move(pixelBuffer), { }, 1, { }, { });
++        if (!frame)
++            return nullptr;
++        return frame->withColorSpace(WTF::move(colorSpace));
++    }
+     // Setting the colorSpace on the caps leads to VP8 full-cycle webcodecs test failures, so don't do that for the time being.
+     return VideoFrameGStreamer::createFromPixelBuffer(WTF::move(pixelBuffer), { }, 1, { }, { });
+ }
+@@ -167,11 +176,58 @@
+     return ImageGStreamer::create(WTF::move(convertedSample));
+ }
+ 
++static RefPtr<VideoFrameGStreamer> frameFromImagePixels(NativeImage&);
++
++// Local Device Studio: Safari draws a picture into an ARGB buffer without an alpha channel, which a page reads as RGBA.
++static RefPtr<VideoFrame> ldsFrameFromImage(NativeImage& image)
++{
++    auto platformImage = image.platformImage();
++    if (platformImage->isTextureBacked() && !PlatformDisplay::sharedDisplay().skiaGLContext()->makeContextCurrent())
++        return nullptr;
++    auto size = image.size();
++    auto info = SkImageInfo::Make(size.width(), size.height(), kRGBA_8888_SkColorType, kPremul_SkAlphaType, SkColorSpace::MakeSRGB());
++    RefPtr pixels = ByteArrayPixelBuffer::tryCreate({ AlphaPremultiplication::Premultiplied, PixelFormat::RGBA8, DestinationColorSpace::SRGB() }, size);
++    if (!pixels || !platformImage->readPixels(image.grContext(), info, pixels->bytes().data(), info.minRowBytes(), 0, 0))
++        return nullptr;
++    auto bytes = pixels->bytes();
++    for (size_t i = 3; i < bytes.size(); i += 4)
++        bytes[i] = 255;
++    VideoFrameGStreamer::CreateOptions options;
++    options.presentationTime = MediaTime::zeroTime();
++    RefPtr frame = VideoFrameGStreamer::createFromPixelBuffer(pixels.releaseNonNull(), { }, 1, options, { });
++    if (!frame)
++        return nullptr;
++    PlatformVideoColorSpace colorSpace;
++    colorSpace.fullRange = true;
++    return frame->withColorSpace(WTF::move(colorSpace));
++}
++
+ RefPtr<VideoFrame> VideoFrame::fromNativeImage(NativeImage& image)
+ {
+     if (!ensureGStreamerInitialized()) [[unlikely]]
+         return nullptr;
+ 
++    if (ldsSafari())
++        return ldsFrameFromImage(image);
++    return frameFromImagePixels(image);
++}
++
++RefPtr<VideoFrame> VideoFrame::createFromCanvasImage(NativeImage& image)
++{
++    if (!ensureGStreamerInitialized()) [[unlikely]]
++        return nullptr;
++
++    RefPtr frame = frameFromImagePixels(image);
++    if (!frame || !ldsSafari())
++        return frame;
++    PlatformVideoColorSpace colorSpace;
++    colorSpace.fullRange = true;
++    return frame->withColorSpace(WTF::move(colorSpace));
++}
++
++static RefPtr<VideoFrameGStreamer> frameFromImagePixels(NativeImage& image)
++{
++
+     ensureVideoFrameDebugCategoryInitialized();
+     GST_CAT_DEBUG(GST_CAT_PERFORMANCE, "Creating VideoFrame from native image");
+ 
+@@ -816,8 +872,19 @@
+     return convertSampleToImage(m_sample, m_info.info);
+ }
+ 
++Ref<VideoFrameGStreamer> VideoFrameGStreamer::withColorSpace(PlatformVideoColorSpace&& colorSpace)
++{
++    CreateOptions options { presentationSize(), std::optional<Info> { m_info } };
++    options.presentationTime = presentationTime();
++    options.rotation = rotation();
++    return adoptRef(*new VideoFrameGStreamer(m_sample, options, WTF::move(colorSpace)));
++}
++
+ Ref<VideoFrame> VideoFrameGStreamer::clone()
+ {
++    if (ldsSafari())
++        return withColorSpace(PlatformVideoColorSpace { colorSpace() });
++
+     CreateOptions options;
+     options.info = m_info;
+     options.presentationTime = presentationTime();
+--- a/Source/WebCore/platform/graphics/gstreamer/VideoFrameGStreamer.h
++++ b/Source/WebCore/platform/graphics/gstreamer/VideoFrameGStreamer.h
+@@ -70,6 +70,7 @@
+ 
+     static Ref<VideoFrameGStreamer> createWrappedSample(const GRefPtr<GstSample>&, std::optional<CreateOptions> = std::nullopt);
+ 
++    Ref<VideoFrameGStreamer> withColorSpace(PlatformVideoColorSpace&&);
+     static RefPtr<VideoFrameGStreamer> createFromPixelBuffer(Ref<PixelBuffer>&&, const IntSize& destinationSize, double frameRate, const CreateOptions&, PlatformVideoColorSpace&& = { });
+ 
+     void setFrameRate(double);
+--- a/Source/WebKit/WebProcess/GPU/graphics/RemoteGraphicsContextGLProxy.cpp
++++ b/Source/WebKit/WebProcess/GPU/graphics/RemoteGraphicsContextGLProxy.cpp
+@@ -209,6 +209,12 @@
+     ASSERT(isMainRunLoop());
+     if (isContextLost())
+         return nullptr;
++#if USE(GSTREAMER)
++    // Local Device Studio: the media pipelines run in this process and have no use for a remote frame. The reply was
++    // also refused, which lost the context of every WebGL canvas that was captured or made into a frame.
++    RefPtr image = copyNativeImageYFlipped(buffer);
++    return image ? WebCore::VideoFrame::createFromCanvasImage(*image) : nullptr;
++#endif
+     auto sendResult = sendSync(Messages::RemoteGraphicsContextGL::SurfaceBufferToVideoFrame(buffer));
+     if (!sendResult.succeeded()) {
+         markContextLost();

@@ -5,6 +5,11 @@ other names stopped the process. A data section went away with its last channel.
 on from the applied local description, an offer made before the last one can be applied, and a rollback takes the names
 it brought away.
 
+A stopped transceiver keeps its section, refused, until another one takes the place; a section that the peer refuses has
+no transport, and the refusal of the data section ends its channels. A channel that is closed before it opened is closed
+at once, and leaves nothing in the next offer. The fingerprints of a description reach the DTLS transport. After an
+answer without the group of its offer each section has a transport that gathers and connects.
+
 --- a/ext/webrtc/gstwebrtcbin.c
 +++ b/ext/webrtc/gstwebrtcbin.c
 @@ -32,7 +32,9 @@
@@ -18,25 +23,736 @@ it brought away.
  #include <gst/rtp/rtp.h>
  
  #include <stdio.h>
-@@ -3828,12 +3830,15 @@
-       && gst_sdp_message_medias_len (msg) != bundle_idx;
-   guint last_data_index = G_MAXUINT;
+@@ -760,9 +762,6 @@
+ static gboolean
+ transceiver_match_for_mline (GstWebRTCRTPTransceiver * trans, guint * mline)
+ {
+-  if (trans->stopped)
+-    return FALSE;
+-
+   return trans->mline == *mline;
+ }
  
-+  if (last_offer)
-+    last_data_index = _message_get_datachannel_index (last_offer);
+@@ -809,6 +808,45 @@
+   return trans;
+ }
+ 
++/* LDS: stopped, and its section refused or never there. Until then it counts
++ * like any other. */
++static gboolean
++_transceiver_is_gone (GstWebRTCRTPTransceiver * trans)
++{
++  return trans->stopped && trans->mline == G_MAXUINT;
++}
 +
++/* LDS: one of the sides refused the section in the descriptions in force. The
++ * next new transceiver takes it. */
++static gboolean
++_section_is_free (GstWebRTCBin * webrtc, guint idx, const GstSDPMedia * media)
++{
++  const GstWebRTCSessionDescription *descs[] = {
++    webrtc->current_local_description, webrtc->current_remote_description
++  };
++  guint i;
++
++  for (i = 0; i < G_N_ELEMENTS (descs); i++) {
++    if (descs[i] && _media_has_same_mid (descs[i]->sdp, idx, media)
++        && _media_is_rejected (gst_sdp_message_get_media (descs[i]->sdp, idx)))
++      return TRUE;
++  }
++  return FALSE;
++}
++
++/* LDS: a BUNDLE group has the first transport, whichever section it starts
++ * with */
++static guint
++_get_bundle_head (GstWebRTCSessionDescription * desc, guint idx)
++{
++  GStrv bundled = NULL;
++
++  if (desc && _parse_bundle (desc->sdp, &bundled, NULL) && bundled)
++    _get_bundle_index (desc->sdp, bundled, &idx);
++  g_strfreev (bundled);
++  return idx;
++}
++
+ typedef gboolean (*FindTransportFunc) (TransportStream * p1,
+     gconstpointer data);
+ 
+@@ -1309,7 +1347,7 @@
+     GstWebRTCICETransport *transport;
+     GstWebRTCICEConnectionState ice_state;
+ 
+-    if (rtp_trans->stopped) {
++    if (_transceiver_is_gone (rtp_trans)) {
+       GST_TRACE_OBJECT (webrtc, "transceiver %p stopped", rtp_trans);
+       continue;
+     }
+@@ -1398,7 +1436,7 @@
+     WebRTCTransceiver *trans = WEBRTC_TRANSCEIVER (rtp_trans);
+     TransportStream *stream = trans->stream;
+ 
+-    if (rtp_trans->stopped || stream == NULL) {
++    if (_transceiver_is_gone (rtp_trans) || stream == NULL) {
+       GST_TRACE_OBJECT (webrtc, "transceiver %p stopped or unassociated",
+           rtp_trans);
+       continue;
+@@ -1486,7 +1524,7 @@
+     GstWebRTCICEConnectionState ice_state;
+     GstWebRTCDTLSTransportState dtls_state;
+ 
+-    if (rtp_trans->stopped) {
++    if (_transceiver_is_gone (rtp_trans)) {
+       GST_TRACE_OBJECT (webrtc, "transceiver %p stopped", rtp_trans);
+       continue;
+     }
+@@ -1839,12 +1877,12 @@
+     trans = g_ptr_array_index (webrtc->priv->transceivers, i);
+ 
+     if (trans->stopped) {
+-      /* FIXME: If t is stopped and is associated with an m= section according to
++      /* If t is stopped and is associated with an m= section according to
+        * [JSEP] (section 3.4.1.), but the associated m= section is not yet
+        * rejected in connection's currentLocalDescription or
+        * currentRemoteDescription , return "true". */
+-      GST_FIXME_OBJECT (webrtc,
+-          "check if the transceiver is rejected in descriptions");
++      if (!_transceiver_is_gone (trans))
++        return TRUE;
+     } else {
+       const GstSDPMedia *media;
+       GstWebRTCRTPTransceiverDirection local_dir, remote_dir;
+@@ -2112,7 +2150,12 @@
+           GST_CAPS_INTERSECT_FIRST);
+       gst_clear_caps (&caps);
+ 
+-      if (gst_caps_is_empty (intersection)) {
++      if (gst_caps_is_empty (intersection)
++          && g_object_get_data (G_OBJECT (rtp_trans), "lds-linked")) {
++        /* LDS: the encoder changes with the description. */
++        gst_clear_caps (&intersection);
++        caps = gst_caps_ref (codec_preferences);
++      } else if (gst_caps_is_empty (intersection)) {
+         g_set_error (error, GST_WEBRTC_ERROR,
+             GST_WEBRTC_ERROR_INTERNAL_FAILURE,
+             "Caps negotiation on pad %s failed against codec preferences",
+@@ -2678,12 +2721,11 @@
+     webrtc_data_channel_link_to_sctp (channel, webrtc->priv->sctp_transport);
+ 
+     g_ptr_array_add (webrtc->priv->pending_data_channels, channel);
++    g_signal_connect (channel, "notify::ready-state",
++        G_CALLBACK (_on_data_channel_ready_state), webrtc);
+   }
+   DC_UNLOCK (webrtc);
+ 
+-  g_signal_connect (channel, "notify::ready-state",
+-      G_CALLBACK (_on_data_channel_ready_state), webrtc);
+-
+   sink_pad = gst_element_get_static_pad (channel->sink_bin, "sink");
+   if (gst_pad_link (pad, sink_pad) != GST_PAD_LINK_OK)
+     GST_WARNING_OBJECT (channel, "Failed to link sctp pad %s with channel %"
+@@ -3479,7 +3521,7 @@
+ 
+   rtp_session_idx = bundled_mids ? bundle_idx : media_idx;
+ 
+-  bundle_only = bundled_mids && bundle_idx != media_idx
++  bundle_only = bundled_mids && strchr (bundled_mids->str, ' ')
+       && webrtc->bundle_policy == GST_WEBRTC_BUNDLE_POLICY_MAX_BUNDLE;
+ 
+   caps = _find_codec_preferences (webrtc, trans, media_idx, error);
+@@ -3562,7 +3604,7 @@
+   g_free (ufrag);
+   g_free (pwd);
+ 
+-  gst_sdp_media_set_port_info (media, bundle_only || trans->stopped ? 0 : 9, 0);
++  gst_sdp_media_set_port_info (media, bundle_only ? 0 : 9, 0);
+   gst_sdp_media_set_proto (media, "UDP/TLS/RTP/SAVPF");
+   gst_sdp_media_add_connection (media, "IN", "IP4", "0.0.0.0", 0, 0);
+ 
+@@ -3816,39 +3858,71 @@
+   return media_mapping;
+ }
+ 
++/* LDS: as in libwebrtc, a refused section keeps the codecs of the one it is
++ * like */
++static void
++_add_refused_media (GstWebRTCBin * webrtc, GstSDPMessage * msg,
++    const GstSDPMedia * like, const gchar * bundle_ufrag,
++    const gchar * bundle_pwd, const gchar * setup)
++{
++  static const gchar *left_out[] = { "candidate", "end-of-candidates",
++    "ice-ufrag", "ice-pwd", "fingerprint", "setup", "bundle-only", "sendrecv",
++    "sendonly", "recvonly", "inactive", "msid", "ssrc", "ssrc-group", "rid",
++    "simulcast", NULL
++  };
++  TransportStream *stream = _find_transport_for_session (webrtc, 0);
++  GstSDPMedia *media = NULL;
++  gchar *ufrag, *pwd;
++  guint i;
++
++  gst_sdp_media_copy (like, &media);
++  for (i = gst_sdp_media_attributes_len (media); i > 0; i--) {
++    if (g_strv_contains (left_out, gst_sdp_media_get_attribute (media,
++                i - 1)->key))
++      gst_sdp_media_remove_attribute (media, i - 1);
++  }
++  if (bundle_ufrag && bundle_pwd) {
++    ufrag = g_strdup (bundle_ufrag);
++    pwd = g_strdup (bundle_pwd);
++  } else {
++    _generate_ice_credentials (&ufrag, &pwd);
++  }
++  gst_sdp_media_add_attribute (media, "ice-ufrag", ufrag);
++  gst_sdp_media_add_attribute (media, "ice-pwd", pwd);
++  g_free (ufrag);
++  g_free (pwd);
++  if (stream)
++    _add_fingerprint_to_media (stream->transport, media);
++  gst_sdp_media_add_attribute (media, "setup", setup);
++  if (g_strcmp0 (gst_sdp_media_get_media (media), "application"))
++    gst_sdp_media_add_attribute (media, "inactive", "");
++  gst_sdp_media_set_port_info (media, 0, 0);
++  gst_sdp_message_add_media (msg, media);
++  gst_sdp_media_free (media);
++}
++
+ static gboolean
+ _add_data_channel_offer (GstWebRTCBin * webrtc, GstSDPMessage * msg,
+-    GstSDPMedia * media, GString * bundled_mids, guint bundle_idx,
++    GstSDPMedia * media, const GstSDPMedia * last_media, GString * bundled_mids,
+     gchar * bundle_ufrag, gchar * bundle_pwd, GHashTable * all_mids)
+ {
+-  GstSDPMessage *last_offer = _get_latest_self_generated_sdp (webrtc);
+   gchar *ufrag, *pwd, *sdp_mid;
+   gboolean bundle_only = bundled_mids
+       && webrtc->bundle_policy == GST_WEBRTC_BUNDLE_POLICY_MAX_BUNDLE
+-      && gst_sdp_message_medias_len (msg) != bundle_idx;
+-  guint last_data_index = G_MAXUINT;
++      && strchr (bundled_mids->str, ' ');
+ 
    /* add data channel support */
 -  if (webrtc->priv->data_channels->len == 0)
 +  /* LDS: a section in force stays without an open channel */
-+  if (webrtc->priv->data_channels->len == 0 && last_data_index == G_MAXUINT)
++  if (webrtc->priv->data_channels->len == 0 && !last_media)
      return FALSE;
  
-   if (last_offer) {
+-  if (last_offer) {
 -    last_data_index = _message_get_datachannel_index (last_offer);
-     if (last_data_index < G_MAXUINT) {
-       g_assert (last_data_index < gst_sdp_message_medias_len (last_offer));
-       /* XXX: is this always true when recycling transceivers?
-@@ -6347,35 +6352,20 @@
+-    if (last_data_index < G_MAXUINT) {
+-      g_assert (last_data_index < gst_sdp_message_medias_len (last_offer));
+-      /* XXX: is this always true when recycling transceivers?
+-       * i.e. do we always put the data channel in the same mline */
+-      g_assert (last_data_index == gst_sdp_message_medias_len (msg));
+-    }
+-  }
+-
+   /* mandated by JSEP */
+   gst_sdp_media_add_attribute (media, "setup", "actpass");
+ 
+   /* FIXME: only needed when restarting ICE */
+-  if (last_offer && last_data_index < G_MAXUINT) {
+-    ufrag = g_strdup (_media_get_ice_ufrag (last_offer, last_data_index));
+-    pwd = g_strdup (_media_get_ice_pwd (last_offer, last_data_index));
++  if (last_media && !_media_is_rejected (last_media)) {
++    ufrag = g_strdup (gst_sdp_media_get_attribute_val (last_media, "ice-ufrag"));
++    pwd = g_strdup (gst_sdp_media_get_attribute_val (last_media, "ice-pwd"));
+   } else {
+     if (webrtc->bundle_policy == GST_WEBRTC_BUNDLE_POLICY_NONE) {
+       _generate_ice_credentials (&ufrag, &pwd);
+@@ -3868,17 +3942,12 @@
+   gst_sdp_media_add_connection (media, "IN", "IP4", "0.0.0.0", 0, 0);
+   gst_sdp_media_add_format (media, "webrtc-datachannel");
+ 
+-  if (bundle_idx != gst_sdp_message_medias_len (msg))
++  if (bundle_only)
+     gst_sdp_media_add_attribute (media, "bundle-only", NULL);
+ 
+-  if (last_offer && last_data_index < G_MAXUINT) {
+-    const GstSDPMedia *last_data_media;
+-    const gchar *mid;
+-
+-    last_data_media = gst_sdp_message_get_media (last_offer, last_data_index);
+-    mid = gst_sdp_media_get_attribute_val (last_data_media, "mid");
+-
+-    gst_sdp_media_add_attribute (media, "mid", mid);
++  if (last_media) {
++    gst_sdp_media_add_attribute (media, "mid",
++        gst_sdp_media_get_attribute_val (last_media, "mid"));
+   } else {
+     /* Make sure to avoid mid collisions */
+     while (TRUE) {
+@@ -3975,17 +4044,71 @@
+     g_strfreev (last_bundle);
+   }
+ 
+-  /* FIXME: recycle transceivers */
+-
+   /* Fill up the renegotiated streams first */
+   if (last_offer) {
++    guint data_index = G_MAXUINT;
++
++    /* LDS: data keeps its section. A refused one opens again with the next
++     * channel. */
++    for (i = 0; i < gst_sdp_message_medias_len (last_offer); i++) {
++      const GstSDPMedia *last_media = gst_sdp_message_get_media (last_offer, i);
++
++      if (g_strcmp0 (gst_sdp_media_get_media (last_media), "application"))
++        continue;
++      if (!_media_is_rejected (last_media)
++          && !_section_is_free (webrtc, i, last_media)) {
++        data_index = i;
++        break;
++      }
++      if (data_index == G_MAXUINT && webrtc->priv->data_channels->len > 0)
++        data_index = i;
++    }
++
+     for (i = 0; i < gst_sdp_message_medias_len (last_offer); i++) {
+       GstWebRTCRTPTransceiver *trans = NULL;
+       const GstSDPMedia *last_media;
+ 
+       last_media = gst_sdp_message_get_media (last_offer, i);
+ 
+-      if (g_strcmp0 (gst_sdp_media_get_media (last_media), "audio") == 0
++      if ((g_strcmp0 (gst_sdp_media_get_media (last_media), "audio") == 0
++              || g_strcmp0 (gst_sdp_media_get_media (last_media),
++                  "video") == 0)
++          && _section_is_free (webrtc, i, last_media)) {
++        guint j;
++
++        /* LDS: the next new transceiver takes the section, under a new name */
++        for (j = 0; media_idx == i && j < webrtc->priv->transceivers->len; j++) {
++          GstSDPMedia media = { 0, };
++
++          trans = g_ptr_array_index (webrtc->priv->transceivers, j);
++          if (trans->mid || trans->stopped
++              || WEBRTC_TRANSCEIVER (trans)->mline_locked
++              || g_list_find (seen_transceivers, trans))
++            continue;
++
++          if (webrtc->bundle_policy == GST_WEBRTC_BUNDLE_POLICY_NONE) {
++            media_mapping =
++                g_array_new (FALSE, FALSE,
++                sizeof (struct media_payload_map_item));
++          }
++          gst_sdp_media_init (&media);
++          if (sdp_media_from_transceiver (webrtc, &media, NULL, trans,
++                  media_idx, bundled_mids, 0, bundle_ufrag, bundle_pwd,
++                  media_mapping, all_mids, &no_more_mlines, error)) {
++            gst_sdp_media_add_attribute (&media, "rtcp-mux-only", "");
++            gst_sdp_message_add_media (ret, &media);
++            seen_transceivers = g_list_prepend (seen_transceivers, trans);
++            media_idx++;
++          }
++          gst_sdp_media_uninit (&media);
++          if (webrtc->bundle_policy == GST_WEBRTC_BUNDLE_POLICY_NONE) {
++            g_array_free (media_mapping, TRUE);
++            media_mapping = NULL;
++          }
++          if (*error)
++            goto cancel_offer;
++        }
++      } else if (g_strcmp0 (gst_sdp_media_get_media (last_media), "audio") == 0
+           || g_strcmp0 (gst_sdp_media_get_media (last_media), "video") == 0) {
+         const gchar *last_mid;
+         int j;
+@@ -4004,6 +4127,11 @@
+           else
+             mid = wtrans->pending_mid;
+ 
++          if (mid && g_strcmp0 (mid, last_mid) == 0 && trans->stopped) {
++            seen_transceivers = g_list_prepend (seen_transceivers, trans);
++            break;
++          }
++
+           if (mid && g_strcmp0 (mid, last_mid) == 0) {
+             GstSDPMedia media;
+ 
+@@ -4059,18 +4187,28 @@
+             break;
+           }
+         }
+-      } else if (g_strcmp0 (gst_sdp_media_get_media (last_media),
+-              "application") == 0) {
++      } else if (i == data_index) {
+         GstSDPMedia media = { 0, };
+         gst_sdp_media_init (&media);
+-        if (_add_data_channel_offer (webrtc, ret, &media, bundled_mids, 0,
+-                bundle_ufrag, bundle_pwd, all_mids)) {
++        if (_add_data_channel_offer (webrtc, ret, &media, last_media,
++                bundled_mids, bundle_ufrag, bundle_pwd, all_mids)) {
+           gst_sdp_message_add_media (ret, &media);
+           media_idx++;
+         } else {
+           gst_sdp_media_uninit (&media);
+         }
+       }
++
++      /* LDS: a section never leaves the description */
++      if (media_idx == i) {
++        const gchar *mid = gst_sdp_media_get_attribute_val (last_media, "mid");
++
++        _add_refused_media (webrtc, ret, last_media, bundle_ufrag, bundle_pwd,
++            "actpass");
++        if (mid)
++          g_hash_table_insert (all_mids, g_strdup (mid), NULL);
++        media_idx++;
++      }
+     }
+   }
+ 
+@@ -4083,6 +4221,12 @@
+     if (g_list_find (seen_transceivers, trans))
+       continue;
+ 
++    /* LDS: a stopped one gets no section any more */
++    if (trans->stopped) {
++      seen_transceivers = g_list_prepend (seen_transceivers, trans);
++      continue;
++    }
++
+     if (trans->mid) {
+       if (g_hash_table_contains (all_mids, trans->mid)) {
+         g_set_error (error, GST_WEBRTC_ERROR, GST_WEBRTC_ERROR_INTERNAL_FAILURE,
+@@ -4151,8 +4295,8 @@
+         if (_message_get_datachannel_index (ret) == G_MAXUINT) {
+           GstSDPMedia media = { 0, };
+           gst_sdp_media_init (&media);
+-          if (_add_data_channel_offer (webrtc, ret, &media, bundled_mids, 0,
+-                  bundle_ufrag, bundle_pwd, all_mids)) {
++          if (_add_data_channel_offer (webrtc, ret, &media, NULL,
++                  bundled_mids, bundle_ufrag, bundle_pwd, all_mids)) {
+             if (no_more_mlines) {
+               g_set_error (error, GST_WEBRTC_ERROR,
+                   GST_WEBRTC_ERROR_INTERNAL_FAILURE,
+@@ -4243,7 +4387,8 @@
+   if (bundled_mids) {
+     gchar *mids = g_string_free (bundled_mids, FALSE);
+ 
+-    gst_sdp_message_add_attribute (ret, "group", mids);
++    if (strchr (mids, ' '))
++      gst_sdp_message_add_attribute (ret, "group", mids);
+     g_free (mids);
+     bundled_mids = NULL;
+   }
+@@ -4430,6 +4575,7 @@
+   gchar *bundle_pwd = NULL;
+   GList *seen_transceivers = NULL;
+   GstSDPMessage *last_answer = _get_latest_self_generated_sdp (webrtc);
++  gboolean has_data = FALSE;
+ 
+   if (!webrtc->pending_remote_description) {
+     g_set_error_literal (error, GST_WEBRTC_ERROR,
+@@ -4450,6 +4596,8 @@
+           "Bundle tag is %s but no media found matching", bundled[0]);
+       goto out;
+     }
++    /* LDS: a group has the first transport whichever section it starts with */
++    bundle_idx = 0;
+ 
+     if (webrtc->bundle_policy != GST_WEBRTC_BUNDLE_POLICY_NONE) {
+       bundled_mids = g_string_new ("BUNDLE");
+@@ -4512,7 +4660,8 @@
+       gchar *ufrag, *pwd;
+ 
+       /* FIXME: deal with ICE restarts */
+-      if (last_answer && i < gst_sdp_message_medias_len (last_answer)) {
++      if (_media_has_same_mid (last_answer, i, offer_media)
++          && !_media_is_rejected (gst_sdp_message_get_media (last_answer, i))) {
+         ufrag = g_strdup (_media_get_ice_ufrag (last_answer, i));
+         pwd = g_strdup (_media_get_ice_pwd (last_answer, i));
+       } else {
+@@ -4552,11 +4701,16 @@
+           "transceiver direction");
+       goto rejected;
+     }
++    if (_media_is_rejected (offer_media))
++      goto rejected;
+     _media_replace_setup (media, answer_setup);
+ 
+     if (g_strcmp0 (gst_sdp_media_get_media (offer_media), "application") == 0) {
+       int sctp_port;
+ 
++      /* LDS: one section carries the channels, as in libwebrtc */
++      if (has_data)
++        goto rejected;
+       if (gst_sdp_media_formats_len (offer_media) != 1) {
+         GST_WARNING_OBJECT (webrtc, "Could not find a format in the m= line "
+             "for webrtc-datachannel");
+@@ -4589,6 +4743,7 @@
+ 
+       _add_fingerprint_to_media (webrtc->priv->sctp_transport->transport,
+           media);
++      has_data = TRUE;
+     } else if (g_strcmp0 (gst_sdp_media_get_media (offer_media), "audio") == 0
+         || g_strcmp0 (gst_sdp_media_get_media (offer_media), "video") == 0) {
+       GstCaps *offer_caps, *answer_caps = NULL;
+@@ -4618,7 +4773,8 @@
+         goto rejected;
+       }
+ 
+-      if (last_answer && i < gst_sdp_message_medias_len (last_answer)) {
++      if (_media_has_same_mid (last_answer, i, offer_media)
++          && !_media_is_rejected (gst_sdp_message_get_media (last_answer, i))) {
+         const GstSDPMedia *last_media =
+             gst_sdp_message_get_media (last_answer, i);
+         const gchar *last_mid =
+@@ -4748,11 +4904,12 @@
+       else
+         GST_INFO_OBJECT (webrtc, "media %u rejected", i);
+       gst_sdp_media_free (media);
+-      gst_sdp_media_copy (offer_media, &media);
+-      gst_sdp_media_set_port_info (media, 0, 0);
++      _add_refused_media (webrtc, ret, offer_media, bundle_ufrag, bundle_pwd,
++          "active");
+       /* Clear error here as it is not propagated to the caller and the media
+        * is just skipped, i.e. more iterations are going to happen. */
+       g_clear_error (error);
++      continue;
+     }
+     gst_sdp_message_add_media (ret, media);
+     gst_sdp_media_free (media);
+@@ -4761,7 +4918,8 @@
+   if (bundled_mids) {
+     gchar *mids = g_string_free (bundled_mids, FALSE);
+ 
+-    gst_sdp_message_add_attribute (ret, "group", mids);
++    if (strchr (mids, ' '))
++      gst_sdp_message_add_attribute (ret, "group", mids);
+     g_free (mids);
+   }
+ 
+@@ -5323,13 +5481,12 @@
+ 
+     connect_rtpbin_with_sendbin (webrtc, pad->trans->mline, trans->stream);
+   } else {
+-    gchar *pad_name = g_strdup_printf ("sink_%u", pad->trans->mline);
++    /* LDS: more than one transceiver may have the section in turn */
+     GstPad *funnel_sinkpad =
+-        gst_element_request_pad_simple (webrtc->rtpfunnel, pad_name);
++        gst_element_request_pad_simple (webrtc->rtpfunnel, "sink_%u");
+ 
+     gst_pad_link (srcpad, funnel_sinkpad);
+ 
+-    g_free (pad_name);
+     gst_object_unref (funnel_sinkpad);
+   }
+ 
+@@ -5405,8 +5562,14 @@
+     gboolean drop_invalid)
+ {
+   GstWebRTCICEStream *stream;
++  guint session_id = item->mlineindex;
+ 
+-  stream = _find_ice_stream_for_session (webrtc, item->mlineindex);
++  if (session_id == _get_bundle_head (webrtc->current_remote_description,
++          G_MAXUINT)
++      || session_id == _get_bundle_head (webrtc->pending_remote_description,
++          G_MAXUINT))
++    session_id = 0;
++  stream = _find_ice_stream_for_session (webrtc, session_id);
+   if (stream == NULL) {
+     if (drop_invalid) {
+       if (item->promise) {
+@@ -5455,7 +5618,9 @@
+       gchar *candidate;
+ 
+       if (stream == NULL)
+-        stream = _find_ice_stream_for_session (webrtc, mlineindex);
++        stream = _find_ice_stream_for_session (webrtc,
++            mlineindex == _get_bundle_head (webrtc->current_remote_description,
++                G_MAXUINT) ? 0 : mlineindex);
+       if (stream == NULL) {
+         GST_DEBUG_OBJECT (webrtc,
+             "Unknown mline %u, dropping ICE candidates from SDP", mlineindex);
+@@ -5803,7 +5968,7 @@
+       {
+         GObject *session;
+         g_signal_emit_by_name (webrtc->rtpbin, "get-internal-session",
+-            media_idx, &session);
++            stream->session_id, &session);
+         if (session) {
+           g_object_set (session, "rtcp-reduced-size", new_rtcp_rsize, NULL);
+           g_object_unref (session);
+@@ -5829,7 +5994,7 @@
+   }
+ 
+   if (new_dir != prev_dir) {
+-    guint rtp_session_id = bundled ? bundle_idx : media_idx;
++    guint rtp_session_id = stream->session_id;
+ 
+     GST_DEBUG_OBJECT (webrtc, "transceiver %" GST_PTR_FORMAT
+         " direction change from %s to %s", rtp_trans,
+@@ -6137,6 +6302,54 @@
+ }
+ 
+ static gboolean
++_ssrc_is_of_other_mline (SsrcMapItem * item, const guint * mline)
++{
++  return item->media_idx != *mline;
++}
++
++/* LDS: one of the sides refused the section: the transceiver leaves it */
++static void
++_release_transceiver (GstWebRTCBin * webrtc, GstWebRTCRTPTransceiver * trans)
++{
++  WebRTCTransceiver *wtrans = WEBRTC_TRANSCEIVER (trans);
++  GstWebRTCBinPad *pad =
++      _find_pad_for_transceiver (webrtc, GST_PAD_SRC, trans);
++
++  if (pad) {
++    GstPad *target = gst_ghost_pad_get_target (GST_GHOST_PAD (pad));
++    GstPad *peer = target ? gst_pad_get_peer (target) : NULL;
++
++    if (peer)
++      gst_pad_send_event (peer, gst_event_new_eos ());
++    gst_clear_object (&peer);
++    gst_clear_object (&target);
++    gst_object_unref (pad);
++  }
++
++  if (wtrans->stream && trans->mline != G_MAXUINT)
++    transport_stream_filter_ssrc_map_item (wtrans->stream, &trans->mline,
++        (FindSsrcMapFunc) _ssrc_is_of_other_mline);
++  wtrans->mline_locked = FALSE;
++  trans->mline = G_MAXUINT;
++  trans->stopped = TRUE;
++  trans->current_direction = GST_WEBRTC_RTP_TRANSCEIVER_DIRECTION_INACTIVE;
++}
++
++/* LDS: the DTLS elements end a handshake with another certificate */
++static void
++_set_peer_fingerprint (GstWebRTCBin * webrtc, TransportStream * stream,
++    guint media_idx)
++{
++  const GstSDPMessage *sdp = webrtc->current_remote_description->sdp;
++  GObject *dec = G_OBJECT (stream->transport->dtlssrtpdec);
++
++  if (g_object_class_find_property (G_OBJECT_GET_CLASS (dec),
++          "peer-fingerprint"))
++    g_object_set (dec, "peer-fingerprint", _media_get_fingerprint (sdp,
++            gst_sdp_message_get_media (sdp, media_idx)), NULL);
++}
++
++static gboolean
+ _update_transceivers_from_sdp (GstWebRTCBin * webrtc, SDPSource source,
+     GstWebRTCSessionDescription * sdp, GError ** error)
+ {
+@@ -6160,8 +6373,9 @@
+       goto done;
+     }
+ 
+-    bundle_stream = _get_or_create_transport_stream (webrtc, bundle_idx,
++    bundle_stream = _get_or_create_transport_stream (webrtc, 0,
+         _message_media_is_datachannel (sdp->sdp, bundle_idx));
++    _set_peer_fingerprint (webrtc, bundle_stream, bundle_idx);
+     /* Mark the bundle stream as inactive to start. It will be set to TRUE
+      * by any bundled mline that is active, and at the end we set the
+      * receivebin to BLOCK if all mlines were inactive. */
+@@ -6171,11 +6385,12 @@
+     for (i = 0; i < gst_sdp_message_medias_len (sdp->sdp); i++) {
+       /* When bundling, we need to do this up front, or else RTX
+        * parameters aren't set up properly for the bundled streams */
+-      _update_transport_ptmap_from_media (webrtc, bundle_stream, sdp->sdp, i);
++      if (!_media_is_rejected (gst_sdp_message_get_media (sdp->sdp, i)))
++        _update_transport_ptmap_from_media (webrtc, bundle_stream, sdp->sdp, i);
+     }
+     ensure_rtx_hdr_ext (bundle_stream);
+ 
+-    if (!_connect_rtpfunnel (webrtc, bundle_idx, error)) {
++    if (!_connect_rtpfunnel (webrtc, 0, error)) {
+       goto done;
+     }
+   }
+@@ -6186,11 +6401,17 @@
+     guint transport_idx;
+ 
+     /* skip rejected media */
+-    if (gst_sdp_media_get_port (media) == 0)
++    if (_media_is_rejected (media) || _section_is_free (webrtc, i, media)) {
++      GstWebRTCRTPTransceiver *trans = _find_transceiver_for_mid (webrtc,
++          gst_sdp_media_get_attribute_val (media, "mid"));
++
++      if (trans)
++        _release_transceiver (webrtc, trans);
+       continue;
++    }
+ 
+     if (bundled)
+-      transport_idx = bundle_idx;
++      transport_idx = 0;
+     else
+       transport_idx = i;
+ 
+@@ -6202,6 +6423,7 @@
+       g_array_set_size (stream->ptmap, 0);
+       _update_transport_ptmap_from_media (webrtc, stream, sdp->sdp, i);
+       ensure_rtx_hdr_ext (stream);
++      _set_peer_fingerprint (webrtc, stream, i);
+     }
+ 
+     if (g_strcmp0 (gst_sdp_media_get_media (media), "audio") == 0 ||
+@@ -6220,6 +6442,14 @@
+           trans, bundled, bundle_idx, error);
+       if (error && *error)
+         goto done;
++
++      /* LDS: an answer without the group of its offer: the receiver of the
++       * section's own transport has still to be linked */
++      if (!bundled && (trans->current_direction ==
++              GST_WEBRTC_RTP_TRANSCEIVER_DIRECTION_RECVONLY
++              || trans->current_direction ==
++              GST_WEBRTC_RTP_TRANSCEIVER_DIRECTION_SENDRECV))
++        _connect_output_stream (webrtc, stream, stream->session_id);
+     } else if (_message_media_is_datachannel (sdp->sdp, i)) {
+       _update_data_channel_from_sdp_media (webrtc, sdp->sdp, i, stream, error);
+       if (error && *error)
+@@ -6317,6 +6547,44 @@
+ }
+ 
+ 
++/* LDS: as in libwebrtc, a description that refuses its first data section ends
++ * every channel */
++static void
++_end_refused_data_channels (GstWebRTCBin * webrtc, const GstSDPMessage * sdp)
++{
++  const GstSDPMedia *media = NULL;
++  GPtrArray *channels;
++  GError *error;
++  guint i;
++
++  for (i = 0; !media && i < gst_sdp_message_medias_len (sdp); i++) {
++    if (!g_strcmp0 (gst_sdp_media_get_media (gst_sdp_message_get_media (sdp,
++                    i)), "application"))
++      media = gst_sdp_message_get_media (sdp, i);
++  }
++  if (!media || !_media_is_rejected (media))
++    return;
++
++  channels = g_ptr_array_new_with_free_func ((GDestroyNotify) gst_object_unref);
++  DC_LOCK (webrtc);
++  for (i = 0; i < webrtc->priv->data_channels->len; i++)
++    g_ptr_array_add (channels,
++        gst_object_ref (g_ptr_array_index (webrtc->priv->data_channels, i)));
++  for (i = 0; i < webrtc->priv->pending_data_channels->len; i++)
++    g_ptr_array_add (channels,
++        gst_object_ref (g_ptr_array_index (webrtc->priv->pending_data_channels,
++                i)));
++  DC_UNLOCK (webrtc);
++
++  error = g_error_new (GST_WEBRTC_ERROR, GST_WEBRTC_ERROR_DATA_CHANNEL_FAILURE,
++      "Rejected data channel transport with mid=%s",
++      gst_sdp_media_get_attribute_val (media, "mid"));
++  for (i = 0; i < channels->len; i++)
++    webrtc_data_channel_fail (g_ptr_array_index (channels, i), error);
++  g_error_free (error);
++  g_ptr_array_unref (channels);
++}
++
+ struct set_description
+ {
+   SDPSource source;
+@@ -6347,35 +6615,20 @@
    return NULL;
  }
  
@@ -82,7 +798,7 @@ it brought away.
  static gboolean
  _create_and_associate_transceivers_from_sdp (GstWebRTCBin * webrtc,
      struct set_description *sd, GError ** error)
-@@ -6399,8 +6389,22 @@
+@@ -6399,8 +6652,22 @@
       * Restore the value of connection's [[ sctpTransport]] internal slot
       * to its value at the last stable signaling state.
       */
@@ -107,7 +823,34 @@ it brought away.
      return TRUE;
    }
  
-@@ -6454,6 +6458,19 @@
+@@ -6416,6 +6683,8 @@
+           "Bundle tag is %s but no media found matching", bundled[0]);
+       goto out;
+     }
++    /* LDS: a group has the first transport whichever section it starts with */
++    bundle_idx = 0;
+   }
+ 
+   for (i = 0; i < gst_sdp_message_medias_len (sd->sdp->sdp); i++) {
+@@ -6430,6 +6699,17 @@
+     if (_message_media_is_datachannel (sd->sdp->sdp, i))
+       continue;
+ 
++    /* LDS: a refused section gets no transceiver; the peer stops the one it
++     * has */
++    media = gst_sdp_message_get_media (sd->sdp->sdp, i);
++    if (_media_is_rejected (media)) {
++      trans = _find_transceiver_for_mid (webrtc,
++          gst_sdp_media_get_attribute_val (media, "mid"));
++      if (trans && sd->source == SDP_REMOTE)
++        trans->stopped = TRUE;
++      continue;
++    }
++
+     media = gst_sdp_message_get_media (sd->sdp->sdp, i);
+     mid = gst_sdp_media_get_attribute_val (media, "mid");
+     direction = _get_direction_from_media (media);
+@@ -6454,6 +6734,19 @@
          /* Let transceiver be the RTCRtpTransceiver used to create the media description. */
          trans = _find_transceiver_for_pending_mid (webrtc, mid);
          if (!trans) {
@@ -127,7 +870,7 @@ it brought away.
            g_set_error (error, GST_WEBRTC_ERROR,
                GST_WEBRTC_ERROR_INVALID_STATE,
                "Transceiver used to created media with mid %s not found", mid);
-@@ -6657,7 +6674,8 @@
+@@ -6657,7 +6950,8 @@
      if ((sd->sdp->type == GST_WEBRTC_SDP_TYPE_PRANSWER ||
              sd->sdp->type == GST_WEBRTC_SDP_TYPE_ANSWER) &&
          transceivers_media_num_cmp (webrtc,
@@ -137,6 +880,142 @@ it brought away.
              sd->sdp) != 0) {
        g_set_error_literal (&error, GST_WEBRTC_ERROR,
            GST_WEBRTC_ERROR_SDP_SYNTAX_ERROR,
+@@ -6797,6 +7091,8 @@
+     goto update_signaling_state;
+   }
+ 
++  _end_refused_data_channels (webrtc, sd->sdp->sdp);
++
+   {
+     gboolean ice_controller = FALSE;
+ 
+@@ -6893,11 +7189,15 @@
+     const GstSDPMedia *media = gst_sdp_message_get_media (sd->sdp->sdp, i);
+     gchar *ufrag, *pwd;
+     TransportStream *item;
+-    guint rtp_session_id = bundled ? bundle_idx : i;
++    guint rtp_session_id = bundled ? 0 : i;
++
++    /* LDS: nor does it have a transport */
++    if (_media_is_rejected (media))
++      continue;
+ 
+     item =
+         _get_or_create_transport_stream (webrtc, rtp_session_id,
+-        _message_media_is_datachannel (sd->sdp->sdp, rtp_session_id));
++        _message_media_is_datachannel (sd->sdp->sdp, bundled ? bundle_idx : i));
+ 
+     if (sd->source == SDP_REMOTE) {
+       guint j;
+@@ -6936,10 +7236,23 @@
+           item->stream, ufrag, pwd);
+       g_free (ufrag);
+       g_free (pwd);
++
++      /* LDS: an answer without the group of its offer: each section now has a
++       * transport of its own, and no local description will follow */
++      if (!bundled && i > 0 && sd->sdp->type == GST_WEBRTC_SDP_TYPE_ANSWER
++          && webrtc->current_local_description) {
++        _get_ice_credentials_from_sdp_media (webrtc->
++            current_local_description->sdp, i, &ufrag, &pwd);
++        gst_webrtc_ice_set_local_credentials (webrtc->priv->ice,
++            item->stream, ufrag, pwd);
++        g_free (ufrag);
++        g_free (pwd);
++      }
+     }
+   }
+ 
+-  if (sd->source == SDP_LOCAL) {
++  if (sd->source == SDP_LOCAL || (!bundled
++          && sd->sdp->type == GST_WEBRTC_SDP_TYPE_ANSWER)) {
+     for (i = 0; i < webrtc->priv->ice_stream_map->len; i++) {
+       IceStreamItem *item =
+           &g_array_index (webrtc->priv->ice_stream_map, IceStreamItem, i);
+@@ -7188,6 +7501,14 @@
+   for (i = 0; i < items->len; i++) {
+     IceCandidateItem *item = &g_array_index (items, IceCandidateItem, i);
+     const gchar *cand = item->candidate;
++    guint current_index = item->mlineindex, pending_index = item->mlineindex;
++
++    if (item->mlineindex == 0) {
++      current_index = _get_bundle_head (webrtc->current_local_description, 0);
++      pending_index = _get_bundle_head (webrtc->pending_local_description, 0);
++      item->mlineindex =
++          webrtc->pending_local_description ? pending_index : current_index;
++    }
+ 
+     if (cand && !g_ascii_strncasecmp (cand, "a=candidate:", 12)) {
+       /* stripping away "a=" */
+@@ -7207,19 +7528,19 @@
+     if (webrtc->current_local_description) {
+       if (cand && cand[0] != '\0') {
+         _add_ice_candidate_to_sdp (webrtc,
+-            webrtc->current_local_description->sdp, item->mlineindex, cand);
++            webrtc->current_local_description->sdp, current_index, cand);
+       } else {
+         _add_end_of_candidate_to_sdp (webrtc,
+-            webrtc->current_local_description->sdp, item->mlineindex);
++            webrtc->current_local_description->sdp, current_index);
+       }
+     }
+     if (webrtc->pending_local_description) {
+       if (cand && cand[0] != '\0') {
+         _add_ice_candidate_to_sdp (webrtc,
+-            webrtc->pending_local_description->sdp, item->mlineindex, cand);
++            webrtc->pending_local_description->sdp, pending_index, cand);
+       } else {
+         _add_end_of_candidate_to_sdp (webrtc,
+-            webrtc->pending_local_description->sdp, item->mlineindex);
++            webrtc->pending_local_description->sdp, pending_index);
+       }
+     }
+ 
+@@ -7546,6 +7867,9 @@
+   webrtc_data_channel_set_webrtcbin (ret, webrtc);
+   g_ptr_array_add (webrtc->priv->data_channels, ret);
+   webrtc->priv->data_channels_opened++;
++  /* LDS: an own channel leaves the list too, even if it never opened */
++  g_signal_connect (ret, "notify::ready-state",
++      G_CALLBACK (_on_data_channel_ready_state), webrtc);
+   DC_UNLOCK (webrtc);
+ 
+   gst_webrtc_bin_update_sctp_priority (webrtc);
+@@ -7602,9 +7926,8 @@
+       if (mid_entry->mid) {
+         /* Can't use the mid_entry if the mid doesn't exist */
+         rtp_trans = _find_transceiver_for_mid (webrtc, mid_entry->mid);
+-        if (rtp_trans) {
+-          g_assert_cmpint (rtp_trans->mline, ==, mid_entry->media_idx);
+-        }
++        if (rtp_trans && rtp_trans->mline != mid_entry->media_idx)
++          rtp_trans = NULL;
+       }
+ 
+       if (mid_entry->media_idx != -1)
+@@ -7618,8 +7941,20 @@
+ 
+     if (!rtp_trans)
+       rtp_trans = _find_transceiver_for_mline (webrtc, media_idx);
+-    if (!rtp_trans)
+-      g_warn_if_reached ();
++    if (!rtp_trans || WEBRTC_TRANSCEIVER (rtp_trans)->stream != stream) {
++      /* LDS: its section was refused */
++      GstElement *sink = gst_element_factory_make ("fakesink", NULL);
++      GstPad *sinkpad = gst_element_get_static_pad (sink, "sink");
++
++      PC_UNLOCK (webrtc);
++      g_object_set (sink, "async", FALSE, "sync", FALSE, NULL);
++      gst_bin_add (GST_BIN (webrtc), sink);
++      gst_element_sync_state_with_parent (sink);
++      gst_pad_link (new_pad, sinkpad);
++      gst_object_unref (sinkpad);
++      g_free (new_pad_name);
++      return;
++    }
+     trans = WEBRTC_TRANSCEIVER (rtp_trans);
+     g_assert (trans->stream == stream);
+ 
 --- a/ext/webrtc/utils.c
 +++ b/ext/webrtc/utils.c
 @@ -94,10 +94,12 @@
@@ -156,3 +1035,242 @@ it brought away.
  
    return NULL;
  }
+--- a/ext/webrtc/webrtcdatachannel.c
++++ b/ext/webrtc/webrtcdatachannel.c
+@@ -421,6 +421,34 @@
+ }
+ 
+ static void
++_close_unopened (WebRTCDataChannel * channel, gpointer user_data)
++{
++  _close_sctp_stream (channel, NULL);
++  gst_webrtc_data_channel_on_close (GST_WEBRTC_DATA_CHANNEL (channel));
++}
++
++/* LDS: the section that carries the channel was refused */
++void
++webrtc_data_channel_fail (WebRTCDataChannel * channel, const GError * error)
++{
++  GError *copy = g_error_copy (error);
++
++  GST_WEBRTC_DATA_CHANNEL_LOCK (channel);
++  if (channel->parent.ready_state == GST_WEBRTC_DATA_CHANNEL_STATE_CLOSED) {
++    GST_WEBRTC_DATA_CHANNEL_UNLOCK (channel);
++    g_error_free (copy);
++    return;
++  }
++  channel->parent.ready_state = GST_WEBRTC_DATA_CHANNEL_STATE_CLOSING;
++  GST_WEBRTC_DATA_CHANNEL_UNLOCK (channel);
++  g_object_notify (G_OBJECT (channel), "ready-state");
++  gst_webrtc_data_channel_on_error (GST_WEBRTC_DATA_CHANNEL (channel), copy);
++  g_clear_error (&copy);
++  _close_sctp_stream (channel, NULL);
++  gst_webrtc_data_channel_on_close (GST_WEBRTC_DATA_CHANNEL (channel));
++}
++
++static void
+ _close_procedure (WebRTCDataChannel * channel, gpointer user_data)
+ {
+   /* https://www.w3.org/TR/webrtc/#data-transport-closing-procedure */
+@@ -432,6 +460,13 @@
+       GST_WEBRTC_DATA_CHANNEL_STATE_CLOSING) {
+     _channel_enqueue_task (channel, (ChannelTask) _transport_closed, NULL,
+         NULL);
++  } else if (channel->parent.ready_state != GST_WEBRTC_DATA_CHANNEL_STATE_OPEN) {
++    /* LDS: connecting, there is nobody to tell yet */
++    channel->parent.ready_state = GST_WEBRTC_DATA_CHANNEL_STATE_CLOSING;
++    GST_WEBRTC_DATA_CHANNEL_UNLOCK (channel);
++    g_object_notify (G_OBJECT (channel), "ready-state");
++    _channel_enqueue_task (channel, (ChannelTask) _close_unopened, NULL, NULL);
++    return;
+   } else if (channel->parent.ready_state == GST_WEBRTC_DATA_CHANNEL_STATE_OPEN) {
+     channel->parent.ready_state = GST_WEBRTC_DATA_CHANNEL_STATE_CLOSING;
+     GST_WEBRTC_DATA_CHANNEL_UNLOCK (channel);
+--- a/ext/webrtc/webrtcdatachannel.h
++++ b/ext/webrtc/webrtcdatachannel.h
+@@ -76,6 +76,10 @@
+ void    webrtc_data_channel_set_webrtcbin (WebRTCDataChannel                *channel,
+                                            GstWebRTCBin                     *webrtcbin);
+ 
++G_GNUC_INTERNAL
++void    webrtc_data_channel_fail         (WebRTCDataChannel                 *channel,
++                                          const GError                      *error);
++
+ G_DECLARE_FINAL_TYPE (WebRTCErrorIgnoreBin, webrtc_error_ignore_bin, WEBRTC, ERROR_IGNORE_BIN, GstBin);
+ 
+ G_END_DECLS
+--- a/ext/webrtc/webrtcsdp.c
++++ b/ext/webrtc/webrtcsdp.c
+@@ -64,6 +64,10 @@
+   if (source == SDP_LOCAL && type == TYPE (PRANSWER)
+       && state == STATE (HAVE_LOCAL_PRANSWER))
+     return TRUE;
++  /* LDS: the answer that ends the provisional ones (JSEP 3.2) */
++  if (source == SDP_LOCAL && type == TYPE (ANSWER)
++      && state == STATE (HAVE_LOCAL_PRANSWER))
++    return TRUE;
+ 
+   if (source == SDP_REMOTE && type == TYPE (OFFER) && state == STATE (STABLE))
+     return TRUE;
+@@ -79,6 +83,10 @@
+   if (source == SDP_REMOTE && type == TYPE (PRANSWER)
+       && state == STATE (HAVE_REMOTE_PRANSWER))
+     return TRUE;
++  /* LDS: the answer that ends the provisional ones (JSEP 3.2) */
++  if (source == SDP_REMOTE && type == TYPE (ANSWER)
++      && state == STATE (HAVE_REMOTE_PRANSWER))
++    return TRUE;
+ 
+   {
+     const gchar *state_str =
+@@ -274,6 +282,53 @@
+   return TRUE;
+ }
+ #endif
++/* LDS: the last line counts, a section's own before the description's */
++const gchar *
++_media_get_fingerprint (const GstSDPMessage * sdp, const GstSDPMedia * media)
++{
++  const gchar *next, *ret = NULL;
++  guint i;
++
++  for (i = 0; (next =
++          gst_sdp_media_get_attribute_val_n (media, "fingerprint", i)); i++)
++    ret = next;
++  for (i = 0; !IS_EMPTY_SDP_ATTRIBUTE (ret) ? FALSE : (next =
++          gst_sdp_message_get_attribute_val_n (sdp, "fingerprint", i)) != NULL;
++      i++)
++    ret = next;
++  return IS_EMPTY_SDP_ATTRIBUTE (ret) ? NULL : ret;
++}
++
++/* LDS: every transport needs one. A refused section has no transport, a BUNDLE
++ * group that of its first section. */
++static gboolean
++_check_fingerprints (GstWebRTCSessionDescription * sdp, GError ** error)
++{
++  GStrv bundled = NULL;
++  gboolean ret = TRUE;
++  guint i;
++
++  if (!_parse_bundle (sdp->sdp, &bundled, error))
++    return FALSE;
++
++  for (i = 0; ret && i < gst_sdp_message_medias_len (sdp->sdp); i++) {
++    const GstSDPMedia *media = gst_sdp_message_get_media (sdp->sdp, i);
++    const gchar *mid = gst_sdp_media_get_attribute_val (media, "mid");
++
++    if (_media_is_rejected (media) || _media_get_fingerprint (sdp->sdp, media))
++      continue;
++    if (mid && bundled && g_strcmp0 (mid, bundled[0])
++        && g_strv_contains ((const gchar * const *) bundled, mid))
++      continue;
++    g_set_error (error, GST_WEBRTC_ERROR, GST_WEBRTC_ERROR_FINGERPRINT_FAILURE,
++        "No fingerprint in sdp for media %u", i);
++    ret = FALSE;
++  }
++
++  g_strfreev (bundled);
++  return ret;
++}
++
+ gboolean
+ validate_sdp (GstWebRTCSignalingState state, SDPSource source,
+     GstWebRTCSessionDescription * sdp, GError ** error)
+@@ -287,7 +342,7 @@
+ 
+   if (!_check_valid_state_for_sdp_change (state, source, sdp->type, error))
+     return FALSE;
+-  if (!_check_sdp_crypto (source, sdp, error))
++  if (!_check_fingerprints (sdp, error))
+     return FALSE;
+ /* not explicitly required
+   if (ICE && !_check_trickle_ice (sdp->sdp))
+@@ -954,6 +1009,24 @@
+   return ret;
+ }
+ 
++/* LDS: port 0 refuses a section, unless another one carries it */
++gboolean
++_media_is_rejected (const GstSDPMedia * media)
++{
++  return gst_sdp_media_get_port (media) == 0 && !_media_is_bundle_only (media);
++}
++
++/* LDS: whether the section is still the one of this name */
++gboolean
++_media_has_same_mid (const GstSDPMessage * sdp, guint media_idx,
++    const GstSDPMedia * media)
++{
++  return sdp && media_idx < gst_sdp_message_medias_len (sdp)
++      && !g_strcmp0 (gst_sdp_media_get_attribute_val (gst_sdp_message_get_media
++          (sdp, media_idx), "mid"), gst_sdp_media_get_attribute_val (media,
++          "mid"));
++}
++
+ gboolean
+ _media_is_bundle_only (const GstSDPMedia * media)
+ {
+--- a/ext/webrtc/webrtcsdp.h
++++ b/ext/webrtc/webrtcsdp.h
+@@ -118,4 +118,16 @@
+ G_GNUC_INTERNAL
+ gboolean                            _media_is_bundle_only               (const GstSDPMedia * sdp);
+ 
++G_GNUC_INTERNAL
++gboolean                            _media_is_rejected                  (const GstSDPMedia * media);
++
++G_GNUC_INTERNAL
++gboolean                            _media_has_same_mid                 (const GstSDPMessage * sdp,
++                                                                         guint media_idx,
++                                                                         const GstSDPMedia * media);
++
++G_GNUC_INTERNAL
++const gchar *                       _media_get_fingerprint              (const GstSDPMessage * sdp,
++                                                                         const GstSDPMedia * media);
++
+ #endif /* __WEBRTC_UTILS_H__ */
+--- a/ext/webrtc/webrtctransceiver.c
++++ b/ext/webrtc/webrtctransceiver.c
+@@ -46,6 +46,7 @@
+   PROP_FEC_TYPE,
+   PROP_FEC_PERCENTAGE,
+   PROP_DO_NACK,
++  PROP_STOPPED,
+ };
+ 
+ void
+@@ -112,6 +113,9 @@
+     case PROP_FEC_PERCENTAGE:
+       trans->fec_percentage = g_value_get_uint (value);
+       break;
++    case PROP_STOPPED:
++      GST_WEBRTC_RTP_TRANSCEIVER (trans)->stopped = g_value_get_boolean (value);
++      break;
+     default:
+       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
+       break;
+@@ -136,6 +140,9 @@
+     case PROP_FEC_PERCENTAGE:
+       g_value_set_uint (value, trans->fec_percentage);
+       break;
++    case PROP_STOPPED:
++      g_value_set_boolean (value, GST_WEBRTC_RTP_TRANSCEIVER (trans)->stopped);
++      break;
+     default:
+       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
+       break;
+@@ -206,6 +213,13 @@
+           "The amount of Forward Error Correction to apply",
+           0, 100, DEFAULT_FEC_PERCENTAGE,
+           G_PARAM_CONSTRUCT | G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
++
++  /* LDS: the next offer refuses its section, or has none if there was none */
++  g_object_class_install_property (gobject_class,
++      PROP_STOPPED,
++      g_param_spec_boolean ("stopped", "Stopped",
++          "Whether one of the sides stopped the transceiver",
++          FALSE, G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
+ }
+ 
+ static void

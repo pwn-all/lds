@@ -1,0 +1,2500 @@
+Subject: [PATCH] LDS: documents, navigation, storage and workers per Safari release
+
+--- a/Source/JavaScriptCore/parser/Parser.cpp
++++ b/Source/JavaScriptCore/parser/Parser.cpp
+@@ -3853,7 +3853,8 @@
+ 
+     bool isFinishedParsingImport = false;
+     bool hasImportDefer = false;
+-    if (Options::useImportDefer() && matchContextualKeyword(m_vm.propertyNames->deferKeyword)) [[unlikely]] {
++    // Safari 27.3: import defer is on.
++    if ((Options::useImportDefer() || Options::ldsSafari27()) && matchContextualKeyword(m_vm.propertyNames->deferKeyword)) [[unlikely]] {
+         SavePoint deferSavePoint = createSavePoint(context);
+         next();
+         if (match(TIMES)) {
+@@ -5477,14 +5478,14 @@
+                 currentScope()->setUsesImportMeta();
+                 isImportMeta = true;
+                 next();
+-            } else if (Options::useImportDefer() && matchContextualKeyword(m_vm.propertyNames->deferKeyword)) {
++            } else if ((Options::useImportDefer() || Options::ldsSafari27()) && matchContextualKeyword(m_vm.propertyNames->deferKeyword)) {
+                 // ImportCall : import . defer ImportCallArguments
+                 // https://tc39.es/proposal-defer-import-eval/#sec-import-call-runtime-semantics-evaluation
+                 deferred = true;
+                 next();
+                 expressionEnd = lastTokenEndPosition();
+             } else {
+-                failIfTrue(match(IDENT), Options::useImportDefer() ? "\"import.\" can only be followed with meta or defer" : "\"import.\" can only be followed with meta");
++                failIfTrue(match(IDENT), Options::useImportDefer() || Options::ldsSafari27() ? "\"import.\" can only be followed with meta or defer" : "\"import.\" can only be followed with meta");
+                 failDueToUnexpectedToken();
+             }
+         }
+--- a/Source/JavaScriptCore/runtime/ArrayPrototype.cpp
++++ b/Source/JavaScriptCore/runtime/ArrayPrototype.cpp
+@@ -2194,7 +2194,8 @@
+ 
+     uint64_t newLen = length + insertCount - deleteCount;
+ 
+-    if (newLen >= maxSafeIntegerAsUInt64()) [[unlikely]] {
++    // Safari 27.3: 2**53 - 1 itself is a valid length here.
++    if (newLen >= maxSafeIntegerAsUInt64() + (Options::ldsSafari27() ? 1 : 0)) [[unlikely]] {
+         throwTypeError(globalObject, scope, "Array length exceeds 2**53 - 1"_s);
+         return { };
+     }
+--- a/Source/JavaScriptCore/runtime/AtomicsObject.cpp
++++ b/Source/JavaScriptCore/runtime/AtomicsObject.cpp
+@@ -309,7 +309,13 @@
+     VM& vm = globalObject->vm();
+     auto scope = DECLARE_THROW_SCOPE(vm);
+ 
+-    int32_t size = arg.toInt32(globalObject);
++    int32_t size;
++    if (Options::ldsSafari27()) {
++        // Safari 27.3: the size is not wrapped to 32 bits.
++        double number = arg.toIntegerOrInfinity(globalObject);
++        size = number >= 1 && number <= 8 ? static_cast<int32_t>(number) : 0;
++    } else
++        size = arg.toInt32(globalObject);
+     RETURN_IF_EXCEPTION(scope, JSValue::encode(jsUndefined()));
+     
+     bool result;
+--- a/Source/JavaScriptCore/runtime/IntlDateTimeFormat.cpp
++++ b/Source/JavaScriptCore/runtime/IntlDateTimeFormat.cpp
+@@ -819,7 +819,7 @@
+             // Handling "islamicc" candidate for backward compatibility.
+             if (calendar == "islamicc"_s)
+                 calendar = "islamic-civil"_s;
+-            if (Options::useIntlEraMonthcode()) {
++            if (Options::useIntlEraMonthcode() || Options::ldsSafari()) {
+                 // https://tc39.es/proposal-intl-era-monthcode/#sec-createdatetimeformat step 9
+                 if (calendar == "islamic"_s)
+                     calendar = "islamic-tbla"_s;
+--- a/Source/JavaScriptCore/runtime/IntlObject.cpp
++++ b/Source/JavaScriptCore/runtime/IntlObject.cpp
+@@ -1720,7 +1720,8 @@
+         };
+         availableCalendars.construct();
+ 
+-        if (Options::useIntlEraMonthcode()) {
++        // Safari 27: always the proposal's list, without "islamic" and "islamic-rgsa".
++        if (Options::useIntlEraMonthcode() || Options::ldsSafari()) {
+             // https://tc39.es/proposal-intl-era-monthcode/#sup-availablecalendars
+             // proposal-intl-era-monthcode "Calendar Type" table.
+             static constexpr ASCIILiteral canonicalCalendars[] {
+@@ -1822,7 +1823,7 @@
+                     return; \
+                 } \
+             } \
+-            if (!Options::useIntlEraMonthcode()) \
++            if (!Options::useIntlEraMonthcode() && !Options::ldsSafari()) \
+                 RELEASE_ASSERT_NOT_REACHED(); \
+         }); \
+         return name##CalendarIDStorage; \
+--- a/Source/JavaScriptCore/runtime/JSModuleLoader.h
++++ b/Source/JavaScriptCore/runtime/JSModuleLoader.h
+@@ -179,6 +179,7 @@
+     JSModuleLoader(VM&, Structure*);
+     void finishCreation(JSGlobalObject*, VM&);
+ 
++    void removeFailedFetchEntry(ModuleRegistryEntry*);
+     ModuleRegistryEntry* getRegisteredMayBeNull(const Identifier& key, ScriptFetchParameters::Type);
+ 
+     void addResolutionFailure(VM&, const ResolutionMapKey&, JSValue error);
+--- a/Source/JavaScriptCore/runtime/StackFrame.cpp
++++ b/Source/JavaScriptCore/runtime/StackFrame.cpp
+@@ -260,10 +260,26 @@
+     return { };
+ }
+ 
++static StringView truncateLongDataURL(StringView sourceURL)
++{
++    static constexpr unsigned maximumDataURLLengthInStackTrace = 1024;
++    if (sourceURL.length() <= maximumDataURLLengthInStackTrace || !protocolIs(sourceURL, "data"_s))
++        return sourceURL;
++
++    // Don't cut in the middle of a %XX escape.
++    unsigned length = maximumDataURLLengthInStackTrace;
++    size_t lastPercent = sourceURL.reverseFind('%', length - 1);
++    if (lastPercent != notFound && length - lastPercent < 3)
++        length = lastPercent;
++    return sourceURL.left(length);
++}
++
+ String StackFrame::toString(VM& vm) const
+ {
+     String functionName = this->functionName(vm);
+-    String sourceURL = this->sourceURLStripped(vm);
++    String fullSourceURL = this->sourceURLStripped(vm);
++    // Safari 27 cuts long data: URLs in stack traces.
++    auto sourceURL = Options::ldsSafari() ? truncateLongDataURL(fullSourceURL) : StringView { fullSourceURL };
+ 
+     if (sourceURL.isEmpty() || !hasLineAndColumnInfo())
+         return makeString(functionName, '@', sourceURL);
+--- a/Source/WebCore/Modules/cache/DOMCache.cpp
++++ b/Source/WebCore/Modules/cache/DOMCache.cpp
+@@ -29,6 +29,7 @@
+ #include "CacheQueryOptions.h"
+ #include "CachedResourceRequestInitiatorTypes.h"
+ #include "ContextDestructionObserverInlines.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "EventLoop.h"
+ #include "FetchResponse.h"
+ #include "HTTPParsers.h"
+@@ -440,9 +441,14 @@
+     if (!scriptExecutionContext()) [[unlikely]]
+         return;
+ 
+-    auto requestOrException = requestFromInfo(WTF::move(info), options.ignoreMethod);
++    bool requestValidationFailed = false;
++    auto requestOrException = requestFromInfo(WTF::move(info), options.ignoreMethod, &requestValidationFailed);
+     if (requestOrException.hasException()) {
+-        promise.resolve(false);
++        // Safari 27.3: an argument which is no request at all rejects the promise.
++        if (requestValidationFailed || !DeprecatedGlobalSettings::ldsSafari273Enabled())
++            promise.resolve(false);
++        else
++            promise.reject(requestOrException.releaseException());
+         return;
+     }
+ 
+@@ -466,9 +472,14 @@
+ 
+     ResourceRequest resourceRequest;
+     if (info) {
+-        auto requestOrException = requestFromInfo(WTF::move(info.value()), options.ignoreMethod);
++        bool requestValidationFailed = false;
++        auto requestOrException = requestFromInfo(WTF::move(info.value()), options.ignoreMethod, &requestValidationFailed);
+         if (requestOrException.hasException()) {
+-            promise.resolve(Vector<Ref<FetchRequest>> { });
++            // Safari 27.3: an argument which is no request at all rejects the promise.
++            if (requestValidationFailed || !DeprecatedGlobalSettings::ldsSafari273Enabled())
++                promise.resolve(Vector<Ref<FetchRequest>> { });
++            else
++                promise.reject(requestOrException.releaseException());
+             return;
+         }
+         resourceRequest = requestOrException.releaseReturnValue()->resourceRequest();
+--- a/Source/WebCore/Modules/indexeddb/server/MemoryObjectStore.cpp
++++ b/Source/WebCore/Modules/indexeddb/server/MemoryObjectStore.cpp
+@@ -26,6 +26,7 @@
+ #include "config.h"
+ #include "MemoryObjectStore.h"
+ 
++#include "DeprecatedGlobalSettings.h"
+ #include "IDBBindingUtilities.h"
+ #include "IDBError.h"
+ #include "IDBGetAllResult.h"
+@@ -318,7 +319,8 @@
+     // Before mutating anything, verify the record does not violate a unique index constraint. Otherwise deleting
+     // the record being overwritten below would leave the store with neither the old nor the new record if adding
+     // the new record then failed. A failed put() must leave the store unchanged.
+-    auto error = checkIndexConstraintsForPut(keyData, indexKeys);
++    // Safari 27.2 checks the unique indexes only after the old record is gone.
++    auto error = DeprecatedGlobalSettings::ldsSafari272Enabled() ? IDBError { } : checkIndexConstraintsForPut(keyData, indexKeys);
+     if (!error.isNull())
+         return error;
+ 
+--- a/Source/WebCore/Modules/indexeddb/server/SQLiteIDBBackingStore.cpp
++++ b/Source/WebCore/Modules/indexeddb/server/SQLiteIDBBackingStore.cpp
+@@ -26,6 +26,7 @@
+ #include "config.h"
+ #include "SQLiteIDBBackingStore.h"
+ 
++#include "DeprecatedGlobalSettings.h"
+ #include "IDBBindingUtilities.h"
+ #include "IDBCursorInfo.h"
+ #include "IDBGetAllRecordsData.h"
+@@ -1456,7 +1457,8 @@
+     // Before mutating anything, verify the record does not violate a unique index constraint. Otherwise deleting
+     // the record being overwritten below would leave the store with neither the old nor the new record if adding
+     // the new record then failed. A failed put() must leave the store unchanged.
+-    auto error = checkIndexConstraintsForPut(transactionIdentifier, objectStoreInfo, keyData, indexKeys);
++    // Safari 27.2 checks the unique indexes only after the old record is gone.
++    auto error = DeprecatedGlobalSettings::ldsSafari272Enabled() ? IDBError { } : checkIndexConstraintsForPut(transactionIdentifier, objectStoreInfo, keyData, indexKeys);
+     if (!error.isNull())
+         return error;
+ 
+--- a/Source/WebCore/Modules/pictureinpicture/HTMLVideoElementPictureInPicture.cpp
++++ b/Source/WebCore/Modules/pictureinpicture/HTMLVideoElementPictureInPicture.cpp
+@@ -29,6 +29,7 @@
+ 
+ #if ENABLE(PICTURE_IN_PICTURE_API)
+ 
++#include "DeprecatedGlobalSettings.h"
+ #include "Document.h"
+ #include "EventNames.h"
+ #include "HTMLVideoElement.h"
+@@ -42,6 +43,7 @@
+ #include "PictureInPictureWindow.h"
+ #include "UserGestureIndicator.h"
+ #include "VideoTrackList.h"
++#include <wtf/Scope.h>
+ #include <wtf/TZoneMallocInlines.h>
+ 
+ namespace WebCore {
+@@ -121,6 +123,12 @@
+         return;
+     }
+ 
++    // Safari 27.3: a request consumes the user activation.
++    auto consumeUserActivation = makeScopeExit([&] {
++        if (userActivationRequired && DeprecatedGlobalSettings::ldsSafari273Enabled())
++            window->consumeTransientActivation();
++    });
++
+     Ref videoElementPictureInPicture = HTMLVideoElementPictureInPicture::from(videoElement);
+     if (protect(videoElement)->document().pictureInPictureElement() == &videoElement) {
+         promise->resolve<IDLInterface<PictureInPictureWindow>>(videoElementPictureInPicture->m_pictureInPictureWindow);
+--- a/Source/WebCore/Modules/url-pattern/URLPattern.cpp
++++ b/Source/WebCore/Modules/url-pattern/URLPattern.cpp
+@@ -26,6 +26,7 @@
+ #include "config.h"
+ #include "URLPattern.h"
+ 
++#include "DeprecatedGlobalSettings.h"
+ #include "ExceptionOr.h"
+ #include "URLPatternCanonical.h"
+ #include "URLPatternConstructorStringParser.h"
+@@ -88,7 +89,7 @@
+             && init.hostname.isNull()
+             && init.port.isNull()
+             && init.username.isNull())
+-            result.username = processBaseURLString(baseURL.user(), type);
++            result.username = processBaseURLString(DeprecatedGlobalSettings::ldsSafari273Enabled() ? baseURL.encodedUser().toString() : baseURL.user(), type); // Safari 27.3 keeps the escapes
+ 
+         if (type != BaseURLStringType::Pattern
+             && init.protocol.isNull()
+@@ -96,7 +97,7 @@
+             && init.port.isNull()
+             && init.username.isNull()
+             && init.password.isNull())
+-            result.password = processBaseURLString(baseURL.password(), type);
++            result.password = processBaseURLString(DeprecatedGlobalSettings::ldsSafari273Enabled() ? baseURL.encodedPassword().toString() : baseURL.password(), type);
+ 
+         if (init.protocol.isNull()
+             && init.hostname.isNull()) {
+--- a/Source/WebCore/Modules/url-pattern/URLPatternParser.cpp
++++ b/Source/WebCore/Modules/url-pattern/URLPatternParser.cpp
+@@ -26,6 +26,7 @@
+ #include "config.h"
+ #include "URLPatternParser.h"
+ 
++#include "DeprecatedGlobalSettings.h"
+ #include "ExceptionOr.h"
+ #include "URLPatternCanonical.h"
+ #include "URLPatternTokenizer.h"
+@@ -89,7 +90,10 @@
+             nameToken = tryToConsumeToken(TokenType::Name);
+             regexOrWildcardToken = tryToConsumeRegexOrWildcardToken(nameToken);
+             String suffix = consumeText();
+-            consumeRequiredToken(TokenType::Close);
++            // Safari 27.3: a group that is not closed is a syntax error.
++            auto maybeSyntaxError = consumeRequiredToken(TokenType::Close);
++            if (maybeSyntaxError.hasException() && DeprecatedGlobalSettings::ldsSafari273Enabled())
++                return maybeSyntaxError.releaseException();
+             auto modifierToken = tryToConsumeModifierToken();
+ 
+             maybeFunctionException = addPart(WTF::move(prefix), nameToken, regexOrWildcardToken, WTF::move(suffix), modifierToken);
+--- a/Source/WebCore/Modules/webaudio/AudioBufferSourceNode.cpp
++++ b/Source/WebCore/Modules/webaudio/AudioBufferSourceNode.cpp
+@@ -34,6 +34,7 @@
+ #include "AudioNodeOutput.h"
+ #include "AudioParam.h"
+ #include "AudioUtilities.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "ExceptionOr.h"
+ #include "FloatConversion.h"
+ #include "ScriptExecutionContext.h"
+@@ -52,6 +53,13 @@
+ // to minimize linear interpolation aliasing.
+ const double MaxRate = 1024;
+ 
++// Safari 27.3: a sub-sample offset is kept, only round-off is snapped to a whole frame.
++static double timeToFractionalSampleFrame(double time, double sampleRate)
++{
++    constexpr double oversampleFactor = 1024;
++    return std::round(time * sampleRate * oversampleFactor) / oversampleFactor;
++}
++
+ static float NODELETE computeSampleUsingLinearInterpolation(std::span<const float> source, unsigned readIndex, unsigned readIndex2, float interpolationFactor)
+ {
+     if (readIndex == readIndex2 && readIndex >= 1) {
+@@ -219,8 +227,10 @@
+ 
+     // Avoid converting from time to sample-frames twice by computing
+     // the grain end time first before computing the sample frame.
++    // Safari 27.3: a loop is bounded by its loop points only, and reverse playback starts at the offset.
++    const bool isSafari273 = DeprecatedGlobalSettings::ldsSafari273Enabled();
+     unsigned maxFrame;
+-    if (m_isGrain)
++    if (m_isGrain && !(isSafari273 && m_isLooping))
+         maxFrame = AudioUtilities::timeToSampleFrame(m_grainOffset + m_grainDuration, bufferSampleRate);
+     else
+         maxFrame = bufferLength;
+@@ -235,7 +245,18 @@
+     double virtualMinFrame = 0;
+     double virtualDeltaFrames = maxFrame;
+ 
+-    if (m_isLooping && (m_loopStart || m_loopEnd) && m_loopStart >= 0 && m_loopEnd > 0 && m_loopStart < m_loopEnd) {
++    if (isSafari273 && m_isLooping) {
++        // The loop points are clamped into the buffer, then used when they are a range.
++        double bufferDuration = m_buffer->duration();
++        double loopStart = std::clamp(m_loopStart, 0.0, bufferDuration);
++        double loopEnd = m_loopEnd <= 0 ? 0 : std::min(m_loopEnd, bufferDuration);
++
++        if (loopStart < loopEnd) {
++            virtualMinFrame = loopStart * bufferSampleRate;
++            virtualMaxFrame = std::min(loopEnd * bufferSampleRate, virtualMaxFrame);
++            virtualDeltaFrames = virtualMaxFrame - virtualMinFrame;
++        }
++    } else if (m_isLooping && (m_loopStart || m_loopEnd) && m_loopStart >= 0 && m_loopEnd > 0 && m_loopStart < m_loopEnd) {
+         // Convert from seconds to sample-frames.
+         double loopMinFrame = m_loopStart * m_buffer->sampleRate();
+         double loopMaxFrame = m_loopEnd * m_buffer->sampleRate();
+@@ -245,14 +266,22 @@
+         virtualDeltaFrames = virtualMaxFrame - virtualMinFrame;
+     }
+ 
+-    if (m_virtualReadIndex >= virtualMaxFrame) {
++    if (isSafari273 && reverse) {
++        // An offset past the loop end is left alone, so playback descends into the loop.
++        if (m_isLooping && m_virtualReadIndex < virtualMinFrame)
++            m_virtualReadIndex = virtualMinFrame;
++    } else if (m_virtualReadIndex >= virtualMaxFrame) {
+         // Early exit to avoid going past the end of the source buffer.
+         if (!m_isLooping)
+             return false;
+ 
+         // Wrap back to the beginning of the loop.
+-        m_virtualReadIndex = (m_loopStart < 0) ? 0 : (m_loopStart * m_buffer->sampleRate());
+-        m_virtualReadIndex = std::min(m_virtualReadIndex, static_cast<double>(bufferLength) - 1);
++        if (isSafari273)
++            m_virtualReadIndex = virtualMinFrame;
++        else {
++            m_virtualReadIndex = (m_loopStart < 0) ? 0 : (m_loopStart * m_buffer->sampleRate());
++            m_virtualReadIndex = std::min(m_virtualReadIndex, static_cast<double>(bufferLength) - 1);
++        }
+     }
+ 
+     // Sanity check that our playback rate isn't larger than the loop size.
+@@ -262,10 +291,25 @@
+     // Get local copy.
+     double virtualReadIndex = m_virtualReadIndex;
+ 
++    int framesToProcess = numberOfFrames;
++
+     // Adjust the read index by the startFrameOffset (compensated by the pitch rate) because
+     // we always start output on a frame boundary with interpolation if necessary.
+-    if (startFrameOffset < 0 && pitchRate)
+-        virtualReadIndex += std::abs(startFrameOffset * pitchRate);
++    if (startFrameOffset < 0 && pitchRate) {
++        double skippedFrames = std::abs(startFrameOffset * pitchRate);
++        virtualReadIndex += isSafari273 && reverse ? -skippedFrames : skippedFrames;
++    }
++
++    // Safari 27.3: reverse playback which starts past the end of the buffer is silent until it gets there.
++    if (isSafari273 && reverse) {
++        while (framesToProcess > 0 && virtualReadIndex >= bufferLength) {
++            for (unsigned i = 0; i < numberOfChannels; ++i)
++                m_destinationChannels[i][writeIndex] = 0;
++            ++writeIndex;
++            --framesToProcess;
++            virtualReadIndex += pitchRate;
++        }
++    }
+ 
+     bool needsInterpolation = virtualReadIndex != floor(virtualReadIndex)
+         || virtualDeltaFrames != floor(virtualDeltaFrames)
+@@ -273,7 +317,6 @@
+         || virtualMinFrame != floor(virtualMinFrame);
+ 
+     // Render loop - reading from the source buffer to the destination using linear interpolation.
+-    int framesToProcess = numberOfFrames;
+ 
+     // Optimize for the very common case of playing back with pitchRate == 1.
+     // We can avoid the linear interpolation.
+@@ -304,7 +347,7 @@
+     } else if (pitchRate == -1 && !needsInterpolation) {
+         int readIndex = static_cast<int>(virtualReadIndex);
+         int deltaFrames = static_cast<int>(virtualDeltaFrames);
+-        int maxFrame = static_cast<int>(virtualMaxFrame);
++        int maxFrame = isSafari273 ? static_cast<int>(bufferLength) - 1 : static_cast<int>(virtualMaxFrame);
+         if (readIndex > maxFrame)
+             readIndex = maxFrame;
+ 
+@@ -466,18 +509,24 @@
+         unsigned numberOfChannels = buffer->numberOfChannels();
+         ASSERT(numberOfChannels <= AudioContext::maxNumberOfChannels);
+ 
+-        protect(output(0))->setNumberOfChannels(numberOfChannels);
++        if (!DeprecatedGlobalSettings::ldsSafari273Enabled())
++            protect(output(0))->setNumberOfChannels(numberOfChannels);
+ 
+         m_sourceChannels = FixedVector<std::span<const float>>(numberOfChannels);
+         m_destinationChannels = FixedVector<std::span<float>>(numberOfChannels);
+ 
+         for (unsigned i = 0; i < numberOfChannels; ++i) 
+             m_sourceChannels[i] = buffer->channelData(i)->typedSpan();
++    } else if (DeprecatedGlobalSettings::ldsSafari273Enabled()) {
++        m_sourceChannels = { };
++        m_destinationChannels = { };
+     }
+ 
+     m_virtualReadIndex = 0;
+     m_buffer = WTF::move(buffer);
+ 
++    updateOutputChannelCount();
++
+     // In case the buffer gets set after playback has started, we need to clamp the grain parameters now.
+     if (m_isGrain)
+         adjustGrainParameters();
+@@ -487,6 +536,27 @@
+     return { };
+ }
+ 
++// Safari 27.3: the output has one channel until the node has a buffer and is started.
++void AudioBufferSourceNode::updateOutputChannelCount()
++{
++    ASSERT(isMainThread());
++    ASSERT(m_processLock.isHeld());
++    ASSERT(context().isGraphOwner());
++
++    if (!DeprecatedGlobalSettings::ldsSafari273Enabled())
++        return;
++
++    unsigned numberOfChannels = 1;
++    if (m_buffer && isPlayingOrScheduled())
++        numberOfChannels = m_buffer->numberOfChannels();
++
++    ASSERT(numberOfChannels <= AudioContext::maxNumberOfChannels);
++    if (numberOfChannels == output(0)->numberOfChannels())
++        return;
++
++    protect(output(0))->setNumberOfChannels(numberOfChannels);
++}
++
+ unsigned AudioBufferSourceNode::numberOfChannels()
+ {
+     return output(0)->numberOfChannels();
+@@ -537,9 +607,12 @@
+ 
+     context().sourceNodeWillBeginPlayback(*this);
+ 
+-    // This synchronizes with process().
++    // This synchronizes with process(), which takes the locks in this order.
+     Locker locker { m_processLock };
+ 
++    // Changing the number of output channels below re-configures the graph.
++    Locker contextLocker { context().graphLock() };
++
+     m_isGrain = true;
+     m_grainOffset = grainOffset;
+     m_grainDuration = grainDuration.value_or(0);
+@@ -554,6 +627,8 @@
+     acquireBufferContent();
+     m_playbackState = SCHEDULED_STATE;
+ 
++    updateOutputChannelCount();
++
+     return { };
+ }
+ 
+@@ -586,7 +661,9 @@
+     // at a sub-sample position since it will degrade the quality.
+     // When aligned to the sample-frame the playback will be identical to the PCM data stored in the buffer.
+     // Since playbackRate == 1 is very common, it's worth considering quality.
+-    if (playbackRate().value() < 0)
++    if (DeprecatedGlobalSettings::ldsSafari273Enabled())
++        m_virtualReadIndex = timeToFractionalSampleFrame(m_grainOffset, m_buffer->sampleRate()); // whatever the sign of the rate
++    else if (playbackRate().value() < 0)
+         m_virtualReadIndex = AudioUtilities::timeToSampleFrame(m_grainOffset + m_grainDuration, m_buffer->sampleRate()) - 1;
+     else
+         m_virtualReadIndex = AudioUtilities::timeToSampleFrame(m_grainOffset, m_buffer->sampleRate());
+--- a/Source/WebCore/Modules/webaudio/AudioBufferSourceNode.h
++++ b/Source/WebCore/Modules/webaudio/AudioBufferSourceNode.h
+@@ -85,6 +85,7 @@
+     AudioBufferSourceNode(BaseAudioContext&);
+ 
+     void acquireBufferContent() WTF_REQUIRES_LOCK(m_processLock);
++    void updateOutputChannelCount() WTF_REQUIRES_LOCK(m_processLock);
+ 
+     double tailTime() const final { return 0; }
+     double latencyTime() const final { return 0; }
+--- a/Source/WebCore/Modules/webaudio/AudioWorkletMessagingProxy.cpp
++++ b/Source/WebCore/Modules/webaudio/AudioWorkletMessagingProxy.cpp
+@@ -36,6 +36,7 @@
+ #include "BaseAudioContext.h"
+ #include "CacheStorageConnection.h"
+ #include "ContentSecurityPolicy.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "DocumentPage.h"
+ #include "DocumentSettingsValues.h"
+ #include "FileSystemStorageConnection.h"
+@@ -57,6 +58,7 @@
+         document->url(),
+         jsRuntimeFlags,
+         worklet.audioContext() ? worklet.audioContext()->sampleRate() : 0.0f,
++        worklet.audioContext() && DeprecatedGlobalSettings::ldsSafari273Enabled() ? worklet.audioContext()->currentSampleFrame() : 0, // Safari 27.3: currentFrame while a module is evaluated
+         worklet.identifier(),
+         *document->sessionID(),
+         document->settingsValues(),
+--- a/Source/WebCore/Modules/webaudio/AudioWorkletProcessor.cpp
++++ b/Source/WebCore/Modules/webaudio/AudioWorkletProcessor.cpp
+@@ -305,7 +305,7 @@
+     args.append(m_jsParamValues.getValue());
+ }
+ 
+-bool AudioWorkletProcessor::process(const Vector<RefPtr<AudioBus>>& inputs, Vector<Ref<AudioBus>>& outputs, const MemoryCompactLookupOnlyRobinHoodHashMap<String, std::unique_ptr<AudioFloatArray>>& paramValuesMap, bool& threwException)
++bool AudioWorkletProcessor::process(const Vector<RefPtr<AudioBus>>& inputs, Vector<Ref<AudioBus>>& outputs, const MemoryCompactLookupOnlyRobinHoodHashMap<String, std::unique_ptr<AudioFloatArray>>& paramValuesMap, std::optional<ExceptionDetails>& exceptionDetails)
+ {
+     // Heap allocations are forbidden on the audio thread for performance reasons so we need to
+     // explicitly allow the following allocation(s).
+@@ -327,16 +327,16 @@
+     buildJSArguments(vm, *globalObject, args, inputs, outputs, paramValuesMap);
+     ASSERT(!args.hasOverflowed());
+     if (scope.exception()) [[unlikely]] {
+-        reportException(globalObject, scope.exception());
+-        threwException = true;
++        exceptionDetails.emplace();
++        reportException(globalObject, scope.exception(), nullptr, false, &*exceptionDetails);
+         return false;
+     }
+ 
+     NakedPtr<JSC::Exception> returnedException;
+     auto result = JSCallbackData::invokeCallback(*globalObject, wrapper(), jsUndefined(), args, JSCallbackData::CallbackType::Object, Identifier::fromString(vm, "process"_s), returnedException);
+     if (returnedException) {
+-        reportException(globalObject, returnedException);
+-        threwException = true;
++        exceptionDetails.emplace();
++        reportException(globalObject, returnedException, nullptr, false, &*exceptionDetails);
+         return false;
+     }
+ 
+--- a/Source/WebCore/Modules/webaudio/AudioWorkletProcessor.h
++++ b/Source/WebCore/Modules/webaudio/AudioWorkletProcessor.h
+@@ -30,6 +30,7 @@
+ 
+ #if ENABLE(WEB_AUDIO)
+ #include "AudioArray.h"
++#include "ExceptionDetails.h"
+ #include "JSValueInWrappedObject.h"
+ #include "ScriptWrappable.h"
+ #include <wtf/Forward.h>
+@@ -64,7 +65,7 @@
+     const String& name() const LIFETIME_BOUND { return m_name; }
+     MessagePort& port() LIFETIME_BOUND { return m_port.get(); }
+ 
+-    bool process(const Vector<RefPtr<AudioBus>>& inputs, Vector<Ref<AudioBus>>& outputs, const MemoryCompactLookupOnlyRobinHoodHashMap<String, std::unique_ptr<AudioFloatArray>>& paramValuesMap, bool& threwException);
++    bool process(const Vector<RefPtr<AudioBus>>& inputs, Vector<Ref<AudioBus>>& outputs, const MemoryCompactLookupOnlyRobinHoodHashMap<String, std::unique_ptr<AudioFloatArray>>& paramValuesMap, std::optional<ExceptionDetails>&);
+     // Local Device Studio: when set (offline contexts), the inputs process() reads get the "profile"
+     // noise mode's audio rule (LDSNoise.h).
+     void setLDSNoise(bool on) { m_ldsNoise = on; }
+--- a/Source/WebCore/Modules/webaudio/ConvolverNode.cpp
++++ b/Source/WebCore/Modules/webaudio/ConvolverNode.cpp
+@@ -33,6 +33,7 @@
+ #include "AudioNodeInput.h"
+ #include "AudioNodeOutput.h"
+ #include "AudioUtilities.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "ExceptionCode.h"
+ #include "ExceptionOr.h"
+ #include "Reverb.h"
+@@ -117,8 +118,15 @@
+ {
+     ASSERT(isMainThread());
+     
+-    if (!buffer)
++    if (!buffer) {
++        // Safari 27.3: null takes the impulse response away.
++        if (DeprecatedGlobalSettings::ldsSafari273Enabled()) {
++            Locker locker { m_processLock };
++            m_reverb = nullptr;
++            m_buffer = nullptr;
++        }
+         return { };
++    }
+ 
+     if (buffer->sampleRate() != context().sampleRate())
+         return Exception { ExceptionCode::NotSupportedError, "Buffer sample rate does not match the context's sample rate"_s };
+--- a/Source/WebCore/Modules/webaudio/MediaStreamAudioSourceNode.cpp
++++ b/Source/WebCore/Modules/webaudio/MediaStreamAudioSourceNode.cpp
+@@ -32,6 +32,7 @@
+ #include "AudioNodeOutput.h"
+ #include "AudioSourceProvider.h"
+ #include "AudioUtilities.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "EventTargetInlines.h"
+ #include "Logging.h"
+ #include "MediaStreamAudioSourceOptions.h"
+@@ -52,6 +53,13 @@
+         return Exception { ExceptionCode::InvalidStateError, "Media stream has no audio tracks"_s };
+ 
+     RefPtr<WebAudioSourceProvider> provider;
++    if (DeprecatedGlobalSettings::ldsSafari273Enabled()) {
++        // Safari 27.3 takes the track whose id comes first, as the specification says.
++        Ref inputTrack = *std::min_element(audioTracks.begin(), audioTracks.end(), [](auto& a, auto& b) {
++            return codePointCompareLessThan(a->id(), b->id());
++        });
++        audioTracks = { WTF::move(inputTrack) };
++    }
+     for (auto& track : audioTracks) {
+         provider = track->createAudioSourceProvider();
+         if (provider)
+--- a/Source/WebCore/css/CSSFontFace.cpp
++++ b/Source/WebCore/css/CSSFontFace.cpp
+@@ -39,6 +39,7 @@
+ #include "CSSValuePair.h"
+ #include "CachedFont.h"
+ #include "ContextDestructionObserverInlines.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "Document.h"
+ #include "Font.h"
+ #include "FontCache.h"
+@@ -682,6 +683,9 @@
+     if (status() == Status::Failure)
+         return 0;
+ 
++    // Safari 27.3: a local() source tried without a download leaves the face "unloaded".
++    const bool localSourcesStartLoading = !DeprecatedGlobalSettings::ldsSafari273Enabled();
++
+     size_t i;
+     for (i = 0; i < m_sources.size(); ++i) {
+         auto& source = m_sources[i];
+@@ -699,7 +703,7 @@
+             // but it seems that this behavior is a requirement of the design of FontRanges. FIXME: Perhaps rethink
+             // this design.
+             if (policy == ExternalResourceDownloadPolicy::Allow || !source->requiresExternalResource()) {
+-                if (m_status == Status::Pending)
++                if (m_status == Status::Pending && (policy == ExternalResourceDownloadPolicy::Allow || localSourcesStartLoading))
+                     setStatus(Status::Loading);
+                 source->load(m_trustedType, protect(document()).get());
+             }
+@@ -722,12 +726,12 @@
+                 setStatus(Status::Success);
+             return i;
+         case CSSFontFaceSource::Status::Failure:
+-            if ((policy == ExternalResourceDownloadPolicy::Allow || !source->requiresExternalResource()) && m_status == Status::Pending)
++            if ((policy == ExternalResourceDownloadPolicy::Allow || (localSourcesStartLoading && !source->requiresExternalResource())) && m_status == Status::Pending)
+                 setStatus(Status::Loading);
+             break;
+         }
+     }
+-    if (m_sources.isEmpty() && m_status == Status::Pending)
++    if ((m_sources.isEmpty() || !localSourcesStartLoading) && m_status == Status::Pending)
+         setStatus(Status::Loading);
+     if (m_status == Status::Loading || m_status == Status::TimedOut)
+         setStatus(Status::Failure);
+--- a/Source/WebCore/css/typedom/CSSUnparsedValue.cpp
++++ b/Source/WebCore/css/typedom/CSSUnparsedValue.cpp
+@@ -33,6 +33,7 @@
+ #include "CSSOMVariableReferenceValue.h"
+ #include "CSSParserContext.h"
+ #include "CSSParserTokenRange.h"
++#include "CSSSubstitutionParser.h"
+ #include "CSSSubstitutionValue.h"
+ #include "CSSTokenizer.h"
+ #include "ExceptionOr.h"
+@@ -69,10 +70,17 @@
+                     segmentStack.last().append(builder.toString());
+                     builder.clear();
+                 }
+-                tokens.consumeWhitespace();
+-                auto identToken = tokens.consumeIncludingWhitespace();
+-                // Token after whitespace consumption must be variable reference identifier
+-                ASSERT(identToken.type() == IdentToken);
++                auto argumentsRange = tokens;
++                argumentsRange.consumeWhitespace();
++                auto& identToken = argumentsRange.consumeIncludingWhitespace();
++                // Safari 27.3: a name that is itself a substitution function stays text.
++                if (!CSSSubstitutionParser::isValidCustomPropertyName(identToken)
++                    || (argumentsRange.peek().type() != CommaToken && argumentsRange.peek().type() != RightParenthesisToken)) {
++                    currentToken.serialize(builder);
++                    identifiers.append(std::nullopt);
++                    continue;
++                }
++                tokens = argumentsRange;
+                 if (tokens.peek().type() == CommaToken) {
+                     // Fallback present
+                     identifiers.append(StringView(identToken.value()));
+--- a/Source/WebCore/dom/EventDispatcher.cpp
++++ b/Source/WebCore/dom/EventDispatcher.cpp
+@@ -27,13 +27,19 @@
+ #include "EventDispatcher.h"
+ 
+ #include "CompositionEvent.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "DocumentView.h"
+ #include "EventContext.h"
+ #include "EventNames.h"
+ #include "EventPath.h"
+ #include "FrameDestructionObserverInlines.h"
+ #include "FrameLoader.h"
++#include "HTMLAnchorElement.h"
++#include "HTMLAreaElement.h"
++#include "HTMLButtonElement.h"
+ #include "HTMLInputElement.h"
++#include "HTMLLabelElement.h"
++#include "HTMLSummaryElement.h"
+ #include "InputEvent.h"
+ #include "KeyboardEvent.h"
+ #include "LocalFrame.h"
+@@ -140,11 +146,22 @@
+     return isAnyOf<CompositionEvent, InputEvent, KeyboardEvent>(event);
+ }
+ 
+-static HTMLInputElement* NODELETE findInputElementInEventPath(const EventPath& path)
++static bool hasActivationBehavior(EventTarget* target)
+ {
++    if (is<HTMLAnchorElement>(target) || is<HTMLAreaElement>(target))
++        return uncheckedDowncast<Element>(*target).isLink();
++    return is<HTMLButtonElement>(target) || is<HTMLInputElement>(target) || is<HTMLLabelElement>(target) || is<HTMLSummaryElement>(target);
++}
++
++static HTMLInputElement* findInputElementInEventPath(const EventPath& path)
++{
++    // Safari 27.3: only the innermost node with activation behavior is activated: a link or a button inside a checkbox does not toggle it.
++    bool stopAtActivationTarget = DeprecatedGlobalSettings::ldsSafari273Enabled();
+     size_t size = path.size();
+     for (size_t i = 0; i < size; ++i) {
+         auto& eventContext = path.contextAt(i);
++        if (stopAtActivationTarget && hasActivationBehavior(eventContext.currentTarget()))
++            return dynamicDowncast<HTMLInputElement>(eventContext.currentTarget());
+         if (auto* inputElement = dynamicDowncast<HTMLInputElement>(eventContext.currentTarget()))
+             return inputElement;
+     }
+--- a/Source/WebCore/dom/ScriptElement.h
++++ b/Source/WebCore/dom/ScriptElement.h
+@@ -53,6 +53,8 @@
+ 
+     bool prepareScript(const TextPosition& scriptStartPosition = TextPosition());
+ 
++    void markAlreadyStarted() { m_alreadyStarted = true; }
++
+     const AtomString& scriptCharset() const LIFETIME_BOUND { return m_characterEncoding; }
+     WEBCORE_EXPORT String scriptContent() const;
+     void executeClassicScript(const ScriptSourceCode&);
+--- a/Source/WebCore/editing/EditingStyle.cpp
++++ b/Source/WebCore/editing/EditingStyle.cpp
+@@ -42,6 +42,7 @@
+ #include "CSSValueList.h"
+ #include "CSSValuePool.h"
+ #include "ColorSerialization.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "EditingInlines.h"
+ #include "Editor.h"
+ #include "ElementInlines.h"
+@@ -97,6 +98,7 @@
+     CSSPropertyTextTransform,
+     CSSPropertyTextWrapMode,
+     CSSPropertyWhiteSpaceCollapse,
++    CSSPropertyWhiteSpaceTrim,
+     CSSPropertyWidows,
+     CSSPropertyWordSpacing,
+ #if ENABLE(CSS_TAP_HIGHLIGHT_COLOR)
+@@ -134,18 +136,21 @@
+ template <class StyleDeclarationType>
+ static Ref<MutableStyleProperties> copyEditingProperties(StyleDeclarationType* style, EditingPropertiesToInclude type)
+ {
+-    if (type == EditingPropertiesToInclude::AllEditingProperties)
+-        return style->copyProperties(editingProperties);
+     if (type == EditingPropertiesToInclude::PostLayoutProperties)
+         return style->copyProperties(postLayoutEditingProperties);
+-    return style->copyProperties(std::span { editingProperties }.first(numInheritableEditingProperties));
++    auto count = type == EditingPropertiesToInclude::AllEditingProperties ? numAllEditingProperties : numInheritableEditingProperties;
++    Ref properties = style->copyProperties(std::span { editingProperties }.first(count));
++    // Safari 27.3: white-space-trim is an editing property, the white-space shorthand needs it.
++    if (!DeprecatedGlobalSettings::ldsSafari273Enabled())
++        properties->removeProperty(CSSPropertyWhiteSpaceTrim);
++    return properties;
+ }
+ 
+ static inline bool NODELETE isEditingProperty(int id)
+ {
+     for (auto& editingProperty : editingProperties) {
+         if (editingProperty == id)
+-            return true;
++            return id != CSSPropertyWhiteSpaceTrim || DeprecatedGlobalSettings::ldsSafari273Enabled();
+     }
+     return false;
+ }
+@@ -1010,7 +1015,7 @@
+         auto propertyID = property.id();
+ 
+         // We don't override whitespace property of a tab span because that would collapse the tab into a space.
+-        if ((propertyID == CSSPropertyWhiteSpaceCollapse || propertyID == CSSPropertyTextWrapMode) && tabSpanNode(&element))
++        if ((propertyID == CSSPropertyWhiteSpaceCollapse || propertyID == CSSPropertyTextWrapMode || (propertyID == CSSPropertyWhiteSpaceTrim && DeprecatedGlobalSettings::ldsSafari273Enabled())) && tabSpanNode(&element))
+             continue;
+ 
+         if (propertyID == CSSPropertyWebkitTextDecorationsInEffect && inlineStyle->getPropertyCSSValue(CSSPropertyTextDecorationLine)) {
+@@ -1347,6 +1352,14 @@
+         // Call collapseTextDecorationProperties first or otherwise it'll copy the value over from in-effect to text-decorations.
+         wrappingStyle->collapseTextDecorationProperties();
+ 
++        // Safari 27.3: copied HTML has no caret-color when it is auto.
++        if (DeprecatedGlobalSettings::ldsSafari273Enabled()) {
++            if (CheckedPtr contextStyle = context.computedStyle(); contextStyle && contextStyle->caretColor().isAuto()) {
++                if (RefPtr wrappingMutableStyle = wrappingStyle->style())
++                    wrappingMutableStyle->removeProperty(CSSPropertyCaretColor);
++            }
++        }
++
+         return wrappingStyle;
+     }
+ 
+@@ -1512,9 +1525,13 @@
+         auto textWrapMode = mutableStyle->getPropertyCSSValue(CSSPropertyTextWrapMode);
+         auto contextTextWrapMode = computedStyleMutableStyle->getPropertyCSSValue(CSSPropertyTextWrapMode);
+ 
+-        if (whiteSpaceCollapse != contextWhiteSpaceCollapse || textWrapMode != contextTextWrapMode) {
++        // Safari 27.3: white-space-trim is a list value for anything but 'none', so compare the data.
++        bool hasSameWhiteSpaceTrim = !DeprecatedGlobalSettings::ldsSafari273Enabled() || arePointingToEqualData(mutableStyle->getPropertyCSSValue(CSSPropertyWhiteSpaceTrim), computedStyleMutableStyle->getPropertyCSSValue(CSSPropertyWhiteSpaceTrim));
++
++        if (whiteSpaceCollapse != contextWhiteSpaceCollapse || textWrapMode != contextTextWrapMode || !hasSameWhiteSpaceTrim) {
+             computedStyleMutableStyle->removeProperty(CSSPropertyWhiteSpaceCollapse);
+             computedStyleMutableStyle->removeProperty(CSSPropertyTextWrapMode);
++            computedStyleMutableStyle->removeProperty(CSSPropertyWhiteSpaceTrim);
+         }
+ 
+         RefPtr<EditingStyle> computedStyleOfElement;
+@@ -1958,6 +1975,8 @@
+         if (parentTabSpanNode(positionDeprecatedNode.get()) || tabSpanNode(positionDeprecatedNode.get())) {
+             mutableStyle->removeProperty(CSSPropertyWhiteSpaceCollapse);
+             mutableStyle->removeProperty(CSSPropertyTextWrapMode);
++            if (DeprecatedGlobalSettings::ldsSafari273Enabled())
++                mutableStyle->removeProperty(CSSPropertyWhiteSpaceTrim);
+         }
+     }
+ 
+--- a/Source/WebCore/editing/VisibleUnits.cpp
++++ b/Source/WebCore/editing/VisibleUnits.cpp
+@@ -28,6 +28,7 @@
+ #include "VisibleUnits.h"
+ 
+ #include "BoundaryPointInlines.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "Document.h"
+ #include "Editing.h"
+ #include "EditingInlines.h"
+@@ -980,7 +981,7 @@
+         lineBox = box->lineBox()->previous();
+         // We want to skip zero height boxes.
+         // This could happen in case it is a LegacyRootInlineBox with trailing floats.
+-        if (!lineBox || !lineBox->logicalHeight() || !lineBox->lineLeftmostLeafBox())
++        if (!lineBox || !lineBox->logicalHeight() || !lineBox->lineLeftmostLeafBox() || (lineBox->hasBlockContent() && DeprecatedGlobalSettings::ldsSafari273Enabled()))
+             lineBox = { };
+     }
+ 
+@@ -1037,7 +1038,7 @@
+         lineBox = box->lineBox()->next();
+         // We want to skip zero height boxes.
+         // This could happen in case it is a LegacyRootInlineBox with trailing floats.
+-        if (!lineBox || !lineBox->logicalHeight() || !lineBox->lineLeftmostLeafBox())
++        if (!lineBox || !lineBox->logicalHeight() || !lineBox->lineLeftmostLeafBox() || (lineBox->hasBlockContent() && DeprecatedGlobalSettings::ldsSafari273Enabled()))
+             lineBox = { };
+     }
+ 
+--- a/Source/WebCore/editing/markup.cpp
++++ b/Source/WebCore/editing/markup.cpp
+@@ -1698,7 +1698,10 @@
+     for (Ref element : childrenOfType<HTMLElement>(container)) {
+         if (is<HTMLHtmlElement>(element)) {
+             toRemove.append(element);
+-            collectElementsToRemoveFromFragment(WTF::move(element));
++            // Safari 27.3: a head and a body inside the html element are unwrapped too.
++            auto nestedElements = collectElementsToRemoveFromFragment(element);
++            if (DeprecatedGlobalSettings::ldsSafari273Enabled())
++                toRemove.appendVector(WTF::move(nestedElements));
+             continue;
+         }
+         if (isAnyOf<HTMLHeadElement, HTMLBodyElement>(element))
+--- a/Source/WebCore/fileapi/FileReader.cpp
++++ b/Source/WebCore/fileapi/FileReader.cpp
+@@ -32,6 +32,7 @@
+ #include "FileReader.h"
+ 
+ #include "ContextDestructionObserverInlines.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "DOMException.h"
+ #include "EventLoop.h"
+ #include "EventNames.h"
+@@ -129,6 +130,9 @@
+     m_blob = blob;
+     m_readType = type;
+     m_state = LOADING;
++    // Safari 27.3: abort() works on every read, not only on the first one.
++    if (DeprecatedGlobalSettings::ldsSafari273Enabled())
++        m_finishedLoading = false;
+     m_error = nullptr;
+ 
+     Ref loader = FileReaderLoader::create(m_readType, static_cast<FileReaderLoaderClient*>(this));
+--- a/Source/WebCore/html/FormListedElement.cpp
++++ b/Source/WebCore/html/FormListedElement.cpp
+@@ -25,6 +25,7 @@
+ #include "config.h"
+ #include "FormListedElement.h"
+ 
++#include "DeprecatedGlobalSettings.h"
+ #include "EditorClient.h"
+ #include "ElementAncestorIteratorInlines.h"
+ #include "ElementInlines.h"
+@@ -280,7 +281,8 @@
+ 
+ void FormListedElement::setCustomValidity(const String& error)
+ {
+-    m_customValidationMessage = error;
++    // Safari 27.3: line breaks in the message become line feeds.
++    m_customValidationMessage = DeprecatedGlobalSettings::ldsSafari273Enabled() ? makeStringBySimplifyingNewLines(error) : error;
+ }
+ 
+ void FormListedElement::resetFormAttributeTargetObserver()
+--- a/Source/WebCore/html/HTMLButtonElement.cpp
++++ b/Source/WebCore/html/HTMLButtonElement.cpp
+@@ -29,6 +29,7 @@
+ #include "CommandEvent.h"
+ #include "CommonAtomStrings.h"
+ #include "DOMFormData.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "ElementInlines.h"
+ #include "EventNames.h"
+ #include "HTMLFormElement.h"
+@@ -308,7 +309,8 @@
+         handlePopoverTargetAction(protect(event.target()).get());
+     }
+ 
+-    if (RefPtr keyboardEvent = dynamicDowncast<KeyboardEvent>(event)) {
++    // Safari 27.3: keys activate a button only while it has the focus (synthetic key events do not click another one).
++    if (RefPtr keyboardEvent = dynamicDowncast<KeyboardEvent>(event); keyboardEvent && (document().focusedElement() == this || !DeprecatedGlobalSettings::ldsSafari273Enabled())) {
+         if (keyboardEvent->type() == eventNames.keydownEvent && keyboardEvent->keyIdentifier() == "U+0020"_s) {
+             setActive(true);
+             // No setDefaultHandled() - IE dispatches a keypress in this case.
+--- a/Source/WebCore/html/HTMLLabelElement.cpp
++++ b/Source/WebCore/html/HTMLLabelElement.cpp
+@@ -26,6 +26,7 @@
+ #include "config.h"
+ #include "HTMLLabelElement.h"
+ 
++#include "DeprecatedGlobalSettings.h"
+ #include "Document.h"
+ #include "Event.h"
+ #include "EventNames.h"
+@@ -144,7 +145,8 @@
+     if (!node)
+         return false;
+ 
+-    if (!isShadowIncludingInclusiveAncestorOf(node.get()))
++    // Safari 27.3: a control which a click handler removed from the label still kept the click.
++    if (!isShadowIncludingInclusiveAncestorOf(node.get()) && (node->isConnected() || !DeprecatedGlobalSettings::ldsSafari273Enabled()))
+         return false;
+ 
+     for (RefPtr it = node; it && it != this; it = it->parentElementInComposedTree()) {
+--- a/Source/WebCore/html/HTMLOptionElement.cpp
++++ b/Source/WebCore/html/HTMLOptionElement.cpp
+@@ -29,6 +29,7 @@
+ 
+ #include "AXObjectCache.h"
+ #include "ContainerNodeInlines.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "Document.h"
+ #include "ElementAncestorIteratorInlines.h"
+ #include "EventNames.h"
+@@ -184,11 +185,25 @@
+             select->invalidateButtonText();
+         if (m_shadowTreeNeedsUpdate)
+             protect(document())->addElementWithPendingUserAgentShadowTreeUpdate(*this);
++        if (m_ownerSelect && DeprecatedGlobalSettings::ldsSafari273Enabled())
++            result = NeedsPostConnectionSteps::Yes;
+     }
+ 
+     return result;
+ }
+ 
++// Safari 27.3: an inserted selected option updates <selectedcontent> once it is connected.
++void HTMLOptionElement::postConnectionSteps()
++{
++    RefPtr select = m_ownerSelect;
++    if (!select || !select->hasSelectedContentDescendants())
++        return;
++
++    bool isSelected = select->isFinishedParsingChildren() ? selected() : selectedWithoutUpdate();
++    if (isSelected)
++        select->updateSelectedContent(this);
++}
++
+ void HTMLOptionElement::removingSteps(RemovalType removalType, ContainerNode& oldParentOfRemovedTree)
+ {
+     HTMLElement::removingSteps(removalType, oldParentOfRemovedTree);
+@@ -207,6 +222,9 @@
+     if (RefPtr select = std::exchange(m_ownerSelect, nullptr).get()) {
+         select->setRecalcListItems();
+         select->invalidateButtonText();
++        // Safari 27.3: removing the selected option updates <selectedcontent>.
++        if (m_isSelected && DeprecatedGlobalSettings::ldsSafari273Enabled())
++            select->queueSelectedContentUpdate();
+         invalidateShadowTree();
+     }
+ }
+@@ -287,10 +305,12 @@
+     if (!select)
+         return false;
+ 
+-    if (select->usesBaseAppearancePicker()) {
+-        select->optionSelectedByUser(index(), true);
+-        select->hidePickerPopoverElement();
+-    } else
++    if (DeprecatedGlobalSettings::ldsSafari273Enabled() && isActuallyDisabled())
++        return false;
++
++    if (select->usesBaseAppearancePicker())
++        select->pickOption(*this);
++    else
+         select->accessKeySetSelectedIndex(index());
+     return true;
+ }
+@@ -319,6 +339,14 @@
+             return HTMLElement::defaultEventHandler(event);
+         }
+ 
++        // Safari 27.3: Return and Space pick the option on keydown, and not with a modifier.
++        int keyCode = keyboardEvent->keyCode();
++        if (DeprecatedGlobalSettings::ldsSafari273Enabled() && (keyCode == '\r' || keyCode == ' ') && !keyboardEvent->ctrlKey() && !keyboardEvent->altKey() && !keyboardEvent->metaKey()) {
++            select->pickOption(*this);
++            keyboardEvent->setDefaultHandled();
++            return;
++        }
++
+         int currentIndex = select->optionToListIndex(index());
+         int listIndex = select->computeNavigationIndex(keyIdentifier, currentIndex, select->pickerNavigationKeyIdentifiers());
+         if (listIndex >= 0) {
+@@ -339,9 +367,8 @@
+             return HTMLElement::defaultEventHandler(event);
+ 
+         int keyCode = keyboardEvent->keyCode();
+-        if (keyCode == '\r' || keyCode == ' ') {
+-            select->optionSelectedByUser(index(), true);
+-            select->hidePickerPopoverElement();
++        if (!DeprecatedGlobalSettings::ldsSafari273Enabled() && (keyCode == '\r' || keyCode == ' ')) {
++            select->pickOption(*this);
+             keyboardEvent->setDefaultHandled();
+             return;
+         }
+@@ -355,11 +382,22 @@
+         }
+     }
+ 
+-    if (RefPtr mouseEvent = dynamicDowncast<MouseEvent>(event); mouseEvent && event.type() == eventNames.mousedownEvent && mouseEvent->button() == MouseButton::Left) {
+-        select->optionSelectedByUser(index(), true);
+-        select->hidePickerPopoverElement();
+-        event.setDefaultHandled();
+-        return;
++    if (RefPtr mouseEvent = dynamicDowncast<MouseEvent>(event); mouseEvent && mouseEvent->button() == MouseButton::Left) {
++        // Safari 27.3: mouseup picks the option, unless it ends the press which opened the picker.
++        bool picksOnMouseUp = DeprecatedGlobalSettings::ldsSafari273Enabled();
++        if (event.type() == eventNames.mousedownEvent) {
++            if (picksOnMouseUp)
++                select->clearPickerOpeningMouseLocation();
++            else
++                select->pickOption(*this);
++            event.setDefaultHandled();
++            return;
++        }
++        if (picksOnMouseUp && event.type() == eventNames.mouseupEvent && !select->consumePickerOpeningPress(*mouseEvent)) {
++            select->pickOption(*this);
++            event.setDefaultHandled();
++            return;
++        }
+     }
+ 
+     HTMLElement::defaultEventHandler(event);
+--- a/Source/WebCore/html/HTMLOptionElement.h
++++ b/Source/WebCore/html/HTMLOptionElement.h
+@@ -86,6 +86,7 @@
+     HTMLOptionElement(const QualifiedName&, Document&);
+ 
+     NeedsPostConnectionSteps insertionSteps(InsertionType, ContainerNode&) final;
++    void postConnectionSteps() final;
+     void removingSteps(RemovalType, ContainerNode& oldParentOfRemovedTree) final;
+ 
+     bool supportsFocus() const final;
+--- a/Source/WebCore/html/HTMLSelectElement.cpp
++++ b/Source/WebCore/html/HTMLSelectElement.cpp
+@@ -26,6 +26,7 @@
+  */
+ 
+ #include "config.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "LDSSafari.h"
+ #include "HTMLSelectElement.h"
+ 
+@@ -285,6 +286,19 @@
+     selectOption(optionIndex, flags);
+ }
+ 
++// https://html.spec.whatwg.org/multipage/form-elements.html#concept-select-pick
++void HTMLSelectElement::pickOption(HTMLOptionElement& option)
++{
++    if (DeprecatedGlobalSettings::ldsSafari273Enabled()) {
++        if (m_multiple || isDisabledFormControl())
++            return;
++        option.setDirty(true);
++    }
++
++    optionSelectedByUser(option.index(), true);
++    hidePickerPopoverElement();
++}
++
+ bool HTMLSelectElement::hasPlaceholderLabelOption() const
+ {
+     // The select element has no placeholder label option if it has an attribute "multiple" specified or a display size of non-1.
+@@ -376,6 +390,17 @@
+     return m_popover;
+ }
+ 
++bool HTMLSelectElement::consumePickerOpeningPress(const MouseEvent& event)
++{
++    static constexpr double movementThreshold = 5;
++    auto location = std::exchange(m_pickerOpeningMouseLocation, std::nullopt);
++    if (!location)
++        return false;
++    auto dx = event.absoluteLocation().x() - location->x();
++    auto dy = event.absoluteLocation().y() - location->y();
++    return dx * dx + dy * dy <= movementThreshold * movementThreshold;
++}
++
+ void HTMLSelectElement::hidePickerPopoverElement()
+ {
+     RefPtr popover = m_popover;
+@@ -722,7 +747,9 @@
+         optionToSelect = getLastSelectedOption(*parentOptGroup);
+ 
+     return CompletionHandlerCallingScope { [optionToSelect = WTF::move(optionToSelect), isInsertion = change.isInsertion(), select = Ref { *this }] {
+-        if (optionToSelect)
++        if (optionToSelect && DeprecatedGlobalSettings::ldsSafari273Enabled())
++            select->selectOption(optionToSelect->index(), SelectOptionFlag::SkipSelectedContentUpdate); // The option updates it once it is connected.
++        else if (optionToSelect)
+             select->optionSelectionStateChanged(*optionToSelect, true);
+         else if (isInsertion)
+             select->scrollToSelection();
+@@ -1148,6 +1175,8 @@
+     }
+ 
+     invalidateSelectedItems();
++    if (DeprecatedGlobalSettings::ldsSafari273Enabled())
++        invalidateButtonText();
+     scrollToSelection();
+     updateValidity();
+ }
+@@ -1156,6 +1185,9 @@
+ {
+     ASSERT(!usesMenuListDeprecated() || m_multiple);
+ 
++    if (DeprecatedGlobalSettings::ldsSafari273Enabled())
++        updateSelectedContentIfEnabled();
++
+     auto& items = listItems();
+ 
+     // If the cached selection list is empty, or the size has changed, then fire
+@@ -1415,9 +1447,8 @@
+     // Update the button text element to display the new selection and ensure it picks up the new
+     // selection's direction and unicode-bidi.
+     updateButtonText(selectedOption.get(), optionIndex);
+-    if (document().settings().htmlEnhancedSelectEnabled()
+-        && !document().settings().mutationEventsEnabled())
+-        updateSelectedContent(selectedOption.get());
++    if (!flags.contains(SelectOptionFlag::SkipSelectedContentUpdate))
++        updateSelectedContentIfEnabled(selectedOption.get());
+ 
+     scrollToSelection();
+ 
+@@ -1631,6 +1662,9 @@
+     invalidateStyleForSubtree();
+     updateValidity();
+     invalidateButtonText();
++    // Safari 27.3: a form reset also updates <selectedcontent>.
++    if (DeprecatedGlobalSettings::ldsSafari273Enabled())
++        updateSelectedContentIfEnabled();
+ }
+ 
+ #if !PLATFORM(WIN)
+@@ -1806,6 +1840,7 @@
+             return;
+         }
+         if (m_popupIsVisible) {
++            m_pickerOpeningMouseLocation = { };
+             if (!usesBaseAppearancePicker()) {
+ #if !PLATFORM(IOS_FAMILY)
+                 hidePopup();
+@@ -1813,8 +1848,11 @@
+                 hidePickerPopoverElement();
+             } else if (!isClickInsidePopover(protect(m_popover), event))
+                 hidePickerPopoverElement();
+-        } else
++        } else {
++            if (usesBaseAppearancePicker())
++                m_pickerOpeningMouseLocation = mouseEvent->absoluteLocation();
+             openPickerForUserInteraction(false);
++        }
+ 
+         event.setDefaultHandled();
+         return;
+@@ -2248,6 +2286,9 @@
+ 
+ void HTMLSelectElement::setPopupIsVisible(bool visible)
+ {
++    if (!visible)
++        m_pickerOpeningMouseLocation = { };
++
+     Style::PseudoClassChangeInvalidation styleInvalidation(*this, CSSSelector::PseudoClass::Open, visible);
+     m_popupIsVisible = visible;
+ }
+@@ -2362,6 +2403,13 @@
+     return { };
+ }
+ 
++void HTMLSelectElement::updateSelectedContentIfEnabled(HTMLOptionElement* selectedOption) const
++{
++    auto& settings = document().settings();
++    if (settings.htmlEnhancedSelectParsingEnabled() && settings.htmlEnhancedSelectEnabled() && !settings.mutationEventsEnabled())
++        updateSelectedContent(selectedOption);
++}
++
+ void HTMLSelectElement::updateSelectedContent(HTMLOptionElement* selectedOption) const
+ {
+     ASSERT(document().settings().htmlEnhancedSelectParsingEnabled());
+@@ -2372,16 +2420,8 @@
+         return;
+ 
+     RefPtr selectedOptionRef = selectedOption;
+-    if (!selectedOptionRef) {
+-        for (auto& element : listItems()) {
+-            if (RefPtr option = dynamicDowncast<HTMLOptionElement>(*element)) {
+-                if (option->selected()) {
+-                    selectedOptionRef = option;
+-                    break;
+-                }
+-            }
+-        }
+-    }
++    if (!selectedOptionRef)
++        selectedOptionRef = firstSelectedOption();
+ 
+     Vector<Ref<HTMLSelectedContentElement>> selectedContentElements;
+     for (Ref selectedContent : descendantsOfType<HTMLSelectedContentElement>(*const_cast<HTMLSelectElement*>(this))) {
+@@ -2397,6 +2437,43 @@
+     }
+ }
+ 
++// https://html.spec.whatwg.org/#update-a-selectedcontent
++void HTMLSelectElement::updateSelectedContent(HTMLSelectedContentElement& selectedContent) const
++{
++    if (selectedContent.isDisabled())
++        return;
++
++    if (RefPtr selectedOption = firstSelectedOption())
++        selectedOption->cloneIntoSelectedContent(selectedContent);
++    else
++        selectedContent.removeChildren();
++}
++
++void HTMLSelectElement::queueSelectedContentUpdate()
++{
++    if (m_hasQueuedSelectedContentUpdate || m_multiple || !m_selectedContentDescendantCount)
++        return;
++
++    m_hasQueuedSelectedContentUpdate = true;
++    Ref document = this->document();
++    protect(document->eventLoop())->queueMicrotask(document->vm(), [weakThis = WeakPtr<HTMLSelectElement, WeakPtrImplWithEventTargetData> { *this }] {
++        RefPtr select = weakThis;
++        if (!select)
++            return;
++        select->m_hasQueuedSelectedContentUpdate = false;
++        select->updateSelectedContentIfEnabled();
++    });
++}
++
++RefPtr<HTMLOptionElement> HTMLSelectElement::firstSelectedOption() const
++{
++    for (auto& element : listItems()) {
++        if (RefPtr option = dynamicDowncast<HTMLOptionElement>(*element); option && option->selected())
++            return option;
++    }
++    return nullptr;
++}
++
+ void HTMLSelectElement::registerSelectedContentElement()
+ {
+     ++m_selectedContentDescendantCount;
+--- a/Source/WebCore/html/HTMLSelectElement.h
++++ b/Source/WebCore/html/HTMLSelectElement.h
+@@ -25,6 +25,7 @@
+ 
+ #pragma once
+ 
++#include <WebCore/DoublePoint.h>
+ #include <WebCore/HTMLFormControlElement.h>
+ #include <WebCore/HTMLOptionElement.h>
+ #include <WebCore/PopupMenuClient.h>
+@@ -41,6 +42,8 @@
+ namespace WebCore {
+ 
+ class HTMLOptionsCollection;
++class HTMLSelectedContentElement;
++class MouseEvent;
+ class SelectPopoverElement;
+ class ShadowRoot;
+ 
+@@ -71,6 +74,7 @@
+     WEBCORE_EXPORT void setSelectedIndex(int);
+ 
+     WEBCORE_EXPORT void optionSelectedByUser(int index, bool dispatchChangeEvent, bool allowMultipleSelection = false);
++    void pickOption(HTMLOptionElement&);
+ 
+     String validationMessage() const final;
+     bool valueMissing() const final;
+@@ -192,15 +196,20 @@
+     bool isDevolvableWidget() const override { return true; }
+ 
+     void updateSelectedContent(HTMLOptionElement* = nullptr) const;
++    void updateSelectedContent(HTMLSelectedContentElement&) const;
++    void queueSelectedContentUpdate();
+ 
+     void NODELETE registerSelectedContentElement();
+     void NODELETE unregisterSelectedContentElement();
++    bool hasSelectedContentDescendants() const { return m_selectedContentDescendantCount; }
+ 
+     WEBCORE_EXPORT bool usesBaseAppearancePicker() const;
+     SelectPopoverElement* NODELETE pickerPopoverElement() const;
+     void openPickerForUserInteraction(std::optional<bool> focusVisible = std::nullopt);
+     void hidePickerPopoverElement();
+     void queuePickerCloseForAppearanceChange();
++    void clearPickerOpeningMouseLocation() { m_pickerOpeningMouseLocation = { }; }
++    bool consumePickerOpeningPress(const MouseEvent&);
+ 
+     struct NavigationKeyIdentifiers {
+         ASCIILiteral next;
+@@ -270,6 +279,7 @@
+         DeselectOtherOptions = 1 << 0,
+         DispatchChangeEvent = 1 << 1,
+         UserDriven = 1 << 2,
++        SkipSelectedContentUpdate = 1 << 3,
+     };
+     void selectOption(int optionIndex, OptionSet<SelectOptionFlag> = { });
+     void deselectItemsWithoutValidation(HTMLElement* elementToExclude = nullptr);
+@@ -277,6 +287,8 @@
+     int lastSelectedListIndex() const;
+     void updateSelectedState(int listIndex, bool multi, bool shift);
+     void menuListDefaultEventHandler(Event&);
++    void updateSelectedContentIfEnabled(HTMLOptionElement* = nullptr) const;
++    RefPtr<HTMLOptionElement> firstSelectedOption() const;
+     bool platformHandleKeydownEvent(KeyboardEvent*);
+     void listBoxDefaultEventHandler(Event&);
+     void setOptionsChangedOnRenderer();
+@@ -323,6 +335,7 @@
+     bool m_isCapturingMouseEvents { false };
+     mutable bool m_shouldRecalcListItems;
+     unsigned m_selectedContentDescendantCount { 0 };
++    bool m_hasQueuedSelectedContentUpdate { false };
+ 
+     std::optional<int> m_lastActiveIndex;
+ 
+@@ -333,6 +346,7 @@
+     RefPtr<PopupMenu> m_popup;
+ #endif
+     std::optional<FloatPoint> m_lastPopupLocationForTesting;
++    std::optional<DoublePoint> m_pickerOpeningMouseLocation;
+     bool m_popupIsVisible { false };
+     bool m_wasBaseAppearance { false };
+     bool m_buttonTextNeedsUpdate { false };
+--- a/Source/WebCore/html/HTMLSelectedContentElement.cpp
++++ b/Source/WebCore/html/HTMLSelectedContentElement.cpp
+@@ -26,6 +26,7 @@
+ #include "config.h"
+ #include "HTMLSelectedContentElement.h"
+ 
++#include "DeprecatedGlobalSettings.h"
+ #include "ElementAncestorIteratorInlines.h"
+ #include "HTMLElement.h"
+ #include "HTMLNames.h"
+@@ -59,6 +60,9 @@
+     ASSERT(document().settings().htmlEnhancedSelectEnabled());
+     ASSERT(!document().settings().mutationEventsEnabled());
+ 
++    if (DeprecatedGlobalSettings::ldsSafari273Enabled())
++        recalculateDisabledness();
++
+     if (insertionType.connectedToDocument)
+         return NeedsPostConnectionSteps::Yes;
+     return NeedsPostConnectionSteps::No;
+@@ -66,6 +70,20 @@
+ 
+ void HTMLSelectedContentElement::postConnectionSteps()
+ {
++    RefPtr select = recalculateDisabledness();
++    if (m_isDisabled || !select || select->multiple())
++        return;
++
++    // Safari 27.3: an inserted <selectedcontent> updates only itself.
++    if (DeprecatedGlobalSettings::ldsSafari273Enabled())
++        select->updateSelectedContent(*this);
++    else
++        select->updateSelectedContent();
++}
++
++// https://html.spec.whatwg.org/#recalculate-a-selectedcontent-element's-disabledness
++RefPtr<HTMLSelectElement> HTMLSelectedContentElement::recalculateDisabledness()
++{
+     RefPtr<HTMLSelectElement> nearestAncestorSelect;
+     m_isDisabled = false;
+     for (Ref ancestor : ancestorsOfType<HTMLElement>(*this)) {
+@@ -82,16 +100,19 @@
+             break;
+         }
+     }
+-    if (m_isDisabled || !nearestAncestorSelect || nearestAncestorSelect->multiple())
+-        return;
++
++    if (!DeprecatedGlobalSettings::ldsSafari273Enabled() && (m_isDisabled || !nearestAncestorSelect || nearestAncestorSelect->multiple()))
++        return nearestAncestorSelect;
+ 
+     if (m_owningSelect != nearestAncestorSelect) {
+         if (auto* oldSelect = m_owningSelect.get())
+             oldSelect->unregisterSelectedContentElement();
+         m_owningSelect = nearestAncestorSelect;
+-        nearestAncestorSelect->registerSelectedContentElement();
++        if (nearestAncestorSelect)
++            nearestAncestorSelect->registerSelectedContentElement();
+     }
+-    nearestAncestorSelect->updateSelectedContent();
++
++    return nearestAncestorSelect;
+ }
+ 
+ void HTMLSelectedContentElement::removingSteps(RemovalType removalType, ContainerNode& oldParentOfRemovedTree)
+--- a/Source/WebCore/html/HTMLSelectedContentElement.h
++++ b/Source/WebCore/html/HTMLSelectedContentElement.h
+@@ -45,6 +45,7 @@
+     NeedsPostConnectionSteps insertionSteps(InsertionType, ContainerNode&) final;
+     void postConnectionSteps() final;
+     void removingSteps(RemovalType, ContainerNode&) final;
++    RefPtr<HTMLSelectElement> recalculateDisabledness();
+ 
+     bool m_isDisabled { false };
+     WeakPtr<HTMLSelectElement, WeakPtrImplWithEventTargetData> m_owningSelect;
+--- a/Source/WebCore/html/HTMLSummaryElement.cpp
++++ b/Source/WebCore/html/HTMLSummaryElement.cpp
+@@ -23,6 +23,7 @@
+ 
+ #include "ElementInlines.h"
+ #include "EventNames.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "HTMLDetailsElement.h"
+ #include "HTMLFormControlElement.h"
+ #include "HTMLSlotElement.h"
+@@ -101,7 +102,8 @@
+             return;
+         }
+ 
+-        if (auto* keyboardEvent = dynamicDowncast<KeyboardEvent>(event)) {
++        // Safari 27.3: keys activate a summary only while it has the focus.
++        if (auto* keyboardEvent = dynamicDowncast<KeyboardEvent>(event); keyboardEvent && (document().focusedElement() == this || !DeprecatedGlobalSettings::ldsSafari273Enabled())) {
+             if (keyboardEvent->type() == eventNames.keydownEvent && keyboardEvent->keyIdentifier() == "U+0020"_s) {
+                 setActive(true);
+                 // No setDefaultHandled() - IE dispatches a keypress in this case.
+--- a/Source/WebCore/html/ImageData.cpp
++++ b/Source/WebCore/html/ImageData.cpp
+@@ -30,6 +30,7 @@
+ #include "config.h"
+ #include "ImageData.h"
+ 
++#include "DeprecatedGlobalSettings.h"
+ #include "ExceptionOr.h"
+ #include <JavaScriptCore/GenericTypedArrayViewInlines.h>
+ #include <JavaScriptCore/JSCInlines.h>
+@@ -150,6 +151,9 @@
+     if (sh && sh.value() != height)
+         return Exception { ExceptionCode::IndexSizeError, "sh value is not equal to height"_s };
+ 
++    if (settings && settings->pixelFormat != array.pixelFormat() && DeprecatedGlobalSettings::ldsSafari273Enabled())
++        return Exception { ExceptionCode::InvalidStateError, "Mismatched pixel formats in data and settings"_s }; // Safari 27.3
++
+     IntSize size(sw, height.value());
+     auto dataSize = computeDataSize(size, computePixelFormat(settings));
+     if (dataSize.hasOverflowed() || dataSize != length)
+--- a/Source/WebCore/html/LinkRelAttribute.cpp
++++ b/Source/WebCore/html/LinkRelAttribute.cpp
+@@ -68,6 +68,7 @@
+     { "prefetch"_s, { [](auto document) { return document.settings().linkPrefetchEnabled(); }, [](auto relAttribute) { relAttribute.isLinkPrefetch = true; } } },
+     { "preload"_s, { [](auto document) { return document.settings().linkPreloadEnabled(); }, [](auto relAttribute) { relAttribute.isLinkPreload = true; } } },
+     { "stylesheet"_s, { [](auto) { return true; }, [](auto relAttribute) { relAttribute.isStyleSheet = true; } } },
++    { "tls-certificate-binding"_s, { [](auto) { return DeprecatedGlobalSettings::ldsSafari273Enabled(); }, [](auto) { } } }, // Safari 27.3: known to relList.supports()
+ }) };
+ 
+ LinkRelAttribute::LinkRelAttribute(Document& document, StringView rel)
+--- a/Source/WebCore/html/canvas/CanvasRenderingContext2D.cpp
++++ b/Source/WebCore/html/canvas/CanvasRenderingContext2D.cpp
+@@ -40,6 +40,7 @@
+ #include "CSSPropertyParserConsumer+Filter.h"
+ #include "CSSPropertyParserConsumer+Font.h"
+ #include "ContainerNodeInlines.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "DocumentInlines.h"
+ #include "DocumentPage.h"
+ #include "ElementInlinesLight.h"
+@@ -221,18 +222,14 @@
+     if (newFont.isEmpty())
+         return;
+ 
+-    if (newFont == state().unparsedFont && protect(state().font)->realized())
++    bool isSameFont = newFont == state().unparsedFont && protect(state().font)->realized();
++    // Safari 27.3: the same string is resolved again after the canvas element's font changed.
++    if (isSameFont && !DeprecatedGlobalSettings::ldsSafari273Enabled())
+         return;
+ 
+     Ref canvas = this->canvas();
+     Ref document = canvas->document();
+ 
+-    // According to http://lists.w3.org/Archives/Public/public-html/2009Jul/0947.html,
+-    // the "inherit" and "initial" values must be ignored. CSSPropertyParserHelpers::parseUnresolvedFont() ignores these.
+-    auto unresolvedFont = CSSPropertyParserHelpers::parseUnresolvedFont(newFont, document.get(), strictToCSSParserMode(!usesCSSCompatibilityParseMode()));
+-    if (!unresolvedFont)
+-        return;
+-
+     FontCascadeDescription fontDescription;
+     if (CheckedPtr computedStyle = canvas->computedStyle())
+         fontDescription = FontCascadeDescription { computedStyle->fontDescription() };
+@@ -243,15 +240,25 @@
+         fontDescription.setComputedSize(DefaultFontSize);
+     }
+ 
++    if (isSameFont && fontDescription == state().fontResolutionBase)
++        return;
++
++    // According to http://lists.w3.org/Archives/Public/public-html/2009Jul/0947.html,
++    // the "inherit" and "initial" values must be ignored. CSSPropertyParserHelpers::parseUnresolvedFont() ignores these.
++    auto unresolvedFont = CSSPropertyParserHelpers::parseUnresolvedFont(newFont, document.get(), strictToCSSParserMode(!usesCSSCompatibilityParseMode()));
++    if (!unresolvedFont)
++        return;
++
+     // Map the <canvas> font into the text style. If the font uses keywords like larger/smaller, these will work
+     // relative to the canvas.
+-    auto fontCascade = Style::resolveForUnresolvedFont(*unresolvedFont, WTF::move(fontDescription), document.get());
++    auto fontCascade = Style::resolveForUnresolvedFont(*unresolvedFont, FontCascadeDescription { fontDescription }, document.get());
+     if (!fontCascade)
+         return;
+ 
+     String newFontSafeCopy(newFont); // Create a string copy since newFont can be deleted inside realizeSaves.
+     realizeSaves();
+     modifiableState().unparsedFont = newFontSafeCopy;
++    modifiableState().fontResolutionBase = WTF::move(fontDescription);
+ 
+     protect(modifiableState().font)->initialize(protect(document->fontSelector()), *fontCascade);
+     ASSERT(protect(state().font)->realized());
+--- a/Source/WebCore/html/canvas/CanvasRenderingContext2DBase.cpp
++++ b/Source/WebCore/html/canvas/CanvasRenderingContext2DBase.cpp
+@@ -52,6 +52,7 @@
+ #include "CanvasPattern.h"
+ #include "ColorConversion.h"
+ #include "ColorSerialization.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "DOMMatrix.h"
+ #include "DOMMatrix2DInit.h"
+ #include "FloatQuad.h"
+@@ -1332,7 +1333,8 @@
+     if (!std::isfinite(x) || !std::isfinite(y))
+         return false;
+     
+-    if (!effectiveDrawingContext())
++    // Safari 27.3 answers without a drawing context (a canvas of size 0) too.
++    if (!DeprecatedGlobalSettings::ldsSafari273Enabled() && !effectiveDrawingContext())
+         return false;
+     if (!hasInvertibleTransform()) [[unlikely]]
+         return false;
+@@ -1349,7 +1351,8 @@
+     if (!std::isfinite(x) || !std::isfinite(y))
+         return false;
+ 
+-    if (!effectiveDrawingContext())
++    // Safari 27.3 answers without a drawing context (a canvas of size 0) too.
++    if (!DeprecatedGlobalSettings::ldsSafari273Enabled() && !effectiveDrawingContext())
+         return false;
+     if (!hasInvertibleTransform()) [[unlikely]]
+         return false;
+--- a/Source/WebCore/html/canvas/CanvasRenderingContext2DBase.h
++++ b/Source/WebCore/html/canvas/CanvasRenderingContext2DBase.h
+@@ -342,6 +342,7 @@
+ 
+         String unparsedFont;
+         Ref<FontProxy> font;
++        FontCascadeDescription fontResolutionBase; // The description unparsedFont was resolved against.
+ 
+         RefPtr<CanvasLayerContextSwitcher> targetSwitcher;
+ 
+--- a/Source/WebCore/html/canvas/WebGLRenderingContextBase.cpp
++++ b/Source/WebCore/html/canvas/WebGLRenderingContextBase.cpp
+@@ -34,6 +34,7 @@
+ #include "Chrome.h"
+ #include "ContextDestructionObserverInlines.h"
+ #include "ContainerNodeInlines.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "DiagnosticLoggingClient.h"
+ #include "DiagnosticLoggingKeys.h"
+ #include "Document.h"
+@@ -1867,7 +1868,8 @@
+         return -1;
+     if (!validateString("getAttribLocation"_s, name))
+         return -1;
+-    if (isPrefixReserved(name))
++    // Safari 27.3 reports a program which is not linked before it looks at the name.
++    if (isPrefixReserved(name) && (program.linkStatus() || !DeprecatedGlobalSettings::ldsSafari273Enabled()))
+         return -1;
+     if (!program.linkStatus()) {
+         synthesizeGLError(GraphicsContextGL::INVALID_OPERATION, "getAttribLocation"_s, "program not linked"_s);
+@@ -2682,7 +2684,8 @@
+         return nullptr;
+     if (!validateString("getUniformLocation"_s, name))
+         return nullptr;
+-    if (isPrefixReserved(name))
++    // Safari 27.3 reports a program which is not linked before it looks at the name.
++    if (isPrefixReserved(name) && (program.linkStatus() || !DeprecatedGlobalSettings::ldsSafari273Enabled()))
+         return nullptr;
+     if (!program.linkStatus()) {
+         synthesizeGLError(GraphicsContextGL::INVALID_OPERATION, "getUniformLocation"_s, "program not linked"_s);
+--- a/Source/WebCore/html/parser/HTMLConstructionSite.cpp
++++ b/Source/WebCore/html/parser/HTMLConstructionSite.cpp
+@@ -530,12 +530,12 @@
+     m_openElements.pushHTMLBodyElement(HTMLStackItem(WTF::move(body), WTF::move(token)));
+ }
+ 
+-void HTMLConstructionSite::insertHTMLFormElement(AtomHTMLToken&& token)
++void HTMLConstructionSite::insertHTMLFormElement(AtomHTMLToken&& token, bool isParsingTemplateContents)
+ {
+     auto formElement = downcast<HTMLFormElement>(createHTMLElement(token));
+-    // If there is no template element on the stack of open elements, set the
+-    // form element pointer to point to the element created.
+-    if (!openElements().hasTemplateInHTMLScope())
++    // If the parser is not parsing template contents, set the form element
++    // pointer to point to the element created.
++    if (!isParsingTemplateContents)
+         m_form = formElement.ptr();
+     attachLater(protect(currentNode()), formElement.copyRef());
+     m_openElements.push(HTMLStackItem(WTF::move(formElement), WTF::move(token)));
+--- a/Source/WebCore/html/parser/HTMLConstructionSite.h
++++ b/Source/WebCore/html/parser/HTMLConstructionSite.h
+@@ -123,7 +123,7 @@
+     void insertFormattingElement(AtomHTMLToken&&);
+     void insertHTMLHeadElement(AtomHTMLToken&&);
+     void insertHTMLBodyElement(AtomHTMLToken&&);
+-    void insertHTMLFormElement(AtomHTMLToken&&);
++    void insertHTMLFormElement(AtomHTMLToken&&, bool isParsingTemplateContents);
+     void insertScriptElement(AtomHTMLToken&&);
+     void insertTextNode(const String&);
+     void insertForeignElement(AtomHTMLToken&&, const AtomString& namespaceURI);
+--- a/Source/WebCore/html/parser/HTMLStackItem.h
++++ b/Source/WebCore/html/parser/HTMLStackItem.h
+@@ -29,6 +29,7 @@
+ #include "AtomHTMLToken.h"
+ #include "DocumentFragment.h"
+ #include "Element.h"
++#include "LDSSafari.h"
+ #include "Namespace.h"
+ #include "NodeName.h"
+ #include "TagName.h"
+@@ -217,7 +218,6 @@
+     case HTML::plaintext:
+     case HTML::pre:
+     case HTML::script:
+-    case HTML::search:
+     case HTML::section:
+     case HTML::select:
+     case HTML::style:
+@@ -244,6 +244,8 @@
+     case SVG::foreignObject:
+     case SVG::title:
+         return true;
++    case HTML::search:
++        return !ldsSafari(); // An ordinary element in Safari 27.2 and 27.3.
+     default:
+         return false;
+     }
+--- a/Source/WebCore/html/parser/HTMLTokenizer.h
++++ b/Source/WebCore/html/parser/HTMLTokenizer.h
+@@ -26,6 +26,7 @@
+ 
+ #pragma once
+ 
++#include "DeprecatedGlobalSettings.h"
+ #include "HTMLParserOptions.h"
+ #include "HTMLToken.h"
+ #include "InputStreamPreprocessor.h"
+@@ -181,11 +182,12 @@
+ 
+     bool NODELETE haveBufferedCharacterToken() const;
+ 
+-    static bool isNullCharacterSkippingState(State);
++    bool isNullCharacterSkippingState(State) const;
+ 
+     State m_state { DataState };
+     bool m_forceNullCharacterReplacement { false };
+     bool m_shouldAllowCDATA { false };
++    const bool m_skipsNullCharactersInText { !DeprecatedGlobalSettings::ldsSafari273Enabled() };
+ 
+     mutable HTMLToken m_token;
+ 
+@@ -334,9 +336,10 @@
+     m_state = ScriptDataState;
+ }
+ 
+-inline bool HTMLTokenizer::isNullCharacterSkippingState(State state)
++inline bool HTMLTokenizer::isNullCharacterSkippingState(State state) const
+ {
+-    return state == DataState || state == RCDATAState || state == RAWTEXTState;
++    // Safari 27.3: null characters become U+FFFD in RCDATA and RAWTEXT, in textarea.innerHTML too.
++    return state == DataState || (m_skipsNullCharactersInText && (state == RCDATAState || state == RAWTEXTState));
+ }
+ 
+ } // namespace WebCore
+--- a/Source/WebCore/html/parser/HTMLTreeBuilder.cpp
++++ b/Source/WebCore/html/parser/HTMLTreeBuilder.cpp
+@@ -31,6 +31,7 @@
+ #include "CommonAtomStrings.h"
+ #include "ContainerNodeInlines.h"
+ #include "CustomElementRegistry.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "DocumentFragment.h"
+ #include "HTMLDocument.h"
+ #include "HTMLDocumentParser.h"
+@@ -251,8 +252,10 @@
+ 
+ inline bool HTMLTreeBuilder::isParsingTemplateContents() const
+ {
+-    return m_tree.openElements().containsTemplateElement()
+-        && m_tree.openElements().hasTemplateInHTMLScope();
++    if (m_tree.openElements().containsTemplateElement() && m_tree.openElements().hasTemplateInHTMLScope())
++        return true;
++    // Safari 27.3: so is a fragment whose context element is a template (template.innerHTML keeps nested forms).
++    return m_fragmentContext.contextElementIsTemplate() && DeprecatedGlobalSettings::ldsSafari273Enabled();
+ }
+ 
+ inline bool HTMLTreeBuilder::isParsingFragmentOrTemplateContents() const
+@@ -292,6 +295,10 @@
+     auto* formElement = dynamicDowncast<HTMLFormElement>(contextElement);
+     m_tree.setForm(protect(formElement ? formElement : HTMLFormElement::findClosestFormAncestor(contextElement)));
+ 
++    // Safari 27.3: the context element decides about CDATA sections and null characters before the first token.
++    if (DeprecatedGlobalSettings::ldsSafari273Enabled())
++        updateTokenizerForAdjustedCurrentNode();
++
+ #if ASSERT_ENABLED
+     m_destructionProhibited = false;
+ #endif
+@@ -317,6 +324,11 @@
+     return m_contextElementStackItem;
+ }
+ 
++inline bool HTMLTreeBuilder::FragmentParsingContext::contextElementIsTemplate() const
++{
++    return m_fragment && m_contextElementStackItem.elementName() == HTML::template_;
++}
++
+ RefPtr<ScriptElement> HTMLTreeBuilder::takeScriptToProcess(TextPosition& scriptStartPosition)
+ {
+     ASSERT(!m_destroyed);
+@@ -345,6 +357,18 @@
+     else
+         processToken(WTF::move(token));
+ 
++    updateTokenizerForAdjustedCurrentNode();
++
++#if ASSERT_ENABLED
++    m_destructionProhibited = false;
++#endif
++
++    m_tree.executeQueuedTasks();
++    // The tree builder might have been destroyed as an indirect result of executing the queued tasks.
++}
++
++void HTMLTreeBuilder::updateTokenizerForAdjustedCurrentNode()
++{
+     // Both flags are computed from the adjusted current node, matching the tree construction
+     // dispatcher. When fragment-parsing with only one element on the stack, the adjusted current
+     // node is the context element, not the DocumentFragment.
+@@ -366,13 +390,6 @@
+ 
+     m_parser->tokenizer().setForceNullCharacterReplacement(m_insertionMode == InsertionMode::Text || inForeignContent);
+     m_parser->tokenizer().setShouldAllowCDATA(adjustedCurrentNodeIsForeign);
+-
+-#if ASSERT_ENABLED
+-    m_destructionProhibited = false;
+-#endif
+-
+-    m_tree.executeQueuedTasks();
+-    // The tree builder might have been destroyed as an indirect result of executing the queued tasks.
+ }
+ 
+ void HTMLTreeBuilder::processToken(AtomHTMLToken&& token)
+@@ -747,7 +764,7 @@
+             return;
+         }
+         processFakePEndTagIfPInButtonScope();
+-        m_tree.insertHTMLFormElement(WTF::move(token));
++        m_tree.insertHTMLFormElement(WTF::move(token), isParsingTemplateContents());
+         return;
+     case TagName::li:
+         processCloseWhenNestedTag<isLi>(WTF::move(token));
+@@ -1156,7 +1173,7 @@
+         parseError(token);
+         if (m_tree.form() && !isParsingTemplateContents())
+             return;
+-        m_tree.insertHTMLFormElement(WTF::move(token));
++        m_tree.insertHTMLFormElement(WTF::move(token), isParsingTemplateContents());
+         m_tree.openElements().pop();
+         return;
+     case TagName::template_:
+--- a/Source/WebCore/html/parser/HTMLTreeBuilder.h
++++ b/Source/WebCore/html/parser/HTMLTreeBuilder.h
+@@ -65,6 +65,7 @@
+     bool isParsingFragment() const;
+ 
+     void constructTree(AtomHTMLToken&&);
++    void updateTokenizerForAdjustedCurrentNode();
+ 
+     bool NODELETE isParsingTemplateContents() const;
+     bool hasParserBlockingScriptWork() const;
+@@ -198,6 +199,7 @@
+         DocumentFragment* fragment() const;
+         Element& NODELETE contextElement();
+         HTMLStackItem& NODELETE contextElementStackItem() LIFETIME_BOUND;
++        bool contextElementIsTemplate() const;
+ 
+     private:
+         WeakPtr<DocumentFragment, WeakPtrImplWithEventTargetData> m_fragment;
+--- a/Source/WebCore/loader/DocumentLoader.cpp
++++ b/Source/WebCore/loader/DocumentLoader.cpp
+@@ -433,7 +433,8 @@
+ static void hideRedirectTimingForNoReferrerNavigation(const DocumentLoader& loader, NetworkLoadMetrics& metrics)
+ {
+     // https://html.spec.whatwg.org/C#initialise-the-document-object step 15.3 resets redirectCount in case of "no-referrer".
+-    if (loader.triggeringAction().requester() && loader.request().httpReferrer().isEmpty())
++    // Safari 27.2 does not do that yet.
++    if (loader.triggeringAction().requester() && loader.request().httpReferrer().isEmpty() && !DeprecatedGlobalSettings::ldsSafari272Enabled())
+         metrics.redirectCount = 0;
+ }
+ 
+--- a/Source/WebCore/loader/DocumentWriter.cpp
++++ b/Source/WebCore/loader/DocumentWriter.cpp
+@@ -287,7 +287,7 @@
+         if (canReferToParentFrameEncoding(frame.ptr(), parentFrame))
+             decoder->setHintEncoding(parentFrame->document()->decoder());
+         if (m_encoding.isEmpty()) {
+-            if (canReferToParentFrameEncoding(frame.ptr(), parentFrame))
++            if (canReferToParentFrameEncoding(frame.ptr(), parentFrame) && decoder->contentType() != TextResourceDecoder::JSON)
+                 decoder->setEncoding(protect(parentFrame->document())->textEncoding(), TextResourceDecoder::EncodingFromParentFrame);
+         } else {
+             decoder->setEncoding(m_encoding,
+--- a/Source/WebCore/loader/FrameLoader.cpp
++++ b/Source/WebCore/loader/FrameLoader.cpp
+@@ -50,6 +50,7 @@
+ #include "ContentSecurityPolicy.h"
+ #include "CrossOriginAccessControl.h"
+ #include "CrossOriginEmbedderPolicy.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "DNS.h"
+ #include "DOMWrapperWorld.h"
+ #include "DatabaseManager.h"
+@@ -631,7 +632,10 @@
+ 
+         if (document->settings().navigationAPIEnabled() && !m_doNotAbortNavigationAPI && unloadEventPolicy != UnloadEventPolicy::UnloadAndPageHide) {
+             RefPtr window = frame->document()->window();
+-            protect(window->navigation())->abortOngoingNavigationIfNeeded();
++            Ref navigation = window->navigation();
++            // Safari 27.3: a page in the back/forward cache keeps a navigation which was not intercepted.
++            if (document->backForwardCacheState() == Document::NotInBackForwardCache || navigation->hasInterceptedOngoingNavigateEvent() || !DeprecatedGlobalSettings::ldsSafari273Enabled())
++                navigation->abortOngoingNavigationIfNeeded();
+         }
+     }
+ 
+@@ -3423,6 +3427,12 @@
+     // Calling stopAllLoadersAndCheckCompleteness() can cause the frame to be deallocated, including the frame loader.
+     Ref frame = m_frame.get();
+ 
++    // Safari 27.3: removing an iframe rejects the promises of its ongoing navigation.
++    if (RefPtr document = frame->document(); document && document->settings().navigationAPIEnabled() && DeprecatedGlobalSettings::ldsSafari273Enabled()) {
++        if (RefPtr window = document->window())
++            protect(window->navigation())->informAboutChildNavigableDestruction();
++    }
++
+     if (m_checkTimer.isActive()) {
+         m_checkTimer.stop();
+         checkCompletenessNow();
+@@ -5248,10 +5258,16 @@
+         if (RefPtr frame = openerFrame.loader().findFrameForNavigation(request.frameName(), protect(openerFrame.document()).get())) {
+             if (!isSelfTargetFrameName(request.frameName())) {
+                 RefPtr openerWindow = openerFrame.window();
+-                if (RefPtr page = frame->page(); page && isInVisibleAndActivePage(openerFrame) && openerWindow && openerWindow->hasTransientActivation())
++                if (RefPtr page = frame->page(); page && isInVisibleAndActivePage(openerFrame) && openerWindow && openerWindow->hasTransientActivation()) {
++                    // Safari 27.2 uses up the activation for the focus.
++                    if (DeprecatedGlobalSettings::ldsSafari272Enabled())
++                        openerWindow->consumeTransientActivation();
+                     page->chrome().focus();
++                }
+             }
+-            frame->updateOpener(openerFrame);
++            // Safari 27.3: "noopener" keeps the opener of an existing window.
++            if (!features.wantsNoOpener() || !DeprecatedGlobalSettings::ldsSafari273Enabled())
++                frame->updateOpener(openerFrame);
+             return { frame, CreatedNewPage::No };
+         }
+     }
+--- a/Source/WebCore/loader/TextResourceDecoder.cpp
++++ b/Source/WebCore/loader/TextResourceDecoder.cpp
+@@ -23,6 +23,7 @@
+ #include "config.h"
+ #include "TextResourceDecoder.h"
+ 
++#include "DeprecatedGlobalSettings.h"
+ #include "HTMLMetaCharsetParser.h"
+ #include "HTMLNames.h"
+ #include "Logging.h"
+@@ -246,6 +247,9 @@
+         return HTML;
+     if (MIMETypeRegistry::isXMLMIMEType(mimeType) || mimeType == "text/xsl"_s)
+         return XML;
++    // Safari 27.3: JSON is UTF-8 without a charset.
++    if (DeprecatedGlobalSettings::ldsSafari273Enabled() && MIMETypeRegistry::isSupportedJSONMIMEType(mimeType))
++        return JSON;
+     return PlainText;
+ }
+ 
+@@ -253,7 +257,7 @@
+ {
+     // Despite 8.5 "Text/xml with Omitted Charset" of RFC 3023, we assume UTF-8 instead of US-ASCII 
+     // for text/xml. This matches Firefox.
+-    if (contentType == XML)
++    if (contentType == XML || contentType == JSON)
+         return PAL::UTF8Encoding();
+     if (!specifiedDefaultEncoding.isValid())
+         return PAL::Latin1Encoding();
+--- a/Source/WebCore/loader/TextResourceDecoder.h
++++ b/Source/WebCore/loader/TextResourceDecoder.h
+@@ -45,7 +45,7 @@
+         EncodingFromParentFrame
+     };
+ 
+-    enum ContentType { PlainText, HTML, XML, CSS }; // PlainText only checks for BOM.
++    enum ContentType { PlainText, HTML, XML, CSS, JSON }; // PlainText and JSON only check for BOM.
+ 
+     WEBCORE_EXPORT static Ref<TextResourceDecoder> create(const String& mimeType, const PAL::TextEncoding& defaultEncoding = { }, bool usesEncodingDetector = false);
+     WEBCORE_EXPORT static Ref<TextResourceDecoder> create(ContentType, const PAL::TextEncoding&, bool usesEncodingDetector);
+--- a/Source/WebCore/page/EventHandler.cpp
++++ b/Source/WebCore/page/EventHandler.cpp
+@@ -3425,12 +3425,12 @@
+     if (!element && m_lastScrollbarUnderMouse)
+         return false;
+ 
+-#if (!PLATFORM(GTK) && !PLATFORM(WPE))
+     // This is a workaround related to :focus-visible (see webkit.org/b/236782).
+     // Form control elements are not mouse focusable on some platforms (see HTMLFormControlElement::isMouseFocusable())
+     // which makes us behave differently than other browsers when a button is clicked,
+     // because the button is not actually focused so we don't set the latest FocusTrigger.
+-    if (m_elementUnderMouse) {
++    // Safari does this, a plain WebKitGTK session does not. Safari 27.2 only without an element to focus.
++    if (m_elementUnderMouse && ldsSafari() && (!element || !DeprecatedGlobalSettings::ldsSafari272Enabled())) {
+         // Stop at element: setFocusedElement records the trigger for it, unless it is already focused.
+         for (RefPtr ancestor = m_elementUnderMouse.get(); ancestor && ancestor != element; ancestor = ancestor->parentElementInComposedTree()) {
+             if (is<HTMLFormControlElement>(*ancestor) && !ancestor->isMouseFocusable()) {
+@@ -3439,7 +3439,6 @@
+             }
+         }
+     }
+-#endif
+ 
+     // If focus shift is blocked, we eat the event.
+     RefPtr page = frame->page();
+--- a/Source/WebCore/page/LocalFrameView.h
++++ b/Source/WebCore/page/LocalFrameView.h
+@@ -796,6 +796,8 @@
+     void scrollDidEnd() final;
+     void scrollOriginDidChange() final;
+ 
++    void setLoadedWhileHidden() { m_loadedWhileHidden = true; }
++
+ private:
+     explicit LocalFrameView(LocalFrame&);
+ 
+@@ -1103,6 +1105,7 @@
+     bool m_isOverlapped { false };
+     bool m_contentIsOpaque { false };
+     bool m_firstLayoutCallbackPending { false };
++    bool m_loadedWhileHidden { false };
+ 
+     bool m_isTransparent { false };
+ #if ENABLE(DARK_MODE_CSS)
+--- a/Source/WebCore/page/NavigateEvent.cpp
++++ b/Source/WebCore/page/NavigateEvent.cpp
+@@ -29,6 +29,7 @@
+ 
+ #include "AbortController.h"
+ #include "CommonVM.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "DocumentView.h"
+ #include "Element.h"
+ #include "ExceptionCode.h"
+@@ -130,7 +131,7 @@
+ 
+     if (options.precommitHandler) {
+         if (!cancelable())
+-            return Exception { ExceptionCode::InvalidStateError };
++            return Exception { ExceptionCode::InvalidStateError, "A precommitHandler can only be used on a cancelable navigation"_s };
+         m_precommitHandlers.append(options.precommitHandler.releaseNonNull());
+     }
+     m_interceptionState = InterceptionState::Intercepted;
+@@ -162,6 +163,24 @@
+         return;
+     }
+ 
++    if (DeprecatedGlobalSettings::ldsSafari273Enabled()) {
++        // Safari 27.3: an unknown fragment scrolls to the top, and :target follows the new URL.
++        if (document.url().hasFragmentIdentifier()) {
++            if (!document.haveStylesheetsLoaded()) {
++                document.setGotoAnchorNeededAfterStylesheetsLoad(true);
++                return;
++            }
++            if (protect(protect(document)->frame()->view())->scrollToFragment(document.url()))
++                return;
++        }
++        document.setCSSTarget(nullptr);
++        if (m_navigationType == NavigationNavigationType::Reload)
++            document.frame()->loader().history().restoreScrollPositionAndViewState();
++        else
++            protect(protect(document)->frame()->view())->setScrollPosition({ 0, 0 });
++        return;
++    }
++
+     if (!document.url().hasFragmentIdentifier()) {
+         if (m_navigationType == NavigationNavigationType::Reload)
+             document.frame()->loader().history().restoreScrollPositionAndViewState();
+--- a/Source/WebCore/page/Navigation.cpp
++++ b/Source/WebCore/page/Navigation.cpp
+@@ -30,6 +30,7 @@
+ #include "AbortController.h"
+ #include "CallbackResult.h"
+ #include "CommonVM.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "DOMFormData.h"
+ #include "DocumentEventLoop.h"
+ #include "DocumentLoader.h"
+@@ -301,7 +302,7 @@
+         previousEntry = m_entries.at(previousEntryIndex.value()).ptr();
+     if (type == NavigationNavigationType::Reload)
+         previousEntry = currentEntry();
+-    else if (type == NavigationNavigationType::Replace && (isSameOrigin || wasAboutBlank))
++    else if (type == NavigationNavigationType::Replace && (DeprecatedGlobalSettings::ldsSafari273Enabled() ? isSameOrigin && !wasAboutBlank : isSameOrigin || wasAboutBlank))
+         previousEntry = NavigationHistoryEntry::create(*this, *previousItem);
+ 
+     m_activation = NavigationActivation::create(*type, *currentEntry(), WTF::move(previousEntry));
+@@ -925,6 +926,15 @@
+     return m_upcomingTraverse.get(key);
+ }
+ 
++Vector<Ref<NavigationAPIMethodTracker>> Navigation::MethodTrackerRegistry::upcomingTraverseTrackers() const
++{
++    assertIsMainThread();
++    Locker locker { m_lock };
++    return WTF::map(m_upcomingTraverse.values(), [](auto& tracker) {
++        return Ref { tracker };
++    });
++}
++
+ NavigationAPIMethodTracker* Navigation::MethodTrackerRegistry::ongoing() const
+ {
+     assertIsMainThread();
+@@ -1064,24 +1074,26 @@
+ ExceptionOr<void> NavigationPrecommitController::addHandler(Ref<NavigationInterceptHandler>&& handler)
+ {
+     if (!m_event || m_event->signal().aborted())
+-        return Exception { ExceptionCode::InvalidStateError };
++        return Exception { ExceptionCode::InvalidStateError, "Navigation has already been committed"_s };
+     m_event->handlers().append(WTF::move(handler));
+     return { };
+ }
+ 
+ ExceptionOr<void> NavigationPrecommitController::redirect(Document& document, const String& url, Options&& options)
+ {
+-    if (!m_event || m_event->signal().aborted() || (m_event->navigationType() != NavigationNavigationType::Push && m_event->navigationType() != NavigationNavigationType::Replace))
+-        return Exception { ExceptionCode::InvalidStateError };
++    if (!m_event || m_event->signal().aborted())
++        return Exception { ExceptionCode::InvalidStateError, "Navigation has already been committed"_s };
++    if (m_event->navigationType() != NavigationNavigationType::Push && m_event->navigationType() != NavigationNavigationType::Replace)
++        return Exception { ExceptionCode::InvalidStateError, "redirect() can only be called for push or replace navigations"_s };
+     // The controller of a removed frame can still be called.
+     auto* globalObject = document.globalObject();
+     if (!globalObject || !document.isFullyActive())
+-        return Exception { ExceptionCode::InvalidStateError };
++        return Exception { ExceptionCode::InvalidStateError, "Document is not fully active"_s };
+     auto target = document.parseURL(url);
+     if (!target.isValid())
+-        return Exception { ExceptionCode::SyntaxError };
++        return Exception { ExceptionCode::SyntaxError, "Invalid URL"_s };
+     if (!documentCanHaveURLRewritten(document, target))
+-        return Exception { ExceptionCode::SecurityError };
++        return Exception { ExceptionCode::SecurityError, "The document cannot have its URL rewritten to the destination URL"_s };
+     if (options.history != "auto"_s && options.history != "push"_s && options.history != "replace"_s)
+         return Exception { ExceptionCode::TypeError };
+     if (!options.state.isUndefined()) {
+@@ -1118,6 +1130,9 @@
+     static void waitForAll(Document& document, const Vector<Ref<DOMPromise>>& promises, SuccessSteps&& successSteps, FailureSteps&& failureSteps)
+     {
+         Ref observer = create(WTF::move(successSteps), WTF::move(failureSteps));
++        // Safari 27.2 settles through one more promise, so its steps run a microtask later.
++        if (DeprecatedGlobalSettings::ldsSafari272Enabled())
++            observer->m_documentForExtraMicrotask = document;
+         observer->registerPromises(promises);
+         observer->wait(document);
+     }
+@@ -1136,6 +1151,12 @@
+         if (m_settled)
+             return;
+         m_settled = true;
++        if (RefPtr document = m_documentForExtraMicrotask.get()) {
++            protect(document->eventLoop())->queueMicrotask(document->vm(), [protectedThis = Ref { *this }] {
++                protectedThis->m_successSteps();
++            });
++            return;
++        }
+         m_successSteps();
+     }
+ 
+@@ -1203,6 +1224,7 @@
+     bool m_settled { false };
+     unsigned m_totalPromises { 0 };
+     unsigned m_settledPromises { 0 };
++    WeakPtr<Document, WeakPtrImplWithEventTargetData> m_documentForExtraMicrotask;
+ };
+ 
+ // https://html.spec.whatwg.org/multipage/nav-history-apis.html#inner-navigate-event-firing-algorithm Step 32
+@@ -1283,7 +1305,8 @@
+     if (navigationType == NavigationNavigationType::Traverse && event.wasIntercepted() && apiMethodTracker && !apiMethodTracker->hasCommitted())
+         notifyCommittedToEntry(apiMethodTracker, protect(currentEntry()).get(), navigationType);
+ 
+-    if (!event.wasIntercepted() && !apiMethodTracker) {
++    // Safari 27.3: navigatesuccess comes in a microtask here too.
++    if (!event.wasIntercepted() && !apiMethodTracker && !DeprecatedGlobalSettings::ldsSafari273Enabled()) {
+         // For non-intercepted same-document navigations without a JS-initiated tracker
+         // (e.g., BFCache restorations, fragment navigations via link clicks), use a queued
+         // task instead of PromiseSettlementObserver. This avoids creating JS heap objects
+@@ -1329,7 +1352,7 @@
+             // For traverse navigations the committed-to entry is notified earlier (see notifyCommittedToEntry),
+             // so the committed promise reactions must run before navigatesuccess.
+             // https://html.spec.whatwg.org/multipage/nav-history-apis.html#inner-navigate-event-firing-algorithm
+-            if (navigationType == NavigationNavigationType::Traverse)
++            if (navigationType == NavigationNavigationType::Traverse && !DeprecatedGlobalSettings::ldsSafari272Enabled())
+                 protect(document->eventLoop())->queueMicrotask(document->vm(), WTF::move(dispatchSuccess));
+             else
+                 dispatchSuccess();
+@@ -1505,8 +1528,13 @@
+             Vector<Ref<DOMPromise>> promises;
+             for (auto& handler : event->precommitHandlers()) {
+                 auto result = handler->invoke(controller);
+-                if (result.type() != CallbackResultType::UnableToExecute)
+-                    promises.append(result.releaseReturnValue());
++                if (result.type() != CallbackResultType::UnableToExecute) {
++                    Ref promise = result.releaseReturnValue();
++                    // The rejection is reported by the navigateerror event.
++                    if (!promise->isSuspended())
++                        promise->markAsHandled();
++                    promises.append(WTF::move(promise));
++                }
+             }
+             if (m_ongoingNavigateEvent != event.ptr() || !document->isFullyActive())
+                 return DispatchResult::Aborted;
+@@ -1527,16 +1555,24 @@
+                 RefPtr navigation = weakThis.get();
+                 if (!navigation || navigation->m_ongoingNavigateEvent != event.ptr() || !document->isFullyActive())
+                     return;
++                event->signal().signalAbort(reason);
+                 navigation->m_ongoingNavigateEvent = nullptr;
+-                if (RefPtr transition = std::exchange(navigation->m_transition, nullptr))
+-                    transition->rejectPromise(reason);
++                auto& global = *document->globalObject();
++                ErrorInformation errorInformation;
++                String errorMessage;
++                if (auto* errorInstance = dynamicDowncast<JSC::ErrorInstance>(reason)) {
++                    if (auto extracted = extractErrorInformationFromErrorInstance(&global, *errorInstance)) {
++                        errorInformation = WTF::move(*extracted);
++                        errorMessage = makeString("Uncaught "_s, errorInformation.errorTypeString, ": "_s, errorInformation.message);
++                    }
++                }
++                navigation->dispatchEvent(ErrorEvent::create(global, eventNames().navigateerrorEvent, errorMessage, errorInformation.sourceURL, errorInformation.line, errorInformation.column, { global.vm(), reason }));
+                 if (apiMethodTracker) {
+                     apiMethodTracker->rejectFinished(reason);
+                     navigation->m_methodTrackers.unregister(*apiMethodTracker);
+                 }
+-                event->signal().signalAbort(reason);
+-                auto& global = *document->globalObject();
+-                navigation->dispatchEvent(ErrorEvent::create(global, eventNames().navigateerrorEvent, { }, { }, 0, 0, { global.vm(), reason }));
++                if (RefPtr transition = std::exchange(navigation->m_transition, nullptr))
++                    transition->rejectPromise(reason);
+             };
+             PromiseSettlementObserver::waitForAll(*document, promises, WTF::move(success), WTF::move(failure));
+             return navigationType == NavigationNavigationType::Traverse ? DispatchResult::Deferred : DispatchResult::Intercepted;
+@@ -1607,8 +1643,25 @@
+ // https://html.spec.whatwg.org/multipage/nav-history-apis.html#inform-the-navigation-api-about-aborting-navigation
+ void Navigation::abortOngoingNavigationIfNeeded()
+ {
+-    if (RefPtr ongoingNavigateEvent = m_ongoingNavigateEvent)
++    while (RefPtr ongoingNavigateEvent = m_ongoingNavigateEvent) {
+         abortOngoingNavigation(*ongoingNavigateEvent);
++        // Safari 27.3: a navigation started by an abort handler is aborted too.
++        if (m_ongoingNavigateEvent == ongoingNavigateEvent || !DeprecatedGlobalSettings::ldsSafari273Enabled())
++            break;
++    }
++}
++
++// https://html.spec.whatwg.org/multipage/nav-history-apis.html#inform-the-navigation-api-about-child-navigable-destruction
++void Navigation::informAboutChildNavigableDestruction()
++{
++    RefPtr context = scriptExecutionContext();
++    if (!context || context->activeDOMObjectsAreSuspended() || context->activeDOMObjectsAreStopped())
++        return;
++
++    abortOngoingNavigationIfNeeded();
++
++    for (Ref tracker : m_methodTrackers.upcomingTraverseTrackers())
++        rejectFinishedPromise(tracker.ptr());
+ }
+ 
+ // https://html.spec.whatwg.org/multipage/browsing-the-web.html#getting-session-history-entries-for-the-navigation-api
+--- a/Source/WebCore/page/Navigation.h
++++ b/Source/WebCore/page/Navigation.h
+@@ -180,6 +180,7 @@
+     RefPtr<NavigationActivation> createForPageswapEvent(HistoryItem* newItem, DocumentLoader*, bool fromBackForwardCache);
+ 
+     void abortOngoingNavigationIfNeeded();
++    void informAboutChildNavigableDestruction();
+ 
+     NavigationHistoryEntry* findEntryByKey(const String&) const;
+     bool suppressNormalScrollRestoration() const { return m_suppressNormalScrollRestorationDuringOngoingNavigation; }
+@@ -298,6 +299,7 @@
+         void setUpcomingNonTraverse(Ref<NavigationAPIMethodTracker>&&) WTF_EXCLUDES_LOCK(m_lock);
+         void addUpcomingTraverse(const String& key, Ref<NavigationAPIMethodTracker>&&) WTF_EXCLUDES_LOCK(m_lock);
+         NavigationAPIMethodTracker* upcomingTraverse(const String& key) const WTF_EXCLUDES_LOCK(m_lock);
++        Vector<Ref<NavigationAPIMethodTracker>> upcomingTraverseTrackers() const WTF_EXCLUDES_LOCK(m_lock);
+         NavigationAPIMethodTracker* ongoing() const WTF_EXCLUDES_LOCK(m_lock);
+ 
+         RefPtr<NavigationAPIMethodTracker> takeUpcomingNonTraverseIfEquals(NavigationAPIMethodTracker&) WTF_EXCLUDES_LOCK(m_lock);
+--- a/Source/WebCore/page/PerformanceNavigationTiming.cpp
++++ b/Source/WebCore/page/PerformanceNavigationTiming.cpp
+@@ -27,6 +27,7 @@
+ #include "PerformanceNavigationTiming.h"
+ 
+ #include "CachedResource.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "Performance.h"
+ #include "ResourceTiming.h"
+ #include <wtf/ReducedResolutionSeconds.h>
+@@ -127,11 +128,16 @@
+     // cross-origin redirect chain does not opt in, so hide the redirect gap only then; a navigation with
+     // no such redirect (e.g. served by a service worker) must still expose its real fetch start.
+     auto& metrics = m_resourceTiming.networkLoadMetrics();
++    // Safari 27.2 has only the TAO check.
++    if (DeprecatedGlobalSettings::ldsSafari272Enabled())
++        return PerformanceResourceTiming::shouldExposeRedirectTiming();
+     return metrics.redirectCount || !metrics.hasCrossOriginRedirect;
+ }
+ 
+ unsigned short PerformanceNavigationTiming::redirectCount() const
+ {
++    if (DeprecatedGlobalSettings::ldsSafari272Enabled() && m_resourceTiming.networkLoadMetrics().hasCrossOriginRedirect)
++        return 0;
+     return m_resourceTiming.networkLoadMetrics().redirectCount;
+ }
+ 
+--- a/Source/WebCore/workers/WorkerGlobalScope.cpp
++++ b/Source/WebCore/workers/WorkerGlobalScope.cpp
+@@ -37,6 +37,7 @@
+ #include "CrossOriginMode.h"
+ #include "Crypto.h"
+ #include "CryptoKeyData.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "DOMTimer.h"
+ #include "Document.h"
+ #include "FontCustomPlatformData.h"
+@@ -128,6 +129,7 @@
+     , m_workerType(params.workerType)
+     , m_credentials(params.credentials)
+     , m_agentClusterID(params.agentClusterID)
++    , m_creatorIsCrossOriginIsolated(params.creatorIsCrossOriginIsolated)
+ {
+     {
+         Locker locker { allWorkerGlobalScopeIdentifiersLock };
+@@ -744,6 +746,9 @@
+ 
+ bool WorkerGlobalScope::crossOriginIsolated() const
+ {
++    // Safari 27.3: a dedicated worker is isolated only when its creator is.
++    if (!m_creatorIsCrossOriginIsolated && DeprecatedGlobalSettings::ldsSafari273Enabled())
++        return false;
+     return crossOriginEmbedderPolicy().value == CrossOriginEmbedderPolicyValue::RequireCORP;
+ }
+ 
+--- a/Source/WebCore/workers/WorkerGlobalScope.h
++++ b/Source/WebCore/workers/WorkerGlobalScope.h
+@@ -250,6 +250,7 @@
+     WorkerType m_workerType;
+     FetchOptions::Credentials m_credentials;
+     String m_agentClusterID;
++    const bool m_creatorIsCrossOriginIsolated;
+     const RefPtr<WorkerStorageConnection> m_storageConnection;
+     RefPtr<WorkerFileSystemStorageConnection> m_fileSystemStorageConnection;
+ };
+--- a/Source/WebCore/workers/WorkerMessagingProxy.cpp
++++ b/Source/WebCore/workers/WorkerMessagingProxy.cpp
+@@ -170,7 +170,8 @@
+         initializationData.clientIdentifier,
+         scriptExecutionContext->advancedPrivacyProtections(),
+         scriptExecutionContext->noiseInjectionHashSalt(),
+-        WTF::move(agentClusterID)
++        WTF::move(agentClusterID),
++        scriptExecutionContext->crossOriginIsolated()
+     };
+     auto thread = DedicatedWorkerThread::create(params, sourceCode, *this, *this, *this, *this, startMode, protect(scriptExecutionContext->topOrigin()), proxy.get(), socketProvider.get(), runtimeFlags);
+ 
+--- a/Source/WebCore/workers/WorkerScriptLoader.cpp
++++ b/Source/WebCore/workers/WorkerScriptLoader.cpp
+@@ -28,6 +28,7 @@
+ #include "WorkerScriptLoader.h"
+ 
+ #include "ContentSecurityPolicy.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "Document.h"
+ #include "Exception.h"
+ #include "FetchIdioms.h"
+@@ -208,7 +209,8 @@
+     if (!response.isSuccessful() && response.httpStatusCode())
+         return { errorDomainWebKitInternal, 0, response.url(), "Response is not 2xx"_s, ResourceError::Type::General };
+ 
+-    if (!isScriptAllowedByNosniff(response)) {
++    // Safari 27.3: nosniff blocks only script-like destinations; a JSON or text module accepts any MIME type.
++    if ((!DeprecatedGlobalSettings::ldsSafari273Enabled() || isScriptLikeDestination(destination)) && !isScriptAllowedByNosniff(response)) {
+         auto message = makeString("Refused to execute "_s, response.url().stringCenterEllipsizedToLength(), " as script because \"X-Content-Type-Options: nosniff\" was given and its Content-Type is not a script MIME type."_s);
+         return { errorDomainWebKitInternal, 0, response.url(), WTF::move(message), ResourceError::Type::General };
+     }
+--- a/Source/WebCore/workers/WorkerThread.cpp
++++ b/Source/WebCore/workers/WorkerThread.cpp
+@@ -77,7 +77,8 @@
+         clientIdentifier,
+         advancedPrivacyProtections,
+         noiseInjectionHashSalt,
+-        agentClusterID.isolatedCopy()
++        agentClusterID.isolatedCopy(),
++        creatorIsCrossOriginIsolated
+     };
+ }
+ 
+--- a/Source/WebCore/workers/WorkerThread.h
++++ b/Source/WebCore/workers/WorkerThread.h
+@@ -91,6 +91,7 @@
+     OptionSet<AdvancedPrivacyProtections> advancedPrivacyProtections;
+     std::optional<uint64_t> noiseInjectionHashSalt;
+     String agentClusterID;
++    bool creatorIsCrossOriginIsolated { true };
+ 
+     WorkerParameters isolatedCopy() const;
+ };
+--- a/Source/WebCore/worklets/WorkletParameters.h
++++ b/Source/WebCore/worklets/WorkletParameters.h
+@@ -38,6 +38,7 @@
+     URL windowURL;
+     JSC::RuntimeFlags jsRuntimeFlags;
+     float sampleRate;
++    size_t currentFrame;
+     String identifier;
+     PAL::SessionID sessionID;
+     SettingsValues settingsValues;
+@@ -48,8 +49,8 @@
+     String agentClusterID;
+     ContentSecurityPolicyResponseHeaders contentSecurityPolicyResponseHeaders;
+ 
+-    WorkletParameters isolatedCopy() const & { return { windowURL.isolatedCopy(), jsRuntimeFlags, sampleRate, identifier.isolatedCopy(), sessionID, settingsValues.isolatedCopy(), referrerPolicy, isAudioContextRealTime, advancedPrivacyProtections, noiseInjectionHashSalt, agentClusterID.isolatedCopy(), contentSecurityPolicyResponseHeaders.isolatedCopy() }; }
+-    WorkletParameters isolatedCopy() && { return { WTF::move(windowURL).isolatedCopy(), jsRuntimeFlags, sampleRate, WTF::move(identifier).isolatedCopy(), sessionID, WTF::move(settingsValues).isolatedCopy(), referrerPolicy, isAudioContextRealTime, advancedPrivacyProtections, WTF::move(noiseInjectionHashSalt), WTF::move(agentClusterID).isolatedCopy(), WTF::move(contentSecurityPolicyResponseHeaders).isolatedCopy() }; }
++    WorkletParameters isolatedCopy() const & { return { windowURL.isolatedCopy(), jsRuntimeFlags, sampleRate, currentFrame, identifier.isolatedCopy(), sessionID, settingsValues.isolatedCopy(), referrerPolicy, isAudioContextRealTime, advancedPrivacyProtections, noiseInjectionHashSalt, agentClusterID.isolatedCopy(), contentSecurityPolicyResponseHeaders.isolatedCopy() }; }
++    WorkletParameters isolatedCopy() && { return { WTF::move(windowURL).isolatedCopy(), jsRuntimeFlags, sampleRate, currentFrame, WTF::move(identifier).isolatedCopy(), sessionID, WTF::move(settingsValues).isolatedCopy(), referrerPolicy, isAudioContextRealTime, advancedPrivacyProtections, WTF::move(noiseInjectionHashSalt), WTF::move(agentClusterID).isolatedCopy(), WTF::move(contentSecurityPolicyResponseHeaders).isolatedCopy() }; }
+ };
+ 
+ } // namespace WebCore
+--- a/Source/WebCore/xml/XMLHttpRequest.cpp
++++ b/Source/WebCore/xml/XMLHttpRequest.cpp
+@@ -29,6 +29,7 @@
+ #include "ContentSecurityPolicy.h"
+ #include "ContextDestructionObserverInlines.h"
+ #include "CrossOriginAccessControl.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "DOMFormData.h"
+ #include "Event.h"
+ #include "EventNames.h"
+@@ -547,7 +548,9 @@
+ 
+ ExceptionOr<void> XMLHttpRequest::send(Ref<URLSearchParams>&& params)
+ {
+-    if (!m_requestHeaders.contains(HTTPHeaderName::ContentType))
++    // Safari 27.3: GET and HEAD have no body and get no Content-Type.
++    bool hasNoBody = DeprecatedGlobalSettings::ldsSafari273Enabled() && (m_method == "GET"_s || m_method == "HEAD"_s);
++    if (!hasNoBody && !m_requestHeaders.contains(HTTPHeaderName::ContentType))
+         m_requestHeaders.set(HTTPHeaderName::ContentType, "application/x-www-form-urlencoded;charset=UTF-8"_s);
+     return send(params->toString());
+ }
+@@ -748,6 +751,9 @@
+ {
+     m_responseBuilder.clear();
+     m_responseEncoding = String();
++    // Safari 27.3: a second request does not return the headers of the first.
++    if (DeprecatedGlobalSettings::ldsSafari273Enabled())
++        m_allResponseHeaders = { };
+     m_createdDocument = false;
+     {
+         Locker locker { m_gcLock };
+--- a/Source/WebCore/xml/parser/XMLDocumentParserLibxml2.cpp
++++ b/Source/WebCore/xml/parser/XMLDocumentParserLibxml2.cpp
+@@ -33,6 +33,7 @@
+ #include "CommonAtomStrings.h"
+ #include "CustomElementReactionQueue.h"
+ #include "CustomElementRegistry.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "Document.h"
+ #include "DocumentEventLoop.h"
+ #include "DocumentFragment.h"
+@@ -709,8 +710,13 @@
+     // Protect the libxml context from deletion during a callback
+     RefPtr<XMLParserContext> context = m_context;
+ 
++    // Safari 27.3: a lone surrogate is U+FFFD, not a parse error.
++    String source = parseString;
++    if (DeprecatedGlobalSettings::ldsSafari273Enabled())
++        source = replaceUnpairedSurrogatesWithReplacementCharacter(WTF::move(source));
++
+     // libXML throws an error if you try to switch the encoding for an empty string.
+-    if (parseString.length()) {
++    if (source.length()) {
+         // JavaScript may cause the parser to detach during xmlParseChunk
+         // keep this alive until this function is done.
+         Ref<XMLDocumentParser> protectedThis(*this);
+@@ -719,7 +725,7 @@
+ 
+         // FIXME: Can we parse 8-bit strings directly as Latin-1 instead of upconverting to UTF-16?
+         switchToUTF16(context->context());
+-        xmlParseChunk(context->context(), reinterpret_cast<const char*>(StringView(parseString).upconvertedCharacters().get()), sizeof(char16_t) * parseString.length(), 0);
++        xmlParseChunk(context->context(), reinterpret_cast<const char*>(StringView(source).upconvertedCharacters().get()), sizeof(char16_t) * source.length(), 0);
+ 
+         // JavaScript (which may be run under the xmlParseChunk callstack) may
+         // cause the parser to be stopped or detached.
+@@ -983,6 +989,11 @@
+     }
+ 
+     if (!element || m_isInFrameView == IsInFrameView::No) {
++        // Safari 27.3: a script of a document without a frame does not run after it is moved to another one.
++        if (element && DeprecatedGlobalSettings::ldsSafari273Enabled() && !parserContentPolicy().contains(ParserContentPolicy::DoNotMarkAlreadyStarted)) {
++            if (RefPtr scriptElement = dynamicDowncastScriptElement(*element))
++                scriptElement->markAlreadyStarted();
++        }
+         popCurrentNode();
+         return;
+     }

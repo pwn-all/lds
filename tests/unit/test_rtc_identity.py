@@ -142,6 +142,16 @@ def test_capture_keeps_h264_modes_vp9_profiles_and_dtmf_rates():
     }
 
 
+def test_av1_that_only_the_later_offer_names_is_the_devices():
+    """WebKit lists AV1 once its GPU process has told of the hardware decoder, after a page's first question."""
+    vp8 = {"codecs": [{"mime_type": "video/VP8", "clock_rate": 90000}]}
+    seen, lines = {"sender.video": vp8, "receiver.video": vp8}, ["m=video 9 X 96 37", "a=rtpmap:96 VP8/90000"]
+    assert engines.webrtc_lists(seen, {"sdp": lines}) == {k: ["vp8/90000"] for k in seen}
+    offer = {"sdp": [*lines, "a=rtpmap:37 AV1/90000"]}
+    assert engines.webrtc_lists(seen, offer) == {k: ["av1/90000", "vp8/90000"] for k in seen}
+    assert engines.webrtc_lists({}, offer) == {} and engines.webrtc_lists(seen, {"sdp": None})["sender.video"]
+
+
 @pytest.mark.parametrize(
     ("platform", "ports"), [("Windows", "high"), ("macOS", "high"), ("Android", "linux"), ("Linux", "linux")]
 )

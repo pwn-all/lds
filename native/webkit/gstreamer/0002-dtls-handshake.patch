@@ -2,11 +2,13 @@ Subject: dtls: libwebrtc's handshake and a certificate without its key
 
 The pem property gave back what it was given, so that a connection with its own certificate signalled a fingerprint of
 the certificate and the key. The offer of the handshake is the one libwebrtc makes with BoringSSL: its cipher suites,
-groups and signature algorithms, from DTLS 1.2.
+groups and signature algorithms, from DTLS 1.2. The peer's certificate is compared with the fingerprint of its
+description: a connection with another one fails on both sides.
 
 --- a/ext/dtls/gstdtlsagent.c
 +++ b/ext/dtls/gstdtlsagent.c
-@@ -199,6 +199,18 @@
+@@ -198,8 +198,20 @@
+ 
    SSL_CTX_set_verify_depth (priv->ssl_context, 2);
    SSL_CTX_set_tlsext_use_srtp (priv->ssl_context, "SRTP_AES128_CM_SHA1_80");
 +  /* LDS: what libwebrtc asks BoringSSL for */
@@ -26,9 +28,11 @@ groups and signature algorithms, from DTLS 1.2.
 +      "rsa_pss_rsae_sha512:rsa_pkcs1_sha512:rsa_pkcs1_sha1");
    SSL_CTX_set_read_ahead (priv->ssl_context, 1);
  #if (OPENSSL_VERSION_NUMBER >= 0x1000200fL) && (OPENSSL_VERSION_NUMBER < 0x10100000L)
+   SSL_CTX_set_ecdh_auto (priv->ssl_context, 1);
 --- a/ext/dtls/gstdtlscertificate.c
 +++ b/ext/dtls/gstdtlscertificate.c
-@@ -145,4 +145,29 @@
+@@ -144,6 +144,31 @@
+ }
  
  static void
 +init_generated_ec (GstDtlsCertificate * self)
@@ -58,7 +62,9 @@ groups and signature algorithms, from DTLS 1.2.
 +static void
  gst_dtls_certificate_set_property (GObject * object, guint prop_id,
      const GValue * value, GParamSpec * pspec)
-@@ -157,5 +182,6 @@
+ {
+@@ -156,7 +181,8 @@
+       if (pem) {
          init_from_pem_string (self, pem);
        } else {
 -        init_generated (self);
@@ -66,7 +72,9 @@ groups and signature algorithms, from DTLS 1.2.
 +        init_generated_ec (self);
        }
        break;
-@@ -344,5 +370,7 @@
+     default:
+@@ -343,7 +369,9 @@
+     return;
    }
  
 -  self->priv->pem = g_strdup (pem);
@@ -75,3 +83,164 @@ groups and signature algorithms, from DTLS 1.2.
 +  self->priv->pem = _gst_dtls_x509_to_pem (priv->x509);
  }
  
+ gchar *
+--- a/ext/dtls/gstdtlsdec.c
++++ b/ext/dtls/gstdtlsdec.c
+@@ -27,6 +27,9 @@
+ #include "config.h"
+ #endif
+ 
++#include <openssl/pem.h>
++#include <openssl/x509.h>
++
+ #include "gstdtlselements.h"
+ #include "gstdtlsdec.h"
+ 
+@@ -70,6 +73,7 @@
+   PROP_SRTP_CIPHER,
+   PROP_SRTP_AUTH,
+   PROP_CONNECTION_STATE,
++  PROP_PEER_FINGERPRINT,
+   NUM_PROPERTIES
+ };
+ 
+@@ -181,6 +185,12 @@
+       GST_DTLS_TYPE_CONNECTION_STATE,
+       GST_DTLS_CONNECTION_STATE_NEW, G_PARAM_READABLE | G_PARAM_STATIC_STRINGS);
+ 
++  properties[PROP_PEER_FINGERPRINT] =
++      g_param_spec_string ("peer-fingerprint",
++      "Peer fingerprint",
++      "The a=fingerprint value the peer's certificate must have, if any",
++      NULL, G_PARAM_WRITABLE | G_PARAM_STATIC_STRINGS);
++
+   g_object_class_install_properties (gobject_class, NUM_PROPERTIES, properties);
+ 
+   gst_element_class_add_static_pad_template (element_class, &src_template);
+@@ -232,6 +242,7 @@
+ 
+   g_free (self->peer_pem);
+   self->peer_pem = NULL;
++  g_clear_pointer (&self->peer_fingerprint, g_free);
+ 
+   g_mutex_clear (&self->src_mutex);
+ 
+@@ -280,6 +291,12 @@
+         create_connection (self, self->connection_id);
+       }
+       break;
++    case PROP_PEER_FINGERPRINT:
++      GST_OBJECT_LOCK (self);
++      g_free (self->peer_fingerprint);
++      self->peer_fingerprint = g_value_dup_string (value);
++      GST_OBJECT_UNLOCK (self);
++      break;
+     default:
+       G_OBJECT_WARN_INVALID_PROPERTY_ID (self, prop_id, pspec);
+   }
+@@ -448,12 +465,60 @@
+   g_signal_emit (self, signals[SIGNAL_ON_KEY_RECEIVED], 0);
+ }
+ 
++/* LDS: RFC 8122, "sha-256 12:DF:..." */
++static gboolean
++has_fingerprint (const gchar * pem, const gchar * fingerprint)
++{
++  static const gchar *const names[][2] = {
++    {"sha-1", "SHA1"}, {"sha-224", "SHA224"}, {"sha-256", "SHA256"},
++    {"sha-384", "SHA384"}, {"sha-512", "SHA512"}
++  };
++  gchar **parts = g_strsplit (fingerprint, " ", 2);
++  const EVP_MD *digest = NULL;
++  guchar md[EVP_MAX_MD_SIZE];
++  guint len = 0, i;
++  gboolean ret = FALSE;
++  X509 *x509;
++  BIO *bio;
++
++  for (i = 0; parts[0] && i < G_N_ELEMENTS (names); i++) {
++    if (!g_ascii_strcasecmp (parts[0], names[i][0]))
++      digest = EVP_get_digestbyname (names[i][1]);
++  }
++
++  bio = BIO_new_mem_buf (pem, -1);
++  x509 = PEM_read_bio_X509 (bio, NULL, NULL, NULL);
++  if (x509 && digest && parts[1] && X509_digest (x509, digest, md, &len)) {
++    GString *own = g_string_new (NULL);
++
++    for (i = 0; i < len; i++)
++      g_string_append_printf (own, i ? ":%02X" : "%02X", md[i]);
++    ret = !g_ascii_strcasecmp (own->str, g_strstrip (parts[1]));
++    g_string_free (own, TRUE);
++  }
++  X509_free (x509);
++  BIO_free (bio);
++  g_strfreev (parts);
++  return ret;
++}
++
+ static gboolean
+ on_peer_certificate_received (GstDtlsConnection * connection, gchar * pem,
+     GstDtlsDec * self)
+ {
++  gboolean accepted;
++
+   g_return_val_if_fail (GST_IS_DTLS_DEC (self), TRUE);
+ 
++  GST_OBJECT_LOCK (self);
++  accepted = !self->peer_fingerprint
++      || has_fingerprint (pem, self->peer_fingerprint);
++  GST_OBJECT_UNLOCK (self);
++  if (!accepted) {
++    GST_WARNING_OBJECT (self, "The peer has another certificate than it said");
++    return FALSE;
++  }
++
+   GST_DEBUG_OBJECT (self, "Received peer certificate PEM: \n%s", pem);
+ 
+   if (self->peer_pem != NULL) {
+--- a/ext/dtls/gstdtlsdec.h
++++ b/ext/dtls/gstdtlsdec.h
+@@ -59,6 +59,7 @@
+     GMutex connection_mutex;
+     gchar *connection_id;
+     gchar *peer_pem;
++  gchar *peer_fingerprint;
+ 
+     GstBuffer *decoder_key;
+     guint srtp_cipher;
+--- a/ext/dtls/gstdtlssrtpdec.c
++++ b/ext/dtls/gstdtlssrtpdec.c
+@@ -72,6 +72,7 @@
+   PROP_PEM,
+   PROP_PEER_PEM,
+   PROP_CONNECTION_STATE,
++  PROP_PEER_FINGERPRINT,
+   NUM_PROPERTIES
+ };
+ 
+@@ -142,6 +143,12 @@
+       GST_DTLS_TYPE_CONNECTION_STATE,
+       GST_DTLS_CONNECTION_STATE_NEW, G_PARAM_READABLE | G_PARAM_STATIC_STRINGS);
+ 
++  properties[PROP_PEER_FINGERPRINT] =
++      g_param_spec_string ("peer-fingerprint",
++      "Peer fingerprint",
++      "The a=fingerprint value the peer's certificate must have, if any",
++      NULL, G_PARAM_WRITABLE | G_PARAM_STATIC_STRINGS);
++
+   g_object_class_install_properties (gobject_class, NUM_PROPERTIES, properties);
+ 
+   gst_element_class_add_static_pad_template (element_class, &sink_template);
+@@ -263,6 +270,11 @@
+         GST_WARNING_OBJECT (self, "tried to set pem after disabling DTLS");
+       }
+       break;
++    case PROP_PEER_FINGERPRINT:
++      if (self->bin.dtls_element)
++        g_object_set_property (G_OBJECT (self->bin.dtls_element),
++            "peer-fingerprint", value);
++      break;
+     default:
+       G_OBJECT_WARN_INVALID_PROPERTY_ID (self, prop_id, pspec);
+   }

@@ -1,0 +1,1535 @@
+Subject: [PATCH] LDS: maths, colours, texts, touch and option values of Safari
+
+--- a/Source/JavaScriptCore/jit/ThunkGenerators.cpp
++++ b/Source/JavaScriptCore/jit/ThunkGenerators.cpp
+@@ -1248,7 +1248,7 @@
+ 
+ MacroAssemblerCodeRef<JITThunkPtrTag> expThunkGenerator(VM& vm)
+ {
+-    if (!UnaryDoubleOpWrapper(exp))
++    if (!UnaryDoubleOpWrapper(exp) || Options::ldsMathLibrary()) // LDS: the thunk would call the C library's, not the option's
+         return MacroAssemblerCodeRef<JITThunkPtrTag>::createSelfManagedCodeRef(vm.jitStubs->ctiNativeCall(vm));
+     SpecializedThunkJIT jit(vm, 1);
+     jit.loadDoubleArgument(0, SpecializedThunkJIT::fpRegT0, SpecializedThunkJIT::regT0);
+@@ -1259,7 +1259,7 @@
+ 
+ MacroAssemblerCodeRef<JITThunkPtrTag> logThunkGenerator(VM& vm)
+ {
+-    if (!UnaryDoubleOpWrapper(log))
++    if (!UnaryDoubleOpWrapper(log) || Options::ldsMathLibrary()) // LDS: the thunk would call the C library's, not the option's
+         return MacroAssemblerCodeRef<JITThunkPtrTag>::createSelfManagedCodeRef(vm.jitStubs->ctiNativeCall(vm));
+     SpecializedThunkJIT jit(vm, 1);
+     jit.loadDoubleArgument(0, SpecializedThunkJIT::fpRegT0, SpecializedThunkJIT::regT0);
+--- a/Source/JavaScriptCore/runtime/ArrayBuffer.cpp
++++ b/Source/JavaScriptCore/runtime/ArrayBuffer.cpp
+@@ -105,13 +105,19 @@
+     return success;
+ }
+ 
+-// Safari 27 permits a 16 GiB virtual reservation for a resizable buffer. Keep the
+-// port's limits on committed bytes and on WebAssembly's addressable pages.
++// Safari 27 permits a 16 GiB virtual reservation for a resizable buffer on macOS; an iPhone's
++// address space has room for 4 GiB. Keep the port's limits on committed bytes and on
++// WebAssembly's addressable pages.
+ static size_t ldsReservationLimit()
+ {
+ #if USE(LARGE_TYPED_ARRAYS)
+-    if (Options::ldsSafari27())
+-        return 1ULL << 34;
++    if (Options::ldsSafari27()) {
++        static const bool phone = [] {
++            auto* platform = getenv("LDS_SAFARI_27");
++            return platform && !strcmp(platform, "ios");
++        }();
++        return phone ? 1ULL << 32 : 1ULL << 34;
++    }
+ #endif
+     return MAX_ARRAY_BUFFER_SIZE;
+ }
+--- a/Source/JavaScriptCore/runtime/MathCommon.cpp
++++ b/Source/JavaScriptCore/runtime/MathCommon.cpp
+@@ -552,6 +552,41 @@
+     return ::atan2(y, x); // not std::: WTF defines atan2(x, y) as wtf_atan2 on Windows (MathExtras.h)
+ }
+ 
++double ldsFunction(LDSFunction function, double value)
++{
++    switch (function) {
++    case LDSFunction::Sin:
++        return Math::sin(value);
++    case LDSFunction::Cos:
++        return Math::cos(value);
++    case LDSFunction::Tan:
++        return Math::tan(value);
++    case LDSFunction::ASin:
++        return Math::asin(value);
++    case LDSFunction::ACos:
++        return Math::acos(value);
++    case LDSFunction::ATan:
++        return Math::atan(value);
++    case LDSFunction::Log:
++        return Math::log(value);
++    case LDSFunction::Exp:
++        return Math::exp(value);
++    }
++    return value;
++}
++
++double ldsAtan2(double y, double x)
++{
++    return Math::atan2(y, x);
++}
++
++double ldsPow(double base, double exponent)
++{
++    if (auto* function = ldsMathLibrary().pow) [[unlikely]]
++        return function(base, exponent);
++    return std::pow(base, exponent);
++}
++
+ bool ldsAppleMath()
+ {
+     static const bool enabled = [] {
+--- a/Source/JavaScriptCore/runtime/MathCommon.h
++++ b/Source/JavaScriptCore/runtime/MathCommon.h
+@@ -286,6 +286,12 @@
+ // Math.hypot on Apple silicon (patch 0180, the "apple" math library): libsystem_m's two-argument form and libc++'s
+ // three-argument one, compiled with fused multiply-add. Both differ from the correctly rounded value in the last bit.
+ JS_EXPORT_PRIVATE bool ldsAppleMath();
++// CSS calc()'s functions (WebCore/css/calc/CSSCalcExecutor.h) come from the same library as Math's, as on a device, where
++// both call the system's.
++enum class LDSFunction : uint8_t { Sin, Cos, Tan, ASin, ACos, ATan, Log, Exp };
++JS_EXPORT_PRIVATE double ldsFunction(LDSFunction, double);
++JS_EXPORT_PRIVATE double ldsAtan2(double, double);
++JS_EXPORT_PRIVATE double ldsPow(double, double);
+ double ldsAppleHypot(double, double);
+ double ldsAppleHypot(double, double, double);
+ 
+--- a/Source/WebCore/Modules/WebGPU/GPU.cpp
++++ b/Source/WebCore/Modules/WebGPU/GPU.cpp
+@@ -61,6 +61,11 @@
+ 
+ void GPU::requestAdapter(const std::optional<GPURequestAdapterOptions>& options, RequestAdapterPromise&& promise)
+ {
++    // Before Safari 27.3 the member is not read, and has no value here.
++    if (options && !options->featureLevel.isNull() && options->featureLevel != "core"_s && options->featureLevel != "compatibility"_s) {
++        promise.resolve(nullptr);
++        return;
++    }
+     m_backing->requestAdapter(convertToBacking(options), [promise = WTF::move(promise)](RefPtr<WebGPU::Adapter>&& adapter) mutable {
+         if (!adapter) {
+             promise.resolve(nullptr);
+--- a/Source/WebCore/Modules/WebGPU/GPURequestAdapterOptions.h
++++ b/Source/WebCore/Modules/WebGPU/GPURequestAdapterOptions.h
+@@ -41,6 +41,7 @@
+         };
+     }
+ 
++    String featureLevel { "core"_s }; // Safari 27.3 reads it
+     std::optional<GPUPowerPreference> powerPreference;
+     bool forceFallbackAdapter { false };
+     bool xrCompatible { false };
+--- a/Source/WebCore/Modules/WebGPU/GPURequestAdapterOptions.idl
++++ b/Source/WebCore/Modules/WebGPU/GPURequestAdapterOptions.idl
+@@ -28,6 +28,7 @@
+ [
+     EnabledBySetting=WebGPUEnabled,
+ ] dictionary GPURequestAdapterOptions {
++    [EnabledByDeprecatedGlobalSetting=LdsSafari273Enabled] DOMString featureLevel = "core";
+     GPUPowerPreference powerPreference;
+     boolean forceFallbackAdapter = false;
+     boolean xrCompatible = false;
+--- a/Source/WebCore/Modules/WebGPU/Implementation/LDSSafariGPUErrors.h
++++ b/Source/WebCore/Modules/WebGPU/Implementation/LDSSafariGPUErrors.h
+@@ -108,7 +108,9 @@
+     else if (message.contains(".SetBindGroup("_s))
+         reason = message.contains("index"_s) ? "setBindGroup: groupIndex >= limits.maxBindGroups"_s : "setBindGroup: invalid bind group"_s;
+     if (reason.isEmpty())
+-        return "Invalid CommandEncoder."_s;
++        return "Invalid CommandEncoder"_s;
++    if (!unmatched && reason != "(null)"_s)
++        return reason; // the pass went invalid there and its end adds nothing
+     auto prefix = compute ? "ComputePassEncoder.endPass failure, m_debugGroupStackSize = "_s : "RenderPassEncoder.endPass failure, m_debugGroupStackSize = "_s;
+     return makeString(prefix, unmatched.value_or(0), compute ? ""_s : ", m_occlusionQueryActive = 0"_s, ", isValid = "_s, unmatched ? 1 : 0, ", error = "_s, reason);
+ }
+@@ -223,7 +225,7 @@
+     if (message.contains(".WriteTimestamp("_s))
+         return "GPUCommandEncoder.writeTimestamp validation failed"_s;
+     if (message.startsWith("Command buffer recording ended before "_s))
+-        return "Invalid CommandEncoder."_s;
++        return "Invalid CommandEncoder"_s;
+     if (message.contains(" - While encoding [ComputePassEncoder"_s))
+         return passFailure(message, true);
+     if (message.contains(" - While encoding [RenderPassEncoder"_s) || message.startsWith("Render pass has no attachments."_s))
+@@ -235,7 +237,7 @@
+             return makeString("GPUCommandEncoder.finish: encoder stack size '"_s, *count, "'"_s);
+     }
+     if (message.contains(" - While finishing [CommandEncoder"_s))
+-        return "Invalid CommandEncoder."_s;
++        return "Invalid CommandEncoder"_s;
+     return "Validation failure."_s;
+ }
+ 
+--- a/Source/WebCore/Modules/compression/ZStream.cpp
++++ b/Source/WebCore/Modules/compression/ZStream.cpp
+@@ -25,6 +25,8 @@
+ #include "config.h"
+ #include "ZStream.h"
+ 
++#include "LDSSafari.h"
++
+ #include <wtf/StdLibExtras.h>
+ 
+ namespace WebCore {
+@@ -49,6 +51,10 @@
+             break;
+         case Algorithm::Gzip:
+             result = deflateInit2(&m_stream, 5, Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY);
++            if (result == Z_OK && ldsSafari()) { // LDS: the header's "OS" of Apple's zlib (its zutil.h: OS_CODE 19), not Unix's 3
++                m_gzipHeader.os = 19;
++                result = deflateSetHeader(&m_stream, &m_gzipHeader);
++            }
+             break;
+         }
+         break;
+--- a/Source/WebCore/Modules/compression/ZStream.h
++++ b/Source/WebCore/Modules/compression/ZStream.h
+@@ -43,6 +43,7 @@
+ 
+ private:
+     z_stream m_stream;
++    gz_header m_gzipHeader { }; // LDS: deflateSetHeader keeps a pointer to it
+     Operation m_operation { Operation::Compression };
+     bool m_isInitialized { false };
+ };
+--- a/Source/WebCore/Modules/cookie-store/CookieInit.h
++++ b/Source/WebCore/Modules/cookie-store/CookieInit.h
+@@ -33,8 +33,8 @@
+ namespace WebCore {
+ 
+ struct CookieInit {
+-    CookieInit isolatedCopy() const & { return { name.isolatedCopy(), value.isolatedCopy(), expires, domain.isolatedCopy(), path.isolatedCopy(), sameSite, maxAge, partitioned }; }
+-    CookieInit isolatedCopy() && { return { WTF::move(name).isolatedCopy(), WTF::move(value).isolatedCopy(), expires, WTF::move(domain).isolatedCopy(), WTF::move(path).isolatedCopy(), sameSite, maxAge, partitioned }; }
++    CookieInit isolatedCopy() const & { return { name.isolatedCopy(), value.isolatedCopy(), expires, domain.isolatedCopy(), path.isolatedCopy(), sameSite, maxAge }; }
++    CookieInit isolatedCopy() && { return { WTF::move(name).isolatedCopy(), WTF::move(value).isolatedCopy(), expires, WTF::move(domain).isolatedCopy(), WTF::move(path).isolatedCopy(), sameSite, maxAge }; }
+ 
+     String name;
+     String value;
+@@ -43,7 +43,6 @@
+     String path { "/"_s };
+     CookieSameSite sameSite { CookieSameSite::Strict };
+     std::optional<int64_t> maxAge { }; // Seconds
+-    bool partitioned { false };
+ };
+ 
+ }
+--- a/Source/WebCore/Modules/cookie-store/CookieInit.idl
++++ b/Source/WebCore/Modules/cookie-store/CookieInit.idl
+@@ -34,5 +34,4 @@
+     USVString path = "/";
+     CookieSameSite sameSite = "strict";
+     long long? maxAge = null;
+-    [EnabledByDeprecatedGlobalSetting=ldsPartitionedCookiesEnabled] boolean partitioned = false;
+ };
+--- a/Source/WebCore/Modules/cookie-store/CookieStore.cpp
++++ b/Source/WebCore/Modules/cookie-store/CookieStore.cpp
+@@ -485,8 +485,6 @@
+     }
+ 
+     cookie.secure = true;
+-    if (options.partitioned)
+-        cookie.partitionKey = "partitioned"_s; // The network process supplies the trusted key.
+ 
+     m_promises.add(++m_nextPromiseIdentifier, WTF::move(promise));
+     auto completionHandler = [promiseIdentifier = m_nextPromiseIdentifier](CookieStore& cookieStore, std::optional<Exception>&& result) {
+@@ -531,7 +529,6 @@
+     initOptions.name = normalize(options.name);
+     initOptions.value = emptyString();
+     initOptions.domain = WTF::move(options.domain);
+-    initOptions.partitioned = options.partitioned;
+     initOptions.path = WTF::move(options.path);
+     initOptions.expires = (WallTime::now() - 24_h).secondsSinceEpoch().milliseconds();
+ 
+--- a/Source/WebCore/Modules/cookie-store/CookieStoreDeleteOptions.h
++++ b/Source/WebCore/Modules/cookie-store/CookieStoreDeleteOptions.h
+@@ -33,7 +33,6 @@
+     String name;
+     String domain;
+     String path { "/"_s };
+-    bool partitioned { false };
+ };
+ 
+ }
+--- a/Source/WebCore/Modules/cookie-store/CookieStoreDeleteOptions.idl
++++ b/Source/WebCore/Modules/cookie-store/CookieStoreDeleteOptions.idl
+@@ -28,5 +28,4 @@
+     required USVString name;
+     USVString? domain = null;
+     USVString path = "/";
+-    [EnabledByDeprecatedGlobalSetting=ldsPartitionedCookiesEnabled] boolean partitioned = false;
+ };
+--- a/Source/WebCore/Modules/webcodecs/WebCodecsImageDecoder.cpp
++++ b/Source/WebCore/Modules/webcodecs/WebCodecsImageDecoder.cpp
+@@ -5,360 +5,225 @@
+ 
+ #include "ContextDestructionObserverInlines.h"
+ #include "GraphicsContext.h"
+-#include "HTTPParsers.h"
+-#include "ImageBitmap.h"
+ #include "ImageBuffer.h"
+ #include "JSDOMConvertBoolean.h"
+ #include "JSDOMPromiseDeferred.h"
+ #include "JSWebCodecsImageDecoder.h"
+-#include "MIMETypeRegistry.h"
+ #include "NativeImage.h"
+ #include "ScriptExecutionContextInlines.h"
+ #include "TaskSource.h"
++#include <wtf/NativePromise.h>
++#include <wtf/NeverDestroyed.h>
++#include <wtf/WorkQueue.h>
+ 
+ namespace WebCore {
+ 
+-WebCodecsImageTrack::WebCodecsImageTrack(WebCodecsImageDecoder& decoder)
+-    : m_decoder(decoder)
+-{
+-}
+-
+-void WebCodecsImageTrack::setSelected(bool selected)
+-{
+-    if (std::exchange(m_selected, selected) != selected) {
+-        if (RefPtr decoder = m_decoder.get())
+-            decoder->reset();
+-    }
+-}
+-
+-void WebCodecsImageTrack::update(unsigned count, int repetitions)
+-{
+-    m_count = count;
+-    m_animated = count > 1 && repetitions != RepetitionCountNone;
+-    m_repetitions = repetitions == RepetitionCountInfinite ? std::numeric_limits<float>::infinity() : std::max(0, repetitions - 1);
+-}
+-
+-void WebCodecsImageTrackList::update(WebCodecsImageDecoder& decoder, unsigned count, int repetitions)
+-{
+-    if (!m_track)
+-        m_track = adoptRef(*new WebCodecsImageTrack(decoder));
+-    m_track->update(count, repetitions);
+-    if (!m_ready.isFulfilled())
+-        m_ready.resolve();
+-}
+-
+-static bool isImageDecoderType(const String& type)
+-{
+-    return type.startsWithIgnoringASCIICase("image/"_s) && isValidHTTPToken(StringView(type).substring(6));
++// Local Device Studio (0170): the types whose system identifier Safari's image list has. The page's other names of the
++// same formats (image/x-icon, image/apng) have none.
++static bool isSupportedByImageDecoder(const String& type)
++{
++    static constexpr std::array types {
++        "image/png"_s, "image/jpeg"_s, "image/jpg"_s, "image/gif"_s, "image/bmp"_s, "image/tiff"_s, "image/webp"_s,
++        "image/vnd.microsoft.icon"_s, "image/avif"_s, "image/avif-sequence"_s, "image/jxl"_s, "image/heic"_s,
++        "image/heic-sequence"_s, "image/heif"_s,
++    };
++    return std::ranges::any_of(types, [&](auto name) { return equalIgnoringASCIICase(type, name); });
+ }
+ 
+ void WebCodecsImageDecoder::isTypeSupported(const String& type, Ref<DeferredPromise>&& promise)
+ {
+-    if (!isImageDecoderType(type))
+-        return promise->reject(ExceptionCode::TypeError);
+-    promise->resolve<IDLBoolean>(MIMETypeRegistry::isSupportedImageMIMEType(type));
+-}
+-
+-ExceptionOr<Ref<WebCodecsImageDecoder>> WebCodecsImageDecoder::create(ScriptExecutionContext& context, Init&& init)
+-{
+-    if (!isImageDecoderType(init.type) || init.desiredWidth.has_value() != init.desiredHeight.has_value())
+-        return Exception { ExceptionCode::TypeError };
+-    if (init.desiredWidth && (!*init.desiredWidth || !*init.desiredHeight || *init.desiredWidth > INT_MAX || *init.desiredHeight > INT_MAX))
+-        return Exception { ExceptionCode::TypeError };
+-
+-    HashSet<JSC::ArrayBuffer*> buffers;
+-    for (auto& buffer : init.transfer) {
+-        if (buffer->isDetached() || !buffer->isDetachable() || !buffers.add(buffer.ptr()).isNewEntry)
+-            return Exception { ExceptionCode::DataCloneError };
+-    }
+-    Ref decoder = adoptRef(*new WebCodecsImageDecoder(context, init));
++    if (isSupportedByImageDecoder(type))
++        promise->resolve<IDLBoolean>(true);
++    else
++        promise->reject(Exception { ExceptionCode::TypeError, "Image type is not supported"_s });
++}
++
++static WorkQueue& decodeQueue()
++{
++    static NeverDestroyed<Ref<WorkQueue>> queue = WorkQueue::create("WebCodecsImageDecoder Work Queue"_s);
++    return queue.get();
++}
++
++Ref<WebCodecsImageDecoder> WebCodecsImageDecoder::create(ScriptExecutionContext& context, Init&& init)
++{
++    Ref decoder = adoptRef(*new WebCodecsImageDecoder(context, init.type));
++    WTF::switchOn(init.data,
++        [&](Ref<ReadableStream>& stream) {
++            decoder->m_sink = ReadableStreamToSharedBufferSink::create([weakDecoder = ThreadSafeWeakPtr { decoder.get() }](auto&& result) {
++                RefPtr decoder = weakDecoder.get();
++                if (!decoder)
++                    return;
++                WTF::switchOn(WTF::move(result),
++                    [&](std::nullptr_t) { decoder->setData(*decoder->m_input.buffer(), true); },
++                    [&](std::span<const uint8_t>&& chunk) {
++                        decoder->m_input.append(chunk);
++                        decoder->setData(*decoder->m_input.buffer(), false);
++                    },
++                    [&](JSC::JSValue) { decoder->closeWith(Exception { ExceptionCode::AbortError, "ReadableStream cancelled"_s }); },
++                    [&](Exception&& exception) { decoder->closeWith(exception); });
++            });
++            protect(decoder->m_sink)->pipeFrom(stream.get());
++        },
++        [&](auto& buffer) { decoder->setData(SharedBuffer::create(buffer->span()).get(), true); });
+     decoder->suspendIfNeeded();
+-    if (auto* stream = std::get_if<Ref<ReadableStream>>(&init.data)) {
+-        if (stream->get().isDisturbed() || stream->get().isLocked())
+-            return Exception { ExceptionCode::TypeError };
+-        decoder->m_stream = stream->get();
+-        decoder->m_sink = ReadableStreamToSharedBufferSink::create([weakDecoder = WeakPtr { decoder.get() }](auto&& result) {
+-            if (RefPtr decoder = weakDecoder.get())
+-                decoder->consume(WTF::move(result));
+-        });
+-        protect(decoder->m_sink)->pipeFrom(stream->get());
+-    } else {
+-        auto bytes = WTF::switchOn(init.data,
+-            [](Ref<ReadableStream>&) -> std::span<const uint8_t> { return { }; },
+-            [](auto& buffer) -> std::span<const uint8_t> { return buffer->span(); });
+-        if (bytes.empty())
+-            return Exception { ExceptionCode::TypeError };
+-        decoder->m_input.append(bytes);
+-        decoder->m_complete = true;
+-        decoder->m_completed.resolve();
+-    }
+-    for (auto& buffer : init.transfer) {
+-        JSC::ArrayBufferContents contents;
+-        if (!buffer->transferTo(context.vm(), contents))
+-            return Exception { ExceptionCode::DataCloneError };
+-    }
+-    decoder->schedule();
+     return decoder;
+ }
+ 
+-WebCodecsImageDecoder::WebCodecsImageDecoder(ScriptExecutionContext& context, Init& init)
++WebCodecsImageDecoder::WebCodecsImageDecoder(ScriptExecutionContext& context, const String& type)
+     : ActiveDOMObject(&context)
+-    , m_type(init.type.convertToASCIILowercase())
+-    , m_alpha(init.premultiplyAlpha)
+-    , m_conversion(init.colorSpaceConversion)
+-    , m_preferAnimation(init.preferAnimation.value_or(true))
++    , m_type(type)
+     , m_tracks(adoptRef(*new WebCodecsImageTrackList))
+ {
+-    if (init.desiredWidth)
+-        m_size = IntSize { static_cast<int>(*init.desiredWidth), static_cast<int>(*init.desiredHeight) };
+ }
+ 
+-void WebCodecsImageDecoder::consume(ReadableStreamToSharedBufferSink::Result&& result)
++void WebCodecsImageDecoder::setData(FragmentedSharedBuffer& data, bool complete)
+ {
+-    if (m_closed)
++    if (!isSupportedByImageDecoder(m_type))
++        closeWith(Exception { ExceptionCode::NotSupportedError, "Type not supported"_s });
++    if (m_closed || !complete)
+         return;
+-    if (auto* data = std::get_if<std::span<const uint8_t>>(&result))
+-        m_input.append(*data);
+-    else if (std::holds_alternative<std::nullptr_t>(result)) {
+-        m_complete = true;
+-        m_completed.resolve();
+-    } else
+-        return fail(ExceptionCode::EncodingError);
+-    schedule();
++
++    m_sink = nullptr;
++    // No decoder: the bytes are no picture, which Safari notices when it decodes them.
++    m_decoder = ImageDecoder::create(data, m_type.convertToASCIILowercase(), AlphaOption::Premultiplied, GammaAndColorProfileOption::Applied);
++    unsigned count = 0;
++    int repetitions = RepetitionCountNone;
++    if (RefPtr decoder = m_decoder) {
++        decoder->configureForWebCodecs(true);
++        decoder->setData(data, true);
++        count = decoder->isSizeAvailable() ? decoder->frameCount() : 0;
++        repetitions = decoder->repetitionCount();
++    }
++    m_tracks->establish(WebCodecsImageTrack::create(repetitions, count));
++    m_configured = true;
++    m_completed.resolve();
++    for (auto index : copyToVector(m_requests.keys()))
++        queueDecode(index);
+ }
+ 
+ void WebCodecsImageDecoder::decode(Options&& options, Ref<DeferredPromise>&& promise)
+ {
+-    if (m_closed || (m_tracks->length() && !m_tracks->selectedTrack()))
+-        return promise->reject(ExceptionCode::InvalidStateError);
+-    m_requests.append(Request { options, WTF::move(promise) });
+-    schedule();
++    if (!isSupportedByImageDecoder(m_type))
++        return promise->reject(Exception { ExceptionCode::NotSupportedError, "Type not supported"_s });
++    if (m_closed)
++        return promise->reject(Exception { ExceptionCode::InvalidStateError, "ImageDecoder is closed"_s });
++
++    auto request = m_requests.ensure(options.frameIndex, [] { return Vector<Ref<DeferredPromise>> { }; });
++    request.iterator->value.append(WTF::move(promise));
++    if (request.isNewEntry && m_configured)
++        queueDecode(options.frameIndex);
+ }
+ 
+-void WebCodecsImageDecoder::schedule()
++void WebCodecsImageDecoder::queueDecode(unsigned index)
+ {
+-    if (m_closed || std::exchange(m_scheduled, true))
+-        return;
+-    queueTaskKeepingObjectAlive(*this, TaskSource::MediaElement, [](auto& decoder) {
+-        decoder.m_scheduled = false;
+-        if (!decoder.m_closed)
+-            decoder.process();
++    struct Decoded {
++        RefPtr<NativeImage> image;
++        Seconds duration;
++        Decoded isolatedCopy() && { return { WTF::move(image), duration }; }
++    };
++    using DecodePromise = NativePromise<Decoded, void>;
++    protect(scriptExecutionContext())->enqueueTaskWhenSettled(invokeAsync(decodeQueue(), [decoder = m_decoder, index] {
++        if (!decoder || index >= decoder->frameCount())
++            return DecodePromise::createAndReject();
++        auto image = decoder->createNativeImageAtIndex(index, SubsamplingLevel::Default, DecodingOptions(DecodingMode::Synchronous));
++        auto duration = decoder->frameDurationAtIndex(index);
++        decoder->clearFrameBufferCache(index);
++        if (!image)
++            return DecodePromise::createAndReject();
++        return DecodePromise::createAndResolve(Decoded { WTF::move(std::get<0>(*image)), duration });
++    }), TaskSource::MediaElement, [weakThis = ThreadSafeWeakPtr { *this }, pendingActivity = makePendingActivity(*this), index, generation = m_generation](auto&& result) {
++        RefPtr protectedThis = weakThis.get();
++        if (!protectedThis || protectedThis->m_generation != generation)
++            return;
++        if (result)
++            protectedThis->finishDecode(index, WTF::move(result->image), result->duration);
++        else
++            protectedThis->finishDecode(index, nullptr, 0_s);
+     });
+ }
+ 
+-void WebCodecsImageDecoder::process()
++void WebCodecsImageDecoder::finishDecode(unsigned index, RefPtr<NativeImage>&& image, Seconds duration)
+ {
+-    if (!MIMETypeRegistry::isSupportedImageMIMEType(m_type))
+-        return fail(ExceptionCode::NotSupportedError);
+-    auto createDecoder = [&] {
+-        return ImageDecoder::create(*m_input.buffer(), m_type,
+-            m_alpha == Alpha::Premultiply ? AlphaOption::Premultiplied : AlphaOption::NotPremultiplied,
+-            m_conversion == Conversion::None ? GammaAndColorProfileOption::Ignored : GammaAndColorProfileOption::Applied);
+-    };
+-    if (!m_decoder && !m_input.isEmpty()) {
+-        m_decoder = createDecoder();
+-        if (m_decoder) {
+-            auto extension = m_decoder->filenameExtension();
+-            auto subtype = StringView(m_type).substring(6);
+-            if (extension != subtype && !(extension == "png"_s && subtype == "apng"_s)
+-                && !(extension == "jpg"_s && subtype == "jpeg"_s)
+-                && !(extension == "ico"_s && (subtype == "x-icon"_s || subtype == "vnd.microsoft.icon"_s))
+-                && !(extension == "heic"_s && (subtype == "heif"_s || subtype == "heic-sequence"_s || subtype == "heif-sequence"_s))
+-                && !(extension == "tiff"_s && subtype == "tif"_s))
+-                return fail(ExceptionCode::EncodingError);
+-            m_decoder->configureForWebCodecs(m_preferAnimation);
+-        }
+-    }
+-    if (!m_decoder) {
+-        if (m_complete)
+-            fail(ExceptionCode::EncodingError);
++    RefPtr context = scriptExecutionContext();
++    if (m_closed || !context)
+         return;
+-    }
++    auto fail = [&](const Exception& exception) {
++        for (auto& promise : m_requests.take(index))
++            promise->reject(exception);
++    };
++    if (!image || !m_decoder)
++        return fail(Exception { ExceptionCode::DataError, "Decoding error"_s });
+ 
+-    Ref decoder = *m_decoder;
+-    if (!decoder->isAllDataReceived())
+-        decoder->setData(*m_input.buffer(), m_complete);
+-    if (decoder->encodedDataStatus() == EncodedDataStatus::Error)
+-        return fail(ExceptionCode::EncodingError);
+-    auto count = decoder->isSizeAvailable() ? decoder->frameCount() : 0;
+-    if (!count || decoder->size().isEmpty()) {
+-        if (m_complete)
+-            fail(ExceptionCode::EncodingError);
+-        return;
+-    }
+-    // WebCore exposes one sequence. Multi-resolution icons use a single still.
+-    bool icon = m_type == "image/x-icon"_s || m_type == "image/vnd.microsoft.icon"_s;
+-    if (icon)
+-        count = 1;
+-    m_tracks->update(*this, count, decoder->repetitionCount());
+-    // Resolving a dictionary can run a then getter. Keep outstanding promises
+-    // visible to reset(), but leave any new batch to its own scheduled task.
+-    auto resetCount = m_resetCount;
+-    for (size_t remaining = m_requests.size(); remaining; --remaining) {
+-        if (m_closed || resetCount != m_resetCount || m_requests.isEmpty() || !m_decoder || !m_tracks->selectedTrack())
+-            return;
+-        auto request = m_requests.takeFirst();
+-        auto index = request.options.frameIndex;
+-        if (index >= count) {
+-            if (m_complete)
+-                request.promise->reject(ExceptionCode::RangeError);
+-            else
+-                m_requests.append(WTF::move(request));
+-            continue;
+-        }
+-        if (icon)
+-            index = decoder->primaryFrameIndex();
+-        // Independent samples expose their durations from the container.
+-        // For composited formats, advance one frame at a time and release
+-        // obsolete pixels while building the timeline, even on a long seek.
+-        bool ready = true;
+-        if (m_tracks->selectedTrack()->animated()) {
+-            auto kept = m_rewindFrames.findIf([&](auto& frame) { return frame.first == index; });
+-            if (kept != notFound) {
+-                auto frame = makeFrame(Ref { m_rewindFrames[kept].second }, index);
+-                if (frame.hasException())
+-                    request.promise->reject(frame.releaseException());
+-                else
+-                    request.promise->resolve<IDLDictionary<Result>>(Result { frame.releaseReturnValue(), true });
+-                continue;
+-            }
+-            m_rewindFrames.clear();
+-            bool rewind = index < m_frameEndTimes.size();
+-            // Every pass starts at the first frame. Keep the last frames of a
+-            // pass back, so that a walk to the start takes few of them.
+-            size_t firstKept = index;
+-            if (rewind) {
+-                constexpr uint64_t maxBytes = 64 * MB;
+-                auto frames = std::clamp<uint64_t>(maxBytes / (decoder->size().area<RecordOverflow>().value() * 4 + 1), 1, 32);
+-                firstKept = index - std::min<size_t>(index, frames);
+-                m_frameEndTimes.clear();
+-            }
+-            // Compositing decoders only evict frames before their cursor.
+-            // Start a fresh pass on rewind to release later frames and rebuild
+-            // dependencies one at a time. HEIF and AVIF manage a single slot.
+-            if (rewind && decoder->filenameExtension() != "heic"_s && decoder->filenameExtension() != "avif"_s) {
+-                auto replacement = createDecoder();
+-                if (!replacement || replacement->filenameExtension() != decoder->filenameExtension()) {
+-                    request.promise->reject(ExceptionCode::EncodingError);
+-                    return fail(ExceptionCode::EncodingError);
+-                }
+-                replacement->configureForWebCodecs(m_preferAnimation);
+-                replacement->setData(*m_input.buffer(), m_complete);
+-                if (!replacement->isSizeAvailable() || replacement->frameCount() <= index || replacement->encodedDataStatus() == EncodedDataStatus::Error) {
+-                    request.promise->reject(ExceptionCode::EncodingError);
+-                    return fail(ExceptionCode::EncodingError);
+-                }
+-                m_decoder = WTF::move(replacement);
+-                decoder = *m_decoder;
++    auto size = image->size();
++    auto orientation = protect(m_decoder)->frameOrientationAtIndex(index);
++    if (orientation != ImageOrientation::Orientation::OriginTopLeft) {
++        auto rotated = orientation.usesWidthAsHeight() ? size.transposedSize() : size;
++        if (RefPtr buffer = ImageBuffer::create(rotated, RenderingMode::Unaccelerated, RenderingPurpose::Unspecified, 1, DestinationColorSpace::SRGB(), PixelFormat::BGRA8)) {
++            buffer->context().drawNativeImage(*image, { { }, rotated }, { { }, rotated }, { orientation });
++            if (RefPtr turned = ImageBuffer::sinkIntoNativeImage(WTF::move(buffer))) {
++                image = WTF::move(turned);
++                size = rotated;
+             }
+-            while (m_frameEndTimes.size() < index) {
+-                auto i = m_frameEndTimes.size();
+-                auto duration = decoder->frameDurationAtIndex(i);
+-                if (!duration || i >= firstKept) {
+-                    auto image = decoder->createNativeImageAtIndex(i, SubsamplingLevel::Default, DecodingOptions(DecodingMode::Synchronous));
+-                    duration = decoder->frameDurationAtIndex(i);
+-                    if (image && i >= firstKept && decoder->frameIsCompleteAtIndex(i))
+-                        m_rewindFrames.append({ i, WTF::move(std::get<0>(*image)) });
+-                    decoder->clearFrameBufferCache(i);
+-                    if (!duration) {
+-                        ready = false;
+-                        break;
+-                    }
+-                }
+-                auto previous = i ? m_frameEndTimes.last() : 0;
+-                auto delta = duration.microsecondsAs<int64_t>();
+-                if (delta < 0 || delta > std::numeric_limits<int64_t>::max() - previous) {
+-                    request.promise->reject(ExceptionCode::EncodingError);
+-                    return fail(ExceptionCode::EncodingError);
+-                }
+-                m_frameEndTimes.append(previous + delta);
+-            }
+-        }
+-        auto decoded = ready ? decoder->createNativeImageAtIndex(index, SubsamplingLevel::Default, DecodingOptions(DecodingMode::Synchronous)) : std::nullopt;
+-        bool complete = decoder->frameIsCompleteAtIndex(index);
+-        if (!decoded || (!complete && request.options.completeFramesOnly)) {
+-            if (!m_complete && decoder->encodedDataStatus() != EncodedDataStatus::Error) {
+-                m_requests.append(WTF::move(request));
+-                continue;
+-            }
+-            request.promise->reject(ExceptionCode::EncodingError);
+-            return fail(ExceptionCode::EncodingError);
+         }
+-        auto frame = makeFrame(WTF::move(std::get<0>(*decoded)), index);
+-        decoder->clearFrameBufferCache(index);
+-        if (frame.hasException())
+-            request.promise->reject(frame.releaseException());
+-        else
+-            request.promise->resolve<IDLDictionary<Result>>(Result { frame.releaseReturnValue(), complete });
+     }
++
++    WebCodecsVideoFrame::Init init;
++    // WebCore plays a picture without a delay at 10 Hz, a still one too.
++    init.duration = duration < 11_ms ? 100000 : duration.microsecondsAs<uint64_t>();
++    init.displayWidth = size.width();
++    init.displayHeight = size.height();
++    auto frame = WebCodecsVideoFrame::initializeFrameWithResourceAndSize(*context, image.releaseNonNull(), WTF::move(init));
++    if (frame.hasException())
++        return fail(frame.releaseException());
++    Result result { frame.releaseReturnValue(), true };
++    for (auto& promise : m_requests.take(index))
++        promise->resolve<IDLDictionary<Result>>(result);
+ }
+ 
+-ExceptionOr<Ref<WebCodecsVideoFrame>> WebCodecsImageDecoder::makeFrame(Ref<NativeImage>&& image, unsigned index)
++ExceptionOr<void> WebCodecsImageDecoder::rejectRequests(const Exception& exception)
+ {
+-    RefPtr context = scriptExecutionContext();
+-    if (!context || !m_decoder || !m_tracks->selectedTrack())
+-        return Exception { ExceptionCode::InvalidStateError };
+-    WebCodecsVideoFrame::Init init;
+-    int64_t start = 0;
+-    if (m_tracks->selectedTrack()->animated()) {
+-        if (index)
+-            start = m_frameEndTimes[index - 1];
+-        init.duration = index < m_frameEndTimes.size() ? static_cast<uint64_t>(m_frameEndTimes[index] - start) : m_decoder->frameDurationAtIndex(index).microsecondsAs<uint64_t>();
+-    }
+-    init.timestamp = start;
+-    if (m_size && *m_size != image->size()) {
+-        auto buffer = ImageBitmap::createImageBuffer(*context, *m_size, image->colorSpace());
+-        if (!buffer)
+-            return Exception { ExceptionCode::EncodingError };
+-        buffer->context().drawNativeImage(image, FloatRect { { }, *m_size }, FloatRect { { }, image->size() });
+-        return WebCodecsVideoFrame::create(*context, *buffer, *m_size, WTF::move(init));
++    if (m_closed)
++        return Exception { ExceptionCode::InvalidStateError, "ImageDecoder is closed"_s };
++    ++m_generation;
++    for (auto& promises : std::exchange(m_requests, { }).values()) {
++        for (auto& promise : promises)
++            promise->reject(exception);
+     }
+-    return WebCodecsVideoFrame::initializeFrameWithResourceAndSize(*context, WTF::move(image), WTF::move(init));
++    return { };
+ }
+ 
+-void WebCodecsImageDecoder::reset()
++ExceptionOr<void> WebCodecsImageDecoder::closeWith(const Exception& exception)
+ {
+-    ++m_resetCount;
+-    while (!m_requests.isEmpty())
+-        m_requests.takeFirst().promise->reject(ExceptionCode::AbortError);
++    auto result = rejectRequests(exception);
++    if (result.hasException())
++        return result;
++    m_closed = true;
++    m_decoder = nullptr;
++    m_sink = nullptr;
++    m_input.reset();
++    m_tracks->clear(exception);
++    if (!m_completed.isFulfilled())
++        m_completed.reject(exception);
++    return { };
+ }
+ 
+-void WebCodecsImageDecoder::close()
++ExceptionOr<void> WebCodecsImageDecoder::reset()
+ {
+-    fail(ExceptionCode::AbortError);
++    return rejectRequests(Exception { ExceptionCode::AbortError, "Reset called"_s });
+ }
+ 
+-void WebCodecsImageDecoder::fail(ExceptionCode code)
++ExceptionOr<void> WebCodecsImageDecoder::close()
+ {
+-    if (m_closed)
+-        return;
+-    m_closed = true;
+-    while (!m_requests.isEmpty())
+-        m_requests.takeFirst().promise->reject(code);
+-    if (!m_tracks->ready().isFulfilled())
+-        m_tracks->ready().reject(Exception { code });
+-    if (!m_completed.isFulfilled())
+-        m_completed.reject(Exception { code });
+-    RefPtr stream = m_stream;
+-    stop();
+-    if (stream && !m_complete)
+-        stream->cancel(Exception { code });
++    return closeWith(Exception { ExceptionCode::AbortError, "Close called"_s });
+ }
+ 
+ void WebCodecsImageDecoder::stop()
+ {
+     m_closed = true;
+-    if (m_sink)
+-        m_sink->clearCallback();
+-    m_sink = nullptr;
+-    m_stream = nullptr;
++    ++m_generation;
+     m_decoder = nullptr;
+-    m_input.reset();
+-    m_frameEndTimes.clear();
+-    m_rewindFrames.clear();
+-    m_tracks->clear();
++    m_sink = nullptr;
+     m_requests.clear();
+-    m_type = { };
+ }
+ 
+ }
+--- a/Source/WebCore/Modules/webcodecs/WebCodecsImageDecoder.h
++++ b/Source/WebCore/Modules/webcodecs/WebCodecsImageDecoder.h
+@@ -9,23 +9,22 @@
+ #include "WebCodecsImageTrackList.h"
+ #include "WebCodecsVideoFrame.h"
+ #include <JavaScriptCore/ArrayBufferView.h>
+-#include <wtf/Deque.h>
++#include <wtf/HashMap.h>
++#include <wtf/ThreadSafeWeakPtr.h>
+ 
+ namespace WebCore {
+ 
+-class WebCodecsImageDecoder final : public RefCounted<WebCodecsImageDecoder>, public ActiveDOMObject {
++// Local Device Studio (0170): as in Safari 27.3, which decodes one image per index on a queue of its own.
++class WebCodecsImageDecoder final : public ThreadSafeRefCountedAndCanMakeThreadSafeWeakPtr<WebCodecsImageDecoder>, public ActiveDOMObject {
+ public:
+-    enum class Alpha { None, Premultiply, Default };
+-    enum class Conversion { None, Default };
++    enum class Conversion : bool { None, Default };
+     struct Init {
+         String type;
+         Variant<Ref<JSC::ArrayBufferView>, Ref<JSC::ArrayBuffer>, Ref<ReadableStream>> data;
+-        Alpha premultiplyAlpha;
+         Conversion colorSpaceConversion;
+         std::optional<unsigned> desiredWidth;
+         std::optional<unsigned> desiredHeight;
+         std::optional<bool> preferAnimation;
+-        Vector<Ref<JSC::ArrayBuffer>> transfer;
+     };
+     struct Options {
+         unsigned frameIndex { 0 };
+@@ -36,51 +35,38 @@
+         bool complete;
+     };
+ 
+-    static ExceptionOr<Ref<WebCodecsImageDecoder>> create(ScriptExecutionContext&, Init&&);
++    static Ref<WebCodecsImageDecoder> create(ScriptExecutionContext&, Init&&);
+     static void isTypeSupported(const String&, Ref<DeferredPromise>&&);
+-    void ref() const final { RefCounted::ref(); }
+-    void deref() const final { RefCounted::deref(); }
++    void ref() const final { ThreadSafeRefCountedAndCanMakeThreadSafeWeakPtr::ref(); }
++    void deref() const final { ThreadSafeRefCountedAndCanMakeThreadSafeWeakPtr::deref(); }
+     const String& type() const { return m_type; }
+-    bool complete() const { return m_complete; }
++    bool complete() const { return m_completed.isFulfilled(); }
+     DOMPromiseProxy<IDLUndefined>& completed() { return m_completed; }
+     WebCodecsImageTrackList& tracks() { return m_tracks; }
+     void decode(Options&&, Ref<DeferredPromise>&&);
+-    void reset();
+-    void close();
++    ExceptionOr<void> reset();
++    ExceptionOr<void> close();
+ 
+ private:
+-    WebCodecsImageDecoder(ScriptExecutionContext&, Init&);
+-    bool virtualHasPendingActivity() const final { return !m_closed && (!m_complete || m_scheduled || !m_requests.isEmpty()); }
++    WebCodecsImageDecoder(ScriptExecutionContext&, const String& type);
++    bool virtualHasPendingActivity() const final { return !m_closed && (m_sink || !m_requests.isEmpty()); }
+     void stop() final;
+-    void fail(ExceptionCode);
+-    void schedule();
+-    void process();
+-    void consume(ReadableStreamToSharedBufferSink::Result&&);
+-    ExceptionOr<Ref<WebCodecsVideoFrame>> makeFrame(Ref<NativeImage>&&, unsigned);
++    void setData(FragmentedSharedBuffer&, bool complete);
++    void queueDecode(unsigned);
++    void finishDecode(unsigned, RefPtr<NativeImage>&&, Seconds duration);
++    ExceptionOr<void> rejectRequests(const Exception&);
++    ExceptionOr<void> closeWith(const Exception&);
+ 
+     String m_type;
+-    Alpha m_alpha;
+-    Conversion m_conversion;
+-    std::optional<IntSize> m_size;
+-    bool m_preferAnimation;
+-    bool m_complete { false };
+     bool m_closed { false };
+-    bool m_scheduled { false };
++    bool m_configured { false };
++    uint64_t m_generation { 0 };
+     Ref<WebCodecsImageTrackList> m_tracks;
+     DOMPromiseProxy<IDLUndefined> m_completed;
+-    RefPtr<ReadableStream> m_stream;
+     RefPtr<ReadableStreamToSharedBufferSink> m_sink;
+     SharedBufferBuilder m_input;
+     RefPtr<ImageDecoder> m_decoder;
+-    Vector<int64_t> m_frameEndTimes;
+-    // Frames before the last one asked for, kept while going backward.
+-    Vector<std::pair<size_t, Ref<NativeImage>>> m_rewindFrames;
+-    struct Request {
+-        Options options;
+-        Ref<DeferredPromise> promise;
+-    };
+-    Deque<Request> m_requests;
+-    uint64_t m_resetCount { 0 };
++    HashMap<unsigned, Vector<Ref<DeferredPromise>>, DefaultHash<unsigned>, WTF::UnsignedWithZeroKeyHashTraits<unsigned>> m_requests;
+ };
+ 
+ }
+--- a/Source/WebCore/Modules/webcodecs/WebCodecsImageDecoder.idl
++++ b/Source/WebCore/Modules/webcodecs/WebCodecsImageDecoder.idl
+@@ -20,13 +20,11 @@
+ 
+ [Conditional=WEB_CODECS] dictionary WebCodecsImageDecoderInit {
+     required DOMString type;
+-    required ([AllowShared] ArrayBufferView or [AllowShared] ArrayBuffer or ReadableStream) data;
+-    WebCodecsImageDecoderAlpha premultiplyAlpha = "default";
++    required ([AllowShared] ArrayBufferView or ArrayBuffer or ReadableStream) data;
+     WebCodecsImageDecoderConversion colorSpaceConversion = "default";
+     [EnforceRange] unsigned long desiredWidth;
+     [EnforceRange] unsigned long desiredHeight;
+     boolean preferAnimation;
+-    sequence<ArrayBuffer> transfer = [];
+ };
+ 
+ [Conditional=WEB_CODECS] dictionary WebCodecsImageDecoderOptions {
+@@ -39,5 +37,4 @@
+     required boolean complete;
+ };
+ 
+-[Conditional=WEB_CODECS] enum WebCodecsImageDecoderAlpha { "none", "premultiply", "default" };
+ [Conditional=WEB_CODECS] enum WebCodecsImageDecoderConversion { "none", "default" };
+--- a/Source/WebCore/Modules/webcodecs/WebCodecsImageTrack.h
++++ b/Source/WebCore/Modules/webcodecs/WebCodecsImageTrack.h
+@@ -2,28 +2,31 @@
+ 
+ #if ENABLE(WEB_CODECS)
+ #include <wtf/RefCounted.h>
+-#include <wtf/WeakPtr.h>
+ 
+ namespace WebCore {
+ 
+-class WebCodecsImageDecoder;
+-
+ class WebCodecsImageTrack final : public RefCounted<WebCodecsImageTrack> {
+ public:
+-    explicit WebCodecsImageTrack(WebCodecsImageDecoder&);
+-    bool animated() const { return m_animated; }
+-    unsigned frameCount() const { return m_count; }
+-    float repetitionCount() const { return m_repetitions; }
++    static Ref<WebCodecsImageTrack> create(int repetitionCount, unsigned frameCount) { return adoptRef(*new WebCodecsImageTrack(repetitionCount, frameCount)); }
++
++    bool animated() const { return m_frameCount > 1; }
++    unsigned frameCount() const { return m_frameCount; }
++    // Safari 27.3 passes WebCore's own count: -1 for an endless animation.
++    float repetitionCount() const { return m_repetitionCount; }
++    // The attribute of a track, not the choice of its list.
+     bool selected() const { return m_selected; }
+-    void setSelected(bool);
+-    void update(unsigned, int);
++    void setSelected(bool selected) { m_selected = selected; }
+ 
+ private:
+-    WeakPtr<WebCodecsImageDecoder> m_decoder;
++    WebCodecsImageTrack(int repetitionCount, unsigned frameCount)
++        : m_repetitionCount(repetitionCount)
++        , m_frameCount(frameCount)
++    {
++    }
++
++    int m_repetitionCount;
++    unsigned m_frameCount;
+     bool m_selected { true };
+-    bool m_animated { false };
+-    unsigned m_count { 0 };
+-    float m_repetitions { 0 };
+ };
+ 
+ }
+--- a/Source/WebCore/Modules/webcodecs/WebCodecsImageTrackList.h
++++ b/Source/WebCore/Modules/webcodecs/WebCodecsImageTrackList.h
+@@ -11,11 +11,21 @@
+     DOMPromiseProxy<IDLUndefined>& ready() { return m_ready; }
+     unsigned length() const { return m_track ? 1 : 0; }
+     bool isSupportedPropertyIndex(unsigned index) const { return index < length(); }
+-    int selectedIndex() const { return selectedTrack() ? 0 : -1; }
++    int selectedIndex() const { return m_track ? 0 : -1; }
+     WebCodecsImageTrack* item(unsigned i) const { return i ? nullptr : m_track.get(); }
+-    WebCodecsImageTrack* selectedTrack() const { return m_track && m_track->selected() ? m_track.get() : nullptr; }
+-    void update(WebCodecsImageDecoder&, unsigned, int);
+-    void clear() { m_track = nullptr; }
++    WebCodecsImageTrack* selectedTrack() const { return m_track.get(); }
++
++    void establish(Ref<WebCodecsImageTrack>&& track)
++    {
++        m_track = WTF::move(track);
++        m_ready.resolve();
++    }
++    void clear(const Exception& exception)
++    {
++        if (!m_ready.isFulfilled())
++            return m_ready.reject(exception);
++        m_track = nullptr;
++    }
+ 
+ private:
+     DOMPromiseProxy<IDLUndefined> m_ready;
+--- a/Source/WebCore/css/calc/CSSCalcExecutor.h
++++ b/Source/WebCore/css/calc/CSSCalcExecutor.h
+@@ -333,14 +333,14 @@
+ template<> struct OperatorExecutor<Operator::Sin> {
+     double operator()(double a)
+     {
+-        return std::sin(a);
++        return JSC::Math::ldsFunction(JSC::Math::LDSFunction::Sin, a);
+     }
+ };
+ 
+ template<> struct OperatorExecutor<Operator::Cos> {
+     double operator()(double a)
+     {
+-        return std::cos(a);
++        return JSC::Math::ldsFunction(JSC::Math::LDSFunction::Cos, a);
+     }
+ };
+ 
+@@ -356,42 +356,42 @@
+             return std::numeric_limits<double>::infinity();
+         if (x == 3 * piOverTwoDouble)
+             return -std::numeric_limits<double>::infinity();
+-        return std::tan(x);
++        return JSC::Math::ldsFunction(JSC::Math::LDSFunction::Tan, x);
+     }
+ };
+ 
+ template<> struct OperatorExecutor<Operator::Asin> {
+     double operator()(double a)
+     {
+-        return rad2deg(std::asin(a));
++        return rad2deg(JSC::Math::ldsFunction(JSC::Math::LDSFunction::ASin, a));
+     }
+ };
+ 
+ template<> struct OperatorExecutor<Operator::Acos> {
+     double operator()(double a)
+     {
+-        return rad2deg(std::acos(a));
++        return rad2deg(JSC::Math::ldsFunction(JSC::Math::LDSFunction::ACos, a));
+     }
+ };
+ 
+ template<> struct OperatorExecutor<Operator::Atan> {
+     double operator()(double a)
+     {
+-        return rad2deg(std::atan(a));
++        return rad2deg(JSC::Math::ldsFunction(JSC::Math::LDSFunction::ATan, a));
+     }
+ };
+ 
+ template<> struct OperatorExecutor<Operator::Atan2> {
+     double operator()(double a, double b)
+     {
+-        return rad2deg(atan2(a, b));
++        return rad2deg(JSC::Math::ldsAtan2(a, b));
+     }
+ };
+ 
+ template<> struct OperatorExecutor<Operator::Pow> {
+     double operator()(double a, double b)
+     {
+-        return std::pow(a, b);
++        return JSC::Math::ldsPow(a, b);
+     }
+ };
+ 
+@@ -425,12 +425,12 @@
+ template<> struct OperatorExecutor<Operator::Log> {
+     double operator()(double a)
+     {
+-        return std::log(a);
++        return JSC::Math::ldsFunction(JSC::Math::LDSFunction::Log, a);
+     }
+ 
+     double operator()(double a, double b)
+     {
+-        return std::log(a) / std::log(b);
++        return JSC::Math::ldsFunction(JSC::Math::LDSFunction::Log, a) / JSC::Math::ldsFunction(JSC::Math::LDSFunction::Log, b);
+     }
+ 
+     double operator()(double a, std::optional<double> b)
+@@ -444,7 +444,7 @@
+ template<> struct OperatorExecutor<Operator::Exp> {
+     double operator()(double a)
+     {
+-        return std::exp(a);
++        return JSC::Math::ldsFunction(JSC::Math::LDSFunction::Exp, a);
+     }
+ };
+ 
+--- a/Source/WebCore/dom/Touch.cpp
++++ b/Source/WebCore/dom/Touch.cpp
+@@ -29,9 +29,11 @@
+ 
+ #include "Touch.h"
+ 
++#include "DeprecatedGlobalSettings.h"
+ #include "DocumentView.h"
+ #include "DoublePoint.h"
+ #include "EventTargetInlines.h"
++#include "ExceptionOr.h"
+ #include "LocalDOMWindow.h"
+ #include "LocalFrameInlines.h"
+ #include "LocalFrameView.h"
+@@ -85,11 +87,24 @@
+ {
+ }
+ 
++ExceptionOr<Ref<Touch>> Touch::create(Init&& init)
++{
++    if (!DeprecatedGlobalSettings::ldsTouchGeometryEnabled())
++        return Exception { ExceptionCode::TypeError, "Illegal constructor"_s };
++    DoublePoint page { init.pageX, init.pageY };
++    Ref touch = adoptRef(*new Touch(init.target.ptr(), init.identifier, { init.clientX, init.clientY }, { init.screenX, init.screenY }, page,
++        { init.radiusX, init.radiusY }, init.rotationAngle, 0, init.force, page));
++    touch->m_ldsForce = init.force;
++    return touch;
++}
++
+ Touch::~Touch() = default;
+ 
+ Ref<Touch> Touch::cloneWithNewTarget(EventTarget* eventTarget) const
+ {
+-    return adoptRef(*new Touch(eventTarget, m_identifier, m_clientPosition, m_screenPosition, m_pagePosition, m_radius, m_rotationAngle, m_twist, m_force, m_absoluteLocation));
++    Ref touch = adoptRef(*new Touch(eventTarget, m_identifier, m_clientPosition, m_screenPosition, m_pagePosition, m_radius, m_rotationAngle, m_twist, m_force, m_absoluteLocation));
++    touch->m_ldsForce = m_ldsForce;
++    return touch;
+ }
+ 
+ } // namespace WebCore
+--- a/Source/WebCore/dom/Touch.h
++++ b/Source/WebCore/dom/Touch.h
+@@ -42,6 +42,7 @@
+ 
+ namespace WebCore {
+ 
++template<typename> class ExceptionOr;
+ class LocalFrame;
+ 
+ class Touch : public RefCounted<Touch> {
+@@ -54,6 +55,22 @@
+             *new Touch(frame, target, identifier, screenPos, pagePos, radius, rotationAngle, twist, force));
+     }
+ 
++    struct Init {
++        int identifier { 0 };
++        Ref<EventTarget> target;
++        double clientX { 0 };
++        double clientY { 0 };
++        double screenX { 0 };
++        double screenY { 0 };
++        double pageX { 0 };
++        double pageY { 0 };
++        double radiusX { 0 };
++        double radiusY { 0 };
++        float rotationAngle { 0 };
++        float force { 0 };
++    };
++    static ExceptionOr<Ref<Touch>> create(Init&&); // LDS: Safari's on an iPhone
++
+     ~Touch();
+ 
+     EventTarget* target() const { return m_target.get(); }
+@@ -69,7 +86,7 @@
+     float webkitRotationAngle() const { return m_rotationAngle; }
+     double twist() const { return m_twist; }
+     // The GTK contact is a finger. Its pointer pressure is independent of 3D Touch.
+-    float force() const { return 0; }
++    float force() const { return m_ldsForce; }
+     String touchType() const { return "direct"_s; }
+     double altitudeAngle() const { return piOverTwoDouble; }
+     double azimuthAngle() const { return 0; }
+@@ -100,6 +117,7 @@
+     // Twist is stored so that it can be exposed for pointer events.
+     double m_twist;
+     float m_force;
++    float m_ldsForce { 0 }; // a page's own touch has the force it was given
+     DoublePoint m_absoluteLocation;
+ };
+ 
+--- a/Source/WebCore/dom/Touch.idl
++++ b/Source/WebCore/dom/Touch.idl
+@@ -31,6 +31,8 @@
+     EnabledByDeprecatedGlobalSetting=LdsTouchEventsEnabled,
+     Exposed=Window
+ ] interface Touch {
++    constructor(TouchInit touchInitDict);
++
+     readonly attribute double              clientX;
+     readonly attribute double              clientY;
+     readonly attribute double              screenX;
+@@ -52,3 +54,18 @@
+     [EnabledByDeprecatedGlobalSetting=LdsNoTouchGeometryEnabled] readonly attribute unrestricted float webkitRotationAngle;
+     [EnabledByDeprecatedGlobalSetting=LdsNoTouchGeometryEnabled] readonly attribute unrestricted float webkitForce;
+ };
++
++dictionary TouchInit {
++    required long identifier;
++    required EventTarget target;
++    double clientX = 0;
++    double clientY = 0;
++    double screenX = 0;
++    double screenY = 0;
++    double pageX = 0;
++    double pageY = 0;
++    double radiusX = 0;
++    double radiusY = 0;
++    unrestricted float rotationAngle = 0;
++    unrestricted float force = 0;
++};
+--- a/Source/WebCore/dom/TouchEvent.cpp
++++ b/Source/WebCore/dom/TouchEvent.cpp
+@@ -51,13 +51,25 @@
+ {
+ }
+ 
++static Ref<TouchList> touchList(const std::optional<TouchEvent::Init::Touches>& touches)
++{
++    if (!touches)
++        return TouchList::create();
++    return WTF::switchOn(*touches, [](const Ref<TouchList>& list) {
++        return list;
++    }, [](const Vector<Ref<Touch>>& touches) {
++        Ref list = TouchList::create();
++        for (auto& touch : touches)
++            list->append(touch.copyRef());
++        return list;
++    });
++}
++
+ TouchEvent::TouchEvent(const AtomString& type, const Init& initializer, IsTrusted isTrusted)
+     : MouseRelatedEvent(EventInterfaceType::TouchEvent, type, initializer, isTrusted)
+-    , m_scale(initializer.scale)
+-    , m_rotation(initializer.rotation)
+-    , m_touches(initializer.touches ? initializer.touches : TouchList::create())
+-    , m_targetTouches(initializer.targetTouches ? initializer.targetTouches : TouchList::create())
+-    , m_changedTouches(initializer.changedTouches ? initializer.changedTouches : TouchList::create())
++    , m_touches(touchList(initializer.touches))
++    , m_targetTouches(touchList(initializer.targetTouches))
++    , m_changedTouches(touchList(initializer.changedTouches))
+ {
+ }
+ 
+--- a/Source/WebCore/dom/TouchEvent.h
++++ b/Source/WebCore/dom/TouchEvent.h
+@@ -51,11 +51,10 @@
+     }
+ 
+     struct Init : EventModifierInit {
+-        RefPtr<TouchList> touches;
+-        RefPtr<TouchList> targetTouches;
+-        RefPtr<TouchList> changedTouches;
+-        float scale { 1 };
+-        float rotation { 0 };
++        using Touches = Variant<Ref<TouchList>, Vector<Ref<Touch>>>;
++        std::optional<Touches> touches;
++        std::optional<Touches> targetTouches;
++        std::optional<Touches> changedTouches;
+     };
+ 
+     static Ref<TouchEvent> create(const AtomString& type, const Init& initializer, IsTrusted isTrusted = IsTrusted::No)
+--- a/Source/WebCore/dom/TouchEvent.idl
++++ b/Source/WebCore/dom/TouchEvent.idl
+@@ -55,9 +55,7 @@
+ };
+ 
+ dictionary TouchEventInit : EventModifierInit {
+-    TouchList? touches = null;
+-    TouchList? targetTouches = null;
+-    TouchList? changedTouches = null;
+-    [EnabledByDeprecatedGlobalSetting=LdsTouchGestureEnabled] unrestricted float scale = 1;
+-    [EnabledByDeprecatedGlobalSetting=LdsTouchGestureEnabled] unrestricted float rotation = 0;
++    (TouchList or sequence<Touch>)? touches = null;
++    (TouchList or sequence<Touch>)? targetTouches = null;
++    (TouchList or sequence<Touch>)? changedTouches = null;
+ };
+--- a/Source/WebCore/platform/LDSAppleColors.h
++++ b/Source/WebCore/platform/LDSAppleColors.h
+@@ -1,10 +1,8 @@
+ /*
+  * LDS device-lab (native/webkit 0036): Safari's system colors of the platform LDS_APPLE_CSS names, for the WebKitGTK
+- * (RenderThemeAdwaita) and the Cocoa port (RenderThemeMac, native/webkit/mac 0018) alike. iOS: UIKit's colors as
+- * RenderThemeIOS maps the CSS keywords to them, light and dark, Apple's published default values (the default accent
+- * and contrast, no increased contrast; not yet captured on an iPhone: collector 1.11.2 records them). macOS: the CSS
+- * system colors as Safari shows them on a MacBook Air (captured), the -apple-* ones AppKit's published
+- * defaults. A keyword neither table has is WebCore's own RenderTheme::systemColor's, as on the device.
++ * (RenderThemeAdwaita) and the Cocoa port (RenderThemeMac, native/webkit/mac 0018) alike: the colors Safari 27 shows on
++ * an iPhone and on a MacBook Air, light and dark, with the default accent and contrast. A keyword neither table has is
++ * WebCore's own RenderTheme::systemColor's, as on the device.
+  */
+ 
+ #pragma once
+@@ -34,17 +32,17 @@
+         { CSSValueCanvastext, SRGBA<uint8_t> { 0, 0, 0, 255 }, SRGBA<uint8_t> { 255, 255, 255, 255 }, false, 1.0f }, // label
+         { CSSValueText, SRGBA<uint8_t> { 0, 0, 0, 255 }, SRGBA<uint8_t> { 255, 255, 255, 255 }, false, 1.0f }, // label
+         { CSSValueWebkitControlBackground, SRGBA<uint8_t> { 255, 255, 255, 255 }, SRGBA<uint8_t> { 0, 0, 0, 255 }, false, 1.0f }, // systemBackground
+-        { CSSValueAppleSystemBlue, SRGBA<uint8_t> { 0, 122, 255, 255 }, SRGBA<uint8_t> { 10, 132, 255, 255 }, false, 1.0f }, // systemBlue
+-        { CSSValueAppleSystemBrown, SRGBA<uint8_t> { 162, 132, 94, 255 }, SRGBA<uint8_t> { 172, 142, 104, 255 }, false, 1.0f }, // systemBrown
++        { CSSValueAppleSystemBlue, SRGBA<uint8_t> { 0, 136, 255, 255 }, SRGBA<uint8_t> { 0, 145, 255, 255 }, false, 1.0f }, // systemBlue
++        { CSSValueAppleSystemBrown, SRGBA<uint8_t> { 172, 127, 94, 255 }, SRGBA<uint8_t> { 183, 138, 102, 255 }, false, 1.0f }, // systemBrown
+         { CSSValueAppleSystemGray, SRGBA<uint8_t> { 142, 142, 147, 255 }, SRGBA<uint8_t> { 142, 142, 147, 255 }, false, 1.0f }, // systemGray
+         { CSSValueAppleSystemGreen, SRGBA<uint8_t> { 52, 199, 89, 255 }, SRGBA<uint8_t> { 48, 209, 88, 255 }, false, 1.0f }, // systemGreen
+-        { CSSValueAppleSystemIndigo, SRGBA<uint8_t> { 88, 86, 214, 255 }, SRGBA<uint8_t> { 94, 92, 230, 255 }, false, 1.0f }, // systemIndigo
+-        { CSSValueAppleSystemOrange, SRGBA<uint8_t> { 255, 149, 0, 255 }, SRGBA<uint8_t> { 255, 159, 10, 255 }, false, 1.0f }, // systemOrange
++        { CSSValueAppleSystemIndigo, SRGBA<uint8_t> { 97, 85, 245, 255 }, SRGBA<uint8_t> { 109, 124, 255, 255 }, false, 1.0f }, // systemIndigo
++        { CSSValueAppleSystemOrange, SRGBA<uint8_t> { 255, 141, 40, 255 }, SRGBA<uint8_t> { 255, 146, 48, 255 }, false, 1.0f }, // systemOrange
+         { CSSValueAppleSystemPink, SRGBA<uint8_t> { 255, 45, 85, 255 }, SRGBA<uint8_t> { 255, 55, 95, 255 }, false, 1.0f }, // systemPink
+-        { CSSValueAppleSystemPurple, SRGBA<uint8_t> { 175, 82, 222, 255 }, SRGBA<uint8_t> { 191, 90, 242, 255 }, false, 1.0f }, // systemPurple
+-        { CSSValueAppleSystemRed, SRGBA<uint8_t> { 255, 59, 48, 255 }, SRGBA<uint8_t> { 255, 69, 58, 255 }, false, 1.0f }, // systemRed
+-        { CSSValueAppleSystemTeal, SRGBA<uint8_t> { 48, 176, 199, 255 }, SRGBA<uint8_t> { 64, 200, 224, 255 }, false, 1.0f }, // systemTeal
+-        { CSSValueAppleSystemYellow, SRGBA<uint8_t> { 255, 204, 0, 255 }, SRGBA<uint8_t> { 255, 214, 10, 255 }, false, 1.0f }, // systemYellow
++        { CSSValueAppleSystemPurple, SRGBA<uint8_t> { 203, 48, 224, 255 }, SRGBA<uint8_t> { 219, 52, 242, 255 }, false, 1.0f }, // systemPurple
++        { CSSValueAppleSystemRed, SRGBA<uint8_t> { 255, 56, 60, 255 }, SRGBA<uint8_t> { 255, 66, 69, 255 }, false, 1.0f }, // systemRed
++        { CSSValueAppleSystemTeal, SRGBA<uint8_t> { 0, 195, 208, 255 }, SRGBA<uint8_t> { 0, 210, 224, 255 }, false, 1.0f }, // systemTeal
++        { CSSValueAppleSystemYellow, SRGBA<uint8_t> { 255, 204, 0, 255 }, SRGBA<uint8_t> { 255, 214, 0, 255 }, false, 1.0f }, // systemYellow
+         { CSSValueAppleSystemBackground, SRGBA<uint8_t> { 255, 255, 255, 255 }, SRGBA<uint8_t> { 0, 0, 0, 255 }, false, 1.0f }, // systemBackground
+         { CSSValueAppleSystemSecondaryBackground, SRGBA<uint8_t> { 242, 242, 247, 255 }, SRGBA<uint8_t> { 28, 28, 30, 255 }, false, 1.0f }, // secondarySystemBackground
+         { CSSValueAppleSystemTertiaryBackground, SRGBA<uint8_t> { 255, 255, 255, 255 }, SRGBA<uint8_t> { 44, 44, 46, 255 }, false, 1.0f }, // tertiarySystemBackground
+@@ -59,19 +57,21 @@
+         { CSSValueAppleSystemTertiaryGroupedBackground, SRGBA<uint8_t> { 242, 242, 247, 255 }, SRGBA<uint8_t> { 44, 44, 46, 255 }, false, 1.0f }, // tertiarySystemGroupedBackground
+         { CSSValueAppleSystemLabel, SRGBA<uint8_t> { 0, 0, 0, 255 }, SRGBA<uint8_t> { 255, 255, 255, 255 }, false, 1.0f }, // label
+         { CSSValueAppleSystemSecondaryLabel, SRGBA<uint8_t> { 60, 60, 67, 153 }, SRGBA<uint8_t> { 235, 235, 245, 153 }, false, 1.0f }, // secondaryLabel
+-        { CSSValueAppleSystemTertiaryLabel, SRGBA<uint8_t> { 60, 60, 67, 77 }, SRGBA<uint8_t> { 235, 235, 245, 77 }, false, 1.0f }, // tertiaryLabel
+-        { CSSValueAppleSystemQuaternaryLabel, SRGBA<uint8_t> { 60, 60, 67, 46 }, SRGBA<uint8_t> { 235, 235, 245, 41 }, false, 1.0f }, // quaternaryLabel
+-        { CSSValueAppleSystemPlaceholderText, SRGBA<uint8_t> { 60, 60, 67, 77 }, SRGBA<uint8_t> { 235, 235, 245, 77 }, false, 1.0f }, // placeholderText
+-        { CSSValueAppleSystemSeparator, SRGBA<uint8_t> { 60, 60, 67, 74 }, SRGBA<uint8_t> { 84, 84, 88, 153 }, false, 1.0f }, // separator
+-        { CSSValueAppleSystemOpaqueSeparator, SRGBA<uint8_t> { 60, 60, 67, 74 }, SRGBA<uint8_t> { 84, 84, 88, 153 }, true, 1.0f }, // separator
+-        { CSSValueAppleSystemContainerBorder, SRGBA<uint8_t> { 60, 60, 67, 74 }, SRGBA<uint8_t> { 84, 84, 88, 153 }, false, 1.0f }, // separator
++        { CSSValueAppleSystemTertiaryLabel, SRGBA<uint8_t> { 60, 60, 67, 76 }, SRGBA<uint8_t> { 235, 235, 245, 76 }, false, 1.0f }, // tertiaryLabel
++        { CSSValueAppleSystemQuaternaryLabel, SRGBA<uint8_t> { 60, 60, 67, 45 }, SRGBA<uint8_t> { 235, 235, 245, 40 }, false, 1.0f }, // quaternaryLabel
++        { CSSValueAppleSystemPlaceholderText, SRGBA<uint8_t> { 60, 60, 67, 76 }, SRGBA<uint8_t> { 235, 235, 245, 76 }, false, 1.0f }, // placeholderText
++        { CSSValueAppleSystemSeparator, SRGBA<uint8_t> { 60, 60, 67, 31 }, SRGBA<uint8_t> { 84, 84, 88, 128 }, false, 1.0f }, // separator
++        { CSSValueAppleSystemOpaqueSeparator, SRGBA<uint8_t> { 60, 60, 67, 31 }, SRGBA<uint8_t> { 84, 84, 88, 128 }, true, 1.0f }, // separator
++        { CSSValueAppleSystemContainerBorder, SRGBA<uint8_t> { 60, 60, 67, 31 }, SRGBA<uint8_t> { 84, 84, 88, 128 }, false, 1.0f }, // separator
+         { CSSValueAppleSystemControlBackground, SRGBA<uint8_t> { 255, 255, 255, 255 }, SRGBA<uint8_t> { 0, 0, 0, 255 }, false, 1.0f }, // systemBackground
+-        { CSSValueAppleSystemGrid, SRGBA<uint8_t> { 60, 60, 67, 74 }, SRGBA<uint8_t> { 84, 84, 88, 153 }, false, 1.0f }, // separator
++        { CSSValueAppleSystemGrid, SRGBA<uint8_t> { 60, 60, 67, 31 }, SRGBA<uint8_t> { 84, 84, 88, 128 }, false, 1.0f }, // separator
+         { CSSValueAppleSystemHeaderText, SRGBA<uint8_t> { 0, 0, 0, 255 }, SRGBA<uint8_t> { 255, 255, 255, 255 }, false, 1.0f }, // label
+         { CSSValueAppleSystemTextBackground, SRGBA<uint8_t> { 255, 255, 255, 255 }, SRGBA<uint8_t> { 0, 0, 0, 255 }, false, 1.0f }, // systemBackground
+-        { CSSValueAppleWirelessPlaybackTargetActive, SRGBA<uint8_t> { 0, 122, 255, 255 }, SRGBA<uint8_t> { 10, 132, 255, 255 }, false, 1.0f }, // systemBlue
++        { CSSValueAppleSystemSelectedContentBackground, SRGBA<uint8_t> { 209, 209, 214, 255 }, SRGBA<uint8_t> { 58, 58, 60, 255 }, false, 1.0f }, // systemGray4
++        { CSSValueAppleSystemUnemphasizedSelectedContentBackground, SRGBA<uint8_t> { 209, 209, 214, 255 }, SRGBA<uint8_t> { 58, 58, 60, 255 }, false, 1.0f }, // systemGray4
++        { CSSValueAppleWirelessPlaybackTargetActive, SRGBA<uint8_t> { 0, 136, 255, 255 }, SRGBA<uint8_t> { 0, 145, 255, 255 }, false, 1.0f }, // systemBlue
+     };
+-    // the CSS system colors: Safari 26.7 on macOS 26.7.3 as a MacBook Air shows them (capabilities.system_colors)
++    // the CSS system colors
+     static constexpr LDSAppleSystemColor macColors[] = {
+         { CSSValueCanvas, SRGBA<uint8_t> { 255, 255, 255, 255 }, SRGBA<uint8_t> { 30, 30, 30, 255 }, false, 1.0f },
+         { CSSValueCanvastext, SRGBA<uint8_t> { 0, 0, 0, 255 }, SRGBA<uint8_t> { 255, 255, 255, 255 }, false, 1.0f },
+@@ -115,11 +115,11 @@
+         { CSSValueWindow, SRGBA<uint8_t> { 255, 255, 255, 255 }, SRGBA<uint8_t> { 30, 30, 30, 255 }, false, 1.0f },
+         { CSSValueWindowframe, SRGBA<uint8_t> { 170, 170, 170, 255 }, SRGBA<uint8_t> { 170, 170, 170, 255 }, false, 1.0f },
+         { CSSValueWindowtext, SRGBA<uint8_t> { 0, 0, 0, 216 }, SRGBA<uint8_t> { 255, 255, 255, 216 }, false, 1.0f },
+-        // AppKit's as RenderThemeMac maps them, Apple's published defaults (before macOS 26's palette)
++        // AppKit's as RenderThemeMac maps them
+         { CSSValueText, SRGBA<uint8_t> { 0, 0, 0, 255 }, SRGBA<uint8_t> { 255, 255, 255, 255 }, false, 1.0f }, // textColor
+-        { CSSValueAppleSystemSelectedTextBackground, SRGBA<uint8_t> { 179, 215, 255, 255 }, SRGBA<uint8_t> { 63, 99, 139, 255 }, false, 1.0f }, // selectedTextBackgroundColor
+-        { CSSValueAppleSystemControlAccent, SRGBA<uint8_t> { 0, 122, 255, 255 }, SRGBA<uint8_t> { 10, 132, 255, 255 }, false, 1.0f }, // controlAccentColor
+-        { CSSValueAppleSystemHeaderText, SRGBA<uint8_t> { 0, 0, 0, 217 }, SRGBA<uint8_t> { 255, 255, 255, 255 }, false, 1.0f }, // headerTextColor
++        { CSSValueAppleSystemSelectedTextBackground, SRGBA<uint8_t> { 128, 188, 254, 153 }, SRGBA<uint8_t> { 63, 99, 139, 204 }, false, 1.0f }, // selectedTextBackgroundColor
++        { CSSValueAppleSystemControlAccent, SRGBA<uint8_t> { 0, 122, 255, 255 }, SRGBA<uint8_t> { 0, 122, 255, 255 }, false, 1.0f }, // controlAccentColor
++        { CSSValueAppleSystemHeaderText, SRGBA<uint8_t> { 0, 0, 0, 216 }, SRGBA<uint8_t> { 255, 255, 255, 255 }, false, 1.0f }, // headerTextColor
+         { CSSValueAppleSystemBackground, SRGBA<uint8_t> { 255, 255, 255, 255 }, SRGBA<uint8_t> { 30, 30, 30, 255 }, false, 1.0f }, // textBackgroundColor
+         { CSSValueAppleSystemSecondaryBackground, SRGBA<uint8_t> { 255, 255, 255, 255 }, SRGBA<uint8_t> { 30, 30, 30, 255 }, false, 1.0f }, // textBackgroundColor
+         { CSSValueAppleSystemTertiaryBackground, SRGBA<uint8_t> { 255, 255, 255, 255 }, SRGBA<uint8_t> { 30, 30, 30, 255 }, false, 1.0f }, // textBackgroundColor
+@@ -130,32 +130,33 @@
+         { CSSValueAppleSystemControlBackground, SRGBA<uint8_t> { 255, 255, 255, 255 }, SRGBA<uint8_t> { 30, 30, 30, 255 }, false, 1.0f }, // controlBackgroundColor
+         { CSSValueWebkitControlBackground, SRGBA<uint8_t> { 255, 255, 255, 255 }, SRGBA<uint8_t> { 30, 30, 30, 255 }, false, 1.0f }, // controlBackgroundColor
+         { CSSValueAppleSystemAlternateSelectedText, SRGBA<uint8_t> { 255, 255, 255, 255 }, SRGBA<uint8_t> { 255, 255, 255, 255 }, false, 1.0f }, // alternateSelectedControlTextColor
++        { CSSValueAppleSystemSelectedContentBackground, SRGBA<uint8_t> { 0, 99, 225, 255 }, SRGBA<uint8_t> { 0, 88, 208, 255 }, false, 1.0f }, // selectedContentBackgroundColor
+         { CSSValueAppleSystemUnemphasizedSelectedContentBackground, SRGBA<uint8_t> { 220, 220, 220, 255 }, SRGBA<uint8_t> { 70, 70, 70, 255 }, false, 1.0f }, // unemphasizedSelectedContentBackgroundColor
+         { CSSValueAppleSystemSelectedText, SRGBA<uint8_t> { 0, 0, 0, 255 }, SRGBA<uint8_t> { 255, 255, 255, 255 }, false, 1.0f }, // selectedTextColor
+         { CSSValueAppleSystemUnemphasizedSelectedText, SRGBA<uint8_t> { 0, 0, 0, 255 }, SRGBA<uint8_t> { 255, 255, 255, 255 }, false, 1.0f }, // unemphasizedSelectedTextColor
+         { CSSValueAppleSystemUnemphasizedSelectedTextBackground, SRGBA<uint8_t> { 220, 220, 220, 255 }, SRGBA<uint8_t> { 70, 70, 70, 255 }, false, 1.0f }, // unemphasizedSelectedTextBackgroundColor
+-        { CSSValueAppleSystemPlaceholderText, SRGBA<uint8_t> { 0, 0, 0, 64 }, SRGBA<uint8_t> { 255, 255, 255, 64 }, false, 1.0f }, // placeholderTextColor
++        { CSSValueAppleSystemPlaceholderText, SRGBA<uint8_t> { 0, 0, 0, 127 }, SRGBA<uint8_t> { 255, 255, 255, 140 }, false, 1.0f }, // placeholderTextColor
+         { CSSValueAppleSystemFindHighlightBackground, SRGBA<uint8_t> { 255, 255, 0, 255 }, SRGBA<uint8_t> { 255, 255, 0, 255 }, false, 1.0f }, // findHighlightColor
+-        { CSSValueAppleSystemContainerBorder, SRGBA<uint8_t> { 0, 0, 0, 26 }, SRGBA<uint8_t> { 255, 255, 255, 26 }, false, 1.0f }, // containerBorderColor
+-        { CSSValueAppleSystemLabel, SRGBA<uint8_t> { 0, 0, 0, 217 }, SRGBA<uint8_t> { 255, 255, 255, 217 }, false, 1.0f }, // labelColor
+-        { CSSValueAppleSystemSecondaryLabel, SRGBA<uint8_t> { 0, 0, 0, 128 }, SRGBA<uint8_t> { 255, 255, 255, 140 }, false, 1.0f }, // secondaryLabelColor
+-        { CSSValueAppleSystemTertiaryLabel, SRGBA<uint8_t> { 0, 0, 0, 66 }, SRGBA<uint8_t> { 255, 255, 255, 64 }, false, 1.0f }, // tertiaryLabelColor
+-        { CSSValueAppleSystemQuaternaryLabel, SRGBA<uint8_t> { 0, 0, 0, 26 }, SRGBA<uint8_t> { 255, 255, 255, 26 }, false, 1.0f }, // quaternaryLabelColor
+-        { CSSValueAppleSystemQuinaryLabel, SRGBA<uint8_t> { 0, 0, 0, 13 }, SRGBA<uint8_t> { 255, 255, 255, 13 }, false, 1.0f }, // quinaryLabelColor
++        { CSSValueAppleSystemContainerBorder, SRGBA<uint8_t> { 0, 0, 0, 63 }, SRGBA<uint8_t> { 255, 255, 255, 63 }, false, 1.0f }, // containerBorderColor
++        { CSSValueAppleSystemLabel, SRGBA<uint8_t> { 0, 0, 0, 216 }, SRGBA<uint8_t> { 255, 255, 255, 216 }, false, 1.0f }, // labelColor
++        { CSSValueAppleSystemSecondaryLabel, SRGBA<uint8_t> { 0, 0, 0, 127 }, SRGBA<uint8_t> { 255, 255, 255, 140 }, false, 1.0f }, // secondaryLabelColor
++        { CSSValueAppleSystemTertiaryLabel, SRGBA<uint8_t> { 0, 0, 0, 66 }, SRGBA<uint8_t> { 255, 255, 255, 63 }, false, 1.0f }, // tertiaryLabelColor
++        { CSSValueAppleSystemQuaternaryLabel, SRGBA<uint8_t> { 0, 0, 0, 25 }, SRGBA<uint8_t> { 255, 255, 255, 25 }, false, 1.0f }, // quaternaryLabelColor
++        { CSSValueAppleSystemQuinaryLabel, SRGBA<uint8_t> { 0, 0, 0, 12 }, SRGBA<uint8_t> { 255, 255, 255, 12 }, false, 1.0f }, // quinaryLabelColor
+         { CSSValueAppleSystemGrid, SRGBA<uint8_t> { 230, 230, 230, 255 }, SRGBA<uint8_t> { 26, 26, 26, 255 }, false, 1.0f }, // gridColor
+-        { CSSValueAppleSystemSeparator, SRGBA<uint8_t> { 0, 0, 0, 26 }, SRGBA<uint8_t> { 255, 255, 255, 26 }, false, 1.0f }, // separatorColor
+-        { CSSValueAppleWirelessPlaybackTargetActive, SRGBA<uint8_t> { 0, 122, 255, 255 }, SRGBA<uint8_t> { 10, 132, 255, 255 }, false, 1.0f }, // systemBlueColor
+-        { CSSValueAppleSystemBlue, SRGBA<uint8_t> { 0, 122, 255, 255 }, SRGBA<uint8_t> { 10, 132, 255, 255 }, false, 1.0f }, // systemBlueColor
+-        { CSSValueAppleSystemBrown, SRGBA<uint8_t> { 162, 132, 94, 255 }, SRGBA<uint8_t> { 172, 142, 104, 255 }, false, 1.0f }, // systemBrownColor
++        { CSSValueAppleSystemSeparator, SRGBA<uint8_t> { 0, 0, 0, 26 }, SRGBA<uint8_t> { 255, 255, 255, 31 }, false, 1.0f }, // separatorColor
++        { CSSValueAppleWirelessPlaybackTargetActive, SRGBA<uint8_t> { 0, 136, 255, 255 }, SRGBA<uint8_t> { 0, 145, 255, 255 }, false, 1.0f }, // systemBlueColor
++        { CSSValueAppleSystemBlue, SRGBA<uint8_t> { 0, 136, 255, 255 }, SRGBA<uint8_t> { 0, 145, 255, 255 }, false, 1.0f }, // systemBlueColor
++        { CSSValueAppleSystemBrown, SRGBA<uint8_t> { 172, 127, 94, 255 }, SRGBA<uint8_t> { 183, 138, 102, 255 }, false, 1.0f }, // systemBrownColor
+         { CSSValueAppleSystemGray, SRGBA<uint8_t> { 142, 142, 147, 255 }, SRGBA<uint8_t> { 152, 152, 157, 255 }, false, 1.0f }, // systemGrayColor
+-        { CSSValueAppleSystemGreen, SRGBA<uint8_t> { 40, 205, 65, 255 }, SRGBA<uint8_t> { 50, 215, 75, 255 }, false, 1.0f }, // systemGreenColor
+-        { CSSValueAppleSystemOrange, SRGBA<uint8_t> { 255, 149, 0, 255 }, SRGBA<uint8_t> { 255, 159, 10, 255 }, false, 1.0f }, // systemOrangeColor
++        { CSSValueAppleSystemGreen, SRGBA<uint8_t> { 52, 199, 89, 255 }, SRGBA<uint8_t> { 48, 209, 88, 255 }, false, 1.0f }, // systemGreenColor
++        { CSSValueAppleSystemOrange, SRGBA<uint8_t> { 255, 141, 40, 255 }, SRGBA<uint8_t> { 255, 146, 48, 255 }, false, 1.0f }, // systemOrangeColor
+         { CSSValueAppleSystemPink, SRGBA<uint8_t> { 255, 45, 85, 255 }, SRGBA<uint8_t> { 255, 55, 95, 255 }, false, 1.0f }, // systemPinkColor
+-        { CSSValueAppleSystemPurple, SRGBA<uint8_t> { 175, 82, 222, 255 }, SRGBA<uint8_t> { 191, 90, 242, 255 }, false, 1.0f }, // systemPurpleColor
+-        { CSSValueAppleSystemRed, SRGBA<uint8_t> { 255, 59, 48, 255 }, SRGBA<uint8_t> { 255, 69, 58, 255 }, false, 1.0f }, // systemRedColor
+-        { CSSValueAppleSystemYellow, SRGBA<uint8_t> { 255, 204, 0, 255 }, SRGBA<uint8_t> { 255, 214, 10, 255 }, false, 1.0f }, // systemYellowColor
++        { CSSValueAppleSystemPurple, SRGBA<uint8_t> { 203, 48, 224, 255 }, SRGBA<uint8_t> { 219, 52, 242, 255 }, false, 1.0f }, // systemPurpleColor
++        { CSSValueAppleSystemRed, SRGBA<uint8_t> { 255, 56, 60, 255 }, SRGBA<uint8_t> { 255, 66, 69, 255 }, false, 1.0f }, // systemRedColor
++        { CSSValueAppleSystemYellow, SRGBA<uint8_t> { 255, 204, 0, 255 }, SRGBA<uint8_t> { 255, 214, 0, 255 }, false, 1.0f }, // systemYellowColor
+         { CSSValueAppleSystemEvenAlternatingContentBackground, SRGBA<uint8_t> { 255, 255, 255, 255 }, SRGBA<uint8_t> { 30, 30, 30, 255 }, false, 1.0f }, // textBackgroundColor
+-        { CSSValueAppleSystemOddAlternatingContentBackground, SRGBA<uint8_t> { 244, 245, 245, 255 }, SRGBA<uint8_t> { 255, 255, 255, 13 }, false, 1.0f }, // oddAlternatingContentBackgroundColor
++        { CSSValueAppleSystemOddAlternatingContentBackground, SRGBA<uint8_t> { 244, 245, 245, 255 }, SRGBA<uint8_t> { 255, 255, 255, 12 }, false, 1.0f }, // oddAlternatingContentBackgroundColor
+     };
+     const bool useDarkAppearance = options.contains(StyleColorOptions::UseDarkAppearance);
+     auto colors = ios ? std::span<const LDSAppleSystemColor>(iosColors) : std::span<const LDSAppleSystemColor>(macColors);
+--- a/Source/WebCore/platform/LDSLocalizedStrings.h
++++ b/Source/WebCore/platform/LDSLocalizedStrings.h
+@@ -42,6 +42,7 @@
+     RangeOverflow,
+     StepMismatch,
+     BadInputNumber,
++    PDFType, // navigator.mimeTypes' description; only the languages whose word is known, else WebKit's own
+     Count,
+ };
+ 
+@@ -99,6 +100,7 @@
+         "Значение должно быть меньше или равно %s",
+         "Введите допустимое значение",
+         "Введите число",
++        "Формат PDF",
+     } },
+     { "de", {
+         "Senden",
+@@ -517,20 +519,21 @@
+         "nevybrány žádné soubory",
+         "Podrobnosti",
+         "Vyplňte toto pole",
+-        "Zaškrtněte toto políčko",
++        "Toto políčko zaškrtněte",
+         "Vyberte soubor",
+-        "Vyberte jednu z těchto možností",
++        "Vyberte jednu z voleb",
+         "Vyberte položku ze seznamu",
+         "Klepněte na tento přepínač",
+         "Neplatná hodnota",
+-        "Zadejte e-mailovou adresu",
++        "Zadejte e‑mailovou adresu",
+         "Zadejte URL",
+-        "Dodržte požadovaný formát",
+-        "Dodržte požadovaný formát: %s",
+-        "Hodnota musí být větší nebo rovna %s",
+-        "Hodnota musí být menší nebo rovna %s",
++        "Použijte požadovaný formát",
++        "Použijte požadovaný formát: %s",
++        "Hodnota musí být minimálně %s",
++        "Hodnota musí být maximálně %s",
+         "Zadejte platnou hodnotu",
+         "Zadejte číslo",
++        "PDF dokument",
+     } },
+     { "ar", {
+         "إرسال",
+@@ -615,6 +618,8 @@
+     if (!table)
+         return std::nullopt;
+     auto sv = table->strings[static_cast<size_t>(key)];
++    if (sv.empty())
++        return std::nullopt;
+     return String::fromUTF8(std::span<const char8_t>(reinterpret_cast<const char8_t*>(sv.data()), sv.size()));
+ }
+ 
+--- a/Source/WebCore/platform/LocalizedStrings.cpp
++++ b/Source/WebCore/platform/LocalizedStrings.cpp
+@@ -609,6 +609,8 @@
+ String pdfDocumentTypeDescription()
+ {
+     // Also exposed to DOM.
++    if (auto s = LDSLocalizedStrings::lookup(LDSLocalizedStrings::Key::PDFType))
++        return *s;
+     return WEB_UI_STRING("Portable Document Format", "Description of the primary type supported by the PDF pseudo plug-in.");
+ }
+ #endif // !PLATFORM(COCOA)
+--- a/Source/WebCore/platform/graphics/gstreamer/MediaPlayerPrivateGStreamer.cpp
++++ b/Source/WebCore/platform/graphics/gstreamer/MediaPlayerPrivateGStreamer.cpp
+@@ -874,6 +874,10 @@
+         return MediaTime::createWithDouble(MonotonicTime::now().secondsSinceEpoch().value()) - m_startTime;
+     }
+ 
++    // LDS: a media source's player lets go of its pipeline at the end, and stays there.
++    if (!m_pipeline && m_isEndReached && !m_didErrorOccur)
++        return m_playbackRate > 0 ? duration() : MediaTime::zeroTime();
++
+     if (!m_pipeline || m_didErrorOccur)
+         return MediaTime::zeroTime();
+ 
+--- a/Source/WebCore/platform/graphics/gstreamer/mse/MediaPlayerPrivateGStreamerMSE.cpp
++++ b/Source/WebCore/platform/graphics/gstreamer/mse/MediaPlayerPrivateGStreamerMSE.cpp
+@@ -227,7 +227,8 @@
+ 
+ MediaTime MediaPlayerPrivateGStreamerMSE::duration() const
+ {
+-    if (!m_pipeline || m_didErrorOccur) [[unlikely]]
++    // LDS: at the end the pipeline is gone and the duration is still the source's.
++    if ((!m_pipeline && !m_isEndReached) || m_didErrorOccur) [[unlikely]]
+         return MediaTime();
+ 
+     return m_mediaTimeDuration.isValid() ? m_mediaTimeDuration : MediaTime::zeroTime();
+--- a/Source/WebCore/platform/text/hyphen/HyphenationLibHyphen.cpp
++++ b/Source/WebCore/platform/text/hyphen/HyphenationLibHyphen.cpp
+@@ -323,6 +323,10 @@
+             if (hyphenArrayData[i] & 1)
+                 return i + 1 + leadingSpaceCharacters;
+         }
++        // Safari has one dictionary for a language: "en" is en-US alone, not en-GB where en-US finds nothing.
++        static const bool oneDictionary = getenv("LDS_HYPHENATION_DIR");
++        if (oneDictionary)
++            break;
+     }
+ 
+     return 0;
+--- a/Source/WebCore/rendering/RenderMenuList.cpp
++++ b/Source/WebCore/rendering/RenderMenuList.cpp
+@@ -275,7 +275,9 @@
+ #if PLATFORM(IOS_FAMILY)
+     RenderThemeIOS::adjustRoundBorderRadius(mutableStyle(), *this);
+ #else
+-    if (!ldsIOS() || style().usedAppearance() != StyleAppearance::MenulistButton || style().hasExplicitlySetBorderRadius() || Style::hasImageInAnyLayer(style().backgroundLayers()))
++    auto appearance = style().usedAppearance();
++    if (!ldsIOS() || Style::hasImageInAnyLayer(style().backgroundLayers())
++        || (appearance != StyleAppearance::Menulist && (appearance != StyleAppearance::MenulistButton || style().hasExplicitlySetBorderRadius())))
+         return;
+     auto zoom = style().usedZoomForLength().value;
+     auto smaller = std::min(borderBoxWidth(), borderBoxHeight()) / zoom;
+--- a/Source/WebCore/rendering/adwaita/RenderThemeAdwaita.cpp
++++ b/Source/WebCore/rendering/adwaita/RenderThemeAdwaita.cpp
+@@ -209,7 +209,7 @@
+             return { SRGBA<uint8_t> { static_cast<uint8_t>(rgba >> 24), static_cast<uint8_t>(rgba >> 16), static_cast<uint8_t>(rgba >> 8), static_cast<uint8_t>(rgba) }, Color::Flags::Semantic };
+         }
+         if (ldsIOS())
+-            return *ldsAppleSystemColor(true, CSSValueAppleSystemBlue, options);
++            return *ldsAppleSystemColor(true, CSSValueAppleSystemBlue, { }); // RenderThemeIOS keeps the first one it made, the light one, for both
+         return { dark ? SRGBA<uint8_t> { 26, 169, 255 } : SRGBA<uint8_t> { 0, 103, 244 }, Color::Flags::Semantic };
+     }
+     return systemFocusRingColor();

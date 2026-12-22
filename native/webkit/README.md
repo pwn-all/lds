@@ -116,7 +116,10 @@ Patch 0238 makes a call what libwebrtc, Safari's engine, makes of it. A descript
 came. The side of the first offer controls ICE. Each connection has an ECDSA certificate of its own or the
 page's. VP8, VP9 and AV1 go out in RED, H.264 and H.265 without it. `getStats()` counts the connection's own
 packets, frames, samples and ICE checks and reports them under libwebrtc's names. Media sections get libwebrtc's
-names and places, header extensions its numbers, and `negotiationneeded` fires when its check says so.
+names and places, header extensions its numbers, and `negotiationneeded` fires when its check says so. A section
+that one side refuses keeps its place for a later track, sections of an answer without a group have transports of
+their own, and offers to receive video name `flexfec-03`. When a later description prefers another codec, the sender
+changes its encoder and keeps the `ssrc`, the sequence numbers and the clock.
 
 The build changes three libraries for this. `rice/` lets WebKit set the ICE role. `gstreamer/` delivers data
 messages up to 256 KiB whole, gives the DTLS handshake libwebrtc's cipher suites, groups and signature algorithms,
@@ -127,7 +130,10 @@ What still differs from Safari:
 - The handshake is DTLS 1.2.
 - The retransmission `ssrc` changes with each further offer.
 - `restartIce()` asks for a negotiation, and the ICE credentials stay the same.
-- The section of a stopped transceiver goes on as `inactive`, where Safari refuses it with port 0 and uses it again.
+- Media sections share one socket and one set of ICE credentials before the answer comes too.
+
+Three corrections of Patch 0238 hold for every session, with a Safari identity or without: the ICE user name
+fragment keeps its case, a packet finds its section by `mid`, and a buffer list goes out one datagram per buffer.
 
 ## Safari platform defaults
 
@@ -149,6 +155,27 @@ Patch 0145 converts the required Apple Pay request fields and reports the error 
 Patch 0146 links the GTK build to libbrotlienc and libbrotlidec for Safari 27 compression streams.
 Run `tests/integration/test_webkit_safari_platform.py` against the new installation.
 
+## Behavior per Safari release
+
+`LDS_SAFARI_PLATFORM` and the captured version decide between Safari 27.2 and 27.3 where the two differ.
+
+| Patch | What follows Safari |
+|---|---|
+| 0239 | `decodeAudioData()`: the converter to the context's rate, and which encoder padding is left out. |
+| 0240 | The options of public key credentials, read in Safari's order and with its errors. |
+| 0241 | Frames of a WebGL canvas and of a video keep their format and the canvas its context. |
+| 0242 | `large_viewport`: `100lvh` is `100svh` and the bars of a phone's browser. |
+| 0243 | Recorder containers and boxes, Clear Key and xHE-AAC answers, decoding answers per codec string. |
+| 0244 | Mathematical functions, system colors, control texts, touch events, image decoder, gzip header. |
+| 0245 | Interfaces, their members and errors, JavaScript built-ins and WebGPU messages. |
+| 0246 | CSS properties, functions, selectors, media and container queries, form control sheets. |
+| 0247 | `MediaSource` and `ManagedMediaSource` in dedicated workers, with handles for media elements. |
+| 0248 | Layout: tables, columns, rounded clips, lists, form controls and scrolling. |
+| 0249 | Pages: navigation, history, frames, storage, workers, fetch and media elements. |
+
+Run `tests/integration/test_webkit_safari_releases.py`, `test_webkit_apple_values.py`, `test_webkit_recorder.py`,
+`test_webkit_encoders.py` and `test_webkit_worker_media.py` against the installed build.
+
 ## Safari GPU profiles
 
 On Linux, patches 0190–0194 configure the prefix's software GPU for Safari 27.2 and later with
@@ -166,9 +193,12 @@ ANGLE decodes PVRTC1 on upload, includes the provoking vertex in Vulkan pipeline
 uses the Metal translator for debug shader source. Run `tests/integration/test_webkit_safari_gpu.py`
 on the installed prefix to check worker and page rendering, limits, compute and translation.
 
-Patches 0200–0208 use the same platform switch for WebCodecs audio packets, AVC and HEVC access
-units, color conversion, VP9 frame flags and decoded NV12 frames. The encoder settings apply only
-to WebCodecs. Run `tests/integration/test_webkit_codecs.py` with the `safari_webcodecs` build feature.
+Patches 0200–0208 use the same platform switch for WebCodecs audio packets, AVC and HEVC access units, color
+conversion, VP9 frame flags and decoded NV12 frames. H.264 has the parameter sets and slice headers of
+VideoToolbox in WebCodecs, in recordings (Patch 0243) and, in the constrained High profile, in calls (Patch
+0238). AV1 comes from libaom with the settings of libwebrtc, which Safari uses. The build script takes libaom
+from Debian; without it AV1 comes from GStreamer's `av1enc`. Run `tests/integration/test_webkit_codecs.py` with
+the `safari_webcodecs` build feature.
 
 ## Safari error messages
 

@@ -207,11 +207,11 @@ def test_apple_css_keywords_colors_and_system_fonts(url):
     needs("apple_css")
     out = page(url, CSS, device={"apple_css": "ios"})
     assert out["supports"] == [True, False, False, True], out
-    assert out["colors"] == ["rgb(0, 122, 255)", "rgba(60, 60, 67, 0.6)", "rgb(255, 255, 255)"], out
+    assert out["colors"] == ["rgb(0, 136, 255)", "rgba(60, 60, 67, 0.6)", "rgb(255, 255, 255)"], out
     assert out["fonts"] == ["17px", "28px", "13px"], out
     mac = page(url, CSS, device={"apple_css": "mac"})
     assert mac["supports"] == [True, False, True, True] and mac["fonts"] == ["13px", "22px", "13px"], mac
-    assert mac["colors"] == ["rgb(0, 122, 255)", "rgba(0, 0, 0, 0.5)", "rgb(255, 255, 255)"], mac  # 0036's macOS table
+    assert mac["colors"] == ["rgb(0, 136, 255)", "rgba(0, 0, 0, 0.498)", "rgb(255, 255, 255)"], mac  # 0036's macOS table
     stock = page(url, CSS)
     if webkit.MAC:  # Cocoa: without the parameter Safari on macOS's own keywords and fonts, this Mac's AppKit colors
         assert (stock["supports"], stock["fonts"]) == (mac["supports"], mac["fonts"]), (stock, mac)

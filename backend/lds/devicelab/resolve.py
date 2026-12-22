@@ -5614,7 +5614,13 @@ class _Builder:
             and source
         ):
             known = android_fonts.PROBED_NOTO | android_fonts.PROBED_WEIGHTS
-            probe = sorted({n for n in source if isinstance(n, str) and n in known})
+            found = {n for n in source if isinstance(n, str) and n in known}
+            # families lists what local() finds too: only the text's metrics tell that CSS knows the name
+            metrics = self.val("fonts", "metrics")
+            by_css = metrics.get("families") if isinstance(metrics, dict) else None
+            if isinstance(by_css, dict) and by_css.get("Arial"):  # Arial is sans-serif in every fonts.xml
+                found |= {n for n in android_fonts.VENDOR_ALIASES if by_css.get(n) == by_css["Arial"]}
+            probe = sorted(found)
             af = android_fonts.for_probe(af, probe)
         emoji_3d = self._android_emoji_3d()
         self.missing_emoji_3d = emoji_3d and self.host.font_hashes.get(open_fonts.emoji_3d_sha256()) != ANDROID_EMOJI_3D

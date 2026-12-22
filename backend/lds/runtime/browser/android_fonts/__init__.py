@@ -4,7 +4,8 @@ Android 17 ships Android 16's file unchanged), as Chrome on Android reads it thr
 
 Pages see the families by the names fonts.xml gives them ("sans-serif", "serif", "monospace", ...) and its aliases
 ("arial", "times new roman", "sans-serif-light" with its weight, ...), never by a font's own family name ("Roboto"
-does not match in CSS on Android either: Skia's SkFontMgr_Android knows only fonts.xml's names). local() finds a face
+does not match in CSS on Android either: Skia's SkFontMgr_Android knows only fonts.xml's names, and those a vendor
+adds: VENDOR_ALIASES). local() finds a face
 by the English full or PostScript name of the device's own file (Chrome's FontUniqueNameLookup indexes every face of
 /system/fonts that way), so each face here carries the names of the file that release installs (names.json, from
 AOSP: Android 17's Noto Sans Hebrew is "Noto Sans Hebrew Regular", not the older file's "Noto Sans Hebrew"), not
@@ -363,6 +364,10 @@ PROBED_NOTO = {
 }  # fmt: skip
 
 
+# Family names a vendor's own font configuration adds to fonts.xml's, and what they draw (a Pixel's "Roboto")
+VENDOR_ALIASES = {"Roboto": "sans-serif"}
+
+
 def for_probe(fonts: AndroidFonts, probe: list[str] | None) -> AndroidFonts:
     """Refine AOSP's defaults with the device's measured names. Vendors ship different Noto versions even on
     the same Android release. Only change the regular face's full name between the two spellings local() can
@@ -379,7 +384,8 @@ def for_probe(fonts: AndroidFonts, probe: list[str] | None) -> AndroidFonts:
 
     return replace(
         fonts,
-        aliases={k: v for k, v in fonts.aliases.items() if k not in absent},
+        aliases={k: v for k, v in fonts.aliases.items() if k not in absent}
+        | {k: to for k, to in VENDOR_ALIASES.items() if k in probe and to in fonts.names},
         alias_weights={k: w for k, w in fonts.alias_weights.items() if k not in absent},
         local={face: [[name(full), ps] for full, ps in pairs] for face, pairs in fonts.local.items()},
     )

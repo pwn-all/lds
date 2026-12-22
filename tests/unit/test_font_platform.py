@@ -367,6 +367,28 @@ def test_android_device_names_refine_the_release_without_changing_its_fallback()
     assert af.local[("/lib/NotoSansGujarati-Regular.ttf", 0)] == [["Noto Sans Gujarati Regular", "NotoSansGujarati"]]
     assert af.chain == stock.chain and af.faces == stock.faces
     assert "sans-serif-medium" in stock.aliases and stock == android_fonts.resolve(16, cat)
+    assert "Roboto" not in af.aliases  # local() alone finds it: fonts.xml has no such family
+
+
+def test_a_vendors_own_family_name_comes_from_the_captured_text_metrics():
+    """A Pixel's CSS knows "Roboto" by name; a phone with fonts.xml's names alone does not."""
+    stock = android_fonts.resolve(16, CATALOG)
+    sans, mono = [569.36, 31, 8], [648.11, 31, 10]
+
+    def aliases(**families):
+        doc = snap("android_chrome", platform__os_version="16.0.0", fonts__candidates=595,
+                   fonts__families=["Arial", "Roboto"])  # fmt: skip
+        own = doc.obs("fonts", "families").model_copy(update={"name": "metrics", "value": {"families": families}})
+        doc.observations.append(own)
+        r = resolve(LabProfileCreate(name="p", source_snapshot_id="s1"), {"s1": doc},
+                    host(("font_platform",), android_fonts={16: stock}))  # fmt: skip
+        fs = r.env.fonts
+        assert fs.aliases == android_fonts.for_probe(stock, fs.android_probe).aliases
+        return fs.aliases
+
+    assert aliases(Arial=sans, Monaco=mono, Roboto=sans)["Roboto"] == "sans-serif"
+    assert "Roboto" not in aliases(Arial=sans, Monaco=mono)
+    assert "Roboto" not in aliases(Arial=sans, Roboto=mono)  # another font: not one LDS can name
 
 
 def test_device_lab_checks_desktop_font_files_against_the_library():

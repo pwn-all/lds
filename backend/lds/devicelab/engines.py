@@ -202,6 +202,16 @@ PROBE = (
       + ".getContext('webgl'); } catch (e) {} postMessage(ok);"], {type: 'text/javascript'})));
     wk.onmessage = (e) => { done(e.data === true); wk.terminate(); }; setTimeout(() => done(null), 3000);
   } catch (e) { done(null); } });
+  const rtc = {};
+  for (const [side, api] of [['sender', window.RTCRtpSender], ['receiver', window.RTCRtpReceiver]]) {
+    for (const kind of ['audio', 'video']) {
+      const caps = api?.getCapabilities?.(kind);
+      if (caps) rtc[side + '.' + kind] = {
+        codecs: caps.codecs.map(c => ({mime_type:c.mimeType, clock_rate:c.clockRate, sdp_fmtp_line:c.sdpFmtpLine})),
+        header_extensions: (caps.headerExtensions || []).map(e => e.uri)
+      };
+    }
+  }
   const MS = window.ManagedMediaSource || window.MediaSource;
   const types = (list) => MS ? Object.fromEntries(list.map((t) => [t, MS.isTypeSupported(t)])) : null;
   const eme = {};
@@ -344,6 +354,7 @@ PROBE = (
     ...Object.fromEntries(Object.entries(limits).map(([k, v]) => ['gpu.webgl.limits.' + k, v])),
     'gpu.webgl.precision': gl1 ? precision : null, 'gpu.webgl.translated_source': translated,
     'gpu.webgl.workers': workerGL,
+    'capabilities.webrtc_codecs': rtc,
     'browser.languages': [...n.languages], 'capabilities.video_codecs': types(__VIDEO_TYPES__),
     'capabilities.audio_codecs': types(__AUDIO_TYPES__), 'capabilities.eme': eme, 'browser.storage_quota_mb': quota,
     'browser.accept_language': acceptLanguage, 'capabilities.permission_states': permissions,
@@ -382,6 +393,7 @@ if sys.platform == "darwin":  # Cocoa: the stock override languages, kept as the
 PERMISSIONS = "NATIVE (stock WebKitGTK permission answers)"
 OPTIONAL_KEYS = (
     "media_types",
+    "webrtc_codecs",
     "eme",
     "storage_quota",
     "accept_language",
@@ -504,6 +516,7 @@ SAFARI_APIS: dict[str, tuple[tuple[str, ...], bool]] = {
 SAFARI_API_SINCE = {"apple_pay": "1.10.0", "picture_in_picture": "1.10.0", "payment_request": "1.0.0"}
 DEVICE_ROWS: dict[str, tuple[Adapter, str]] = {
     # Safari's platform surfaces (patches 0033-0039, stock WebKitGTK answers; lds.runtime.webkit.device_env)
+    "capabilities.webrtc_codecs": ("browser", "webrtc_codecs"),
     "capabilities.video_codecs": ("browser", "media_types"),
     "capabilities.audio_codecs": ("browser", "media_types"),
     "capabilities.eme": ("browser", "eme"),
@@ -632,13 +645,15 @@ PREFERENCE = "NATIVE (stock WebKit preference)"  # a WebKit feature switch of ev
 BUILT = "NATIVE (LDS WebKitGTK build feature)"  # compiled into the LDS prefix, switched on per device (0008)
 # Keys an optional LDS WebKit patch applies (webkit.FEATURE_MARKERS): without it in the library, UNSUPPORTED.
 FEATURE_KEYS = {
+    "webrtc_codecs": "safari_rtc_codecs",
     "media_types": "media_types", "eme": "eme_fairplay", "storage_quota": "storage_languages",
     "accept_language": "storage_languages", "capture_devices": "capture_devices", "apple_css": "apple_css",
     "apple_css_colors": "apple_css", "apple_css_fonts": "apple_css", "render_theme": "form_control_metrics",
     "raster": "portable_raster", "speech_voices": "speech_voices", "webauthn": "webauthn",
     "noise_readback": "noise_readback",
 }  # fmt: skip
-PATCH_OF = {"media_types": "0033 (LDS_MEDIA_TYPES)", "eme_fairplay": "0034 (LDS_EME)",
+PATCH_OF = {"safari_rtc_codecs": "0130 (LDS_WEBRTC_CODECS)",
+            "media_types": "0033 (LDS_MEDIA_TYPES)", "eme_fairplay": "0034 (LDS_EME)",
             "storage_languages": "0035 (LDS_STORAGE_QUOTA_BYTES, LDS_ACCEPT_LANGUAGE)",
             "capture_devices": "0039 (LDS_CAPTURE_DEVICES)", "capture_files": "0056 (LDS_CAPTURE_LIST)",
             "capture_speakers": "0059 (LDS_CAPTURE_LIST speakers)",
@@ -742,6 +757,7 @@ NOTE = {
     "installed on this host (locale -a), for glibc",
     "languages": "the preferred languages of the session's web context (stock WebKitGTK): navigator.language, Intl's "
     "default locale; navigator.languages is the primary language only, in WebKit and Safari alike",
+    "webrtc_codecs": "WebRTC sender and receiver codecs and header extensions restricted to the device's lists",
     "media_types": "LDS_MEDIA_TYPES of the LDS WebKit for macOS (native/webkit 0033's counterpart, mac 0016): "
     "canPlayType, MediaSource / ManagedMediaSource.isTypeSupported and MediaCapabilities answer the device's types "
     "(MediaSource from its own list, LDS_MEDIA_SOURCE_TYPES, where the capture's differ: mac 0040), WebCodecs this "
@@ -1362,6 +1378,50 @@ SAFE_AREA_AUTO_OLD = (
 )
 
 
+def webrtc_lists(seen: Any) -> dict[str, list[str]]:
+    """Keys for Safari's codec table. Capture order is lexical, payload order comes from the engine."""
+    out: dict[str, list[str]] = {}
+    for side in ("sender", "receiver"):
+        for kind in ("audio", "video"):
+            key = f"{side}.{kind}"
+            caps = seen.get(key) if isinstance(seen, dict) else None
+            if not isinstance(caps, dict):
+                continue
+            codecs = caps.get("codecs")
+            if isinstance(codecs, list) and len(codecs) <= 64:
+                names = set()
+                for codec in codecs:
+                    if not isinstance(codec, dict):
+                        break
+                    mime, rate = codec.get("mime_type"), codec.get("clock_rate")
+                    if not isinstance(mime, str) or not mime.lower().startswith(kind + "/"):
+                        break
+                    if not isinstance(rate, int) or rate <= 0:
+                        break
+                    name = mime.split("/", 1)[1].lower()
+                    token = f"{name}/{rate}"
+                    fmtp = str(codec.get("sdp_fmtp_line") or "").lower()
+                    fields = {k.strip(): v.strip() for part in fmtp.split(";") for k, _, v in [part.partition("=")]}
+                    if name == "h264":
+                        profile = fields.get("profile-level-id", "42e01f")[:4]
+                        token += f"/{fields.get('packetization-mode', '0')}/{profile}"
+                    if name == "vp9":
+                        token += f"/{fields.get('profile-id', '0')}"
+                    if not re.fullmatch(r"[a-z0-9./-]{1,64}", token):
+                        break
+                    names.add(token)
+                else:
+                    out[key] = sorted(names)
+            extensions = caps.get("header_extensions")
+            if (
+                isinstance(extensions, list)
+                and len(extensions) <= 32
+                and all(isinstance(uri, str) and re.fullmatch(r"[a-zA-Z0-9._~:/#-]{1,256}", uri) for uri in extensions)
+            ):
+                out[key + ".ext"] = sorted(set(extensions))
+    return out
+
+
 def device_plan(
     docs: dict[str, DeviceSnapshotDoc], env: dict[str, Any] | None = None
 ) -> list[tuple[Adapter, str, Any, Any, str, accuracy.Accuracy, str]]:
@@ -1499,6 +1559,8 @@ def device_plan(
             "bit_exact" if known else "class", why)  # fmt: skip
     # Safari's platform surfaces: the capture where it has them, else the platform's
     plat, safari = ("ios", "iOS Safari's") if ios else ("mac", "macOS Safari's")
+    if rtc := webrtc_lists(v("capabilities", "webrtc_codecs")):
+        add("capabilities.webrtc_codecs", rtc, rtc, "bit_exact", captured)
     for name in ("video_codecs", "audio_codecs"):
         if isinstance(got := v("capabilities", name), dict) and got:
             add(f"capabilities.{name}", got, got, "bit_exact", f"{captured} (MediaSource.isTypeSupported)")
@@ -1603,12 +1665,9 @@ def webkit_device(docs: dict[str, DeviceSnapshotDoc], env: dict[str, Any] | None
     out: dict[str, Any] = {}
     if doc and doc.value("platform", "os_family") in ("macos", "ios", "ipados"):
         out["apple_ice"] = True
-        # Chrome on iOS uses the OS WebKit. Its Chrome major says nothing about Safari.
-        safari = doc.value("browser", "family") == "safari"
-        version = doc.value("browser", "version") if safari else doc.value("platform", "os_version")
-        major = str(version or "").split(".")[0]
-        if major.isdigit():
-            out["safari_rtc"] = int(major) >= 27
+        out["safari_rtc"] = True
+        if rtc := want.get("capabilities.webrtc_codecs"):
+            out["webrtc_codecs"] = rtc
     iw, ih = (_int(doc.value("display", f"inner_{d}")) if doc else None for d in ("width", "height"))
     if view := (env or {}).get("viewport"):
         iw, ih = view["width"], view["height"]
@@ -2074,6 +2133,19 @@ def _report(
             # the page asked (WebPageProxy::queryPermission)
             requested = {k: "prompt" if k in ("camera", "microphone") and permissions.get(k) == "denied"
                          else permissions.get(k, v) for k, v in requested.items()}  # fmt: skip
+        if p == "capabilities.webrtc_codecs" and plan is not None and isinstance(requested, dict):
+            actual = webrtc_lists(seen)
+            if not actual:
+                why = "WebRTC capabilities were unavailable in this session. Check the build and the UDP relay."
+                out.append(_unsupported(plan.model_copy(update={"plan": "UNSUPPORTED", "reason": why}), None, key))
+                continue
+            seen = {name: actual.get(name) for name in requested}
+            same = True
+            for name, values in requested.items():
+                if not isinstance(values, list) or name not in actual or not set(actual[name]).issubset(values):
+                    same = False
+                if isinstance(values, list):
+                    lacking.extend(f"{name} {item}" for item in values if item not in actual.get(name, []))
         if p in PARTIAL and isinstance(requested, dict):  # the probe reads more than the device's capture lists
             same = isinstance(seen, dict) and all(seen.get(k) == v for k, v in requested.items())
         if p == "browser.languages" and isinstance(requested, list):  # WebKit (as Safari) shows the primary only
@@ -2097,6 +2169,10 @@ def _report(
             why += "".join(f"; {x}: {gaps[x]}" for x in lacking if x in gaps)
             if p == "gpu.webgpu.features":
                 why = WEBKIT_ADAPTER_LACKS
+            if p == "capabilities.webrtc_codecs":
+                why = "The session's GStreamer WebRTC capabilities lack " + ", ".join(lacking) + "."
+                if any(" av1/" in item for item in lacking):
+                    why += " AV1 needs an encoder and rtpav1pay to send, a decoder and rtpav1depay to receive (rsrtp)."
             missing = {"parameter": f"{p}.missing_on_host", "requested": lacking, "plan": "UNSUPPORTED", "reason": why}
             out.append(_unsupported(plan.model_copy(update=missing), None, key))
     for k, device in (expect.get("apis") or {}).items():

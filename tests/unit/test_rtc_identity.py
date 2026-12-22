@@ -8,28 +8,31 @@ from unittest.mock import Mock
 import pytest
 
 from lds.devicelab import engines
+from lds.devicelab.resolve import resolve
+from lds.devicelab.schemas import DeviceSnapshotDoc, LabProfileCreate
 from lds.network import udp_relay
 from lds.runtime import webkit
 from lds.runtime.browser import emulation
 from lds.schemas.environment import BrowserEnvironmentConfig
-from tests.unit.test_devicelab_engines import docs_of, safari_doc
+from tests.unit.test_devicelab_engines import docs_of, host, safari_doc
 
-RTC = frozenset({"ice_ports", "safari_rtc"})
+RTC = frozenset({"ice_ports", "safari_rtc", "safari_rtc_codecs", "webrtc"})
 
 
 @pytest.mark.parametrize("os_name", ["ios", "ipados", "macos"])
-@pytest.mark.parametrize("major", [26, 27])
+@pytest.mark.parametrize("major", [18, 26, 27])
 def test_apple_capture(os_name, major):
     doc = safari_doc(**{"platform.os_family": os_name, "browser.version": f"{major}.3"})
     device = engines.webkit_device(docs_of(doc))
-    env = webkit.engine_env({"user_agent": "Macintosh Version/27.3"}, device=device, features=RTC)
+    env = webkit.engine_env({}, device=device, features=RTC)
     assert env["LDS_ICE_PORTS"] == "high"
-    assert env.get("LDS_SAFARI_RTC") == ("27" if major == 27 else None)
+    assert env["LDS_SAFARI_RTC"] == "27"
+    assert "LDS_WEBRTC_CODECS" not in env
     assert "LDS_SAFARI_RTC" not in webkit.device_env(device)
 
 
 @pytest.mark.parametrize("os_version", [18, 26, 27])
-def test_crios_uses_the_os_version(os_version):
+def test_crios_uses_safari_rtc(os_version):
     doc = safari_doc(
         **{
             "platform.os_family": "ios",
@@ -39,11 +42,104 @@ def test_crios_uses_the_os_version(os_version):
         }
     )
     device = engines.webkit_device(docs_of(doc))
-    assert device["safari_rtc"] is (os_version == 27)
+    assert device["safari_rtc"] is True
     params = webkit.engine_env({"user_agent": f"iPhone OS {os_version}_3 CriOS/159.0"}, features=RTC)
-    assert params.get("LDS_SAFARI_RTC") == ("27" if os_version == 27 else None)
+    assert params["LDS_SAFARI_RTC"] == "27"
     assert params["LDS_ICE_PORTS"] == "high"
     assert "LDS_ICE_PORTS" not in webkit.engine_env({}, features=RTC)
+    assert "LDS_SAFARI_RTC" not in webkit.engine_env({"platform": "Linux"}, features=RTC)
+    assert webkit.engine_env({"platform": "iPad"}, features={"safari_rtc"})["LDS_SAFARI_RTC"] == "27"
+
+
+MID = "urn:ietf:params:rtp-hdrext:sdes:mid"
+
+
+def captured_codecs(av1=True):
+    video = [{"mime_type": "video/VP8", "clock_rate": 90000}]
+    if av1:
+        video.append({"mime_type": "video/AV1", "clock_rate": 90000})
+    return {
+        "sender.audio": {"codecs": [{"mime_type": "audio/opus", "clock_rate": 48000}], "header_extensions": [MID]},
+        "sender.video": {"codecs": video, "header_extensions": []},
+        "receiver.audio": {"codecs": [{"mime_type": "audio/PCMU", "clock_rate": 8000}]},
+        "receiver.video": {"codecs": video, "header_extensions": [MID]},
+    }
+
+
+def rtc_doc(av1):
+    data = safari_doc(**{"platform.os_family": "ios", "browser.version": "27.2"}).model_dump()
+    data["observations"].append(
+        {
+            "category": "capabilities",
+            "name": "webrtc_codecs",
+            "method": "api",
+            "status": "available",
+            "source": "",
+            "value": captured_codecs(av1),
+        }
+    )
+    return DeviceSnapshotDoc.model_validate(data)
+
+
+@pytest.mark.parametrize("av1", [False, True])
+def test_capture_to_webkit_codec_lists_and_session_report(av1):
+    doc = rtc_doc(av1)
+    device = engines.session_device(docs_of(doc), {})
+    params = webkit.engine_env({}, device=device, features=RTC)
+    video = "av1/90000,vp8/90000" if av1 else "vp8/90000"
+    assert params["LDS_WEBRTC_CODECS"].splitlines() == [
+        "sender.audio=opus/48000",
+        f"sender.audio.ext={MID}",
+        f"sender.video={video}",
+        "sender.video.ext=",
+        "receiver.audio=pcmu/8000",
+        f"receiver.video={video}",
+        f"receiver.video.ext={MID}",
+    ]
+    assert "LDS_WEBRTC_CODECS" not in webkit.device_env(device, RTC - {"safari_rtc_codecs"})
+    r = resolve(LabProfileCreate(name="RTC", source_snapshot_id="s1"), {"s1": doc}, host(webkit_features=RTC))
+    key = "capabilities.webrtc_codecs"
+    rows = [row for row in r.rows if row.parameter == key]
+    assert len(rows) == 1 and rows[0].plan == "APPLY"
+
+    def results(actual):
+        report = engines._report(rows, {}, {}, {key: actual}, {"webrtc": True}, features=RTC)
+        return {row["parameter"]: row for row in report["rows"]}
+
+    got = results(captured_codecs(False))
+    assert got[key]["result"] == "APPLIED"
+    missing = key + ".missing_on_host"
+    if av1:
+        assert got[missing]["result"] == "UNSUPPORTED"
+        assert got[missing]["requested"] == ["sender.video av1/90000", "receiver.video av1/90000"]
+        assert "rtpav1pay" in got[missing]["reason"] and "rtpav1depay" in got[missing]["reason"]
+    else:
+        assert missing not in got
+        assert results(captured_codecs(True))[key]["result"] == "MISMATCH"
+    assert results({})[key]["result"] == "UNSUPPORTED"
+
+
+def test_capture_keeps_h264_modes_vp9_profiles_and_dtmf_rates():
+    assert engines.webrtc_lists(
+        {
+            "receiver.audio": {
+                "codecs": [{"mime_type": "audio/telephone-event", "clock_rate": r} for r in (8000, 48000)]
+            },
+            "sender.video": {
+                "codecs": [
+                    {
+                        "mime_type": "video/H264",
+                        "clock_rate": 90000,
+                        "sdp_fmtp_line": "profile-level-id=640C1F;packetization-mode=1",
+                    },
+                    {"mime_type": "video/VP9", "clock_rate": 90000, "sdp_fmtp_line": "profile-id=2"},
+                ]
+            },
+        }
+    ) == {
+        "sender.video": ["h264/90000/1/640c", "vp9/90000/2"],
+        "receiver.audio": ["telephone-event/48000", "telephone-event/8000"],
+    }
 
 
 @pytest.mark.parametrize(

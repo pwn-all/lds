@@ -1,9 +1,10 @@
-"""Safari 27 on the GStreamer ports. Run against a prefix with the RTC patches."""
+"""Safari on the GStreamer ports. Run against a prefix with the RTC patches."""
 
 import json
 
 import pytest
 
+from lds.devicelab import engines
 from lds.runtime import webkit
 from tests.integration import test_webkit_safari_apis as safari
 
@@ -115,13 +116,20 @@ def stable(sdp):
     return ["o=-" if s.startswith("o=- ") else s for s in sdp.splitlines() if not s.startswith(transient)]
 
 
-def run(address, script):
+def run(address, script, device=None, version="27.3"):
     safari.needs("safari_rtc", "0126")
     safari.needs("ice_ports", "0125")
     # Two peers in the same web process, no external STUN or TURN server.
-    env = {"platform": "MacIntel", "user_agent": "Mozilla/5.0 (Macintosh) Version/27.3 Safari/605.1.15"}
+    env = {"platform": "MacIntel", "user_agent": f"Mozilla/5.0 (Macintosh) Version/{version} Safari/605.1.15"}
     result = webkit.run(
-        env, address, script=script, action="call_async", timeout_ms=60000, build_features=("webrtc",), webrtc_relay=1
+        env,
+        address,
+        script=script,
+        device=device,
+        action="call_async",
+        timeout_ms=60000,
+        build_features=("webrtc",),
+        webrtc_relay=1,
     )
     return json.loads(result["result"])
 
@@ -238,3 +246,94 @@ def test_safari_audio_video_and_data_loopback(url):
     assert f"a=rtpmap:{video} " in got["answer"]
     assert {"P", "T01"} <= set(got["ids"])
     assert all("stats" not in name and "candidate" not in name for name in got["ids"])
+
+
+def test_older_apple_identity_without_a_codec_capture(url):
+    got = run(url, OFFER, version="18.5")
+    av1 = "a=rtpmap:37 AV1/90000" in got["offer"]
+    assert stable(got["offer"]) == expected_offer(av1)
+    assert got["mids"] == ["0", "1"]
+
+
+# Offer the receiver an extra codec before each of the two it can use.
+RESTRICTED = r"""
+const a = new RTCPeerConnection(), b = new RTCPeerConnection();
+try {
+    a.addTransceiver('audio'); a.addTransceiver('video');
+    const offer = await a.createOffer();
+    const caps = [RTCRtpSender, RTCRtpReceiver].map(r => ['audio','video'].map(k => r.getCapabilities(k)));
+    const remote = offer.sdp.replace('SAVPF 0\r\n', 'SAVPF 111 0\r\n')
+        .replace('a=rtpmap:0 ', 'a=rtpmap:111 opus/48000/2\r\na=rtpmap:0 ')
+        .replace('SAVPF 104\r\n', 'SAVPF 37 38 104\r\n')
+        .replace('a=rtpmap:104 ', 'a=rtpmap:37 AV1/90000\r\na=rtpmap:38 rtx/90000\r\na=fmtp:38 apt=37\r\na=rtpmap:104 ');
+    await b.setRemoteDescription({type:'offer', sdp:remote});
+    const answer = await b.createAnswer();
+    await b.setLocalDescription(answer);
+    const reoffer = await b.createOffer();
+    return JSON.stringify({offer:offer.sdp, remote, answer:answer.sdp,
+        local:b.localDescription.sdp, reoffer:reoffer.sdp, caps});
+} finally { a.close(); b.close(); }
+"""
+
+
+def test_device_codec_lists_restrict_both_directions_and_remote_offer(url):
+    safari.needs("safari_rtc_codecs", "0130")
+    mid = "urn:ietf:params:rtp-hdrext:sdes:mid"
+    capture = {
+        f"{side}.{kind}": {"codecs": [{"mime_type": mime, "clock_rate": rate}], "header_extensions": [mid]}
+        for side in ("sender", "receiver")
+        for kind, mime, rate in (("audio", "audio/PCMU", 8000), ("video", "video/VP8", 90000))
+    }
+    device = {"safari_rtc": True, "webrtc_codecs": engines.webrtc_lists(capture)}
+    got = run(url, RESTRICTED, device, "27.2")
+    assert "SAVPF 111 0" in got["remote"] and "SAVPF 37 38 104" in got["remote"]
+    for audio, video in got["caps"]:
+        assert [c["mimeType"] for c in audio["codecs"]] == ["audio/PCMU"]
+        assert [c["mimeType"] for c in video["codecs"]] == ["video/VP8"]
+        assert audio["headerExtensions"] == video["headerExtensions"] == [{"uri": mid}]
+    for key in ("offer", "answer", "local", "reoffer"):
+        lines = stable(got[key])
+        assert [line for line in lines if line.startswith("m=")] == [
+            "m=audio 9 UDP/TLS/RTP/SAVPF 0",
+            "m=video 9 UDP/TLS/RTP/SAVPF 104",
+        ]
+        assert [line for line in lines if line.startswith("a=rtpmap:")] == [
+            "a=rtpmap:0 PCMU/8000",
+            "a=rtpmap:104 VP8/90000",
+        ]
+        assert [line for line in lines if line.startswith("a=extmap:")] == [f"a=extmap:4 {mid}"] * 2
+        assert "apt=37" not in got[key]
+
+
+def test_device_without_av1_retains_other_payload_and_extension_ids(url):
+    safari.needs("safari_rtc_codecs", "0130")
+    video = [
+        "h264/90000/1/640c",
+        "h264/90000/1/42e0",
+        "h264/90000/0/640c",
+        "h264/90000/0/42e0",
+        "h265/90000",
+        "vp8/90000",
+        "vp9/90000/0",
+        "vp9/90000/2",
+        "rtx/90000",
+        "red/90000",
+        "ulpfec/90000",
+    ]
+    device = {"safari_rtc": True, "webrtc_codecs": {"sender.video": video, "receiver.video": video}}
+    got = run(url, OFFER, device, "27.2")
+    assert stable(got["offer"]) == stable(got["local"]) == expected_offer(False)
+    for _, caps in got["caps"]:
+        assert [c["mimeType"] for c in caps["codecs"]] == [
+            "video/H264",
+            "video/rtx",
+            "video/H264",
+            "video/H264",
+            "video/H264",
+            "video/H265",
+            "video/VP8",
+            "video/VP9",
+            "video/VP9",
+            "video/red",
+            "video/ulpfec",
+        ]

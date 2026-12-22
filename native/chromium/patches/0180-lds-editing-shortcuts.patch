@@ -1,0 +1,331 @@
+LDS-Features: editing_shortcuts
+--- a/third_party/blink/renderer/core/editing/editing_behavior.cc
++++ b/third_party/blink/renderer/core/editing/editing_behavior.cc
+@@ -26,7 +26,7 @@
+ 
+ #include "third_party/blink/renderer/core/editing/editing_behavior.h"
+ 
+-#include "build/build_config.h"
++#include <array>
+ #include "third_party/blink/public/common/input/web_input_event.h"
+ #include "third_party/blink/public/web/web_settings.h"
+ #include "third_party/blink/renderer/core/events/keyboard_event.h"
+@@ -45,18 +45,7 @@
+ const uint32_t kAltKey = WebInputEvent::kAltKey;
+ const uint32_t kShiftKey = WebInputEvent::kShiftKey;
+ const uint32_t kMetaKey = WebInputEvent::kMetaKey;
+-#if BUILDFLAG(IS_MAC)
+-// Aliases for the generic key defintions to make kbd shortcuts definitions more
+-// readable on OS X.
+-const uint32_t kOptionKey = kAltKey;
+-
+-// Do not use this constant for anything but cursor movement commands. Keys
+-// with cmd set have their |isSystemKey| bit set, so chances are the shortcut
+-// will not be executed. Another, less important, reason is that shortcuts
+-// defined in the layoutObject do not blink the menu item that they triggered.
+-// See http://crbug.com/25856 and the bugs linked from there for details.
+-const uint32_t kCommandKey = kMetaKey;
+-#endif
++using Behavior = mojom::blink::EditingBehavior;
+ 
+ // Keys with special meaning. These will be delegated to the editor using
+ // the execCommand() method
+@@ -64,6 +53,7 @@
+   uint32_t virtual_key;
+   uint32_t modifiers;
+   const char* name;
++  bool enabled = true;
+ };
+ 
+ struct KeyboardCodeKeyPressEntry {
+@@ -82,113 +72,117 @@
+   const char* name;
+ };
+ 
+-#if BUILDFLAG(IS_MAC)
+-#define OPTION_OR_CTRL_KEY kOptionKey
+-#else
+-#define OPTION_OR_CTRL_KEY kCtrlKey
+-#endif
+-
+-// Key bindings with command key on Mac and alt key on other platforms are
+-// marked as system key events and will be ignored (with the exception
+-// of Command-B and Command-I) so they shouldn't be added here.
+-const KeyboardCodeKeyDownEntry kKeyboardCodeKeyDownEntries[] = {
+-    {VKEY_LEFT, 0, "MoveLeft"},
+-    {VKEY_LEFT, kShiftKey, "MoveLeftAndModifySelection"},
+-    {VKEY_LEFT, OPTION_OR_CTRL_KEY, "MoveWordLeft"},
+-    {VKEY_LEFT, OPTION_OR_CTRL_KEY | kShiftKey,
+-     "MoveWordLeftAndModifySelection"},
+-    {VKEY_RIGHT, 0, "MoveRight"},
+-    {VKEY_RIGHT, kShiftKey, "MoveRightAndModifySelection"},
+-    {VKEY_RIGHT, OPTION_OR_CTRL_KEY, "MoveWordRight"},
+-    {VKEY_RIGHT, OPTION_OR_CTRL_KEY | kShiftKey,
+-     "MoveWordRightAndModifySelection"},
+-#if BUILDFLAG(IS_ANDROID)
+-    {VKEY_LEFT, kAltKey, "MoveToBeginningOfLine"},
+-    {VKEY_RIGHT, kAltKey, "MoveToEndOfLine"},
+-    {VKEY_LEFT, kAltKey | kShiftKey, "MoveToBeginningOfLineAndModifySelection"},
+-    {VKEY_RIGHT, kAltKey | kShiftKey, "MoveToEndOfLineAndModifySelection"},
+-#endif
+-    {VKEY_UP, 0, "MoveUp"},
+-    {VKEY_UP, kShiftKey, "MoveUpAndModifySelection"},
+-    {VKEY_PRIOR, kShiftKey, "MovePageUpAndModifySelection"},
+-    {VKEY_DOWN, 0, "MoveDown"},
+-    {VKEY_DOWN, kShiftKey, "MoveDownAndModifySelection"},
+-    {VKEY_NEXT, kShiftKey, "MovePageDownAndModifySelection"},
+-    {VKEY_UP, OPTION_OR_CTRL_KEY, "MoveParagraphBackward"},
+-    {VKEY_DOWN, OPTION_OR_CTRL_KEY, "MoveParagraphForward"},
+-#if !BUILDFLAG(IS_MAC)
+-    {VKEY_UP, kCtrlKey | kShiftKey, "MoveParagraphBackwardAndModifySelection"},
+-    {VKEY_DOWN, kCtrlKey | kShiftKey, "MoveParagraphForwardAndModifySelection"},
+-    {VKEY_PRIOR, 0, "MovePageUp"},
+-    {VKEY_NEXT, 0, "MovePageDown"},
+-#endif
+-    {VKEY_HOME, 0, "MoveToBeginningOfLine"},
+-    {VKEY_HOME, kShiftKey, "MoveToBeginningOfLineAndModifySelection"},
+-#if BUILDFLAG(IS_MAC)
+-    {VKEY_PRIOR, kOptionKey, "MovePageUp"},
+-    {VKEY_NEXT, kOptionKey, "MovePageDown"},
+-#endif
+-#if !BUILDFLAG(IS_MAC)
+-    {VKEY_HOME, kCtrlKey, "MoveToBeginningOfDocument"},
+-    {VKEY_HOME, kCtrlKey | kShiftKey,
+-     "MoveToBeginningOfDocumentAndModifySelection"},
+-#endif
+-    {VKEY_END, 0, "MoveToEndOfLine"},
+-    {VKEY_END, kShiftKey, "MoveToEndOfLineAndModifySelection"},
+-#if !BUILDFLAG(IS_MAC)
+-    {VKEY_END, kCtrlKey, "MoveToEndOfDocument"},
+-    {VKEY_END, kCtrlKey | kShiftKey, "MoveToEndOfDocumentAndModifySelection"},
+-#endif
+-    {VKEY_BACK, 0, "DeleteBackward"},
+-    {VKEY_BACK, kShiftKey, "DeleteBackward"},
+-    {VKEY_DELETE, 0, "DeleteForward"},
+-    {VKEY_BACK, OPTION_OR_CTRL_KEY, "DeleteWordBackward"},
+-    {VKEY_DELETE, OPTION_OR_CTRL_KEY, "DeleteWordForward"},
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+-    {VKEY_BACK, kCtrlKey | kShiftKey, "DeleteToBeginningOfLine"},
+-#endif
+-#if BUILDFLAG(IS_MAC)
+-    {'B', kCommandKey, "ToggleBold"},
+-    {'I', kCommandKey, "ToggleItalic"},
+-    {'U', kCommandKey, "ToggleUnderline"},
+-#else
+-    {'B', kCtrlKey, "ToggleBold"},
+-    {'I', kCtrlKey, "ToggleItalic"},
+-    {'U', kCtrlKey, "ToggleUnderline"},
+-#endif
+-    {VKEY_ESCAPE, 0, "Cancel"},
+-    {VKEY_OEM_PERIOD, kCtrlKey, "Cancel"},
+-    {VKEY_TAB, 0, "InsertTab"},
+-    {VKEY_TAB, kShiftKey, "InsertBacktab"},
+-    {VKEY_RETURN, 0, "InsertNewline"},
+-    {VKEY_RETURN, kCtrlKey, "InsertNewline"},
+-    {VKEY_RETURN, kAltKey, "InsertNewline"},
+-    {VKEY_RETURN, kAltKey | kShiftKey, "InsertNewline"},
+-    {VKEY_RETURN, kShiftKey, "InsertLineBreak"},
+-    {VKEY_INSERT, kCtrlKey, "Copy"},
+-    {VKEY_INSERT, kShiftKey, "Paste"},
+-    {VKEY_DELETE, kShiftKey, "Cut"},
+-#if !BUILDFLAG(IS_MAC)
+-    // On OS X, we pipe these back to the browser, so that it can do menu item
+-    // blinking.
+-    {'C', kCtrlKey, "Copy"},
+-    {'V', kCtrlKey, "Paste"},
+-    {'V', kCtrlKey | kShiftKey, "PasteAndMatchStyle"},
+-    {'X', kCtrlKey, "Cut"},
+-    {'A', kCtrlKey, "SelectAll"},
+-    {'Z', kCtrlKey, "Undo"},
+-    {'Z', kCtrlKey | kShiftKey, "Redo"},
+-    {'Y', kCtrlKey, "Redo"},
+-#endif
+-#if BUILDFLAG(IS_WIN)
+-    {VKEY_BACK, kAltKey, "Undo"},
+-    {VKEY_BACK, kAltKey | kShiftKey, "Redo"},
+-#endif
+-    {VKEY_INSERT, 0, "OverWrite"},
+-#if BUILDFLAG(IS_ANDROID)
+-    {VKEY_BACK, kAltKey, "DeleteToBeginningOfLine"},
+-#endif
+-};
++// Blink receives the shortcuts handled by the native Mac menu on macOS
++// directly on Linux. Build the command map once per editing behavior.
++using Commands = HashMap<int, const char*>;
++
++Commands* KeyDownCommands(Behavior type) {
++  static std::array<Commands*, static_cast<size_t>(Behavior::kMaxValue) + 1>
++      maps = {};
++  if (static_cast<size_t>(type) >= maps.size()) {
++    type = Behavior::kEditingUnixBehavior;
++  }
++  auto& commands = maps[static_cast<size_t>(type)];
++  if (commands) {
++    return commands;
++  }
++
++  const bool mac = type == Behavior::kEditingMacBehavior;
++  const bool android = type == Behavior::kEditingAndroidBehavior;
++  const bool windows = type == Behavior::kEditingWindowsBehavior;
++  const bool unix_keys = type == Behavior::kEditingUnixBehavior ||
++                         type == Behavior::kEditingChromeOSBehavior;
++  const uint32_t word = mac ? kAltKey : kCtrlKey;
++  const uint32_t shortcut = mac ? kMetaKey : kCtrlKey;
++  const KeyboardCodeKeyDownEntry entries[] = {
++      {VKEY_LEFT, 0, "MoveLeft"},
++      {VKEY_LEFT, kShiftKey, "MoveLeftAndModifySelection"},
++      {VKEY_LEFT, word, "MoveWordLeft"},
++      {VKEY_LEFT, word | kShiftKey,
++       "MoveWordLeftAndModifySelection"},
++      {VKEY_RIGHT, 0, "MoveRight"},
++      {VKEY_RIGHT, kShiftKey, "MoveRightAndModifySelection"},
++      {VKEY_RIGHT, word, "MoveWordRight"},
++      {VKEY_RIGHT, word | kShiftKey,
++       "MoveWordRightAndModifySelection"},
++      {VKEY_LEFT, kAltKey, "MoveToBeginningOfLine", android},
++      {VKEY_RIGHT, kAltKey, "MoveToEndOfLine", android},
++      {VKEY_LEFT, kAltKey | kShiftKey, "MoveToBeginningOfLineAndModifySelection", android},
++      {VKEY_RIGHT, kAltKey | kShiftKey, "MoveToEndOfLineAndModifySelection", android},
++      {VKEY_UP, 0, "MoveUp"},
++      {VKEY_UP, kShiftKey, "MoveUpAndModifySelection"},
++      {VKEY_PRIOR, kShiftKey, "MovePageUpAndModifySelection"},
++      {VKEY_DOWN, 0, "MoveDown"},
++      {VKEY_DOWN, kShiftKey, "MoveDownAndModifySelection"},
++      {VKEY_NEXT, kShiftKey, "MovePageDownAndModifySelection"},
++      {VKEY_UP, word, "MoveParagraphBackward"},
++      {VKEY_DOWN, word, "MoveParagraphForward"},
++      {VKEY_UP, kCtrlKey | kShiftKey, "MoveParagraphBackwardAndModifySelection", !mac},
++      {VKEY_DOWN, kCtrlKey | kShiftKey, "MoveParagraphForwardAndModifySelection", !mac},
++      {VKEY_PRIOR, 0, "MovePageUp", !mac},
++      {VKEY_NEXT, 0, "MovePageDown", !mac},
++      {VKEY_HOME, 0, "MoveToBeginningOfLine"},
++      {VKEY_HOME, kShiftKey, "MoveToBeginningOfLineAndModifySelection"},
++      {VKEY_PRIOR, kAltKey, "MovePageUp", mac},
++      {VKEY_NEXT, kAltKey, "MovePageDown", mac},
++      {VKEY_HOME, kCtrlKey, "MoveToBeginningOfDocument", !mac},
++      {VKEY_HOME, kCtrlKey | kShiftKey,
++       "MoveToBeginningOfDocumentAndModifySelection", !mac},
++      {VKEY_END, 0, "MoveToEndOfLine"},
++      {VKEY_END, kShiftKey, "MoveToEndOfLineAndModifySelection"},
++      {VKEY_END, kCtrlKey, "MoveToEndOfDocument", !mac},
++      {VKEY_END, kCtrlKey | kShiftKey, "MoveToEndOfDocumentAndModifySelection", !mac},
++      {VKEY_BACK, 0, "DeleteBackward"},
++      {VKEY_BACK, kShiftKey, "DeleteBackward"},
++      {VKEY_DELETE, 0, "DeleteForward"},
++      {VKEY_BACK, word, "DeleteWordBackward"},
++      {VKEY_DELETE, word, "DeleteWordForward"},
++      {VKEY_BACK, kCtrlKey | kShiftKey, "DeleteToBeginningOfLine", unix_keys},
++      {'B', shortcut, "ToggleBold"},
++      {'I', shortcut, "ToggleItalic"},
++      {'U', shortcut, "ToggleUnderline"},
++      {VKEY_ESCAPE, 0, "Cancel"},
++      {VKEY_OEM_PERIOD, kCtrlKey, "Cancel"},
++      {VKEY_TAB, 0, "InsertTab"},
++      {VKEY_TAB, kShiftKey, "InsertBacktab"},
++      {VKEY_RETURN, 0, "InsertNewline"},
++      {VKEY_RETURN, kCtrlKey, "InsertNewline"},
++      {VKEY_RETURN, kAltKey, "InsertNewline"},
++      {VKEY_RETURN, kAltKey | kShiftKey, "InsertNewline"},
++      {VKEY_RETURN, kShiftKey, "InsertLineBreak"},
++      {VKEY_INSERT, kCtrlKey, "Copy"},
++      {VKEY_INSERT, kShiftKey, "Paste"},
++      {VKEY_DELETE, kShiftKey, "Cut"},
++      {'C', shortcut, "Copy"},
++      {'V', shortcut, "Paste"},
++      {'V', shortcut | kShiftKey, "PasteAndMatchStyle"},
++      {'X', shortcut, "Cut"},
++      {'A', shortcut, "SelectAll"},
++      {'Z', shortcut, "Undo"},
++      {'Z', shortcut | kShiftKey, "Redo"},
++      {'Y', kCtrlKey, "Redo", !mac},
++      {VKEY_BACK, kAltKey, "Undo", windows},
++      {VKEY_BACK, kAltKey | kShiftKey, "Redo", windows},
++      {VKEY_INSERT, 0, "OverWrite"},
++      {VKEY_BACK, kAltKey, "DeleteToBeginningOfLine", android},
++      {VKEY_LEFT, kMetaKey, "MoveToBeginningOfLine", mac},
++      {VKEY_RIGHT, kMetaKey, "MoveToEndOfLine", mac},
++      {VKEY_UP, kMetaKey, "MoveToBeginningOfDocument", mac},
++      {VKEY_DOWN, kMetaKey, "MoveToEndOfDocument", mac},
++      {VKEY_LEFT, kMetaKey | kShiftKey, "MoveToBeginningOfLineAndModifySelection", mac},
++      {VKEY_RIGHT, kMetaKey | kShiftKey, "MoveToEndOfLineAndModifySelection", mac},
++      {VKEY_UP, kMetaKey | kShiftKey, "MoveToBeginningOfDocumentAndModifySelection", mac},
++      {VKEY_DOWN, kMetaKey | kShiftKey, "MoveToEndOfDocumentAndModifySelection", mac},
++      {VKEY_BACK, kMetaKey, "DeleteToBeginningOfLine", mac},
++  };
++  commands = new Commands;
++  for (const auto& entry : entries) {
++    if (entry.enabled) {
++      commands->Set(entry.modifiers << 16 | entry.virtual_key, entry.name);
++    }
++  }
++  return commands;
++}
+ 
+ const KeyboardCodeKeyPressEntry kKeyboardCodeKeyPressEntries[] = {
+     {'\t', 0, "InsertTab"},
+@@ -203,8 +197,6 @@
+     {"Paste", 0, "Paste"},
+ };
+ 
+-#undef OPTION_OR_CTRL_KEY
+-
+ const char* LookupCommandNameFromDomKeyKeyDown(const String& key,
+                                                uint32_t modifiers) {
+   // This table is not likely to grow, so sequential search is fine here.
+@@ -245,18 +237,10 @@
+   if (!key_event)
+     return "";
+ 
+-  static HashMap<int, const char*>* key_down_commands_map = nullptr;
+-  static HashMap<int, const char*>* key_press_commands_map = nullptr;
+-
+-  if (!key_down_commands_map) {
+-    key_down_commands_map = new HashMap<int, const char*>;
+-    key_press_commands_map = new HashMap<int, const char*>;
+-
+-    for (const auto& entry : kKeyboardCodeKeyDownEntries) {
+-      key_down_commands_map->Set(entry.modifiers << 16 | entry.virtual_key,
+-                                 entry.name);
+-    }
+-
++  auto* key_down_commands_map = KeyDownCommands(type_);
++  static Commands* key_press_commands_map = nullptr;
++  if (!key_press_commands_map) {
++    key_press_commands_map = new Commands;
+     for (const auto& entry : kKeyboardCodeKeyPressEntries) {
+       key_press_commands_map->Set(entry.modifiers << 16 | entry.char_code,
+                                   entry.name);
+@@ -313,24 +297,18 @@
+   // unexpected behaviour
+   if (ch < ' ')
+     return false;
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+-  // According to XKB map no keyboard combinations with ctrl key are mapped to
+-  // printable characters, however we need the filter as the DomKey/text could
+-  // contain printable characters.
+-  if (event.ctrlKey())
+-    return false;
+-#elif !BUILDFLAG(IS_WIN)
+-  // Don't insert ASCII character if ctrl w/o alt or meta is on.
+-  // On Mac, we should ignore events when meta is on (Command-<x>).
+-  if (ch < 0x80) {
+-    if (event.ctrlKey() && !event.altKey())
++  if (type_ == Behavior::kEditingUnixBehavior ||
++      type_ == Behavior::kEditingChromeOSBehavior) {
++    return !event.ctrlKey();
++  }
++  if (type_ != Behavior::kEditingWindowsBehavior && ch < 0x80) {
++    if (event.ctrlKey() && !event.altKey()) {
+       return false;
+-#if BUILDFLAG(IS_MAC)
+-    if (event.metaKey())
++    }
++    if (type_ == Behavior::kEditingMacBehavior && event.metaKey()) {
+       return false;
+-#endif
++    }
+   }
+-#endif
+ 
+   return true;
+ }

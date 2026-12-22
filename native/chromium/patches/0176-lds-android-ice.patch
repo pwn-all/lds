@@ -1,0 +1,103 @@
+LDS-Features: android_ice
+--- /dev/null
++++ b/services/network/p2p/lds_placeholder_address.h
+@@ -0,0 +1,27 @@
++// Local Device Studio, patch 0176.
++#ifndef SERVICES_NETWORK_P2P_LDS_PLACEHOLDER_ADDRESS_H_
++#define SERVICES_NETWORK_P2P_LDS_PLACEHOLDER_ADDRESS_H_
++
++#include "base/command_line.h"
++#include "base/hash/hash.h"
++#include "net/base/ip_address.h"
++#include "third_party/blink/public/common/lds_api_platform.h"
++
++namespace network {
++
++// Both the interface list and local delivery must use the same address.
++// Derive it from the profile directory without consulting any interfaces.
++inline net::IPAddress LdsPlaceholderAddress() {
++  if (blink::lds::ApiPlatformIsAndroid()) {
++    static const uint32_t seed = base::PersistentHash(
++        base::CommandLine::ForCurrentProcess()
++            ->GetSwitchValuePath("user-data-dir")
++            .AsUTF8Unsafe());
++    return net::IPAddress(192, 168, (seed >> 8) % 256, 2 + seed % 252);
++  }
++  return net::IPAddress(192, 0, 2, 1);
++}
++
++}  // namespace network
++
++#endif  // SERVICES_NETWORK_P2P_LDS_PLACEHOLDER_ADDRESS_H_
+--- a/services/network/p2p/socket_manager.cc
++++ b/services/network/p2p/socket_manager.cc
+@@ -11,6 +11,7 @@
+ #include <utility>
+ 
+ #include "base/command_line.h"
++#include "services/network/p2p/lds_placeholder_address.h"
+ #include "base/feature_list.h"
+ #include "base/functional/bind.h"
+ #include "base/memory/raw_ptr.h"
+@@ -109,12 +110,6 @@
+   return on;
+ }
+ 
+-// The one network the page's WebRTC sees in placeholder mode: TEST-NET-1 (RFC 5737), as WebKit's 0009, never this
+-// machine's interfaces. Its host candidate is an mDNS name for this address (mdns_responder.cc announces none).
+-net::IPAddress LdsPlaceholderAddress() {
+-  return net::IPAddress(192, 0, 2, 1);
+-}
+-
+ constexpr net::NetworkTrafficAnnotationTag kLdsResolveAnnotation =
+     net::DefineNetworkTrafficAnnotation("lds_webrtc_name_resolution", R"(
+       semantics {
+--- a/services/network/p2p/socket_udp.cc
++++ b/services/network/p2p/socket_udp.cc
+@@ -7,6 +7,7 @@
+ #include <tuple>
+ 
+ #include "base/command_line.h"
++#include "services/network/p2p/lds_placeholder_address.h"
+ #include "base/containers/flat_set.h"
+ #include "base/feature_list.h"
+ #include "base/functional/bind.h"
+@@ -130,10 +131,6 @@
+   return on;
+ }
+ 
+-net::IPAddress LdsPlaceholderAddress() {
+-  return net::IPAddress(192, 0, 2, 1);
+-}
+-
+ // The IPv4 ports of this network service's P2P UDP sockets in placeholder mode. Two peer connections of
+ // one page reach each other as on a device's LAN: a datagram to the placeholder address at one of these
+ // ports goes to that socket over loopback (never through the relay), and one from it reads as sent from
+--- a/third_party/blink/renderer/modules/peerconnection/peer_connection_dependency_factory.cc
++++ b/third_party/blink/renderer/modules/peerconnection/peer_connection_dependency_factory.cc
+@@ -51,6 +51,7 @@
+ #include "services/network/public/cpp/ip_address_space_util.h"
+ #include "services/network/public/mojom/ip_address_space.mojom-shared.h"
+ #include "third_party/abseil-cpp/absl/functional/any_invocable.h"
++#include "third_party/blink/public/common/lds_api_platform.h"
+ #include "third_party/blink/public/common/features.h"
+ #include "third_party/blink/public/common/peerconnection/webrtc_ip_handling_policy.h"
+ #include "third_party/blink/public/mojom/peerconnection/webrtc_ip_handling_policy.mojom-blink.h"
+@@ -800,8 +801,15 @@
+       base::WaitableEvent::InitialState::NOT_SIGNALED);
+   std::unique_ptr<MdnsResponderAdapter> mdns_responder;
+ #if BUILDFLAG(ENABLE_MDNS)
+-  if (base::FeatureList::IsEnabled(
+-          blink::features::kWebRtcHideLocalIpsWithMdns)) {
++  // Android phones have no mDNS responder. Only use that behavior on
++  // the synthetic network, never with host interface enumeration.
++  const auto* command = base::CommandLine::ForCurrentProcess();
++  const bool android_network =
++      lds::ApiPlatformIsAndroid() &&
++      (command->HasSwitch("lds-webrtc-placeholder") ||
++       command->HasSwitch("lds-udp-relay"));
++  if (!android_network && base::FeatureList::IsEnabled(
++                              blink::features::kWebRtcHideLocalIpsWithMdns)) {
+     // Note that MdnsResponderAdapter is created on the main thread to have
+     // access to the connector to the service manager.
+     mdns_responder =

@@ -64,7 +64,10 @@ HINTS = {
 }
 PHONE = {"screen": {"width": 412, "height": 915}, "viewport": {"width": 412, "height": 839}, "mobile": True,
          "device_scale_factor": 2.625, "max_touch_points": 5, "device_memory": 8}  # fmt: skip
-COLORS = {"light": {"highlight": "b3d7ffff", "canvas": "fafafaff"}, "dark": {"highlight": "3f638bff", "canvas": "202124ff"}}
+COLORS = {
+    "light": {"highlight": "b3d7ffff", "canvas": "fafafaff"},
+    "dark": {"highlight": "3f638bff", "canvas": "202124ff"},
+}
 # what the device's capture page records (capture/src/core/collect/system.ts), in one expression
 PROBE = """(async () => {
   const v = document.createElement('video'), a = document.createElement('audio')
@@ -156,7 +159,11 @@ def identity(os_name: str) -> dict[str, Any]:
 async def start(api, container, env: dict[str, Any]):
     builds = {b["path"]: b for b in (await api.get("/browser-builds")).json()}
     # SwiftShader's bucket on every host: a Windows identity's masked WebGL has none for another OS's GPU
-    body = {"name": "platform-media", "environment": {"webgl": "swiftshader", **env}, "browser_build_id": builds[str(NATIVE_BUILD.resolve())]["id"]}
+    body = {
+        "name": "platform-media",
+        "environment": {"webgl": "swiftshader", **env},
+        "browser_build_id": builds[str(NATIVE_BUILD.resolve())]["id"],
+    }
     p = (await api.post("/profiles", json=body)).json()
     assert (await api.post(f"/profiles/{p['id']}/start", params={"wait": True})).json()["status"] == "RUNNING", p
     return p, container.browsers.socket_path(p["id"])
@@ -211,10 +218,13 @@ async def test_extended_desktop_icu_has_distinct_date_and_collation_locales(api,
     p, sock = await start(api, container, {**identity("windows"), "icu_data": "edge"})
     try:
         assert (await control.call(sock, "navigate", {"url": page}))["ok"]
-        seen = await run(sock, """(() => {
+        seen = await run(
+            sock,
+            """(() => {
           const locales = ["chr", "kok", "lo", "qu", "ast", "haw", "uz"];
           return [Intl.DateTimeFormat.supportedLocalesOf(locales), Intl.Collator.supportedLocalesOf(locales)];
-        })()""")
+        })()""",
+        )
         assert seen == [["chr", "kok", "qu", "uz"], ["chr", "kok", "lo"]]
     finally:
         await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})
@@ -517,32 +527,50 @@ CHROME_159 = r"""(async () => {
 
 
 @pytest.mark.skipif(
-    not {"media_grid", "arm_wasm", "webrtc_high", "mac_audio_period", "mac_hyphenation"} <= set(MANIFEST.get("features", []))
-    or not sys.platform.startswith("linux"), reason="needs Linux Chromium with patches 0140 to 0144"
+    not {"media_grid", "arm_wasm", "webrtc_high", "mac_audio_period", "mac_hyphenation"}
+    <= set(MANIFEST.get("features", []))
+    or not sys.platform.startswith("linux"),
+    reason="needs Linux Chromium with patches 0140 to 0144",
 )
 async def test_chrome_159_mac_media_and_arm_operations(api, container, page):
     # The capture worker reads raw Wasm memory. Exercise the cold and warmed-up paths.
     source = (Path(__file__).resolve().parents[2] / "capture/public/instruction-set.js").read_text()
     formats = [["VP8", ""], ["H264", "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=64001f"]]
     grid = {
-        "decode/h264": "EEEEEESS", "hw_decode/h264": "11111100", "hw_encode/h264": "11111100",
-        "decode/h264_10": "SSSSSSSS", "hw_decode/h264_10": "00000000",
-        "decode/hevc_422": "EEEEEEEE", "hw_decode/hevc_422": "11111111",
-        "decode/av1_high": "SSSSSSSS", "hw_decode/av1_high": "00000000",
-        "decode/vp9": "EEEEEESS", "hw_decode/vp9": "11111100",
-        "encode_webrtc/h264": "SSSSSSSS", "encode_record/vp8": "SSSSSSSS",
+        "decode/h264": "EEEEEESS",
+        "hw_decode/h264": "11111100",
+        "hw_encode/h264": "11111100",
+        "decode/h264_10": "SSSSSSSS",
+        "hw_decode/h264_10": "00000000",
+        "decode/hevc_422": "EEEEEEEE",
+        "hw_decode/hevc_422": "11111111",
+        "decode/av1_high": "SSSSSSSS",
+        "hw_decode/av1_high": "00000000",
+        "decode/vp9": "EEEEEESS",
+        "hw_decode/vp9": "11111100",
+        "encode_webrtc/h264": "SSSSSSSS",
+        "encode_record/vp8": "SSSSSSSS",
     }
-    env = {**identity("macos"), "media_grid": grid, "webrtc_codecs": {"send": formats, "receive": formats},
-           "api_features": {"FencedFrames": False},  # the device's window has none
-           "audio_output": {"sample_rate": 48000, "channels": 2, "buffer_frames": 256}}
+    env = {
+        **identity("macos"),
+        "media_grid": grid,
+        "webrtc_codecs": {"send": formats, "receive": formats},
+        "api_features": {"FencedFrames": False},  # the device's window has none
+        "audio_output": {"sample_rate": 48000, "channels": 2, "buffer_frames": 256},
+    }
     p, sock = await start(api, container, env)
     try:
         assert (await control.call(sock, "navigate", {"url": page}))["ok"]
         seen = await run(sock, CHROME_159.replace("INSTRUCTION_SOURCE", json.dumps(source)))
         hard, soft = [True, True, True, True], [True, True, False, False]
         for context in ("main", "frame", "dedicated"):
-            assert seen[context] == {"fence": [], "sizes": [hard, soft, soft, hard, soft, soft],
-                                     "supported": True, "large": False, "nan": 0x7FC00000}, seen[context]
+            assert seen[context] == {
+                "fence": [],
+                "sizes": [hard, soft, soft, hard, soft, soft],
+                "supported": True,
+                "large": False,
+                "nan": 0x7FC00000,
+            }, seen[context]
         assert seen["audio"] == [48000, 8192] and seen["payment"] is True
         assert seen["high"] and seen["webrtc"] == seen["record"] == [True, True, False]
         assert seen["frames"] == 1 and not seen["failed"]
@@ -551,17 +579,20 @@ async def test_chrome_159_mac_media_and_arm_operations(api, container, page):
         warmed = await run(sock, "(async () => {" + hot.split("self.onmessage")[0] + "return await read()})()")
         for result in (seen["wasm"], warmed):
             assert result["nan"] == ["7fc00000"] * 4
-            assert result["relaxed"].items() >= {
-                "dot_i16": "02ff00017d0147fe40d4c02bbf003802",
-                "dot_add_i32": "03000000c6ffffff03000000fb020000",
-                "swizzle": "0000000000000000000000007f000008",
-                "trunc_s": "00000000ffffff7ffbffffffffffff7f",
-                "trunc_f64_s": "ffffff7fffffff7f0000000000000000",
-                "laneselect_i8": "7ffff08f017f110548489c9c010e040c",
-                "laneselect_i32": "7ffff08f017f110548489c9c010e040c",
-                "min": "0000c07f00000080000000000000c07f",
-                "q15mulr": "ff7f0180852200000000000000000000",
-            }.items()
+            assert (
+                result["relaxed"].items()
+                >= {
+                    "dot_i16": "02ff00017d0147fe40d4c02bbf003802",
+                    "dot_add_i32": "03000000c6ffffff03000000fb020000",
+                    "swizzle": "0000000000000000000000007f000008",
+                    "trunc_s": "00000000ffffff7ffbffffffffffff7f",
+                    "trunc_f64_s": "ffffff7fffffff7f0000000000000000",
+                    "laneselect_i8": "7ffff08f017f110548489c9c010e040c",
+                    "laneselect_i32": "7ffff08f017f110548489c9c010e040c",
+                    "min": "0000c07f00000080000000000000c07f",
+                    "q15mulr": "ff7f0180852200000000000000000000",
+                }.items()
+            )
     finally:
         await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})
 
@@ -593,8 +624,12 @@ SHADER_ROUND = r"""(() => {
 @pytest.mark.skipif("apple_shader_round" not in MANIFEST.get("features", []), reason="needs Apple shader rounding")
 @pytest.mark.parametrize(("vendor", "want"), [("Apple", [1, 3, 1, 0]), ("Intel", [0, 2, 0, 0])])
 async def test_shader_round_uses_the_apple_tie_rule_only_for_apple(api, container, page, vendor, want):
-    env = {**identity("macos"), "webgl_render": {"math_precise": True}, "noise": "device",
-           "webgl_identity": {"mode": "device", "unmasked_renderer": f"ANGLE ({vendor}, ANGLE Metal Renderer: {vendor})"}}
+    env = {
+        **identity("macos"),
+        "webgl_render": {"math_precise": True},
+        "noise": "device",
+        "webgl_identity": {"mode": "device", "unmasked_renderer": f"ANGLE ({vendor}, ANGLE Metal Renderer: {vendor})"},
+    }
     p, sock = await start(api, container, env)
     try:
         assert (await control.call(sock, "navigate", {"url": page}))["ok"]
@@ -603,8 +638,10 @@ async def test_shader_round_uses_the_apple_tie_rule_only_for_apple(api, containe
         await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})
 
 
-@pytest.mark.skipif(not {"arm_math", "apple_css_math"} <= set(MANIFEST.get("features", [])),
-                    reason="needs Chromium with ARM and CSS math")
+@pytest.mark.skipif(
+    not {"arm_math", "apple_css_math"} <= set(MANIFEST.get("features", [])),
+    reason="needs Chromium with ARM and CSS math",
+)
 @pytest.mark.parametrize("platform", ["macos", "android", "windows"])
 async def test_math_cold_optimized_and_worker(api, container, page, platform):
     if not sys.platform.startswith("linux") or " fma " not in Path("/proc/cpuinfo").read_text():
@@ -612,7 +649,9 @@ async def test_math_cold_optimized_and_worker(api, container, page, platform):
     p, sock = await start(api, container, identity(platform))
     try:
         assert (await control.call(sock, "navigate", {"url": page}))["ok"]
-        bits = await run(sock, """(async () => {
+        bits = await run(
+            sock,
+            """(async () => {
           function values() {
             const hex = n => new BigUint64Array(new Float64Array([n]).buffer)[0].toString(16)
             function literal() { return Math.atan(11 * 0.31 - 9) }
@@ -631,17 +670,18 @@ async def test_math_cold_optimized_and_worker(api, container, page, platform):
             })
             return [values(),data]
           } finally { worker.terminate(); URL.revokeObjectURL(url) }
-        })()""")
+        })()""",
+        )
         expected = "bff64cea113fb4f6" if platform == "windows" else "bff64cea113fb4f7"
         assert bits == [[expected] * 3 + [True]] * 2
         if platform == "macos":
             source = (Path(__file__).resolve().parents[2] / "capture/src/core/collect/deep/cpu.js").read_text()
             fn = "async function cssMath()" + source.split("export async function cssMath()")[1].split("\n}")[0] + "\n}"
             css = await run(sock, f"({fn})()")
-            assert css["hypot"] == [0,0,0,0,0,0,0,1,1,0,0,-0.5,0,-0.5,-0.5,0]
-            assert css["sin"] == [0,0,1,0,1,-3.5,-3,1,-6,0,7,-13,0,-4.5,-100000,0]
-            assert css["cos"] == [0,0,0,0,-1,1,0,-16.5,1,11,-1,1,-2,22,0,475]
-            assert css["tan"] == [0,0,-0.5,1,-0.5,-5.5,0,0,1,0,-0.5,1,0,-42,1,0]
+            assert css["hypot"] == [0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, -0.5, 0, -0.5, -0.5, 0]
+            assert css["sin"] == [0, 0, 1, 0, 1, -3.5, -3, 1, -6, 0, 7, -13, 0, -4.5, -100000, 0]
+            assert css["cos"] == [0, 0, 0, 0, -1, 1, 0, -16.5, 1, 11, -1, 1, -2, 22, 0, 475]
+            assert css["tan"] == [0, 0, -0.5, 1, -0.5, -5.5, 0, 0, 1, 0, -0.5, 1, 0, -42, 1, 0]
     finally:
         await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})
 
@@ -686,14 +726,23 @@ UNIFORM_DRAW = r"""(async () => {
 @pytest.mark.skipif("swiftshader_ubo" not in MANIFEST.get("features", []), reason="needs SwiftShader UBO offsets")
 @pytest.mark.parametrize("alignment", [16, 256])
 async def test_webgl_uniform_offset_and_webgpu_limit(api, container, page, alignment):
-    env = {**identity("macos"), "webgl_render": {"uniform_alignment": alignment}, "webgpu": "gpu",
-           "webgpu_caps": {"limits": {"minUniformBufferOffsetAlignment": 256}}, "noise": "device"}
+    env = {
+        **identity("macos"),
+        "webgl_render": {"uniform_alignment": alignment},
+        "webgpu": "gpu",
+        "webgpu_caps": {"limits": {"minUniformBufferOffsetAlignment": 256}},
+        "noise": "device",
+    }
     p, sock = await start(api, container, env)
     try:
         assert (await control.call(sock, "navigate", {"url": page}))["ok"]
         invalid = 0x0501
         assert await run(sock, UNIFORM_DRAW) == [
-            alignment, [255, 0, 0, 255], [0, 255, 0, 255] if alignment == 16 else invalid, invalid, 256
+            alignment,
+            [255, 0, 0, 255],
+            [0, 255, 0, 255] if alignment == 16 else invalid,
+            invalid,
+            256,
         ]
     finally:
         await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})
@@ -705,7 +754,9 @@ async def test_android_installation_and_audio_periods(api, container, page):
     p, sock = await start(api, container, env)
     try:
         assert (await control.call(sock, "navigate", {"url": page}))["ok"]
-        seen = await run(sock, """(async () => {
+        seen = await run(
+            sock,
+            """(async () => {
           const frames = async (latencyHint,sampleRate) => {
             const c = new AudioContext({latencyHint,sampleRate})
             const n = Math.round(c.baseLatency*c.sampleRate)
@@ -722,7 +773,8 @@ async def test_android_installation_and_audio_periods(api, container, page):
           }
           const frame = document.body.appendChild(document.createElement('iframe'))
           return [features(window),features(frame.contentWindow),result]
-        })()""")
+        })()""",
+        )
         assert seen == [[False] * 3, [False] * 3, [960] + [240] * 7]
     finally:
         await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})
@@ -784,7 +836,10 @@ RTC_HEVC = r"""(async () => {
 
 
 @pytest.mark.skipif("webrtc_hevc" not in MANIFEST.get("features", []), reason="needs WebRTC HEVC")
-@pytest.mark.parametrize(("platform", "tx", "rx", "main10"), [("macos", 186, 180, 180), ("android", 153, 150, 153)])
+@pytest.mark.parametrize(
+    ("platform", "tx", "rx", "main10"),
+    [("macos", 186, 180, 180), ("android", 153, 150, 153), ("windows", 153, 150, 153)],
+)
 async def test_rtc_profiles_offer_and_first_available_encoder(api, container, page, platform, tx, rx, main10):
     def avc(profile, mode=1):
         return ["H264", f"level-asymmetry-allowed=1;packetization-mode={mode};profile-level-id={profile}"]
@@ -795,8 +850,18 @@ async def test_rtc_profiles_offer_and_first_available_encoder(api, container, pa
     common = [["VP8", ""], ["AV1", "level-idx=5;profile=0;tier=0"], ["VP9", "profile-id=0"], ["VP9", "profile-id=2"]]
     common += [avc(p, m) for p in ["42001f", "42e01f", "4d001f"] for m in (1, 0)]
     send = [*common, avc("640034"), hevc(tx)]
-    receive = [*common, ["VP9", "profile-id=1"], ["VP9", "profile-id=3"], ["AV1", "level-idx=5;profile=1;tier=0"],
-               avc("f4001f"), avc("f4001f", 0), avc("64001f"), avc("64001f", 0), hevc(rx), hevc(main10, 2)]
+    receive = [
+        *common,
+        ["VP9", "profile-id=1"],
+        ["VP9", "profile-id=3"],
+        ["AV1", "level-idx=5;profile=1;tier=0"],
+        avc("f4001f"),
+        avc("f4001f", 0),
+        avc("64001f"),
+        avc("64001f", 0),
+        hevc(rx),
+        hevc(main10, 2),
+    ]
     env = {**identity(platform), "webrtc_policy": "default", "webrtc_codecs": {"send": send, "receive": receive}}
     p, sock = await start(api, container, env)
     try:
@@ -819,7 +884,7 @@ async def test_rtc_profiles_offer_and_first_available_encoder(api, container, pa
 @pytest.mark.parametrize("platform", ["macos", "android"])
 async def test_profile_dictionary_breaks(api, container, page, platform):
     source = (Path(__file__).resolve().parents[2] / "capture/src/core/collect/deep/text.js").read_text()
-    probe = source[source.index("const HYPH ="):].replace("export function hyphenation", "function hyphenation")
+    probe = source[source.index("const HYPH =") :].replace("export function hyphenation", "function hyphenation")
     env = identity(platform)
     if platform == "android":
         env.update(PHONE)
@@ -855,16 +920,342 @@ async def test_svg_path_distances(api, container, page, platform):
     p, sock = await start(api, container, identity(platform))
     try:
         assert (await control.call(sock, "navigate", {"url": page}))["ok"]
-        result = await run(sock, """(() => {
+        result = await run(
+            sock,
+            """(() => {
           const path = document.createElementNS('http://www.w3.org/2000/svg','path')
           path.setAttribute('d','M10,80 Q52.5,10 95,80 T180,80')
           const pt = path.getPointAtLength(path.getTotalLength()/3)
           path.setAttribute('d','M20,20 A30,50 30 1,0 100,100')
           return [pt.x, pt.y, path.getTotalLength()]
-        })()""")
-        assert result == {
-            "android": [70.30093383789062, 51.14019775390625, 235.5672607421875],
-            "macos": [70.3009262084961, 51.140193939208984, 235.56723022460938],
-        }[platform]
+        })()""",
+        )
+        assert (
+            result
+            == {
+                "android": [70.30093383789062, 51.14019775390625, 235.5672607421875],
+                "macos": [70.3009262084961, 51.140193939208984, 235.56723022460938],
+            }[platform]
+        )
     finally:
         await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})
+
+
+PLATFORM_MEDIA = r"""(async () => {
+  const audio = {sampleRate:48000,numberOfChannels:2}
+  const opus = {...audio,codec:'opus',bitrate:96000}
+  async function packets(options) {
+    const result = []
+    const encoder = new AudioEncoder({output(chunk) {
+      const bytes = new Uint8Array(chunk.byteLength)
+      chunk.copyTo(bytes)
+      result.push(...bytes)
+    }, error(e) {throw e}})
+    encoder.configure({...opus,...options})
+    const data = Float32Array.from({length:19200}, (_,i) => .5*Math.sin(i*.071) + .25*Math.sin(i*i*.00001))
+    const sample = new AudioData({...audio,format:'f32',timestamp:0,numberOfFrames:data.length/2,data})
+    encoder.encode(sample)
+    sample.close()
+    await encoder.flush()
+    encoder.close()
+    if (!result.length) throw Error('empty Opus output')
+    return result.join()
+  }
+  const complexity = (await AudioEncoder.isConfigSupported({...opus,opus:{}})).config.opus.complexity
+  const normal = await packets({})
+  const encoded = [normal === await packets({opus:{complexity:5}}),normal === await packets({opus:{complexity:9}})]
+  const aac = await Promise.all([64000,96000,110000,128000,160000,192000,256000].map(async bitrate =>
+      (await AudioEncoder.isConfigSupported({...audio,codec:'mp4a.40.2',bitrate})).supported))
+  const ctx = new AudioContext({sampleRate:48000})
+  const dest = ctx.createMediaStreamDestination()
+  const rec = new MediaRecorder(dest.stream,{mimeType:'audio/mp4; codecs="mp4a.40.2"',audioBitsPerSecond:110000})
+  rec.start()
+  const rate = rec.audioBitsPerSecond
+  rec.stop()
+  await ctx.close()
+  const periods = []
+  for (const latencyHint of ['playback','balanced',.05]) {
+    const c = new AudioContext({sampleRate:48000,latencyHint})
+    periods.push(Math.round(c.baseLatency*c.sampleRate))
+    await c.close()
+  }
+  const contentType = 'audio/mp4; codecs="mp4a.40.42"'
+  const xhe = [new Audio().canPlayType(contentType),MediaSource.isTypeSupported(contentType),
+      (await navigator.mediaCapabilities.decodingInfo({type:'file',audio:{contentType}})).supported,
+      (await AudioDecoder.isConfigSupported({...audio,codec:'mp4a.40.42'})).supported]
+  const codec = 'hvc1.1.6.L93.B0', mimeType = 'video/mp4; codecs="'+codec+'"'
+  const record = [MediaRecorder.isTypeSupported(mimeType)]
+  try {
+    new MediaRecorder(document.createElement('canvas').captureStream(),{mimeType})
+    record.push('created')
+  } catch (e) {record.push(e.name)}
+  const hevc = []
+  for (const hardwareAcceleration of ['prefer-software','prefer-hardware']) {
+    const config = {codec,hardwareAcceleration,width:1280,height:720,framerate:30}
+    const {supported} = await VideoEncoder.isConfigSupported(config)
+    const error = await new Promise(resolve => {
+      const e = new VideoEncoder({output:()=>resolve(['unexpected output']),error:x=>resolve([x.name,x.message])})
+      e.configure(config)
+      const canvas = new OffscreenCanvas(1280,720)
+      canvas.getContext('2d').fillRect(0,0,10,10)
+      const frame = new VideoFrame(canvas,{timestamp:0})
+      e.encode(frame)
+      frame.close()
+      e.flush().catch(()=>{})
+    })
+    hevc.push([supported,...error])
+  }
+  return {complexity,encoded,aac,rate,periods,xhe,record,hevc}
+})()"""
+
+
+PLATFORM_APIS = r"""(async () => {
+  let option = false
+  const position = await new Promise((ok,fail) => navigator.geolocation.getCurrentPosition(
+    p=>ok([p.coords.accuracy,'accuracyMode' in p,'accuracyMode' in p.coords]),
+    e=>fail(Error(e.message)), {get accuracyMode(){option=true;return 'approximate'},timeout:5000}))
+  const keys = await PaymentRequest.getSecurePaymentConfirmationCapabilities()
+  const payment = [keys.browserBoundKeyHardware,await PaymentRequest.securePaymentConfirmationAvailability(),
+      (await PublicKeyCredential.getClientCapabilities())['extension:payment']]
+  const connected = 'connected' in SerialPort.prototype
+  const installation = ['install' in navigator,'HTMLInstallElement' in window,'oninstallresult' in window]
+  const d = document.body.appendChild(document.createElement('div'))
+  d.lang = 'en-US'
+  d.style.cssText = 'width:6ch;font:16px/20px monospace;hyphens:auto'
+  d.textContent = 'internationalization'
+  const lines = d.offsetHeight
+  d.style.hyphens = 'none'
+  const hyphen = lines > d.offsetHeight
+  const eye = 'EyeDropper' in window
+  return {option,position,payment,connected,installation,hyphen,eye}
+})()"""
+
+
+@pytest.mark.skipif("audio_encoder_defaults" not in MANIFEST.get("features", []), reason="needs platform encoders")
+@pytest.mark.parametrize("platform", ["android", "macos", "windows"])
+async def test_platform_audio_packets_and_video_errors(api, container, page, platform):
+    android, windows = platform == "android", platform == "windows"
+    period = {"android": 240, "macos": 256, "windows": 480}[platform]
+    env = {
+        **identity(platform),
+        "audio_output": {"sample_rate": 48000, "channels": 2, "buffer_frames": period},
+        "media_grid": {"hw_encode/hevc": "11111100"},
+    }
+    p, sock = await start(api, container, env)
+    try:
+        assert (await control.call(sock, "navigate", {"url": page}))["ok"]
+        result = await run(sock, PLATFORM_MEDIA)
+        assert (
+            result["periods"]
+            == {"android": [1024, 960, 2432], "macos": [1024, 480, 2432], "windows": [960, 480, 2400]}[platform]
+        )
+        assert result["complexity"] == (5 if android else 9)
+        assert result["encoded"] == [android, not android]
+        assert result["aac"] == ([False, True, False, True, True, True, False] if windows else [True] * 7)
+        assert result["rate"] == (128000 if windows else 110000)
+        assert result["xhe"] == ["", False, False, False]
+        assert result["record"] == [False, "NotSupportedError"]
+        for (supported, error, message), available in zip(result["hevc"], [platform == "macos", True], strict=True):
+            assert not supported and error == "OperationError"
+            assert message == ("Encoder initialization error." if available else "Encoder creation error.")
+    finally:
+        await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})
+
+
+@pytest.mark.skipif("offline_hyphenation" not in MANIFEST.get("features", []), reason="needs offline dictionaries")
+@pytest.mark.parametrize(("platform", "version"), [("android", 16), ("android", 17), ("macos", 26), ("windows", 19)])
+async def test_platform_permissions_and_features(api, container, page, platform, version):
+    android = platform == "android"
+    auth = platform == "macos"
+    env = {
+        **identity(platform),
+        "user_agent": UA[platform].format(major=158),
+        "client_hints": {**HINTS[platform], "platform_version": f"{version}.0.0"},
+        "geolocation": {"latitude": 0, "longitude": 0, "accuracy": 90},
+        "webauthn": {"uvpaa": auth},
+        "blocked_permissions": ["window-management"] if android else [],
+        "physical_memory": 4096,
+        "disable_background_networking": True,
+    }
+    p, sock = await start(api, container, env)
+    try:
+        assert (await control.call(sock, "navigate", {"url": page}))["ok"]
+        state = await run(sock, "navigator.permissions.query({name:'window-management'}).then(p=>p.state)")
+        assert state == ("denied" if android else "prompt")
+        await control.call(
+            sock,
+            "cdp",
+            {
+                "method": "Browser.grantPermissions",
+                "params": {"origin": page.rstrip("/"), "permissions": ["geolocation"]},
+            },
+        )
+        result = await run(sock, PLATFORM_APIS)
+        assert result["option"] is android
+        assert result["position"] == [90, False, False]
+        assert result["connected"] is not android
+        assert result["eye"] is (not android or version >= 17)
+        assert result["installation"] == [not android] * 3
+        assert result["payment"] == [
+            False,
+            "available" if auth else "unavailable-no-user-verifying-platform-authenticator",
+            True,
+        ]
+        assert result["hyphen"]
+        assert await run(sock, "performance.memory.jsHeapSizeLimit / 2**20") == (1048 if android else 2144)
+    finally:
+        await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})
+
+
+@pytest.mark.skipif("android_ice" not in MANIFEST.get("features", []), reason="needs Android ICE addresses")
+@pytest.mark.parametrize("platform", ["android", "macos", "windows"])
+async def test_profile_host_candidates(api, container, page, platform):
+    import ipaddress
+
+    import psutil
+
+    p, sock = await start(api, container, {**identity(platform), "webrtc_policy": "default"})
+    try:
+        assert (await control.call(sock, "navigate", {"url": page}))["ok"]
+        gather = """(async () => {
+            const pc = new RTCPeerConnection()
+            pc.createDataChannel('test')
+            const hosts = []
+            const done = new Promise(r=>pc.onicecandidate = ({candidate:c})=>{
+              if (!c) r()
+              else if (c.type === 'host') hosts.push(c.address)
+            })
+            await pc.setLocalDescription()
+            await done
+            pc.close()
+            return [...new Set(hosts)]
+        })()"""
+        hosts = await run(sock, gather)
+        assert hosts
+        if platform == "android":
+            assert len(hosts) == 1 and hosts == await run(sock, gather)
+            assert ipaddress.ip_address(hosts[0]) in ipaddress.ip_network("192.168.0.0/16")
+            assert hosts[0] not in {entry.address for entries in psutil.net_if_addrs().values() for entry in entries}
+        else:
+            assert all(host.endswith(".local") for host in hosts)
+    finally:
+        await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})
+
+
+@pytest.mark.skipif("editing_shortcuts" not in MANIFEST.get("features", []), reason="needs platform editing")
+@pytest.mark.parametrize("platform", ["android", "macos", "windows"])
+async def test_platform_input_and_manifest(tmp_path, platform):
+    """Use a private headless clipboard and observe the browser's automatic manifest requests."""
+    from playwright.async_api import async_playwright
+
+    from lds.schemas.environment import BrowserEnvironmentConfig
+
+    android, mac, win = platform == "android", platform == "macos", platform == "windows"
+    hits = []
+    manifest = {
+        "name": "Example",
+        "short_name": "Example",
+        "display": "standalone",
+        "start_url": "/",
+        "icons": [
+            {"src": f"/{purpose}.png", "type": "image/png", "sizes": "512x512", "purpose": purpose}
+            for purpose in ("any", "maskable")
+        ],
+        "screenshots": [
+            {"src": f"/{size}.png", "type": "image/png", "sizes": "512x512", "form_factor": size}
+            for size in ("wide", "narrow")
+        ],
+    }
+
+    class App(_Handler):
+        def do_GET(self):
+            hits.append(self.path)
+            if self.path == "/manifest.json":
+                mime, body = "application/manifest+json", json.dumps(manifest).encode()
+            elif self.path.endswith(".png"):
+                mime, body = "image/png", image
+            else:
+                mime, body = (
+                    "text/html",
+                    b'<!doctype html><link rel="manifest" href="/manifest.json"><input value="two words">',
+                )
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    env = BrowserEnvironmentConfig.model_validate(identity(platform))
+    flags = emulation.chromium_flags(env) + emulation.platform_flags(env, MANIFEST)
+    async with async_playwright() as pw:
+        context = await pw.chromium.launch_persistent_context(
+            str(tmp_path),
+            executable_path=str(NATIVE_BUILD),
+            args=flags,
+            headless=True,
+            permissions=["clipboard-read", "clipboard-write"],
+        )
+        try:
+            tab = await context.new_page()
+            image = base64.b64decode(
+                await tab.evaluate("""() => {
+              const c=document.createElement('canvas')
+              c.width=c.height=512
+              c.getContext('2d').fillRect(0,0,512,512)
+              return c.toDataURL().split(',')[1]
+            }""")
+            )
+            with ThreadingHTTPServer(("127.0.0.1", 0), App) as server:
+                threading.Thread(target=server.serve_forever, daemon=True).start()
+                try:
+                    await tab.goto(f"http://127.0.0.1:{server.server_port}/")
+                    for _ in range(100):
+                        if ("/narrow.png" if android else "/any.png") in hits:
+                            break
+                        await asyncio.sleep(0.1)
+                    assert "/manifest.json" in hits and ("/maskable.png" if android else "/any.png") in hits, hits
+                    assert ("/narrow.png" in hits) == android and "/wide.png" not in hits, hits
+                    await tab.evaluate("""() => {
+                       window.events = []
+                       for (const name of ['mousedown','mouseup','contextmenu'])
+                         addEventListener(name,e=>{events.push(name); if(name==='contextmenu') e.preventDefault()})
+                    }""")
+                    await tab.mouse.click(300, 100, button="right")
+                    assert await tab.evaluate("events") == (
+                        ["mousedown", "mouseup", "contextmenu"] if win else ["mousedown", "contextmenu", "mouseup"]
+                    )
+                    await tab.evaluate("events.length=0")
+                    await tab.keyboard.down("Control")
+                    await tab.mouse.click(300, 100)
+                    await tab.keyboard.up("Control")
+                    assert ("contextmenu" in await tab.evaluate("events")) == mac
+                    field = tab.locator("input")
+                    await field.focus()
+                    await field.evaluate("el=>el.setSelectionRange(9,9)")
+                    await tab.keyboard.press("Meta+a" if mac else "Control+a")
+                    assert await field.evaluate("el=>[el.selectionStart,el.selectionEnd]") == [0, 9]
+                    await field.evaluate("el=>el.setSelectionRange(9,9)")
+                    await tab.keyboard.press(
+                        "Alt+ArrowLeft" if android else "Alt+Backspace" if mac else "Control+Backspace"
+                    )
+                    assert await field.evaluate("el=>el.selectionStart") == (0 if android else 4)
+                    if win:
+                        await tab.keyboard.press("Alt+Backspace")
+                        assert await field.input_value() == "two words"
+                    await tab.set_content(
+                        "<style>body{margin:0}div{font:20px monospace}</style><div contenteditable>one two three</div>"
+                    )
+                    await tab.mouse.dblclick(60, 10)
+                    assert await tab.evaluate("getSelection().toString()") == ("two " if win else "two")
+                    await tab.keyboard.press("Backspace")
+                    deleted = await tab.locator("div").text_content()
+                    assert deleted.replace("\xa0", " ") == ("one  three" if android else "one three")
+                    text = await tab.evaluate(r"""async () => {
+                      await navigator.clipboard.writeText('two\nwords')
+                      return navigator.clipboard.readText()
+                    }""")
+                    assert text == ("two\r\nwords" if win else "two\nwords")
+                finally:
+                    server.shutdown()
+        finally:
+            await context.close()

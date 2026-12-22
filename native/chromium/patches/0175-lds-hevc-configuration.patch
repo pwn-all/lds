@@ -1,0 +1,50 @@
+LDS-Features: hevc_configuration
+--- a/third_party/blink/renderer/modules/webcodecs/video_encoder.cc
++++ b/third_party/blink/renderer/modules/webcodecs/video_encoder.cc
+@@ -47,6 +47,7 @@
+ #include "media/video/offloading_video_encoder.h"
+ #include "media/video/video_encode_accelerator_adapter.h"
+ #include "media/video/video_encoder_fallback.h"
++#include "third_party/blink/public/common/lds_api_platform.h"
+ #include "third_party/blink/public/common/thread_safe_browser_interface_broker_proxy.h"
+ #include "third_party/blink/public/mojom/use_counter/metrics/web_feature.mojom-blink.h"
+ #include "third_party/blink/public/platform/platform.h"
+@@ -423,7 +424,7 @@
+     char cell = media::lds::GridCell("hw_encode", media::lds::GridProfile(*parse_result),
+                                     config->width(), config->height(),
+                                     config->hasFramerate() ? config->framerate() : 0);
+-    if (cell == '1') {
++    if (cell == '1' && parse_result->codec != media::VideoCodec::kHEVC) {
+       result->hw_pref = HardwarePreference::kNoPreference;
+     } else if (cell == '0') {
+       result->not_supported_error_message = "No hardware encoder for this configuration.";
+@@ -914,8 +915,27 @@
+   auto encoder_or_error = CreateMediaVideoEncoder(
+       *active_config_, gpu_factories, is_platform_encoder);
+   if (!encoder_or_error.has_value()) {
+-    ReportError("Encoder creation error.", std::move(encoder_or_error).error(),
+-                /*is_error_message_from_software_codec=*/!is_platform_encoder);
++    // A measured platform encoder can be unavailable at configuration
++    // time. Use the platform initialization failure for that case. A
++    // capture alone cannot make isConfigSupported() succeed.
++    const auto& config = *active_config_;
++    bool platform_unavailable = false;
++    if (config.codec == media::VideoCodec::kHEVC) {
++      const auto& size = config.options.frame_size;
++      if (config.hw_pref == HardwarePreference::kPreferSoftware) {
++        platform_unavailable = lds::GetApiPlatform() == lds::ApiPlatform::kMac;
++      } else {
++        const auto profile = media::lds::GridProfile({config.codec, config.profile});
++        platform_unavailable =
++            media::lds::GridCell("hw_encode", profile, size.width(), size.height(),
++                                 config.options.framerate.value_or(0)) == '1';
++      }
++    }
++    ReportError(platform_unavailable ? "Encoder initialization error."
++                                     : "Encoder creation error.",
++                std::move(encoder_or_error).error(),
++                /*is_error_message_from_software_codec=*/
++                !platform_unavailable && !is_platform_encoder);
+     request->EndTracing();
+     return;
+   }

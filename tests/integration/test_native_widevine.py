@@ -45,6 +45,8 @@ def cdm_installed(user_data: Path) -> bool:
         return (user_data / HINT).exists()
     files = (p.relative_to(user_data).as_posix() for p in (user_data / "WidevineCdm").rglob("*"))
     return any(re.fullmatch(CDM_FILE, f) for f in files)
+
+
 WIDEVINE_APP = b"oimompecagnajdejgnnjijobebaeigek"  # the Widevine CDM component's id in update checks
 NO_KEY_SYSTEM = "NotSupportedError: Unsupported keySystem or supportedConfigurations."
 PDF_PLUGINS = ["PDF Viewer", "Chrome PDF Viewer", "Chromium PDF Viewer", "Microsoft Edge PDF Viewer",
@@ -181,6 +183,8 @@ async def test_widevine_on_downloads_the_cdm_loads_it_and_off_leaves_it_unloaded
     assert off == {"plugins": PDF_PLUGINS, "com.widevine.alpha": NO_KEY_SYSTEM, "org.w3.clearkey": "ok"}, off
     assert sorted(p.relative_to(ud).as_posix() for p in (ud / "WidevineCdm").rglob("*")) == files  # kept as it was
     assert again == loaded, again
+    if "widevine_audio" in FEATURES:
+        await check_platform_keys(ud, True)
 
 
 # ---- as LDS profiles: the backend's own arguments and its WidevineCdm/ rule ----------------------------------------
@@ -233,3 +237,70 @@ async def test_lds_profile_keeps_the_component_and_blocks_protected_content_unle
     assert prefs["webkit"]["webprefs"]["encrypted_media_enabled"] is widevine
     r = await lds_probe(container, p["id"])  # allowed: no CDM before the updater's first download either
     assert r == {"plugins": PDF_PLUGINS, "com.widevine.alpha": NO_KEY_SYSTEM, "org.w3.clearkey": "ok"}, r
+
+
+PLATFORM_KEYS = """async () => {
+  const query = async (changes, name='com.widevine.alpha') => {
+    const config = {videoCapabilities:[{contentType:'video/mp4; codecs="avc1.42E01E"',robustness:'SW_SECURE_CRYPTO'}],...changes}
+    try {
+      const access = await navigator.requestMediaKeySystemAccess(name,[config])
+      const selected = access.getConfiguration()
+      await access.createMediaKeys()
+      return [selected.distinctiveIdentifier,selected.persistentState]
+    } catch(e) {return e.name}
+  }
+  return [await query({}),await query({distinctiveIdentifier:'required'}),
+    await query({videoCapabilities:[{contentType:'video/mp4; codecs="avc1.42E01E"',robustness:'HW_SECURE_ALL'}]}),
+    await query({sessionTypes:['persistent-license']}),
+    await query({videoCapabilities:[],audioCapabilities:[{contentType:'audio/webm; codecs="vorbis"'}]}),
+    await query({},'com.microsoft.playready.recommendation'),await query({persistentState:'not-allowed'})]
+}"""
+
+
+async def check_platform_keys(user_data, installed):
+    """Only a loaded CDM can accept playback. A Linux software CDM has no hardware or persistent license service."""
+    from playwright.async_api import async_playwright
+
+    origin, child = serve("top"), serve("child")
+    try:
+        async with async_playwright() as pw:
+            for platform in ("android", "mac", "win"):
+                args = [f"--lds-api-platform={platform}"]
+                if installed:
+                    args.append("--lds-widevine")
+                context = await pw.chromium.launch_persistent_context(
+                    str(user_data), executable_path=str(NATIVE), headless=True, args=args
+                )
+                try:
+                    page = await context.new_page()
+                    await page.goto(f"http://127.0.0.1:{origin.server_port}/")
+                    denied = "NotSupportedError"
+                    allowed = ["not-allowed", "not-allowed"]
+                    expected = [denied] * 7
+                    if installed:
+                        expected[0] = ["not-allowed", "required"] if platform == "android" else allowed
+                        if platform != "android":
+                            expected[6] = allowed
+                            expected[4] = allowed
+                    assert await page.evaluate(PLATFORM_KEYS) == expected
+                    await page.evaluate(
+                        """src => new Promise(resolve=>{
+                      const f = document.createElement('iframe')
+                      f.allow = 'encrypted-media *'
+                      f.onload = ()=>resolve()
+                      f.src = src
+                      document.body.appendChild(f)
+                    })""",
+                        f"http://127.0.0.1:{child.server_port}/",
+                    )
+                    assert (await page.frames[-1].evaluate(PLATFORM_KEYS))[1] == denied
+                finally:
+                    await context.close()
+    finally:
+        child.shutdown()
+        origin.shutdown()
+
+
+async def test_platforms_without_a_module(tmp_path):
+    needs("widevine_audio")
+    await check_platform_keys(tmp_path, False)

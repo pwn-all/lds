@@ -22,49 +22,6 @@ LDS-Features: platform_modifiers
  inline bool ApiPlatformIsAndroid() {
    return GetApiPlatform() == ApiPlatform::kAndroid;
  }
---- a/third_party/blink/renderer/core/editing/editing_behavior.cc
-+++ b/third_party/blink/renderer/core/editing/editing_behavior.cc
-@@ -26,6 +26,8 @@
- 
- #include "third_party/blink/renderer/core/editing/editing_behavior.h"
- 
-+#include "third_party/blink/public/common/lds_api_platform.h"
-+
- #include "build/build_config.h"
- #include "third_party/blink/public/common/input/web_input_event.h"
- #include "third_party/blink/public/web/web_settings.h"
-@@ -266,6 +268,21 @@
-   uint32_t modifiers =
-       key_event->GetModifiers() & (kShiftKey | kAltKey | kCtrlKey | kMetaKey);
- 
-+#if BUILDFLAG(IS_LINUX)
-+  // Cocoa normally handles Command-A in the application menu. Route it
-+  // through the editor on Linux, where there is no Cocoa menu.
-+  if (lds::UsesMetaForShortcuts() &&
-+      key_event->GetType() == WebInputEvent::Type::kRawKeyDown &&
-+      event.keyCode() == 'A') {
-+    if (modifiers == kMetaKey) {
-+      return "SelectAll";
-+    }
-+    if (modifiers == kCtrlKey) {
-+      return nullptr;
-+    }
-+  }
-+#endif
-+
-   auto FindName = [=](HashMap<int, const char*>* map, int code) -> const char* {
-     int map_key = modifiers << 16 | code;
-     if (!map_key)
-@@ -317,6 +334,9 @@
-   // According to XKB map no keyboard combinations with ctrl key are mapped to
-   // printable characters, however we need the filter as the DomKey/text could
-   // contain printable characters.
-+  if (lds::UsesMetaForShortcuts()) {
-+    return ch >= 0x80 || (!event.metaKey() && (!event.ctrlKey() || event.altKey()));
-+  }
-   if (event.ctrlKey())
-     return false;
- #elif !BUILDFLAG(IS_WIN)
 --- a/third_party/blink/renderer/core/events/ui_event_with_key_state.cc
 +++ b/third_party/blink/renderer/core/events/ui_event_with_key_state.cc
 @@ -20,6 +20,8 @@

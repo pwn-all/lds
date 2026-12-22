@@ -1,0 +1,41 @@
+LDS-Features: widevine_audio
+--- a/components/cdm/renderer/key_system_support_update.cc
++++ b/components/cdm/renderer/key_system_support_update.cc
+@@ -11,6 +11,7 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "third_party/blink/public/common/lds_api_platform.h"
+ #include "base/command_line.h"
+ #include "base/containers/flat_set.h"
+ #include "base/feature_list.h"
+@@ -362,6 +363,13 @@
+   }
+ #endif  // BUILDFLAG(IS_ANDROID)
+ 
++  // Android's MediaDrm capability query omits Vorbis. Only narrow the
++  // installed Widevine module's list, preserving session and key limits.
++  if (blink::lds::ApiPlatformIsAndroid()) {
++    codecs &= ~media::EME_CODEC_VORBIS;
++    hw_secure_codecs &= ~media::EME_CODEC_VORBIS;
++  }
++
+   // Robustness.
+   using Robustness = WidevineKeySystemInfo::Robustness;
+   auto max_audio_robustness = Robustness::SW_SECURE_CRYPTO;
+@@ -391,6 +399,15 @@
+   distinctive_identifier_support = EmeFeatureSupport::ALWAYS_ENABLED;
+ #endif
+ 
++  // MediaDrm requires storage even for temporary sessions. The software
++  // CDM supports file I/O, subject to the frame's normal storage checks.
++  if (blink::lds::ApiPlatformIsAndroid()) {
++    if (!can_persist_data) {
++      return;
++    }
++    persistent_state_support = EmeFeatureSupport::ALWAYS_ENABLED;
++  }
++
+   key_systems->emplace_back(std::make_unique<WidevineKeySystemInfo>(
+       codecs, encryption_schemes, session_types, hw_secure_codecs,
+       hw_secure_encryption_schemes, hw_secure_session_types,

@@ -1,0 +1,62 @@
+LDS-Features: packed_targets
+--- a/content/app/lds_switches_g.inc
++++ b/content/app/lds_switches_g.inc
+@@ -32,7 +32,7 @@
+     // extensions (gpu/config/lds_swiftshader.h)
+     {.name = "lds-swiftshader",
+      .problem = [](std::string_view v) {
+-       return gpu::LdsSwiftShaderModes(v) ? nullptr : "expected limits, fp16, ext and at most one of ubo16, ubo32, ubo64, ubo128";
++       return gpu::LdsSwiftShaderModes(v) ? nullptr : "expected limits, fp16, ext, rgba8_565, rgba8_4444, rgba8_5551 and at most one of ubo16, ubo32, ubo64, ubo128";
+      }},
+     // patch 0027: SwiftShader's filtering weights and transcendental functions as a GPU's
+     {.name = "lds-swiftshader-render",
+--- a/gpu/config/lds_swiftshader.h
++++ b/gpu/config/lds_swiftshader.h
+@@ -70,7 +70,8 @@
+ namespace gpu {
+ 
+ inline constexpr std::string_view kLdsSwiftShaderModes[] = {
+-    "limits", "fp16", "ext", "ubo16", "ubo32", "ubo64", "ubo128"};
++    "limits", "fp16", "ext", "ubo16", "ubo32", "ubo64", "ubo128",
++    "rgba8_565", "rgba8_4444", "rgba8_5551"};
+ inline constexpr std::string_view kLdsShaderLanguages[] = {"hlsl", "msl", "essl"};
+ inline constexpr std::string_view kLdsShaderVendors[] = {"nvidia", "amd",      "intel",   "apple",
+                                                          "arm",    "qualcomm", "powervr", "other"};
+@@ -171,6 +172,10 @@
+   set("limits", "LDS_SWIFTSHADER_LIMITS");
+   set("fp16", "LDS_SWIFTSHADER_FP16");
+   set("ext", "LDS_SWIFTSHADER_EXT");
++  // Local Device Studio (patch 0164). Actual storage of packed color targets.
++  set("rgba8_565", "LDS_RGBA8_565");
++  set("rgba8_4444", "LDS_RGBA8_4444");
++  set("rgba8_5551", "LDS_RGBA8_5551");
+   // Patch 0148. Vulkan descriptor offsets, independent of the WebGPU tier.
+   env->UnSetVar("LDS_SWIFTSHADER_UBO");
+   for (std::string_view m : modes) {
+--- a/third_party/angle/src/libANGLE/renderer/vulkan/vk_format_utils.cpp
++++ b/third_party/angle/src/libANGLE/renderer/vulkan/vk_format_utils.cpp
+@@ -286,6 +286,24 @@
+ 
+         format.initialize(renderer, intendedAngleFormat);
+         format.mIntendedFormatID = intendedFormatID;
++        // Local Device Studio (patch 0164). Select the actual format before
++        // computing caps and upload conversions. RGB565 has implicit alpha 1.
++        if ((intendedFormatID == angle::FormatID::R5G6B5_UNORM &&
++             angle::GetEnvironmentVar("LDS_RGBA8_565") == "1") ||
++            (intendedFormatID == angle::FormatID::R4G4B4A4_UNORM &&
++             angle::GetEnvironmentVar("LDS_RGBA8_4444") == "1") ||
++            (intendedFormatID == angle::FormatID::R5G5B5A1_UNORM &&
++             angle::GetEnvironmentVar("LDS_RGBA8_5551") == "1"))
++        {
++            format.mActualSampleOnlyImageFormatID = angle::FormatID::R8G8B8A8_UNORM;
++            format.mActualRenderableImageFormatID = angle::FormatID::R8G8B8A8_UNORM;
++            format.mImageInitializerFunction      = nullptr;
++            if (intendedAngleFormat.alphaBits == 0)
++            {
++                format.mImageInitializerFunction =
++                    angle::Initialize4ComponentData<GLubyte, 0x00, 0x00, 0x00, 0xFF>;
++            }
++        }
+         if (!format.valid() && LdsPvrtcEmulated(intendedAngleFormat))
+         {
+             format.mIntendedGLFormat              = intendedAngleFormat.glInternalFormat;

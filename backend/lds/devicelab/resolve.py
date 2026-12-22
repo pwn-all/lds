@@ -4770,17 +4770,11 @@ class _Builder:
         render: dict[str, Any] = {}
         extra = self.val("gpu", "extra_parameters")
         alignment = extra.get("UNIFORM_BUFFER_OFFSET_ALIGNMENT") if isinstance(extra, dict) else None
+        requested: dict[str, Any] = {}
         if webgl2 and isinstance(alignment, int) and alignment in (16, 32, 64, 128, 256):
             if "swiftshader_ubo" in self.host.features:
                 render["uniform_alignment"] = alignment
-                self.row(
-                    "webgl",
-                    "gpu.extra_parameters",
-                    extra,
-                    {"UNIFORM_BUFFER_OFFSET_ALIGNMENT": alignment},
-                    key="webgl_render",
-                    reason="SwiftShader uniform buffer descriptor alignment (patch 0148)",
-                )
+                requested["UNIFORM_BUFFER_OFFSET_ALIGNMENT"] = alignment
             elif alignment != 256:
                 self.row(
                     "webgl",
@@ -4789,6 +4783,25 @@ class _Builder:
                     plan="UNSUPPORTED",
                     reason="this build needs swiftshader_ubo to change the 256-byte alignment",
                 )
+        formats = extra.get("renderable") if isinstance(extra, dict) else None
+        if webgl2 and "packed_targets" in self.host.features and isinstance(formats, dict):
+            # D3D11 checks texture and render-target support and the maximum sample
+            # count separately for each format, even at the same feature level.
+            native = {"RGB565": [0x1907, 0x8363], "RGBA4": [0x1908, 0x8033], "RGB5_A1": [0x1908, 0x8034]}
+            rgba8 = [0x1908, 0x1401]
+            packed = {k: formats[k] == rgba8 for k, pair in native.items() if formats.get(k) in (pair, rgba8)}
+            if packed:
+                render["packed_rgba8"] = packed
+                requested["renderable"] = {k: formats[k] for k in packed}
+        if requested:
+            self.row(
+                "webgl",
+                "gpu.extra_parameters",
+                extra,
+                requested,
+                key="webgl_render",
+                reason="SwiftShader uniform alignment and packed color targets",
+            )
         default = f"{NOT_CAPTURED}; LDS's defaults apply: "
         dither = vals["webgl.dither"]
         if isinstance(dither, dict) and all(isinstance(dither.get(f), bool) for f in DITHER_FORMATS):

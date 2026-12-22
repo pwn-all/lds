@@ -676,6 +676,7 @@ NATIVE_FEATURES = frozenset(
         "webgl_caps_pls_reported",
         "webgl_max_contexts",  # patch 0021: --lds-webgl-max-contexts
         "media_hw",  # patch 0022: --lds-media-hw
+        "packed_targets",  # patch 0164, --lds-swiftshader packed format fallbacks
         "swiftshader_ubo",  # patch 0148: --lds-swiftshader=ubo16,ubo32,ubo64 or ubo128
         "swiftshader_limits",  # patch 0023: --lds-swiftshader=limits, SwiftShader's limits up to the device's
         "swiftshader_fp16",  # patch 0024: --lds-swiftshader=fp16, mediump/lowp in binary16 on SwiftShader
@@ -1205,6 +1206,7 @@ BUILD_ONLY_FEATURES = frozenset(
         "bionic_path_length",  # patch 0152: --lds-libm=bionic for Blink path traversal
         "mac_hyphenation",  # patch 0144, --lds-api-platform=mac limits Minikin dictionaries
         "apple_shader_round",  # patch 0145, Metal rounding of exact halves with math_precise
+        "linked_hlsl",  # patch 0165, translated source after linking
         "form_controls",  # patch 0155, --lds-api-platform=mac|win: form controls without Linux's own style sheet
         "coretext_miss_cache",  # patch 0135: remember absent PostScript names during CoreText fallback
         "coretext_emoji_large",  # patch 0121 with --lds-font-platform=mac: an emoji beyond 256 px as Skia measures it
@@ -1669,6 +1671,7 @@ def webgl_render(env: BrowserEnvironmentConfig) -> WebGLRender:
         math_precise=r.math_precise,
         tan_rcp=r.tan_rcp,
         uniform_alignment=r.uniform_alignment,
+        packed_rgba8=r.packed_rgba8,
     )
 
 
@@ -1709,6 +1712,16 @@ def swiftshader_flags(env: BrowserEnvironmentConfig, features: frozenset[str]) -
     modes, precision = [], None if native else shader_precision(env)
     if not native and "swiftshader_ubo" in features and (alignment := uniform_alignment(env)) < 256:
         modes.append(f"ubo{alignment}")
+    if not native and "packed_targets" in features:
+        renderer = env.webgl_identity.unmasked_renderer if env.webgl_identity else None
+        backend = gpu.shader_output(renderer) or ""
+        # Metal uses native packed formats on Apple GPU family 1 and up.
+        # ANGLE D3D11 disables B5G6R5 on AMD. Other driver limits come from the device.
+        metal = backend.startswith("msl:") and backend != "msl:apple"
+        packed = env.webgl_render.packed_rgba8 if env.webgl_render else {}
+        for name, suffix in (("RGB565", "565"), ("RGBA4", "4444"), ("RGB5_A1", "5551")):
+            if packed.get(name, metal or (backend == "hlsl:amd" and name == "RGB565")):
+                modes.append(f"rgba8_{suffix}")
     webgpu = env.webgpu_caps if webgpu_software(env, features) else None  # its adapter is SwiftShader's too
     # limits (and ext) change WebGL's SwiftShader as well: --lds-webgl-caps lowers what the profile names, the
     # validator warns about the rest (webgpu_changes_webgl)

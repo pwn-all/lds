@@ -285,7 +285,7 @@ async def test_font_library(api, container):
     assert (await api.delete("/device-lab/fonts/test.ttf")).json() == {"ok": True}
     # the open font sets (lds fonts fetch): their size and none in an empty library; an unknown set refused at once
     sets = (await api.get("/device-lab/fonts/open")).json()["sets"]
-    assert set(sets) == {"android", "cjk", "emoji", "desktop", "scripts"} and sets["android"]["files"] > 200
+    assert set(sets) == {"android", "cjk", "emoji", "emoji-3d", "desktop", "scripts"} and sets["android"]["files"] > 200
     assert all(s["installed"] == 0 for s in sets.values())
     assert (await api.post("/device-lab/fonts/open", json={"sets": ["apple"]})).status_code == 422
 

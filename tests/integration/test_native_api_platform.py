@@ -320,6 +320,7 @@ async def test_a_device_lab_session_of_an_android_device_applies_and_checks_the_
     await need_patched_build(container)
     doc = json.loads((FIXTURES / "android_chrome.json").read_text())  # its capabilities.answers: Android's
     apis = next(o for o in doc["observations"] if (o["category"], o["name"]) == ("capabilities", "apis"))
+    next(o for o in doc["observations"] if o["name"] == "os_version")["value"] = HINTS["android"]["platform_version"]
     apis["value"].update(expected("android"))
     lab = await lab_profile(api, doc, enabled_adapters={"webgl": False, "audio": False, "fonts": False})
     s = await session(api, container, lab["id"])

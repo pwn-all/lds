@@ -102,6 +102,7 @@ def test_the_embedder_and_android_version_rules_are_chromiums() -> None:
     runtime = _pristine("content/child/runtime_features.cc")
     rules = {
         "P": ["DisplayCutoutAPI"],
+        "CINNAMON_BUN": ["EyeDropperAPI"],
         "U": ["UnsafeEscapingUnboundedElementOnTheOpenWeb", "UnsafeUnboundedElementOnTheOpenWeb", "UnboundedElement"],
     }
     for sdk, features in rules.items():
@@ -109,6 +110,7 @@ def test_the_embedder_and_android_version_rules_are_chromiums() -> None:
         assert re.findall(r"Enable(\w+)\(false\)", block) == features
     below = {
         "DisplayCutoutAPI": 9,
+        "EyeDropperAPI": 17,
         "UnboundedElement": 14,
         "UnsafeUnboundedElementOnTheOpenWeb": 14,
         "UnsafeEscapingUnboundedElementOnTheOpenWeb": 14,
@@ -171,10 +173,11 @@ def test_without_patch_0040_the_services_linux_lacks_stay_off() -> None:
 @pytest.mark.parametrize(
     ("version", "off"),
     [
-        ("8.1.0", {"DisplayCutoutAPI", "UnboundedElement"}),
-        ("13.0.0", {"UnboundedElement"}),
-        ("14.0.0", set()),
-        ("", set()),
+        ("8.1.0", {"DisplayCutoutAPI", "UnboundedElement", "EyeDropperAPI"}),
+        ("13.0.0", {"UnboundedElement", "EyeDropperAPI"}),
+        ("14.0.0", {"EyeDropperAPI"}),
+        ("16.0.0", {"EyeDropperAPI"}),
+        ("", {"EyeDropperAPI"}),
     ],
 )
 def test_an_older_android_version_turns_off_what_content_turns_off_there(version: str, off: set[str]) -> None:
@@ -277,7 +280,12 @@ ANSWERS = {
 def android(**apis: bool) -> Any:
     """The Android fixture captured with collector 1.2.0: its apis plus the platform keys, and the answers."""
     base = snap("android_chrome").value("capabilities", "apis")
-    return snap("android_chrome", capabilities__apis={**base, **apis}, capabilities__answers=ANSWERS)
+    return snap(
+        "android_chrome",
+        platform__os_version="17.0.0",
+        capabilities__apis={**base, **apis},
+        capabilities__answers=ANSWERS,
+    )
 
 
 def lab_host(*extra: str, table: Any = TABLE) -> HostInfo:

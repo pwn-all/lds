@@ -42,7 +42,7 @@ def test_a_phone_gets_its_class_display_media_xr_heap_and_android_icu_data():
     flags = emulation.chromium_flags(env(**ANDROID))
     settings = next(f for f in flags if f.startswith("--blink-settings="))
     assert settings.endswith(",editingBehaviorType=3,selectTrailingWhitespaceEnabled=false")
-    assert not any(f.startswith("--enable-features=") for f in flags)  # a phone has overlay scrollbars already
+    assert not any("OverlayScrollbar" in f for f in flags)  # a phone has overlay scrollbars already
     # without patch 0049 nothing of it is passed (the browser would refuse an unknown switch), --lds-max-fps stays
     old = switches(env(**ANDROID, device_memory=8, max_fps=60), ALL - MEDIA)
     assert not set(old) & {"lds-display-color", "lds-media-caps", "lds-barcode-formats", "lds-xr",
@@ -55,18 +55,24 @@ def test_desktops_get_their_platforms_editing_scrollbars_wheel_and_no_xr():
     assert w["lds-display-color"] == "srgb,0" and w["lds-wheel"] == "100" and w["lds-xr"] == "none"
     assert "lds-barcode-formats" not in w and "lds-icu-data" not in w  # Chrome on Windows has no BarcodeDetector
     wf = emulation.chromium_flags(env(**WINDOWS, global_privacy_control=True))
-    assert "--blink-settings=editingBehaviorType=1,selectTrailingWhitespaceEnabled=true" in wf
-    assert "--enable-features=GlobalPrivacyControlForce" in wf  # Windows: classic (Fluent) scrollbars
+    assert (
+        "--blink-settings=editingBehaviorType=1,selectTrailingWhitespaceEnabled=true,showContextMenuOnMouseUp=true"
+        in wf
+    )
+    assert (
+        "--enable-features=GlobalPrivacyControlForce,SecurePaymentConfirmationBrowser" in wf
+    )  # Windows: classic (Fluent) scrollbars
     m = switches(env(**MAC))
     assert m["lds-display-color"] == "p3,1" and m["lds-barcode-formats"].split(",") == emulation.MAC_BARCODES
     mf = emulation.chromium_flags(env(**MAC, global_privacy_control=True))
     assert [f for f in mf if "features=" in f] == [
-        "--enable-features=GlobalPrivacyControlForce,OverlayScrollbar:mode/overlay"
+        "--enable-features=GlobalPrivacyControlForce,OverlayScrollbar:mode/overlay,SecurePaymentConfirmationBrowser"
     ]
-    assert "--blink-settings=editingBehaviorType=0,selectTrailingWhitespaceEnabled=false" in mf
-    assert not any(
-        f.startswith("--enable-features") for f in emulation.chromium_flags(env(**MAC, scrollbars="classic"))
+    assert (
+        "--blink-settings=editingBehaviorType=0,selectTrailingWhitespaceEnabled=false,smartInsertDeleteEnabled=true"
+        in mf
     )
+    assert not any("OverlayScrollbar" in f for f in emulation.chromium_flags(env(**MAC, scrollbars="classic")))
     linux = switches(env())  # this build's own: nothing of patch 0049 to pass
     assert not {k for k in linux if k in {"lds-display-color", "lds-xr", "lds-media-caps", "lds-wheel"}}
     assert not any("editingBehaviorType" in f for f in emulation.chromium_flags(env()))
@@ -185,9 +191,9 @@ def test_a_1_5_capture_plans_the_devices_own_values():
     assert e.media_caps["av1"].hardware is False and e.media_caps["h264"].hardware is True
     assert e.enable_widevine is None and e.system_colors is not None and e.xr_modes == ["immersive-ar"]
     assert e.icu_data == "android" and e.barcode_formats is not None and e.scrollbars is None  # a phone: overlay
-    # V8's heap from the memory it was sized from, not deviceMemory's 8 GiB (a Pixel 9a's 1928 MiB: 7328 MiB)
+    # V8's heap from the memory it was sized from, not deviceMemory's 8 GiB (a 1928 MiB heap corresponds to 7616 MiB)
     assert e.physical_memory == emulation.memory_for_heap(rows["capabilities.js_heap"].requested, True)
-    assert emulation.memory_for_heap(2021654528, True) == 7328 and emulation.memory_for_heap(4294705152, False) == 8000
+    assert emulation.memory_for_heap(2021654528, True) == 7616 and emulation.memory_for_heap(4294705152, False) == 8000
     for parameter, acc in (("display.color_gamut", "bit_exact"), ("display.dynamic_range", "bit_exact"),
                            ("capabilities.media_caps", "plausible"), ("capabilities.system_colors", "bit_exact"), ("capabilities.xr", "plausible"),
                            ("capabilities.barcode_formats", "class"), ("capabilities.js_heap", "plausible"),
@@ -535,7 +541,7 @@ def test_android_runtime_features_and_destination_resampling():
     desktop = {"InstallElement", "WebAppInstallation", "WebSpeechTimestamps", "WebAudioBypassOutputBuffering"}
     table = {"Android": [], "Linux": sorted(desktop), "Mac": sorted(desktop)}
     e = env(**ANDROID)
-    assert emulation.blink_features(e, table, frozenset()) == ([], sorted(desktop))
+    assert emulation.blink_features(e, table, frozenset()) == ([], sorted(desktop | {"EyeDropperAPI"}))
     assert emulation.blink_features(env(**MAC), table, frozenset()) == ([], [])
     off = next(s for s in emulation.chromium_flags(e) if s.startswith("--disable-features="))
     android = {"InstallElement", "WebAppInstallation", "WebAudioRemoveAudioDestinationResampler"}
@@ -586,3 +592,45 @@ def test_captured_uniform_alignment_overrides_the_gpu_class(alignment):
     e = r.env.model_copy(update={"webgl": "swiftshader"})
     mode = switches(e).get("lds-swiftshader", "")
     assert (f"ubo{alignment}" in mode) == (alignment != 256)
+
+
+@pytest.mark.parametrize(
+    ("memory", "heap", "semi"),
+    [
+        (1024, 262, 2),
+        (2048, 524, 4),
+        (4096, 1048, 8),
+        (6144, 1560, 8),
+        (7328, 1856, 8),
+        (7601, 1924.25, 8),
+        (8192, 2144, None),
+    ],
+)
+def test_android_heap_and_stack_share_one_v8_switch(memory, heap, semi):
+    assert emulation.memory_for_heap(heap * 2**20, True) == memory
+    for platform in (ANDROID, MAC, WINDOWS):
+        e = env(**platform, physical_memory=memory, js_stack_kb=984)
+        flags = emulation.chromium_flags(e, ALL)
+        expected = "--js-flags=--stack-size=984"
+        if platform == ANDROID and semi:
+            expected += f" --max-semi-space-size={semi}"
+        assert [f for f in flags if f.startswith("--js-flags=")] == [expected]
+
+
+@pytest.mark.parametrize("platform", ["macOS", "Windows", "Android", "Linux"])
+@pytest.mark.parametrize("ua", [None, "Mozilla/5.0 Chrome/158.0.0.0"])
+def test_platform_features_follow_the_profile_without_a_version_match(platform, ua):
+    e = env(client_hints={"platform": platform}, user_agent=ua)
+    flags = emulation.chromium_flags(e, ALL)
+    enabled = {
+        name for flag in flags if flag.startswith("--enable-features=") for name in flag.partition("=")[2].split(",")
+    }
+    disabled = {
+        name for flag in flags if flag.startswith("--disable-features=") for name in flag.partition("=")[2].split(",")
+    }
+    assert ("SecurePaymentConfirmationBrowser" in enabled) == (platform != "Linux")
+    assert ("SerialPortConnected" in disabled) == (platform == "Android")
+    assert ("ApproximateGeolocationPermission" in enabled) == (platform == "Android")
+    assert ("AdditionalDelayMainJob:AdditionalDelay/100ms" in enabled) == (platform == "Android")
+    assert not any("DeviceBoundSession" in name or "SoftwareKeys" in name for name in enabled)
+    assert "WebRtcHideLocalIpsWithMdns" not in disabled

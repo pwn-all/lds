@@ -510,13 +510,15 @@ def xr_modes(env: BrowserEnvironmentConfig) -> list[str] | None:
 
 
 def memory_for_heap(heap: float, android: bool) -> int:
-    """The memory in MiB (--lds-physical-memory) for which V8 gives a captured jsHeapSizeLimit (bytes): V8 158 makes the
-    old generation half the memory (a quarter on Android, where patch 0049 passes half) and the young one three
-    semi-spaces of an old generation's 32nd, 2 to 32 MiB (Heap::OldGenerationSizeFromPhysicalMemory,
-    YoungGenerationSizeFromHeapSize). A Pixel 9a's 1928 MiB is 7328 MiB: what its kernel has of its 8 GB."""
+    """Invert the old generation and three semi-spaces in a captured heap limit."""
     mib = heap / 2**20
+    if android:
+        # Below 8 GiB V8 rounds memory / 512 up to a power of two in [2, 8] MiB.
+        # At 8 GiB the three semi-spaces grow from 24 to 96 MiB in total.
+        semi = 2 if mib <= 262 else 4 if mib <= 524 else 8 if mib < 2144 else 32
+        return max(256, round((mib - 3 * semi) * 4))
     old = mib - 96 if mib >= 1024 + 96 else mib - 6 if mib <= 64 + 6 else mib * 32 / 35
-    return max(256, round(old * (4 if android else 2)))
+    return max(256, round(old * 2))
 
 
 def physical_memory(env: BrowserEnvironmentConfig) -> int | None:
@@ -1199,6 +1201,7 @@ BUILD_ONLY_FEATURES = frozenset(
         "arm_wasm",  # patch 0141, --lds-arm-default-nan also selects ARM Wasm operations
         "webrtc_high",  # patch 0142, --lds-webrtc-codecs with a High profile
         "webrtc_hevc",  # patch 0150: HEVC reception and captured levels with --lds-webrtc-codecs
+        "offline_hyphenation",  # patch 0173
         "android_audio_period",  # patch 0149: Android's interactive and RTC output periods
         "mac_audio_period",  # patch 0143, --lds-api-platform=mac uses CoreAudio's buffer limit
         "profile_hyphenation",  # patch 0151: Mac dictionaries and Android Polish via --lds-api-platform
@@ -1308,8 +1311,15 @@ def chromium_flags(env: BrowserEnvironmentConfig, features: Iterable[str] = ()) 
         flags.append(f"--ssl-version-min={env.tls_min_version}")
     if env.audio_output and env.audio_output.buffer_frames:  # the device's AudioContext.baseLatency (Pulse output)
         flags.append(f"--audio-buffer-size={env.audio_output.buffer_frames}")
+    js = []
     if env.js_stack_kb:  # V8's own flag: the device's JS stack (a stock switch, every build); ARM64's frames (0115)
-        flags.append(f"--js-flags=--stack-size={env.js_stack_kb}{' --lds-arm64-frames' * env.js_arm64_frames}")
+        js.append(f"--stack-size={env.js_stack_kb}{' --lds-arm64-frames' * env.js_arm64_frames}")
+    if android(env) and "physical_memory" in features and (memory := physical_memory(env)) and memory < 8192:
+        # V8 uses a smaller young generation on phones below its high-end threshold.
+        semi = 2 if memory <= 1024 else 4 if memory <= 2048 else 8
+        js.append(f"--max-semi-space-size={semi}")
+    if js:
+        flags.append("--js-flags=" + " ".join(js))
     if env.portable_rendering:  # Skia's baseline code paths, not this CPU's; 2D canvas rasterized on the CPU
         flags += ["--disable-skia-runtime-opts", "--disable-accelerated-2d-canvas"]
     if env.disable_background_networking:  # both are in chrome_switches.cc of Chromium 157
@@ -1345,6 +1355,10 @@ def chromium_flags(env: BrowserEnvironmentConfig, features: Iterable[str] = ()) 
     settings = pointer_settings(env)  # the profile's pointer and hover, in every renderer's settings
     if (e := editing(env)) is not None:  # the platform's selection and caret movement (stock setting)
         edit = f"editingBehaviorType={EDITING_TYPE[e]},selectTrailingWhitespaceEnabled={str(e == 'win').lower()}"
+        if e == "mac":
+            edit += ",smartInsertDeleteEnabled=true"
+        elif e == "win":
+            edit += ",showContextMenuOnMouseUp=true"
         settings = f"{settings},{edit}" if settings else edit
     if _touch(env):  # touch events and a touch screen
         flags += ["--touch-events=enabled", f"--blink-settings=maxTouchPoints={env.max_touch_points},{settings}"]
@@ -1363,12 +1377,21 @@ def chromium_flags(env: BrowserEnvironmentConfig, features: Iterable[str] = ()) 
     # browser feature, so content/child/runtime_features.cc turns it off after Blink's platform overrides too.
     if (env.api_features or {}).get("FencedFrames") is False:
         flags = disable_features(flags, *FENCED_FRAMES_DEPRECATION)
-    if re.search(r"\bChrome/159\.", env.user_agent or "") and api_platform(env) in {"android", "macos", "windows"}:
+    if api_platform(env) in {"android", "macos", "windows"}:
         flags = disable_features(flags, "SecurePaymentConfirmationBrowser", switch="--enable-features")
     if api_platform(env) == "android":
-        # Linux enables all three browser features. Android resamples at the WebAudio destination.
         flags = disable_features(
-            flags, "InstallElement", "WebAppInstallation", "WebAudioRemoveAudioDestinationResampler"
+            flags,
+            "ApproximateGeolocationPermission",
+            "AdditionalDelayMainJob:AdditionalDelay/100ms",
+            switch="--enable-features",
+        )
+        flags = disable_features(
+            flags,
+            "InstallElement",
+            "WebAppInstallation",
+            "WebAudioRemoveAudioDestinationResampler",
+            "SerialPortConnected",
         )
     if not trust_anchor_ids(env):  # Brave's and Samsung Internet's ClientHello: 16 extensions
         flags = disable_features(flags, "TLSTrustAnchorIDs")
@@ -1502,6 +1525,7 @@ ANDROID_DATE_FIELDS = "InputMultipleFieldsUI"
 # content/child/runtime_features.cc turns these off below an Android version (SDK P = Android 9, SDK U = Android 14).
 ANDROID_BELOW = {
     "DisplayCutoutAPI": 9,
+    "EyeDropperAPI": 17,
     "UnboundedElement": 14,
     "UnsafeUnboundedElementOnTheOpenWeb": 14,
     "UnsafeEscapingUnboundedElementOnTheOpenWeb": 14,
@@ -1544,6 +1568,8 @@ def blink_features(
     major = env.client_hints.platform_version.split(".")[0] if env.client_hints else ""
     if os_name == "android" and major.isdigit():
         older = {f for f, below in ANDROID_BELOW.items() if int(major) < below}
+    elif os_name == "android":
+        older.add("EyeDropperAPI")
     off = {ANDROID_DATE_FIELDS} if os_name == "android" and "android_date_chooser" in features else set()
     # the device's own state both ways, also where the build's set agrees: Google's variations seed turns some of them
     # by field trial (ForcedOn_GlobalPrivacyControlApi gave navigator.globalPrivacyControl a device did not have)

@@ -836,7 +836,10 @@ RTC_HEVC = r"""(async () => {
 
 
 @pytest.mark.skipif("webrtc_hevc" not in MANIFEST.get("features", []), reason="needs WebRTC HEVC")
-@pytest.mark.parametrize(("platform", "tx", "rx", "main10"), [("macos", 186, 180, 180), ("android", 153, 150, 153)])
+@pytest.mark.parametrize(
+    ("platform", "tx", "rx", "main10"),
+    [("macos", 186, 180, 180), ("android", 153, 150, 153), ("windows", 153, 150, 153)],
+)
 async def test_rtc_profiles_offer_and_first_available_encoder(api, container, page, platform, tx, rx, main10):
     def avc(profile, mode=1):
         return ["H264", f"level-asymmetry-allowed=1;packetization-mode={mode};profile-level-id={profile}"]
@@ -931,5 +934,72 @@ async def test_svg_path_distances(api, container, page, platform):
                 "macos": [70.3009262084961, 51.140193939208984, 235.56723022460938],
             }[platform]
         )
+    finally:
+        await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})
+
+
+PLATFORM_APIS = r"""(async () => {
+  let option = false
+  const position = await new Promise((ok,fail) => navigator.geolocation.getCurrentPosition(
+    p=>ok([p.coords.accuracy,'accuracyMode' in p,'accuracyMode' in p.coords]),
+    e=>fail(Error(e.message)), {get accuracyMode(){option=true;return 'approximate'},timeout:5000}))
+  const keys = await PaymentRequest.getSecurePaymentConfirmationCapabilities()
+  const payment = [keys.browserBoundKeyHardware,await PaymentRequest.securePaymentConfirmationAvailability(),
+      (await PublicKeyCredential.getClientCapabilities())['extension:payment']]
+  const connected = 'connected' in SerialPort.prototype
+  const installation = ['install' in navigator,'HTMLInstallElement' in window,'oninstallresult' in window]
+  const d = document.body.appendChild(document.createElement('div'))
+  d.lang = 'en-US'
+  d.style.cssText = 'width:6ch;font:16px/20px monospace;hyphens:auto'
+  d.textContent = 'internationalization'
+  const lines = d.offsetHeight
+  d.style.hyphens = 'none'
+  const hyphen = lines > d.offsetHeight
+  const eye = 'EyeDropper' in window
+  return {option,position,payment,connected,installation,hyphen,eye}
+})()"""
+
+
+@pytest.mark.skipif("offline_hyphenation" not in MANIFEST.get("features", []), reason="needs offline dictionaries")
+@pytest.mark.parametrize(("platform", "version"), [("android", 16), ("android", 17), ("macos", 26), ("windows", 19)])
+async def test_platform_permissions_and_features(api, container, page, platform, version):
+    android = platform == "android"
+    auth = platform == "macos"
+    env = {
+        **identity(platform),
+        "user_agent": UA[platform].format(major=158),
+        "client_hints": {**HINTS[platform], "platform_version": f"{version}.0.0"},
+        "geolocation": {"latitude": 0, "longitude": 0, "accuracy": 90},
+        "webauthn": {"uvpaa": auth},
+        "blocked_permissions": ["window-management"] if android else [],
+        "physical_memory": 4096,
+        "disable_background_networking": True,
+    }
+    p, sock = await start(api, container, env)
+    try:
+        assert (await control.call(sock, "navigate", {"url": page}))["ok"]
+        state = await run(sock, "navigator.permissions.query({name:'window-management'}).then(p=>p.state)")
+        assert state == ("denied" if android else "prompt")
+        await control.call(
+            sock,
+            "cdp",
+            {
+                "method": "Browser.grantPermissions",
+                "params": {"origin": page.rstrip("/"), "permissions": ["geolocation"]},
+            },
+        )
+        result = await run(sock, PLATFORM_APIS)
+        assert result["option"] is android
+        assert result["position"] == [90, False, False]
+        assert result["connected"] is not android
+        assert result["eye"] is (not android or version >= 17)
+        assert result["installation"] == [not android] * 3
+        assert result["payment"] == [
+            False,
+            "available" if auth else "unavailable-no-user-verifying-platform-authenticator",
+            True,
+        ]
+        assert result["hyphen"]
+        assert await run(sock, "performance.memory.jsHeapSizeLimit / 2**20") == (1048 if android else 2144)
     finally:
         await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})

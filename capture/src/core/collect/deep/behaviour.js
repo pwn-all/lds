@@ -1,6 +1,6 @@
 // Small answers that an engine picks by its operating system when it is built, not by what it is told: each is one line of
 // page code, asks for no permission and leaves nothing behind.
-import { guard } from './util.js'
+import { guard, sleep } from './util.js'
 
 /** f(element) with the element in the page, out of sight. */
 function shown(html, f) {
@@ -228,6 +228,32 @@ const QUESTIONS = {
     document.cookie = 'lds_p=; Secure; SameSite=None; Partitioned; Path=/; Max-Age=0'
     return kept
   },
+  // the members of an entry of the cookie store, and what a page hears when a partitioned cookie comes and goes
+  cookie_entries: async () => {
+    const heard = []
+    const names = (list) => list.filter((c) => c.name === 'lds_p').map((c) => Object.keys(c).join(' '))
+    const note = (e) => heard.push([names(e.changed), names(e.deleted)])
+    cookieStore.addEventListener('change', note)
+    document.cookie = 'lds_p=1; Secure; SameSite=None; Partitioned; Path=/; Max-Age=60'
+    await sleep(150)
+    const entry = await cookieStore.get('lds_p')
+    document.cookie = 'lds_p=; Secure; SameSite=None; Partitioned; Path=/; Max-Age=0'
+    await sleep(150)
+    cookieStore.removeEventListener('change', note)
+    return [entry && Object.keys(entry).join(' '), heard]
+  },
+  // a frame made of a buffer: which of its sizes and rows a visible part and a wider line leave
+  video_frame_of_buffer: () =>
+    [{ visibleRect: { x: 1, y: 1, width: 2, height: 2 } }, { layout: [{ offset: 4, stride: 20 }] }].map((init) => {
+      const data = Uint8Array.from({ length: 84 }, (_, i) => (i % 4 === 3 ? 255 : i * 3))
+      const f = new VideoFrame(data, { format: 'RGBA', codedWidth: 4, codedHeight: 4, timestamp: 0, ...init })
+      const g = make('canvas', { width: 1, height: 2 }).getContext('2d')
+      g.drawImage(f, 0, 0)
+      const { x, y, width, height } = f.visibleRect
+      const out = [f.codedWidth, f.codedHeight, x, y, width, height, f.displayWidth, f.displayHeight, ...g.getImageData(0, 0, 1, 2).data]
+      f.close()
+      return out
+    }),
   mdns_candidate: () =>
     new Promise((ok) => {
       const p = new RTCPeerConnection()

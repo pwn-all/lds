@@ -11,9 +11,10 @@ import { coreTimes, cssMath, engineLimits, instructionCosts, instructionSet, mat
 import { aiAvailability, cryptoRates, engineSurface, icu, interfaces, uiStrings, webCrypto } from './engine.js'
 import { computeBits, extraParameters, fixedFunction, floatBits, rasterOrder, shaderText } from './gpu.js'
 import { inputEvents, motionSamples, watchInput } from './input.js'
-import { audioEncoder, emePolicy, mediaGrid, rtcCodecs, rtcOffer, rtcPorts, videoEncoder } from './media.js'
+import { audioEncoder, emePolicy, mediaGrid, rtcCodecs, rtcOffer, rtcPorts, rtcSent, rtcStats, videoEncoder } from './media.js'
 import { drawGeometry, drawText } from '../render'
 import { canvasPixels, colorConversion, encodedImages, imageDecode, nativeControls, pathGeometry, textPixels } from './pixels.js'
+import { optionMembers } from './members.js'
 import { errorMessages } from './messages.js'
 import { fontMetrics, hyphenation } from './text.js'
 import { framePacing, timers } from './timing.js'
@@ -69,6 +70,7 @@ export function deepProbes(o: DeepOptions, parts?: DeepParts): DeepProbe[] {
     ['audio', 'render_samples', api('OfflineAudioContext, decodeAudioData()', renderSamples, 25000)],
     ['browser', 'interfaces', api('own members of every global interface', interfaces)],
     ['browser', 'engine_surface', api('built-ins, RegExp, CSS.supports(), entry types, policy features', engineSurface)],
+    ['browser', 'option_members', api('which members of its options each call reads, in order', optionMembers, 40000)],
     ['browser', 'icu', api('Intl, \\p{...}, String.prototype.normalize()', icu)],
     ['browser', 'ui_strings', api('validationMessage, <parsererror>, control widths', uiStrings)],
     ['browser', 'load_timing', measure('PerformanceNavigationTiming', loadTiming)],
@@ -82,6 +84,8 @@ export function deepProbes(o: DeepOptions, parts?: DeepParts): DeepProbe[] {
     ['capabilities', 'eme_policy', api('requestMediaKeySystemAccess(), getStatusForPolicy()', emePolicy, 60000)],
     ['capabilities', 'media_grid', api('MediaCapabilities and WebCodecs per codec, size and rate', () => mediaGrid(parts), 25000)],
     ['capabilities', 'rtc_offer', api('RTCPeerConnection.createOffer() without its ids, candidates without addresses', rtcOffer)],
+    ['capabilities', 'rtc_sent', api('RTCPeerConnection.createOffer(), createAnswer() with tracks: their stream lines, ids replaced', rtcSent)],
+    ['capabilities', 'rtc_stats', measure('RTCPeerConnection.getStats() before and in a loopback call: entries and members, addresses and ids left out', rtcStats, 20000)],
     ['capabilities', 'rtc_ports', measure('local ports of WebRTC host candidates', rtcPorts, 20000)],
     ['capabilities', 'motion_samples', measure('devicemotion, deviceorientation: every sample of 1.5 s', () => motionSamples())],
     ['capabilities', 'video_encoder', measure('VideoEncoder: 12 fixed frames per codec', videoEncoder, 45000)],

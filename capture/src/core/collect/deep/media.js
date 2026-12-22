@@ -481,6 +481,184 @@ export async function rtcOffer() {
 
 const stopAll = (s) => s && s.getTracks().forEach((t) => t.stop())
 
+/** What an offer and its answer say of the streams sent: the session's stream list and each section's msid, ssrc and ssrc-group lines,
+ *  in the browser's order. Ids become names by first appearance, so that only their pattern stays. */
+export function sentLines(sdp, names = new Map()) {
+  const named = (kind, id) => {
+    const k = kind + id
+    if (!names.has(k)) names.set(k, kind + ([...names.keys()].filter((x) => x.startsWith(kind)).length + 1))
+    return names.get(k)
+  }
+  const msid = (v) =>
+    v
+      .split(' ')
+      .map((x, i) => (x === '-' || !x ? x : named(i ? 'track' : 'stream', x)))
+      .join(' ')
+  const out = []
+  for (const l of sdp.split('\r\n')) {
+    let m
+    if (/^m=/.test(l)) out.push(l.split(' ')[0])
+    else if ((m = /^a=msid-semantic:( ?)(\S*)(.*)$/.exec(l)))
+      out.push(`a=msid-semantic:${m[1]}${m[2]}${m[3].replace(/[^ *]+/g, (x) => named('stream', x))}`)
+    else if ((m = /^a=msid:(.*)$/.exec(l))) out.push('a=msid:' + msid(m[1]))
+    else if ((m = /^a=ssrc-group:(\S+) (.*)$/.exec(l))) out.push(`a=ssrc-group:${m[1]} ${m[2].replace(/\d+/g, (x) => named('ssrc', x))}`)
+    else if ((m = /^a=ssrc:(\d+) ([a-z]+):?(.*)$/.exec(l)))
+      out.push(`a=ssrc:${named('ssrc', m[1])} ${m[2]}:${m[2] === 'cname' ? named('cname', m[3]) + ' of ' + m[3].length : msid(m[3])}`)
+    else if (/^a=(rid|simulcast|x-google)/.test(l)) out.push(l)
+  }
+  return out
+}
+
+/** The sent streams' lines of an offer with a canvas and a silent audio track in one stream, of a second one made before the first is
+ *  used, of the same after it is applied, and of an answer that sends a track without a stream. */
+export async function rtcSent() {
+  if (typeof RTCPeerConnection !== 'function' || !HTMLCanvasElement.prototype.captureStream) return null
+  const peers = []
+  let audio, stream
+  try {
+    peers.push(new RTCPeerConnection(), new RTCPeerConnection())
+    const [a, b] = peers
+    const c = document.createElement('canvas')
+    c.getContext('2d').fillRect(0, 0, 9, 9)
+    stream = c.captureStream(5)
+    audio = typeof AudioContext === 'function' ? new AudioContext() : null
+    const sound = audio && audio.createMediaStreamDestination().stream.getAudioTracks()[0]
+    if (sound) stream.addTrack(sound)
+    for (const t of [...stream.getAudioTracks(), ...stream.getVideoTracks()]) a.addTrack(t, stream)
+    const names = new Map()
+    const first = await a.createOffer()
+    const second = await a.createOffer()
+    await a.setLocalDescription(second)
+    const applied = await a.createOffer()
+    await b.setRemoteDescription(second)
+    b.addTrack(stream.getVideoTracks()[0])
+    const answer = await b.createAnswer()
+    return {
+      first: sentLines(first.sdp, names),
+      second: sentLines(second.sdp, names),
+      applied: sentLines(applied.sdp, names),
+      answer: sentLines(answer.sdp, names),
+    }
+  } catch (e) {
+    return { error: String(e).slice(0, 200) }
+  } finally {
+    for (const p of peers) p.close()
+    stopAll(stream)
+    if (audio) audio.close().catch(() => null)
+  }
+}
+
+/** A statistic's value as far as it says something of the engine and not of this call: names and states as they are, ids by their
+ *  first letters and length, anything with an address, a certificate or an own id only by its type. */
+export function statValue(key, v) {
+  if (typeof v === 'number') return Number.isInteger(v) ? 'int' : 'float'
+  if (typeof v !== 'string') return v && typeof v === 'object' ? Object.keys(v) : v
+  if (/(^id|Id)$/.test(key)) return `${v.slice(0, 2)}+${v.length - 2}`
+  if (/^(address|ip|url|relatedAddress|fingerprint|base64Certificate|usernameFragment|iceLocalUsernameFragment|trackIdentifier|label)$/.test(key)) return `string of ${v.length}`
+  return v
+}
+
+/** Every entry of a report in its order: [type and kind, its members in their order, what statValue() leaves of each]. */
+export const statShape = (report) =>
+  [...report.values()].map((s) => [s.type + (s.kind ? ':' + s.kind : ''), Object.fromEntries(Object.entries(s).map(([k, v]) => [k, statValue(k, v)]))])
+
+/** What an engine settles by itself in a call of this page's own canvas and tone, as numbers: the quantizer, the bytes and the time a
+ *  frame takes, the target rate, the delays of the jitter buffer (ms), the requests for a key frame. */
+export function statNumbers(report) {
+  const all = [...report.values()]
+  const of = (type, kind) => all.find((s) => s.type === type && s.kind === kind) ?? {}
+  const each = (sum, n, scale = 1) => (typeof sum === 'number' && n > 0 ? Math.round((sum / n) * scale * 100) / 100 : null)
+  const sent = of('outbound-rtp', 'video')
+  const received = (kind) => {
+    const s = of('inbound-rtp', kind)
+    const delay = (v) => each(v, s.jitterBufferEmittedCount, 1000)
+    return {
+      delay: [delay(s.jitterBufferDelay), delay(s.jitterBufferTargetDelay), delay(s.jitterBufferMinimumDelay)],
+      lost: s.packetsLost ?? null,
+      ...(kind === 'video' && { frames: s.framesDecoded ?? null, keys: s.keyFramesDecoded ?? null, qp: each(s.qpSum, s.framesDecoded), decode: each(s.totalDecodeTime, s.framesDecoded, 1000), asked: [s.firCount ?? null, s.pliCount ?? null, s.nackCount ?? null] }),
+    }
+  }
+  return {
+    codec: all.find((s) => s.id === sent.codecId)?.mimeType ?? null,
+    sent: { frames: sent.framesEncoded ?? null, keys: sent.keyFramesEncoded ?? null, qp: each(sent.qpSum, sent.framesEncoded), bytes: each(sent.bytesSent, sent.framesEncoded), encode: each(sent.totalEncodeTime, sent.framesEncoded, 1000), target: sent.targetBitrate ?? null, fps: sent.framesPerSecond ?? null },
+    audio_target: of('outbound-rtp', 'audio').targetBitrate ?? null,
+    video: received('video'),
+    audio: received('audio'),
+  }
+}
+
+/** getStats() of a new connection, of one with an offer applied, and of both ends of a call with a canvas, a tone and a data channel in
+ *  both directions: which entries and members the engine has, in its order. No address leaves the page. */
+export async function rtcStats(ms = 14000) {
+  if (typeof RTCPeerConnection !== 'function' || !HTMLCanvasElement.prototype.captureStream) return null
+  const end = performance.now() + ms
+  const step = (p) => limit(p, Math.max(1, end - performance.now()))
+  const peers = []
+  const streams = []
+  let audio, timer
+  try {
+    peers.push(new RTCPeerConnection(), new RTCPeerConnection())
+    const [a, b] = peers
+    const out = { fresh: statShape(await step(a.getStats())) }
+    const c = document.createElement('canvas')
+    c.width = 320
+    c.height = 240
+    const g = c.getContext('2d')
+    let n = 0
+    timer = setInterval(() => {
+      g.fillStyle = `hsl(${n++ * 7}, 80%, 50%)`
+      g.fillRect((n * 13) % 300, (n * 7) % 200, 90, 60)
+    }, 40)
+    audio = typeof AudioContext === 'function' ? new AudioContext() : null
+    for (const p of peers) {
+      const stream = c.captureStream(25)
+      streams.push(stream)
+      if (audio) {
+        const tone = audio.createOscillator()
+        const to = audio.createMediaStreamDestination()
+        tone.connect(to)
+        tone.start()
+        stream.addTrack(to.stream.getAudioTracks()[0])
+      }
+      p.ondatachannel = ({ channel }) => (channel.onmessage = () => channel.readyState === 'open' && channel.send('pong'))
+    }
+    a.onicecandidate = (e) => b.addIceCandidate(e.candidate || undefined).catch(() => {})
+    b.onicecandidate = (e) => a.addIceCandidate(e.candidate || undefined).catch(() => {})
+    const add = (p, stream) => [...stream.getAudioTracks(), ...stream.getVideoTracks()].forEach((t) => p.addTrack(t, stream))
+    add(a, streams[0])
+    const channel = a.createDataChannel('x')
+    channel.onopen = () => channel.send('ping')
+    await step(a.setLocalDescription())
+    out.offered = statShape(await step(a.getStats()))
+    await step(b.setRemoteDescription(a.localDescription))
+    add(b, streams[1])
+    await step(b.setLocalDescription())
+    await step(a.setRemoteDescription(b.localDescription))
+    const full = (r) => {
+      const of = (type, kind) => [...r.values()].find((s) => s.type === type && s.kind === kind)
+      return of('inbound-rtp', 'video')?.framesDecoded > 20 && (!audio || of('inbound-rtp', 'audio')?.packetsReceived > 20) && of('remote-inbound-rtp', 'video') && of('remote-outbound-rtp', 'video')
+    }
+    let reports
+    do {
+      await new Promise((k) => setTimeout(k, 250))
+      reports = [await step(a.getStats()), await step(b.getStats())]
+    } while (!reports.every(full) && end - performance.now() > 1500)
+    out.state = [a.connectionState, b.connectionState]
+    out.complete = reports.every(full)
+    out.caller = statShape(reports[0])
+    out.callee = statShape(reports[1])
+    out.numbers = reports.map(statNumbers)
+    return out
+  } catch (e) {
+    return { error: String(e).slice(0, 200) }
+  } finally {
+    clearInterval(timer)
+    for (const p of peers) p.close()
+    streams.forEach(stopAll)
+    if (audio) audio.close().catch(() => null)
+  }
+}
+
 /** With the camera already allowed and running: the WebRTC encoder's and decoder's implementation names per codec, over a loopback
  *  call of a canvas stream (Chrome names Android's codec component, VideoToolbox, Media Foundation). `camera`: the capture was
  *  allowed it; whether the page still is, is asked here, so that this never prompts. One deadline holds for all of it, within the

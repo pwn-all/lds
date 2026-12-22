@@ -9,7 +9,7 @@ import { behaviour } from '../src/core/collect/deep/behaviour.js'
 import { errorMessages } from '../src/core/collect/deep/messages.js'
 import { coreTimes } from '../src/core/collect/deep/cpu.js'
 import { readDevicesEarly, devicesBefore } from '../src/core/collect/deep/answers.js'
-import { rtcCodecs } from '../src/core/collect/deep/media.js'
+import { rtcCodecs, sentLines, statNumbers, statShape } from '../src/core/collect/deep/media.js'
 import { framePacing } from '../src/core/collect/deep/timing.js'
 import { fnv, guard, packed } from '../src/core/collect/deep/util.js'
 
@@ -170,4 +170,53 @@ test('the codec names never ask for the camera by themselves', async (t) => {
   t.after(() => { delete globalThis.RTCPeerConnection; delete globalThis.HTMLCanvasElement })
   assert.equal(await rtcCodecs(false), null)
   assert.equal(asked, 0)
+})
+
+test('the lines of sent streams keep their pattern and lose their ids', () => {
+  const names = new Map()
+  const sdp = (a, b) =>
+    ['v=0', 'a=msid-semantic: WMS st-1', 'm=video 9 UDP/TLS/RTP/SAVPF 96', 'a=ice-pwd:secret', 'a=msid:st-1 tr-1', 'a=msid:- tr-2',
+      `a=ssrc-group:FID ${a} ${b}`, `a=ssrc:${a} cname:abcdefghijklmnop`, `a=ssrc:${a} msid:st-1 tr-1`, `a=ssrc:${b} cname:abcdefghijklmnop`, ''].join('\r\n')
+  const want = (a, b) => ['a=msid-semantic: WMS stream1', 'm=video', 'a=msid:stream1 track1', 'a=msid:- track2', `a=ssrc-group:FID ${a} ${b}`,
+    `a=ssrc:${a} cname:cname1 of 16`, `a=ssrc:${a} msid:stream1 track1`, `a=ssrc:${b} cname:cname1 of 16`]
+  assert.deepEqual(sentLines(sdp(11, 22), names), want('ssrc1', 'ssrc2'))
+  assert.deepEqual(sentLines(sdp(33, 22), names), want('ssrc3', 'ssrc2'))
+})
+
+test('statistics keep their members and order, and neither an address nor an id', () => {
+  const report = new Map([
+    ['L', { id: 'IabcdEFGH', type: 'local-candidate', address: '192.0.2.7', port: 5000, candidateType: 'host', usernameFragment: 'abcd' }],
+    ['T', { id: 'T01', type: 'transport', dtlsState: 'connected', bytesSent: 5, selectedCandidatePairId: 'CPabcd' }],
+    ['O', { id: 'OT01V123', type: 'outbound-rtp', kind: 'video', ssrc: 123, totalEncodeTime: 0.5, qualityLimitationDurations: { none: 1, cpu: 0 }, active: true }],
+  ])
+  assert.deepEqual(statShape(report), [
+    ['local-candidate', { id: 'Ia+7', type: 'local-candidate', address: 'string of 9', port: 'int', candidateType: 'host', usernameFragment: 'string of 4' }],
+    ['transport', { id: 'T0+1', type: 'transport', dtlsState: 'connected', bytesSent: 'int', selectedCandidatePairId: 'CP+4' }],
+    ['outbound-rtp:video', { id: 'OT+6', type: 'outbound-rtp', kind: 'video', ssrc: 'int', totalEncodeTime: 'float', qualityLimitationDurations: ['none', 'cpu'], active: true }],
+  ])
+})
+
+test('the numbers of a call are averages of what its report has, and null for the rest', () => {
+  const report = new Map(
+    [
+      { id: 'COT01_96', type: 'codec', mimeType: 'video/H264' },
+      { id: 'OT01V1', type: 'outbound-rtp', kind: 'video', codecId: 'COT01_96', framesEncoded: 40, keyFramesEncoded: 1, qpSum: 900, bytesSent: 50000, totalEncodeTime: 0.1, targetBitrate: 600000, framesPerSecond: 25 },
+      { id: 'IT01V2', type: 'inbound-rtp', kind: 'video', framesDecoded: 30, keyFramesDecoded: 1, packetsLost: 0, firCount: 0, pliCount: 1, totalDecodeTime: 0.03, jitterBufferDelay: 0.6, jitterBufferTargetDelay: 0.9, jitterBufferMinimumDelay: 0.9, jitterBufferEmittedCount: 30 },
+    ].map((s) => [s.id, s]),
+  )
+  const none = [null, null, null]
+  assert.deepEqual(statNumbers(report), {
+    codec: 'video/H264',
+    sent: { frames: 40, keys: 1, qp: 22.5, bytes: 1250, encode: 2.5, target: 600000, fps: 25 },
+    audio_target: null,
+    video: { delay: [20, 30, 30], lost: 0, frames: 30, keys: 1, qp: null, decode: 1, asked: [0, 1, null] },
+    audio: { delay: none, lost: null },
+  })
+  assert.deepEqual(statNumbers(new Map()), {
+    codec: null,
+    sent: { frames: null, keys: null, qp: null, bytes: null, encode: null, target: null, fps: null },
+    audio_target: null,
+    video: { delay: none, lost: null, frames: null, keys: null, qp: null, decode: null, asked: none },
+    audio: { delay: none, lost: null },
+  })
 })

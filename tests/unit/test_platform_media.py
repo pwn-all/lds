@@ -390,7 +390,8 @@ def test_media_containers_enables_audio_3gpp_for_identities_that_support_it():
 @pytest.mark.parametrize("platform", ["macOS", "Android", "Windows"])
 def test_chrome_159_release_features_share_the_launch_switches(platform):
     ua = MAC["user_agent"].replace("157.", "159.") + (" Edg/159.0" if platform == "Windows" else "")
-    e = env(user_agent=ua, client_hints={"platform": platform}, disable_background_networking=True)
+    e = env(user_agent=ua, client_hints={"platform": platform}, disable_background_networking=True,
+            api_features={"FencedFrames": False})  # fmt: skip
     flags = emulation.chromium_flags(e)
     off = [f.split("=")[1].split(",") for f in flags if f.startswith("--disable-features=")]
     on = [f.split("=")[1].split(",") for f in flags if f.startswith("--enable-features=")]
@@ -398,7 +399,10 @@ def test_chrome_159_release_features_share_the_launch_switches(platform):
     assert set(emulation.FENCED_FRAMES_DEPRECATION) <= set(off[0])
     assert "FencedFrames" in off[0] and "NetworkTimeServiceQuerying" in off[0]
     assert "SecurePaymentConfirmationBrowser" in on[0]
-    assert not any("FencedFrames" in f for f in emulation.chromium_flags(env(**MAC)))
+    # a field trial, not a version: a Chrome 159 whose window has them, or that no capture describes, keeps them
+    for own in ({"FencedFrames": True}, None):
+        kept = env(user_agent=ua, client_hints={"platform": platform}, api_features=own)
+        assert not any("FencedFrames" in f for f in emulation.chromium_flags(kept)), own
 
 
 def test_measured_media_grid_is_sparse_and_keeps_the_older_codec_fallback():

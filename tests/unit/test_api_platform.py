@@ -332,6 +332,10 @@ def test_field_trial_apis_follow_the_devices_keys() -> None:
     assert r.env is not None
     own = r.env.api_features or {}
     assert {"GlobalPrivacyControlApi": True, "TopicsAPI": False, "XSLT": True}.items() <= own.items()
+    assert own["FencedFrames"] is False  # by the browser's feature (emulation.chromium_flags)
+    fenced = resolve(profile(), {"s1": snap("android_chrome", capabilities__global_keys={
+        **keys, "window": ["HTMLFencedFrameElement"]})}, lab_host("api_platform")).env  # fmt: skip
+    assert fenced is not None and (fenced.api_features or {})["FencedFrames"] is True
     flags = emulation.platform_flags(env(**ANDROID, api_features=own), {
         "features": ["api_platform"], "blink_features": {**TABLE, "Android": [*TABLE["Android"], "TopicsAPI"],
                                                          "Linux": [*TABLE["Linux"], "TopicsAPI"]}})  # fmt: skip

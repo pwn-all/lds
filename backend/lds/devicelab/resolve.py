@@ -893,6 +893,9 @@ GLOBAL_KEY_APIS = (
     ("document", "browsingTopics", "TopicsAPI"),
     # XSLT: off by default since Chrome 158 (XSLTSpecialTrial), on in a Chrome 157 by its seed or the XSLTEnabled policy
     ("window", "XSLTProcessor", "XSLT"),
+    # Fenced frames: removed by a field trial that reached some Chromes of every version from 157 to 159
+    # (emulation.chromium_flags: the browser's feature, not only Blink's)
+    ("window", "HTMLFencedFrameElement", "FencedFrames"),
 )
 NO_API_TABLE = (
     "this build's lds-build.json has no blink_features table (an older build): the session has the API set "

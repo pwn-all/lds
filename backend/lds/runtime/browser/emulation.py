@@ -1349,12 +1349,12 @@ def chromium_flags(env: BrowserEnvironmentConfig, features: Iterable[str] = ()) 
         flags = disable_features(flags, *QUIET_START_ON, switch="--enable-features")
     if env.webgl == "swiftshader":  # stock: Chrome on Windows and macOS rasters pages and 2D canvases with Skia
         flags = disable_features(flags, "SkiaGraphite")  # Graphite on Dawn over this GPU; Ganesh on ANGLE: SwiftShader
-    # Chrome 159's FencedFramesDeprecation / Disabled group. Disable the browser feature too,
-    # so content/child/runtime_features.cc also turns it off after Blink's platform overrides.
-    if re.search(r"\bChrome/159\.", env.user_agent or ""):
+    # Chrome's FencedFramesDeprecation / Disabled group where the device's Chrome was in it (its own window keys). The
+    # browser feature, so content/child/runtime_features.cc turns it off after Blink's platform overrides too.
+    if (env.api_features or {}).get("FencedFrames") is False:
         flags = disable_features(flags, *FENCED_FRAMES_DEPRECATION)
-        if api_platform(env) in {"android", "macos", "windows"}:
-            flags = disable_features(flags, "SecurePaymentConfirmationBrowser", switch="--enable-features")
+    if re.search(r"\bChrome/159\.", env.user_agent or "") and api_platform(env) in {"android", "macos", "windows"}:
+        flags = disable_features(flags, "SecurePaymentConfirmationBrowser", switch="--enable-features")
     if not trust_anchor_ids(env):  # Brave's and Samsung Internet's ClientHello: 16 extensions
         flags = disable_features(flags, "TLSTrustAnchorIDs")
     if not aac and sys.platform.startswith(("darwin", "win")):  # Chrome on Linux and ChromeOS has no AAC encoder

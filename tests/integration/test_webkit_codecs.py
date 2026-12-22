@@ -268,3 +268,62 @@ def test_video_element_and_explicit_planes(url, device):
     """
     result = page(url, script.replace("CLIP", base64.b64encode(clip).decode()), device=device)
     assert result == [["NV12", 4608, [64, 64]], ["I420", 4608, [64, 32, 32]]]
+
+
+def test_decoder_support_without_container_codec_entries(url, device):
+    script = """
+    const cfg = {sampleRate:48000, numberOfChannels:1};
+    const mp3 = await AudioDecoder.isConfigSupported({...cfg,codec:"mp3"});
+    const vp9 = await VideoDecoder.isConfigSupported({codec:"vp09.00.31.08"});
+    return JSON.stringify([mp3.supported,vp9.supported,document.createElement("video").canPlayType("video/webm")]);
+    """
+    sparse = {**device, "media_types": "audio/mp3 video/mp4:avc1"}
+    assert page(url, script, device=sparse) == [True, True, ""]
+
+
+def test_video_configuration_errors(url, device):
+    script = """
+    const results = [];
+    for(const cfg of [{codec:"unknown",width:64,height:48},{codec:"avc1.42001f",width:63,height:48}]) {
+        const supported = (await VideoEncoder.isConfigSupported(cfg)).supported;
+        results.push(await new Promise(resolve=>{
+            const enc = new VideoEncoder({output(){},error(e){resolve([supported,e.name,e.message,enc.state])}});
+            enc.configure(cfg);
+            enc.flush().then(()=>resolve("success"),()=>{});
+        }));
+    }
+    return JSON.stringify(results);
+    """
+    assert page(url, script, device=device) == [
+        [False, "NotSupportedError", "Codec is not supported", "closed"],
+        [False, "NotSupportedError", "H264 only supports even sized frames", "closed"],
+    ]
+
+
+def test_audio_support_in_window_frame_and_worker(url, device):
+    script = """
+    async function supports(w) {
+        return (await w.AudioEncoder.isConfigSupported({codec:"flac",sampleRate:48000,numberOfChannels:1})).supported;
+    }
+    const frame = document.body.appendChild(document.createElement("iframe"));
+    const code = supports.toString() + ";supports(self).then(v=>postMessage(v))";
+    const workerURL = URL.createObjectURL(new Blob([code], {type:"text/javascript"}));
+    const worker = new Worker(workerURL);
+    const inWorker = await new Promise((resolve,reject)=>{
+        worker.onmessage = e=>resolve(e.data); worker.onerror = reject;
+    });
+    worker.terminate();
+    URL.revokeObjectURL(workerURL);
+    return JSON.stringify([await supports(window),await supports(frame.contentWindow),inWorker]);
+    """
+    assert page(url, script, device=device) == [False, False, False]
+
+
+def test_stock_audio_encoder_support(url):
+    needs("safari_webcodecs", "0200")
+    script = """
+    const cfg = {sampleRate:48000,numberOfChannels:1,bitrate:96000};
+    return JSON.stringify(await Promise.all(["mp3","flac"].map(async codec=>
+        (await AudioEncoder.isConfigSupported({...cfg,codec})).supported)));
+    """
+    assert page(url, script) == [True, True]

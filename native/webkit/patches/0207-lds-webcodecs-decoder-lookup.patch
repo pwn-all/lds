@@ -1,0 +1,91 @@
+Subject: [PATCH] LDS: Resolve Safari WebCodecs decoders independently of container lists
+
+--- a/Source/WebCore/platform/AudioDecoder.cpp
++++ b/Source/WebCore/platform/AudioDecoder.cpp
+@@ -57,7 +57,7 @@ bool AudioDecoder::isCodecSupported(const StringView& codec)
+     bool result = false;
+ #if USE(GSTREAMER)
+     auto& scanner = GStreamerRegistryScanner::singleton();
+-    result = scanner.isCodecSupported(GStreamerRegistryScanner::Configuration::Decoding, codec.toString());
++    result = scanner.webCodecsDecoder(codec.toString());
+ #elif USE(AVFOUNDATION)
+     result = !!AudioDecoderCocoa::isCodecSupported(codec);
+ #endif
+--- a/Source/WebCore/platform/audio/gstreamer/AudioDecoderGStreamer.cpp
++++ b/Source/WebCore/platform/audio/gstreamer/AudioDecoderGStreamer.cpp
+@@ -97,7 +97,7 @@ void GStreamerAudioDecoder::create(const String& codecName, const Config& config
+     });
+ 
+     auto& scanner = GStreamerRegistryScanner::singleton();
+-    auto lookupResult = scanner.isCodecSupported(GStreamerRegistryScanner::Configuration::Decoding, codecName);
++    auto lookupResult = scanner.webCodecsDecoder(codecName);
+     if (!lookupResult) {
+         GST_WARNING("No decoder found for codec %s", codecName.utf8().data());
+         callback(makeUnexpected(makeString("No decoder found for codec "_s, codecName)));
+--- a/Source/WebCore/platform/graphics/gstreamer/GStreamerRegistryScanner.cpp
++++ b/Source/WebCore/platform/graphics/gstreamer/GStreamerRegistryScanner.cpp
+@@ -26,6 +26,7 @@
+ #include "GStreamerCodecUtilities.h"
+ #include "HEVCUtilities.h"
+ #include "GStreamerCommon.h"
++#include "LDSSafari.h"
+ #include "PlatformScreen.h"
+ #include "ScreenProperties.h"
+ #include <fnmatch.h>
+@@ -949,6 +950,23 @@ GStreamerRegistryScanner::CodecLookupResult GStreamerRegistryScanner::isCodecSup
+             return { false, nullptr };
+     }
+ 
++    return lookupCodec(configuration, codec, shouldCheckForHardwareUse, caseSensitive);
++}
++
++// LDS 0207. A container list may only say audio/mp3, or list VP9 as
++// "vp9" instead of "vp09". WebCodecs hands individual packets to a
++// decoder without a demuxer. Keep the normal factory and profile checks.
++GStreamerRegistryScanner::CodecLookupResult GStreamerRegistryScanner::webCodecsDecoder(const String& codec, bool usingHardware) const
++{
++    if (ldsSafari() && (codec == "mp3"_s || codec == "flac"_s || codec == "opus"_s || codec.startsWith("mp4a.40."_s)
++        || codec == "vp8"_s || codec.startsWith("vp09.00."_s) || codec.startsWith("av01.0."_s)
++        || codec.startsWith("avc1."_s) || codec.startsWith("hvc1."_s) || codec.startsWith("hev1."_s)))
++        return lookupCodec(Configuration::Decoding, codec, usingHardware, CaseSensitiveCodecName::Yes);
++    return isCodecSupported(Configuration::Decoding, codec, usingHardware);
++}
++
++GStreamerRegistryScanner::CodecLookupResult GStreamerRegistryScanner::lookupCodec(Configuration configuration, const String& codec, bool shouldCheckForHardwareUse, CaseSensitiveCodecName caseSensitive) const
++{
+     // If the codec is named like a mimetype (eg: video/avc) remove the "video/" part.
+     size_t slashIndex = codec.find('/');
+     String subType = slashIndex != notFound ? codec.substring(slashIndex + 1) : codec;
+--- a/Source/WebCore/platform/graphics/gstreamer/GStreamerRegistryScanner.h
++++ b/Source/WebCore/platform/graphics/gstreamer/GStreamerRegistryScanner.h
+@@ -102,6 +102,7 @@ public:
+         GRefPtr<GstElementFactory> factory;
+     };
+ 
++    CodecLookupResult webCodecsDecoder(const String&, bool usingHardware = false) const;
+     enum class CaseSensitiveCodecName : bool { No, Yes };
+     CodecLookupResult isCodecSupported(Configuration, const String& codec, bool usingHardware = false, CaseSensitiveCodecName = CaseSensitiveCodecName::Yes) const;
+     MediaPlayerEnums::SupportsType isContentTypeSupported(Configuration, const ContentType&, const Vector<ContentType>& contentTypesRequiringHardwareSupport, CaseSensitiveCodecName = CaseSensitiveCodecName::Yes) const;
+@@ -176,6 +177,7 @@ protected:
+     void fillMimeTypeSetFromCapsMapping(const ElementFactories&, const Vector<GstCapsWebKitMapping>&);
+ 
+ private:
++    CodecLookupResult lookupCodec(Configuration, const String&, bool, CaseSensitiveCodecName) const;
+     CodecLookupResult isAVC1CodecSupported(Configuration, const String& codec, bool shouldCheckForHardwareUse) const;
+     CodecLookupResult isHEVCCodecSupported(Configuration, const String& codec, bool shouldCheckForHardwareUse) const;
+ 
+--- a/Source/WebCore/platform/graphics/gstreamer/VideoDecoderGStreamer.cpp
++++ b/Source/WebCore/platform/graphics/gstreamer/VideoDecoderGStreamer.cpp
+@@ -114,10 +114,10 @@ void GStreamerVideoDecoder::create(const String& codecName, const Config& config
+ 
+     bool usingHardware = config.decoding == VideoDecoder::HardwareAcceleration::Yes;
+     auto& scanner = GStreamerRegistryScanner::singleton();
+-    auto lookupResult = scanner.isCodecSupported(GStreamerRegistryScanner::Configuration::Decoding, codecName, usingHardware);
++    auto lookupResult = scanner.webCodecsDecoder(codecName, usingHardware);
+     if (usingHardware && !lookupResult) {
+         GST_DEBUG("No hardware decoder found for codec %s, falling back to software", codecName.utf8().data());
+-        lookupResult = scanner.isCodecSupported(GStreamerRegistryScanner::Configuration::Decoding, codecName, false);
++        lookupResult = scanner.webCodecsDecoder(codecName, false);
+     }
+ 
+     if (!lookupResult) {

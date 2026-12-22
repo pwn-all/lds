@@ -1,0 +1,33 @@
+Subject: [PATCH] LDS: Resolve the focus ring in the profile color scheme
+
+--- a/Source/WebCore/rendering/adwaita/RenderThemeAdwaita.cpp
++++ b/Source/WebCore/rendering/adwaita/RenderThemeAdwaita.cpp
+@@ -25,6 +25,7 @@
+  */
+ 
+ #include "config.h"
++#include "LDSSafari.h"
+ #include "RenderThemeAdwaita.h"
+ 
+ #if USE(THEME_ADWAITA)
+@@ -199,8 +200,18 @@
+     return platformActiveListBoxSelectionForegroundColor(options);
+ }
+ 
+-Color RenderThemeAdwaita::platformFocusRingColor(OptionSet<StyleColorOptions>) const
+-{
++Color RenderThemeAdwaita::platformFocusRingColor(OptionSet<StyleColorOptions> options) const
++{
++    if (ldsSafari()) {
++        bool dark = options.contains(StyleColorOptions::UseDarkAppearance);
++        if (auto* value = getenv(dark ? "LDS_FOCUS_DARK" : "LDS_FOCUS_LIGHT"); value && strlen(value) == 8) {
++            auto rgba = static_cast<uint32_t>(strtoul(value, nullptr, 16));
++            return { SRGBA<uint8_t> { static_cast<uint8_t>(rgba >> 24), static_cast<uint8_t>(rgba >> 16), static_cast<uint8_t>(rgba >> 8), static_cast<uint8_t>(rgba) }, Color::Flags::Semantic };
++        }
++        if (ldsIOS())
++            return *ldsAppleSystemColor(true, CSSValueAppleSystemBlue, options);
++        return { dark ? SRGBA<uint8_t> { 26, 169, 255 } : SRGBA<uint8_t> { 0, 103, 244 }, Color::Flags::Semantic };
++    }
+     return systemFocusRingColor();
+ }
+ 

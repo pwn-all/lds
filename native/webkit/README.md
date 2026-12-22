@@ -116,3 +116,8 @@ one web process can use their private mDNS names to exchange data through Rice w
 Patch 0131 reads `LDS_SAFARI_PLATFORM` (`mac`, `iphone`, `ipad`) for Safari 27 and browsers on iOS 27.
 This selects the editing behavior before the first document and the iOS media buffer budget. The runner
 sets the corresponding WebKit preferences before view creation, including the worker preferences.
+
+Patches 0132–0138 select declarative push bindings, SVG and form control styles, focus colors, payment
+button CSS, text metrics and media controls. The declarative push preference is independent of the
+PushManager constructor. No push service is installed. `LDS_FOCUS_LIGHT` and `LDS_FOCUS_DARK` supply
+the captured focus ring in RRGGBBAA.

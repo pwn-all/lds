@@ -1819,6 +1819,14 @@ def webkit_device(docs: dict[str, DeviceSnapshotDoc], env: dict[str, Any] | None
         if modern:
             out["safari27"] = plat
         if version >= (27, 0) or modern:
+            colors = (docs.get("capabilities") or doc).value("capabilities", "apple_system_colors")
+            if isinstance(colors, dict):
+                out["focus_colors"] = {
+                    scheme: palette["-webkit-focus-ring-color"]
+                    for scheme, palette in colors.items()
+                    if isinstance(palette, dict) and "-webkit-focus-ring-color" in palette
+                }
+            out["declarative_push"] = "window" not in lists or "pushManager" in lists["window"]
             navigator = doc.value("platform", "navigator_platform")
             ua = str(doc.value("platform", "user_agent") or "")
             tablet = os_family == "ipados" or navigator in ("iPad", "MacIntel") or "iPad" in ua

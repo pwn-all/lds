@@ -35,3 +35,22 @@ def test_previous_release_and_stock_keep_platform_defaults():
     for device in ({}, engines.webkit_device(docs_of(safari_doc(**{"browser.version": "26.3"})))):
         assert "safari_platform" not in device
         assert "CoreMathML" not in webkit.device_switches(device)[1]
+
+
+def test_push_mixin_is_separate_from_the_constructor():
+    device = {"safari_platform": "iphone", "push": False}
+    assert "DeclarativeWebPush" not in webkit.device_switches(device)[1]
+    prefs = webkit.device_switches(device, {"safari_push"})[1]
+    assert prefs["DeclarativeWebPush"] and not prefs["PushAPI"]
+    device["declarative_push"] = False
+    assert not webkit.device_switches(device, {"safari_push"})[1]["DeclarativeWebPush"]
+
+
+def test_captured_focus_ring_is_scheme_specific():
+    colors = {"light": {"-webkit-focus-ring-color": "112233ff"}, "dark": {"-webkit-focus-ring-color": "bad"}}
+    doc = with_values(safari_doc(), **{"browser.version": "27.2", "capabilities.apple_system_colors": colors})
+    device = engines.webkit_device(docs_of(doc))
+    env = webkit.device_env(device, {"safari_platform", "focus_colors"})
+    assert env["LDS_FOCUS_LIGHT"] == "112233ff"
+    assert "LDS_FOCUS_DARK" not in env
+    assert webkit.device_switches(device, {"safari27"})[1]["LdsPayStyle"]

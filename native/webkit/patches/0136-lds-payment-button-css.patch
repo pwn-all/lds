@@ -1,0 +1,88 @@
+Subject: [PATCH] LDS: Parse payment button appearance and additional button types
+
+--- a/Source/WebCore/css/scripts/process-css-properties.py
++++ b/Source/WebCore/css/scripts/process-css-properties.py
+@@ -3206,6 +3206,13 @@
+                 props = json_value["properties"][name]["codegen-properties"]
+                 props.pop("enable-if", None)
+                 props["settings-flag"] = "ldsPayStyleEnabled"
++            for value in json_value["properties"]["-apple-pay-button-type"]["values"]:
++                if isinstance(value, dict) and value.get("enable-if") == "ENABLE_APPLE_PAY_NEW_BUTTON_TYPES":
++                    value.pop("enable-if")
++            for value in json_value["properties"]["appearance"]["values"]:
++                if isinstance(value, dict) and value.get("value") == "-apple-pay-button":
++                    value.pop("enable-if")
++                    value["settings-flag"] = "propertySettings.ldsPayStyleEnabled"
+         self.parsing_for_codegen = parsing_for_codegen
+         self.check_unused_grammars_values = check_unused_grammars_values
+         self.verbose = verbose
+--- a/Source/WebCore/css/CSSValueKeywords.in
++++ b/Source/WebCore/css/CSSValueKeywords.in
+@@ -934,7 +934,7 @@
+ slider-horizontal
+ slider-vertical
+ searchfield
+--apple-pay-button enable-if=ENABLE_APPLE_PAY
++-apple-pay-button enable-if=ENABLE_APPLE_PAY|LDS_APPLE_CSS
+ attachment enable-if=ENABLE_ATTACHMENT_ELEMENT
+ borderless-attachment enable-if=ENABLE_ATTACHMENT_ELEMENT
+ textarea
+@@ -1623,14 +1623,14 @@
+ check-out enable-if=ENABLE_APPLE_PAY|LDS_APPLE_CSS
+ book enable-if=ENABLE_APPLE_PAY|LDS_APPLE_CSS
+ subscribe enable-if=ENABLE_APPLE_PAY|LDS_APPLE_CSS
+-reload enable-if=ENABLE_APPLE_PAY&ENABLE_APPLE_PAY_NEW_BUTTON_TYPES
+-add-money enable-if=ENABLE_APPLE_PAY&ENABLE_APPLE_PAY_NEW_BUTTON_TYPES
+-top-up enable-if=ENABLE_APPLE_PAY&ENABLE_APPLE_PAY_NEW_BUTTON_TYPES
+-order enable-if=ENABLE_APPLE_PAY&ENABLE_APPLE_PAY_NEW_BUTTON_TYPES
+-rent enable-if=ENABLE_APPLE_PAY&ENABLE_APPLE_PAY_NEW_BUTTON_TYPES
+-support enable-if=ENABLE_APPLE_PAY&ENABLE_APPLE_PAY_NEW_BUTTON_TYPES
+-contribute enable-if=ENABLE_APPLE_PAY&ENABLE_APPLE_PAY_NEW_BUTTON_TYPES
+-tip enable-if=ENABLE_APPLE_PAY&ENABLE_APPLE_PAY_NEW_BUTTON_TYPES
++reload enable-if=ENABLE_APPLE_PAY&ENABLE_APPLE_PAY_NEW_BUTTON_TYPES|LDS_APPLE_CSS
++add-money enable-if=ENABLE_APPLE_PAY&ENABLE_APPLE_PAY_NEW_BUTTON_TYPES|LDS_APPLE_CSS
++top-up enable-if=ENABLE_APPLE_PAY&ENABLE_APPLE_PAY_NEW_BUTTON_TYPES|LDS_APPLE_CSS
++order enable-if=ENABLE_APPLE_PAY&ENABLE_APPLE_PAY_NEW_BUTTON_TYPES|LDS_APPLE_CSS
++rent enable-if=ENABLE_APPLE_PAY&ENABLE_APPLE_PAY_NEW_BUTTON_TYPES|LDS_APPLE_CSS
++support enable-if=ENABLE_APPLE_PAY&ENABLE_APPLE_PAY_NEW_BUTTON_TYPES|LDS_APPLE_CSS
++contribute enable-if=ENABLE_APPLE_PAY&ENABLE_APPLE_PAY_NEW_BUTTON_TYPES|LDS_APPLE_CSS
++tip enable-if=ENABLE_APPLE_PAY&ENABLE_APPLE_PAY_NEW_BUTTON_TYPES|LDS_APPLE_CSS
+ 
+ // font-synthesis
+ weight
+--- a/Source/WebCore/style/values/primitives/StyleKeyword+Mappings.h
++++ b/Source/WebCore/style/values/primitives/StyleKeyword+Mappings.h
+@@ -397,6 +397,13 @@
+     if (valueID == CSSValueAuto)
+         return StyleAppearance::Auto;
+ 
++#if !ENABLE(APPLE_PAY) && (PLATFORM(GTK) || PLATFORM(WIN))
++    // The keyword list includes the payment button. The platform appearance enum omits it.
++    if (valueID == CSSValueApplePayButton)
++        return StyleAppearance::Button;
++    if (valueID > CSSValueApplePayButton)
++        return StyleAppearance(valueID - CSSValueBase - 1 + static_cast<unsigned>(StyleAppearance::Base));
++#endif
+     return StyleAppearance(valueID - CSSValueBase + static_cast<unsigned>(StyleAppearance::Base));
+ }
+ 
+@@ -2147,7 +2154,7 @@
+ #undef FOR_EACH
+ 
+ #define TYPE ApplePayButtonType
+-#if !ENABLE(APPLE_PAY_NEW_BUTTON_TYPES)
++#if !ENABLE(APPLE_PAY_NEW_BUTTON_TYPES) && !PLATFORM(GTK) && !PLATFORM(WIN)
+ #define FOR_EACH(CASE) CASE(Plain) CASE(Buy) CASE(SetUp) CASE(Donate) CASE(CheckOut) CASE(Book) CASE(Subscribe)
+ #else
+ #define FOR_EACH(CASE) CASE(Plain) CASE(Buy) CASE(SetUp) CASE(Donate) CASE(CheckOut) CASE(Book) CASE(Subscribe) \
+--- a/Source/WebCore/platform/graphics/controls/ApplePayButtonPart.h
++++ b/Source/WebCore/platform/graphics/controls/ApplePayButtonPart.h
+@@ -39,7 +39,7 @@
+     CheckOut,
+     Book,
+     Subscribe,
+-#if ENABLE(APPLE_PAY_NEW_BUTTON_TYPES)
++#if ENABLE(APPLE_PAY_NEW_BUTTON_TYPES) || PLATFORM(GTK) || PLATFORM(WIN)
+     Reload,
+     AddMoney,
+     TopUp,

@@ -1,0 +1,138 @@
+Subject: [PATCH] LDS: Use menu renderers and post-layout corner radii for iOS selects
+
+--- a/Source/WebCore/html/HTMLSelectElement.cpp
++++ b/Source/WebCore/html/HTMLSelectElement.cpp
+@@ -26,6 +26,7 @@
+  */
+ 
+ #include "config.h"
++#include "LDSSafari.h"
+ #include "HTMLSelectElement.h"
+ 
+ #include "AXObjectCache.h"
+@@ -332,6 +333,8 @@
+ 
+ bool HTMLSelectElement::usesMenuList() const
+ {
++    if (ldsIOS())
++        return true;
+ #if !PLATFORM(IOS_FAMILY)
+     return !m_multiple && m_size <= 1;
+ #else
+@@ -341,6 +344,8 @@
+ 
+ bool HTMLSelectElement::usesMenuListDeprecated() const
+ {
++    if (ldsIOS())
++        return !m_multiple;
+ #if !PLATFORM(IOS_FAMILY)
+     return !m_multiple && m_size <= 1;
+ #else
+--- a/Source/WebCore/html/shadow/SelectFallbackButtonElement.cpp
++++ b/Source/WebCore/html/shadow/SelectFallbackButtonElement.cpp
+@@ -24,6 +24,7 @@
+  */
+ 
+ #include "config.h"
++#include "LDSSafari.h"
+ #include "SelectFallbackButtonElement.h"
+ 
+ #include "ContainerNodeInlines.h"
+@@ -50,7 +51,7 @@
+ 
+ WTF_MAKE_TZONE_ALLOCATED_IMPL(SelectFallbackButtonElement);
+ 
+-#if PLATFORM(IOS_FAMILY)
++#if PLATFORM(IOS_FAMILY) || PLATFORM(GTK)
+ static size_t selectedOptionCount(const HTMLSelectElement& selectElement)
+ {
+     size_t count = 0;
+@@ -93,11 +94,19 @@
+         selectElement->didUpdateActiveOption(optionIndex);
+     };
+ 
+-#if PLATFORM(IOS_FAMILY)
+-    if (selectElement->multiple()) {
++#if PLATFORM(IOS_FAMILY) || PLATFORM(GTK)
++    if (selectElement->multiple()
++#if PLATFORM(GTK)
++        && ldsIOS()
++#endif
++    ) {
+         size_t count = selectedOptionCount(selectElement);
+         if (count != 1) {
++#if PLATFORM(GTK)
++            applyText(makeString(count, " Items"_s));
++#else
+             applyText(htmlSelectMultipleItems(count));
++#endif
+             return;
+         }
+     }
+--- a/Source/WebCore/rendering/RenderTheme.cpp
++++ b/Source/WebCore/rendering/RenderTheme.cpp
+@@ -452,6 +452,8 @@
+ #if PLATFORM(IOS_FAMILY)
+         return StyleAppearance::MenulistButton;
+ #else
++        if (ldsIOS())
++            return StyleAppearance::MenulistButton;
+         return select->usesMenuList() ? StyleAppearance::Menulist : StyleAppearance::Listbox;
+ #endif
+     }
+--- a/Source/WebCore/rendering/RenderMenuList.h
++++ b/Source/WebCore/rendering/RenderMenuList.h
+@@ -48,7 +48,7 @@
+ 
+     void setOptionsChanged(bool changed) { m_needsOptionsWidthUpdate = changed; }
+ 
+-#if PLATFORM(IOS_FAMILY)
++#if PLATFORM(IOS_FAMILY) || PLATFORM(GTK)
+     void layout() override;
+ #endif
+ 
+--- a/Source/WebCore/rendering/RenderMenuList.cpp
++++ b/Source/WebCore/rendering/RenderMenuList.cpp
+@@ -23,6 +23,7 @@
+  */
+ 
+ #include "config.h"
++#include "LDSSafari.h"
+ #include "RenderMenuList.h"
+ 
+ #include "CSSFontSelector.h"
+@@ -253,7 +254,7 @@
+ }
+ #endif
+ 
+-#if PLATFORM(IOS_FAMILY)
++#if PLATFORM(IOS_FAMILY) || PLATFORM(GTK)
+ void RenderMenuList::layout()
+ {
+     RenderFlexibleBox::layout();
+@@ -271,8 +272,21 @@
+     //
+     // Note that similar adjustments are made in RenderSliderThumb, RenderButton
+     // and RenderTextControlSingleLine.
++#if PLATFORM(IOS_FAMILY)
+     RenderThemeIOS::adjustRoundBorderRadius(mutableStyle(), *this);
+-}
+-#endif
+-
+-}
++#else
++    if (!ldsIOS() || style().usedAppearance() != StyleAppearance::MenulistButton || style().hasExplicitlySetBorderRadius() || Style::hasImageInAnyLayer(style().backgroundLayers()))
++        return;
++    auto zoom = style().usedZoomForLength().value;
++    auto smaller = std::min(borderBoxWidth(), borderBoxHeight()) / zoom;
++    bool large = logicalHeight() >= 45;
++    using Radius = Style::LengthPercentage<CSS::NonnegativeUnzoomed>::Dimension;
++    Style::BorderRadiusValue radius { Radius { smaller * (large ? 0.35f / 2 : 0.5f) }, Radius { large ? smaller * (0.35f / 2) : logicalHeight() / zoom / 2 } };
++    if (!style().writingMode().isHorizontal())
++        radius.transpose();
++    mutableStyle().setBorderRadius(WTF::move(radius));
++#endif
++}
++#endif
++
++}

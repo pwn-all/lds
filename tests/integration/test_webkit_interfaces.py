@@ -225,3 +225,31 @@ def test_model_in_markup(url):  # noqa: F811
         device=profile(True),
     )
     assert result == [True, False, "", 300, 150, True, True, True, 0, True, 1, "orbit", "AbortError", "NetworkError", True]
+
+
+@pytest.mark.parametrize("modern", [True, False])
+def test_transport(url, modern):  # noqa: F811
+    needs("safari_transport", "0169")
+    result = page(
+        url,
+        """
+        const target = 'https://example.invalid/';
+        const invalid = (s, options) => {
+            try { new WebTransport(s, options); return ''; } catch (e) { return e.name; }
+        };
+        const t = new WebTransport(target);
+        const d = t.datagrams;
+        const errors = Promise.all([t.ready, t.closed].map(p =>
+            p.catch(e => [e instanceof WebTransportError, e.name, e.source, e.message])));
+        const types = ['responseHeaders' in t, 'exportKeyingMaterial' in t,
+            Object.hasOwn(WebTransportSendStream.prototype, 'getWriter'),
+            typeof WebTransportWriter === 'function' && Object.getPrototypeOf(WebTransportWriter) === WritableStreamDefaultWriter,
+            'incomingMaxBufferedDatagrams' in d, 'outgoingHighWaterMark' in d];
+        t.close();
+        return JSON.stringify([types, invalid('http://example.invalid'), invalid(target+'#a'),
+            invalid(target,{protocols:['abc','abc']}), await errors]);
+        """,
+        device=profile(modern),
+    )
+    error = [True, "WebTransportError", "session", ""]
+    assert result == [[modern] * 5 + [not modern], "SyntaxError", "SyntaxError", "SyntaxError", [error, error]]

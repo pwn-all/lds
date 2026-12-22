@@ -494,7 +494,7 @@ COMPARED: dict[str, tuple[Adapter, str]] = {
     "capabilities.global_keys": (
         "browser",
         "the window's, navigator's, element's, document's and computed-style keys are this session's engine version's "
-        "(a WebKit session on GTK or Windows has no WebTransport: that port's backend is a stub)",
+        "(WebTransport connections time out on GTK, and the Windows port lacks the API)",
     ),
     "capabilities.webrtc_codecs": (
         "browser",

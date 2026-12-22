@@ -1,0 +1,291 @@
+Subject: [PATCH] LDS: Select transport bindings and expire unconnected GTK sessions
+
+LDS-Features: safari_transport
+--- a/Source/WebCore/CMakeLists.txt
++++ b/Source/WebCore/CMakeLists.txt
+@@ -937,6 +937,7 @@ set(WebCore_NON_SVG_IDL_FILES
+     Modules/webtransport/WebTransportReliabilityMode.idl
+     Modules/webtransport/WebTransportSendGroup.idl
+     Modules/webtransport/WebTransportSendOptions.idl
++    Modules/webtransport/WebTransportWriter.idl
+     Modules/webtransport/WebTransportSendStream.idl
+     Modules/webtransport/WebTransportSendStreamOptions.idl
+     Modules/webtransport/WebTransportSendStreamStats.idl
+--- a/Source/WebCore/Modules/webtransport/WebTransport.cpp
++++ b/Source/WebCore/Modules/webtransport/WebTransport.cpp
+@@ -25,6 +25,7 @@
+ 
+ #include "config.h"
+ #include "WebTransport.h"
++#include "DeprecatedGlobalSettings.h"
+ 
+ #include "ContextDestructionObserverInlines.h"
+ #include "ContentSecurityPolicy.h"
+@@ -164,6 +165,15 @@ void WebTransport::initializeOverHTTP(SocketProvider& provider, ScriptExecutionC
+     if (CheckedPtr csp = context.contentSecurityPolicy(); !csp || !csp->allowConnectToSource(url, WTF::move(sourcePosition)))
+         return cleanupWithSessionError();
+ 
++    if (DeprecatedGlobalSettings::ldsTransportTimeoutEnabled()) {
++        m_datagrams->attachTo(*this);
++        m_handshakeTimer = protect(context.eventLoop())->scheduleTask(30_s, TaskSource::Networking, [protectedThis = Ref { *this }] {
++            if (protectedThis->m_state == State::Connecting)
++                protectedThis->cleanupWithSessionError();
++        });
++        return;
++    }
++
+     // FIXME: Rename SocketProvider to NetworkProvider or something to reflect that it provides a little more than just simple sockets. SocketAndTransportProvider?
+     auto [session, promise] = provider.initializeWebTransportSession(context, *this, url, options);
+     ASSERT(!m_session);
+@@ -453,6 +463,14 @@ static CString trimToValidUTF8Length1024(CString&& string)
+     }
+ }
+ 
++void WebTransport::exportKeyingMaterial(BufferSource&& label, BufferSource&& context, uint32_t length, Ref<DeferredPromise>&& promise)
++{
++    if (label.byteLength() > 255 || context.byteLength() > 255 || !length || length > 4096)
++        return promise->reject(ExceptionCode::RangeError);
++    // There is no established QUIC session on this port.
++    promise->reject(ExceptionCode::InvalidStateError);
++}
++
+ void WebTransport::cleanupWithSessionError()
+ {
+     cleanup(WebTransportError::create(WebTransportErrorOptions {
+@@ -463,6 +481,7 @@ void WebTransport::cleanupWithSessionError()
+ 
+ void WebTransport::cleanupContext()
+ {
++    m_handshakeTimer = nullptr;
+     // https://www.w3.org/TR/webtransport/#web-transport-context-cleanup-steps
+     // Use a suspendable event-loop task, not postTask: postTask would run during back/forward cache entry
+     // (frame detached, null global object) and drop the rejection; this instead runs on resume.
+@@ -492,6 +511,7 @@ void WebTransport::close(WebTransportCloseInfo&& closeInfo)
+ 
+ void WebTransport::cleanup(Ref<DOMException>&& exception, std::optional<WebTransportCloseInfo>&& closeInfo)
+ {
++    m_handshakeTimer = nullptr;
+     RefPtr context = scriptExecutionContext();
+     if (!context)
+         return;
+--- a/Source/WebCore/Modules/webtransport/WebTransport.h
++++ b/Source/WebCore/Modules/webtransport/WebTransport.h
+@@ -26,6 +26,8 @@
+ #pragma once
+ 
+ #include "ActiveDOMObject.h"
++#include "BufferSource.h"
++#include "EventLoop.h"
+ #include "WebTransportCongestionControl.h"
+ #include "WebTransportReliabilityMode.h"
+ #include "WebTransportSessionClient.h"
+@@ -45,6 +47,7 @@ class DOMException;
+ class DOMPromise;
+ class DatagramSource;
+ class DeferredPromise;
++class FetchHeaders;
+ class Exception;
+ class JSDOMGlobalObject;
+ class ReadableStream;
+@@ -89,6 +92,8 @@ public:
+     std::optional<uint16_t> NODELETE anticipatedConcurrentIncomingBidirectionalStreams();
+     void NODELETE setAnticipatedConcurrentIncomingBidirectionalStreams(std::optional<uint16_t>);
+     String& NODELETE protocol();
++    FetchHeaders* responseHeaders() const { return nullptr; }
++    void exportKeyingMaterial(BufferSource&&, BufferSource&&, uint32_t, Ref<DeferredPromise>&&);
+     DOMPromise& NODELETE closed();
+     DOMPromise& NODELETE draining();
+     void close(WebTransportCloseInfo&&);
+@@ -140,6 +145,7 @@ private:
+         Closed,
+         Failed
+     };
++    EventLoopTimerHandle m_handshakeTimer;
+     State m_state { State::Connecting };
+ 
+     using PromiseAndWrapper = const std::pair<const Ref<DOMPromise>, const Ref<DeferredPromise>>;
+--- a/Source/WebCore/Modules/webtransport/WebTransport.idl
++++ b/Source/WebCore/Modules/webtransport/WebTransport.idl
+@@ -38,6 +38,8 @@
+     attribute unsigned short? anticipatedConcurrentIncomingUnidirectionalStreams;
+     attribute unsigned short? anticipatedConcurrentIncomingBidirectionalStreams;
+     readonly attribute DOMString protocol;
++    [EnabledByDeprecatedGlobalSetting=LdsResponseHeadersEnabled] readonly attribute FetchHeaders? responseHeaders;
++    [EnabledByDeprecatedGlobalSetting=LdsTransportExportEnabled] Promise<Uint8Array> exportKeyingMaterial(BufferSource label, BufferSource context, unsigned long outputLength);
+     readonly attribute Promise<WebTransportCloseInfo> closed;
+     readonly attribute Promise<undefined> draining;
+     undefined close(optional WebTransportCloseInfo closeInfo = {});
+--- a/Source/WebCore/Modules/webtransport/WebTransportDatagramDuplexStream.idl
++++ b/Source/WebCore/Modules/webtransport/WebTransportDatagramDuplexStream.idl
+@@ -34,6 +34,8 @@
+     readonly attribute unsigned long maxDatagramSize;
+     attribute unrestricted double? incomingMaxAge;
+     attribute unrestricted double? outgoingMaxAge;
+-    attribute unsigned long incomingMaxBufferedDatagrams;
+-    attribute unsigned long outgoingMaxBufferedDatagrams;
++    [EnabledByDeprecatedGlobalSetting=LdsBufferedDatagramsEnabled] attribute unsigned long incomingMaxBufferedDatagrams;
++    [EnabledByDeprecatedGlobalSetting=LdsNoBufferedDatagramsEnabled, ImplementedAs=incomingMaxBufferedDatagrams] attribute unsigned long incomingHighWaterMark;
++    [EnabledByDeprecatedGlobalSetting=LdsBufferedDatagramsEnabled] attribute unsigned long outgoingMaxBufferedDatagrams;
++    [EnabledByDeprecatedGlobalSetting=LdsNoBufferedDatagramsEnabled, ImplementedAs=outgoingMaxBufferedDatagrams] attribute unsigned long outgoingHighWaterMark;
+ };
+--- a/Source/WebCore/Modules/webtransport/WebTransportSendStream.cpp
++++ b/Source/WebCore/Modules/webtransport/WebTransportSendStream.cpp
+@@ -29,7 +29,9 @@
+ #include "InternalWritableStream.h"
+ #include "JSDOMConvertDictionary.h"
+ #include "JSDOMPromiseDeferred.h"
++#include "JSWebTransportSendStream.h"
+ #include "JSWebTransportSendStreamStats.h"
++#include "JSWebTransportWriter.h"
+ #include "ScriptExecutionContextInlines.h"
+ #include "TaskSource.h"
+ #include "WebTransport.h"
+@@ -42,6 +44,23 @@
+ 
+ namespace WebCore {
+ 
++JSC::JSValue JSWebTransportSendStream::getWriter(JSC::JSGlobalObject& global, JSC::CallFrame& frame)
++{
++    return JSWritableStream::getWriter(global, frame);
++}
++
++// A transport without an established session cannot issue a writer.
++JSC::JSValue JSWebTransportWriter::atomicWrite(JSC::JSGlobalObject&, JSC::CallFrame&, Ref<DeferredPromise>&& promise)
++{
++    promise->reject(ExceptionCode::InvalidStateError);
++    return JSC::jsUndefined();
++}
++
++JSC::JSValue JSWebTransportWriter::commit(JSC::JSGlobalObject&, JSC::CallFrame&)
++{
++    return JSC::jsUndefined();
++}
++
+ // FIXME: use this to implement the check in the setter of https://www.w3.org/TR/webtransport/#dom-webtransportsendstream-sendgroup
+ 
+ ExceptionOr<Ref<WebTransportSendStream>> WebTransportSendStream::create(WebTransport& transport, JSDOMGlobalObject& globalObject, Ref<WebTransportSendStreamSink>&& sink, const WebTransportSendStreamOptions& options)
+--- a/Source/WebCore/Modules/webtransport/WebTransportSendStream.idl
++++ b/Source/WebCore/Modules/webtransport/WebTransportSendStream.idl
+@@ -31,5 +31,6 @@
+ ] interface WebTransportSendStream : WritableStream {
+     attribute WebTransportSendGroup? sendGroup;
+     attribute long long sendOrder;
++    [Custom, EnabledByDeprecatedGlobalSetting=LdsTransportOverrideEnabled] WebTransportWriter getWriter();
+     [CallWith=CurrentScriptExecutionContext] Promise<WebTransportSendStreamStats> getStats();
+ };
+--- /dev/null
++++ b/Source/WebCore/Modules/webtransport/WebTransportWriter.idl
+@@ -0,0 +1,10 @@
++[
++    EnabledByDeprecatedGlobalSetting=LdsTransportWriterEnabled,
++    EnabledBySetting=WebTransportEnabled,
++    Exposed=(Window,Worker),
++    JSBuiltin,
++    SecureContext
++] interface WebTransportWriter : WritableStreamDefaultWriter {
++    [Custom] Promise<undefined> atomicWrite(optional any chunk);
++    [Custom] undefined commit();
++};
+--- a/Source/WebCore/Sources.txt
++++ b/Source/WebCore/Sources.txt
+@@ -5312,6 +5312,7 @@ JSWebTransportReceiveStreamStats.cpp
+ JSWebTransportReliabilityMode.cpp
+ JSWebTransportSendGroup.cpp
+ JSWebTransportSendOptions.cpp
++JSWebTransportWriter.cpp
+ JSWebTransportSendStream.cpp
+ JSWebTransportSendStreamOptions.cpp
+ JSWebTransportSendStreamStats.cpp
+--- a/Source/WebCore/bindings/scripts/CodeGeneratorJS.pm
++++ b/Source/WebCore/bindings/scripts/CodeGeneratorJS.pm
+@@ -3247,7 +3247,10 @@ sub GenerateHeader
+     # - Add default header template and header protection
+     push(@headerContentHeader, GenerateHeaderContentHeader($interface));
+ 
+-    if ($hasParent) {
++    if ($hasParent && $interface->extendedAttributes->{JSBuiltin}) {
++        $headerIncludes{"JS" . $interface->parentType->name . ".h"} = 1;
++        $headerIncludes{"JSDOMPromiseDeferredForward.h"} = 1;
++    } elsif ($hasParent) {
+         $headerIncludes{"$parentClassName.h"} = 1;
+     } else {
+         $headerIncludes{"<WebCore/JSDOMWrapper.h>"} = 1;
+@@ -3293,7 +3296,7 @@ sub GenerateHeader
+     # Static create methods
+     push(@headerContent, "public:\n");
+     push(@headerContent, "    using Base = $parentClassName;\n");
+-    push(@headerContent, "    using DOMWrapped = $implType;\n") if $hasParent;
++    push(@headerContent, "    using DOMWrapped = $implType;\n") if $hasParent && !$interface->extendedAttributes->{JSBuiltin};
+ 
+     if ($interfaceName eq "DOMWindow") {
+         push(@headerContent, "    static $className* create(JSC::VM&, JSC::Structure*, Ref<$implType>&&, JSWindowProxy*);\n\n");
+@@ -9156,7 +9159,7 @@ sub HasJSBuiltinConstructor
+ {
+     my ($interface) = @_;
+ 
+-    return 1 if $interface->extendedAttributes->{JSBuiltin};
++    return 1 if $interface->extendedAttributes->{JSBuiltin} && (!$interface->parentType || @{$interface->constructors});
+ 
+     my $hasJSBuiltinConstuctor = 0;
+     my $hasNonJSBuiltinConstuctor = 0;
+--- a/Source/WebCore/page/DeprecatedGlobalSettings.cpp
++++ b/Source/WebCore/page/DeprecatedGlobalSettings.cpp
+@@ -247,6 +247,42 @@ bool DeprecatedGlobalSettings::ldsPaySetupEnabled()
+     return enabled;
+ }
+ 
++bool DeprecatedGlobalSettings::ldsTransportWriterEnabled()
++{
++    static const bool enabled = ldsSafariKey("+NativeTransportWriter,", "-NativeTransportWriter,", false);
++    return enabled;
++}
++
++bool DeprecatedGlobalSettings::ldsTransportExportEnabled()
++{
++    static const bool enabled = ldsSafariKey("+NativeTransportExport,", "-NativeTransportExport,", false);
++    return enabled;
++}
++
++bool DeprecatedGlobalSettings::ldsResponseHeadersEnabled()
++{
++    static const bool enabled = ldsSafariKey("+NativeResponseHeaders,", "-NativeResponseHeaders,", false);
++    return enabled;
++}
++
++bool DeprecatedGlobalSettings::ldsBufferedDatagramsEnabled()
++{
++    static const bool enabled = ldsSafariKey("+NativeBufferedDatagrams,", "-NativeBufferedDatagrams,", true);
++    return enabled;
++}
++
++bool DeprecatedGlobalSettings::ldsTransportOverrideEnabled()
++{
++    static const bool enabled = ldsSafariKey("+NativeTransportOverride,", "-NativeTransportOverride,", false);
++    return enabled;
++}
++
++bool DeprecatedGlobalSettings::ldsTransportTimeoutEnabled()
++{
++    static const bool enabled = ldsSafariKey("+NativeTransportTimeout,", "-NativeTransportTimeout,", false);
++    return enabled;
++}
++
+ bool DeprecatedGlobalSettings::ldsSVGEnabled()
+ {
+     static const bool enabled = ldsSafariKey("+NativeSVG,", "-NativeSVG,", ldsBeforeSafari27());
+--- a/Source/WebCore/page/DeprecatedGlobalSettings.h
++++ b/Source/WebCore/page/DeprecatedGlobalSettings.h
+@@ -130,6 +130,13 @@ public:
+     static bool ldsTouchGestureEnabled();
+     static bool ldsDigitalEnabled();
+     static bool ldsPaySetupEnabled();
++    static bool ldsTransportWriterEnabled();
++    static bool ldsTransportExportEnabled();
++    static bool ldsResponseHeadersEnabled();
++    static bool ldsBufferedDatagramsEnabled();
++    static bool ldsNoBufferedDatagramsEnabled() { return !ldsBufferedDatagramsEnabled(); }
++    static bool ldsTransportOverrideEnabled();
++    static bool ldsTransportTimeoutEnabled();
+     static bool ldsSVGEnabled();
+     static bool ldsQuotaEnabled();
+     static bool ldsPayErrorEnabled();

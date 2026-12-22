@@ -211,6 +211,11 @@ KEY_FEATURES = (
     ("window", "AuthenticatorAssertionResponse", "NativeAssertion"),
     ("window", "AuthenticatorAttestationResponse", "NativeAttestation"),
     ("window", "HTMLModelElement", "ModelElement"),
+    ("window", "WebTransportWriter", "NativeTransportWriter"),
+    ("WebTransport", "exportKeyingMaterial", "NativeTransportExport"),
+    ("WebTransport", "responseHeaders", "NativeResponseHeaders"),
+    ("WebTransportSendStream", "getWriter", "NativeTransportOverride"),
+    ("WebTransportDatagramDuplexStream", "incomingMaxBufferedDatagrams", "NativeBufferedDatagrams"),
     ("window", "browser", "EnvironmentNamespace"),
     ("window", "ApplePaySession", "EnvironmentApplePay"),
     ("window", "TouchEvent", "EnvironmentTouch"),
@@ -461,7 +466,8 @@ MATH_LIBRARY = "cr"  # lds-math/libcr.so in the prefix: CORE-MATH's correctly ro
 # CoreText with LDS_CORETEXT=mac (UAX #53 under morx, no optional ligature through a reordered cluster, morx machines
 # that skip deleted glyphs, an Arabic morx font's own mark advances, no AAT pair kerning across a mark).
 MANIFEST_FEATURES = frozenset({"apple_icu", "form_control_metrics", "capture_speakers", "webgpu_swiftshader",
-                               "safari_push", "webgpu_gpu_process", "webgl_gpu_process", "capture_groups",
+                               "safari_push", "safari_transport",
+                               "webgpu_gpu_process", "webgl_gpu_process", "capture_groups",
                                "noise_audio_realtime", "profile_noise_v3", "profile_noise_v4", "noise_webgl_export",
                                "webgpu_external_video", "camera_controls", "noise_readback_webgl",
                                "noise_parallel_rows", "webrtc_tcp_relay", "webrtc_turn_tls",
@@ -1154,7 +1160,8 @@ SAFARI273_MEMBERS = (
     "IteratorChunking", "IteratorIncludes", "IteratorJoin", "IntlEraMonthcode", "WasmMemory64",
     "CSSFontFaceMetricOverrideDescriptors", "TrackConfiguration", "NativeGPUError", "NativeGPUView", "NativeSubgroups",
     "LdsDuplex", "LdsRemoveTrack", "NativeZip", "LdsHyphenateChars", "NativeConditions", "NativeHighlights",
-    "NativeTransition", "NativePrecommit",
+    "NativeTransition", "NativePrecommit", "NativeTransportWriter", "NativeTransportExport",
+    "NativeResponseHeaders", "NativeTransportOverride", "NativeBufferedDatagrams",
 )  # fmt: skip
 
 
@@ -1174,6 +1181,7 @@ def _safari_features(device: dict[str, Any]) -> dict[str, bool]:
             EnvironmentMediaWorker=True,
             EnvironmentLegacyKeys=True,
             NativeBrowserReadonly=not modern,
+            WebTransport=True,
             ModelElement=modern or platform == "ios",
             NativeTouchGeometry=platform == "ios",
             NativeTouchGesture=platform == "ios",
@@ -1201,6 +1209,8 @@ def _safari_features(device: dict[str, Any]) -> dict[str, bool]:
         selected["SourceBufferChangeType"] = True
     known = {feature for _obj, _name, feature in KEY_FEATURES}
     selected.update({k: bool(on) for k, on in (device.get("key_features") or {}).items() if k in known})
+    if selected.get(WEBTRANSPORT) and sys.platform.startswith("linux"):
+        selected["NativeTransportTimeout"] = True
     return selected
 
 
@@ -1282,8 +1292,8 @@ def device_switches(device: dict[str, Any], have: Collection[str] = ()) -> tuple
         prefs["WebRTCH265Codec"] = True
     if device.get("webrtc_vp9_profile2"):
         prefs["WebRTCVP9Profile2Codec"] = True
-    if sys.platform != "darwin":  # GTK's and the Windows port's NetworkTransportSession is a stub: no session
-        prefs[WEBTRANSPORT] = False  # no window.WebTransport until a port has a backend (Cocoa's is Network.framework)
+    if sys.platform != "darwin" and not ("safari_transport" in have and selected.get("NativeTransportTimeout")):
+        prefs[WEBTRANSPORT] = False
     return features, prefs
 
 

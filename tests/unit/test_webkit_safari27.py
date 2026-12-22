@@ -291,3 +291,19 @@ def test_legacy_media_follows_measured_window():
     for names in [["Array"], ["Array", "WebKitMediaKeys"]]:
         d = device(safari_doc(), **{"browser.version": "27.2", "capabilities.global_keys": {"window": names}})
         assert ("legacy_encrypted_media" in webkit.device_switches(d, have)[0]) is ("WebKitMediaKeys" in names)
+
+
+@pytest.mark.skipif(webkit.sys.platform != "linux", reason="GTK transport")
+def test_webtransport_versions_and_inventory():
+    have = {"safari27", "safari_transport"}
+    for key in ("safari272", "safari27"):
+        d = {key: "ios"}
+        assert webkit.device_switches(d, have)[1]["WebTransport"]
+        assert not webkit.device_switches(d, {"safari27"})[1]["WebTransport"]
+        env = webkit.device_env(d, have)["LDS_SAFARI_KEYS"].split(",")
+        assert "+NativeTransportTimeout" in env
+        for member in ("TransportWriter", "ResponseHeaders", "TransportExport", "BufferedDatagrams", "TransportOverride"):
+            assert ("+" if key == "safari27" else "-") + "Native" + member in env
+        d["key_features"] = {"WebTransport": False, "NativeTransportWriter": False}
+        assert not webkit.device_switches(d, have)[1]["WebTransport"]
+        assert "-NativeTransportWriter," in webkit.device_env(d, have)["LDS_SAFARI_KEYS"]

@@ -111,3 +111,25 @@ def test_navigation_transition(url, modern):  # noqa: F811
         device=profile(modern),
     )
     assert values == (["function", "before", "#second", "added", "#second"] if modern else ["undefined", "#first"])
+
+
+@pytest.mark.parametrize("modern", [True, False])
+def test_touch_bindings(url, modern):  # noqa: F811
+    values = page(
+        url,
+        """
+        if (!window.Touch) return JSON.stringify([typeof TouchEvent, typeof TouchList]);
+        const t = document.createTouch(window, document.body, 4, 5, 6, 7, 8);
+        const l = document.createTouchList(t);
+        const e = new TouchEvent('touchmove',{touches:l,scale:2,rotation:30});
+        const before = [e.touches[0] === t,e.scale,e.rotation];
+        e.initTouchEvent('touchstart',true,true,window,0,0,0,0,0,false,true,false,false,l,l,l,1.5,90);
+        return JSON.stringify([...before,e.type,e.altKey,e.scale,e.rotation,t.touchType,t.force,
+            'webkitForce' in t,'radiusX' in t,'radiusY' in t,'rotationAngle' in t,'altitudeAngle' in t,'azimuthAngle' in t]);
+        """,
+        device=profile(modern),
+    )
+    if modern:
+        assert values == ["undefined", "undefined"]
+    else:
+        assert values == [True, 2, 30, "touchstart", True, 1.5, 90, "direct", 0, False, True, True, True, True, True]

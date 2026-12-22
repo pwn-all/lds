@@ -1,0 +1,227 @@
+Subject: [PATCH] LDS: derive touch geometry and two-finger gesture values on GTK
+
+--- a/Source/WebCore/dom/Touch.h
++++ b/Source/WebCore/dom/Touch.h
+@@ -36,6 +36,7 @@
+ #include <WebCore/DoublePoint.h>
+ #include <WebCore/EventTarget.h>
+ #include <WebCore/LayoutPoint.h>
++#include <wtf/MathExtras.h>
+ #include <wtf/RefCounted.h>
+ #include <wtf/RefPtr.h>
+ 
+@@ -67,6 +68,11 @@ public:
+     double webkitRadiusY() const { return m_radius.height(); }
+     float webkitRotationAngle() const { return m_rotationAngle; }
+     double twist() const { return m_twist; }
++    // The GTK contact is a finger. Its pointer pressure is independent of 3D Touch.
++    float force() const { return 0; }
++    String touchType() const { return "direct"_s; }
++    double altitudeAngle() const { return piOverTwoDouble; }
++    double azimuthAngle() const { return 0; }
+     float webkitForce() const { return m_force; }
+     const DoublePoint& absoluteLocation() const LIFETIME_BOUND { return m_absoluteLocation; }
+     Ref<Touch> cloneWithNewTarget(EventTarget*) const;
+--- a/Source/WebCore/dom/Touch.idl
++++ b/Source/WebCore/dom/Touch.idl
+@@ -40,8 +40,15 @@
+     // FIXME: `target` should not be nullable.
+     readonly attribute EventTarget?        target;
+     readonly attribute long                identifier;
+-    readonly attribute double              webkitRadiusX;
+-    readonly attribute double              webkitRadiusY;
+-    readonly attribute unrestricted float webkitRotationAngle;
+-    readonly attribute unrestricted float webkitForce;
++    [EnabledByDeprecatedGlobalSetting=LdsTouchGeometryEnabled, ImplementedAs=webkitRadiusX] readonly attribute double radiusX;
++    [EnabledByDeprecatedGlobalSetting=LdsTouchGeometryEnabled, ImplementedAs=webkitRadiusY] readonly attribute double radiusY;
++    [EnabledByDeprecatedGlobalSetting=LdsTouchGeometryEnabled, ImplementedAs=webkitRotationAngle] readonly attribute unrestricted float rotationAngle;
++    [EnabledByDeprecatedGlobalSetting=LdsTouchGeometryEnabled] readonly attribute unrestricted float force;
++    [EnabledByDeprecatedGlobalSetting=LdsTouchGeometryEnabled] readonly attribute DOMString touchType;
++    [EnabledByDeprecatedGlobalSetting=LdsTouchGeometryEnabled] readonly attribute double altitudeAngle;
++    [EnabledByDeprecatedGlobalSetting=LdsTouchGeometryEnabled] readonly attribute double azimuthAngle;
++    [EnabledByDeprecatedGlobalSetting=LdsNoTouchGeometryEnabled] readonly attribute double              webkitRadiusX;
++    [EnabledByDeprecatedGlobalSetting=LdsNoTouchGeometryEnabled] readonly attribute double              webkitRadiusY;
++    [EnabledByDeprecatedGlobalSetting=LdsNoTouchGeometryEnabled] readonly attribute unrestricted float webkitRotationAngle;
++    [EnabledByDeprecatedGlobalSetting=LdsNoTouchGeometryEnabled] readonly attribute unrestricted float webkitForce;
+ };
+--- a/Source/WebCore/dom/TouchEvent.cpp
++++ b/Source/WebCore/dom/TouchEvent.cpp
+@@ -53,12 +53,28 @@ TouchEvent::TouchEvent(TouchList* touches, TouchList* targetTouches, TouchList*
+ 
+ TouchEvent::TouchEvent(const AtomString& type, const Init& initializer, IsTrusted isTrusted)
+     : MouseRelatedEvent(EventInterfaceType::TouchEvent, type, initializer, isTrusted)
++    , m_scale(initializer.scale)
++    , m_rotation(initializer.rotation)
+     , m_touches(initializer.touches ? initializer.touches : TouchList::create())
+     , m_targetTouches(initializer.targetTouches ? initializer.targetTouches : TouchList::create())
+     , m_changedTouches(initializer.changedTouches ? initializer.changedTouches : TouchList::create())
+ {
+ }
+ 
++void TouchEvent::initTouchEvent(const AtomString& type, bool bubbles, bool cancelable, RefPtr<WindowProxy>&& view, int detail,
++    int, int, int, int, bool ctrl, bool alt, bool shift, bool meta, RefPtr<TouchList>&& touches,
++    RefPtr<TouchList>&& targetTouches, RefPtr<TouchList>&& changedTouches, float scale, float rotation)
++{
++    if (isBeingDispatched())
++        return;
++    initUIEvent(type, bubbles, cancelable, WTF::move(view), detail);
++    setModifierKeys(ctrl, alt, shift, meta);
++    setTouches(WTF::move(touches));
++    setTargetTouches(WTF::move(targetTouches));
++    setChangedTouches(WTF::move(changedTouches));
++    setGesture(scale, rotation);
++}
++
+ TouchEvent::~TouchEvent() = default;
+ 
+ } // namespace WebCore
+--- a/Source/WebCore/dom/TouchEvent.h
++++ b/Source/WebCore/dom/TouchEvent.h
+@@ -54,6 +54,8 @@ public:
+         RefPtr<TouchList> touches;
+         RefPtr<TouchList> targetTouches;
+         RefPtr<TouchList> changedTouches;
++        float scale { 1 };
++        float rotation { 0 };
+     };
+ 
+     static Ref<TouchEvent> create(const AtomString& type, const Init& initializer, IsTrusted isTrusted = IsTrusted::No)
+@@ -61,6 +63,11 @@ public:
+         return adoptRef(*new TouchEvent(type, initializer, isTrusted));
+     }
+ 
++    float scale() const { return m_scale; }
++    float rotation() const { return m_rotation; }
++    void setGesture(float scale, float rotation) { m_scale = scale; m_rotation = rotation; }
++    void initTouchEvent(const AtomString&, bool, bool, RefPtr<WindowProxy>&&, int, int, int, int, int,
++        bool, bool, bool, bool, RefPtr<TouchList>&&, RefPtr<TouchList>&&, RefPtr<TouchList>&&, float, float);
+     TouchList* touches() const { return m_touches.get(); }
+     TouchList* targetTouches() const { return m_targetTouches.get(); }
+     TouchList* changedTouches() const { return m_changedTouches.get(); }
+@@ -75,6 +82,8 @@ private:
+         RefPtr<WindowProxy>&&, const DoublePoint& globalLocation, OptionSet<Modifier>);
+     TouchEvent(const AtomString&, const Init&, IsTrusted);
+ 
++    float m_scale { 1 };
++    float m_rotation { 0 };
+     RefPtr<TouchList> m_touches;
+     RefPtr<TouchList> m_targetTouches;
+     RefPtr<TouchList> m_changedTouches;
+--- a/Source/WebCore/dom/TouchEvent.idl
++++ b/Source/WebCore/dom/TouchEvent.idl
+@@ -43,10 +43,21 @@
+     readonly attribute boolean shiftKey;
+     readonly attribute boolean altKey;
+     readonly attribute boolean metaKey;
++    [EnabledByDeprecatedGlobalSetting=LdsTouchGestureEnabled] readonly attribute unrestricted float scale;
++    [EnabledByDeprecatedGlobalSetting=LdsTouchGestureEnabled] readonly attribute unrestricted float rotation;
++    [EnabledByDeprecatedGlobalSetting=LdsTouchGestureEnabled] undefined initTouchEvent(
++        optional [AtomString] DOMString type = "", optional boolean bubbles = false, optional boolean cancelable = false,
++        optional WindowProxy? view = null, optional long detail = 0, optional long screenX = 0, optional long screenY = 0,
++        optional long clientX = 0, optional long clientY = 0, optional boolean ctrlKey = false, optional boolean altKey = false,
++        optional boolean shiftKey = false, optional boolean metaKey = false, optional TouchList? touches = null,
++        optional TouchList? targetTouches = null, optional TouchList? changedTouches = null,
++        optional unrestricted float scale = 1, optional unrestricted float rotation = 0);
+ };
+ 
+ dictionary TouchEventInit : EventModifierInit {
+     TouchList? touches = null;
+     TouchList? targetTouches = null;
+     TouchList? changedTouches = null;
++    [EnabledByDeprecatedGlobalSetting=LdsTouchGestureEnabled] unrestricted float scale = 1;
++    [EnabledByDeprecatedGlobalSetting=LdsTouchGestureEnabled] unrestricted float rotation = 0;
+ };
+--- a/Source/WebCore/page/DeprecatedGlobalSettings.cpp
++++ b/Source/WebCore/page/DeprecatedGlobalSettings.cpp
+@@ -223,6 +223,18 @@ bool DeprecatedGlobalSettings::ldsTransitionEnabled()
+     return enabled;
+ }
+ 
++bool DeprecatedGlobalSettings::ldsTouchGeometryEnabled()
++{
++    static const bool enabled = ldsSafariKey("+NativeTouchGeometry,", "-NativeTouchGeometry,", false);
++    return enabled;
++}
++
++bool DeprecatedGlobalSettings::ldsTouchGestureEnabled()
++{
++    static const bool enabled = ldsSafariKey("+NativeTouchGesture,", "-NativeTouchGesture,", false);
++    return enabled;
++}
++
+ bool DeprecatedGlobalSettings::ldsSVGEnabled()
+ {
+     static const bool enabled = ldsSafariKey("+NativeSVG,", "-NativeSVG,", ldsBeforeSafari27());
+--- a/Source/WebCore/page/DeprecatedGlobalSettings.h
++++ b/Source/WebCore/page/DeprecatedGlobalSettings.h
+@@ -125,6 +125,9 @@ public:
+     static bool ldsOldFontTechEnabled();
+     static bool ldsPrecommitEnabled();
+     static bool ldsTransitionEnabled();
++    static bool ldsTouchGeometryEnabled();
++    static bool ldsNoTouchGeometryEnabled() { return !ldsTouchGeometryEnabled(); }
++    static bool ldsTouchGestureEnabled();
+     static bool ldsSVGEnabled();
+     static bool ldsQuotaEnabled();
+     static bool ldsPayErrorEnabled();
+--- a/Source/WebCore/page/EventHandler.cpp
++++ b/Source/WebCore/page/EventHandler.cpp
+@@ -29,6 +29,8 @@
+ #include "config.h"
+ #include "LDSSafari.h"
+ #include "EventHandler.h"
++#include <numbers>
++#include "DeprecatedGlobalSettings.h"
+ 
+ #include "AXObjectCache.h"
+ #include "AutoscrollController.h"
+@@ -5677,6 +5679,25 @@ Expected<bool, RemoteFrameGeometryTransformer> EventHandler::handleTouchEvent(co
+             changedTouches[pointState].m_targets.add(touchTarget);
+         }
+     }
++    float scale = 1;
++    float rotation = 0;
++    if (DeprecatedGlobalSettings::ldsTouchGestureEnabled() && touches->length() >= 2) {
++        auto* a = touches->item(0);
++        auto* b = touches->item(1);
++        if (a->identifier() > b->identifier())
++            std::swap(a, b);
++        auto dx = b->clientX() - a->clientX();
++        auto dy = b->clientY() - a->clientY();
++        auto distance = std::hypot(dx, dy);
++        auto angle = std::atan2(dy, dx);
++        if (!m_initialGesture || m_initialGesture->first != a->identifier() || m_initialGesture->second != b->identifier() || !m_initialGesture->distance)
++            m_initialGesture = TouchGesture { a->identifier(), b->identifier(), distance, angle };
++        else {
++            scale = distance / m_initialGesture->distance;
++            rotation = std::remainder((angle - m_initialGesture->angle) * 180 / std::numbers::pi, 360.0);
++        }
++    } else
++        m_initialGesture.reset();
+     m_touchPressed = touches->length() > 0;
+     if (allTouchReleased)
+         m_originatingTouchPointDocument = nullptr;
+@@ -5700,6 +5721,7 @@ Expected<bool, RemoteFrameGeometryTransformer> EventHandler::handleTouchEvent(co
+ 
+             Ref<TouchEvent> touchEvent = TouchEvent::create(effectiveTouches.get(), targetTouches.get(), changedTouches[state].m_touches.get(),
+                 stateName, downcast<Node>(*target).document().windowProxy(), { }, event.modifiers());
++            touchEvent->setGesture(scale, rotation);
+             target->dispatchEvent(touchEvent);
+             swallowedEvent = swallowedEvent || touchEvent->defaultPrevented() || touchEvent->defaultHandled();
+         }
+--- a/Source/WebCore/page/EventHandler.h
++++ b/Source/WebCore/page/EventHandler.h
+@@ -767,6 +767,13 @@ private:
+ #endif
+     RefPtr<Document> m_originatingTouchPointDocument;
+     unsigned m_originatingTouchPointTargetKey { 0 };
++    struct TouchGesture {
++        int first;
++        int second;
++        double distance;
++        double angle;
++    };
++    std::optional<TouchGesture> m_initialGesture;
+     bool m_touchPressed { false };
+     RefPtr<Element> m_touchPressElement;
+     bool m_touchPressElementWasRemoved { false };

@@ -56,7 +56,7 @@ def test_device_metrics_touch_media_geolocation_are_switches():
     flags = emulation.chromium_flags(e)  # Chromium's own switches: touch (mobile implies it) and reduced motion
     assert "--touch-events=enabled" in flags and "--force-prefers-reduced-motion" in flags
     # an Android phone's editing behaviour rides along (one --blink-settings, Chromium reads the last)
-    edit = "editingBehaviorType=3,selectTrailingWhitespaceEnabled=false"
+    edit = "editingBehaviorType=3,selectTrailingWhitespaceEnabled=false,forceAndroidOverlayScrollbar=true"
     assert f"--blink-settings=maxTouchPoints=10,{emulation.TOUCH_SETTINGS},{edit}" in flags
     assert "--window-size=400,800" in flags
     plain = emulation.chromium_flags(env(touch=False, reduced_motion="no-preference"))
@@ -199,7 +199,7 @@ def test_flags_and_process_env():
         "webrtc": {"ip_handling_policy": "disable_non_proxied_udp"},
         "plugins": {"always_open_pdf_externally": None},
         "spellcheck": {"dictionary": None},  # background networking on: Chromium's own default language comes back
-        "webkit": {"webprefs": {"fonts": None, "encrypted_media_enabled": False}},
+        "webkit": {"webprefs": {"fonts": None, "encrypted_media_enabled": False, "minimum_logical_font_size": None}},
         "cpu_performance_tier_override": None,  # no thread count of its own: the host's class
         "intl": {"selected_languages": "fr-FR,fr", "accept_languages": "fr-FR,fr"},  # patch 0094 moves them
     }
@@ -478,7 +478,9 @@ def test_privacy_options_keep_the_browser_default_until_set(linux_host):
         "webrtc": {"ip_handling_policy": "disable_non_proxied_udp"},  # every profile
         "plugins": {"always_open_pdf_externally": None},
         "spellcheck": {"dictionary": None},
-        "webkit": {"webprefs": {"fonts": None, "encrypted_media_enabled": False}},  # Linux's generic families
+        "webkit": {
+            "webprefs": {"fonts": None, "encrypted_media_enabled": False, "minimum_logical_font_size": None}
+        },  # Linux's generic families
         "cpu_performance_tier_override": None,
         "intl": {"selected_languages": "en-US,en", "accept_languages": "en-US,en"},
     }
@@ -501,7 +503,9 @@ def test_privacy_options_flags_and_prefs(linux_host):
         "enable_do_not_track": True,
         "plugins": {"always_open_pdf_externally": None},
         "spellcheck": {"dictionary": None},
-        "webkit": {"webprefs": {"fonts": None, "encrypted_media_enabled": False}},  # Linux's generic families
+        "webkit": {
+            "webprefs": {"fonts": None, "encrypted_media_enabled": False, "minimum_logical_font_size": None}
+        },  # Linux's generic families
         "cpu_performance_tier_override": None,
         "intl": {"selected_languages": "en-US,en", "accept_languages": "en-US,en"},
     }
@@ -770,3 +774,48 @@ def test_cpu_performance_without_an_os_is_this_machines_class(monkeypatch):
     assert prefs(hardware_concurrency=8, client_hints={"platform": "macOS", "architecture": "x86"}) == 3
     monkeypatch.setattr(gpu, "sys", SimpleNamespace(platform="linux"))
     assert [prefs(hardware_concurrency=n) for n in (2, 8)] == [2, 3]
+
+
+@pytest.mark.parametrize(
+    ("tag", "mac", "win"),
+    [
+        ("en-US", 9, 6),
+        ("en-GB", 6, 6),
+        ("ru-RU", 6, 6),
+        *((tag, 10, 10) for tag in ("ar", "fa", "ja", "ko", "th")),
+        ("zh-CN", 12, 12),
+        ("zh-TW", 12, 12),
+    ],
+)
+def test_logical_font_minimum_uses_the_chrome_locale(tag, mac, win):
+    for platform, size in (("macOS", mac), ("Windows", win), ("Android", 6), ("Linux", None)):
+        e = env(client_hints={"platform": platform}, languages=["en-US"], locale=tag)
+        prefs = emulation.profile_prefs(e, "block")
+        assert prefs["webkit"]["webprefs"]["minimum_logical_font_size"] == size
+
+
+@pytest.mark.parametrize(("ram", "limit"), [(1024, 3), (1025, 10), (8192, 82), (12288, 123)])
+def test_android_stack_image_limit_and_subframe_settings(ram, limit):
+    e = env(client_hints={"platform": "Android"}, physical_memory=ram, js_arm64_frames=True)
+    flags = emulation.chromium_flags(e)
+    assert [f for f in flags if f.startswith("--js-flags=")] == [
+        "--js-flags=--stack-size=952 --lds-arm64-frames --wasm-stack-switching-stack-size=952"
+    ]
+    assert f"--max-decoded-image-size-mb={limit}" in flags
+    assert sum("forceAndroidOverlayScrollbar=true" in f for f in flags) == 1
+    table = {"Linux": [], "Android": ["UseLowQualityInterpolation"]}
+    assert "UseLowQualityInterpolation" in emulation.blink_features(e, table, frozenset())[0]
+    desktop = env(client_hints={"platform": "Windows"}, physical_memory=ram)
+    assert not any(
+        "forceAndroidOverlay" in f or "max-decoded-image" in f or "stack-size" in f
+        for f in emulation.chromium_flags(desktop)
+    )
+    assert "UseLowQualityInterpolation" not in emulation.blink_features(desktop, table, frozenset())[0]
+
+
+def test_mac_power_and_frame_flags_share_one_v8_switch(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
+    e = env(client_hints={"platform": "macOS"}, js_stack_kb=979, js_arm64_frames=True)
+    assert [f for f in emulation.chromium_flags(e) if f.startswith("--js-flags=")] == [
+        "--js-flags=--stack-size=979 --lds-arm64-frames --no-use-std-math-pow"
+    ]

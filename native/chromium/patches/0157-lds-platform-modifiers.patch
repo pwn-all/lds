@@ -1,0 +1,205 @@
+LDS-Features: platform_modifiers
+--- a/third_party/blink/public/common/lds_api_platform.h
++++ b/third_party/blink/public/common/lds_api_platform.h
+@@ -14,6 +14,7 @@
+ 
+ #include "base/command_line.h"
+ #include "base/time/time.h"
++#include "build/build_config.h"
+ 
+ namespace blink::lds {
+ 
+@@ -35,6 +36,12 @@
+   return platform;
+ }
+ 
++// Local Device Studio (patch 0157). Use the same modifier for Accel,
++// opening links and extending a selection.
++inline bool UsesMetaForShortcuts() {
++  return BUILDFLAG(IS_MAC) || GetApiPlatform() == ApiPlatform::kMac;
++}
++
+ inline bool ApiPlatformIsAndroid() {
+   return GetApiPlatform() == ApiPlatform::kAndroid;
+ }
+--- a/third_party/blink/renderer/core/editing/editing_behavior.cc
++++ b/third_party/blink/renderer/core/editing/editing_behavior.cc
+@@ -26,6 +26,8 @@
+ 
+ #include "third_party/blink/renderer/core/editing/editing_behavior.h"
+ 
++#include "third_party/blink/public/common/lds_api_platform.h"
++
+ #include "build/build_config.h"
+ #include "third_party/blink/public/common/input/web_input_event.h"
+ #include "third_party/blink/public/web/web_settings.h"
+@@ -266,6 +268,21 @@
+   uint32_t modifiers =
+       key_event->GetModifiers() & (kShiftKey | kAltKey | kCtrlKey | kMetaKey);
+ 
++#if BUILDFLAG(IS_LINUX)
++  // Cocoa normally handles Command-A in the application menu. Route it
++  // through the editor on Linux, where there is no Cocoa menu.
++  if (lds::UsesMetaForShortcuts() &&
++      key_event->GetType() == WebInputEvent::Type::kRawKeyDown &&
++      event.keyCode() == 'A') {
++    if (modifiers == kMetaKey) {
++      return "SelectAll";
++    }
++    if (modifiers == kCtrlKey) {
++      return nullptr;
++    }
++  }
++#endif
++
+   auto FindName = [=](HashMap<int, const char*>* map, int code) -> const char* {
+     int map_key = modifiers << 16 | code;
+     if (!map_key)
+@@ -317,6 +334,9 @@
+   // According to XKB map no keyboard combinations with ctrl key are mapped to
+   // printable characters, however we need the filter as the DomKey/text could
+   // contain printable characters.
++  if (lds::UsesMetaForShortcuts()) {
++    return ch >= 0x80 || (!event.metaKey() && (!event.ctrlKey() || event.altKey()));
++  }
+   if (event.ctrlKey())
+     return false;
+ #elif !BUILDFLAG(IS_WIN)
+--- a/third_party/blink/renderer/core/events/ui_event_with_key_state.cc
++++ b/third_party/blink/renderer/core/events/ui_event_with_key_state.cc
+@@ -20,6 +20,8 @@
+ 
+ #include "third_party/blink/renderer/core/events/ui_event_with_key_state.h"
+ 
++#include "third_party/blink/public/common/lds_api_platform.h"
++
+ #include "build/build_config.h"
+ #include "third_party/blink/renderer/bindings/core/v8/v8_event_modifier_init.h"
+ 
+@@ -76,11 +78,8 @@
+                                                         bool shift_key,
+                                                         bool alt_key,
+                                                         bool meta_key) {
+-#if BUILDFLAG(IS_MAC)
+-  const bool new_tab_modifier_set = meta_key;
+-#else
+-  const bool new_tab_modifier_set = ctrl_key;
+-#endif
++  const bool new_tab_modifier_set =
++      lds::UsesMetaForShortcuts() ? meta_key : ctrl_key;
+   new_tab_modifier_set_from_isolated_world_ |= new_tab_modifier_set;
+ }
+ 
+@@ -120,13 +119,8 @@
+       {"Alt", WebInputEvent::kAltKey},
+       {"Meta", WebInputEvent::kMetaKey},
+       {"AltGraph", WebInputEvent::kAltGrKey},
+-      {"Accel",
+-#if BUILDFLAG(IS_MAC)
+-       WebInputEvent::kMetaKey
+-#else
+-       WebInputEvent::kControlKey
+-#endif
+-      },
++      {"Accel", lds::UsesMetaForShortcuts() ? WebInputEvent::kMetaKey
++                                            : WebInputEvent::kControlKey},
+       {"Fn", WebInputEvent::kFnKey},
+       {"CapsLock", WebInputEvent::kCapsLockOn},
+       {"ScrollLock", WebInputEvent::kScrollLockOn},
+--- a/third_party/blink/renderer/core/html/forms/select_type.cc
++++ b/third_party/blink/renderer/core/html/forms/select_type.cc
+@@ -29,6 +29,8 @@
+ 
+ #include "third_party/blink/renderer/core/html/forms/select_type.h"
+ 
++#include "third_party/blink/public/common/lds_api_platform.h"
++
+ #include "build/build_config.h"
+ #include "third_party/blink/public/mojom/scroll/scroll_into_view_params.mojom-blink.h"
+ #include "third_party/blink/public/strings/grit/blink_strings.h"
+@@ -1350,11 +1352,9 @@
+     // Convert to coords relative to the list box if needed.
+     if (HTMLOptionElement* option = EventTargetOption(*mouse_event)) {
+       if (!option->IsDisabledFormControl()) {
+-#if BUILDFLAG(IS_MAC)
+-        const bool meta_or_ctrl = mouse_event->metaKey();
+-#else
+-        const bool meta_or_ctrl = mouse_event->ctrlKey();
+-#endif
++        const bool meta_or_ctrl = lds::UsesMetaForShortcuts()
++                                      ? mouse_event->metaKey()
++                                      : mouse_event->ctrlKey();
+         UpdateSelectedState(option, mouse_event->shiftKey()
+                                         ? SelectionMode::kRange
+                                         : meta_or_ctrl
+@@ -1497,12 +1497,9 @@
+       }
+     }
+ 
+-    bool is_control_key = false;
+-#if BUILDFLAG(IS_MAC)
+-    is_control_key = keyboard_event->metaKey();
+-#else
+-    is_control_key = keyboard_event->ctrlKey();
+-#endif
++    const bool is_control_key = lds::UsesMetaForShortcuts()
++                                    ? keyboard_event->metaKey()
++                                    : keyboard_event->ctrlKey();
+ 
+     if (select_->is_multiple_ && keyboard_event->keyCode() == ' ' &&
+         is_control_key && active_selection_end_) {
+--- a/third_party/blink/renderer/core/input/mouse_event_manager.cc
++++ b/third_party/blink/renderer/core/input/mouse_event_manager.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "third_party/blink/renderer/core/input/mouse_event_manager.h"
+ 
++#include "third_party/blink/public/common/lds_api_platform.h"
++
+ #include <cmath>
+ 
+ #include "base/metrics/histogram_functions.h"
+@@ -340,14 +342,14 @@
+   // We only prevent click event when the click may cause contextmenu to popup.
+   // However, we always send auxclick.
+   bool context_menu_event = false;
+-#if BUILDFLAG(IS_MAC)
+   // FIXME: The Mac port achieves the same behavior by checking whether the
+   // context menu is currently open in WebPage::mouseEvent(). Consider merging
+   // the implementations.
+-  if (mouse_event.button == WebPointerProperties::Button::kLeft &&
+-      mouse_event.GetModifiers() & WebInputEvent::Modifiers::kControlKey)
++  if (lds::UsesMetaForShortcuts() &&
++      mouse_event.button == WebPointerProperties::Button::kLeft &&
++      mouse_event.GetModifiers() & WebInputEvent::Modifiers::kControlKey) {
+     context_menu_event = true;
+-#endif
++  }
+ 
+   const bool should_dispatch_click_event =
+       click_count_ > 0 && !context_menu_event && mousedown_element_ &&
+--- a/third_party/blink/renderer/core/loader/navigation_policy.cc
++++ b/third_party/blink/renderer/core/loader/navigation_policy.cc
+@@ -30,6 +30,8 @@
+ 
+ #include "third_party/blink/renderer/core/loader/navigation_policy.h"
+ 
++#include "third_party/blink/public/common/lds_api_platform.h"
++
+ #include "build/build_config.h"
+ #include "third_party/blink/public/common/input/web_keyboard_event.h"
+ #include "third_party/blink/public/common/input/web_mouse_event.h"
+@@ -53,11 +55,8 @@
+                                                     bool shift,
+                                                     bool alt,
+                                                     bool meta) {
+-#if BUILDFLAG(IS_MAC)
+-  const bool new_tab_modifier = (button == 1) || meta;
+-#else
+-  const bool new_tab_modifier = (button == 1) || ctrl;
+-#endif
++  const bool new_tab_modifier =
++      (button == 1) || (lds::UsesMetaForShortcuts() ? meta : ctrl);
+   if (new_tab_modifier && alt && !shift) {
+     return kNavigationPolicySplitView;
+   }

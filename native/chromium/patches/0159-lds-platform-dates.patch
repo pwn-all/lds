@@ -1,0 +1,50 @@
+LDS-Features: platform_dates
+--- a/third_party/blink/renderer/platform/text/locale_icu.cc
++++ b/third_party/blink/renderer/platform/text/locale_icu.cc
+@@ -30,6 +30,9 @@
+ 
+ #include "third_party/blink/renderer/platform/text/locale_icu.h"
+ 
++#include "third_party/blink/public/common/lds_api_platform.h"
++#include "third_party/blink/renderer/platform/wtf/text/strcat.h"
++
+ #include <unicode/udatpg.h>
+ #include <unicode/udisplaycontext.h>
+ #include <unicode/uloc.h>
+@@ -293,6 +296,23 @@
+       GetDateFormatPattern(date_time_format_without_seconds);
+   udat_close(date_time_format_without_seconds);
+ 
++  // Local Device Studio (patch 0159). Keep the locale's hour cycle,
++  // field order and labels. Both validation and editing use these patterns.
++  const auto platform = lds::GetApiPlatform();
++  if (platform == lds::ApiPlatform::kMac || platform == lds::ApiPlatform::kWin) {
++    time_format_with_seconds_.Replace(0x202f, 0x20);
++    time_format_without_seconds_.Replace(0x202f, 0x20);
++    if (platform == lds::ApiPlatform::kWin) {
++      date_time_format_with_seconds_ =
++          StrCat({DateFormat(), " ", time_format_with_seconds_});
++      date_time_format_without_seconds_ =
++          StrCat({DateFormat(), " ", time_format_without_seconds_});
++    } else {
++      date_time_format_with_seconds_.Replace(0x202f, 0x20);
++      date_time_format_without_seconds_.Replace(0x202f, 0x20);
++    }
++  }
++
+   time_ampm_labels_ =
+       CreateLabelVector(medium_time_format_, UDAT_AM_PMS, UCAL_AM, 2);
+   if (time_ampm_labels_.empty()) {
+@@ -350,7 +370,11 @@
+ String LocaleIcu::ShortMonthFormat() {
+   if (!short_month_format_.IsNull())
+     return short_month_format_;
+-  short_month_format_ = GetFormatForSkeleton(locale_.c_str(), "yyyyMMM");
++  if (lds::GetApiPlatform() == lds::ApiPlatform::kWin) {
++    short_month_format_ = MonthFormat().Replace("MMMM", "MMM");
++  } else {
++    short_month_format_ = GetFormatForSkeleton(locale_.c_str(), "yyyyMMM");
++  }
+   return short_month_format_;
+ }
+ 

@@ -1,0 +1,76 @@
+LDS-Features: mac_layout
+--- a/third_party/blink/renderer/core/css/resolver/style_builder_converter.cc
++++ b/third_party/blink/renderer/core/css/resolver/style_builder_converter.cc
+@@ -25,6 +25,8 @@
+  */
+ #include "third_party/blink/renderer/core/css/resolver/style_builder_converter.h"
+ 
++#include "third_party/blink/public/common/lds_api_platform.h"
++
+ #include <algorithm>
+ #include <memory>
+ #include <optional>
+@@ -563,6 +565,12 @@
+       // If system-ui comes before BlinkMacSystemFont don't use-count.
+       count_blink_mac_system_font = false;
+     }
++#else
++    if (lds::GetApiPlatform() == lds::ApiPlatform::kMac &&
++        IsA<CSSFontFamilyValue>(*family) &&
++        family_name == font_family_names::kBlinkMacSystemFont) {
++      family_name = font_family_names::kSystemUi;
++    }
+ #endif
+ 
+     if (desc.generic_family == FontDescription::GenericFamilyType::kNoFamily) {
+--- a/third_party/blink/renderer/core/layout/layout_theme.cc
++++ b/third_party/blink/renderer/core/layout/layout_theme.cc
+@@ -21,6 +21,8 @@
+ 
+ #include "third_party/blink/renderer/core/layout/layout_theme.h"
+ 
++#include "third_party/blink/public/common/lds_api_platform.h"
++
+ #include "base/no_destructor.h"
+ #include "build/build_config.h"
+ #include "third_party/blink/public/common/lds_system_colors.h"
+@@ -925,6 +927,17 @@
+ 
+ Color LayoutTheme::FocusRingColor(
+     mojom::blink::ColorScheme color_scheme) const {
++  // Local Device Studio (patch 0158). LayoutThemeMac uses Chrome's
++  // renderer preference in light mode and its own color in dark mode.
++  if (lds::GetApiPlatform() == lds::ApiPlatform::kMac) {
++    if (ui::NativeTheme::GetInstanceForWeb()->preferred_contrast() ==
++        ui::NativeTheme::PreferredContrast::kMore) {
++      return Color::FromRGB(0x10, 0x10, 0x10);
++    }
++    return color_scheme == mojom::blink::ColorScheme::kDark
++               ? Color::FromRGB(0x99, 0xC8, 0xFF)
++               : Color::FromRGB(0x00, 0x5F, 0xCC);
++  }
+   if (color_scheme == mojom::blink::ColorScheme::kDark &&
+       RuntimeEnabledFeatures::
+           FocusRingRespectExplicitOutlineColorInDarkModeEnabled()) {
+--- a/third_party/blink/renderer/modules/canvas/htmlcanvas/canvas_context_creation_attributes_helpers.cc
++++ b/third_party/blink/renderer/modules/canvas/htmlcanvas/canvas_context_creation_attributes_helpers.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "third_party/blink/renderer/modules/canvas/htmlcanvas/canvas_context_creation_attributes_helpers.h"
+ 
++#include "third_party/blink/public/common/lds_api_platform.h"
++
+ #include "build/build_config.h"
+ #include "third_party/blink/renderer/bindings/core/v8/v8_canvas_tone_mapping.h"
+ #include "third_party/blink/renderer/bindings/modules/v8/v8_canvas_context_creation_attributes_module.h"
+@@ -37,7 +39,9 @@
+   // TODO(crbug.com/945835): enable desynchronized on Mac.
+   result.desynchronized = false;
+ #else
+-  result.desynchronized = result.desynchronized_specified;
++  // Keep the requested value for CanvasRenderingContext2DSettings.
++  result.desynchronized = result.desynchronized_specified &&
++                          lds::GetApiPlatform() != lds::ApiPlatform::kMac;
+ #endif
+   switch (attrs->colorType().AsEnum()) {
+     case V8CanvasPixelFormat::Enum::kUnorm8:

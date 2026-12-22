@@ -41,7 +41,9 @@ def test_a_phone_gets_its_class_display_media_xr_heap_and_android_icu_data():
     assert "lds-wheel" not in s and "lds-codecs-deny" not in s and "lds-system-colors" not in s
     flags = emulation.chromium_flags(env(**ANDROID))
     settings = next(f for f in flags if f.startswith("--blink-settings="))
-    assert settings.endswith(",editingBehaviorType=3,selectTrailingWhitespaceEnabled=false")
+    assert settings.endswith(
+        ",editingBehaviorType=3,selectTrailingWhitespaceEnabled=false,forceAndroidOverlayScrollbar=true"
+    )
     assert not any(f.startswith("--enable-features=") for f in flags)  # a phone has overlay scrollbars already
     # without patch 0049 nothing of it is passed (the browser would refuse an unknown switch), --lds-max-fps stays
     old = switches(env(**ANDROID, device_memory=8, max_fps=60), ALL - MEDIA)

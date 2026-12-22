@@ -1206,6 +1206,13 @@ BUILD_ONLY_FEATURES = frozenset(
         "bionic_path_length",  # patch 0152: --lds-libm=bionic for Blink path traversal
         "mac_hyphenation",  # patch 0144, --lds-api-platform=mac limits Minikin dictionaries
         "apple_shader_round",  # patch 0145, Metal rounding of exact halves with math_precise
+        "native_endings",  # patch 0156, native Blob and File text
+        "platform_modifiers",  # patch 0157, keyboard, selection and navigation
+        "mac_layout",  # patch 0158, focus ring, system font and low-latency canvas
+        "platform_dates",  # patch 0159, date and time controls
+        "platform_sampling",  # patch 0160, profiler interval
+        "android_page",  # patch 0161, viewport hints and browser bindings
+        "platform_font_names",  # patch 0162, family aliases and spacing
         "arm_simd_nan",  # patch 0163, ARM default NaNs in Wasm SIMD
         "linked_hlsl",  # patch 0165, translated source after linking
         "form_controls",  # patch 0155, --lds-api-platform=mac|win: form controls without Linux's own style sheet
@@ -1319,6 +1326,10 @@ def chromium_flags(env: BrowserEnvironmentConfig, features: Iterable[str] = ()) 
             js_flags.append("--lds-arm64-frames")
     if android(env):
         js_flags.append(f"--wasm-stack-switching-stack-size={ANDROID_STACK_KB}")
+        # The stock switch counts megapixels (four bytes per pixel). Android limits a
+        # decoded image to RAM / 25 bytes, or three megapixels on low-end devices.
+        if ram := physical_memory(env):
+            flags.append(f"--max-decoded-image-size-mb={3 if ram <= 1024 else round(ram / 100)}")
     if sys.platform.startswith("linux") and libm(env) == "cr" and "libm" not in env.host_classes:
         # V8 159's alternate pow uses LLVM libc's accurate double implementation,
         # including constant folding and optimized calls (ARM FMA with patch 0146).
@@ -1361,6 +1372,9 @@ def chromium_flags(env: BrowserEnvironmentConfig, features: Iterable[str] = ()) 
     if (e := editing(env)) is not None:  # the platform's selection and caret movement (stock setting)
         edit = f"editingBehaviorType={EDITING_TYPE[e]},selectTrailingWhitespaceEnabled={str(e == 'win').lower()}"
         settings = f"{settings},{edit}" if settings else edit
+    if android(env):
+        # Apply to every WebView, including cross-site subframes without a main-frame widget.
+        settings = ",".join(filter(None, (settings, "forceAndroidOverlayScrollbar=true")))
     if _touch(env):  # touch events and a touch screen
         flags += ["--touch-events=enabled", f"--blink-settings=maxTouchPoints={env.max_touch_points},{settings}"]
     elif settings:
@@ -1494,7 +1508,7 @@ API_FEATURES = frozenset(
         "CSSSystemAccentColor", "DigitalGoods", "DigitalGoodsV2_1", "DisplayCutoutAPI", "DocumentPictureInPictureAPI",
         "DocumentPictureInPicturePreferInitialPlacement", "DocumentPictureInPictureUserActivation", "ElementCapture",
         "EyeDropperAPI", "FileHandling", "FileSystemObserver", "FontAccess", "GetDisplayMedia", "InstallElement",
-        "MediaCapture",
+        "MediaCapture", "UseLowQualityInterpolation",
         "MediaStreamTrackWebSpeech", "NavigatorContentUtils", "NetInfoDownlinkMax", "NotificationConstructor",
         "NotificationContentImage", "OrientationEvent", "RegionCapture", "RemotePlaybackBackend",
         "RTCDiagnosticLogging", "WebBluetooth", "WebHID", "WebNFC", "WebShare", "WebSpeechRecognitionContext",
@@ -2081,6 +2095,22 @@ def cpu_performance(env: BrowserEnvironmentConfig) -> int | None:
     return chrome_ranges.cpu_performance_tier(hc, os_name, chrome_ranges.arm_cpu(os_name, _architecture(env)))
 
 
+def minimum_logical_font_size(env: BrowserEnvironmentConfig) -> int | None:
+    """Chrome's localized web preference in the profile's UI language."""
+    platform = chrome_ranges.target_os(env)
+    if platform == "android":
+        return 6  # WebPreferences default, no desktop font preference registered
+    if platform not in ("macos", "windows"):
+        return None
+    ui = exit_locale.chrome_locale(env.locale or env.languages[0], platform)
+    # locale_settings_{mac,win}.grd and platform_locale_settings/*.xtb.
+    if ui in {"zh-CN", "zh-TW"}:
+        return 12
+    if ui in {"ar", "fa", "ja", "ko", "th"}:
+        return 10
+    return 9 if platform == "macos" and ui == "en-US" else 6
+
+
 def profile_prefs(env: BrowserEnvironmentConfig, third_party_cookies: str) -> dict[str, Any]:
     """Chromium profile preferences merged into Default/Preferences before launch.
 
@@ -2126,6 +2156,7 @@ def profile_prefs(env: BrowserEnvironmentConfig, third_party_cookies: str) -> di
     # Protected content: Chrome 158's "Don't allow sites to use content protection services" unless
     # the profile allows it; requestMediaKeySystemAccess then rejects every key system but Clear Key, no CDM reached
     prefs["webkit"] = {"webprefs": {"fonts": fonts, "encrypted_media_enabled": bool(env.enable_widevine)}}
+    prefs["webkit"]["webprefs"]["minimum_logical_font_size"] = minimum_logical_font_size(env)
     # Chrome's own override of navigator.cpuPerformance (chrome_content_browser_client.cc, read for every
     # renderer at its start); None removes it, the host's class comes back
     prefs["cpu_performance_tier_override"] = cpu_performance(env)

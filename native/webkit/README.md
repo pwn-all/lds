@@ -158,3 +158,43 @@ On GTK the `safari_messages` feature uses the platform selected by `LDS_SAFARI_P
 Patches 0220–0221 link WGSLCore into WebKit and validate shaders in the GPU process before
 passing accepted code to Dawn. Run `tests/integration/test_webkit_safari_messages.py`
 against the installed build for page and worker diagnostics.
+
+## Partitioned cookies on Linux
+
+`0230-lds-partitioned-cookies.patch` adds `partitioned_cookies`. The runner sets
+`LDS_PARTITIONED_COOKIES` for WebKit identities from 26.2. Device Lab sessions
+keep their private, temporary stores. For persistent use pass the same private
+directory as `cookie_profile` to successive `webkit.run` or `webkit.Live.start`
+calls. Keep `cookies.sqlite` and `cookies.sqlite.chips` together when moving
+or clearing that stopped profile. On Linux, use
+`lds.services.webkit_cookies.export_profile(directory)`,
+`import_profile(directory, json_text)` and `clear_profile(directory)`
+with an initialized, stopped profile. These operations lock both jars
+together. The JSON includes HttpOnly cookies and must be kept private.
+Restoring merges persistent cookies and rejects an ambiguous partition.
+Device Lab's temporary sessions have no profile to export. The Chromium
+CDP cookie service cannot open a WebKit session.
+
+To test the store without building WebKit, set `SRC` to a patched tree and run
+the following from the repository root.
+
+```sh
+tmp=$(mktemp -d)
+c++ -std=c++23 -I"$SRC/Source/WebCore/platform/network/soup" native/webkit/tests/partitioned-cookies.cpp \
+    -o "$tmp/test" $(pkg-config --cflags --libs libsoup-3.0 sqlite3)
+"$tmp/test" "$tmp/cookies"
+```
+
+## External video textures on Linux
+
+Patch 0231 adds `external_texture` for WebKit identities from 26.2.
+`LDS_EXTERNAL_TEXTURE` enables snapshots of the video or WebCodecs frame
+in shared memory. Dawn samples the uploaded planes on the device that
+imported the texture. The GPU process checks dimensions and byte counts
+before upload. Run `tests/integration/test_webkit_external_texture.py`
+with ffmpeg and the patched prefix for render and compute readbacks.
+
+The companion Dawn patch `dawn/0232-lds-automatic-layout.patch` limits
+automatically inferred layouts to the requested device's bind group count.
+Include the Dawn dependency rebuild when installing 0231. A device with the
+default four groups otherwise rejects the internal array of sixteen slots.

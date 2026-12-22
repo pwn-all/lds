@@ -392,6 +392,8 @@ PRECISIONS = tuple(
 # it sets.
 PATCH_FEATURES = {
     "safari_platform": "LDS_SAFARI_PLATFORM",  # 0131: Mac, iPhone or iPad page defaults
+    "partitioned_cookies": "LDS_PARTITIONED_COOKIES",  # 0230: Soup CHIPS
+    "external_texture": "LDS_EXTERNAL_TEXTURE",  # 0231: Dawn video planes
     "safari27": "LDS_SAFARI_KEYS",  # 0109: Safari 27 WebKit and JavaScriptCore surface
     "safari272": "JSC_ldsSafari",  # 0181: the runtime rules of every Safari 27 release, and 27.2's own answers
     "audio_sample_rate": "LDS_AUDIO_SAMPLE_RATE",  # 0025: AudioContext.sampleRate and baseLatency
@@ -979,6 +981,10 @@ def device_env(device: dict[str, Any], features: Collection[str] = ()) -> dict[s
         out["LDS_CORETEXT"] = "ios"
     if (library := device.get("math_library")) in (MATH_LIBRARY, APPLE_MATH) and "math_library" in features:
         out["JSC_ldsMathLibrary"] = library if "math_library_apple" in features else MATH_LIBRARY
+    if not (MAC or WINDOWS) and "partitioned_cookies" in features and device.get("partitioned_cookies"):
+        out["LDS_PARTITIONED_COOKIES"] = "1"
+    if not (MAC or WINDOWS) and "external_texture" in features and device.get("external_texture"):
+        out["LDS_EXTERNAL_TEXTURE"] = "1"
     if "safari272" in features:
         if device.get("safari_platform"):
             out["JSC_ldsSafari"] = "true"
@@ -1705,6 +1711,7 @@ def run(
     cgroup: Path | float | None = None,
     webrtc_relay: int | None = None,
     device: dict[str, Any] | None = None,
+    cookie_profile: Path | None = None,
     permissions: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """One WebKit operation: load `url` with the profile `env` applied, then evaluate `script` (action "evaluate": an
@@ -1734,7 +1741,8 @@ def run(
     launch = _launch(env, url, action=action, script=script, standalone=standalone, audio_session=audio_session,
                      pointer=pointer, hover=hover, build_features=build_features, timeout_ms=timeout_ms,
                      settle_ms=settle_ms, proxy=proxy, bypass=bypass, trust=trust, cgroup=cgroup,
-                     webrtc_relay=webrtc_relay, device=device, webgl=webgl, permissions=permissions)  # fmt: skip
+                     webrtc_relay=webrtc_relay, device=device, webgl=webgl, permissions=permissions,
+                     cookie_profile=cookie_profile)  # fmt: skip
     with tempfile.TemporaryDirectory(prefix="lds-webkit-") as tmp_name, _session(launch, Path(tmp_name), font_dir):
         try:
             # UTF-8 both ways (the runner's stderr has WebKit's and GStreamer's messages): not Windows' code page
@@ -1800,6 +1808,7 @@ def _launch(
     webgl: dict[str, Any] | None = None,
     trust_proxy: bool = False,
     permissions: dict[str, str] | None = None,
+    cookie_profile: Path | None = None,
 ) -> _Launch:
     state, why = status()
     if state != "ok":
@@ -1855,6 +1864,13 @@ def _launch(
            "mock_capture": "LDS_CAPTURE_DEVICES" in params or "LDS_CAPTURE_LIST" in params,
            # a WKWebView app's window.webkit.messageHandlers (the stock API), with Chrome for iOS's scripts (0051)
            "message_handlers": list(CRIOS_HANDLERS) if "LDS_CRIOS_SCRIPTS" in params else []}  # fmt: skip
+    # Device Lab sessions are private. Only a caller with an explicit persistent
+    # profile may supply a cookie directory. Never take it from the page or capture.
+    if cookie_profile is not None:
+        if "LDS_PARTITIONED_COOKIES" not in params:
+            raise WebKitUnavailable("the WebKit profile needs partitioned cookie support")
+        cookie_profile.mkdir(parents=True, exist_ok=True, mode=0o700)
+        req["cookie_db"] = str(cookie_profile.resolve() / "cookies.sqlite")
     # drive the virtual display at the device's own resolution so screen.width/height match (not the xvfb default);
     # a retina device (device_scale_factor 2) runs at 2x physical pixels with GDK_SCALE so devicePixelRatio is 2 too.
     screen = env.get("screen") or {}
@@ -1863,6 +1879,8 @@ def _launch(
     scale = int(dsf) if float(dsf) == int(dsf) and int(dsf) >= 1 else 1  # GDK scale is integer-only
     where = prefix()
     procenv = {**os.environ, **(runner_env(where) if where else {})}
+    procenv.pop("LDS_PARTITIONED_COOKIES", None)
+    procenv.pop("LDS_EXTERNAL_TEXTURE", None)
     for var in ("LDS_GPU_ARITHMETIC", "LDS_SAFARI_GPU", "LDS_SWIFTSHADER_FP16"):
         procenv.pop(var, None)
     for var in ("LDS_WEBRTC_UDP_RELAY", "LDS_NEXT_HOP_HEADER", "LDS_ICE_PORTS", "LDS_SAFARI_RTC", "LDS_WEBRTC_CODECS"):

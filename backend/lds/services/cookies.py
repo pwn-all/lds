@@ -27,7 +27,9 @@ REFUSED = (
 
 def _key(c: dict[str, Any]) -> tuple[Any, ...]:
     """A cookie as Storage.getCookies reports it: a leading dot marks a domain cookie, none a host-only one."""
-    return c["name"], c["value"], c["domain"].lower(), c.get("path", "/"), bool(c.get("partitionKey"))
+    key = c.get("partitionKey") or {}
+    partition = key.get("topLevelSite"), key.get("hasCrossSiteAncestor", False), bool(c.get("partitionKeyOpaque"))
+    return c["name"], c["value"], c["domain"].lower(), c.get("path", "/"), partition
 
 
 def cookie_param(d: Any, now: float) -> dict[str, Any]:
@@ -68,8 +70,8 @@ def cookie_param(d: Any, now: float) -> dict[str, Any]:
             "topLevelSite": key["topLevelSite"],
             "hasCrossSiteAncestor": key.get("hasCrossSiteAncestor") is True,
         }
-    elif key is not None:
-        raise ValueError("bad partitionKey")
+    elif key is not None or d.get("partitioned") or d.get("partitionKeyOpaque"):
+        raise ValueError("missing or invalid partitionKey")
     return out
 
 
@@ -130,7 +132,7 @@ def to_netscape(cookies: list[dict[str, Any]]) -> tuple[str, int]:
     lines = ["# Netscape HTTP Cookie File", f"# LDS export. WARNING: {WARNING}."]
     omitted = 0
     for c in cookies:
-        if c.get("partitionKey"):
+        if c.get("partitionKey") or c.get("partitionKeyOpaque") or c.get("partitioned"):
             omitted += 1
             continue
         domain = c["domain"]

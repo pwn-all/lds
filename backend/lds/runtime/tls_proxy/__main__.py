@@ -79,6 +79,7 @@ def main(argv: list[str] | None = None) -> int:
     spec = json.loads(path.read_text(encoding="utf-8"))
     path.unlink(missing_ok=True)
     proxy = TlsProxy(ca_dir=spec["ca_dir"], impersonate=str(spec["impersonate"]))
+    proxy.partitioned_cookies = bool(spec.get("partitioned_cookies"))
     proxy.header_order = spec.get("header_order")  # Chrome on iOS's order (profiles.header_order_for)
     proxy.h3 = bool(spec.get("h3"))  # the namespace's own UDP: the tunnel, or the tun relay to the SOCKS5 proxy
     if spec.get("gateway"):

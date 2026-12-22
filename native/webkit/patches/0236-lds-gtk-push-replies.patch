@@ -1,0 +1,77 @@
+Subject: [PATCH] LDS: handle GTK push IPC when the notification service is absent
+
+--- a/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.cpp
++++ b/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.cpp
+@@ -76,6 +76,9 @@
+ #include "WebSharedWorkerServerToContextConnectionMessages.h"
+ #include "WebsiteDataStoreParameters.h"
+ #include <WebCore/ClientOrigin.h>
++#if ENABLE(DECLARATIVE_WEB_PUSH)
++#include <WebCore/PushPermissionState.h>
++#endif
+ #include <WebCore/Cookie.h>
+ #include <WebCore/CookieJar.h>
+ #include <WebCore/CookieStoreGetOptions.h>
+@@ -2071,6 +2074,7 @@ void NetworkConnectionToWebProcess::navigatorSubscribeToPushService(URL&& scopeU
+         return;
+     }
+ 
++#if ENABLE(WEB_PUSH_NOTIFICATIONS)
+     auto registrableDomain = RegistrableDomain(scopeURL);
+     session->notificationManager().subscribeToPushService(WTF::move(scopeURL), WTF::move(applicationServerKey), [weakThis = WeakPtr { *this }, completionHandler = WTF::move(completionHandler), registrableDomain = WTF::move(registrableDomain)](auto&& result) mutable {
+         if (RefPtr resourceLoadStatistics = weakThis && weakThis->networkSession() ? weakThis->networkSession()->resourceLoadStatistics() : nullptr; result && resourceLoadStatistics) {
+@@ -2080,6 +2084,11 @@ void NetworkConnectionToWebProcess::navigatorSubscribeToPushService(URL&& scopeU
+         }
+         completionHandler(WTF::move(result));
+     });
++#else
++    UNUSED_PARAM(scopeURL);
++    UNUSED_PARAM(applicationServerKey);
++    completionHandler(makeUnexpected(ExceptionData { ExceptionCode::AbortError, "No connection to push daemon"_s }));
++#endif
+ }
+ 
+ void NetworkConnectionToWebProcess::navigatorUnsubscribeFromPushService(URL&& scopeURL, const PushSubscriptionIdentifier& subscriptionIdentifier, CompletionHandler<void(Expected<bool, WebCore::ExceptionData>&&)>&& completionHandler)
+@@ -2090,8 +2099,13 @@ void NetworkConnectionToWebProcess::navigatorUnsubscribeFromPushService(URL&& sc
+         return;
+     }
+ 
++#if ENABLE(WEB_PUSH_NOTIFICATIONS)
+     session->notificationManager().unsubscribeFromPushService(WTF::move(scopeURL), subscriptionIdentifier, WTF::move(completionHandler));
+-
++#else
++    UNUSED_PARAM(scopeURL);
++    UNUSED_PARAM(subscriptionIdentifier);
++    completionHandler(makeUnexpected(ExceptionData { ExceptionCode::AbortError, "No connection to push daemon"_s }));
++#endif
+ }
+ 
+ void NetworkConnectionToWebProcess::navigatorGetPushSubscription(URL&& scopeURL, CompletionHandler<void(Expected<std::optional<WebCore::PushSubscriptionData>, WebCore::ExceptionData>&&)>&& completionHandler)
+@@ -2102,7 +2116,12 @@ void NetworkConnectionToWebProcess::navigatorGetPushSubscription(URL&& scopeURL,
+         return;
+     }
+ 
++#if ENABLE(WEB_PUSH_NOTIFICATIONS)
+     session->notificationManager().getPushSubscription(WTF::move(scopeURL), WTF::move(completionHandler));
++#else
++    UNUSED_PARAM(scopeURL);
++    completionHandler(std::optional<WebCore::PushSubscriptionData> { });
++#endif
+ }
+ 
+ void NetworkConnectionToWebProcess::navigatorGetPushPermissionState(URL&& scopeURL, CompletionHandler<void(Expected<uint8_t, WebCore::ExceptionData>&&)>&& completionHandler)
+@@ -2113,9 +2132,14 @@ void NetworkConnectionToWebProcess::navigatorGetPushPermissionState(URL&& scopeU
+         return;
+     }
+ 
++#if ENABLE(WEB_PUSH_NOTIFICATIONS)
+     session->notificationManager().getPermissionState(SecurityOriginData::fromURL(scopeURL), [completionHandler = WTF::move(completionHandler)](WebCore::PushPermissionState state) mutable {
+         completionHandler(static_cast<uint8_t>(state));
+     });
++#else
++    UNUSED_PARAM(scopeURL);
++    completionHandler(static_cast<uint8_t>(WebCore::PushPermissionState::Denied));
++#endif
+ }
+ #endif // ENABLE(DECLARATIVE_WEB_PUSH)
+ 

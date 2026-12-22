@@ -93,3 +93,74 @@ def test_audio_round_trip(url, device, codec):
         frames = 1024
     for i, (_, pts, duration) in enumerate(packets):
         assert (pts, duration) == (i * frames * 1000000 // 48000, frames * 1000000 // 48000)
+
+
+VIDEO = """
+const codec = CODEC, width = 640, height = 368;
+const cfg = {codec,width,height,bitrate:1000000,framerate:30,latencyMode:"realtime"};
+if (codec.startsWith("avc")) cfg.avc = {format:FORMAT};
+const c = document.createElement("canvas");
+c.width=width; c.height=height;
+const g = c.getContext("2d",{willReadFrequently:true});
+for(let x=0;x<width;x++){
+    const r=Math.floor(255*x/(width-1));
+    g.fillStyle="rgb("+r+","+(255-r)+","+((r+128)%256)+")";
+    g.fillRect(x,0,1,height);
+}
+const ref=g.getImageData(0,0,width,1).data;
+const chunks=[],errors=[],queue=[],dequeue=[];
+let meta;
+const error=e=>errors.push(String(e));
+const enc=new VideoEncoder({output(c,m){chunks.push(c);meta ??= m.decoderConfig},error});
+enc.ondequeue=()=>dequeue.push(enc.encodeQueueSize);
+enc.configure(cfg);
+for(let i=0;i<18;i++){
+    const frame=new VideoFrame(c,{timestamp:i*33333,duration:33333});
+    enc.encode(frame);
+    queue.push(enc.encodeQueueSize);
+    frame.close();
+}
+await enc.flush();
+enc.close();
+const frames=[];
+const dec=new VideoDecoder({output(f){frames.push(f)},error});
+dec.configure(meta);
+for(const chunk of chunks) dec.decode(chunk);
+await dec.flush();
+dec.close();
+const f=frames[0], size=f.allocationSize(), data=new Uint8Array(size);
+const layout=await f.copyTo(data);
+g.clearRect(0,0,width,height);
+g.drawImage(f,0,0);
+const pixels=g.getImageData(0,100,width,1).data;
+const mae=pixels.reduce((s,v,i)=>s+Math.abs(v-ref[i]),0)/(3*width);
+const bytes=chunks.map(c=>{const b=new Uint8Array(c.byteLength);c.copyTo(b);return [...b]});
+const out={errors,queue,dequeue,desc:meta.description ? Array.from(new Uint8Array(meta.description)) : null,
+    color:meta.colorSpace,bytes,types:chunks.map(c=>c.type),pts:chunks.map(c=>c.timestamp),
+    format:f.format,decoded:frames.length,space:f.colorSpace.toJSON(),layout,size,mae,
+    y:data[0],uv:Array.from(data.slice(width*height,width*height+2))};
+frames.forEach(f=>f.close());
+return JSON.stringify(out);
+"""
+
+
+@pytest.mark.parametrize("codec", ["avc1.42001f", "avc1.640028", "hvc1.1.6.L93.B0", "vp8", "vp09.00.31.08", "av01.0.05M.08"])
+def test_video_round_trip(url, device, codec):
+    result = page(url, VIDEO.replace("CODEC", repr(codec)).replace("FORMAT", "'avc'"), device=device)
+    chunks = [bytes(b) for b in result.pop("bytes")]
+    assert not result["errors"], result
+    assert result["queue"] == list(range(1, 19))
+    assert result["dequeue"] and result["dequeue"][-1] == 0
+    assert result["pts"] == [i * 33333 for i in range(18)]
+    assert result["decoded"] == len(chunks) == 18
+    full = codec.startswith(("avc", "hvc"))
+    assert result["color"] == {
+        "primaries": "bt709",
+        "transfer": "iec61966-2-1" if full else "bt709",
+        "matrix": "bt709",
+        "fullRange": full,
+    }
+    if codec == "vp8":
+        assert result["desc"] is None
+    if codec.startswith("vp09"):
+        assert chunks[0][:9].hex() == "824983424027f016f4"

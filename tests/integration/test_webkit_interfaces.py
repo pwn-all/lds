@@ -206,3 +206,22 @@ def test_setup_and_credentials(url):  # noqa: F811
     )
     # The loopback page is a secure context. Payment sessions also check for HTTPS.
     assert values == ["function", "InvalidAccessError", "InvalidAccessError", True, True, False, "TypeError", "TypeError"]
+
+
+def test_model_in_markup(url):  # noqa: F811
+    result = page(
+        url,
+        """
+        document.body.innerHTML = '<model interactive autoplay loop></model>';
+        const e = document.querySelector('model');
+        const initial = [e instanceof HTMLModelElement, e.complete, e.currentSrc, e.offsetWidth, e.offsetHeight,
+            e.interactive, e.loop, e.autoplay, e.duration, e.paused, e.playbackRate];
+        e.stageMode = 'orbit';
+        const old = e.ready;
+        e.src = '/missing.usdz';
+        return JSON.stringify([...initial, e.getAttribute('stagemode'), await old.catch(e => e.name),
+            await e.ready.catch(e => e.name), document.createElement('model') instanceof HTMLModelElement]);
+        """,
+        device=profile(True),
+    )
+    assert result == [True, False, "", 300, 150, True, True, True, 0, True, 1, "orbit", "AbortError", "NetworkError", True]

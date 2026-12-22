@@ -131,7 +131,8 @@ def test_user_agent_fallback_without_key_lists(version, modern, crios):
             assert prefs.get(name) is (True if have and (modern or version == "27.2") else None)
         assert prefs.get("ExplicitResourceManagement") is (modern if have else None)
         assert prefs.get("RemotePlayback") is (True if have and (modern or version == "27.2") else None)
-        assert "IsARIANotify" not in prefs and "ModelElement" not in prefs
+        assert "IsARIANotify" not in prefs
+        assert bool(prefs.get("ModelElement")) is bool(have and (modern or (crios and version == "27.2")))
 
 
 @pytest.mark.parametrize("gzip_packed", [False, True])

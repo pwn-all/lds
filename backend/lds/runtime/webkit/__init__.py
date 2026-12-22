@@ -1174,6 +1174,7 @@ def _safari_features(device: dict[str, Any]) -> dict[str, bool]:
             EnvironmentMediaWorker=True,
             EnvironmentLegacyKeys=True,
             NativeBrowserReadonly=not modern,
+            ModelElement=modern or platform == "ios",
             NativeTouchGeometry=platform == "ios",
             NativeTouchGesture=platform == "ios",
             NotificationEvent=platform == "mac",

@@ -1,21 +1,20 @@
 Subject: [PATCH] LDS: align MediaCapabilities and WebCodecs capability answers with Safari
 LDS-Features: safari_media_capabilities
 
+LDS_MEDIA_GRID carries the device's own MediaCapabilities answers per codec,
+size and frame rate (file, MediaSource, WebRTC sending; LDSMediaGrid.h): they
+replace smooth and powerEfficient, and take away what the device refuses.
+
 When LDS_MEDIA_CAPABILITIES=safari is set:
 - MediaCapabilities.encodingInfo({ type: 'record' }) returns unsupported
   (matching Cocoa, which has no record encoding factory).
-- MediaCapabilities.decodingInfo({ type: 'media-source' }) reports
-  powerEfficient/smooth matching Safari for H.264, HEVC, HEVC 4:2:2, Dolby
-  Vision (dvh1/dvhe), VP8, and AV1 (Main <=4K@30fps powerEfficient, High
-  profile unsupported).
-- MediaCapabilities.encodingInfo({ type: 'webrtc' }) overrides smooth and
-  powerEfficient for H.264/HEVC (true) and VP8/VP9/AV1 (false), and exposes
-  video/AV1 when an AV1 encoder is present.
+- encodingInfo({ type: 'webrtc' }) knows video/AV1 when an AV1 encoder is
+  present, and Dolby Vision names (dvh1, dvhe) decode as HEVC.
 - WebCodecs VideoEncoder is not blocked from HEVC/VP9 by MediaRecorder's
   narrower LDS_MEDIA_ENCODE_TYPES list and supports up to 8192x8192 frames;
   WebCodecs VideoDecoder/VideoEncoder reject H.264 High 10 (avc1.6E) and
   accept HEVC Range Extensions (hvc1.4.*).
-Stock WebKitGTK behaviour is unchanged when LDS_MEDIA_CAPABILITIES is unset.
+Stock WebKitGTK behaviour is unchanged when both are unset.
 
 ---
 diff --git a/Source/WebCore/Modules/webcodecs/WebCodecsVideoDecoder.cpp b/Source/WebCore/Modules/webcodecs/WebCodecsVideoDecoder.cpp
@@ -34,7 +33,6 @@ diff --git a/Source/WebCore/Modules/webcodecs/WebCodecsVideoDecoder.cpp b/Source
      return codec.startsWith("vp8"_s) || codec.startsWith("vp09.00"_s) || codec.startsWith("avc1."_s)
  #if ENABLE(WEB_RTC)
          || (codec.startsWith("vp09.02"_s) && settings.webRTCVP9Profile2CodecEnabled)
-diff --git a/Source/WebCore/Modules/webcodecs/WebCodecsVideoEncoder.cpp b/Source/WebCore/Modules/webcodecs/WebCodecsVideoEncoder.cpp
 --- a/Source/WebCore/Modules/webcodecs/WebCodecsVideoEncoder.cpp
 +++ b/Source/WebCore/Modules/webcodecs/WebCodecsVideoEncoder.cpp
 @@ -80,6 +80,13 @@
@@ -51,7 +49,6 @@ diff --git a/Source/WebCore/Modules/webcodecs/WebCodecsVideoEncoder.cpp b/Source
      return config.codec.startsWith("vp8"_s) || config.codec.startsWith("vp09.00"_s) || config.codec.startsWith("avc1."_s)
  #if ENABLE(WEB_RTC)
          || (config.codec.startsWith("vp09.02"_s) && settings.webRTCVP9Profile2CodecEnabled)
-diff --git a/Source/WebCore/platform/graphics/gstreamer/GStreamerRegistryScanner.cpp b/Source/WebCore/platform/graphics/gstreamer/GStreamerRegistryScanner.cpp
 --- a/Source/WebCore/platform/graphics/gstreamer/GStreamerRegistryScanner.cpp
 +++ b/Source/WebCore/platform/graphics/gstreamer/GStreamerRegistryScanner.cpp
 @@ -24,6 +24,7 @@
@@ -132,15 +129,15 @@ diff --git a/Source/WebCore/platform/graphics/gstreamer/GStreamerRegistryScanner
          result = { false, nullptr };
      else {
          auto& codecMap = configuration == Configuration::Decoding ? m_decoderCodecMap : m_encoderCodecMap;
-diff --git a/Source/WebCore/platform/graphics/gstreamer/PlatformMediaEngineConfigurationFactoryGStreamer.cpp b/Source/WebCore/platform/graphics/gstreamer/PlatformMediaEngineConfigurationFactoryGStreamer.cpp
 --- a/Source/WebCore/platform/graphics/gstreamer/PlatformMediaEngineConfigurationFactoryGStreamer.cpp
 +++ b/Source/WebCore/platform/graphics/gstreamer/PlatformMediaEngineConfigurationFactoryGStreamer.cpp
-@@ -30,11 +30,14 @@
+@@ -30,11 +30,15 @@
  
  #if USE(GSTREAMER)
  
 +#include "ContentType.h"
  #include "GStreamerRegistryScanner.h"
++#include "LDSMediaGrid.h"
  #include "PlatformMediaCapabilitiesDecodingInfo.h"
  #include "PlatformMediaCapabilitiesEncodingInfo.h"
  #include "PlatformMediaDecodingConfiguration.h"
@@ -150,7 +147,7 @@ diff --git a/Source/WebCore/platform/graphics/gstreamer/PlatformMediaEngineConfi
  #include <wtf/Function.h>
  
  #if ENABLE(MEDIA_SOURCE)
-@@ -43,6 +46,15 @@
+@@ -43,6 +47,15 @@
  
  namespace WebCore {
  
@@ -166,40 +163,26 @@ diff --git a/Source/WebCore/platform/graphics/gstreamer/PlatformMediaEngineConfi
  void createMediaPlayerDecodingConfigurationGStreamer(PlatformMediaDecodingConfiguration&& configuration, Function<void(PlatformMediaCapabilitiesDecodingInfo&&)>&& callback)
  {
      bool isMediaSource = configuration.type == PlatformMediaDecodingType::MediaSource;
-@@ -61,6 +73,32 @@
+@@ -61,6 +74,18 @@
      info.powerEfficient = lookupResult.isUsingHardware;
      info.smooth = lookupResult.isSupported;
  
-+    if (ldsSafariMediaCapabilities() && info.supported && configuration.video) {
++    if (info.supported && configuration.video) {
 +        const auto& video = *configuration.video;
-+        auto contentType = ContentType(video.contentType);
-+        for (const auto& rawCodec : contentType.codecs()) {
-+            auto codec = rawCodec.convertToASCIILowercase();
-+            if (codec.startsWith("av01."_s)) {
-+                bool isMainProfile = codec.startsWith("av01.0."_s);
-+                if (isMainProfile && video.width <= 3840 && video.height <= 2160 && video.framerate <= 30.0) {
-+                    info.smooth = true;
-+                    info.powerEfficient = true;
-+                } else {
-+                    info.supported = false;
-+                    info.smooth = false;
-+                    info.powerEfficient = false;
-+                }
-+            } else if (codec.startsWith("avc1"_s) || codec.startsWith("hvc1"_s) || codec.startsWith("hev1"_s)
-+                || codec.startsWith("dvh1"_s) || codec.startsWith("dvhe"_s)) {
-+                info.smooth = true;
-+                info.powerEfficient = true;
-+            } else if (codec == "vp8"_s || codec.startsWith("vp08"_s)) {
-+                info.powerEfficient = false;
-+                info.smooth = (video.framerate <= 35.0) || (video.width >= 7680);
-+            }
++        for (const auto& codec : ContentType(video.contentType).codecs()) {
++            auto answer = LDSMediaGrid::lookup(isMediaSource ? "decode"_s : "file"_s, LDSMediaGrid::profileFor(codec), video.width, video.height, video.framerate);
++            if (!answer)
++                continue;
++            info.supported = answer->supported;
++            info.smooth = answer->smooth;
++            info.powerEfficient = answer->powerEfficient;
 +        }
 +    }
 +
      if (configuration.audio && configuration.audio->spatialRendering.value_or(false)) {
          auto channelCount = configuration.audio->channels.toDouble();
          info.supported &= channelCount > 2;
-@@ -72,6 +110,11 @@
+@@ -72,6 +97,11 @@
  
  void createMediaPlayerEncodingConfigurationGStreamer(PlatformMediaEncodingConfiguration&& configuration, Function<void(PlatformMediaCapabilitiesEncodingInfo&&)>&& callback)
  {
@@ -211,7 +194,6 @@ diff --git a/Source/WebCore/platform/graphics/gstreamer/PlatformMediaEngineConfi
      auto& scanner = GStreamerRegistryScanner::singleton();
      auto lookupResult = scanner.isEncodingSupported(configuration);
      PlatformMediaCapabilitiesEncodingInfo info;
-diff --git a/Source/WebCore/platform/gstreamer/VideoEncoderPrivateGStreamer.cpp b/Source/WebCore/platform/gstreamer/VideoEncoderPrivateGStreamer.cpp
 --- a/Source/WebCore/platform/gstreamer/VideoEncoderPrivateGStreamer.cpp
 +++ b/Source/WebCore/platform/gstreamer/VideoEncoderPrivateGStreamer.cpp
 @@ -297,14 +297,20 @@
@@ -239,10 +221,14 @@ diff --git a/Source/WebCore/platform/gstreamer/VideoEncoderPrivateGStreamer.cpp 
              return false;
          }
      }
-diff --git a/Source/WebCore/platform/mediastream/gstreamer/GStreamerWebRTCProvider.cpp b/Source/WebCore/platform/mediastream/gstreamer/GStreamerWebRTCProvider.cpp
 --- a/Source/WebCore/platform/mediastream/gstreamer/GStreamerWebRTCProvider.cpp
 +++ b/Source/WebCore/platform/mediastream/gstreamer/GStreamerWebRTCProvider.cpp
-@@ -30,6 +30,8 @@
+@@ -26,10 +26,13 @@
+ #include "ContentType.h"
+ #include "GStreamerCommon.h"
+ #include "GStreamerRegistryScanner.h"
++#include "LDSMediaGrid.h"
+ #include "PlatformMediaCapabilitiesDecodingInfo.h"
  #include "PlatformMediaCapabilitiesEncodingInfo.h"
  #include "PlatformMediaDecodingConfiguration.h"
  #include "PlatformMediaEncodingConfiguration.h"
@@ -251,7 +237,7 @@ diff --git a/Source/WebCore/platform/mediastream/gstreamer/GStreamerWebRTCProvid
  #include <wtf/TZoneMallocInlines.h>
  
  namespace WebCore {
-@@ -79,6 +81,15 @@
+@@ -79,6 +82,15 @@
      m_audioEncodingCapabilities = GStreamerRegistryScanner::singleton().audioRtpCapabilities(GStreamerRegistryScanner::Configuration::Encoding);
  }
  
@@ -267,7 +253,7 @@ diff --git a/Source/WebCore/platform/mediastream/gstreamer/GStreamerWebRTCProvid
  void GStreamerWebRTCProvider::initializeVideoEncodingCapabilities()
  {
      ensureGStreamerInitialized();
-@@ -94,6 +105,13 @@
+@@ -94,6 +106,13 @@
  
          return false;
      });
@@ -281,37 +267,34 @@ diff --git a/Source/WebCore/platform/mediastream/gstreamer/GStreamerWebRTCProvid
  }
  
  void GStreamerWebRTCProvider::initializeAudioDecodingCapabilities()
-@@ -137,6 +155,29 @@
-     info.supported = true;
+@@ -138,6 +157,27 @@
      return { info };
  }
-+
+ 
 +std::optional<PlatformMediaCapabilitiesEncodingInfo> GStreamerWebRTCProvider::videoEncodingCapabilitiesOverride(const PlatformMediaCapabilitiesVideoConfiguration& configuration)
 +{
-+    if (!ldsSafariMediaCapabilities())
-+        return { };
-+
-+    PlatformMediaCapabilitiesEncodingInfo info;
-+    ContentType contentType { configuration.contentType };
-+    auto containerType = contentType.containerType();
-+    if (equalLettersIgnoringASCIICase(containerType, "video/h264"_s)
-+        || equalLettersIgnoringASCIICase(containerType, "video/h265"_s)) {
-+        info.powerEfficient = true;
-+        info.smooth = true;
-+    } else if (equalLettersIgnoringASCIICase(containerType, "video/vp8"_s)
-+        || equalLettersIgnoringASCIICase(containerType, "video/vp9"_s)
-+        || equalLettersIgnoringASCIICase(containerType, "video/av1"_s)) {
-+        info.powerEfficient = false;
-+        info.smooth = false;
-+    } else
-+        return { };
-+    info.supported = true;
-+    return { info };
++    static constexpr std::array<std::pair<ASCIILiteral, ASCIILiteral>, 5> profiles { {
++        { "video/h264"_s, "h264"_s }, { "video/h265"_s, "hevc"_s }, { "video/vp8"_s, "vp8"_s }, { "video/vp9"_s, "vp9"_s }, { "video/av1"_s, "av1"_s },
++    } };
++    auto containerType = ContentType { configuration.contentType }.containerType();
++    for (auto& [type, profile] : profiles) {
++        if (!equalIgnoringASCIICase(containerType, type))
++            continue;
++        auto answer = LDSMediaGrid::lookup("encode_webrtc"_s, profile, configuration.width, configuration.height, configuration.framerate);
++        if (!answer)
++            return { };
++        PlatformMediaCapabilitiesEncodingInfo info;
++        info.supported = answer->supported;
++        info.smooth = answer->smooth;
++        info.powerEfficient = answer->powerEfficient;
++        return { info };
++    }
++    return { };
 +}
- 
++
  } // namespace WebCore
  
-diff --git a/Source/WebCore/platform/mediastream/gstreamer/GStreamerWebRTCProvider.h b/Source/WebCore/platform/mediastream/gstreamer/GStreamerWebRTCProvider.h
+ #endif // USE(GSTREAMER_WEBRTC)
 --- a/Source/WebCore/platform/mediastream/gstreamer/GStreamerWebRTCProvider.h
 +++ b/Source/WebCore/platform/mediastream/gstreamer/GStreamerWebRTCProvider.h
 @@ -41,6 +41,7 @@
@@ -322,3 +305,123 @@ diff --git a/Source/WebCore/platform/mediastream/gstreamer/GStreamerWebRTCProvid
  };
  
  } // namespace WebCore
+--- /dev/null
++++ b/Source/WebCore/platform/graphics/gstreamer/LDSMediaGrid.h
+@@ -0,0 +1,117 @@
++// Local Device Studio: the captured device's MediaCapabilities answers (LDS_MEDIA_GRID).
++//
++// LDS_MEDIA_GRID is QUERY/PROFILE=CELLS[,...]: QUERY is file, decode (MediaSource) or encode_webrtc; CELLS has one
++// character per size of `sizes` below: - unsupported, s supported, S also smooth, e also power efficient, E both,
++// x not measured. An answer never makes a codec supported that this engine cannot play.
++
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cstdlib>
++#include <optional>
++#include <wtf/HashMap.h>
++#include <wtf/NeverDestroyed.h>
++#include <wtf/text/MakeString.h>
++#include <wtf/text/StringHash.h>
++#include <wtf/text/WTFString.h>
++
++namespace WebCore::LDSMediaGrid {
++
++struct Answer {
++    bool supported { false };
++    bool smooth { false };
++    bool powerEfficient { false };
++};
++
++struct Size {
++    uint32_t width;
++    uint32_t height;
++    double framesPerSecond;
++};
++
++// The order of GRID_SIZES in backend/lds/devicelab/resolve.py; per frame rate from the smallest size up.
++static constexpr std::array<Size, 8> sizes { {
++    { 1280, 720, 30 }, { 1920, 1080, 60 }, { 2560, 1440, 60 }, { 3840, 2160, 30 },
++    { 3840, 2160, 60 }, { 3840, 2160, 120 }, { 7680, 4320, 30 }, { 7680, 4320, 60 },
++} };
++
++inline const HashMap<String, String>& rows()
++{
++    static NeverDestroyed<HashMap<String, String>> map = [] {
++        HashMap<String, String> result;
++        for (auto& row : String::fromUTF8(std::getenv("LDS_MEDIA_GRID")).split(',')) {
++            size_t equals = row.find('=');
++            if (equals != notFound && row.length() - equals - 1 == sizes.size())
++                result.set(row.left(equals), row.substring(equals + 1));
++        }
++        return result;
++    }();
++    return map;
++}
++
++inline ASCIILiteral profileFor(const String& codecString)
++{
++    auto codec = codecString.convertToASCIILowercase();
++    if (codec.startsWith("avc1.6e"_s) || codec.startsWith("avc3.6e"_s))
++        return "h264_10"_s;
++    if (codec.startsWith("avc1"_s) || codec.startsWith("avc3"_s))
++        return "h264"_s;
++    if (codec.startsWith("hvc1.1."_s) || codec.startsWith("hev1.1."_s))
++        return "hevc"_s;
++    if (codec.startsWith("hvc1.2."_s) || codec.startsWith("hev1.2."_s))
++        return "hevc_10"_s;
++    if (codec.startsWith("hvc1.4."_s) || codec.startsWith("hev1.4."_s))
++        return "hevc_422"_s;
++    if (codec.startsWith("dvh1."_s) || codec.startsWith("dvhe."_s))
++        return "dovi"_s;
++    if (codec == "vp8"_s || codec.startsWith("vp08"_s))
++        return "vp8"_s;
++    if (codec == "vp9"_s || codec.startsWith("vp09.00"_s))
++        return "vp9"_s;
++    if (codec.startsWith("vp09.02"_s))
++        return "vp9_2"_s;
++    if (codec.startsWith("av01.0."_s))
++        return codec.length() >= 13 && codec.substring(11, 2) == "10"_s ? "av1_10"_s : "av1"_s; // av01.0.05M.10
++    if (codec.startsWith("av01.1."_s))
++        return "av1_high"_s;
++    return { };
++}
++
++// The measured size that stands for the asked one: the next frame rate up, there the next size up (else the largest).
++inline std::optional<Answer> lookup(ASCIILiteral query, ASCIILiteral profile, uint32_t width, uint32_t height, double framesPerSecond)
++{
++    if (profile.isNull() || rows().isEmpty())
++        return std::nullopt;
++    auto row = rows().getOptional(makeString(query, '/', profile));
++    if (!row)
++        return std::nullopt;
++
++    double rate = framesPerSecond <= 30 ? 30 : framesPerSecond <= 60 ? 60 : 120;
++    uint32_t longSide = std::max(width, height);
++    uint32_t shortSide = std::min(width, height);
++    size_t chosen = 0;
++    for (size_t i = 0; i < sizes.size(); ++i) {
++        if (sizes[i].framesPerSecond != rate)
++            continue;
++        chosen = i;
++        if (longSide <= sizes[i].width && shortSide <= sizes[i].height)
++            break;
++    }
++    switch ((*row)[chosen]) {
++    case '-':
++        return Answer { };
++    case 's':
++        return Answer { true, false, false };
++    case 'S':
++        return Answer { true, true, false };
++    case 'e':
++        return Answer { true, false, true };
++    case 'E':
++        return Answer { true, true, true };
++    default:
++        return std::nullopt;
++    }
++}
++
++} // namespace WebCore::LDSMediaGrid

@@ -859,6 +859,8 @@ def device_env(device: dict[str, Any], features: Collection[str] = ()) -> dict[s
         out["LDS_CRIOS_SCRIPTS"] = ",".join(ids)
     if answers := device.get("webauthn"):  # 0042: {uvpaa, conditional, hybrid[, capabilities]}, Chromium 0048's
         out["LDS_WEBAUTHN"] = _b64(answers)
+    if (grid := device.get("media_grid")) and "safari_media_capabilities" in features:  # 0123
+        out["LDS_MEDIA_GRID"] = ",".join(f"{row}={cells}" for row, cells in sorted(grid.items()))
     if (decoders := device.get("image_decoders")) and "extra_image_decoders" in features:  # 0119
         out["LDS_IMAGE_DECODERS"] = str(decoders)
     if device.get("hyphenation") == "safari" and "safari_hyphenation" in features:  # 0122

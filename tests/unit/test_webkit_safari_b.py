@@ -60,6 +60,34 @@ def test_safari_27_engine_output_sets_all_part_b_keys():
     assert out["webrtc_vp9_profile2"] is True
 
 
+def _answers(rows: dict[str, tuple[bool, bool, bool]]) -> dict:
+    return {f'video/mp4; codecs="{c}"': dict(zip(("supported", "smooth", "power_efficient"), v, strict=True)) for c, v in rows.items()}
+
+
+def test_media_answers_are_the_devices_own():
+    """0123's grid: the captured one, else Safari's by the kind of device; files from the older question."""
+    ua = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Mobile/15E148 Safari/604.1"
+    phone = _doc_with_version(iphone_doc(), version="27.2", ua=ua)
+    files = _answers({"hvc1.1.6.L93.B0": (True, False, True), "av01.0.05M.08": (False, False, False), "avc1.640028": (True, True, True)})
+    phone.observations = [o for o in phone.observations if o.name not in ("media_decoding", "media_grid")]
+    phone.observations.append(phone.observations[0].model_copy(update={"category": "capabilities", "name": "media_decoding", "value": files}))
+    grid = engines.engine_output(docs_of(phone))["media_grid"]
+    assert (grid["file/hevc"], grid["file/av1"], grid["file/h264"]) == ("e" * 8, "-" * 8, "E" * 8)
+    assert (grid["decode/hevc"], grid["decode/hevc_10"], grid["decode/h264"]) == ("e" * 8, "e" * 8, "E" * 8)  # an iPhone's
+    mac = _doc_with_version(safari_doc(), version="27.3", ua=ua.replace("iPhone; CPU iPhone OS 18_7 like Mac OS X", "Macintosh"))
+    assert engines.engine_output(docs_of(mac))["media_grid"]["decode/hevc"] == "E" * 8
+    sizes = ["1280x720x30", "1920x1080x60", "2560x1440x60", "3840x2160x30", "3840x2160x60", "3840x2160x120", "7680x4320x30", "7680x4320x60"]
+    own = {"sizes": sizes, "decode": {"dovi": "sSe " * 7 + "-", "vp9": "- " * 7 + "s"}, "encode_webrtc": {"h264": "s " * 7 + "sS"}, "hw_decode": {"h264": "1" * 8}}
+    phone.observations.append(phone.observations[0].model_copy(update={"category": "capabilities", "name": "media_grid", "value": own}))
+    grid = engines.engine_output(docs_of(phone))["media_grid"]
+    assert {k: v for k, v in grid.items() if not k.startswith("file/")} == {
+        "decode/dovi": "EEEEEEE-", "decode/vp9": "-------s", "encode_webrtc/h264": "sssssssS",
+    }  # fmt: skip
+    env = webkit.device_env({"media_grid": grid}, {"safari_media_capabilities"})
+    assert "decode/dovi=EEEEEEE-,decode/vp9=-------s,encode_webrtc/h264=sssssssS,file/av1=--------" in env["LDS_MEDIA_GRID"]
+    assert "LDS_MEDIA_GRID" not in webkit.device_env({"media_grid": grid}, set())  # an engine without the patch
+
+
 def test_older_safari_identities_are_version_gated():
     # Safari 16.6: has Display P3 canvas and TIFF, no HEIC Accept/decoding, no Safari 17+ VP9 profile 2 / MediaCapabilities
     doc16 = _doc_with_version(

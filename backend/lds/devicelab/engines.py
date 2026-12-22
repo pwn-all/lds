@@ -52,6 +52,7 @@ from lds.devicelab.resolve import (
     BROWSER_NOISE,
     COMPARED,
     COMPARED_REASON,
+    GRID_PROFILES,
     MAC_CASCADE_FAMILIES,
     MASKED,
     NOISE_REASON,
@@ -64,6 +65,7 @@ from lds.devicelab.resolve import (
     WEBKIT_WEBGPU,
     camera_controls,
     camera_modes,
+    media_grid,
     merge_limits,
     typed_snapshot,
 )
@@ -1849,6 +1851,43 @@ def _safari_version(docs: dict[str, DeviceSnapshotDoc]) -> tuple[int, int] | Non
     return None
 
 
+# Safari 27.3's media_grid on a Mac, for a capture that has none of its own. iPhones and iPads give the same answers
+# to the older questions but one: their HEVC is never smooth (every capture of 27.2, of Safari and of Chrome).
+SAFARI_GRID = {
+    **dict.fromkeys((f"decode/{p}" for p in ("h264", "h264_10", "hevc", "hevc_10", "hevc_422", "dovi")), "E" * 8),
+    "decode/vp8": "SssSssSS",
+    **dict.fromkeys(("decode/av1", "decode/av1_10"), "E--E----"),
+    "decode/av1_high": "-" * 8,
+    **dict.fromkeys(("encode_webrtc/h264", "encode_webrtc/hevc"), "E" * 8),
+    **dict.fromkeys((f"encode_webrtc/{p}" for p in ("vp8", "vp9", "av1")), "s" * 8),
+}
+# capabilities.media_decoding's five files: their row in the grid
+DECODED_FILES = {"avc1": "h264", "vp8": "vp8", "vp09": "vp9", "av01": "av1", "hvc1": "hevc"}
+
+
+def safari_media_grid(docs: dict[str, DeviceSnapshotDoc]) -> dict[str, str]:
+    """LDS_MEDIA_GRID (0123): the device's MediaCapabilities answers, captured or Safari's by the kind of device."""
+    doc = docs.get("capabilities") or _source(docs)
+    system = docs.get("platform") or _source(docs)
+    if doc is None or system is None:
+        return {}
+    captured = media_grid(doc.value("capabilities", "media_grid"), (*GRID_PROFILES, "dovi"))
+    grid = {k: v for k, v in captured.items() if k.startswith(("decode/", "encode_webrtc/"))}
+    if not grid and (ver := _safari_version(docs)) and ver >= (17, 0):
+        grid = dict(SAFARI_GRID)
+        if system.value("platform", "os_family") != "macos":
+            grid |= {k: v.replace("E", "e") for k, v in grid.items() if k.startswith("decode/hevc")}
+    files = doc.value("capabilities", "media_decoding")
+    for name, answer in files.items() if isinstance(files, dict) else ():
+        codec = re.search(r'codecs="(\w+)', str(name))
+        if codec and codec[1] in DECODED_FILES and isinstance(answer, dict):
+            smooth, efficient = answer.get("smooth"), answer.get("power_efficient")
+            cell = "E" if smooth and efficient else "S" if smooth else "e" if efficient else "s"
+            # one size was asked: 1920x1080 at 30 stands for every size
+            grid[f"file/{DECODED_FILES[codec[1]]}"] = (cell if answer.get("supported") else "-") * 8
+    return grid
+
+
 def engine_output(docs: dict[str, DeviceSnapshotDoc]) -> dict[str, Any]:
     """webkit.run `device` keys for an Apple device's engine output: ARM's default NaN where the
     device has it (captured cpu.nan_sign 127, or an Apple device not captured: Apple Silicon), Math from the LDS math
@@ -1877,6 +1916,8 @@ def engine_output(docs: dict[str, DeviceSnapshotDoc]) -> dict[str, Any]:
     if ver is None or ver >= (17, 0):  # 0123: Safari 17+ MediaCapabilities, WebCodecs, VP9 Profile 2
         out["media_capabilities"] = "safari"
         out["webrtc_vp9_profile2"] = True
+    if grid := safari_media_grid(docs):  # 0123: the device's MediaCapabilities answers
+        out["media_grid"] = grid
     if v("platform", "os_family") == "macos":  # 0084: CoreText's text rules (macOS 27.2's cascade lists)
         out["coretext"] = "mac"
     if afp := safari_protection(docs):  # 0087, 0103: Safari's own fingerprinting protection, which the capture shows

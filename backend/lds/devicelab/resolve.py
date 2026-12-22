@@ -12,7 +12,7 @@ import dataclasses
 import re
 import socket
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from typing import Any, TypeGuard
 
@@ -1671,7 +1671,9 @@ GRID_SIZES = (
 GRID_PROFILES = ("h264", "h264_10", "hevc", "hevc_10", "hevc_422", "vp8", "vp9", "vp9_2", "av1", "av1_10", "av1_high")
 
 
-def media_grid(value: Any) -> dict[str, str]:
+def media_grid(value: Any, profiles: Collection[str] = GRID_PROFILES) -> dict[str, str]:
+    """The capture's capabilities.media_grid as patch 0140 (and WebKit's 0123) takes it: {"decode/hevc": a character per
+    GRID_SIZES}, x where it was not measured. {} for a capture without one."""
     if not isinstance(value, dict) or not isinstance(sizes := value.get("sizes"), list):
         return {}
     if len(sizes) > 64 or not all(isinstance(s, str) for s in sizes) or len(set(sizes)) != len(sizes):
@@ -1682,7 +1684,7 @@ def media_grid(value: Any) -> dict[str, str]:
             continue
         hardware = query.startswith("hw_")
         codes = {"0": "0", "1": "1"} if hardware else {"-": "-", "s": "s", "sS": "S", "se": "e", "sSe": "E"}
-        for profile in GRID_PROFILES:
+        for profile in profiles:
             row = rows.get(profile)
             if not isinstance(row, str) or len(row) > 256:
                 continue

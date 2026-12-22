@@ -83,3 +83,13 @@ def test_audio_round_trip(url, device, codec):
         assert desc == "038080802200000004808080144014001800000000000000000005808080021188068080800102"
     for count, peak in result["decoded"]:
         assert count >= 11000 and 0.3 < peak < 1.1, result
+    packets = result["packets"]
+    if codec == "opus":
+        assert len(packets) == 13
+        frames = 960
+    else:
+        assert len(packets) == 14
+        assert packets[0][0] == 4
+        frames = 1024
+    for i, (_, pts, duration) in enumerate(packets):
+        assert (pts, duration) == (i * frames * 1000000 // 48000, frames * 1000000 // 48000)

@@ -28,7 +28,7 @@ modes and the full list of installed fonts are optional.
 with no page stylesheet. The frame uses 100% text size adjustment where supported. If a control is missing or
 the text field has no layout, the observation is unavailable. Changes count as measurement variation.
 
-**The hardware and system detail** ([DEEP.md](DEEP.md), `src/core/collect/deep/`) follows the three runs, once: 47
+**The hardware and system detail** ([DEEP.md](DEEP.md), `src/core/collect/deep/`) follows the three runs, once: 51
 observations that are measured, not asked for. They run one at a time, so that a timing is not taken while another probe
 works, and they join the first run's snapshot under names of their own: no earlier observation changes its meaning. A
 probe whose answer should not vary reads it twice in a row and notes whether both readings agree. The other ones keep

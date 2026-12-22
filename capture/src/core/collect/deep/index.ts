@@ -9,7 +9,7 @@ import { devicesBefore, languageFonts, loadTiming, quirks, readDevicesEarly, req
 import { behaviour } from './behaviour.js'
 import { coreTimes, cssMath, engineLimits, instructionCosts, instructionSet, mathBits, memoryCurve } from './cpu.js'
 import { aiAvailability, cryptoRates, engineSurface, icu, interfaces, uiStrings, webCrypto } from './engine.js'
-import { computeBits, extraParameters, floatBits, rasterOrder, shaderText } from './gpu.js'
+import { computeBits, extraParameters, fixedFunction, floatBits, rasterOrder, shaderText } from './gpu.js'
 import { inputEvents, motionSamples, watchInput } from './input.js'
 import { audioEncoder, emePolicy, mediaGrid, rtcCodecs, rtcOffer, rtcPorts, videoEncoder } from './media.js'
 import { drawGeometry, drawText } from '../render'
@@ -50,6 +50,7 @@ export function deepProbes(o: DeepOptions, parts?: DeepParts): DeepProbe[] {
     ['cpu', 'css_math', api('CSS calc(): exp, log, pow, hypot, sin, cos, tan', cssMath)],
     ['cpu', 'engine_limits', measure('longest string, buffer and WebAssembly limits, recursion depth', engineLimits)],
     ['gpu', 'float_bits', api('WebGL2: exact bits of 18 functions and 40 special cases', floatBits)],
+    ['gpu', 'fixed_function', api('WebGL2: texture filter weights and levels, blending, rounding, sample positions, interpolation', fixedFunction)],
     ['gpu', 'compute_bits', api('WebGPU compute: exact bits of what WGSL leaves to the GPU', computeBits)],
     ['gpu', 'raster_order', measure('WebGPU: atomic counter per fragment and workgroup', rasterOrder)],
     ['gpu', 'extra_parameters', api('WebGL2 getParameter(), compressed and renderable formats', extraParameters)],

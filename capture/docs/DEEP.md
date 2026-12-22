@@ -31,6 +31,7 @@ snapshot, under names of their own: no earlier observation changes its shape or 
 | Observation | What is recorded | What it tells | |
 |---|---|---|---|
 | `gpu.float_bits` | WebGL2: exact bits of 18 functions at 64 inputs (highp, mediump) and 40 special cases | GPU vendor, generation and shader compiler; a software renderer | stable |
+| `gpu.fixed_function` | WebGL2: the weights between two texels and between two mip levels, the level of a turned, stretched or sheared footprint, `generateMipmap()` of three images, 2048 blends of three kinds, where a value rounds up to the next of 256, where the samples of a pixel lie, a value carried across a triangle, the sRGB tables | The GPU's fixed hardware (its vendor and family), which no shader and no setting of a browser changes | stable |
 | `gpu.compute_bits` | WebGPU compute: exact bits of 32 expressions the language leaves to the GPU | The same, without the WebGL layer | stable |
 | `gpu.raster_order` | WebGPU: the order in which fragments and workgroups run, subgroup size (three passes) | Tile size, tiled or immediate rendering, execution width | varies |
 | `gpu.extra_parameters` | Buffer alignment, sample counts, channel bits, read formats, compressed and renderable formats | Driver and graphics API | stable |

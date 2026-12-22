@@ -407,3 +407,231 @@ export async function computeBits() {
     if (dev) dev.destroy()
   }
 }
+
+const VERTEX = '#version 300 es\nvoid main() { gl_Position = vec4(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0, 0.0, 1.0); }'
+
+/** What a GPU does in fixed hardware, outside its shaders: the steps of a texture filter's weights and of the mip level, the
+ *  level of a turned footprint, the smaller copies of an image, blending and rounding to 8 bits, the positions of a pixel's
+ *  samples, interpolation across a triangle, the sRGB tables. */
+export async function fixedFunction() {
+  let gl
+  try {
+    gl = document.createElement('canvas').getContext('webgl2', { antialias: false })
+    if (!gl) return null
+    gl.disable(gl.DITHER)
+    const program = (fragment, vertex = VERTEX) => {
+      const p = gl.createProgram()
+      for (const [type, src] of [
+        [gl.VERTEX_SHADER, vertex],
+        [gl.FRAGMENT_SHADER, fragment],
+      ]) {
+        const s = gl.createShader(type)
+        gl.shaderSource(s, src)
+        gl.compileShader(s)
+        gl.attachShader(p, s)
+      }
+      gl.linkProgram(p)
+      if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(String(gl.getProgramInfoLog(p)).slice(0, 150))
+      gl.useProgram(p)
+      return p
+    }
+    const target = (w, h, samples = 0, format = gl.RGBA8) => {
+      const rb = gl.createRenderbuffer()
+      gl.bindRenderbuffer(gl.RENDERBUFFER, rb)
+      if (samples) gl.renderbufferStorageMultisample(gl.RENDERBUFFER, samples, format, w, h)
+      else gl.renderbufferStorage(gl.RENDERBUFFER, format, w, h)
+      const fb = gl.createFramebuffer()
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fb)
+      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, rb)
+      gl.viewport(0, 0, w, h)
+      return fb
+    }
+    const read = (w, h) => {
+      const px = new Uint8Array(w * h * 4)
+      gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, px)
+      return px
+    }
+    // the exact bits of a float the shader computes for each pixel P
+    const floats = (w, h, body) => {
+      target(w, h)
+      program(`#version 300 es
+precision highp float; precision highp int; precision highp sampler2D; uniform sampler2D t; out vec4 c;
+void main() { ivec2 P = ivec2(gl_FragCoord.xy); float x = float(P.x), y = 0.0; ${body}
+uint b = floatBitsToUint(y); c = vec4(float(b & 255u), float((b >> 8) & 255u), float((b >> 16) & 255u), float(b >> 24)) / 255.0; }`)
+      gl.drawArrays(gl.TRIANGLES, 0, 3)
+      return b64(read(w, h))
+    }
+    const texture = (min, mag = gl.LINEAR) => {
+      gl.bindTexture(gl.TEXTURE_2D, gl.createTexture())
+      for (const [k, v] of [
+        ['TEXTURE_MIN_FILTER', min],
+        ['TEXTURE_MAG_FILTER', mag],
+        ['TEXTURE_WRAP_S', gl.CLAMP_TO_EDGE],
+        ['TEXTURE_WRAP_T', gl.CLAMP_TO_EDGE],
+      ])
+        gl.texParameteri(gl.TEXTURE_2D, gl[k], v)
+    }
+    const only = (channel) => Uint8Array.from({ length: channel.length / 4 }, (_, i) => channel[i * 4])
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1)
+    gl.pixelStorei(gl.PACK_ALIGNMENT, 1)
+    const out = {}
+
+    // the weight between two texels, 0 and 1: 256 places of one sixteenth of the way, then the whole way
+    texture(gl.LINEAR)
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R16F, 2, 1, 0, gl.RED, gl.FLOAT, new Float32Array([0, 1]))
+    out.weight_fine = floats(256, 1, 'y = textureLod(t, vec2(0.25 + (0.25 + (x + 0.5) / 4096.0) * 0.5, 0.5), 0.0).r;')
+    out.weight = floats(256, 1, 'y = textureLod(t, vec2(0.25 + (x + 0.5) / 512.0, 0.5), 0.0).r;')
+    texture(gl.LINEAR)
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 2, 1, 0, gl.RED, gl.UNSIGNED_BYTE, new Uint8Array([20, 241]))
+    out.weight_8bit = floats(256, 1, 'y = textureLod(t, vec2(0.25 + (x + 0.5) / 512.0, 0.5), 0.0).r;')
+
+    // the mip level: each level of the texture holds its own number
+    const levels = (anisotropy) => {
+      texture(gl.LINEAR_MIPMAP_LINEAR)
+      for (let l = 0; l < 9; l++) gl.texImage2D(gl.TEXTURE_2D, l, gl.R16F, 256 >> l, 256 >> l, 0, gl.RED, gl.FLOAT, new Float32Array((256 >> l) ** 2).fill(l))
+      if (anisotropy) gl.texParameterf(gl.TEXTURE_2D, anisotropy.TEXTURE_MAX_ANISOTROPY_EXT, 16)
+    }
+    levels()
+    out.level_fine = floats(256, 1, 'y = textureLod(t, vec2(0.5), 2.25 + (x + 0.5) / 4096.0).r;')
+    out.level = floats(256, 1, 'y = textureLod(t, vec2(0.5), 2.0 + (x + 0.5) / 256.0).r;')
+    // of a square footprint of 1 to 16 texels, of one turned by 0 to 90 degrees, of one stretched, of one sheared
+    out.level_scale = floats(256, 1, 'float s = exp2(x / 64.0) / 256.0; y = textureGrad(t, vec2(0.5), vec2(s, 0.0), vec2(0.0, s)).r;')
+// the same from a pixel's neighbours, with the shift a 2D canvas adds to keep a smaller copy sharp
+    out.level_bias = floats(256, 2, 'float s = exp2(floor(x / 2.0) / 32.0); vec2 q = gl_FragCoord.xy - vec2(P / 2 * 2); y = texture(t, vec2(0.5) + q * s / 256.0, -0.475).r;')
+    out.level_turn = floats(64, 1, 'float a = x * 0.0245436926; y = textureGrad(t, vec2(0.5), vec2(cos(a), sin(a)) * 0.025, vec2(-sin(a), cos(a)) * 0.025).r;')
+    out.level_stretch = floats(64, 1, 'y = textureGrad(t, vec2(0.5), vec2(0.025, 0.0), vec2(0.0, 0.025 * (1.0 - x / 64.0))).r;')
+    out.level_shear = floats(64, 1, 'y = textureGrad(t, vec2(0.5), vec2(0.025, 0.0), vec2(0.025 * x / 64.0, 0.025)).r;')
+    const anisotropy = gl.getExtension('EXT_texture_filter_anisotropic')
+    if (anisotropy) {
+      levels(anisotropy)
+      out.level_anisotropic = floats(64, 2, 'float s = exp2(x / 12.8) / 256.0; y = P.y == 0 ? textureGrad(t, vec2(0.5), vec2(s, 0.0), vec2(0.0, 1.0 / 256.0)).r : textureGrad(t, vec2(0.5), vec2(s, s) * 0.7071, vec2(-1.0, 1.0) * 0.0110485).r;')
+    }
+
+    // the smaller copies the driver makes of an image: even and odd sizes, sRGB
+    const noise = (n) => Uint8Array.from({ length: n }, (_, i) => ((i * 7919) ^ (i >> 5)) & 255)
+    const copies = (w, h, format, read_) => {
+      texture(gl.LINEAR_MIPMAP_LINEAR)
+      gl.texImage2D(gl.TEXTURE_2D, 0, format, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, noise(w * h * 4))
+      gl.generateMipmap(gl.TEXTURE_2D)
+      const t = gl.getParameter(gl.TEXTURE_BINDING_2D)
+      gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer())
+      return read_.map((l) => {
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, l)
+        return b64(read(w >> l, h >> l))
+      })
+    }
+    out.copies = copies(32, 32, gl.RGBA8, [1, 2, 3])
+    out.copies_odd = copies(37, 21, gl.RGBA8, [1, 2])
+    out.copies_srgb = copies(16, 16, gl.SRGB8_ALPHA8, [1])
+
+    // blending into 8 bits: 64 colours by 32 opacities over three backgrounds
+    const blended = (from, to) => {
+      target(64, 32)
+      gl.clearColor(37 / 255, 128 / 255, 219 / 255, 1)
+      gl.clear(gl.COLOR_BUFFER_BIT)
+      program(`#version 300 es
+precision highp float; out vec4 c;
+void main() { float v = (gl_FragCoord.x - 0.5) * 4.0 / 255.0, a = (gl_FragCoord.y - 0.5) * 8.0 / 255.0; c = vec4(vec3(v)${from === 'ONE' ? ' * a' : ''}, a); }`)
+      gl.enable(gl.BLEND)
+      gl.blendFunc(gl[from], gl[to])
+      gl.drawArrays(gl.TRIANGLES, 0, 3)
+      gl.disable(gl.BLEND)
+      return b64(read(64, 32))
+    }
+    out.blend = { over: blended('SRC_ALPHA', 'ONE_MINUS_SRC_ALPHA'), premultiplied: blended('ONE', 'ONE_MINUS_SRC_ALPHA'), multiply: blended('DST_COLOR', 'ONE_MINUS_SRC_ALPHA') }
+
+    // where a shader's value becomes the next 8-bit step: the first of 256 places from 0.4375 to 0.5625 of a step
+    const steps = () => {
+      target(256, 64)
+      program(`#version 300 es
+precision highp float; out vec4 c;
+void main() { ivec2 P = ivec2(gl_FragCoord.xy); c = vec4((float(P.y * 4) + 0.4375 + float(P.x) / 2048.0) / 255.0); }`)
+      gl.drawArrays(gl.TRIANGLES, 0, 3)
+      const v = only(read(256, 64))
+      return Array.from({ length: 64 }, (_, row) => {
+        const r = v.subarray(row * 256, row * 256 + 256)
+        const i = r.findIndex((q) => q !== r[0])
+        return i < 0 ? [r[0]] : [r[0], i]
+      })
+    }
+    out.rounding = steps()
+
+    // a pixel's samples: the share a half-plane covers as its edge moves over the pixel in 64 steps, along x, y and x + y
+    out.samples = {}
+    for (const n of gl.getInternalformatParameter(gl.RENDERBUFFER, gl.RGBA8, gl.SAMPLES)) {
+      const from = target(64, 3, n)
+      gl.clearColor(0, 0, 0, 0)
+      gl.clear(gl.COLOR_BUFFER_BIT)
+      const p = program(
+        '#version 300 es\nprecision highp float; out vec4 c; void main() { c = vec4(1.0); }',
+        `#version 300 es
+uniform vec2 at; uniform float edge; uniform int dir;
+void main() { int i = gl_VertexID; vec2 q = vec2(i == 2 ? 16.0 : edge, i == 0 ? -16.0 : i == 1 ? 16.0 : 0.0);
+if (dir == 1) q = q.yx;
+if (dir == 2) q = i == 2 ? vec2(16.0) : i == 0 ? vec2(edge + 16.0, -16.0) : vec2(edge - 16.0, 16.0);
+gl_Position = vec4((at + q) / vec2(64.0, 3.0) * 2.0 - 1.0, 0.0, 1.0); }`,
+      )
+      const [at, edge, dir] = ['at', 'edge', 'dir'].map((k) => gl.getUniformLocation(p, k))
+      gl.enable(gl.SCISSOR_TEST)
+      for (let d = 0; d < 3; d++)
+        for (let i = 0; i < 64; i++) {
+          gl.scissor(i, d, 1, 1)
+          gl.uniform2f(at, i, d)
+          gl.uniform1f(edge, (i / 64) * (d === 2 ? 2 : 1))
+          gl.uniform1i(dir, d)
+          gl.drawArrays(gl.TRIANGLES, 0, 3)
+        }
+      gl.disable(gl.SCISSOR_TEST)
+      const to = target(64, 3)
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, from)
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, to)
+      gl.blitFramebuffer(0, 0, 64, 3, 0, 0, 64, 3, gl.COLOR_BUFFER_BIT, gl.NEAREST)
+      gl.bindFramebuffer(gl.FRAMEBUFFER, to)
+      out.samples[n] = b64(only(read(64, 3)))
+    }
+
+    // a value carried across a triangle whose corners are on no pixel, without and with perspective
+    target(64, 2)
+    program(
+      `#version 300 es
+precision highp float; precision highp int; in float v; out vec4 c;
+void main() { uint b = floatBitsToUint(v); c = vec4(float(b & 255u), float((b >> 8) & 255u), float((b >> 16) & 255u), float(b >> 24)) / 255.0; }`,
+      `#version 300 es
+out float v;
+void main() { int i = gl_VertexID % 3; float w = gl_VertexID < 3 ? 1.0 : 1.0 + float(i) * 0.37; float row = gl_VertexID < 3 ? 0.0 : 1.0;
+vec2 q = i == 0 ? vec2(-3.3, -5.7) : i == 1 ? vec2(133.1, -2.9) : vec2(-4.7, 9.3);
+v = i == 0 ? 0.1 : i == 1 ? 1.3 : -0.7; gl_Position = vec4((q / vec2(64.0, 2.0) * 2.0 - 1.0) * w, 0.0, w); }`,
+    )
+    gl.enable(gl.SCISSOR_TEST)
+    for (const row of [0, 1]) {
+      gl.scissor(0, row, 64, 1)
+      gl.drawArrays(gl.TRIANGLES, row * 3, 3)
+    }
+    gl.disable(gl.SCISSOR_TEST)
+    out.varying = b64(read(64, 2))
+
+    // the tables: an 8-bit value as a float, an sRGB value as a linear one, a linear value written as sRGB
+    const ramp = Uint8Array.from({ length: 1024 }, (_, i) => i >> 2)
+    texture(gl.NEAREST, gl.NEAREST)
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 256, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, ramp)
+    out.unorm = floats(256, 1, 'y = texelFetch(t, ivec2(P.x, 0), 0).r;')
+    texture(gl.NEAREST, gl.NEAREST)
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.SRGB8_ALPHA8, 256, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, ramp)
+    out.srgb = floats(256, 1, 'y = texelFetch(t, ivec2(P.x, 0), 0).r;')
+    target(256, 4, 0, gl.SRGB8_ALPHA8)
+    program('#version 300 es\nprecision highp float; out vec4 c; void main() { float v = (gl_FragCoord.x - 0.5 + (gl_FragCoord.y - 0.5) * 256.0) / 1023.0; c = vec4(v * v, v * v, v * v, 1.0); }')
+    gl.drawArrays(gl.TRIANGLES, 0, 3)
+    out.srgb_written = b64(only(read(256, 4)))
+
+    const err = gl.getError()
+    if (err || gl.isContextLost()) throw new Error(gl.isContextLost() ? 'the context was lost' : `WebGL error ${err}`)
+    return { bytes: JSON.stringify(out).length, ...(await packed(JSON.stringify(out))) }
+  } catch (e) {
+    return { error: String(e).slice(0, 200) }
+  } finally {
+    if (gl) {
+      const l = gl.getExtension('WEBGL_lose_context')
+      if (l) l.loseContext()
+    }
+  }
+}

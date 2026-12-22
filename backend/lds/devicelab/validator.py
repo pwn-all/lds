@@ -193,7 +193,7 @@ DEEP: dict[str, tuple[str, ...]] = {
         "css_math",
         "engine_limits",
     ),
-    "gpu": ("float_bits", "compute_bits", "raster_order", "extra_parameters", "shader_text"),
+    "gpu": ("float_bits", "fixed_function", "compute_bits", "raster_order", "extra_parameters", "shader_text"),
     "display": ("frame_pacing",),
     "audio": ("buffers", "render_samples"),
     "fonts": ("metrics", "languages", "hyphenation"),

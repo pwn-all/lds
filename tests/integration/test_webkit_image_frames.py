@@ -16,7 +16,7 @@ def both(page_url, script):
 
 def test_image_decoder_reentrant_settlement(url):  # noqa: F811
     script = """
-    const data = Uint8Array.from(atob('R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=='), c=>c.charCodeAt(0));
+    const data = Uint8Array.from(atob('R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAkQBADs='), c=>c.charCodeAt(0));
     const results = [];
     for (const action of ['close','reset','deselect']) {
         const d = new ImageDecoder({data, type:'image/gif'});
@@ -80,3 +80,45 @@ def test_heif_track_before_decode_and_after_rewind(url):  # noqa: F811
     """
     frames = [[64, i * 100000, 100000] for i in (3, 0, 1, 2, 3, 1)]
     assert both(url, script.replace("DATA", SEQUENCE)) == [[True, 4, *frames]] * 2
+
+
+def test_tiff_alpha(url):  # noqa: F811
+    needs("extra_image_decoders", "0119")
+    # 1 x 1 uncompressed TIFF with unassociated alpha.
+    encoded = (
+        "SUkqAAwAAADIZDKACgAAAQMAAQAAAAEAAAABAQMAAQAAAAEAAAACAQMABAAAAIoAAAADAQMAAQAAAAEAAAAGAQMAAQAAAAIAAAAR"
+        "AQQAAQAAAAgAAAAVAQMAAQAAAAQAAAAXAQQAAQAAAAQAAAAcAQMAAQAAAAEAAABSAQMAAQAAAAIAAAAAAAAACAAIAAgACAA="
+    )
+    script = """
+    const data = Uint8Array.from(atob('DATA'), c=>c.charCodeAt(0));
+    const img = new Image();
+    img.src = URL.createObjectURL(new Blob([data],{type:'image/tiff'}));
+    await img.decode();
+    const c = document.createElement('canvas').getContext('2d');
+    c.drawImage(img,0,0);
+    return JSON.stringify([...c.getImageData(0,0,1,1).data]);
+    """
+    assert page(url, script.replace("DATA", encoded), device=DEVICE) == pytest.approx([200, 100, 50, 128], abs=1)
+
+
+def test_random_access_webp_timeline(url):  # noqa: F811
+    # Four opaque full-canvas samples. None requires a predecessor for compositing.
+    encoded = (
+        "UklGRuQAAABXRUJQVlA4WAoAAAACAAAADwAADwAAQU5JTQYAAAD/////AABBTk1GKAAAAAAAAAAAAA8AAA8AAGQAAAJWUDhMDwAA"
+        "AC8PwAMABxD9j/4HIqL/AQBBTk1GKAAAAAAAAAAAAA8AAA8AAGQAAABWUDhMDwAAAC8PwAMAB9D/iP4HIqL/AQBBTk1GKAAAAAAA"
+        "AAAAAA8AAA8AAGQAAABWUDhMDwAAAC8PwAMABxDR//4HIqL/AQBBTk1GKAAAAAAAAAAAAA8AAA8AAGQAAABWUDhMEAAAAC8PwAMA"
+        "B9D//kf/AxHR/wA="
+    )
+    script = """
+    const data = Uint8Array.from(atob('DATA'), c=>c.charCodeAt(0));
+    const d = new ImageDecoder({data, type:'image/webp'});
+    const results = [];
+    for (const frameIndex of [3,0,1,2,3,1]) {
+        const {image} = await d.decode({frameIndex});
+        results.push([image.timestamp,image.duration]);
+        image.close();
+    }
+    d.close();
+    return results;
+    """
+    assert both(url, script.replace("DATA", encoded)) == [[[i * 100000, 100000] for i in (3, 0, 1, 2, 3, 1)]] * 2

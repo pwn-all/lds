@@ -263,6 +263,9 @@ def checkout(tmp_path, monkeypatch):
     zxing = src / "third_party/lds_zxing/src"  # patch 0061's zxing-cpp, already unpacked at the pinned archive
     zxing.mkdir(parents=True)
     (zxing / ".lds-sha256").write_text(ZXING_SHA256 + "\n")
+    (src / "third_party/hyphenation-patterns/hyb").mkdir(parents=True)  # patch 0144's, copied next to the browser
+    for f in ("hyb/hyph-en-us.hyb", "LICENSE"):
+        (src / "third_party/hyphenation-patterns" / f).write_text("x")
     # the Blink runtime features build.sh reads with the tree's json5 parser (here a stand-in on the stdlib)
     (src / "third_party/pyjson5/src/json5").mkdir(parents=True)
     (src / "third_party/pyjson5/src/json5/__init__.py").write_text("import json\nloads = json.loads\n")

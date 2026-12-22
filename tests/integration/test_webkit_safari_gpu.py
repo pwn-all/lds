@@ -44,6 +44,15 @@ async function run() {
     const requiredLimits = LIMITS;
     const requiredFeatures = ['float16-renderable', 'float32-renderable'];
     if (await navigator.gpu.requestAdapter({forceFallbackAdapter:true})) return 'fallback';
+    const stageAdapter = await navigator.gpu.requestAdapter();
+    const stageDevice = await stageAdapter.requestDevice({requiredLimits:{
+        maxStorageBuffersInVertexStage:44,maxStorageTexturesInFragmentStage:44
+    }});
+    for (const name of ['maxStorageBuffersInVertexStage','maxStorageBuffersInFragmentStage',
+                        'maxStorageTexturesInVertexStage','maxStorageTexturesInFragmentStage']) {
+        if (stageDevice.limits[name] !== 44) return [name,stageDevice.limits[name]];
+    }
+    stageDevice.destroy();
     const a = await navigator.gpu.requestAdapter();
     const d = await a.requestDevice({requiredLimits, requiredFeatures});
     for (const obj of [a,d]) {
@@ -54,38 +63,61 @@ async function run() {
     for (const [format,sampleCount] of [['rgba16float',4],['rgba32float',1]])
         d.createTexture({size:[4,4],format,sampleCount,usage:GPUTextureUsage.RENDER_ATTACHMENT});
     const empty = d.createBindGroupLayout({entries:[]});
+    const storage = d.createBindGroupLayout({entries:[
+        ...Array.from({length:43},(_,binding)=>({binding,visibility:4,buffer:{type:'read-only-storage'}})),
+        ...Array.from({length:44},(_,i)=>({binding:43+i,visibility:4,storageTexture:{format:'r32uint'}})),
+        ...Array.from({length:22},(_,i)=>({binding:87+i,visibility:4,sampler:{}}))
+    ]});
     const entries = Array.from({length:44}, (_,i) => ({
         binding:65491+i, visibility:4, buffer:{type:'uniform',hasDynamicOffset:true}
     }));
     entries.push({binding:0,visibility:4,buffer:{type:'storage',hasDynamicOffset:true}});
     const last = d.createBindGroupLayout({entries});
-    const layout = d.createPipelineLayout({bindGroupLayouts:[...Array(10).fill(empty),last]});
+    const layout = d.createPipelineLayout({bindGroupLayouts:[storage,...Array(9).fill(empty),last]});
     const module = d.createShaderModule({code:`
+        @group(0) @binding(42) var<storage,read> z:u32;
+        @group(0) @binding(86) var image:texture_storage_2d<r32uint,write>;
         @group(10) @binding(65534) var<uniform> x:u32;
         @group(10) @binding(0) var<storage,read_write> y:u32;
         @compute @workgroup_size(1,1,1024) fn main(@builtin(local_invocation_index) i:u32) {
-            if (i == 1023u) { y = x+i; }
+            if (i == 1023u) {
+                y = x+i;
+                textureStore(image,vec2i(0),vec4u(z+i));
+            }
         }`});
     const pipeline = await d.createComputePipelineAsync({layout,compute:{module,entryPoint:'main'}});
     const input = d.createBuffer({size:96,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});
     d.queue.writeBuffer(input,64,new Uint32Array([19]));
     const output = d.createBuffer({size:36,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC});
-    const read = d.createBuffer({size:4,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
+    const read = d.createBuffer({size:8,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
     const bg = d.createBindGroup({layout:last,entries:entries.map(({binding}) =>
         ({binding,resource:{buffer:binding ? input : output,size:4}}))});
+    const textures = Array.from({length:44},()=>d.createTexture({size:[1,1],format:'r32uint',
+        usage:GPUTextureUsage.STORAGE_BINDING|GPUTextureUsage.COPY_SRC}));
+    const buf = d.createBuffer({size:4,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST});
+    d.queue.writeBuffer(buf,0,new Uint32Array([77]));
+    const sampler = d.createSampler();
+    const first = d.createBindGroup({layout:storage, entries:[
+        ...Array.from({length:43},(_,binding)=>({binding,resource:{buffer:buf}})),
+        ...textures.map((t,i)=>({binding:43+i,resource:t.createView()})),
+        ...Array.from({length:22},(_,i)=>({binding:87+i,resource:sampler}))
+    ]});
     const enc = d.createCommandEncoder(), pass = enc.beginComputePass();
     pass.setPipeline(pipeline);
     const blank = d.createBindGroup({layout:empty,entries:[]});
-    for (let i=0;i<10;i++) pass.setBindGroup(i,blank);
+    pass.setBindGroup(0,first);
+    for (let i=1;i<10;i++) pass.setBindGroup(i,blank);
     pass.setBindGroup(10,bg,[...Array(44).fill(32),64]);
     pass.dispatchWorkgroups(1);
     pass.end();
     enc.copyBufferToBuffer(output,32,read,0,4);
+    enc.copyTextureToBuffer({texture:textures[43]},{buffer:read,offset:4},[1,1]);
     d.queue.submit([enc.finish()]);
     const error = await d.popErrorScope();
     if (error) return error.message;
     await read.mapAsync(GPUMapMode.READ);
-    return [new Uint32Array(read.getMappedRange())[0], navigator.gpu.wgslLanguageFeatures.has('subgroup_id')];
+    return [...new Uint32Array(read.getMappedRange()), navigator.gpu.wgslLanguageFeatures.has('subgroup_id'),
+            navigator.gpu.wgslLanguageFeatures.has('subgroup_uniformity')];
 }
 """
 
@@ -105,7 +137,8 @@ def test_gpu_limits(url, modern):  # noqa: F811
         timeout_ms=60000,
         device=device,
     )
-    assert json.loads(result["result"]) == [[1042, modern]] * 2
+    assert json.loads(result["result"]) == [[1042, 1100, modern, modern]] * 2
+
 
 GL = """
 async function run() {
@@ -165,6 +198,7 @@ def test_webgl_formats_and_flat_interpolation(url):  # noqa: F811
     expected = [True, list(range(0x8C00, 0x8C04)), 4294967294, 16, 511, 15, 0, 0, [True, False, True, True] * 4, 0]
     assert json.loads(out["result"]) == [expected, expected]
 
+
 MSL = """
 async function run() {
     const gl = new OffscreenCanvas(4,4).getContext('webgl2');
@@ -212,6 +246,7 @@ def test_debug_shader_translation(url):  # noqa: F811
         False,
     ]
     assert json.loads(out["result"]) == [expected, expected]
+
 
 ARITHMETIC = """
 async function run() {
@@ -323,3 +358,70 @@ def test_maximum_element_index_and_precision(url):  # noqa: F811
         timeout_ms=60000,
     )
     assert json.loads(out["result"]) == [[[True, True, False, False] * 3, 0]] * 2
+
+
+VERTICES = """
+async function run() {
+    const adapter = await navigator.gpu.requestAdapter();
+    const d = await adapter.requestDevice({requiredLimits:{
+        maxVertexBuffers:12,maxVertexBufferArrayStride:65532,maxInterStageShaderVariables:31
+    },requiredFeatures:['float16-renderable','float32-renderable']});
+    d.pushErrorScope('validation');
+    const varyings = Array.from({length:31},(_,i)=>`@location(${i}) v${i}: f32,`).join(' ');
+    const sum = Array.from({length:31},(_,i)=>`inData.v${i}`).join('+');
+    const module = d.createShaderModule({code:`
+        struct Output { @builtin(position) pos: vec4f, ${varyings} }
+        struct Input { ${varyings} }
+        @vertex fn vs(@location(11) v: f32, @builtin(vertex_index) i: u32) -> Output {
+            var r: Output;
+            r.pos=vec4f(select(-1.,3.,i==1u),select(-1.,3.,i==2u),0.,1.);
+            r.v30=v;
+            return r;
+        }
+        @fragment fn fs(inData: Input) -> @location(0) vec4f { return vec4f(${sum}); }`});
+    const vertices = d.createBuffer({size:65532*3,usage:GPUBufferUsage.VERTEX|GPUBufferUsage.COPY_DST});
+    for(let i=1;i<=3;i++) d.queue.writeBuffer(vertices,i*65532-4,new Float32Array([0.5]));
+    const buffers = Array.from({length:12},(_,shaderLocation)=>({
+        arrayStride:65532,attributes:[{format:'float32',offset:65528,shaderLocation}]
+    }));
+    const results = [];
+    for (const format of ['rgba16float','rgba32float']) {
+        const half = format==='rgba16float', count = half ? 4 : 1;
+        const target = {format};
+        if (half) target.blend={color:{srcFactor:'one',dstFactor:'one'},alpha:{}};
+        const pipeline = await d.createRenderPipelineAsync({layout:'auto',multisample:{count},
+            vertex:{module,entryPoint:'vs',buffers},fragment:{module,entryPoint:'fs',targets:[target]}});
+        const surface = d.createTexture({size:[1,1],format,sampleCount:count,usage:GPUTextureUsage.RENDER_ATTACHMENT |
+            (half ? 0 : GPUTextureUsage.COPY_SRC)});
+        const image = half ? d.createTexture({size:[1,1],format,usage:GPUTextureUsage.RENDER_ATTACHMENT |
+            GPUTextureUsage.COPY_SRC}) : surface;
+        const read = d.createBuffer({size:16,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
+        const encoder = d.createCommandEncoder();
+        const pass = encoder.beginRenderPass({colorAttachments:[{view:surface.createView(),
+            resolveTarget:half ? image.createView() : undefined,loadOp:'clear',clearValue:[0.25,0,0,0],storeOp:'store'}]});
+        pass.setPipeline(pipeline);
+        for(let slot=0;slot<12;slot++) pass.setVertexBuffer(slot,vertices);
+        pass.draw(3);
+        pass.end();
+        encoder.copyTextureToBuffer({texture:image},{buffer:read},[1,1]);
+        d.queue.submit([encoder.finish()]);
+        await read.mapAsync(GPUMapMode.READ);
+        results.push(half ? new Uint16Array(read.getMappedRange())[0] : new Float32Array(read.getMappedRange())[0]);
+    }
+    const error = await d.popErrorScope();
+    return error ? error.message : results;
+}
+"""
+
+
+def test_vertex_slots_stride_interstage_and_float_rendering(url):  # noqa: F811
+    needs("safari_gpu", "0190")
+    out = webkit.run(
+        {},
+        url,
+        action="call_async",
+        script=VERTICES + BOTH,
+        device={"webgpu": True, "safari272": "mac", "safari27": "mac"},
+        timeout_ms=60000,
+    )
+    assert json.loads(out["result"]) == [[0x3A00, 0.5]] * 2  # half-precision 0.75 after blending

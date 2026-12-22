@@ -100,14 +100,24 @@ Subject: [PATCH] LDS: vulkan webgl
          {
 --- a/Source/ThirdParty/ANGLE/src/libANGLE/validationES.h
 +++ b/Source/ThirdParty/ANGLE/src/libANGLE/validationES.h
-@@ -1181,7 +1181,9 @@ ANGLE_INLINE bool ValidateDrawElementsCommon(const Context *context,
+@@ -20,6 +20,7 @@
+ #include <GLES2/gl2.h>
+ #include <GLES3/gl3.h>
+ #include <GLES3/gl31.h>
++#include <cstdlib>
+ 
+ namespace egl
+ {
+@@ -1181,7 +1182,11 @@ ANGLE_INLINE bool ValidateDrawElementsCommon(const Context *context,
  
              // MAX_ELEMENT_INDEX bounds the raw index value, before basevertex is added (GLES 3.2
              // section 10.5).
 -            if (ANGLE_UNLIKELY(indexRange.end() >= context->getCaps().maxElementIndex))
 +            const GLint64 maxIndex = context->getCaps().maxElementIndex;
-+            if (ANGLE_UNLIKELY(indexRange.end() > maxIndex ||
-+                               (indexRange.end() == maxIndex && maxIndex != 0xfffffffeu)))
++            // The largest non-restart index is valid on Safari's Vulkan path.
++            if (ANGLE_UNLIKELY(indexRange.end() >= maxIndex) &&
++                !(indexRange.end() == 0xfffffffeu && maxIndex == 0xfffffffeu &&
++                  std::getenv("LDS_SAFARI_GPU")))
              {
                  ANGLE_VALIDATION_ERROR(GL_INVALID_OPERATION, err::kExceedsMaxElement);
                  return false;

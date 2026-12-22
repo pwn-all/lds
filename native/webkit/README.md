@@ -130,3 +130,15 @@ unless disabled by the device. The input deltas already describe the requested m
 Patch 0145 converts the required Apple Pay request fields and reports the error of a dismissed session.
 Patch 0146 links the GTK build to libbrotlienc and libbrotlidec for Safari 27 compression streams.
 Run `tests/integration/test_webkit_safari_platform.py` against the new installation.
+
+## Safari GPU profiles
+
+On Linux, patches 0190–0194 configure the prefix's software GPU for Safari 27.2 and later with
+`LDS_SAFARI_GPU`. Dawn and SwiftShader must be rebuilt together with WebKit. Their layout and
+shader cache data changed. The runner passes captured WebGPU limits, WebGL uniform alignment,
+point size and LOD bias. The WGSL subgroup language features default to Safari 27.3 or later.
+SwiftShader executes four lanes per subgroup and allows buffers up to 1 GiB.
+
+ANGLE decodes PVRTC1 on upload, includes the provoking vertex in Vulkan pipeline state and
+uses the Metal translator for debug shader source. Run `tests/integration/test_webkit_safari_gpu.py`
+on the installed prefix to check worker and page rendering, limits, compute and translation.

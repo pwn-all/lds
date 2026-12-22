@@ -286,8 +286,10 @@ CONTROLS = """(() => {
   text.style.font = css(select).font
   text.textContent = 'Option'
   document.body.append(text)
+  // the option's text takes whole device pixels; html.css gives a select 5 px of padding around it and its arrow
+  const label = Math.ceil(text.getBoundingClientRect().width * devicePixelRatio) / devicePixelRatio
   return { select: css(select).backgroundColor, range: css(range).color,
-    arrow: Math.round(select.getBoundingClientRect().width - text.getBoundingClientRect().width - 7),
+    arrow: Math.round(select.getBoundingClientRect().width - label - 5 - 2 * parseFloat(css(select).borderLeftWidth)),
     bar: area.getBoundingClientRect().width - (area.style.overflow = 'hidden', area.getBoundingClientRect().width) }
 })()"""
 

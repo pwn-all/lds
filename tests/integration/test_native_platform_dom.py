@@ -229,8 +229,10 @@ async def test_form_patterns(tmp_path, origin, platform, language):
             await page.evaluate("document.querySelectorAll('input').forEach(e=>{e.step='1';e.value=e.min})")
             session = await browser.new_cdp_session(page)
             tree = await session.send("DOM.getDocument", {"depth": -1, "pierce": True, "includeWhitespace": "all"})
-            fields = "".join(_control_text(tree["root"]))
-            assert fields.endswith(prefix + ("01" if en else "13") + ":23:45" + suffix)
+            # The editor draws the pattern's ordinary spaces as margins; the narrow no-break space stays text.
+            fields = "".join(_control_text(tree["root"])).replace(" ", "")
+            want = prefix + ("01" if en else "13") + ":23:45" + suffix
+            assert fields.endswith(want.replace(" ", ""))
         finally:
             await browser.close()
 

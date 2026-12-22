@@ -1,5 +1,6 @@
 """Platform-dependent HTML, text, Wasm and ANGLE in the Linux Chromium build."""
 
+import itertools
 import json
 import os
 import sys
@@ -64,7 +65,7 @@ def origin():
             server.shutdown()
 
 
-async def _open(pw, path, origin, platform, *, language="en-US", extra=(), font_env=None, **options):
+async def _open(pw, path, origin, platform, *, language="en-US", extra=(), font_env=None, v8="", **options):
     env = BrowserEnvironmentConfig.model_validate(
         {**identity(platform), "webgl": "swiftshader", "locale": language, "languages": [language], **options}
     )
@@ -78,6 +79,9 @@ async def _open(pw, path, origin, platform, *, language="en-US", extra=(), font_
     if emulation.default_nan(env) == "arm":
         flags.append("--lds-arm-default-nan")
     flags += [f"--lds-font-platform={emulation.font_platform(env)}", "--force-device-scale-factor=1"]
+    if v8:  # Chromium reads one --js-flags
+        own = next((f for f in flags if f.startswith("--js-flags=")), "")
+        flags = [f for f in flags if f != own] + [f"{own or '--js-flags='} {v8}"]
     browser = await pw.chromium.launch_persistent_context(
         path,
         executable_path=str(NATIVE_BUILD),
@@ -314,65 +318,142 @@ async def test_numeric_results_and_stack(tmp_path, origin, platform):
             await browser.close()
 
 
-# Every operand is an integer the module reinterprets, so a NaN keeps its bits on the way in and out.
-WASM_NAN = """() => {
-  const NAN = {32: [0xffc00000n, 0xffc12345n, 0x7fc12345n], 64: [0xfff8000000000000n, 0xfff8000012345678n, 0x7ff8000012345678n]}
-  const ONE = {32: 0x3f800000n, 64: 0x3ff0000000000000n}
-  const INF = {32: 0x7f800000n, 64: 0x7ff0000000000000n}, MINUS = {32: 0x80000000n, 64: 0x8000000000000000n}
+# One module per operation. Its operands are integers it reinterprets, so a NaN keeps its bits on the way in and out.
+WASM_NAN = """(cases) => {
   const leb = (n) => n < 128 ? [n] : [n & 127 | 128, n >> 7]
-  const module = (wide, vector, op, two) => {
+  const made = {}
+  const module = (wide, vector, op, count) => {
     const int = wide ? 126 : 127
+    const args = Array(count).fill(int)
     const load = (k) => [32, k, ...(vector ? [253, wide ? 18 : 17] : [wide ? 191 : 190])]
-    const body = [0, ...load(0), ...(two ? load(1) : []), ...(vector ? [253, ...leb((wide ? 239 : 227) + op), 253, wide ? 29 : 27, 0]
-      : [(wide ? 159 : 145) + op, wide ? 189 : 188]), 11]
-    const args = two ? [int, int] : [int]
+    const code = vector ? (count === 3 ? (wide ? 0x107 : 0x105) + op - 7 : (wide ? 239 : 227) + op) : (wide ? 159 : 145) + op
+    const body = [0, ...args.flatMap((_, k) => load(k)),
+      ...(vector ? [253, ...leb(code), 253, wide ? 29 : 27, 0] : [code, wide ? 189 : 188]), 11]
     const type = [1, 96, args.length, ...args, 1, int]
     const bytes = [0,97,115,109,1,0,0,0, 1,type.length,...type, 3,2,1,0, 7,5,1,1,102,0,0, 10,body.length+2,1,body.length,...body]
     return new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array(bytes))).exports.f
   }
+  return cases.map(([wide, vector, op, ...operands]) => {
+    const f = made[[wide, vector, op]] ??= module(wide, vector, op, operands.length)
+    const bits = wide ? 64 : 32
+    return BigInt.asUintN(bits, BigInt(f(...operands.map((v) => wide ? BigInt(v) : Number(v))))).toString(16)
+  })
+}"""
+WASM_OPS = ("sqrt", "add", "sub", "mul", "div", "min", "max", "madd", "nmadd")
+
+
+def _wasm_nan(wide, op, operands, arm):
+    """The bits of a NaN `op` gives an AArch64 CPU (FPProcessNaNs, FPMulAdd) or an x86-64 one; None: not a NaN, or an
+    x86-64 result Wasm leaves to the compiler."""
+    sign, inf, quiet = (1 << 63, 0x7FF << 52, 1 << 51) if wide else (1 << 31, 0xFF << 23, 1 << 22)
+
+    def nan(v):
+        return v & ~sign > inf
+
+    if not any(map(nan, operands)):
+        plus = [v & ~sign for v in operands]
+        invalid = {
+            "sqrt": operands[0] & sign and plus[0],
+            "add": operands in ([inf, inf | sign], [inf | sign, inf]),
+            "sub": operands in ([inf, inf], [inf | sign, inf | sign]),
+            "mul": sorted(plus) == [0, inf],
+            "div": plus in ([0, 0], [inf, inf]),
+        }.get(op, sorted(plus[:2]) == [0, inf] if len(operands) == 3 else False)
+        return (0 if arm else sign) | inf | quiet if invalid else None
+    if not arm:
+        alone = sum(map(nan, operands)) == 1 and len(operands) < 3 and op not in ("min", "max")
+        return next(v | quiet for v in operands if nan(v)) if alone else None
+    order = list(operands)
+    if len(operands) == 3:
+        a, b, c = operands
+        order = [c, a ^ sign if op == "nmadd" and nan(a) else a, b]
+        if nan(c) and c & quiet and sorted(v & ~sign for v in (a, b)) == [0, inf]:
+            return inf | quiet
+    first = next((v for v in order if nan(v) and not v & quiet), None) or next(v for v in order if nan(v))
+    return first | quiet
+
+
+@pytest.mark.parametrize("tier", ["", "--liftoff-only", "--no-liftoff"])
+@pytest.mark.parametrize("platform", ["android", "macos", "windows"])
+async def test_wasm_nan_bits(tmp_path, origin, platform, tier):
+    """A NaN an instruction makes has the processor's default bits; one that comes in as an operand keeps its own, and
+    of two the processor takes its own choice. In both compilers, and as a page has them."""
+    cases, expected = [], []
+    for wide in (False, True):
+        top, rest = (0xFFF, 52) if wide else (0x1FF, 23)
+        sign, inf, quiet = 1 << (rest + (11 if wide else 8)), (top >> 1) << rest, 1 << (rest - 1)
+        one = (0x3FF if wide else 0x7F) << rest
+        values = [0, one, one | sign, inf, inf | sign, sign | inf | quiet, inf | quiet | 0x12345, sign | inf | quiet | 0x54321,
+                  inf | 0x2345, sign | inf | 0x5432]  # fmt: skip
+        for op, name in enumerate(WASM_OPS):
+            count = 1 if op == 0 else 2 if op < 7 else 3
+            for operands in itertools.product(values, repeat=count):
+                want = _wasm_nan(wide, name, list(operands), platform != "windows")
+                for vector in (True,) if count == 3 else (False, True):
+                    if want is not None:
+                        cases.append([wide, vector, op, *map(str, operands)])
+                        expected.append(f"{want:x}")
+    async with async_playwright() as pw:
+        browser, page = await _open(pw, tmp_path / "default", origin, platform, v8=tier)
+        try:
+            for _ in range(1 if tier else 3):  # the page's own tiers: again when the functions are warm
+                got = await page.evaluate(WASM_NAN, cases)
+                wrong = [
+                    (WASM_OPS[c[2]], "f64" if c[0] else "f32", "vector" if c[1] else "scalar", [f"{int(v):x}" for v in c[3:]], g, e)
+                    for c, g, e in zip(cases, got, expected, strict=True)
+                    if g != e
+                ]
+                assert not wrong, (len(wrong), len(cases), wrong[:12])
+        finally:
+            await browser.close()
+
+
+# A number JavaScript made, given to Wasm as a parameter, a result and a global's value.
+JS_NAN = """() => {
+  const name = (s) => [s.length, ...new TextEncoder().encode(s)]
+  const section = (id, ...body) => [id, body.length, ...body]
+  const bytes = [0,97,115,109,1,0,0,0,
+    // (f64)->i64 (f32)->i32 ()->f64 ()->i64
+    ...section(1, 4, 96,1,124,1,126, 96,1,125,1,127, 96,0,1,124, 96,0,1,126),
+    ...section(2, 2, ...name('m'), ...name('f'), 0, 2, ...name('m'), ...name('g'), 3, 124, 0),
+    ...section(3, 4, 0, 1, 3, 3),
+    ...section(7, 4, ...name('d'), 0, 1, ...name('s'), 0, 2, ...name('r'), 0, 3, ...name('v'), 0, 4),
+    ...section(10, 4, 5,0,32,0,189,11, 5,0,32,0,188,11, 5,0,16,0,189,11, 5,0,35,0,189,11)]
+  const module = new WebAssembly.Module(new Uint8Array(bytes))
+  const hex = (v, bits) => BigInt.asUintN(bits, BigInt(v)).toString(16)
+  const make = {div: (a) => a / a, sub: (a) => (1 / a) - (1 / a), sqrt: (a) => Math.sqrt(-1 - a), log: (a) => Math.log(-1 - a),
+                mul: (a) => a * (1 / a)}
   const out = {}
-  for (const wide of [false, true]) for (const vector of [false, true])
-    ['sqrt', 'add', 'sub', 'mul', 'div', 'min', 'max'].forEach((name, op) => {
-      const bits = wide ? 64 : 32, f = module(wide, vector, op, op > 0)
-      const arg = (v) => wide ? v : Number(v)
-      const run = (...a) => BigInt.asUintN(bits, BigInt(f(...a.map(arg)))).toString(16)
-      const made = {sqrt: [MINUS[bits] | ONE[bits]], add: [INF[bits], INF[bits] | MINUS[bits]], sub: [INF[bits], INF[bits]], mul: [0n, INF[bits]], div: [0n, 0n]}[name]
-      const all = () => ({
-        made: made ? run(...made) : null,
-        kept: NAN[bits].flatMap((n) => op ? [run(n, ONE[bits]), run(ONE[bits], n)] : [run(n)]),
-      })
-      const cold = all()
-      for (let k = 0; k < 50000; ++k) f(arg(BigInt(k)), arg(BigInt(k + 1)))
-      out[[name, bits, vector ? 'vector' : 'scalar'].join(' ')] = [cold, all()]
-    })
+  for (const [key, f] of Object.entries(make)) {
+    const run = () => {
+      const {d, s, r, v} = new WebAssembly.Instance(module, {m: {f: () => f(0), g: new WebAssembly.Global({value: 'f64'}, f(0))}}).exports
+      return [hex(d(f(0)), 64), hex(s(f(0)), 32), hex(r(), 64), hex(v(), 64)]
+    }
+    const cold = run()
+    const warm = (k) => { let n = 0; for (let i = 1; i < k; ++i) n += f(i) ; return n }
+    warm(200000)
+    out[key] = [cold, run()]
+  }
+  out.literal = [hex(new WebAssembly.Instance(module, {m: {f: () => 0, g: new WebAssembly.Global({value: 'f64'}, 0)}}).exports.d(NaN), 64)]
   return out
 }"""
 
 
+@pytest.mark.skipif("wasm_number_nan" not in FEATURES, reason="needs patch 0036 at the border to Wasm")
 @pytest.mark.parametrize("platform", ["android", "macos", "windows"])
-async def test_wasm_nan_bits(tmp_path, origin, platform):
-    """A NaN an instruction makes has the processor's default bits; one that comes in as an operand keeps its own."""
-    default = (
-        {32: "7fc00000", 64: "7ff8000000000000"} if platform != "windows" else {32: "ffc00000", 64: "fff8000000000000"}
-    )
-    operands = {
-        32: ["ffc00000", "ffc12345", "7fc12345"],
-        64: ["fff8000000000000", "fff8000012345678", "7ff8000012345678"],
-    }
+async def test_a_number_given_to_wasm_has_the_processors_nan(tmp_path, origin, platform):
     async with async_playwright() as pw:
         browser, page = await _open(pw, tmp_path / "default", origin, platform)
         try:
-            for name, (cold, hot) in (await page.evaluate(WASM_NAN)).items():
-                op, bits, _ = name.split()
-                assert cold == hot, name
-                if cold["made"] is not None:
-                    assert cold["made"] == default[int(bits)], name
-                # the x86-64 minimum and maximum make a new NaN instead
-                if platform != "windows" or op not in ("min", "max"):
-                    kept = [n for n in operands[int(bits)] for _ in range(1 if op == "sqrt" else 2)]
-                    assert cold["kept"] == kept, name
+            got = await page.evaluate(JS_NAN)
         finally:
             await browser.close()
+    assert got.pop("literal") == ["7ff8000000000000"]
+    double, single = ("7ff8000000000000", "7fc00000") if platform != "windows" else ("fff8000000000000", "ffc00000")
+    for how, runs in got.items():
+        if platform == "windows" and how == "log":  # the C library's
+            continue
+        assert runs == [[double, single, double, double]] * 2, how
 
 
 GRAPHICS = """() => {

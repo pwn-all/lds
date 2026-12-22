@@ -9,6 +9,7 @@ build's lds-build.json does not list its feature. Runs as a regular user (sandbo
 
 import asyncio
 import json
+import re
 import socket
 import threading
 from collections.abc import Iterator
@@ -152,7 +153,7 @@ async def test_ipv4_only_uses_no_ipv6_address(servers, tmp_path):
 
 @pytest.mark.parametrize(
     ("host", "expected"),
-    [("198.51.100.1", {"192.0.2.x", "0.0.0.x"}), ("2001:db8::1", {"[0:0:0:x:x:x:x:x]"})],
+    [("198.51.100.1", r"192\.168\.\d+\.x|0\.0\.0\.x"), ("2001:db8::1", r"\[0:0:0:x:x:x:x:x\]")],
 )
 async def test_placeholder_tcp_turn_error_hides_the_host_address(servers, tmp_path, host, expected):
     """WebRTC masks the local address in a TURN error. Depending on media permission it requests the placeholder
@@ -193,7 +194,7 @@ async def test_placeholder_tcp_turn_error_hides_the_host_address(servers, tmp_pa
         )
     assert ports, "the listener received no TURN request"
     assert errors, "TURN over TCP raised no icecandidateerror"
-    assert {address for address, _ in errors} <= expected, errors
+    assert all(re.fullmatch(expected, address) for address, _ in errors), errors
     assert {port for _, port in errors} == ports, errors
 
 

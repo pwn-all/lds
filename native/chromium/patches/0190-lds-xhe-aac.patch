@@ -48,16 +48,29 @@ LDS-Features: xhe_aac
  #include "media/base/limits.h"
  #include "media/base/media_switches.h"
  #include "media/base/timestamp_constants.h"
-@@ -155,7 +156,8 @@
+@@ -155,7 +156,10 @@
    }
  
    // TODO(dalecurtis): Remove this if ffmpeg ever gets xHE-AAC support.
 -  if (config.profile() == AudioCodecProfile::kXHE_AAC) {
-+  // Local Device Studio (patch 0190): it has it, and a device with xHE-AAC plays through it here.
-+  if (config.profile() == AudioCodecProfile::kXHE_AAC && !lds::XheAac()) {
++  // Local Device Studio (patch 0190): it has it, and a device with xHE-AAC plays through it here. AudioFileReader
++  // (decodeAudioData) has no other decoder on the device and refuses the file.
++  if (config.profile() == AudioCodecProfile::kXHE_AAC &&
++      (!lds::XheAac() || mode_ == ExecutionMode::kSynchronous)) {
      std::move(bound_init_cb)
          .Run(DecoderStatus(DecoderStatus::Codes::kUnsupportedProfile)
                   .WithData("decoder", "FFmpegAudioDecoder")
+@@ -416,6 +420,10 @@
+   if (!config.should_discard_decoder_delay())
+     codec_context_->flags2 |= AV_CODEC_FLAG2_SKIP_MANUAL;
+ 
++  // Local Device Studio (patch 0190): what aacdec.c asks before it decodes USAC.
++  if (config.profile() == AudioCodecProfile::kXHE_AAC)
++    codec_context_->strict_std_compliance = FF_COMPLIANCE_EXPERIMENTAL;
++
+   AVDictionary* codec_options = nullptr;
+   if (config.codec() == AudioCodec::kOpus) {
+     codec_context_->request_sample_fmt = AV_SAMPLE_FMT_FLT;
 --- a/third_party/ffmpeg/libavcodec/aac/aacdec.c
 +++ b/third_party/ffmpeg/libavcodec/aac/aacdec.c
 @@ -569,7 +569,7 @@
@@ -69,12 +82,26 @@ LDS-Features: xhe_aac
  #if CONFIG_AAC_DECODER
      ff_aac_usac_reset_state(ac, &ac->oc[1]);
  #endif
-@@ -2548,7 +2548,7 @@
+@@ -2548,16 +2548,17 @@
                                            "AAC USAC fixed-point decoding");
              return AVERROR_PATCHWELCOME;
          }
 -#if 0  // CHROMIUM: save binary size by disabling xHE-AAC experimental feature.
-+#if 1  // Local Device Studio (patch 0190): CHROMIUM leaves this out to save binary size.
++        // Local Device Studio (patch 0190): CHROMIUM leaves this out to save binary size. Only FFmpegAudioDecoder asks for
++        // it, for a device that plays xHE-AAC; a demuxer's probe of the stream is refused as without it.
++        if (avctx->strict_std_compliance > FF_COMPLIANCE_EXPERIMENTAL) {
++            avpriv_report_missing_feature(ac->avctx, "AAC USAC decoding");
++            return AVERROR_PATCHWELCOME;
++        }
  #if CONFIG_AAC_DECODER
          err = ff_aac_usac_decode_frame(avctx, ac, gb, got_frame_ptr);
+         if (err < 0)
+             goto fail;
+ #endif
+-#else
+-        avpriv_report_missing_feature(ac->avctx, "AAC USAC decoding");
+-        return AVERROR_PATCHWELCOME;
+-#endif
+     } else {
+         err = decode_frame_ga(avctx, ac, gb, got_frame_ptr);
          if (err < 0)

@@ -10,6 +10,7 @@ import pytest
 
 from lds.core.container import Container
 from lds.platform import cpu_affinity
+from lds.platform.process import still_running
 from lds.runtime import control
 from tests.conftest import UNLOCATED, allow_local_destinations, chromium_or_skip
 
@@ -390,7 +391,7 @@ async def test_crash_is_detected_and_leaves_no_orphans(api, container):
         await asyncio.sleep(0.1)
     else:
         pytest.fail("Chromium outlived its runtime host")
-    assert not psutil.wait_procs(xvfb, timeout=5)[1], "the virtual display outlived its runtime host"
+    assert not still_running(xvfb, 5), "the virtual display outlived its runtime host"
     assert (await api.post(f"/profiles/{pid}/start", params={"wait": True})).json()["status"] == "RUNNING"
 
 

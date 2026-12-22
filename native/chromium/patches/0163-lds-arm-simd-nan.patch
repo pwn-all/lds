@@ -1,7 +1,7 @@
 LDS-Features: arm_simd_nan
 --- a/v8/src/wasm/baseline/liftoff-compiler.cc
 +++ b/v8/src/wasm/baseline/liftoff-compiler.cc
-@@ -5396,27 +5396,98 @@
+@@ -5374,27 +5374,119 @@
      if (v8_flags.lds_arm_default_nan) {
        if (opcode == kExprI16x8DotI8x16I7x16S) return EmitLdsSignedDot(false);
        if (opcode == kExprI32x4DotI8x16I7x16AddS) return EmitLdsSignedDot(true);
@@ -24,9 +24,8 @@ LDS-Features: arm_simd_nan
 -        return __ PushRegister(kS128, sign);
 -      }
        opcode = LdsArmOpcode(opcode);
-+      if (LdsSimdMinMax(opcode)) return EmitLdsSimdMinMax(opcode);
-+      if (const auto* pattern = LdsSimdNaN(opcode)) {
-+        return EmitLdsSimdNaN(opcode, *pattern);
++      if (LdsSimdFloat f = LdsSimdNaN(opcode); f.bits) {
++        return EmitLdsSimdNaN(opcode, f);
 +      }
 +    }
 +#endif
@@ -34,83 +33,105 @@ LDS-Features: arm_simd_nan
 +  }
 +
 +#if V8_TARGET_ARCH_X64
-+  // Patch 0163: the lanes whose bits are x64's default NaN and no operand's
-+  // get AArch64's. The operands' mask waits below them on the value stack.
-+  void EmitLdsSimdNaN(WasmOpcode opcode, const LdsNaNPattern& pattern) {
-+    auto equal = [this, &pattern](LiftoffRegister dst, LiftoffRegister lhs,
-+                                  LiftoffRegister rhs) {
-+      if (pattern.bits == 32) {
-+        __ emit_i32x4_eq(dst, lhs, rhs);
-+      } else if (pattern.bits == 64) {
-+        __ emit_i64x2_eq(dst, lhs, rhs);
++  // Patch 0163: the operation, and where a lane of it is a NaN, AArch64's.
++  void EmitLdsSimdNaN(WasmOpcode opcode, const LdsSimdFloat& f) {
++    using Binop = void (LiftoffAssembler::*)(LiftoffRegister, LiftoffRegister,
++                                             LiftoffRegister);
++    auto ne = [&](LiftoffRegister dst, LiftoffRegister value) {
++      if (f.bits == 32) {
++        __ emit_f32x4_ne(dst, value, value);
++      } else if (f.bits == 64) {
++        __ emit_f64x2_ne(dst, value, value);
 +      } else {
-+        __ emit_i16x8_eq(dst, lhs, rhs);
++        CHECK(__ emit_f16x8_ne(dst, value, value));
 +      }
 +    };
-+    const int count = LdsSimdOperands(opcode);
-+    LiftoffRegList pinned;
-+    std::optional<LiftoffRegister> operands[3];
-+    for (int n = count; n-- > 0;) {
-+      operands[n] = pinned.set(__ PopToRegister(pinned));
-+    }
-+    auto propagated = pinned.set(__ GetUnusedRegister(kFpReg, pinned));
-+    auto other = pinned.set(__ GetUnusedRegister(kFpReg, pinned));
-+    auto bits = pinned.set(__ GetUnusedRegister(kFpReg, pinned));
-+    __ emit_s128_const(bits, pattern.bytes);
-+    equal(propagated, *operands[0], bits);
-+    for (int n = 1; n < count; ++n) {
-+      equal(other, *operands[n], bits);
-+      __ emit_s128_or(propagated, propagated, other);
-+    }
-+    __ PushRegister(kS128, propagated);
-+    for (int n = 0; n < count; ++n) __ PushRegister(kS128, *operands[n]);
-+    EmitSimdOp(opcode);
-+    pinned = {};
-+    auto value = pinned.set(__ PopToRegister(pinned));
-+    propagated = pinned.set(__ PopToRegister(pinned));
-+    auto change = pinned.set(__ GetUnusedRegister(kFpReg, pinned));
-+    __ emit_s128_const(change, pattern.bytes);
-+    equal(change, value, change);
-+    auto sign = __ GetUnusedRegister(kFpReg, pinned);
-+    __ emit_s128_and_not(sign, change, propagated);
-+    if (pattern.bits == 32) {
-+      __ emit_i32x4_shli(sign, sign, 31);
-+    } else if (pattern.bits == 64) {
-+      __ emit_i64x2_shli(sign, sign, 63);
-+    } else {
-+      __ emit_i16x8_shli(sign, sign, 15);
-+    }
-+    __ emit_s128_and_not(change, value, sign);
-+    __ PushRegister(kS128, change);
-+  }
++    const Binop equal = f.bits == 32   ? &LiftoffAssembler::emit_i32x4_eq
++                        : f.bits == 64 ? &LiftoffAssembler::emit_i64x2_eq
++                                       : &LiftoffAssembler::emit_i16x8_eq;
++    auto lanes = [&](LiftoffRegister dst, LdsLane lane) {
++      __ emit_s128_const(dst, LdsSimdLanes(f.bits, lane).bytes);
++    };
 +
-+  // Patch 0163: a lane with a NaN operand is that operand, as a sum's is.
-+  void EmitLdsSimdMinMax(WasmOpcode opcode) {
-+    const bool f32 = opcode == kExprF32x4Min || opcode == kExprF32x4Max;
++    // The operands a second time, for after the operation.
++    std::optional<LiftoffRegister> operand[3];
 +    LiftoffRegList pinned;
-+    auto rhs = pinned.set(__ PopToRegister(pinned));
-+    auto lhs = pinned.set(__ PopToRegister(pinned));
-+    auto sum = pinned.set(__ GetUnusedRegister(kFpReg, pinned));
-+    if (f32) {
-+      __ emit_f32x4_add(sum, lhs, rhs);
-+    } else {
-+      __ emit_f64x2_add(sum, lhs, rhs);
++    for (int n = f.operands; n-- > 0;) {
++      operand[n] = pinned.set(__ PopToRegister(pinned));
 +    }
-+    __ PushRegister(kS128, sum);
-+    __ PushRegister(kS128, lhs);
-+    __ PushRegister(kS128, rhs);
++    for (int copy = 0; copy < 2; ++copy) {
++      for (int n = 0; n < f.operands; ++n) __ PushRegister(kS128, *operand[n]);
++    }
 +    EmitSimdOp(opcode);
 +    pinned = {};
-+    auto value = pinned.set(__ PopToRegister(pinned));
-+    sum = pinned.set(__ PopToRegister(pinned));
-+    auto result = pinned.set(__ GetUnusedRegister(kFpReg, pinned));
-+    if (f32) {
-+      __ emit_f32x4_ne(result, value, value);
-+    } else {
-+      __ emit_f64x2_ne(result, value, value);
++    const LiftoffRegister value = pinned.set(__ PopToRegister(pinned));
++    for (int n = f.operands; n-- > 0;) {
++      operand[n] = pinned.set(__ PopToRegister(pinned));
++    }
++    // AArch64's order: a fused operation's addend is the first.
++    if (f.fused) {
++      std::swap(operand[1], operand[2]);
++      std::swap(operand[0], operand[1]);
++    }
++    LiftoffRegister result = pinned.set(__ GetUnusedRegister(kFpReg, pinned));
++    LiftoffRegister mask = pinned.set(__ GetUnusedRegister(kFpReg, pinned));
++    LiftoffRegister nan = pinned.set(__ GetUnusedRegister(kFpReg, pinned));
++    LiftoffRegister other = pinned.set(__ GetUnusedRegister(kFpReg, pinned));
++
++    // No register is allocated from here to {done}.
++    Label done;
++    ne(mask, value);
++    __ Pmovmskb(kScratchRegister, mask.fp());
++    __ testl(kScratchRegister, kScratchRegister);
++    __ j(zero, &done);
++
++    // {result}'s lanes of {mask} become operand n, quieted; {nan}, {other} and
++    // {mask} change.
++    auto take = [&](int n) {
++      lanes(nan, LdsLane::kQuiet);
++      __ emit_s128_or(nan, nan, *operand[n]);
++      if (f.negated && n == 1) {
++        lanes(other, LdsLane::kSign);
++        __ emit_s128_xor(nan, nan, other);
++      }
++      __ emit_s128_select(mask, nan, result, mask);
++      std::swap(mask, result);
++    };
++    lanes(result, LdsLane::kDefaultNaN);
++    for (int n = f.operands; n-- > 0;) {
++      ne(mask, *operand[n]);
++      take(n);
++    }
++    if (f.fused) {  // 0 * infinity plus a quiet NaN
++      if (f.bits == 32) {
++        __ emit_f32x4_mul(mask, *operand[1], *operand[2]);
++      } else if (f.bits == 64) {
++        __ emit_f64x2_mul(mask, *operand[1], *operand[2]);
++      } else {
++        CHECK(__ emit_f16x8_mul(mask, *operand[1], *operand[2]));
++      }
++      ne(mask, mask);
++      for (int n = 1; n < 3; ++n) {
++        ne(other, *operand[n]);
++        __ emit_s128_and_not(mask, mask, other);
++      }
++      lanes(nan, LdsLane::kDefaultNaN);
++      __ emit_s128_select(mask, nan, result, mask);
++      std::swap(mask, result);
++    }
++    for (int n = f.operands; n-- > 0;) {
++      lanes(other, LdsLane::kQuiet);
++      __ emit_s128_and(nan, *operand[n], other);
++      (asm_.*equal)(nan, nan, other);
++      ne(mask, *operand[n]);
++      __ emit_s128_and_not(mask, mask, nan);
++      take(n);
      }
-+    __ emit_s128_select(result, sum, value, result);
-+    __ PushRegister(kS128, result);
++    ne(mask, value);
++    __ emit_s128_select(mask, result, value, mask);
++    __ Move(value, mask, kS128);
++    __ bind(&done);
++    __ PushRegister(kS128, value);
 +  }
  #endif
 +
@@ -120,82 +141,65 @@ LDS-Features: arm_simd_nan
        case wasm::kExprI8x16Swizzle:
 --- a/v8/src/wasm/lds-arm-simd.h
 +++ b/v8/src/wasm/lds-arm-simd.h
-@@ -27,6 +27,80 @@
+@@ -27,6 +27,63 @@
    }
  }
  
-+// Local Device Studio (patch 0163). These operations can generate a NaN from
-+// operands that are none: x64's has the sign set, AArch64's has not. A lane
-+// that propagates an operand's NaN keeps its bits on both. Bit operations and
-+// lane moves are not arithmetic and change nothing.
-+struct LdsNaNPattern {
-+  int bits;
-+  uint8_t bytes[16];
++// Local Device Studio (patch 0163). Operations whose NaN lanes differ on x64,
++// which returns the first of two NaN operands and generates a negative NaN.
++// AArch64 (FPProcessNaNs) returns the first signalling one, or else the first
++// quiet one, and generates a positive NaN. Both quiet what they return. Bit
++// operations and lane moves are not arithmetic and change nothing.
++struct LdsSimdFloat {
++  int bits = 0;  // of a lane; 0: another operation
++  int operands = 2;
++  // A fused a * b + c or c - a * b: AArch64 looks at c, a, b in this order,
++  // negates a NaN {a} of the latter, and generates a NaN for 0 * infinity plus
++  // a quiet NaN.
++  bool fused = false;
++  bool negated = false;
 +};
 +
-+inline const LdsNaNPattern* LdsSimdNaN(WasmOpcode op) {
-+  static constexpr LdsNaNPattern half = {
-+      16, {0, 0xfe, 0, 0xfe, 0, 0xfe, 0, 0xfe, 0, 0xfe, 0, 0xfe, 0, 0xfe, 0, 0xfe}};
-+  static constexpr LdsNaNPattern single = {
-+      32, {0, 0, 0xc0, 0xff, 0, 0, 0xc0, 0xff, 0, 0, 0xc0, 0xff, 0, 0, 0xc0, 0xff}};
-+  static constexpr LdsNaNPattern dbl = {
-+      64, {0, 0, 0, 0, 0, 0, 0xf8, 0xff, 0, 0, 0, 0, 0, 0, 0xf8, 0xff}};
++inline LdsSimdFloat LdsSimdNaN(WasmOpcode op) {
 +  switch (op) {
-+    case kExprF16x8Sqrt:
-+    case kExprF16x8Add:
-+    case kExprF16x8Sub:
-+    case kExprF16x8Mul:
-+    case kExprF16x8Div:
-+    case kExprF16x8Min:
-+    case kExprF16x8Max:
-+    case kExprF16x8Qfma:
-+    case kExprF16x8Qfms:
-+      return &half;
-+    case kExprF32x4Sqrt:
-+    case kExprF32x4Add:
-+    case kExprF32x4Sub:
-+    case kExprF32x4Mul:
-+    case kExprF32x4Div:
-+    case kExprF32x4Qfma:
-+    case kExprF32x4Qfms:
-+      return &single;
-+    case kExprF64x2Sqrt:
-+    case kExprF64x2Add:
-+    case kExprF64x2Sub:
-+    case kExprF64x2Mul:
-+    case kExprF64x2Div:
-+    case kExprF64x2Qfma:
-+    case kExprF64x2Qfms:
-+      return &dbl;
++#define LDS_SIMD_FLOAT(shape, bits)            \
++  case kExpr##shape##Sqrt:                     \
++    return {bits, 1};                          \
++  case kExpr##shape##Add:                      \
++  case kExpr##shape##Sub:                      \
++  case kExpr##shape##Mul:                      \
++  case kExpr##shape##Div:                      \
++  case kExpr##shape##Min:                      \
++  case kExpr##shape##Max:                      \
++    return {bits, 2};                          \
++  case kExpr##shape##Qfma:                     \
++    return {bits, 3, true};                    \
++  case kExpr##shape##Qfms:                     \
++    return {bits, 3, true, true};
++    LDS_SIMD_FLOAT(F16x8, 16)
++    LDS_SIMD_FLOAT(F32x4, 32)
++    LDS_SIMD_FLOAT(F64x2, 64)
++#undef LDS_SIMD_FLOAT
 +    default:
-+      return nullptr;
++      return {};
 +  }
 +}
 +
-+// The operands of an operation of {LdsSimdNaN}.
-+inline int LdsSimdOperands(WasmOpcode op) {
-+  switch (op) {
-+    case kExprF16x8Sqrt:
-+    case kExprF32x4Sqrt:
-+    case kExprF64x2Sqrt:
-+      return 1;
-+    case kExprF16x8Qfma:
-+    case kExprF16x8Qfms:
-+    case kExprF32x4Qfma:
-+    case kExprF32x4Qfms:
-+    case kExprF64x2Qfma:
-+    case kExprF64x2Qfms:
-+      return 3;
-+    default:
-+      return 2;
++// Lanes of {bits} with only the quiet bit, only the sign, or the default NaN.
++struct LdsSimdBytes {
++  uint8_t bytes[16];
++};
++enum class LdsLane { kQuiet, kSign, kDefaultNaN };
++inline LdsSimdBytes LdsSimdLanes(int bits, LdsLane lane) {
++  const int fraction = bits == 16 ? 10 : bits == 32 ? 23 : 52;
++  uint64_t value = uint64_t{1} << (bits - 1);
++  if (lane == LdsLane::kQuiet) value = uint64_t{1} << (fraction - 1);
++  if (lane == LdsLane::kDefaultNaN) value -= uint64_t{1} << (fraction - 1);
++  LdsSimdBytes result;
++  for (int i = 0; i < 16; ++i) {
++    result.bytes[i] = static_cast<uint8_t>(value >> (i * 8 % bits));
 +  }
-+}
-+
-+// AArch64's FMIN and FMAX return a NaN operand's bits, x64's sequences one
-+// fixed pattern.
-+inline bool LdsSimdMinMax(WasmOpcode op) {
-+  return op == kExprF32x4Min || op == kExprF32x4Max || op == kExprF64x2Min ||
-+         op == kExprF64x2Max;
++  return result;
 +}
 +
  // Signed byte products, summed in pairs of 32-bit lanes. For dot,
@@ -203,7 +207,15 @@ LDS-Features: arm_simd_nan
  // dot-add, keep full precision and add even and odd lanes before the bias.
 --- a/v8/src/wasm/turboshaft-graph-interface.cc
 +++ b/v8/src/wasm/turboshaft-graph-interface.cc
-@@ -3418,20 +3418,49 @@
+@@ -3396,7 +3396,6 @@
+       using compiler::turboshaft::Simd128;
+       using Bin = compiler::turboshaft::Simd128BinopOp::Kind;
+       using Unary = compiler::turboshaft::Simd128UnaryOp::Kind;
+-      using Shift = compiler::turboshaft::Simd128ShiftOp::Kind;
+       using Shuffle = compiler::turboshaft::Simd128ShuffleOp::Kind;
+       if (opcode == kExprI16x8DotI8x16I7x16S ||
+           opcode == kExprI32x4DotI8x16I7x16AddS) {
+@@ -3418,20 +3417,95 @@
          }
          return;
        }
@@ -212,47 +224,96 @@ LDS-Features: arm_simd_nan
        opcode = LdsArmOpcode(opcode);
 -      if (f32 || f64) {
 -        SimdOp(decoder, opcode, args, result);
-+      if (LdsSimdMinMax(opcode)) {
-+        // Patch 0163: a lane with a NaN operand is that operand, as a sum's is.
-+        const bool f32 = opcode == kExprF32x4Min || opcode == kExprF32x4Max;
-+        auto sum = __ Simd128Binop(args[0].get<Simd128>(), args[1].get<Simd128>(),
-+                                   f32 ? Bin::kF32x4Add : Bin::kF64x2Add);
-+        EmitSimdOp(decoder, opcode, args, result);
-         auto value = result->get<Simd128>();
-         auto nan = __ Simd128Binop(value, value, f32 ? Bin::kF32x4Ne : Bin::kF64x2Ne);
+-        auto value = result->get<Simd128>();
+-        auto nan = __ Simd128Binop(value, value, f32 ? Bin::kF32x4Ne : Bin::kF64x2Ne);
 -        auto sign = __ Simd128Shift(nan, __ Word32Constant(f32 ? 31 : 63),
 -                                    f32 ? Shift::kI32x4Shl : Shift::kI64x2Shl);
-+        result->op = __ Simd128Ternary(
-+            nan, sum, value,
-+            compiler::turboshaft::Simd128TernaryOp::Kind::kS128Select);
-+        return;
-+      }
-+      if (const auto* pattern = LdsSimdNaN(opcode)) {
-+        // Patch 0163: the lanes whose bits are x64's default NaN and no
-+        // operand's get AArch64's.
-+        const auto eq = pattern->bits == 32 ? Bin::kI32x4Eq
-+                      : pattern->bits == 64 ? Bin::kI64x2Eq : Bin::kI16x8Eq;
-+        const auto shl = pattern->bits == 32 ? Shift::kI32x4Shl
-+                       : pattern->bits == 64 ? Shift::kI64x2Shl : Shift::kI16x8Shl;
-+        auto is_default = [&](V<Simd128> value) {
-+          return __ Simd128Binop(value, __ Simd128Constant(pattern->bytes), eq);
-+        };
-+        auto propagated = is_default(args[0].get<Simd128>());
-+        for (int n = 1; n < LdsSimdOperands(opcode); ++n) {
-+          propagated = __ Simd128Binop(
-+              propagated, is_default(args[n].get<Simd128>()), Bin::kS128Or);
-+        }
+-        result->op = __ Simd128Binop(value, sign, Bin::kS128AndNot);
++      if (LdsSimdFloat f = LdsSimdNaN(opcode); f.bits) {
 +        EmitSimdOp(decoder, opcode, args, result);
-+        auto value = result->get<Simd128>();
-+        auto change = __ Simd128Binop(is_default(value), propagated, Bin::kS128AndNot);
-+        auto sign = __ Simd128Shift(change, __ Word32Constant(pattern->bits - 1), shl);
-         result->op = __ Simd128Binop(value, sign, Bin::kS128AndNot);
++        V<Simd128> value = result->get<Simd128>();
++        Variable lanes = __ NewVariable(RegisterRepresentation::Simd128());
++        __ SetVariable(lanes, value);
++        IF (UNLIKELY(__ Simd128Test(
++                LdsIsNaN(f, value),
++                compiler::turboshaft::Simd128TestOp::Kind::kV128AnyTrue))) {
++          __ SetVariable(lanes, LdsArmNaNLanes(f, args, value));
++        }
++        result->op = __ GetVariable(lanes);
++        __ SetVariable(lanes, OpIndex::Invalid());
          return;
        }
      }
  #endif
 +    EmitSimdOp(decoder, opcode, args, result);
 +  }
++
++#if V8_TARGET_ARCH_X64
++  V<compiler::turboshaft::Simd128> LdsIsNaN(
++      const LdsSimdFloat& f, V<compiler::turboshaft::Simd128> value) {
++    using Bin = compiler::turboshaft::Simd128BinopOp::Kind;
++    return __ Simd128Binop(value, value,
++                           f.bits == 32   ? Bin::kF32x4Ne
++                           : f.bits == 64 ? Bin::kF64x2Ne
++                                          : Bin::kF16x8Ne);
++  }
++
++  // Patch 0163: {value}, an operation's result, with the NaN lanes an AArch64
++  // CPU gives (LdsSimdNaN).
++  V<compiler::turboshaft::Simd128> LdsArmNaNLanes(
++      const LdsSimdFloat& f, const Value* args,
++      V<compiler::turboshaft::Simd128> value) {
++    using compiler::turboshaft::Simd128;
++    using Bin = compiler::turboshaft::Simd128BinopOp::Kind;
++    const Bin equal = f.bits == 32   ? Bin::kI32x4Eq
++                      : f.bits == 64 ? Bin::kI64x2Eq
++                                     : Bin::kI16x8Eq;
++    const Bin multiply = f.bits == 32   ? Bin::kF32x4Mul
++                         : f.bits == 64 ? Bin::kF64x2Mul
++                                        : Bin::kF16x8Mul;
++    auto lanes = [&](LdsLane lane) {
++      return __ Simd128Constant(LdsSimdLanes(f.bits, lane).bytes);
++    };
++    auto select = [&](V<Simd128> mask, V<Simd128> yes, V<Simd128> no) {
++      return __ Simd128Ternary(
++          mask, yes, no,
++          compiler::turboshaft::Simd128TernaryOp::Kind::kS128Select);
++    };
++    // AArch64's order: a fused operation's addend is the first.
++    std::array<V<Simd128>, 3> operand;
++    for (int n = 0; n < f.operands; ++n) {
++      operand[f.fused ? (n + 1) % 3 : n] = args[n].get<Simd128>();
++    }
++    const V<Simd128> quiet = lanes(LdsLane::kQuiet);
++    const V<Simd128> default_nan = lanes(LdsLane::kDefaultNaN);
++    auto quieted = [&](int n) {
++      V<Simd128> nan = __ Simd128Binop(operand[n], quiet, Bin::kS128Or);
++      if (!f.negated || n != 1) return nan;
++      return __ Simd128Binop(nan, lanes(LdsLane::kSign), Bin::kS128Xor);
++    };
++    V<Simd128> result = default_nan;
++    for (int n = f.operands; n-- > 0;) {
++      result = select(LdsIsNaN(f, operand[n]), quieted(n), result);
++    }
++    if (f.fused) {  // 0 * infinity plus a quiet NaN
++      V<Simd128> generated =
++          LdsIsNaN(f, __ Simd128Binop(operand[1], operand[2], multiply));
++      for (int n = 1; n < 3; ++n) {
++        generated = __ Simd128Binop(generated, LdsIsNaN(f, operand[n]),
++                                    Bin::kS128AndNot);
++      }
++      result = select(generated, default_nan, result);
++    }
++    for (int n = f.operands; n-- > 0;) {
++      V<Simd128> is_quiet = __ Simd128Binop(
++          __ Simd128Binop(operand[n], quiet, Bin::kS128And), quiet, equal);
++      result = select(__ Simd128Binop(LdsIsNaN(f, operand[n]), is_quiet,
++                                      Bin::kS128AndNot),
++                      quieted(n), result);
++    }
++    return select(LdsIsNaN(f, value), result, value);
++  }
++#endif
 +
 +  void EmitSimdOp(FullDecoder* decoder, WasmOpcode opcode, const Value* args,
 +                  Value* result) {

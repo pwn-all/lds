@@ -26,8 +26,10 @@ pytestmark = pytest.mark.chromium
 # LDS's own; and MetricsAndCrashSampling, the fallback sampling trial Chromium creates in code on Windows and Android
 # (chrome_browser_sampling_trials.cc: no feature, not the testing config); ClientIdBackupCorrectnessFix, a client-side
 # trial from Chromium 159 on POSIX (client_id_backup_correctness_fix_field_trial.cc: its "Default" group on stable and
-# unbranded builds, which overrides no feature)
-OWN_STUDIES = {"UkmSamplingRate", "WebRTC-IPv6Default", "MetricsAndCrashSampling", "ClientIdBackupCorrectnessFix"}
+# unbranded builds, which overrides no feature); StudyAdditionalDelayMainJob, the name base::FeatureList gives the
+# parameter LDS passes a phone (emulation.py: --enable-features=AdditionalDelayMainJob:AdditionalDelay/100ms)
+OWN_STUDIES = {"UkmSamplingRate", "WebRTC-IPv6Default", "MetricsAndCrashSampling", "ClientIdBackupCorrectnessFix",
+               "StudyAdditionalDelayMainJob"}  # fmt: skip
 # Present at the build's defaults, absent under the testing config
 DEFAULT_SURFACE = """[typeof HTMLFencedFrameElement, typeof XSLTProcessor, 'browsingTopics' in document,
   'attributionSrc' in HTMLImageElement.prototype]"""

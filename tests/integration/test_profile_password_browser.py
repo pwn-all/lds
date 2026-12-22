@@ -13,6 +13,7 @@ from pathlib import Path
 import psutil
 import pytest
 
+from lds.platform.process import still_running
 from lds.runtime import control
 from lds.runtime.browser.discovery import lds_patch_info
 from tests.conftest import NATIVE_CHROME, chromium_or_skip
@@ -112,7 +113,7 @@ async def test_password_profile_runs_on_opened_data_and_is_sealed_after_stop_and
     for proc in tree:  # kill -9 of the browser's process group, on every OS
         with contextlib.suppress(psutil.NoSuchProcess):
             proc.kill()
-    psutil.wait_procs(tree, timeout=10)
+    still_running(tree, 10)
     host.kill()
     got = await settled(api, p["id"])
     assert got["status"] == "CRASHED" and at_rest(paths), got

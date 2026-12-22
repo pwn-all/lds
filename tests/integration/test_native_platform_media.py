@@ -1056,6 +1056,7 @@ PLATFORM_APIS = r"""(async () => {
 )
 async def test_built_in_model_waits_to_be_downloaded(api, container, page, platform, memory, model):
     env = {**identity(platform), "device_memory": memory}
+    env["client_hints"] = {**env["client_hints"], "brand": "Google Chrome"}
     p, sock = await start(api, container, env)
     try:
         assert (await control.call(sock, "navigate", {"url": page}))["ok"]
@@ -1067,6 +1068,14 @@ async def test_built_in_model_waits_to_be_downloaded(api, container, page, platf
             ])()""",
         )
         assert answers == [model, model, "unavailable" if platform == "android" else "downloadable"]
+        if model:
+            # asked without a click: the download needs one, and a device without the model has nothing to ask for
+            created = await run(
+                sock,
+                """Promise.all(['LanguageModel', 'Summarizer'].map(
+                  n => globalThis[n].create().then(() => 'session', e => e.name)))""",
+            )
+            assert created == ["NotAllowedError" if model == "downloadable" else "NotSupportedError"] * 2
     finally:
         await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})
 

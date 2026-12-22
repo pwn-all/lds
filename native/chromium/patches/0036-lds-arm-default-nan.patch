@@ -1,4 +1,4 @@
-LDS-Features: default_nan
+LDS-Features: default_nan wasm_number_nan
 --- a/content/app/lds_switches_p.inc
 +++ b/content/app/lds_switches_p.inc
 @@ -82,6 +82,8 @@
@@ -409,3 +409,133 @@ LDS-Features: default_nan
  
      // Perform the actual typed element access.
      __ StoreArrayBufferElement(
+--- a/v8/src/builtins/js-to-wasm.tq
++++ b/v8/src/builtins/js-to-wasm.tq
+@@ -722,7 +722,8 @@
+       }
+     } else if (paramType == kWasmF64Type) {
+       let toRef = locationAllocator.GetFP64Slot();
+-      *RefCast<float64>(toRef) = ChangeTaggedToFloat64(param);
++      *RefCast<float64>(toRef) =
++          LdsArmDefaultNaN64(ChangeTaggedToFloat64(param));  // patch 0036
+       // TODO(nicohartmann,385155404): When passing a NaN to Wasm, every single
+       // bit can be observable when the float64 is reinterpret casted to an
+       // integral type. Hence, differences in NaN bit patterns are detected by
+--- a/v8/src/builtins/wasm-to-js.tq
++++ b/v8/src/builtins/wasm-to-js.tq
+@@ -243,7 +243,8 @@
+       }
+     } else if (retType == kWasmF64Type) {
+       let toRef = locationAllocator.GetFP64Slot();
+-      *RefCast<float64>(toRef) = ChangeTaggedToFloat64(retVal);
++      *RefCast<float64>(toRef) =
++          LdsArmDefaultNaN64(ChangeTaggedToFloat64(retVal));  // patch 0036
+     } else if (retType == kWasmI64Type) {
+       if constexpr (Is64()) {
+         let toRef = locationAllocator.GetGPSlot();
+--- a/v8/src/builtins/wasm.tq
++++ b/v8/src/builtins/wasm.tq
+@@ -213,7 +213,7 @@
+       return kCppQuietNaN64;
+     }
+   }
+-  return ChangeTaggedToFloat64(val);
++  return LdsArmDefaultNaN64(ChangeTaggedToFloat64(val));  // patch 0036
+ }
+ 
+ builtin WasmTaggedToFloat32(implicit context: Context)(val: JSAny): float32 {
+@@ -230,7 +230,8 @@
+       return kCppQuietNaN32;
+     }
+   }
+-  return TruncateFloat64ToFloat32(ChangeTaggedToFloat64(val));
++  return LdsArmDefaultNaN32(
++      TruncateFloat64ToFloat32(ChangeTaggedToFloat64(val)));  // patch 0036
+ }
+ 
+ builtin WasmMemoryGrow(memIndex: int32, numPages: int32): int32 {
+--- a/v8/src/compiler/turboshaft/wasm-wrappers.h
++++ b/v8/src/compiler/turboshaft/wasm-wrappers.h
+@@ -10,6 +10,7 @@
+ #endif  // !V8_ENABLE_WEBASSEMBLY
+ 
+ #include "src/codegen/source-position.h"
++#include "src/compiler/turboshaft/dataview-lowering-reducer.h"
+ #include "src/compiler/turboshaft/index.h"
+ #include "src/compiler/turboshaft/operations.h"
+ #include "src/compiler/turboshaft/wasm-assembler-helpers.h"
+@@ -364,7 +365,9 @@
+         }
+       }
+     }
+-    return result;
++    // Local Device Studio (patch 0036): ARM's default NaN, as in a store.
++    return V<Float32>::Cast(LdsArmDefaultNaN(Asm(), kExternalFloat32Array,
++                                             V<Float32>(result)));
+   }
+ 
+   V<Float64> BuildChangeTaggedToFloat64(
+@@ -399,7 +402,9 @@
+         }
+       }
+     }
+-    return result;
++    // Local Device Studio (patch 0036): ARM's default NaN, as in a store.
++    return V<Float64>::Cast(LdsArmDefaultNaN(Asm(), kExternalFloat64Array,
++                                             V<Float64>(result)));
+   }
+ 
+   V<Word32> BuildChangeTaggedToInt32(
+--- a/v8/src/wasm/wasm-js.cc
++++ b/v8/src/wasm/wasm-js.cc
+@@ -1830,11 +1830,21 @@
+   return true;
+ }
+ 
++// Local Device Studio (patch 0036, --lds-arm-default-nan): a number given to Wasm
++// has ARM's default NaN for x86's, as in a float typed array.
++double LdsArmDefaultNaN(double v) {
++  return V8_UNLIKELY(v8_flags.lds_arm_default_nan) &&
++                 base::bit_cast<uint64_t>(v) == 0xFFF8000000000000u
++             ? base::bit_cast<double>(uint64_t{0x7FF8000000000000u})
++             : v;
++}
++
+ bool ToF32(Isolate* isolate, DirectHandle<Object> value, float* f32_value) {
+   if (!IsUndefined(*value)) {
+     DirectHandle<Number> number_value;
+     if (!Object::ToNumber(isolate, value).ToHandle(&number_value)) return false;
+-    *f32_value = DoubleToFloat32(Object::NumberValue(*number_value));
++    *f32_value =
++        DoubleToFloat32(LdsArmDefaultNaN(Object::NumberValue(*number_value)));
+   }
+   return true;
+ }
+@@ -1843,7 +1853,7 @@
+   if (!IsUndefined(*value)) {
+     DirectHandle<Number> number_value;
+     if (!Object::ToNumber(isolate, value).ToHandle(&number_value)) return false;
+-    *f64_value = Object::NumberValue(*number_value);
++    *f64_value = LdsArmDefaultNaN(Object::NumberValue(*number_value));
+   }
+   return true;
+ }
+@@ -2896,7 +2906,8 @@
+       if (!Object::ToNumber(isolate, value).ToHandle(&number_value)) {
+         return js_api_scope.AssertException();
+       }
+-      receiver->SetF32(DoubleToFloat32(Object::NumberValue(*number_value)));
++      receiver->SetF32(
++          DoubleToFloat32(LdsArmDefaultNaN(Object::NumberValue(*number_value))));
+       break;
+     }
+     case wasm::kF64: {
+@@ -2904,7 +2915,7 @@
+       if (!Object::ToNumber(isolate, value).ToHandle(&number_value)) {
+         return js_api_scope.AssertException();
+       }
+-      receiver->SetF64(Object::NumberValue(*number_value));
++      receiver->SetF64(LdsArmDefaultNaN(Object::NumberValue(*number_value)));
+       break;
+     }
+     case wasm::kS128:

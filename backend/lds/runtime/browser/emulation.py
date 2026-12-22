@@ -1206,6 +1206,8 @@ BUILD_ONLY_FEATURES = frozenset(
         "widevine_audio",  # patch 0172
         "offline_hyphenation",  # patch 0173
         "hevc_configuration",  # patch 0175
+        "android_ice",  # patch 0176
+        "client_sockets",  # patch 0177
         "android_audio_period",  # patch 0149: Android's interactive and RTC output periods
         "mac_audio_period",  # patch 0143, --lds-api-platform=mac uses CoreAudio's buffer limit
         "profile_hyphenation",  # patch 0151: Mac dictionaries and Android Polish via --lds-api-platform

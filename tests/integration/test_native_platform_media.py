@@ -1102,3 +1102,38 @@ async def test_platform_permissions_and_features(api, container, page, platform,
         assert await run(sock, "performance.memory.jsHeapSizeLimit / 2**20") == (1048 if android else 2144)
     finally:
         await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})
+
+
+@pytest.mark.skipif("android_ice" not in MANIFEST.get("features", []), reason="needs Android ICE addresses")
+@pytest.mark.parametrize("platform", ["android", "macos", "windows"])
+async def test_profile_host_candidates(api, container, page, platform):
+    import ipaddress
+
+    import psutil
+
+    p, sock = await start(api, container, {**identity(platform), "webrtc_policy": "default"})
+    try:
+        assert (await control.call(sock, "navigate", {"url": page}))["ok"]
+        gather = """(async () => {
+            const pc = new RTCPeerConnection()
+            pc.createDataChannel('test')
+            const hosts = []
+            const done = new Promise(r=>pc.onicecandidate = ({candidate:c})=>{
+              if (!c) r()
+              else if (c.type === 'host') hosts.push(c.address)
+            })
+            await pc.setLocalDescription()
+            await done
+            pc.close()
+            return [...new Set(hosts)]
+        })()"""
+        hosts = await run(sock, gather)
+        assert hosts
+        if platform == "android":
+            assert len(hosts) == 1 and hosts == await run(sock, gather)
+            assert ipaddress.ip_address(hosts[0]) in ipaddress.ip_network("192.168.0.0/16")
+            assert hosts[0] not in {entry.address for entries in psutil.net_if_addrs().values() for entry in entries}
+        else:
+            assert all(host.endswith(".local") for host in hosts)
+    finally:
+        await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})

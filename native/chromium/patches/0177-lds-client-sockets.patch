@@ -1,0 +1,95 @@
+LDS-Features: client_sockets
+--- a/net/socket/tcp_socket_posix.cc
++++ b/net/socket/tcp_socket_posix.cc
+@@ -11,6 +11,7 @@
+ #include <algorithm>
+ #include <memory>
+ 
++#include "third_party/blink/public/common/lds_api_platform.h"
+ #include "base/feature_list.h"
+ #include "base/files/file_path.h"
+ #include "base/functional/bind.h"
+@@ -20,6 +21,7 @@
+ #include "base/metrics/histogram_functions.h"
+ #include "base/notimplemented.h"
+ #include "base/posix/eintr_wrapper.h"
++#include "base/rand_util.h"
+ #include "base/strings/string_number_conversions.h"
+ #include "base/time/time.h"
+ #include "base/trace_event/trace_event.h"
+@@ -96,7 +98,9 @@
+       return false;
+     }
+     // Set seconds between TCP keep alives.
+-    if (setsockopt(fd, SOL_TCP, TCP_KEEPINTVL, &delay, sizeof(delay))) {
++    const int interval =
++        blink::lds::GetApiPlatform() == blink::lds::ApiPlatform::kMac ? 75 : delay;
++    if (setsockopt(fd, SOL_TCP, TCP_KEEPINTVL, &interval, sizeof(interval))) {
+       PLOG(ERROR) << "Failed to set TCP_KEEPINTVL on fd: " << fd;
+       return false;
+     }
+@@ -375,6 +379,22 @@
+   }
+ #endif  // BUILDFLAG(IS_MAC)
+ 
++#if BUILDFLAG(IS_LINUX)
++  // As on macOS, try a few ephemeral ports before leaving selection
++  // to the kernel. An existing local bind is preserved.
++  const auto platform = blink::lds::GetApiPlatform();
++  if (platform == blink::lds::ApiPlatform::kWin ||
++      platform == blink::lds::ApiPlatform::kMac) {
++    const auto any = IPAddress::AllZeros(target_address.address().size());
++    for (int i = 0; i < 5; ++i) {
++      const int result = Bind(IPEndPoint(any, base::RandIntInclusive(49152, 65535)));
++      if (result != ERR_ADDRESS_IN_USE && result != ERR_ACCESS_DENIED) {
++        break;
++      }
++    }
++  }
++#endif
++
+   int rv = socket_->Connect(
+       storage, base::BindOnce(&TCPSocketPosix::ConnectCompleted,
+                               base::Unretained(this), std::move(callback)));
+@@ -522,7 +542,9 @@
+ #if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
+   const int kTCPKeepAliveSeconds = 45;
+ 
+-  SetTCPKeepAlive(socket_->socket_fd(), true, kTCPKeepAliveSeconds);
++  if (!blink::lds::ApiPlatformIsAndroid()) {
++    SetTCPKeepAlive(socket_->socket_fd(), true, kTCPKeepAliveSeconds);
++  }
+ #endif
+ }
+ 
+--- a/net/socket/udp_socket_posix.cc
++++ b/net/socket/udp_socket_posix.cc
+@@ -26,6 +26,7 @@
+ #include <memory>
+ #include <vector>
+ 
++#include "third_party/blink/public/common/lds_api_platform.h"
+ #include "base/files/file_util.h"
+ #include "base/functional/bind.h"
+ #include "base/functional/callback.h"
+@@ -660,7 +661,19 @@
+                                                               bound_network_);
+ 
+   int rv = 0;
+-  if (bind_type_ == DatagramSocket::RANDOM_BIND) {
++  const auto platform = blink::lds::GetApiPlatform();
++  if (platform == blink::lds::ApiPlatform::kWin ||
++      platform == blink::lds::ApiPlatform::kMac) {
++    // QUIC normally lets connect() choose the local port. Keep any
++    // explicit binding and fall back to connect() if the range is busy.
++    const auto any = IPAddress::AllZeros(target_address.address().size());
++    for (int i = 0; i < kBindRetries; ++i) {
++      int result = DoBind(IPEndPoint(any, base::RandIntInclusive(49152, 65535)));
++      if (result != ERR_ADDRESS_IN_USE && result != ERR_ACCESS_DENIED) {
++        break;
++      }
++    }
++  } else if (bind_type_ == DatagramSocket::RANDOM_BIND) {
+     // Construct IPAddress of appropriate size (IPv4 or IPv6) of 0s,
+     // representing INADDR_ANY or in6addr_any.
+     size_t addr_size = target_address.GetSockAddrFamily() == AF_INET

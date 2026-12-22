@@ -10,6 +10,7 @@ build's lds-build.json does not list quic_udp_relay. The HTTP/3 test also needs 
 (LDS_QUIC_SERVER, from `ninja -C out/lds quic_server` in the build tree) and skips without it. Runs as a regular user.
 """
 
+import asyncio
 import base64
 import contextlib
 import datetime
@@ -437,3 +438,110 @@ def test_quic_relay_needs_the_udp_relay():
     for switches in (["--lds-quic-relay"], ["--lds-udp-relay=40000", "--lds-quic-relay=1"]):
         r = run_headless(*switches)
         assert r.returncode == 64 and "LDS: --lds-quic-relay " in r.stderr, (switches, r.returncode, r.stderr[-500:])
+
+
+@pytest.mark.parametrize("platform", ["android", "macos", "windows"])
+async def test_direct_platform_transport(tmp_path, cert, platform):
+    """Use a working-network hint, drop HTTP/3 packets, and inspect the actual fallback timer."""
+    import json
+
+    from playwright.async_api import async_playwright
+
+    from lds.runtime.browser import emulation
+    from lds.schemas.environment import BrowserEnvironmentConfig
+
+    needs("client_sockets")
+    if not Path("/proc/net/tcp").is_file():
+        pytest.skip("needs Linux socket timers")
+    registrations = []
+    ports = []
+
+    class Origin(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            ports.append(self.client_address[1])
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", "2")
+            self.send_header("Alt-Svc", f'h3=":{udp.getsockname()[1]}"; ma=600')
+            algorithms = "RS256" if self.path.endswith("=1") else "ES256 RS256"
+            self.send_header("Secure-Session-Registration", f'({algorithms});path="/register";challenge="test"')
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def do_POST(self):
+            registrations.append(self.path)
+            self.send_error(404)
+
+        def log_message(self, *args):
+            pass
+
+    with (
+        socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp,
+        ThreadingHTTPServer(("127.0.0.1", 0), Origin) as server,
+    ):
+        udp.bind(server.server_address)
+        udp.settimeout(2)
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(cert["pem"], cert["key"])
+        server.socket = tls.wrap_socket(server.socket, server_side=True)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        data = tmp_path / "profile"
+        default = data / "Default"
+        default.mkdir(parents=True)
+        prefs = {"version": 5, "servers": [], "supports_quic": {"used_quic": True, "address": server.server_address[0]}}
+        (default / "Network Persistent State").write_text(json.dumps({"net": {"http_server_properties": prefs}}))
+        log = tmp_path / "log.json"
+        env = BrowserEnvironmentConfig(
+            client_hints={"platform": {"android": "Android", "macos": "macOS", "windows": "Windows"}[platform]},
+            quic=True,
+        )
+        args = [
+            *emulation.chromium_flags(env),
+            *emulation.platform_flags(env, {"features": list(FEATURES)}),
+            f"--host-resolver-rules=MAP {HOST} {server.server_address[0]}",
+            f"--log-net-log={log}",
+            f"--ignore-certificate-errors-spki-list={cert['spki']}",
+            "--enable-quic",
+            "--no-proxy-server",
+        ]
+        try:
+            async with async_playwright() as pw:
+                context = await pw.chromium.launch_persistent_context(
+                    str(data), executable_path=str(NATIVE), args=args, headless=True
+                )
+                try:
+                    page = await context.new_page()
+                    await page.goto(f"https://{HOST}:{server.server_port}/")
+                    protocols = await page.evaluate(FETCHES, 3)
+                    assert set(protocols) == {"http/1.1"}
+                    assert not registrations
+                    rows = [line.split() for line in Path("/proc/net/tcp").read_text().splitlines()[1:]]
+                    timers = [
+                        row[5]
+                        for row in rows
+                        if int(row[1].split(":")[1], 16) in ports
+                        and int(row[2].split(":")[1], 16) == server.server_port
+                        and row[3] == "01"
+                    ]
+                    assert timers and all(
+                        timer.startswith("00:" if platform == "android" else "02:") for timer in timers
+                    ), timers
+                    packet, (_, port) = await asyncio.to_thread(udp.recvfrom, 65535)
+                    assert len(packet) >= 1200
+                    if platform != "android":
+                        assert all(49152 <= p <= 65535 for p in [*ports, port])
+                finally:
+                    await context.close()
+        finally:
+            server.shutdown()
+    trace = json.loads(log.read_text())
+    delayed = trace["constants"]["logEventTypes"]["HTTP_STREAM_JOB_DELAYED"]
+    delays = [e["params"]["delay"] for e in trace["events"] if e["type"] == delayed]
+    delays.extend(
+        e["params"]["tcp_based_attempt_delay"]
+        for e in trace["events"]
+        if "tcp_based_attempt_delay" in e.get("params", {})
+    )
+    assert (400 if platform == "android" else 300) in delays, delays

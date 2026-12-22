@@ -5,6 +5,7 @@ import { test } from 'node:test'
 import { repeatsFor } from '../src/core/bench/runner.ts'
 import { CATALOG } from '../src/core/collect/catalog.ts'
 import { collectDeep, deepProbes } from '../src/core/collect/deep/index.ts'
+import { behaviour } from '../src/core/collect/deep/behaviour.js'
 import { coreTimes } from '../src/core/collect/deep/cpu.js'
 import { readDevicesEarly, devicesBefore } from '../src/core/collect/deep/answers.js'
 import { rtcCodecs } from '../src/core/collect/deep/media.js'
@@ -71,6 +72,20 @@ test('the refresh rate comes from the whole span: 60 Hz on a clock of whole mill
   } finally {
     globalThis.requestAnimationFrame = real.raf
   }
+})
+
+test('a platform answer that hangs, throws or is missing costs only itself', async (t) => {
+  Object.assign(globalThis, { KeyboardEvent: class { constructor(_, o) { this.o = o } getModifierState() { return !!this.o.metaKey } }, PaymentRequest: { securePaymentConfirmationAvailability: () => new Promise(() => {}) } })
+  t.after(() => { delete globalThis.KeyboardEvent; delete globalThis.PaymentRequest })
+  const real = globalThis.setTimeout
+  const clock = t.mock.method(globalThis, 'setTimeout', (f, ms) => real(f, ms / 100))
+  const out = await behaviour()
+  clock.mock.restore()
+  assert.deepEqual([out.accel_key, out.blob_native_ending], [['metaKey'], 1])
+  assert.deepEqual(out.payment_confirmation, { error: 'Error: timeout' })
+  assert.match(out.focus_ring.error, /^ReferenceError/)
+  const text = readFileSync(new URL('../docs/DEEP.md', import.meta.url), 'utf8')
+  assert.match(text, new RegExp(`\\| ${Object.keys(out).length} one-line answers`))
 })
 
 test('a benchmark sample repeats its work only on a coarse clock', () => {

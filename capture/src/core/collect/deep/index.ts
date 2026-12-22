@@ -6,6 +6,7 @@ import type { Probe } from '../catalog'
 import type { Category, Json, Observation } from '../../types'
 import { audioBuffers, renderSamples } from './audio.js'
 import { devicesBefore, languageFonts, loadTiming, quirks, readDevicesEarly, requestHeaders, workerHints } from './answers.js'
+import { behaviour } from './behaviour.js'
 import { coreTimes, cssMath, engineLimits, instructionCosts, instructionSet, mathBits, memoryCurve } from './cpu.js'
 import { aiAvailability, cryptoRates, engineSurface, icu, interfaces, uiStrings, webCrypto } from './engine.js'
 import { computeBits, extraParameters, floatBits, rasterOrder, shaderText } from './gpu.js'
@@ -72,6 +73,7 @@ export function deepProbes(o: DeepOptions, parts?: DeepParts): DeepProbe[] {
     ['capabilities', 'media_devices_before', api('enumerateDevices() before the camera was asked for', devicesBefore)],
     ['capabilities', 'web_crypto', api('crypto.subtle: algorithms and refusals', webCrypto, 25000)],
     ['capabilities', 'quirks', api('platform answers', quirks, 20000)],
+    ['browser', 'behaviour', api('one-line answers an engine picks by its operating system', behaviour, 30000)],
     ['capabilities', 'eme_policy', api('requestMediaKeySystemAccess(), getStatusForPolicy()', emePolicy, 60000)],
     ['capabilities', 'media_grid', api('MediaCapabilities and WebCodecs per codec, size and rate', () => mediaGrid(parts), 25000)],
     ['capabilities', 'rtc_offer', api('RTCPeerConnection.createOffer() without its ids, candidates without addresses', rtcOffer)],

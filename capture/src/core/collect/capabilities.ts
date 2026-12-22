@@ -1,4 +1,4 @@
-import { none, ok, probe, withTimeout } from './catalog'
+import { errText, none, ok, probe, withTimeout } from './catalog'
 import { probes as globals } from './globals'
 import { probes as mediaTypes } from './mediaTypes'
 import { probes as surfaces } from './surfaces'
@@ -124,14 +124,17 @@ async function iceShape(): Promise<unknown> {
   if (!PC) return none('unsupported', 'RTCPeerConnection is not exposed')
   const pc = new PC({ iceServers: [] })
   const lines: string[] = []
-  pc.onicecandidate = (e) => { if (e.candidate?.candidate) lines.push(e.candidate.candidate) }
-  pc.createDataChannel('lds')
-  await pc.setLocalDescription(await pc.createOffer())
-  await new Promise<void>((done) => {
-    const t = setTimeout(done, 3000)
-    pc.onicegatheringstatechange = () => { if (pc.iceGatheringState === 'complete') { clearTimeout(t); done() } }
-  })
-  pc.close()
+  try {
+    pc.onicecandidate = (e) => { if (e.candidate?.candidate) lines.push(e.candidate.candidate) }
+    pc.createDataChannel('lds')
+    await withTimeout(pc.createOffer().then((o) => pc.setLocalDescription(o)), 4000)
+    await new Promise<void>((done) => {
+      const t = setTimeout(done, 3000)
+      pc.onicegatheringstatechange = () => { if (pc.iceGatheringState === 'complete') { clearTimeout(t); done() } }
+    })
+  } finally {
+    pc.close()
+  }
   const tokens = lines.map((l) => l.split(' '))
   const kinds = (pick: (t: string[]) => boolean, f: (t: string[]) => string) =>
     [...new Set(tokens.filter(pick).map(f))].sort()
@@ -148,7 +151,7 @@ async function iceShape(): Promise<unknown> {
 let early: Promise<unknown>[] | null = null
 /** One reading per run, by an agent of its own each, so that the runs can still differ. */
 export const readIceEarly = (runs: number): Promise<unknown> =>
-  Promise.all((early ??= Array.from({ length: runs }, () => withTimeout(iceShape(), 7000).catch(() => null))))
+  Promise.all((early ??= Array.from({ length: runs }, () => iceShape().catch((e) => none('error', `before the camera request: ${errText(e)}`)))))
 
 export function probes(): Probes<'capabilities'> {
   const w = window as unknown as Record<string, unknown>
@@ -236,6 +239,6 @@ export function probes(): Probes<'capabilities'> {
     ...system(),
     ...globals(),
     ...mediaTypes(),
-    webrtc_ice: probe('RTCPeerConnection ICE candidates (data channel offer, no STUN server)', async () => (await early?.shift()) ?? iceShape(), 'api', 12000),
+    webrtc_ice: probe('RTCPeerConnection ICE candidates (data channel offer, no STUN server)', () => early?.shift() ?? iceShape(), 'api', 12000),
   }
 }

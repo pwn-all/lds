@@ -6,7 +6,7 @@ import type { Progress as CoreProgress } from '../core/capture'
 import { CATALOG, observe, withTimeout } from '../core/collect/catalog'
 import { probes as fontProbes } from '../core/collect/fonts'
 import { collectDeep, readDevicesEarly } from '../core/collect/deep'
-import { granted, mediaModes } from '../core/collect/media'
+import { mediaModes } from '../core/collect/media'
 import type { DeviceHint, DeviceSnapshotDoc } from '../core/types'
 import { analyze } from './checks'
 import { benchAverages } from './hardware'
@@ -158,7 +158,7 @@ async function captureAwake(mode: Mode, opts: CaptureOptions, onProgress: (p: Pr
     onProgress({ run: RUNS, runs: RUNS, label: 'camera and microphone', share: runsShare })
     const first = docs[0]!
     camera = await askCapture(60000)
-    first.observations.push(...(await withTimeout(mediaModes(first.observations), 90000).catch(() => [])))
+    first.observations.push(...(await withTimeout(mediaModes(first.observations), 150000).catch(() => [])))
   }
   let server: ServerNet | null = null
   let serverError = ''
@@ -184,11 +184,11 @@ async function captureAwake(mode: Mode, opts: CaptureOptions, onProgress: (p: Pr
   const result: CaptureResult = { mode: mode.mode, startedAt, finishedAt: new Date().toISOString(), docs, realms, lies: merged, runs, server, serverError, stun: stunResult, cdp, exportNoise: noise, probes, parallel, analysis }
   if (opts.deep) {
     // after the runs, so that nothing here changes what they read
-    await opts.beforeDeep?.(result)
+    await Promise.resolve(opts.beforeDeep?.(result)).catch(() => null)
     const at = (path: string) => new URL(path, document.baseURI).href
     docs[0]!.observations.push(...(await collectDeep({
       instructionSetUrl: at('./instruction-set.js'), headersUrl: mode.mode === 'server' ? at('./api/headers') : '',
-      camera: camera && (await granted('camera')),
+      camera,
     }, (label, part) => onProgress({ run: RUNS, runs: RUNS, label, share: runsShare + (0.99 - runsShare) * part }))))
     result.finishedAt = new Date().toISOString()
   }

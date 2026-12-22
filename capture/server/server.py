@@ -173,8 +173,8 @@ ACCEPT_CH = ", ".join(
     "Prefers-Reduced-Transparency".split()
 )
 ACCEPT_CH += ", Downlink, ECT, RTT, Save-Data"
-# GET /api/headers?id=<32 hex>&d=<destination> notes the request's headers; ?report=<id> gives them back, &done=1 for the
-# last time
+# GET /api/headers?id=<32 hex>&d=<destination> notes the request's headers; ?report=<id> gives them back, &done=1 for
+# the last time
 HEADERS_ID, DESTINATION = re.compile(r"[0-9a-f]{32}"), re.compile(r"[a-z]{1,16}")
 NOTED_CAPTURES, NOTED_REQUESTS, NOTED_BYTES = 100, 24, 8192
 NOTED_ANSWERS = {  # an empty answer of the type each destination expects
@@ -191,7 +191,7 @@ PROXY = re.compile(
     r"|cf-.*|cdn-loop|forwarded|via|traceparent|tracestate|x-b3-.*"
 )
 REWRITTEN = {"host", "connection", "content-length"}  # behind a proxy also these are its own
-STAGE = re.compile(r"runs|complete|fonts")  # the saves of one capture, each stored once
+STAGES = ("runs", "complete", "fonts")  # the saves of one capture in their order, each stored once
 SAVED_CAPTURES = 1000
 
 
@@ -235,7 +235,7 @@ def valid_run(doc: object) -> bool:
 
 
 def whole(doc: dict[str, Any]) -> dict[str, Any]:
-    """The run as it is stored: the page sends the first run's document once, as the snapshot, and null in the report."""
+    """The run as it is stored: the page sends the first run's document once, as the snapshot, null in the report."""
     report = doc.get("report")
     runs = report.get("runs") if isinstance(report, dict) else None
     docs = runs.get("docs") if isinstance(runs, dict) else None
@@ -276,7 +276,8 @@ class State:
         self.hits: dict[str, deque[float]] = {}  # the client that submitted last is last
         self.workers = threading.BoundedSemaphore(WORKERS)
         self.lock = threading.Lock()
-        self.noted: OrderedDict[str, dict[str, list[list[str]]]] = OrderedDict()  # the oldest goes first
+        # per capture id the headers per destination, None once they were given back; the oldest goes first
+        self.noted: OrderedDict[str, dict[str, list[list[str]]] | None] = OrderedDict()
         self.saved: OrderedDict[str, dict[str, str]] = OrderedDict()  # capture id: the run stored per stage
         self.stage_lock = threading.Lock()  # held over a save: the same stage sent twice at once is stored once
         self.save_lock = threading.Lock()
@@ -302,24 +303,24 @@ class State:
             return rid
 
     def save_stage(self, inbox: Path, doc: dict[str, Any]) -> str | None:
-        """save(), once per stage of a capture: a page that lost the answer sends the same again and gets the same id,
-        and a later stage names the run it completes even when the page never learned its id."""
+        """save(), once per stage of a capture: a page that lost the answer sends the same again and gets the same id. A
+        stage names the one before it, as this server stored them, whatever the page knows. One that arrives after a
+        later stage adds nothing to it and gets its id."""
         capture, stage = doc.get("capture"), doc.get("stage")
-        if not (isinstance(capture, str) and HEADERS_ID.fullmatch(capture)):
+        if not (isinstance(capture, str) and HEADERS_ID.fullmatch(capture) and stage in STAGES):
             return self.save(inbox, doc)
-        if not (isinstance(stage, str) and STAGE.fullmatch(stage)):
-            return self.save(inbox, doc)
+        key, at = f"{inbox.name}/{capture}", STAGES.index(stage)
         with self.stage_lock:
-            done = self.saved.setdefault(f"{inbox.name}/{capture}", {})
-            if stage in done:
-                return done[stage]
-            if done and not doc.get("replaces"):
-                doc["replaces"] = next(reversed(done.values()))
+            done = self.saved.get(key, {})
+            if later := [done[s] for s in STAGES[at:] if s in done]:
+                return later[-1]
+            if before := [done[s] for s in STAGES[:at] if s in done]:
+                doc["replaces"] = before[-1]
             rid = self.save(inbox, doc)
             if rid is not None:
-                done[stage] = rid
-            while len(self.saved) > SAVED_CAPTURES:
-                self.saved.popitem(last=False)
+                self.saved[key] = {**done, stage: rid}
+                while len(self.saved) > SAVED_CAPTURES:
+                    self.saved.popitem(last=False)
             return rid
 
     def compare_tokens(self) -> list[str]:
@@ -526,7 +527,9 @@ def handler(st: State) -> type[BaseHTTPRequestHandler]:
                 q = parse_qs(self.path.partition("?")[2], max_num_fields=2)
             if HEADERS_ID.fullmatch(rid := q.get("report", [""])[0]):
                 with st.lock:
-                    seen = dict(st.noted.pop(rid, {}) if "done" in q else st.noted.get(rid, {}))
+                    seen = dict(st.noted.get(rid) or {})
+                    if "done" in q and rid in st.noted:
+                        st.noted[rid] = None  # a request that arrives after this is not noted
                 self.json(200, {"requests": seen, "proxied": st.behind_proxy})
                 return
             rid, dest = q.get("id", [""])[0], q.get("d", [""])[0]
@@ -534,9 +537,9 @@ def handler(st: State) -> type[BaseHTTPRequestHandler]:
                 self.json(400, {"error": "bad id or destination"})
                 return
             with st.lock:
-                seen = st.noted.setdefault(rid, {})
-                if dest not in seen and len(seen) < NOTED_REQUESTS:
-                    seen[dest] = self.own_headers()
+                noted = st.noted.setdefault(rid, {})
+                if noted is not None and dest not in noted and len(noted) < NOTED_REQUESTS:
+                    noted[dest] = self.own_headers()
                 while len(st.noted) > NOTED_CAPTURES:
                     st.noted.popitem(last=False)
             ctype = NOTED_ANSWERS.get(dest)

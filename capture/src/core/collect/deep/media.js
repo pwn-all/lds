@@ -288,7 +288,8 @@ export async function audioEncoder() {
 /** EME beyond H.264 and four key systems: hardware-only and HEVC/AV1 configurations, PlayReady's hardware key system, HDCP.
  *  Skipped on Android, where Widevine may show a permission prompt: also with "Desktop site" on, which says Linux. */
 export async function emePolicy() {
-  const android = /Android/.test(navigator.userAgent) || (/Linux (arm|aarch)/.test(navigator.platform) && navigator.maxTouchPoints > 0)
+  const android =
+    /Android/.test(navigator.userAgent + navigator.userAgentData?.platform) || (/Linux/.test(navigator.platform) && navigator.maxTouchPoints > 0)
   if (!navigator.requestMediaKeySystemAccess || android) return null
   const orTimeout = (p, ms) => Promise.race([p, new Promise((r) => setTimeout(() => r('timeout'), ms))])
   const V = {
@@ -452,16 +453,23 @@ export async function rtcOffer() {
 const stopAll = (s) => s && s.getTracks().forEach((t) => t.stop())
 
 /** With the camera already allowed and running: the WebRTC encoder's and decoder's implementation names per codec, over a loopback
- *  call of a canvas stream (Chrome names Android's codec component, VideoToolbox, Media Foundation). Every step has a deadline of
- *  its own, so that the camera and the calls always end here. `camera`: the capture was allowed it, and still is. */
-export async function rtcCodecs(camera) {
+ *  call of a canvas stream (Chrome names Android's codec component, VideoToolbox, Media Foundation). `camera`: the capture was
+ *  allowed it; whether the page still is, is asked here, so that this never prompts. One deadline holds for all of it, within the
+ *  observation's own, so that the camera and the calls always end here. */
+export async function rtcCodecs(camera, ms = 30000) {
   if (typeof RTCPeerConnection !== 'function' || !HTMLCanvasElement.prototype.captureStream || !camera) return null
+  const end = performance.now() + ms
+  const step = (p) => limit(p, Math.max(1, Math.min(4000, end - performance.now())))
+  const still = await limit(
+    Promise.resolve().then(() => navigator.permissions.query({ name: 'camera' })),
+    2000,
+  ).catch(() => null)
+  if (still?.state !== 'granted') return null
   const out = {}
-  const t0 = performance.now()
   const asked = navigator.mediaDevices.getUserMedia({ video: true })
   let cam, timer
   try {
-    cam = await limit(asked, 6000)
+    cam = await step(asked)
     const c = document.createElement('canvas')
     c.width = 1280
     c.height = 720
@@ -474,15 +482,9 @@ export async function rtcCodecs(camera) {
     const caps = RTCRtpSender.getCapabilities('video').codecs
     for (const mime of ['video/H264', 'video/VP8', 'video/VP9', 'video/AV1', 'video/H265']) {
       const want = caps.filter((x) => x.mimeType === mime)
-      if (!want.length) {
-        out[mime] = null
-        continue
-      }
-      if (performance.now() - t0 > 25000) {
-        out[mime] = { error: 'not reached' }
-        continue
-      }
-      out[mime] = await loopback(c, want).catch((e) => ({ error: String(e).slice(0, 120) }))
+      if (!want.length) out[mime] = null
+      else if (performance.now() > end - 1000) out[mime] = { error: 'not reached' }
+      else out[mime] = await loopback(c, want, step).catch((e) => ({ error: String(e).slice(0, 120) }))
     }
     return out
   } catch (e) {
@@ -495,12 +497,14 @@ export async function rtcCodecs(camera) {
 }
 
 /** One call of the canvas to itself with one codec: what getStats() says of its encoder and decoder. */
-async function loopback(canvas, codecs) {
-  const a = new RTCPeerConnection(),
-    b = new RTCPeerConnection()
-  const stream = canvas.captureStream(30)
-  const step = (p) => limit(p, 3000)
+async function loopback(canvas, codecs, step) {
+  const peers = []
+  let stream
   try {
+    peers.push(new RTCPeerConnection())
+    peers.push(new RTCPeerConnection())
+    const [a, b] = peers
+    stream = canvas.captureStream(30)
     a.onicecandidate = (e) => b.addIceCandidate(e.candidate || undefined).catch(() => {})
     b.onicecandidate = (e) => a.addIceCandidate(e.candidate || undefined).catch(() => {})
     a.addTransceiver(stream.getVideoTracks()[0], { direction: 'sendonly' }).setCodecPreferences(codecs)
@@ -524,8 +528,7 @@ async function loopback(canvas, codecs) {
       decoder_efficient: r ? (r.powerEfficientDecoder ?? null) : null,
     }
   } finally {
-    a.close()
-    b.close()
+    for (const p of peers) p.close()
     stopAll(stream)
   }
 }

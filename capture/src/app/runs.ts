@@ -83,7 +83,7 @@ export interface RunsSummary {
 const VOLATILE = new Set([
   'capabilities.battery', 'capabilities.connection', 'capabilities.js_heap', 'browser.storage_quota_mb', 'browser.tap',
   'cpu.timer_resolution_ms', 'audio.output_latency', 'audio.base_latency', 'browser.tls_hello', 'browser.quic_hello',
-  'browser.tcp_syn',
+  'browser.tcp_syn', 'capabilities.webrtc_ice',
 ])
 const TIMING_LEAF = /(^|[._])(ms|seconds|elapsed|latency|duration|timestamp)$|_ms$/
 

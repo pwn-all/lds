@@ -20,9 +20,9 @@ const bare = (o: object | undefined) => (o ? Object.fromEntries(Object.entries(o
 const stop = (s: MediaStream) => s.getTracks().forEach((t) => t.stop())
 
 // LDS grants both when the page asks it (POST /capture, diagnostics/browser.py); never a prompt without it
-export async function granted(name: string): Promise<boolean> {
+async function granted(name: string): Promise<boolean> {
   try {
-    return (await navigator.permissions.query({ name } as unknown as PermissionDescriptor)).state === 'granted'
+    return (await withTimeout(navigator.permissions.query({ name } as unknown as PermissionDescriptor), 3000)).state === 'granted'
   } catch {
     return false
   }
@@ -71,9 +71,8 @@ async function camState(t: MediaStreamTrack): Promise<Obj> {
 /** The scan's capabilities.media_devices listed again once capture is granted (a browser names no device before;
  * without names a camera has no facing), as the public capture page lists them after the person's consent: kind,
  * label, facing, groupId class (devices of one class share a groupId; numbered in list order, the ids not kept). */
-async function relist(scan: Observation[]): Promise<void> {
-  const listed = scan.find((o) => o.category === 'capabilities' && o.name === 'media_devices')
-  if (!listed || !(await granted('camera'))) return
+async function relist(): Promise<Obj[]> {
+  if (!(await granted('camera'))) return []
   const list: Obj[] = []
   const groups: string[] = []
   for (const d of await navigator.mediaDevices.enumerateDevices()) {
@@ -82,17 +81,20 @@ async function relist(scan: Observation[]): Promise<void> {
     if (d.groupId && !groups.includes(d.groupId)) groups.push(d.groupId)
     list.push({ kind: d.kind, label: d.label, facing: d.label ? facing : null, group: d.groupId ? groups.indexOf(d.groupId) : null })
   }
-  if (list.some((d) => d.label)) {
-    listed.value = JSON.parse(JSON.stringify(list)) as Observation['value']
-    listed.note = 'listed again once the page was granted capture'
-  }
+  return list
 }
 
 export async function mediaModes(scan: Observation[] = []): Promise<Observation[]> {
   // the runtime grants capture now, after the scan: its ICE candidates are those of a page without it, as the device's
   const nonce = new URLSearchParams(location.search).get('nonce') ?? ''
   if (nonce) await fetch(`/capture?nonce=${encodeURIComponent(nonce)}`, { method: 'POST' }).catch(() => undefined) // LDS's verify page only
-  await withTimeout(relist(scan), 10000).catch(() => undefined) // its camera names and facing (capabilities.media_devices' row)
+  // the camera names and facing in capabilities.media_devices' row: written only by a list that came in time
+  const listed = scan.find((o) => o.category === 'capabilities' && o.name === 'media_devices')
+  const list = listed ? await withTimeout(relist(), 10000).catch(() => []) : []
+  if (listed && list.some((d) => d.label)) {
+    listed.value = JSON.parse(JSON.stringify(list)) as Observation['value']
+    listed.note = 'listed again once the page was granted capture'
+  }
   let mainId: string | undefined
   const modes = async () => {
     if (!(await granted('camera'))) return UNGRANTED

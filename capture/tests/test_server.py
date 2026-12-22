@@ -409,6 +409,7 @@ class Http(unittest.TestCase):
         names = [k.lower() for k, _ in seen["beacon"][1:]]
         self.assertIn(["Cookie", ""], seen["beacon"])  # that there is one, not what it holds
         self.assertNotIn("x-forwarded-for", names)
+        self.get(f"/api/headers?id={rid}&d=late")  # after the report was given back
         self.assertEqual(json.loads(self.get(f"/api/headers?report={rid}")[2])["requests"], {})
 
     def test_noted_headers_are_bounded(self) -> None:
@@ -571,19 +572,25 @@ class Requests(unittest.TestCase):
     def test_each_stage_of_a_capture_is_stored_once(self) -> None:
         """A page that lost the answer sends the same again; the complete capture names the runs' save it replaces."""
         capture = "ab" * 16
-        for stage in ("runs", "runs", "complete", "complete", "fonts"):
-            self.send(capture=capture, stage=stage)
+        for stage in ("runs", "runs", "complete", "complete", "fonts", "runs"):  # the last: late, after what replaced it
+            self.send(capture=capture, stage=stage, replaces="what the page knew")
         self.send(capture="cd" * 16, stage="complete")
         runs = {f.stem: json.loads(f.read_bytes()) for f in self.st.inbox.glob("*.json")}
         stage = {(d["capture"][:2], d["stage"]): (rid, d.get("replaces")) for rid, d in runs.items()}
         self.assertEqual(len(runs), 4)
-        self.assertIsNone(stage["ab", "runs"][1])
+        self.assertEqual(stage["ab", "runs"][1], "what the page knew")  # this server knows of none before it
         self.assertEqual(stage["ab", "complete"][1], stage["ab", "runs"][0])
         self.assertEqual(stage["ab", "fonts"][1], stage["ab", "complete"][0])
         self.assertIsNone(stage["cd", "complete"][1])
         for odd in ({"capture": "x", "stage": "runs"}, {"capture": capture, "stage": ["runs"]}, {"capture": 5}):
             self.send(**odd)  # stored as they are: nothing is matched by them
         self.assertEqual(self.stored(), 7)
+
+    def test_a_save_that_fails_leaves_nothing_behind(self) -> None:
+        body = b'{"capture": "%s", "stage": "runs", "snapshot": {"format": "lds.device-snapshot", "observations": [NaN]}}'
+        body = body.replace(b"%s", b"12" * 16)
+        self.assertEqual(self.talk(self.head(length=len(body)) + body), [400])
+        self.assertEqual(len(self.st.saved), 0)
 
     def test_the_first_document_is_sent_once_and_stored_twice(self) -> None:
         self.send(report={"runs": {"docs": [None, {"observations": [2]}]}})

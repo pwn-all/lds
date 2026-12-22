@@ -41,10 +41,12 @@ device list, the WebRTC candidates (browsers hide local addresses until then) an
 A capture holds a screen wake lock where the browser has one.
 
 **Nothing may lose the runs.** Every step between the last run and the first save has a deadline: the camera's answer,
-the device list, the server, the workers, the page's own checks. The save before the hardware detail is tried once for
-at most 30 seconds, the complete one up to four times. Both carry the same `capture` id and a `stage`: the server stores
-a stage once, whatever is sent again, and links the stages with `replaces`. In a tab that is not in front the automatic
-start waits until it is.
+the device list, the server, the workers, the page's own checks. The hardware detail waits at most 30 seconds for the save
+before it, which then goes on beside it; the complete capture is sent up to four times (`src/app/keep.ts`). The saves of
+one capture carry its `capture` id and a `stage`: the server stores a stage once, whatever is sent again, and links the
+stages with `replaces`. The first run's document travels once, the list of installed fonts once per different list, and a
+capture that would still be over 4 MiB goes without the later runs' documents (`left_out`). In a tab that is not in front
+the camera request and the automatic start wait until it is.
 
 **Clocks.** Safari's and WebKitGTK's clock has steps of 1 ms. There a benchmark sample is the mean of as many repeats as
 fill 40 ms (its `repeats`), and `display.frame_pacing` takes the refresh rate from the whole span, not from one frame.

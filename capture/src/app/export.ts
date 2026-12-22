@@ -34,10 +34,31 @@ export function report(r: CaptureResult): Record<string, unknown> {
 }
 
 /** What the server's POST ./api/submit takes: a capture run ({snapshot}, which LDS imports as such) and the report. The
- *  first run's document is the snapshot: it is sent once, null in the report, and the server stores the report whole. */
+ *  first run's document is the snapshot: it is sent once, null in the report, and the server stores the report whole. The
+ *  installed fonts, a list that can fill a megabyte, are left out of a later run that has the same ones. */
 export function submission(r: CaptureResult): Record<string, unknown> {
-  const whole = report(r) as { runs: { docs: unknown[] } }
-  return { snapshot: ldsSnapshot(r), report: { ...whole, runs: { ...whole.runs, docs: [null, ...whole.runs.docs.slice(1)] } } }
+  const whole = report(r) as { runs: Record<string, unknown> }
+  const faces = (d: DeviceSnapshotDoc | undefined) => d?.observations.find((o) => o.category === 'fonts' && o.name === 'faces' && o.value !== null)
+  const first = r.docs[0]!
+  const list = JSON.stringify(faces(first)?.value)
+  const lean = (d: DeviceSnapshotDoc): DeviceSnapshotDoc => {
+    const own = faces(d)
+    if (!own || JSON.stringify(own.value) !== list) return d
+    return { ...d, observations: d.observations.map((o) => (o === own ? { ...o, value: null, note: 'the same list as in the first run' } : o)) }
+  }
+  return { snapshot: first, report: { ...whole, runs: { ...whole.runs, docs: [null, ...r.docs.slice(1).map(lean)] } } }
+}
+
+/** The server's limit (MAX_BODY), with a little room. */
+const MAX_BYTES = 4 * 1024 * 1024 - 4096
+
+/** submission() as the body of a request. One the server would refuse for its size goes without the later runs'
+ *  documents; the comparison of the runs stays in it. */
+export function submissionBody(r: CaptureResult, more: Record<string, unknown> = {}, max = MAX_BYTES): string {
+  const all = { ...submission(r), ...more } as { report: { runs: Record<string, unknown> } }
+  const text = JSON.stringify(all)
+  if (new Blob([text]).size <= max) return text
+  return JSON.stringify({ ...all, report: { ...all.report, runs: { ...all.report.runs, docs: [null], left_out: 'the later runs\' documents: the capture was too large' } } })
 }
 
 export function download(name: string, data: unknown): void {

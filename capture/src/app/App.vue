@@ -14,8 +14,10 @@ import StatusIcon from './components/StatusIcon.vue'
 import { exportName } from '../core/capture'
 import { readIceEarly } from '../core/collect/capabilities'
 import { readDevicesEarly, watchInput } from '../core/collect/deep'
-import { download, ldsSnapshot, report, submission } from './export'
+import { download, ldsSnapshot, report, submissionBody } from './export'
 import { firstGesturePlan } from './gesture'
+import { keep, newKept, SAVED } from './keep'
+import type { Kept } from './keep'
 import { detectMode } from './mode'
 import { PUBLIC_STUN } from './net'
 import { capture, RUNS, withLocalFonts } from './session'
@@ -78,31 +80,37 @@ const autosave = server?.autosave === true
 const banner = ref(autosave)
 const saved = ref('')
 let autoStarted = false
-let savedId = ''
+/** the capture on the page and its saves */
+let kept: Kept | null = null
+const say = (of: Kept) => (text: string) => { if (of === kept) saved.value = text }
 // queryLocalFonts() needs a user gesture. Autosave starts the capture by itself 8 s after load when nobody has tapped yet;
 // the first tap after that asks for the fonts, and once both the capture and the list are there, the first run's fonts
 // are read again with the list and the whole capture is saved a second time, naming the run it replaces (the inbox is
 // append-only: the server never rewrites a stored file, so a merge there would need its own write path).
 let lateFonts: Promise<unknown[]> | null = null
-async function addLateFonts(): Promise<void> {
+async function addLateFonts(r: CaptureResult | null, of: Kept | null): Promise<void> {
   const fonts = lateFonts
-  lateFonts = null
-  const r = result.value
-  if (!fonts || !r) return
+  if (!fonts || !r || !of) return
   const list = await fonts.catch(() => null)
+  lateFonts = null
   const had = r.docs[0]?.observations.find((o) => o.category === 'fonts' && o.name === 'method')?.value === 'local_font_access'
-  if (!list?.length || had) return // the capture already had the list (a permission granted earlier needs no gesture)
-  result.value = await withLocalFonts(r, Promise.resolve(list))
-  await autoSave(result.value, 'fonts')
+  if (!list?.length || had) { // no list, or it was there already
+    if (of.complete) say(of)(SAVED.complete)
+    return
+  }
+  say(of)('Adding the list of fonts: please keep this page open.')
+  const more = await withLocalFonts(r, Promise.resolve(list))
+  if (result.value === r) result.value = more // a capture started since is not overwritten
+  await keep(more, 'fonts', of, say(of))
 }
 function autoStart(): void {
   if (!autoStarted) void start()
 }
-/** The start without a tap: in a tab that nobody looks at the browser holds frames, timers and the camera back, so it
- *  waits until the tab is in front. */
-function autoStartVisible(): void {
-  if (document.visibilityState !== 'hidden') autoStart()
-  else document.addEventListener('visibilitychange', autoStartVisible, { once: true })
+/** Now, or once the tab is in front: in one that nobody looks at the browser holds frames, timers, the device list and
+ *  the camera back. */
+function whenVisible(then: () => void): void {
+  if (document.visibilityState !== 'hidden') then()
+  else document.addEventListener('visibilitychange', () => whenVisible(then), { once: true })
 }
 // iOS gives motion and orientation events only after DeviceMotionEvent/DeviceOrientationEvent.requestPermission(), which
 // works only inside a user gesture: the first tap anywhere (closing the banner, say) asks, then the capture starts. A
@@ -125,7 +133,7 @@ function firstGesture(): void {
   askInGesture()
   const plan = firstGesturePlan({ autoStarted, lfa: opts.lfa, supported: lfaSupported, done: phase.value === 'done' })
   if (plan.askFonts) lateFonts = requestLocalFonts() // the capture began without a gesture: ask now, inside this one
-  if (plan.addNow) void addLateFonts()
+  if (plan.addNow) void addLateFonts(result.value, kept)
   if (plan.start) autoStart() // before any await: its queryLocalFonts() call is still inside this gesture
 }
 onMounted(() => {
@@ -133,47 +141,13 @@ onMounted(() => {
   addEventListener('click', firstGesture, { once: true, capture: true })
   addEventListener('keydown', firstGesture, { once: true, capture: true })
   // the camera and microphone at once, as the banner says; the capture starts at the first tap, or after 8 s without one
-  void Promise.all([readIceEarly(RUNS), readDevicesEarly()]).then(() => navigator.mediaDevices?.getUserMedia({ video: true, audio: true })).then((s) => s?.getTracks().forEach((t) => t.stop()), () => {})
-  setTimeout(autoStartVisible, 8000)
+  whenVisible(() => {
+    const stop = (m: MediaStream | undefined) => m?.getTracks().forEach((t) => t.stop())
+    void Promise.all([readIceEarly(RUNS), readDevicesEarly()])
+      .then(() => navigator.mediaDevices?.getUserMedia({ video: true, audio: true })).then(stop, () => {})
+    setTimeout(() => whenVisible(autoStart), 8000)
+  })
 })
-/** What the runs' save (before the hardware detail), the complete one and the one with late fonts share: the server
- *  stores each stage of a capture once, whatever a lost answer makes the page send again, and links them. */
-let captureId = ''
-type Stage = 'runs' | 'complete' | 'fonts'
-const SAVED: Record<Stage, string> = {
-  runs: 'The three runs are saved. The hardware detail is still being measured: please keep this page open.',
-  complete: 'Saved on the server. You can close this page.',
-  fonts: 'Saved on the server, with the fonts. You can close this page.',
-}
-/** One POST with a deadline over the whole exchange: HTTP status, or 0 without an answer. */
-async function post(body: string, ms: number): Promise<[number, string]> {
-  const stop = new AbortController()
-  const timer = setTimeout(() => stop.abort(), ms)
-  try {
-    const res = await fetch('./api/autosave', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body, credentials: 'omit', signal: stop.signal })
-    if (res.status === 201) savedId = String(((await res.json()) as { id?: string }).id ?? '')
-    return [res.status, `HTTP ${res.status}`]
-  } catch (e) {
-    return [0, stop.signal.aborted ? 'no answer from the server' : e instanceof Error ? e.message : String(e)]
-  } finally {
-    clearTimeout(timer)
-  }
-}
-async function autoSave(r: CaptureResult, stage: Stage): Promise<void> {
-  const body = JSON.stringify({ ...submission(r), capture: captureId, stage, ...(savedId ? { replaces: savedId } : {}) })
-  // the first save must not hold the hardware detail up: one try, the complete capture follows
-  for (let left = stage === 'runs' ? 1 : 4; left > 0; left--) {
-    const [status, why] = await post(body, stage === 'runs' ? 30000 : 60000)
-    if (status === 201) {
-      saved.value = SAVED[stage]
-      return
-    }
-    saved.value = left > 1 ? `Not saved yet (${why}): trying again. Please keep this page open.` : `Not saved: ${why}.`
-    if (status >= 400 && status < 500) return // the same body gets the same answer
-    if (left > 1) await new Promise((next) => setTimeout(next, 3000))
-  }
-}
-
 async function start(): Promise<void> {
   if (phase.value === 'running') return // the first click can also reach the Capture button
   autoStarted = true
@@ -181,18 +155,18 @@ async function start(): Promise<void> {
   phase.value = 'running'
   error.value = ''
   sent.value = ''
-  captureId = [...crypto.getRandomValues(new Uint8Array(16))].map((v) => v.toString(16).padStart(2, '0')).join('')
-  savedId = ''
+  saved.value = ''
+  const own = (kept = newKept())
   progress.value = { run: 1, runs: RUNS, label: 'starting', share: 0 }
   try {
     result.value = await capture(mode, {
       benchmarks: opts.benchmarks, media: opts.media, deep: opts.deep, localFonts, asked, publicStun: opts.publicStun && !server,
       device: { ...device, name: device.name.trim() || 'Device' }, cpuModel: '',
-      beforeDeep: autosave ? (r) => autoSave(r, 'runs') : undefined,
+      beforeDeep: autosave ? (r) => keep(r, 'runs', own, say(own)) : undefined,
     }, (p) => (progress.value = p))
     if (autosave) {
-      await autoSave(result.value, 'complete')
-      await addLateFonts()
+      await keep(result.value, 'complete', own, say(own), () => lateFonts !== null)
+      await addLateFonts(result.value, own)
     }
     phase.value = 'done'
   } catch (e) {
@@ -218,7 +192,7 @@ async function send(): Promise<void> {
     const r = await fetch('./api/submit', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token.value.trim()}` },
-      body: JSON.stringify(submission(result.value)),
+      body: submissionBody(result.value),
       credentials: 'omit',
     })
     sent.value = r.status === 201 ? 'Sent. The server stored this capture.' : `The server refused it (HTTP ${r.status}): ${(await r.text()).slice(0, 200)}`
@@ -337,6 +311,7 @@ const seconds = computed(() => (result.value ? Math.round((Date.parse(result.val
         </div>
         <p class="muted small">Run {{ Math.min(progress.run, progress.runs) }} of {{ progress.runs }} · <span class="mono">{{ progress.label }}</span></p>
       </div>
+      <p v-if="saved" class="note" role="status">{{ saved }}</p>
       <p v-if="phase === 'error'" class="note" data-kind="bad" role="alert">The capture failed: {{ error }}</p>
     </section>
 
@@ -499,7 +474,6 @@ const seconds = computed(() => (result.value ? Math.round((Date.parse(result.val
       </section>
     </template>
 
-    <p v-if="saved" class="small muted" role="status">{{ saved }}</p>
     <footer class="muted small foot">
       lds-capture · collector {{ COLLECTOR_VERSION }} · no analytics, no cookies<template v-if="!server">, no capture uploads</template>
     </footer>

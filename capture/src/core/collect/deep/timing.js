@@ -19,7 +19,7 @@ export async function framePacing(frames = 90) {
   })
   clearTimeout(timer)
   if (ts.length <= frames) cancelAnimationFrame(next) // a hidden page gets no frames: what there is stays as it is
-  if (ts.length < 6) return { frames: ts.length, ms: Math.round(performance.now() - t0) }
+  if (ts.length < 6) return { complete: false, frames: ts.length, ms: Math.round(performance.now() - t0) }
   const dt = ts.slice(1).map((t, i) => Math.round((t - ts[i]) * 1000) / 1000)
   const steady = dt.slice(2) // the first callbacks can come mid-frame
   const median = [...steady].sort((a, b) => a - b)[steady.length >> 1]

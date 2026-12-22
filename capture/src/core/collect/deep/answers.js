@@ -148,9 +148,14 @@ export async function requestHeaders(base) {
     ),
   ])
   const beacon = !!navigator.sendBeacon && navigator.sendBeacon(u('beacon'), 'x')
-  const report = async (more) => (await limit(fetch(`${base}?report=${id}${more}`, { cache: 'no-store' }), 5000)).json()
+  const report = (more) =>
+    limit(
+      fetch(`${base}?report=${id}${more}`, { cache: 'no-store' }).then((a) => a.json()),
+      4000,
+    )
   // a beacon is queued: it can arrive after the question for the report
-  for (let i = 0; i < 10 && beacon && !(await report('')).requests.beacon; i++) await sleep(300)
+  const t0 = performance.now()
+  while (beacon && performance.now() - t0 < 4000 && !(await report('')).requests.beacon) await sleep(300)
   const seen = await report('&done=1')
   const nav = document.querySelector('meta[name="lds-navigation"]')
   return { navigation: nav ? JSON.parse(nav.content) : null, ...seen }

@@ -534,7 +534,8 @@ const FOCUS_STATE = /^capabilities\.editing$/
 // runs' changes a person causes: the window's size and its viewport, the media devices and permissions
 const WINDOW_STATE = /^display\.(inner_|outer_|viewport_units|media_features|screen_x|screen_y|safe_area|orientation)/
 // (an audio output switched, a Bluetooth headset: the context's rate and channels follow it)
-const DEVICE_STATE = /^(capabilities\.(media_devices|permissions)|audio\.(output_devices|sample_rate|max_channel_count|channel_count))$/
+// (the list of screens, allowed between two runs)
+const DEVICE_STATE = /^(capabilities\.(media_devices|permissions)|display\.(screens|screen_label|screen_internal)|audio\.(output_devices|sample_rate|max_channel_count|channel_count))$/
 // fonts every real Mac lists and no real iPhone (26 Mac and 15 iPhone captures), and fonts every iPhone lists
 // that Macs may lack; Safari shows web pages system fonts only, so an iPhone cannot add a Mac's
 const MAC_ONLY_FONTS = ['Geneva', 'Monaco', 'Lucida Grande', 'Tahoma', 'Andale Mono', 'Apple Chancery', 'Arial Black', 'Arial Narrow',

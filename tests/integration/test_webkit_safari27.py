@@ -81,6 +81,34 @@ def test_older_identity_preserves_the_legacy_surface(url):
     ]
 
 
+@pytest.mark.parametrize("version,modern", [("27.2", False), ("27.3", True)])
+@pytest.mark.parametrize("phone", [False, True])
+def test_minor_release_in_window_blank_frame_and_worker(url, version, modern, phone):
+    script = """
+    const frame = document.createElement("iframe");
+    document.body.appendChild(frame);
+    function common(w) {
+        return ["DisposableStack", "SuppressedError", "QuotaExceededError"].map(k => k in w)
+            .concat("globalPrivacyControl" in w.navigator);
+    }
+    const inspect = w => {
+        const names = [...w.getComputedStyle(w.document.documentElement)];
+        return [common(w), "SVGPathSeg" in w, "headingOffset" in w.HTMLElement.prototype,
+            "RemotePlayback" in w, "MediaSessionCoordinator" in w,
+            ...["-webkit-hyphenate-limit-lines", "hyphenate-limit-lines", "user-select", "object-view-box",
+                "corner-top-left-shape", "-webkit-tap-highlight-color"].map(k => names.includes(k))];
+    };
+    const code = "postMessage((" + common.toString() + ")(self))";
+    const worker = new Worker(URL.createObjectURL(new Blob([code], {type:"text/javascript"})));
+    const answer = await new Promise((resolve,reject) => {worker.onmessage = e => resolve(e.data); worker.onerror = reject;});
+    worker.terminate();
+    return JSON.stringify([inspect(window), inspect(frame.contentWindow), answer]);
+    """
+    common = [modern] * 4
+    expected = [common, not modern, modern, True, not phone, not modern, *([modern] * 4), modern or phone]
+    assert page(url, script, device=identity(version, phone)) == [expected, expected, common]
+
+
 def test_css_and_link_relations(url):
     script = """
     const s = new CSSStyleSheet();
@@ -158,6 +186,13 @@ async function check() {
     const sync = new DisposableStack(), asyncStack = new AsyncDisposableStack();
     sync.defer(() => ++disposed); sync.dispose();
     asyncStack.defer(async () => ++disposed); await asyncStack.disposeAsync();
+    const key = Symbol("key"), reads = [];
+    let calls = 0;
+    const proxy = new Proxy({a:[1],b:[2],[key]:[3]}, {
+        ownKeys() { ++calls; return ["b",key,"a"]; },
+        get(obj, prop) { reads.push(prop === key ? "symbol" : prop); return obj[prop]; }
+    });
+    const first = Iterator.zipKeyed(proxy).next().value;
     let strict, closed = false, refusal;
     try { Iterator.zip([[1],[2,3]], {mode:"strict"}).toArray() } catch (e) { strict = e.name }
     function* source() { try { yield 1; yield 2; } finally { closed = true; } }
@@ -175,6 +210,7 @@ async function check() {
         quota:[quota instanceof DOMException, quota.name, quota.code, quota.message, quota.quota, quota.requested],
         invalid, memory64, disposed, strict, closed, memory:[b.maxByteLength,b.byteLength,refusal,m.buffer.byteLength],
         zipped: Iterator.zip([[1],[2,3]], {mode:"longest",padding:[0]}).toArray(),
+        traps: [calls, reads, first.b, first[key], first.a],
         keyed: Iterator.zipKeyed({x:[2,3],y:[4]}).toArray(),
         chunks: Iterator.from([1,2,3]).chunks(2).toArray(), windows: Iterator.from([1,2,3]).windows(2).toArray(),
         includes: Iterator.from([NaN]).includes(NaN), join: Iterator.from([1,2]).join("-"),
@@ -204,6 +240,7 @@ def test_runtime_and_worker_stack(url):
         "closed": True,
         "memory": [2**34, 8, "RangeError: Out of memory", 0],
         "zipped": [[1, 2], [0, 3]],
+        "traps": [1, ["b", "symbol", "a"], 2, 3, 1],
         "keyed": [{"x": 2, "y": 4}],
         "chunks": [[1, 2], [3]],
         "windows": [[1, 2], [2, 3]],

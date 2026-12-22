@@ -64,11 +64,15 @@ python3 native/webkit/mac/manifest.py ~/wk
 
 ## Safari 27 sessions on Linux
 
-Patches 0109–0116 form the `safari27` feature. The runner selects `LDS_SAFARI_27=mac` or `ios` for a matching
-WebKit generation, enables the corresponding WebKitSettings preferences before creating the view and sets
-`JSC_ldsSafari27` for the process. An Arm identity also selects `JSC_ldsArmRelaxedSIMD` on this path. Without
-these settings the build keeps the previous surface. After installing the complete series, run
-`tests/integration/test_webkit_safari27.py` against that prefix.
+Patches 0109–0116 form the `safari27` feature. The backend selects each switch from the device’s global
+keys and interface members. For unmeasured behavior it uses the release, with `DisposableStack` as a
+27.3 indicator when the browser reports a reduced version. MediaSessionCoordinator on Mac and
+RemotePlayback are also available in 27.2. The runner sets WebKitSettings before creating the view.
+`LDS_SAFARI_KEYS` overrides individual native bindings and `JSC_ldsIteratorZip` selects zip and zipKeyed.
+`LDS_SAFARI_27=mac` or `ios` and `JSC_ldsSafari27` select 27.3 defaults. For an Arm identity on this
+path, `JSC_ldsArmRelaxedSIMD` also selects Arm relaxed SIMD results and scalar Wasm arithmetic NaNs.
+With these settings absent the build keeps its previous behavior. Run
+`tests/integration/test_webkit_safari27.py` against the installed prefix.
 
 ## Where LDS looks for builds
 

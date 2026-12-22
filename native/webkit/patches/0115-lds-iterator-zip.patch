@@ -2,7 +2,7 @@ Subject: [PATCH] LDS: iterator zip
 
 --- a/Source/JavaScriptCore/builtins/JSIteratorConstructor.js
 +++ b/Source/JavaScriptCore/builtins/JSIteratorConstructor.js
-@@ -117,3 +117,141 @@
+@@ -117,3 +117,138 @@
  
      return @iteratorHelperCreate(generator, null);
  }
@@ -55,10 +55,7 @@ Subject: [PATCH] LDS: iterator zip
 +
 +    try {
 +        if (keyed) {
-+            var keys = @Object.@getOwnPropertyNames(inputs);
-+            var symbols = @Object.@getOwnPropertySymbols(inputs);
-+            for (var i = 0; i < symbols.length; ++i)
-+                @arrayPush(keys, symbols[i]);
++            var keys = @Object.@ldsOwnKeys(inputs);
 +            for (var i = 0; i < keys.length; ++i) {
 +                var key = keys[i];
 +                var descriptor = @Object.@getOwnPropertyDescriptor(inputs, key);
@@ -150,7 +147,7 @@ Subject: [PATCH] LDS: iterator zip
      putDirectWithoutTransition(vm, vm.propertyNames->prototype, iteratorPrototype, static_cast<unsigned>(PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly));
      JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->from, jsIteratorConstructorFromCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
  
-+    if (Options::ldsSafari27()) {
++    if (Options::ldsIteratorZip()) {
 +        JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->builtinNames().zipPublicName(), jsIteratorConstructorZipCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
 +        JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->builtinNames().zipKeyedPublicName(), jsIteratorConstructorZipKeyedCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
 +    }
@@ -158,3 +155,43 @@ Subject: [PATCH] LDS: iterator zip
      if (Options::useIteratorSequencing())
          JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->builtinNames().concatPublicName(), jsIteratorConstructorConcatCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
  }
+--- a/Source/JavaScriptCore/builtins/BuiltinNames.h
++++ b/Source/JavaScriptCore/builtins/BuiltinNames.h
+@@ -208,6 +208,7 @@
+     macro(substr) \
+     macro(endsWith) \
+     macro(getOwnPropertyDescriptor) \
++    macro(ldsOwnKeys) \
+     macro(getOwnPropertyNames) \
+     macro(getOwnPropertySymbols) \
+     macro(hasOwn) \
+--- a/Source/JavaScriptCore/runtime/ObjectConstructor.cpp
++++ b/Source/JavaScriptCore/runtime/ObjectConstructor.cpp
+@@ -34,6 +34,7 @@
+ 
+ namespace JSC {
+ 
++JSC_DECLARE_HOST_FUNCTION(reflectObjectOwnKeys);
+ static JSC_DECLARE_HOST_FUNCTION(objectConstructorAssign);
+ static JSC_DECLARE_HOST_FUNCTION(objectConstructorEntries);
+ static JSC_DECLARE_HOST_FUNCTION(objectConstructorValues);
+@@ -103,6 +104,8 @@
+ 
+     JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->builtinNames().getPrototypeOfPrivateName(), objectConstructorGetPrototypeOf, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public);
+     JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->builtinNames().getOwnPropertyDescriptorPrivateName(), objectConstructorGetOwnPropertyDescriptor, static_cast<unsigned>(PropertyAttribute::DontEnum), 2, ImplementationVisibility::Public);
++    if (Options::ldsIteratorZip())
++        JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->builtinNames().ldsOwnKeysPrivateName(), reflectObjectOwnKeys, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public);
+     JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->builtinNames().getOwnPropertyNamesPrivateName(), objectConstructorGetOwnPropertyNames, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public);
+     JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->builtinNames().getOwnPropertySymbolsPrivateName(), objectConstructorGetOwnPropertySymbols, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public);
+     JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->builtinNames().keysPrivateName(), objectConstructorKeys, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public);
+--- a/Source/JavaScriptCore/runtime/ReflectObject.cpp
++++ b/Source/JavaScriptCore/runtime/ReflectObject.cpp
+@@ -36,7 +36,7 @@
+ static JSC_DECLARE_HOST_FUNCTION(reflectObjectGetOwnPropertyDescriptor);
+ static JSC_DECLARE_HOST_FUNCTION(reflectObjectGetPrototypeOf);
+ static JSC_DECLARE_HOST_FUNCTION(reflectObjectIsExtensible);
+-static JSC_DECLARE_HOST_FUNCTION(reflectObjectOwnKeys);
++JSC_DECLARE_HOST_FUNCTION(reflectObjectOwnKeys);
+ static JSC_DECLARE_HOST_FUNCTION(reflectObjectPreventExtensions);
+ static JSC_DECLARE_HOST_FUNCTION(reflectObjectSet);
+ static JSC_DECLARE_HOST_FUNCTION(reflectObjectSetPrototypeOf);

@@ -12,7 +12,7 @@ Subject: [PATCH] LDS: safari 27 style properties
 +            "initial": "auto",
 +            "values": ["auto"],
 +            "codegen-properties": {
-+                "settings-flag": "ldsSafari27Enabled",
++                "settings-flag": "ldsHyphenateCharsEnabled",
 +                "computed-style-initial-constexpr": true,
 +                "computed-style-storage-path": ["m_inheritedRareData"],
 +                "computed-style-storage-kind": "value",
@@ -24,6 +24,14 @@ Subject: [PATCH] LDS: safari 27 style properties
          "-webkit-hyphenate-limit-before": {
              "animation-type": "not animatable (legacy)",
              "inherited": true,
+@@ -13672,6 +13687,7 @@
+             "initial": "@TapHighlightColor",
+             "codegen-properties": {
+                 "enable-if": "ENABLE_CSS_TAP_HIGHLIGHT_COLOR",
++                "settings-flag": "ldsTapHighlightEnabled",
+                 "color-property": true,
+                 "computed-style-initial-custom": true,
+                 "computed-style-initial-inline": false,
 --- a/Source/WebCore/css/scripts/process-css-properties.py
 +++ b/Source/WebCore/css/scripts/process-css-properties.py
 @@ -3200,6 +3200,12 @@
@@ -35,7 +43,7 @@ Subject: [PATCH] LDS: safari 27 style properties
 +            for name in ("-apple-pay-button-style", "-apple-pay-button-type"):
 +                props = json_value["properties"][name]["codegen-properties"]
 +                props.pop("enable-if", None)
-+                props["settings-flag"] = "ldsSafari27Enabled"
++                props["settings-flag"] = "ldsPayStyleEnabled"
          self.parsing_for_codegen = parsing_for_codegen
          self.check_unused_grammars_values = check_unused_grammars_values
          self.verbose = verbose
@@ -44,23 +52,24 @@ Subject: [PATCH] LDS: safari 27 style properties
              CSSPropertyID findCSSProperty(const char* characters, unsigned length)
              {
 +                // Safari 27 accepts these standard names alongside the prefixed ones.
-+                if (length == 11 && !memcmp(characters, "user-select", 11) && DeprecatedGlobalSettings::ldsSafari27Enabled())
++                if (length == 11 && !memcmp(characters, "user-select", 11) && DeprecatedGlobalSettings::ldsUserSelectEnabled())
 +                    return CSSPropertyWebkitUserSelect;
-+                if (length == 21 && !memcmp(characters, "hyphenate-limit-lines", 21) && DeprecatedGlobalSettings::ldsSafari27Enabled())
++                if (length == 21 && !memcmp(characters, "hyphenate-limit-lines", 21) && DeprecatedGlobalSettings::ldsLinesEnabled())
 +                    return CSSPropertyWebkitHyphenateLimitLines;
                  auto* value = CSSPropertyNamesHash::in_word_set(characters, length);
                  return value ? static_cast<CSSPropertyID>(value->id) : CSSPropertyID::CSSPropertyInvalid;
              }
-@@ -4604,6 +4615,8 @@
+@@ -4604,6 +4615,9 @@
                  idl_attribute_name = name_or_alias
  
              extended_attributes_values = [f"DelegateToSharedSyntheticAttribute=propertyValueFor{variant}IDLAttribute", "CallWith=PropertyName"]
 +            if name_or_alias in ("user-select", "hyphenate-limit-lines"):
-+                extended_attributes_values += ["EnabledBySetting=ldsSafari27Enabled"]
++                flag = "LdsUserSelectEnabled" if name_or_alias == "user-select" else "LdsLinesEnabled"
++                extended_attributes_values += ["EnabledByDeprecatedGlobalSetting=" + flag]
              if property.codegen_properties.settings_flag:
                  extended_attributes_values += [f"EnabledBySetting={property.codegen_properties.settings_flag}"]
  
-@@ -4623,6 +4636,8 @@
+@@ -4623,6 +4637,8 @@
                  for alias in property.aliases:
                      name_or_alias_to_property[alias] = property
  
@@ -288,3 +297,42 @@ Subject: [PATCH] LDS: safari 27 style properties
          return entireWordWidth;
  
      Vector<int, 8> hyphenLocations;
+--- a/Source/WebCore/css/CSSComputedStyleDeclaration.cpp
++++ b/Source/WebCore/css/CSSComputedStyleDeclaration.cpp
+@@ -24,6 +24,7 @@
+ 
+ #include "config.h"
+ #include "CSSComputedStyleDeclaration.h"
++#include "DeprecatedGlobalSettings.h"
+ 
+ #include "CSSProperty.h"
+ #include "CSSPropertyParser.h"
+@@ -133,7 +134,7 @@
+     if (!style)
+         return 0;
+ 
+-    return exposedComputedCSSPropertyIDs().size() + style->inheritedCustomProperties().size() + style->nonInheritedCustomProperties().size();
++    return exposedComputedCSSPropertyIDs().size() + DeprecatedGlobalSettings::ldsUserSelectEnabled() + style->inheritedCustomProperties().size() + style->nonInheritedCustomProperties().size();
+ }
+ 
+ String CSSComputedStyleDeclaration::item(unsigned i) const
+@@ -144,8 +145,17 @@
+     if (i >= length())
+         return String();
+ 
+-    if (i < exposedComputedCSSPropertyIDs().size())
+-        return nameString(exposedComputedCSSPropertyIDs().at(i));
++    if (i < exposedComputedCSSPropertyIDs().size()) {
++        auto id = exposedComputedCSSPropertyIDs().at(i);
++        if (id == CSSPropertyWebkitHyphenateLimitLines && DeprecatedGlobalSettings::ldsLinesEnabled())
++            return "hyphenate-limit-lines"_s;
++        return nameString(id);
++    }
++    if (DeprecatedGlobalSettings::ldsUserSelectEnabled()) {
++        if (i == exposedComputedCSSPropertyIDs().size())
++            return "user-select"_s;
++        --i;
++    }
+ 
+     CheckedPtr style = protect(element())->computedStyle(m_pseudoElementIdentifier);
+     if (!style)

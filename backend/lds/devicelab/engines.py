@@ -25,11 +25,13 @@ the Safari TLS/HTTP2 fingerprint on the profile's network); its row is built the
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 import secrets
 import sys
 import threading
+import zlib
 from collections import Counter
 from collections.abc import Collection
 from contextlib import AbstractContextManager, nullcontext
@@ -1594,27 +1596,66 @@ def session_device(docs: dict[str, DeviceSnapshotDoc], env: dict[str, Any]) -> d
 HOST_CLASS_KEYS = {"audio": "audio_dsp", "nan": "nan", "libm": "math_library"}
 
 
-def _safari27(doc: DeviceSnapshotDoc) -> bool:
-    """Safari's version, or the OS version for browsers such as Chrome on iOS whose own major is unrelated."""
-    os_family = doc.value("platform", "os_family")
-    if os_family not in ("macos", "ios", "ipados") or doc.value("browser", "engine") != "webkit":
-        return False
+def _webkit_lists(doc: DeviceSnapshotDoc, keys: dict[str, Any]) -> dict[str, set[str]]:
+    """Prefer the collector's direct lists. Interfaces also supplies prototype members and global constructors."""
+    lists = {
+        k: {n for n in names if isinstance(n, str)} for k, names in keys.items() if isinstance(names, list) and names
+    }
+    packed = doc.value("browser", "interfaces")
+    if not isinstance(packed, dict):
+        return lists
+    limit = 4 << 20
+    try:
+        if isinstance(data := packed.get("gzip"), str) and len(data) <= limit:
+            decoder = zlib.decompressobj(31)
+            raw = decoder.decompress(base64.b64decode(data, validate=True), limit)
+            if not decoder.eof:
+                return lists
+            interfaces = json.loads(raw)
+        elif isinstance(data := packed.get("text"), str) and len(data) <= limit:
+            interfaces = json.loads(data)
+        else:
+            interfaces = packed
+    except (ValueError, zlib.error, RecursionError):
+        return lists
+    if not isinstance(interfaces, dict):
+        return lists
+    targets = {"globalThis": "window", "Navigator": "navigator", "Document": "document", "HTMLElement": "html_element"}
+    constructors = set()
+    for name, row in interfaces.items():
+        if not isinstance(name, str) or not isinstance(row, list) or len(row) != 3:
+            continue
+        if not all(isinstance(v, str) for v in row):
+            continue
+        constructors.add(name)
+        target = targets.get(name, name)
+        members = row[1] if name in ("globalThis", "ApplePaySession", "Iterator", "Symbol") else row[2]
+        lists.setdefault(target, {k.rstrip("():=") for k in members.split()})
+        if name == "Iterator":
+            lists["Iterator.prototype"] = {k.rstrip("():=") for k in row[2].split()}
+    if "window" not in lists:
+        # A partial table only gives positive evidence for constructors it contains.
+        if "Object" in constructors and "Window" in constructors:
+            lists["window"] = constructors
+        elif constructors:
+            lists["constructors"] = constructors
+    return lists
+
+
+def _safari_version(doc: DeviceSnapshotDoc) -> tuple[int, int]:
+    """Use Safari's release, or the OS release for an iOS browser with an unrelated major version."""
     ua = str(doc.value("platform", "user_agent") or "")
     if doc.value("browser", "family") == "safari":
         version = doc.value("browser", "version")
-        match = re.match(r"(\d{1,3})(?:\.|$)", str(version)) or re.search(r"\bVersion/(\d+)", ua)
-        if match:
-            return int(match[1]) >= 27
-    if os_family in ("ios", "ipados"):
+        prefix = r"\bVersion/"
+    elif doc.value("platform", "os_family") in ("ios", "ipados"):
         version = doc.value("platform", "os_version")
-        match = re.match(r"(\d{1,3})(?:[._]|$)", str(version)) or re.search(r"\bOS (\d+)[_ ]", ua)
-        if match and int(match[1]) != 18:
-            return int(match[1]) >= 27
-        # A reduced iOS UA may still say 18. Use the captured engine when available.
-        keys = doc.value("capabilities", "global_keys")
-        names = keys.get("window") if isinstance(keys, dict) else None
-        return isinstance(names, list) and "DisposableStack" in names and "SVGPathSeg" not in names
-    return False
+        prefix = r"\bOS "
+    else:
+        return (0, 0)
+    number = r"(\d{1,3})(?:[._](\d+))?(?=[._\s]|$)"
+    match = re.match(number, str(version)) or re.search(prefix + number, ua)
+    return (int(match[1]), int(match[2] or 0)) if match else (0, 0)
 
 
 def webkit_device(docs: dict[str, DeviceSnapshotDoc], env: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -1661,16 +1702,35 @@ def webkit_device(docs: dict[str, DeviceSnapshotDoc], env: dict[str, Any] | None
     navigator_gpu = ((doc.value("capabilities", "apis") if doc else None) or {}).get("gpu_webgpu") is True
     if adapter if isinstance(adapter, bool) else navigator_gpu:
         out["webgpu"] = True
-    keys = (doc.value("capabilities", "global_keys") if doc else None) or {}
+    keys = (docs.get("capabilities") or doc).value("capabilities", "global_keys") if doc else None
     names = keys.get("window") if isinstance(keys, dict) else None
-    if isinstance(keys, dict):  # the stock switches of the APIs the device has or lacks, by their global names
-        present = {f: n in keys[o] for o, n, f in webkit.KEY_FEATURES if isinstance(keys.get(o), list) and keys[o]}
-        if present:
-            out["key_features"] = present
+    lists = _webkit_lists(docs.get("browser") or doc, keys if isinstance(keys, dict) else {}) if doc else {}
+    present: dict[str, bool] = {}
+    # A preference may control several related names. Consult the first measured
+    # surface for it, preferring direct key lists over a prototype fallback.
+    sources: dict[str, str] = {}
+    for obj, name, switch in webkit.KEY_FEATURES:
+        if obj in lists and sources.setdefault(switch, obj) == obj:
+            present[switch] = present.get(switch, False) or name in lists[obj]
+        elif obj == "window" and name in lists.get("constructors", ()):
+            present[switch] = True
+    if present:
+        out["key_features"] = present
+    if "MediaSource" in present:
+        if present["MediaSource"]:
+            out.pop("media_source", None)
+        else:
+            out["media_source"] = "managed"
     if isinstance(names, list) and "__gCrWeb" in names:  # Chrome for iOS's page-world scripts (0051), as captured
         ids = [n.removeprefix("_injected_") for n in names if isinstance(n, str) and n.startswith("_injected_")]
         out["crios_scripts"] = sorted(ids, key=lambda i: (i != "gcrweb", i != "setup_frame", i))  # gcrweb first
-    if safari["apple_pay"]:  # 0043: ApplePaySession.canMakePayments() as captured (collector 1.10.0), else true
+    if "EnvironmentNamespace" in present:
+        out["web_page_namespace"] = present["EnvironmentNamespace"]
+    if "EnvironmentTouch" in present:
+        out["touch_events"] = present["EnvironmentTouch"]
+    if "EnvironmentGestureHandlers" in present:
+        out["gesture_events"] = "ios" if present["EnvironmentGestureHandlers"] else "mac"
+    if present.get("EnvironmentApplePay", safari["apple_pay"]):  # 0043: canMakePayments() as captured, else true
         answers = (docs.get("capabilities") or doc).value("capabilities", "answers") if doc else None
         can_pay = (answers or {}).get("apple_pay.can_make_payments")
         out["apple_pay"] = "cannot-pay" if can_pay is False else "can-pay"
@@ -1678,8 +1738,19 @@ def webkit_device(docs: dict[str, DeviceSnapshotDoc], env: dict[str, Any] | None
     plat = "ios" if os_family in ("ios", "ipados") else "mac" if os_family == "macos" else None
     if plat is None:
         return out
-    if doc is not None and _safari27(doc):
-        out["safari27"] = plat
+    if doc is not None and doc.value("browser", "engine") == "webkit":
+        version = _safari_version(doc)
+        # Limit the release proxy to the captured global. A partial prototype
+        # table can select a switch without also changing unrelated behavior.
+        modern = version >= (27, 3)
+        if "window" in lists:
+            modern = "DisposableStack" in lists["window"]
+        elif "DisposableStack" in lists.get("constructors", ()):
+            modern = True
+        if modern:
+            out["safari27"] = plat
+        if version >= (27, 2) or modern:
+            out["safari272"] = plat
     video = want.get("capabilities.video_codecs") or {}
     audio = want.get("capabilities.audio_codecs") or {}
     mixed = (docs.get("capabilities") or doc).value("capabilities", "media_type_answers") if doc else None

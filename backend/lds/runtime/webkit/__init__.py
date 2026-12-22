@@ -169,13 +169,14 @@ IOS_CSS = ("text_autosizing", "overflow_scrolling_css", "touch_callout_css")  # 
 STORAGE_API = ("StorageAPI", "StorageAPIEstimate")  # navigator.storage and estimate(): on in Safari, off on GTK
 AUDIO_GESTURE = "RequiresUserGestureForAudioPlayback"  # an AudioContext starts suspended until a tap or click: iOS's
 # default, macOS Safari's autoplay policy (sites may not play sound); off on GTK, where it ran at once
-# Stock WebKit switches by the global name each adds (window, navigator or document key): on where the device's capture
-# has that name, off where it has not (e.g. an iPhone has no element fullscreen, iOS 27.2 no CloseWatcher or Temporal,
-# but WebTransport, navigator.share and the file system handles); without captured key lists the library's defaults.
-KEY_FEATURES = (
+# Map captured keys to WebKit preferences, native switches and existing environment settings.
+# Keep direct lists ahead of interface fallbacks when both measure the same feature.
+STOCK_KEY_FEATURES = (
     ("window", "CloseWatcher", "CloseWatcher"),
     ("window", "Temporal", "Temporal"),
     ("window", "CSSFunctionRule", "CSSFunctionAtRule"),
+    ("window", "CSSFunctionDeclarations", "CSSFunctionAtRule"),
+    ("window", "CSSFunctionDescriptors", "CSSFunctionAtRule"),
     ("window", "GamepadHapticActuator", "GamepadVibrationActuator"),
     ("window", "IDBRecord", "IndexedDBGetAllRecordsAndGetAllOptions"),
     ("window", "originAgentCluster", "OriginAgentCluster"),
@@ -190,6 +191,123 @@ KEY_FEATURES = (
     ("document", "exitPointerLock", "PointerLock"),
     ("document", "ariaNotify", "IsARIANotify"),
     ("document", "customElementRegistry", "ScopedCustomElementRegistry"),
+)
+KEY_FEATURES = (
+    *STOCK_KEY_FEATURES,
+    ("window", "DisposableStack", "ExplicitResourceManagement"),
+    ("window", "AsyncDisposableStack", "ExplicitResourceManagement"),
+    ("window", "SuppressedError", "ExplicitResourceManagement"),
+    ("window", "SVGPathSeg", "NativeSVG"),
+    ("window", "QuotaExceededError", "NativeQuota"),
+    ("window", "RemotePlayback", "RemotePlayback"),
+    ("window", "MediaSessionCoordinator", "MediaSessionCoordinator"),
+    ("window", "ApplePayError", "NativePayError"),
+    ("window", "AuthenticatorResponse", "NativeAuth"),
+    ("window", "AuthenticatorAssertionResponse", "NativeAssertion"),
+    ("window", "AuthenticatorAttestationResponse", "NativeAttestation"),
+    ("window", "HTMLModelElement", "ModelElement"),
+    ("window", "browser", "EnvironmentNamespace"),
+    ("window", "ApplePaySession", "EnvironmentApplePay"),
+    ("window", "TouchEvent", "EnvironmentTouch"),
+    ("window", "ongesturestart", "EnvironmentGestureHandlers"),
+    ("window", "Notification", "Notifications"),
+    ("window", "PushManager", "PushAPI"),
+    ("window", "ManagedMediaSource", "ManagedMediaSource"),
+    ("window", "webkitSpeechRecognition", "SpeechRecognition"),
+    ("window", "MediaSource", "MediaSource"),
+    ("window", "SourceBuffer", "MediaSource"),
+    ("window", "orientation", "LdsOrientationEvents"),
+    ("navigator", "globalPrivacyControl", "LdsGPC"),
+    ("html_element", "headingOffset", "HeadingOffset"),
+    ("html_element", "headingReset", "HeadingOffset"),
+    ("html_element", "autocorrect", "NativeAutocorrect"),
+    ("html_element", "writingSuggestions", "NativeWriting"),
+    ("html_element", "autocapitalize", "NativeCapitalize"),
+    ("html_element", "enterKeyHint", "EnterKeyHint"),
+    *(
+        ("computed_style", f"corner-{corner}-shape", "CSSCornerShape")
+        for corner in (
+            "top-left",
+            "top-right",
+            "bottom-left",
+            "bottom-right",
+            "start-start",
+            "start-end",
+            "end-start",
+            "end-end",
+        )
+    ),
+    ("computed_style", "object-view-box", "CSSObjectViewBox"),
+    ("computed_style", "user-select", "NativeUserSelect"),
+    ("computed_style", "hyphenate-limit-lines", "NativeLines"),
+    ("computed_style", "-webkit-tap-highlight-color", "LdsTapHighlight"),
+    ("computed_style", "-webkit-overflow-scrolling", "LegacyOverflowScrollingTouch"),
+    ("computed_style", "-webkit-touch-callout", "LdsWebkitTouchCallout"),
+    ("computed_style", "-webkit-text-size-adjust", "TextAutosizing"),
+    ("computed_style", "text-decoration-inset", "CSSTextDecorationInset"),
+    ("computed_style", "white-space-trim", "CSSWhiteSpaceTrim"),
+    ("computed_style", "wrap-inside", "CSSWrapInside"),
+    ("computed_style", "dynamic-range-limit", "SupportHDRDisplay"),
+    ("computed_style", "font-variant-emoji", "CSSFontVariantEmoji"),
+    ("computed_style", "hyphenate-limit-chars", "LdsHyphenateChars"),
+    ("computed_style", "-apple-pay-button-style", "LdsPayStyle"),
+    ("CSSStyleProperties", "-webkit-tap-highlight-color", "LdsTapHighlight"),
+    ("CSSStyleProperties", "-webkit-overflow-scrolling", "LegacyOverflowScrollingTouch"),
+    ("CSSStyleProperties", "-webkit-touch-callout", "LdsWebkitTouchCallout"),
+    ("CSSStyleProperties", "-webkit-text-size-adjust", "TextAutosizing"),
+    ("CSSStyleProperties", "text-decoration-inset", "CSSTextDecorationInset"),
+    ("CSSStyleProperties", "white-space-trim", "CSSWhiteSpaceTrim"),
+    ("CSSStyleProperties", "wrap-inside", "CSSWrapInside"),
+    ("CSSStyleProperties", "corner-top-left-shape", "CSSCornerShape"),
+    ("CSSStyleProperties", "corner-shape", "CSSCornerShape"),
+    ("CSSStyleProperties", "object-view-box", "CSSObjectViewBox"),
+    ("CSSStyleProperties", "user-select", "NativeUserSelect"),
+    ("CSSStyleProperties", "hyphenate-limit-lines", "NativeLines"),
+    ("CSSStyleProperties", "hyphenate-limit-chars", "LdsHyphenateChars"),
+    ("CSSStyleProperties", "dynamic-range-limit", "SupportHDRDisplay"),
+    ("CSSStyleProperties", "-apple-pay-button-style", "LdsPayStyle"),
+    ("CSSStyleProperties", "font-variant-emoji", "CSSFontVariantEmoji"),
+    ("HTMLInputElement", "alpha", "InputTypeColorEnhancements"),
+    ("HTMLInputElement", "colorSpace", "InputTypeColorEnhancements"),
+    ("HTMLInputElement", "switch", "SwitchControl"),
+    ("HTMLAnchorElement", "attributionSourceId", "PrivateClickMeasurement"),
+    ("HTMLAnchorElement", "attributionSourceNonce", "PrivateClickMeasurementFraudPrevention"),
+    ("PointerEvent", "altitudeAngle", "AltitudeAngle"),
+    ("PointerEvent", "azimuthAngle", "AltitudeAngle"),
+    ("Element", "currentCSSZoom", "EnableElementCurrentCSSZoom"),
+    ("FontFace", "ascentOverride", "CSSFontFaceMetricOverrideDescriptors"),
+    ("CSSFontFaceDescriptors", "ascentOverride", "CSSFontFaceMetricOverrideDescriptors"),
+    ("ImageData", "colorSpace", "CanvasColorSpace"),
+    ("WebGLRenderingContext", "drawingBufferColorSpace", "CanvasColorSpace"),
+    ("WebGL2RenderingContext", "drawingBufferColorSpace", "CanvasColorSpace"),
+    ("AudioTrack", "configuration", "TrackConfiguration"),
+    ("VideoTrack", "configuration", "TrackConfiguration"),
+    ("HTMLVideoElement", "showCaptionDisplaySettings", "CaptionDisplaySettings"),
+    ("MediaSession", "setCameraActive", "MediaSessionCaptureToggleAPI"),
+    ("MediaSession", "setMicrophoneActive", "MediaSessionCaptureToggleAPI"),
+    ("MediaSession", "setScreenshareActive", "MediaSessionCaptureToggleAPI"),
+    ("MediaSession", "coordinator", "MediaSessionCoordinator"),
+    ("MediaSession", "playlist", "MediaSessionPlaylist"),
+    ("MediaMetadata", "trackIdentifier", "MediaSessionPlaylist"),
+    ("HTMLMediaElement", "remote", "RemotePlayback"),
+    ("SourceBuffer", "changeType", "SourceBufferChangeType"),
+    ("Symbol", "dispose", "ExplicitResourceManagement"),
+    ("Symbol", "asyncDispose", "ExplicitResourceManagement"),
+    ("Iterator.prototype", "@@dispose", "ExplicitResourceManagement"),
+    ("Iterator", "zip", "NativeZip"),
+    ("Iterator", "zipKeyed", "NativeZip"),
+    ("Iterator.prototype", "chunks", "IteratorChunking"),
+    ("Iterator.prototype", "windows", "IteratorChunking"),
+    ("Iterator.prototype", "includes", "IteratorIncludes"),
+    ("Iterator.prototype", "join", "IteratorJoin"),
+    ("ApplePaySession", "applePayCapabilities", "NativePayCapabilities"),
+    ("DataTransferItemList", "item", "NativeItem"),
+    ("CSSSupportsRule", "matches", "NativeSupports"),
+    ("CSSMediaRule", "matches", "NativeMedia"),
+    ("GestureEvent", "clientX", "NativeGesture"),
+    ("SVGPathElement", "animatedPathSegList", "NativeSVG"),
+    ("Request", "duplex", "LdsDuplex"),
+    ("HTMLMediaElement", "removeTextTrack", "LdsRemoveTrack"),
 )
 # Optional patches, by feature: a library without them still runs the backend, and their rows stay UNSUPPORTED. Each
 # marker is a parameter the patch reads; a run passes a feature's parameters only to a library that has it.
@@ -242,6 +360,7 @@ PRECISIONS = tuple(
 # read by libjavascriptcoregtk; the others' names are compiled into libwebkit2gtk, where every runner looks for those
 # it sets.
 PATCH_FEATURES = {
+    "safari27": "LDS_SAFARI_KEYS",  # 0109: Safari 27 WebKit and JavaScriptCore surface
     "audio_sample_rate": "LDS_AUDIO_SAMPLE_RATE",  # 0025: AudioContext.sampleRate and baseLatency
     "audio_dsp_apple": "LDS_AUDIO_DSP",  # 0026: vDSP's packed FFT layout (=apple)
     "nan_canonical": "JSC_ldsCanonicalNaNStores",  # 0027: ARM's default NaN in float stores
@@ -775,6 +894,22 @@ def device_env(device: dict[str, Any], features: Collection[str] = ()) -> dict[s
     }
     if "LDS_SAFARI_RTC" in out and "safari_rtc_codecs" in features and (lists := device.get("webrtc_codecs")):
         out["LDS_WEBRTC_CODECS"] = "\n".join(f"{key}={','.join(values)}" for key, values in lists.items())
+    if "safari27" in features:
+        selected = _safari_features(device)
+        native = [
+            ("+" if enabled else "-") + key
+            for key, enabled in sorted(selected.items())
+            if key.startswith("Native") and key != "NativeZip"
+        ]
+        if native:
+            out["LDS_SAFARI_KEYS"] = ",".join(native) + ","
+        if device.get("safari27") in ("ios", "mac"):
+            out["LDS_SAFARI_27"] = str(device["safari27"])
+            out["JSC_ldsSafari27"] = "true"
+        if "NativeZip" in selected:
+            out["JSC_ldsIteratorZip"] = str(selected["NativeZip"]).lower()
+        if device.get("nan") == "arm" and device.get("safari27") in ("mac", "ios"):
+            out["JSC_ldsArmRelaxedSIMD"] = "true"
     if device.get("fingerprinting_protections") == "ios" and "fingerprinting_protections_ios" in features:  # 0103
         out["LDS_FINGERPRINTING_PROTECTIONS"] = "ios"
     if device.get("apple_pay") in APPLE_PAY and "apple_pay" in features:  # 0043: canMakePayments()'s answer
@@ -962,6 +1097,53 @@ def swiftshader_env(env: dict[str, Any]) -> dict[str, str]:
     return out
 
 
+# WebKitSettings identifiers (UnifiedWebPreferences.yaml without the trailing "Enabled").
+# Release defaults apply only where the capture has no matching name.
+SAFARI273_KEYS = (
+    "ExplicitResourceManagement", "CSSCornerShape", "CSSObjectViewBox", "NativeUserSelect", "NativeLines",
+    "NativeQuota", "HeadingOffset", "LdsGPC", "CSSTextDecorationInset", "CSSWhiteSpaceTrim", "CSSWrapInside",
+    "CloseWatcher", "Temporal", "CSSFunctionAtRule", "IndexedDBGetAllRecordsAndGetAllOptions", "OriginAgentCluster",
+)  # fmt: skip
+SAFARI273_MEMBERS = (
+    "IteratorChunking", "IteratorIncludes", "IteratorJoin", "IntlEraMonthcode", "WasmMemory64",
+    "CSSFontFaceMetricOverrideDescriptors", "SupportHDRDisplay", "AltitudeAngle", "CanvasColorSpace",
+    "EnableElementCurrentCSSZoom", "InputTypeColorEnhancements", "SwitchControl",
+    "PrivateClickMeasurementFraudPrevention", "TrackConfiguration",
+    "MediaSessionCaptureToggleAPI", "CaptionDisplaySettings", "SourceBufferChangeType",
+    "LdsDuplex", "LdsRemoveTrack", "LdsHyphenateChars", "LdsPayStyle", "NativeZip",
+)  # fmt: skip
+
+
+def _safari_features(device: dict[str, Any]) -> dict[str, bool]:
+    modern = device.get("safari27") in ("ios", "mac")
+    platform = device.get("safari272") or device.get("safari27")
+    selected: dict[str, bool] = {}
+    if platform or device.get("render_theme") in ("ios", "mac"):
+        selected.update(dict.fromkeys(SAFARI273_KEYS, modern))
+        selected["NativeSVG"] = not modern
+        selected["LdsTapHighlight"] = modern or (platform or device.get("render_theme")) == "ios"
+    if platform in ("ios", "mac"):
+        selected.update(
+            RemotePlayback=True,
+            MediaSessionCoordinator=platform == "mac",
+            MediaSessionPlaylist=modern and platform == "mac",
+            NativePayError=True,
+            NativeAuth=True,
+            NativeAssertion=True,
+            NativeAttestation=True,
+            NativeAutocorrect=True,
+            NativeWriting=True,
+            NativeCapitalize=platform == "ios",
+            EnterKeyHint=True,
+        )
+    if modern:
+        selected.update(dict.fromkeys(SAFARI273_MEMBERS, True))
+        selected.update(CSSFontVariantEmoji=False, PrivateClickMeasurement=False)
+    known = {feature for _obj, _name, feature in KEY_FEATURES}
+    selected.update({k: bool(on) for k, on in (device.get("key_features") or {}).items() if k in known})
+    return selected
+
+
 def device_switches(device: dict[str, Any], have: Collection[str] = ()) -> tuple[set[str], dict[str, bool]]:
     """(build features, stock WebKit preferences) a device's surface switches on: DeviceOrientationEvent where Safari
     has it, with requestPermission on iOS; window.orientation on iOS; screen.orientation where it was captured; and
@@ -1003,14 +1185,20 @@ def device_switches(device: dict[str, Any], have: Collection[str] = ()) -> tuple
         prefs[AUDIO_GESTURE] = True
     if "capture_speakers" in have and any(d[0] == "speaker" for d in device.get("capture_devices") or []):
         prefs.update(dict.fromkeys(SPEAKERS, True))  # 0059: enumerateDevices lists the device's speakers
+    if "safari27" in have:
+        selected = _safari_features(device)
+    else:
+        known = {f for _, _, f in STOCK_KEY_FEATURES}
+        selected = {k: bool(on) for k, on in (device.get("key_features") or {}).items() if k in known}
+    for name, enabled in selected.items():
+        if not name.startswith(("Native", "Environment")):
+            prefs[name] = enabled
     if device.get("canvas_color_space") and "canvas_color_space" in have:  # 0118: Display P3 canvas colorSpace
         prefs["CanvasColorSpace"] = True
     if device.get("webrtc_h265"):
         prefs["WebRTCH265Codec"] = True
     if device.get("webrtc_vp9_profile2"):
         prefs["WebRTCVP9Profile2Codec"] = True
-    known = {feature for _obj, _name, feature in KEY_FEATURES}
-    prefs.update({f: bool(on) for f, on in (device.get("key_features") or {}).items() if f in known})
     if sys.platform != "darwin":  # GTK's and the Windows port's NetworkTransportSession is a stub: no session
         prefs[WEBTRANSPORT] = False  # no window.WebTransport until a port has a backend (Cocoa's is Network.framework)
     return features, prefs

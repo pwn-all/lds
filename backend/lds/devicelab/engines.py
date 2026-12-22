@@ -25,11 +25,13 @@ the Safari TLS/HTTP2 fingerprint on the profile's network); its row is built the
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 import secrets
 import sys
 import threading
+import zlib
 from collections import Counter
 from collections.abc import Collection
 from contextlib import AbstractContextManager, nullcontext
@@ -1658,6 +1660,68 @@ def session_device(docs: dict[str, DeviceSnapshotDoc], env: dict[str, Any]) -> d
 HOST_CLASS_KEYS = {"audio": "audio_dsp", "nan": "nan", "libm": "math_library"}
 
 
+def _webkit_lists(doc: DeviceSnapshotDoc, keys: dict[str, Any]) -> dict[str, set[str]]:
+    """Prefer the collector's direct lists. Interfaces also supplies prototype members and global constructors."""
+    lists = {
+        k: {n for n in names if isinstance(n, str)} for k, names in keys.items() if isinstance(names, list) and names
+    }
+    packed = doc.value("browser", "interfaces")
+    if not isinstance(packed, dict):
+        return lists
+    limit = 4 << 20
+    try:
+        if isinstance(data := packed.get("gzip"), str) and len(data) <= limit:
+            decoder = zlib.decompressobj(31)
+            raw = decoder.decompress(base64.b64decode(data, validate=True), limit)
+            if not decoder.eof:
+                return lists
+            interfaces = json.loads(raw)
+        elif isinstance(data := packed.get("text"), str) and len(data) <= limit:
+            interfaces = json.loads(data)
+        else:
+            interfaces = packed
+    except (ValueError, zlib.error, RecursionError):
+        return lists
+    if not isinstance(interfaces, dict):
+        return lists
+    targets = {"globalThis": "window", "Navigator": "navigator", "Document": "document", "HTMLElement": "html_element"}
+    constructors = set()
+    for name, row in interfaces.items():
+        if not isinstance(name, str) or not isinstance(row, list) or len(row) != 3:
+            continue
+        if not all(isinstance(v, str) for v in row):
+            continue
+        constructors.add(name)
+        target = targets.get(name, name)
+        members = row[1] if name in ("globalThis", "ApplePaySession", "Iterator", "Symbol") else row[2]
+        lists.setdefault(target, {k.rstrip("():=") for k in members.split()})
+        if name == "Iterator":
+            lists["Iterator.prototype"] = {k.rstrip("():=") for k in row[2].split()}
+    if "window" not in lists:
+        # A partial table only gives positive evidence for constructors it contains.
+        if "Object" in constructors and "Window" in constructors:
+            lists["window"] = constructors
+        elif constructors:
+            lists["constructors"] = constructors
+    return lists
+
+
+def _safari_version(doc: DeviceSnapshotDoc) -> tuple[int, int]:
+    """Use Safari's release, or the OS release for an iOS browser with an unrelated major version."""
+    ua = str(doc.value("platform", "user_agent") or "")
+    if doc.value("browser", "family") == "safari":
+        version = doc.value("browser", "version")
+        prefix = r"\bVersion/"
+    elif doc.value("platform", "os_family") in ("ios", "ipados"):
+        version = doc.value("platform", "os_version")
+        prefix = r"\bOS "
+    else:
+        return (0, 0)
+    number = r"(\d{1,3})(?:[._](\d+))?(?=[._\s]|$)"
+    match = re.match(number, str(version)) or re.search(prefix + number, ua)
+    return (int(match[1]), int(match[2] or 0)) if match else (0, 0)
+
+
 def webkit_device(docs: dict[str, DeviceSnapshotDoc], env: dict[str, Any] | None = None) -> dict[str, Any]:
     """webkit.run's `device` for the device's snapshot (lds.runtime.webkit.device_env, device_switches): its window
     (inner and outer size), available screen, color gamut, dynamic range, orientation, safe area, a phone's viewport and
@@ -1707,16 +1771,35 @@ def webkit_device(docs: dict[str, DeviceSnapshotDoc], env: dict[str, Any] | None
     navigator_gpu = ((doc.value("capabilities", "apis") if doc else None) or {}).get("gpu_webgpu") is True
     if adapter if isinstance(adapter, bool) else navigator_gpu:
         out["webgpu"] = True
-    keys = (doc.value("capabilities", "global_keys") if doc else None) or {}
+    keys = (docs.get("capabilities") or doc).value("capabilities", "global_keys") if doc else None
     names = keys.get("window") if isinstance(keys, dict) else None
-    if isinstance(keys, dict):  # the stock switches of the APIs the device has or lacks, by their global names
-        present = {f: n in keys[o] for o, n, f in webkit.KEY_FEATURES if isinstance(keys.get(o), list) and keys[o]}
-        if present:
-            out["key_features"] = present
+    lists = _webkit_lists(docs.get("browser") or doc, keys if isinstance(keys, dict) else {}) if doc else {}
+    present: dict[str, bool] = {}
+    # A preference may control several related names. Consult the first measured
+    # surface for it, preferring direct key lists over a prototype fallback.
+    sources: dict[str, str] = {}
+    for obj, name, switch in webkit.KEY_FEATURES:
+        if obj in lists and sources.setdefault(switch, obj) == obj:
+            present[switch] = present.get(switch, False) or name in lists[obj]
+        elif obj == "window" and name in lists.get("constructors", ()):
+            present[switch] = True
+    if present:
+        out["key_features"] = present
+    if "MediaSource" in present:
+        if present["MediaSource"]:
+            out.pop("media_source", None)
+        else:
+            out["media_source"] = "managed"
     if isinstance(names, list) and "__gCrWeb" in names:  # Chrome for iOS's page-world scripts (0051), as captured
         ids = [n.removeprefix("_injected_") for n in names if isinstance(n, str) and n.startswith("_injected_")]
         out["crios_scripts"] = sorted(ids, key=lambda i: (i != "gcrweb", i != "setup_frame", i))  # gcrweb first
-    if safari["apple_pay"]:  # 0043: ApplePaySession.canMakePayments() as captured (collector 1.10.0), else true
+    if "EnvironmentNamespace" in present:
+        out["web_page_namespace"] = present["EnvironmentNamespace"]
+    if "EnvironmentTouch" in present:
+        out["touch_events"] = present["EnvironmentTouch"]
+    if "EnvironmentGestureHandlers" in present:
+        out["gesture_events"] = "ios" if present["EnvironmentGestureHandlers"] else "mac"
+    if present.get("EnvironmentApplePay", safari["apple_pay"]):  # 0043: canMakePayments() as captured, else true
         answers = (docs.get("capabilities") or doc).value("capabilities", "answers") if doc else None
         can_pay = (answers or {}).get("apple_pay.can_make_payments")
         out["apple_pay"] = "cannot-pay" if can_pay is False else "can-pay"
@@ -1724,6 +1807,19 @@ def webkit_device(docs: dict[str, DeviceSnapshotDoc], env: dict[str, Any] | None
     plat = "ios" if os_family in ("ios", "ipados") else "mac" if os_family == "macos" else None
     if plat is None:
         return out
+    if doc is not None and doc.value("browser", "engine") == "webkit":
+        version = _safari_version(doc)
+        # Limit the release proxy to the captured global. A partial prototype
+        # table can select a switch without also changing unrelated behavior.
+        modern = version >= (27, 3)
+        if "window" in lists:
+            modern = "DisposableStack" in lists["window"]
+        elif "DisposableStack" in lists.get("constructors", ()):
+            modern = True
+        if modern:
+            out["safari27"] = plat
+        if version >= (27, 2) or modern:
+            out["safari272"] = plat
     video = want.get("capabilities.video_codecs") or {}
     audio = want.get("capabilities.audio_codecs") or {}
     mixed = (docs.get("capabilities") or doc).value("capabilities", "media_type_answers") if doc else None
@@ -1773,11 +1869,20 @@ def webkit_device(docs: dict[str, DeviceSnapshotDoc], env: dict[str, Any] | None
         out["speech_voices"] = voices
     if w := want.get("capabilities.webauthn"):  # 0042: LDS Chromium 0048's document; hybrid: an Apple device's radio
         hybrid = w["capabilities"].get("hybridTransport")
+        # The main WebAuthn observation excludes extensions. The separate quirks observation lists supported ones.
+        quirks = (docs.get("capabilities") or doc).value("capabilities", "quirks") if doc else None
+        extensions = quirks.get("webauthn_extensions") if isinstance(quirks, dict) else None
+        if not isinstance(extensions, list):
+            extensions = ["extension:largeBlob", "extension:prf"] if out.get("safari27") else []
+        caps = dict(w["capabilities"])
+        for name in extensions:
+            if len(caps) < 32 and isinstance(name, str) and re.fullmatch(r"extension:[a-zA-Z0-9_.-]{1,54}", name):
+                caps[name] = True
         out["webauthn"] = {
             "uvpaa": w["uvpaa"],
             "conditional": w["conditional"],
             "hybrid": hybrid if isinstance(hybrid, bool) else True,
-            "capabilities": w["capabilities"],
+            "capabilities": caps,
         }
     return {**out, **engine_output(docs)}
 
@@ -1829,28 +1934,6 @@ def safari_protection(docs: dict[str, DeviceSnapshotDoc]) -> str:
     return kind if noised else ""
 
 
-def _safari_version(docs: dict[str, DeviceSnapshotDoc]) -> tuple[int, int] | None:
-    """Return Safari/WebKit (major, minor) for version-gating Safari features, or None when unknown."""
-    doc = _source(docs)
-    if not doc:
-        return None
-    os_f = str(doc.value("platform", "os_family") or "").lower()
-    browser = str(doc.value("browser", "family") or "").lower()
-    ua = str(doc.value("browser", "user_agent") or "")
-    # On iOS non-Safari browsers (Chrome on iOS), WebKit tracks the iOS version, not the app's major version.
-    if os_f in ("ios", "ipados") and browser and browser != "safari":
-        raw = str(doc.value("platform", "os_version") or "")
-        if not raw and (m := re.search(r"OS (\d+)(?:_(\d+))?", ua)):
-            return int(m.group(1)), int(m.group(2) or 0)
-    else:
-        raw = str(doc.value("browser", "version") or "")
-        if not raw and (m := re.search(r"Version/(\d+)(?:\.(\d+))?", ua)):
-            return int(m.group(1)), int(m.group(2) or 0)
-    if m := re.match(r"(\d+)(?:\.(\d+))?", raw.strip()):
-        return int(m.group(1)), int(m.group(2) or 0)
-    return None
-
-
 # Safari 27.3's media_grid on a Mac, for a capture that has none of its own. iPhones and iPads give the same answers
 # to the older questions but one: their HEVC is never smooth (every capture of 27.2, of Safari and of Chrome).
 SAFARI_GRID = {
@@ -1873,7 +1956,7 @@ def safari_media_grid(docs: dict[str, DeviceSnapshotDoc]) -> dict[str, str]:
         return {}
     captured = media_grid(doc.value("capabilities", "media_grid"), (*GRID_PROFILES, "dovi"))
     grid = {k: v for k, v in captured.items() if k.startswith(("decode/", "encode_webrtc/"))}
-    if not grid and (ver := _safari_version(docs)) and ver >= (17, 0):
+    if not grid and _safari_version(system) >= (17, 0):
         grid = dict(SAFARI_GRID)
         if system.value("platform", "os_family") != "macos":
             grid |= {k: v.replace("E", "e") for k, v in grid.items() if k.startswith("decode/hevc")}
@@ -1900,20 +1983,22 @@ def engine_output(docs: dict[str, DeviceSnapshotDoc]) -> dict[str, Any]:
 
     if v("platform", "os_family") not in ("ios", "ipados", "macos"):
         return {}
-    ver = _safari_version(docs)
+    ver = _safari_version(doc) if doc else (0, 0)
+    if ver == (0, 0):  # not told: a current one
+        ver = (27, 3)
     out: dict[str, Any] = {
         "audio_dsp": "apple",
         "path_coverage": "apple",  # 0086: CoreGraphics' path coverage
         "image_encoder": "safari",  # 0117: Safari PNG/JPEG containers
-        "image_decoders": "heif,tiff" if (ver is None or ver >= (17, 0)) else "tiff",  # 0119
+        "image_decoders": "heif,tiff" if ver >= (17, 0) else "tiff",  # 0119
         "media_requests": "safari",  # 0120: media element HTTP headers & initial 0-1 range probe
         "hyphenation": "safari",  # 0122: Safari's hyphenation dictionary set
     }
-    if ver is None or ver >= (15, 2):  # 0118: Safari 15.2+ Display P3 canvas colorSpace
+    if ver >= (15, 2):  # 0118: Safari 15.2+ Display P3 canvas colorSpace
         out["canvas_color_space"] = True
-    if ver is None or ver >= (15, 0):
+    if ver >= (15, 0):
         out["webrtc_h265"] = True
-    if ver is None or ver >= (17, 0):  # 0123: Safari 17+ MediaCapabilities, WebCodecs, VP9 Profile 2
+    if ver >= (17, 0):  # 0123: Safari 17+ MediaCapabilities, WebCodecs, VP9 Profile 2
         out["media_capabilities"] = "safari"
         out["webrtc_vp9_profile2"] = True
     if grid := safari_media_grid(docs):  # 0123: the device's MediaCapabilities answers
@@ -1923,6 +2008,11 @@ def engine_output(docs: dict[str, DeviceSnapshotDoc]) -> dict[str, Any]:
     if afp := safari_protection(docs):  # 0087, 0103: Safari's own fingerprinting protection, which the capture shows
         out["fingerprinting_protections"] = True if afp == "mac" else afp
     nan = v("cpu", "nan_sign")
+    instruction_set = v("cpu", "instruction_set")
+    if isinstance(instruction_set, dict) and isinstance(instruction_set.get("nan"), list):
+        bits = instruction_set["nan"]
+        if bits and bits[0] in ("7fc00000", "ffc00000"):
+            nan = int(bits[0][:2], 16)
     if nan == ARM_NAN or nan is None:
         out["nan"] = "arm"
     if lib := _math_library(v("cpu", "math")):

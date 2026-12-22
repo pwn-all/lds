@@ -25,7 +25,7 @@ def _doc_with_version(
     d = copy.deepcopy(base)
     updates = {("browser", "version"): version}
     if ua is not None:
-        updates[("browser", "user_agent")] = ua
+        updates[("platform", "user_agent")] = ua
     if family is not None:
         updates[("browser", "family")] = family
     if os_ver is not None:
@@ -34,12 +34,12 @@ def _doc_with_version(
     for obs in d.observations:
         key = (obs.category, obs.name)
         if key in updates:
-            obs.value = updates[key]
+            obs.value, obs.status = updates[key], "available"
             seen.add(key)
     template = d.observations[0]
     for (cat, name), val in updates.items():
         if (cat, name) not in seen:
-            d.observations.append(template.model_copy(update={"category": cat, "name": name, "value": val}))
+            d.observations.append(template.model_copy(update={"category": cat, "name": name, "value": val, "status": "available"}))
     return d
 
 

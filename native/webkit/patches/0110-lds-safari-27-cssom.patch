@@ -1,0 +1,165 @@
+Subject: [PATCH] LDS: safari 27 cssom
+
+--- a/Source/WebCore/platform/graphics/skia/FontCustomPlatformDataSkia.cpp
++++ b/Source/WebCore/platform/graphics/skia/FontCustomPlatformDataSkia.cpp
+@@ -24,6 +24,8 @@
+  */
+ 
+ #include "config.h"
++#include "CSSFontFaceSrcValue.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "FontCustomPlatformData.h"
+ 
+ #include "FontCache.h"
+@@ -152,8 +154,11 @@
+         || equalLettersIgnoringASCIICase(format, "svg"_s);
+ }
+ 
+-bool FontCustomPlatformData::supportsTechnology(const FontTechnology&)
++bool FontCustomPlatformData::supportsTechnology(const FontTechnology& technology)
+ {
++    if (DeprecatedGlobalSettings::ldsSafari27Enabled())
++        return technology != FontTechnology::ColorColrv1 && technology != FontTechnology::ColorCbdt
++            && technology != FontTechnology::Incremental && technology != FontTechnology::FeaturesGraphite;
+     // FIXME: define supported technologies for this platform (webkit.org/b/256310).
+     notImplemented();
+     return true;
+--- a/Source/WebCore/html/LinkRelAttribute.cpp
++++ b/Source/WebCore/html/LinkRelAttribute.cpp
+@@ -31,6 +31,7 @@
+  */
+ 
+ #include "config.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "LinkRelAttribute.h"
+ 
+ #include "Document.h"
+@@ -59,7 +60,7 @@
+ #if ENABLE(APPLICATION_MANIFEST)
+     { "manifest"_s, { [](auto) { return true; }, [](auto relAttribute) { relAttribute.isApplicationManifest = true; } } },
+ #else
+-    { "manifest"_s, { [](auto) { return false; }, [](auto) { } } },
++    { "manifest"_s, { [](auto) { return DeprecatedGlobalSettings::ldsSafari27Enabled(); }, [](auto) { } } },
+ #endif
+     { "modulepreload"_s, { [](auto) { return true; }, [](auto relAttribute) { relAttribute.isLinkModulePreload = true; } } },
+     { "preconnect"_s, { [](auto document) { return document.settings().linkPreconnectEnabled(); }, [](auto relAttribute) { relAttribute.isLinkPreconnect = true; } } },
+--- a/Source/WebCore/css/CSSMediaRule.idl
++++ b/Source/WebCore/css/CSSMediaRule.idl
+@@ -24,6 +24,5 @@
+     Exposed=Window
+ ] interface CSSMediaRule : CSSConditionRule {
+     [SameObject, PutForwards=mediaText] readonly attribute MediaList media;
+-    // FIXME: Add support for `matches`.
+-    // readonly attribute boolean matches;
++    [EnabledByDeprecatedGlobalSetting=LdsMediaEnabled, CallWith=CurrentDocument] readonly attribute boolean matches;
+ };
+--- a/Source/WebCore/css/CSSMediaRule.h
++++ b/Source/WebCore/css/CSSMediaRule.h
+@@ -26,6 +26,7 @@
+ 
+ namespace WebCore {
+ 
++class Document;
+ class MediaList;
+ class StyleRuleMedia;
+ 
+@@ -41,6 +42,8 @@
+ 
+     WEBCORE_EXPORT MediaList& media() const;
+ 
++    bool matches(Document&) const;
++
+ private:
+     friend class MediaList;
+ 
+--- a/Source/WebCore/css/CSSSupportsRule.idl
++++ b/Source/WebCore/css/CSSSupportsRule.idl
+@@ -33,6 +33,5 @@
+ [
+     Exposed=Window
+ ] interface CSSSupportsRule : CSSConditionRule {
+-    // FIXME: Add support for `matches`.
+-    // readonly attribute boolean matches;
++    [EnabledByDeprecatedGlobalSetting=LdsSupportsEnabled] readonly attribute boolean matches;
+ };
+--- a/Source/WebCore/css/CSSSupportsRule.h
++++ b/Source/WebCore/css/CSSSupportsRule.h
+@@ -44,6 +44,8 @@
+     String cssText(const CSS::SerializationContext&) const final;
+     String NODELETE conditionText() const final;
+ 
++    bool matches() const;
++
+ private:
+     CSSSupportsRule(StyleRuleSupports&, CSSStyleSheet*);
+     StyleRuleType styleRuleType() const final { return StyleRuleType::Supports; }
+--- a/Source/WebCore/css/CSSMediaRule.cpp
++++ b/Source/WebCore/css/CSSMediaRule.cpp
+@@ -23,6 +23,9 @@
+ #include "config.h"
+ #include "CSSMediaRule.h"
+ 
++#include "Document.h"
++#include "MediaQueryMatcher.h"
++
+ #include "CSSStyleSheet.h"
+ #include "MediaList.h"
+ #include "MediaQueryParser.h"
+@@ -68,6 +71,11 @@
+     return builder.toString();
+ }
+ 
++bool CSSMediaRule::matches(Document& document) const
++{
++    return document.mediaQueryMatcher().evaluate(mediaQueries());
++}
++
+ String CSSMediaRule::conditionText() const
+ {
+     StringBuilder builder;
+--- a/Source/WebCore/css/CSSSupportsRule.cpp
++++ b/Source/WebCore/css/CSSSupportsRule.cpp
+@@ -64,6 +64,11 @@
+     return builder.toString();
+ }
+ 
++bool CSSSupportsRule::matches() const
++{
++    return downcast<StyleRuleSupports>(groupRule()).conditionIsSupported();
++}
++
+ String CSSSupportsRule::conditionText() const
+ {
+     return downcast<StyleRuleSupports>(groupRule()).conditionText();
+--- a/Source/WebCore/bindings/js/JSWindowProxy.cpp
++++ b/Source/WebCore/bindings/js/JSWindowProxy.cpp
+@@ -27,6 +27,7 @@
+  */
+ 
+ #include "config.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "JSWindowProxy.h"
+ 
+ #include "CommonVM.h"
+@@ -36,6 +37,7 @@
+ #include "JSDOMWindow.h"
+ #include "JSDOMWindowProperties.h"
+ #include "JSEventTarget.h"
++#include "JSWebPageNamespace.h"
+ #include "ScriptController.h"
+ #include "WebCoreJSClientData.h"
+ #include <JavaScriptCore/Debugger.h>
+@@ -127,6 +129,13 @@
+ 
+     setWindow(vm, *window);
+ 
++    // Safari 27 installs the extension namespace as a data property on each local window.
++    if (localWindow && DeprecatedGlobalSettings::ldsSafari27Enabled() && DeprecatedGlobalSettings::ldsWebPageNamespaceEnabled()) {
++        auto name = Identifier::fromString(vm, "browser"_s);
++        auto value = toJS(window, window, WebPageNamespace::browser(domWindow).get());
++        window->putDirect(vm, name, value);
++    }
++
+     ASSERT(window->realm() == window);
+     ASSERT(prototype->realm() == window);
+ }

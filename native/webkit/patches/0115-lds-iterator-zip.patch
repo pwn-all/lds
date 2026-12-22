@@ -1,0 +1,197 @@
+Subject: [PATCH] LDS: iterator zip
+
+--- a/Source/JavaScriptCore/builtins/JSIteratorConstructor.js
++++ b/Source/JavaScriptCore/builtins/JSIteratorConstructor.js
+@@ -117,3 +117,138 @@
+ 
+     return @iteratorHelperCreate(generator, null);
+ }
++
++// Iterator.zip / zipKeyed acquire their iterators immediately, then step them
++// together from an Iterator Helper. Close live iterators in reverse order.
++@linkTimeConstant
++function ldsZipIterators(inputs, options, keyed)
++{
++    "use strict";
++
++    if (!@isObject(inputs))
++        @throwTypeError("Iterator.zip requires an object");
++    if (options !== @undefined && !@isObject(options))
++        @throwTypeError("Iterator.zip options must be an object");
++    var mode = options === @undefined ? @undefined : options.mode;
++    if (mode === @undefined)
++        mode = "shortest";
++    if (mode !== "shortest" && mode !== "longest" && mode !== "strict")
++        @throwTypeError("Invalid Iterator.zip mode");
++    var padding = mode === "longest" && options !== @undefined ? options.padding : @undefined;
++    if (padding !== @undefined && !@isObject(padding))
++        @throwTypeError("Iterator.zip padding must be an object");
++
++    var records = [];
++    var append = function(value, key) {
++        var iterator = @getIteratorFlattenable(value, true);
++        @arrayPush(records, { iterator, key, next: iterator.next, pad: @undefined });
++    };
++    var close = function(abrupt) {
++        var failed = false;
++        var reason;
++        for (var i = records.length - 1; i >= 0; --i) {
++            var iterator = records[i].iterator;
++            if (iterator !== null) {
++                records[i].iterator = null;
++                try {
++                    @iteratorGenericClose(iterator);
++                } catch (error) {
++                    if (!failed)
++                        reason = error;
++                    failed = true;
++                }
++            }
++        }
++        if (failed && !abrupt)
++            throw reason;
++        return {};
++    };
++
++    try {
++        if (keyed) {
++            var keys = @Object.@ldsOwnKeys(inputs);
++            for (var i = 0; i < keys.length; ++i) {
++                var key = keys[i];
++                var descriptor = @Object.@getOwnPropertyDescriptor(inputs, key);
++                if (descriptor && descriptor.enumerable)
++                    append(inputs[key], key);
++            }
++        } else {
++            for (var item of inputs)
++                append(item, records.length);
++        }
++        if (padding !== @undefined) {
++            if (keyed) {
++                for (var i = 0; i < records.length; ++i)
++                    records[i].pad = padding[records[i].key];
++            } else {
++                var paddingIterator = padding.@@iterator.@call(padding);
++                if (!@isObject(paddingIterator))
++                    @throwTypeError("Iterator.zip padding must be iterable");
++                var next = paddingIterator.next;
++                for (var i = 0; i < records.length; ++i) {
++                    var result = @iteratorGenericNext(next, paddingIterator);
++                    if (result.done)
++                        break;
++                    records[i].pad = result.value;
++                }
++                if (i === records.length)
++                    @iteratorGenericClose(paddingIterator);
++            }
++        }
++    } catch (error) {
++        close(true);
++        throw error;
++    }
++
++    var generator = (function*() {
++        var active = records.length;
++        try {
++            while (active) {
++                var row = keyed ? @Object.@create(null) : [];
++                for (var i = 0; i < records.length; ++i) {
++                    var record = records[i];
++                    var value = record.pad;
++                    var iterator = record.iterator;
++                    if (iterator !== null) {
++                        record.iterator = null;
++                        var result = @iteratorGenericNext(record.next, iterator);
++                        if (result.done) {
++                            --active;
++                            if (mode === "shortest")
++                                return;
++                            if (mode === "strict" && active !== records.length - i - 1)
++                                @throwTypeError("Iterator.zip inputs have different lengths");
++                        } else {
++                            value = result.value;
++                            record.iterator = iterator;
++                            if (mode === "strict" && active !== records.length)
++                                @throwTypeError("Iterator.zip inputs have different lengths");
++                        }
++                    }
++                    @putByValDirect(row, record.key, value);
++                }
++                if (active)
++                    yield row;
++            }
++        } catch (error) {
++            close(true);
++            throw error;
++        } finally {
++            close(false);
++        }
++    })();
++    return @iteratorHelperCreate(generator, { return: function() { return close(false); } });
++}
++
++function zip(iterables)
++{
++    "use strict";
++    return @ldsZipIterators(iterables, arguments[1], false);
++}
++
++function zipKeyed(iterables)
++{
++    "use strict";
++    return @ldsZipIterators(iterables, arguments[1], true);
++}
+--- a/Source/JavaScriptCore/runtime/JSIteratorConstructor.cpp
++++ b/Source/JavaScriptCore/runtime/JSIteratorConstructor.cpp
+@@ -57,6 +57,11 @@
+     putDirectWithoutTransition(vm, vm.propertyNames->prototype, iteratorPrototype, static_cast<unsigned>(PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly));
+     JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->from, jsIteratorConstructorFromCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
+ 
++    if (Options::ldsIteratorZip()) {
++        JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->builtinNames().zipPublicName(), jsIteratorConstructorZipCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
++        JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->builtinNames().zipKeyedPublicName(), jsIteratorConstructorZipKeyedCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
++    }
++
+     if (Options::useIteratorSequencing())
+         JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->builtinNames().concatPublicName(), jsIteratorConstructorConcatCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
+ }
+--- a/Source/JavaScriptCore/builtins/BuiltinNames.h
++++ b/Source/JavaScriptCore/builtins/BuiltinNames.h
+@@ -208,6 +208,7 @@
+     macro(substr) \
+     macro(endsWith) \
+     macro(getOwnPropertyDescriptor) \
++    macro(ldsOwnKeys) \
+     macro(getOwnPropertyNames) \
+     macro(getOwnPropertySymbols) \
+     macro(hasOwn) \
+--- a/Source/JavaScriptCore/runtime/ObjectConstructor.cpp
++++ b/Source/JavaScriptCore/runtime/ObjectConstructor.cpp
+@@ -34,6 +34,7 @@
+ 
+ namespace JSC {
+ 
++JSC_DECLARE_HOST_FUNCTION(reflectObjectOwnKeys);
+ static JSC_DECLARE_HOST_FUNCTION(objectConstructorAssign);
+ static JSC_DECLARE_HOST_FUNCTION(objectConstructorEntries);
+ static JSC_DECLARE_HOST_FUNCTION(objectConstructorValues);
+@@ -103,6 +104,8 @@
+ 
+     JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->builtinNames().getPrototypeOfPrivateName(), objectConstructorGetPrototypeOf, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public);
+     JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->builtinNames().getOwnPropertyDescriptorPrivateName(), objectConstructorGetOwnPropertyDescriptor, static_cast<unsigned>(PropertyAttribute::DontEnum), 2, ImplementationVisibility::Public);
++    if (Options::ldsIteratorZip())
++        JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->builtinNames().ldsOwnKeysPrivateName(), reflectObjectOwnKeys, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public);
+     JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->builtinNames().getOwnPropertyNamesPrivateName(), objectConstructorGetOwnPropertyNames, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public);
+     JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->builtinNames().getOwnPropertySymbolsPrivateName(), objectConstructorGetOwnPropertySymbols, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public);
+     JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->builtinNames().keysPrivateName(), objectConstructorKeys, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public);
+--- a/Source/JavaScriptCore/runtime/ReflectObject.cpp
++++ b/Source/JavaScriptCore/runtime/ReflectObject.cpp
+@@ -36,7 +36,7 @@
+ static JSC_DECLARE_HOST_FUNCTION(reflectObjectGetOwnPropertyDescriptor);
+ static JSC_DECLARE_HOST_FUNCTION(reflectObjectGetPrototypeOf);
+ static JSC_DECLARE_HOST_FUNCTION(reflectObjectIsExtensible);
+-static JSC_DECLARE_HOST_FUNCTION(reflectObjectOwnKeys);
++JSC_DECLARE_HOST_FUNCTION(reflectObjectOwnKeys);
+ static JSC_DECLARE_HOST_FUNCTION(reflectObjectPreventExtensions);
+ static JSC_DECLARE_HOST_FUNCTION(reflectObjectSet);
+ static JSC_DECLARE_HOST_FUNCTION(reflectObjectSetPrototypeOf);

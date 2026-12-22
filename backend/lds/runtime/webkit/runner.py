@@ -426,7 +426,7 @@ def main() -> None:
         for ident, on in switches.items():
             if ident in found:
                 settings.set_feature_enabled(found[ident], bool(on))
-            elif on:
+            elif on and ident != "ModelElement":  # Capture-specific. Some ports do not build a model player.
                 _fail(f"this WebKitGTK has no feature switch {ident}")
     # set before the view exists: shared and service workers take the preferences its page was created with
     view = WebKit2.WebView(settings=settings)

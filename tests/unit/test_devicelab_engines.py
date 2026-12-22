@@ -1251,6 +1251,13 @@ IPHONE_SAFARI = {
     "gamepad": True, "speech_synthesis": True, "ios_css": True, "picture_in_picture": True, "apple_pay": "can-pay",
     "audio_dsp": "apple", "nan": "arm", "math_library": "cr", "path_coverage": "apple",
 }  # fmt: skip
+# Safari's on every Apple device since 17: the fixture is Safari 17.1's
+SAFARI_17 = {
+    "apple_ice": True, "safari_rtc": True, "canvas_color_space": True, "hyphenation": "safari",
+    "image_decoders": "heif,tiff", "image_encoder": "safari", "media_capabilities": "safari",
+    "media_requests": "safari", "webrtc_h265": True, "webrtc_vp9_profile2": True,
+}  # fmt: skip
+SAFARI_17_PREFS = {"WebRTCH265Codec": True, "WebRTCVP9Profile2Codec": True}
 IPHONE_PREFS = {webkit.NOTIFICATIONS: False, webkit.PUSH: False, webkit.SPEECH_RECOGNITION: True,
                 webkit.MANAGED_MEDIA_SOURCE: True}  # fmt: skip
 EVERYTHING = frozenset({*webkit.PATCH_FEATURES, *webkit.BUILD_SWITCHES, "touch"})
@@ -1275,7 +1282,10 @@ def test_an_iphone_capture_gives_the_webkit_session_its_screen_window_and_event_
         **{k: device[k] for k in PLATFORM_KEYS},  # Safari's platform surfaces: test_safari_platform_surfaces...
     }  # fmt: skip
     assert {k: v for k, v in device.items() if k in screen} == screen
-    assert {k: v for k, v in device.items() if k not in screen} == IPHONE_SAFARI  # Safari's API set (its own test)
+    # Safari's API set (its own test) and what its engine gives; an iPhone plays HEVC, but never says smooth
+    assert device["media_grid"]["decode/hevc"] == "e" * 8 and device["media_grid"]["decode/h264"] == "E" * 8
+    rest = {k: v for k, v in device.items() if k not in screen and k != "media_grid"}
+    assert rest == {**IPHONE_SAFARI, **SAFARI_17}
     assert {k: v for k, v in webkit.device_env(device).items() if k not in PLATFORM_ENV} == {
         "LDS_SCREEN_AVAIL": "0,0,390,844", "LDS_COLOR_GAMUT": "p3", "LDS_DYNAMIC_RANGE": "high",
         "LDS_SCREEN_ORIENTATION": "portrait-primary,0", "LDS_GESTURE_EVENTS": "ios", "LDS_DEVICE_ORIENTATION": "ios",
@@ -1283,7 +1293,7 @@ def test_an_iphone_capture_gives_the_webkit_session_its_screen_window_and_event_
     }  # fmt: skip
     assert webkit.device_switches(device) == (
         {"device_orientation", "orientation_events", "encrypted_media"},
-        {webkit.ORIENTATION_PERMISSION: True, webkit.SCREEN_ORIENTATION: True, **IPHONE_PREFS, **STORAGE,
+        {webkit.ORIENTATION_PERMISSION: True, webkit.SCREEN_ORIENTATION: True, **IPHONE_PREFS, **STORAGE, **SAFARI_17_PREFS,
          "InputTypeMonth": True, "InputTypeWeek": True, "DateTimeInputsEditableComponents": False, **NO_WEBTRANSPORT},
     )
     rows = {x.parameter: x for x in plan(iphone_doc()).rows}
@@ -1325,8 +1335,10 @@ def test_a_mac_capture_removes_the_touch_api_and_keeps_the_desktop_shape():
     assert webkit.device_switches(device) == (
         {"device_orientation", "encrypted_media"},
         {"InputTypeMonth": False, "InputTypeWeek": False, webkit.SCREEN_ORIENTATION: True,
-         **mac_prefs, **STORAGE, **NO_WEBTRANSPORT},
+         **mac_prefs, **STORAGE, **SAFARI_17_PREFS, **NO_WEBTRANSPORT},
     )
+    assert {k: device[k] for k in SAFARI_17} == SAFARI_17
+    assert device["media_grid"]["decode/hevc"] == "E" * 8  # a Mac's HEVC is smooth
 
 
 def test_values_a_1_3_collector_captured_are_the_devices_own():
@@ -1402,14 +1414,20 @@ def test_safari_api_set_and_engine_output_reach_the_engine_only_with_the_prefixs
     patched = {"LDS_AUDIO_DSP": "apple", "JSC_ldsCanonicalNaNStores": "1", "JSC_ldsMathLibrary": "cr",
                "LDS_MEDIA_SOURCE": "managed", "LDS_WEB_PAGE_NAMESPACE": "1", "LDS_AIRPLAY": "1",
                "LDS_VIDEO_PRESENTATION_MODE": "1", "LDS_APPLE_PAY": "can-pay", "LDS_PICTURE_IN_PICTURE": "1",
-               "LDS_PATH_COVERAGE": "apple"}  # fmt: skip
+               "LDS_PATH_COVERAGE": "apple", "LDS_SAFARI_RTC": "27", "LDS_IMAGE_ENCODER": "safari",
+               "LDS_IMAGE_DECODERS": "heif,tiff", "LDS_MEDIA_REQUESTS": "safari",
+               "LDS_MEDIA_CAPABILITIES": "safari"}  # fmt: skip
     assert {k: v for k, v in webkit.device_env(device, EVERYTHING).items() if k in patched} == patched
     assert not set(webkit.device_env(device)) & set(webkit.PATCH_FEATURES.values())  # a prefix without them: stock
     # 0051: CriOS; 0068: WebGPU's (engine_env, webgpu_env); 0071: WebGL on SwiftShader; 0074: noise per surface
     others = {"LDS_AUDIO_SAMPLE_RATE", "LDS_CRIOS_SCRIPTS", "LDS_WEBGPU_FEATURES", "LDS_WEBGL_SWIFTSHADER",
               "LDS_NOISE_SURFACES", "LDS_AUDIO_OUTPUT_LATENCY",  # 0076: engine_env's audio output
               "LDS_CORETEXT",  # 0084: a Mac's Safari only (test_a_macs_safari_gets_coretexts_text_rules)
-              "LDS_FINGERPRINTING_PROTECTIONS"}  # fmt: skip  # 0087: a Mac's Safari captured with it (test_device_accuracy)
+              "LDS_FINGERPRINTING_PROTECTIONS",  # 0087: a Mac's Safari captured with it (test_device_accuracy)
+              # the prefix's dictionaries, the locale, the ports, the captured codecs and the release's names
+              # (test_webkit_safari_b, test_rtc_identity, test_webkit_safari27)
+              "LDS_HYPHENATION_DIR", "LDS_UI_LOCALE", "LDS_ICE_PORTS", "LDS_WEBRTC_CODECS",
+              "LDS_SAFARI_KEYS"}  # fmt: skip
     assert set(patched) | others == set(webkit.PATCH_FEATURES.values())
     built, prefs = webkit.device_switches(device, EVERYTHING)
     assert {"gamepad", "speech_synthesis", *webkit.IOS_CSS} <= built and prefs[webkit.NOTIFICATIONS] is False

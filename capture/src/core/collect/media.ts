@@ -20,7 +20,7 @@ const bare = (o: object | undefined) => (o ? Object.fromEntries(Object.entries(o
 const stop = (s: MediaStream) => s.getTracks().forEach((t) => t.stop())
 
 // LDS grants both when the page asks it (POST /capture, diagnostics/browser.py); never a prompt without it
-async function granted(name: string): Promise<boolean> {
+export async function granted(name: string): Promise<boolean> {
   try {
     return (await navigator.permissions.query({ name } as unknown as PermissionDescriptor)).state === 'granted'
   } catch {
@@ -92,7 +92,7 @@ export async function mediaModes(scan: Observation[] = []): Promise<Observation[
   // the runtime grants capture now, after the scan: its ICE candidates are those of a page without it, as the device's
   const nonce = new URLSearchParams(location.search).get('nonce') ?? ''
   if (nonce) await fetch(`/capture?nonce=${encodeURIComponent(nonce)}`, { method: 'POST' }).catch(() => undefined) // LDS's verify page only
-  await relist(scan).catch(() => undefined) // its camera names and facing (capabilities.media_devices' row)
+  await withTimeout(relist(scan), 10000).catch(() => undefined) // its camera names and facing (capabilities.media_devices' row)
   let mainId: string | undefined
   const modes = async () => {
     if (!(await granted('camera'))) return UNGRANTED

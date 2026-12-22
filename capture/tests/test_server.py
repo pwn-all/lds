@@ -4,6 +4,7 @@ python3 -m unittest discover -s tests (from the repository root)."""
 from __future__ import annotations
 
 import hashlib
+import html
 import io
 import ipaddress
 import json
@@ -32,16 +33,20 @@ def fixture(name: str) -> bytes:
     return bytes.fromhex((FIX / name).read_text().replace("\n", ""))
 
 
-def first_http2(preface: bytes) -> dict:
-    sent = bytearray()
+def http2_answers(preface: bytes) -> list[dict]:
+    """The echo's "http2" for each request of a connection that sends these bytes."""
+    sent, answers, p = bytearray(), [], 0
     tls_echo._serve_h2(SimpleNamespace(sendall=sent.extend), io.BytesIO(preface), {}, SimpleNamespace(requests=0))
-    p = 0
     while p < len(sent):
         size = int.from_bytes(sent[p : p + 3], "big")
         if sent[p + 3] == 0:
-            return json.loads(bytes(sent[p + 9 : p + 9 + size]))["http2"]
+            answers.append(json.loads(bytes(sent[p + 9 : p + 9 + size]))["http2"])
         p += 9 + size
-    raise AssertionError("no DATA frame")
+    return answers
+
+
+def first_http2(preface: bytes) -> dict:
+    return http2_answers(preface)[0]
 
 
 def akamai(preface: bytes) -> str:
@@ -85,8 +90,20 @@ class Parsers(unittest.TestCase):
             got = first_http2(tls_echo._PREFACE + settings + window + ack + weighted)
             self.assertEqual(got["frames"], [[4, 0], [8, 0], [1, 1]])
             self.assertEqual(got["headers_priority"], {"exclusive": True, "depends_on": 0, "weight": 256})
+            # a connection used again: the later requests' frames are not the client's opening
+            later = tls_echo._frame(8, 0, 0, bytes([0, 1, 0, 0])) + tls_echo._frame(1, 0x5, 3, block)
+            again = http2_answers(tls_echo._PREFACE + settings + window + weighted + later)
+            self.assertEqual([a["frames"] for a in again], [[[4, 0], [8, 0], [1, 1]]] * 2)
             plain = first_http2(tls_echo._PREFACE + settings + tls_echo._frame(1, 0x5, 1, block))
             self.assertIsNone(plain["headers_priority"])
+
+    def test_what_arrived_lately_has_a_hard_limit(self) -> None:
+        seen = tls_echo._Recent()
+        for i in range(5000):
+            seen.put((i, 0), i)
+        seen.put((4000, 0), "again")
+        self.assertEqual(len(seen._seen), 4096)
+        self.assertEqual((seen.count(0), seen.count(4000)), (0, 1))  # the oldest went
 
     def test_quic_transport_parameters_with_their_values(self) -> None:
         """Numbers as numbers, the versions of version_information, only the length of a connection ID or an unknown
@@ -169,6 +186,18 @@ class Parsers(unittest.TestCase):
             self.assertIs(made.call_args.kwargs["loopback_origins"], want)
         echo = SimpleNamespace(cors_origins=("https://cap.example",), loopback_origins=True)
         self.assertIn(("access-control-allow-origin", "http://127.0.0.1:8988"), tls_echo._cors(echo, "http://127.0.0.1:8988"))
+
+    def test_a_quic_hello_says_how_many_clients_share_its_address(self) -> None:
+        syns, quics, clients = (tls_echo._Recent() for _ in range(3))
+        echo = SimpleNamespace(cors_origins=("x",), alt_svc="", syns=syns, quics=quics, clients=clients)
+        extra = lambda: tls_echo.TlsEcho._extra(echo, ("192.0.2.1", 5), 0.0)["quic"]  # noqa: E731
+        self.assertIsNone(extra())
+        echo.quics.put("192.0.2.1", {"ja4": "q13d"})
+        for client in (("192.0.2.1", "t13d_a"), ("192.0.2.1", "t13d_a"), ("192.0.2.9", "t13d_b")):
+            echo.clients.put(client, True)
+        self.assertEqual(extra(), {"ja4": "q13d", "address_ja4s": 1})
+        echo.clients.put(("192.0.2.1", "t13d_b"), True)  # a phone and a computer behind one home router
+        self.assertEqual(extra()["address_ja4s"], 2)
 
     def test_syn_as_p0f_reads_it(self) -> None:
         """A Windows 11 SYN (TTL 128 after 2 hops, MSS 1460, window 64240, ws 8, nop nop sok)."""
@@ -273,6 +302,7 @@ class Http(unittest.TestCase):
         (dist / "assets").mkdir(parents=True)
         (dist / "index.html").write_text("<!doctype html><html><head><title>x</title></head><body></body></html>")
         (dist / "realm-probe.js").write_text("void 0")
+        (dist / "instruction-set.js").write_text("void 0")
         (dist / "assets" / "a.js").write_text("void 0")
         (t / "secret.txt").write_text("no")
         cls.sock = str(t / "p0f.sock")
@@ -358,6 +388,54 @@ class Http(unittest.TestCase):
         self.assertEqual((code, net["ip"]), (200, "127.0.0.1"))
         self.assertEqual(net["headers"][0][0], "Accept-Encoding")  # urllib's own order
         self.assertEqual(net["p0f"]["os"], "Windows")
+
+    def test_headers_are_noted_per_destination_and_forgotten_once_read(self) -> None:
+        rid = "0123456789abcdef" * 2
+        for dest, kind in (("image", None), ("script", "text/javascript"), ("eventsource", "text/event-stream")):
+            code, h, body = self.get(f"/api/headers?id={rid}&d={dest}")
+            self.assertEqual((code, body), (200 if kind else 204, b""))
+            self.assertTrue(kind is None or h["Content-Type"].startswith(kind))
+        r = urllib.request.Request(  # noqa: S310
+            f"http://127.0.0.1:{self.port}/api/headers?id={rid}&d=beacon",
+            data=b"x",
+            headers={"Cookie": "a=secret", "X-Forwarded-For": "203.0.113.9", "X-Last": "1"},
+        )
+        with urllib.request.urlopen(r) as f:  # noqa: S310
+            self.assertEqual(f.status, 204)
+        self.assertIn("beacon", json.loads(self.get(f"/api/headers?report={rid}")[2])["requests"])  # asked for again below
+        seen = json.loads(self.get(f"/api/headers?report={rid}&done=1")[2])["requests"]
+        self.assertEqual(list(seen), ["image", "script", "eventsource", "beacon"])
+        self.assertEqual(seen["beacon"][0], ["POST", "HTTP/1.1"])
+        names = [k.lower() for k, _ in seen["beacon"][1:]]
+        self.assertIn(["Cookie", ""], seen["beacon"])  # that there is one, not what it holds
+        self.assertNotIn("x-forwarded-for", names)
+        self.assertEqual(json.loads(self.get(f"/api/headers?report={rid}")[2])["requests"], {})
+
+    def test_noted_headers_are_bounded(self) -> None:
+        for bad in ("id=xyz&d=image", "id=" + "0" * 32, "id=" + "0" * 32 + "&d=../x", "id=" + "0" * 32 + "&d=a&b=c&e=f", ""):
+            self.assertEqual(self.get("/api/headers?" + bad)[0], 400, bad)
+        for i in range(server.NOTED_CAPTURES + 3):
+            self.get(f"/api/headers?id={i:032x}&d=image")
+        self.assertEqual(json.loads(self.get(f"/api/headers?report={0:032x}")[2])["requests"], {})  # the oldest went
+        last = f"{server.NOTED_CAPTURES + 2:032x}"
+        for i in range(server.NOTED_REQUESTS + 3):
+            self.get(f"/api/headers?id={last}&d={'a' * (i % 16 + 1) if i < 16 else 'b' * (i - 15)}")
+        self.assertEqual(len(json.loads(self.get(f"/api/headers?report={last}")[2])["requests"]), server.NOTED_REQUESTS)
+
+    def test_the_page_carries_its_navigation_headers_escaped(self) -> None:
+        r = urllib.request.Request(f"http://127.0.0.1:{self.port}/", headers={"X-Odd": '"><script>', "Cookie": "a=secret"})  # noqa: S310
+        with urllib.request.urlopen(r) as f:  # noqa: S310
+            page, accept = f.read().decode(), f.headers["Accept-CH"]
+        self.assertNotIn('"><script>', page)
+        self.assertNotIn("secret", page)
+        meta = page.split('<meta name="lds-navigation" content="')[1].split('">')[0]
+        self.assertIn(["X-Odd", '"><script>'], json.loads(html.unescape(meta)))
+        self.assertIn("Sec-CH-UA-Platform-Version", accept)
+
+    def test_only_the_instruction_set_worker_may_compile_webassembly(self) -> None:
+        self.assertNotIn("wasm", self.get("/")[1]["Content-Security-Policy"])
+        self.assertNotIn("wasm", self.get("/realm-probe.js")[1]["Content-Security-Policy"])
+        self.assertIn("'wasm-unsafe-eval'", self.get("/instruction-set.js")[1]["Content-Security-Policy"])
 
     def test_net_keeps_header_names_without_credential_values(self) -> None:
         fields = {"Cookie": "sample", "Authorization": "sample", "Proxy-Authorization": "sample"}
@@ -484,6 +562,43 @@ class Requests(unittest.TestCase):
         self.assertEqual(self.talk(self.head(more="X-Forwarded-For: a:b\r\n") + RUN), [400])
         for path in (b"/a\0b.js", b"/" + b"a" * 300 + b".js"):
             self.assertEqual(self.talk(b"GET " + path + b" HTTP/1.1\r\nHost: x\r\n\r\n"), [404])
+
+    def send(self, **more: object) -> None:
+        run = {"snapshot": {"format": "lds.device-snapshot", "observations": [1]}, **more}
+        body = json.dumps(run).encode()
+        self.assertEqual(self.talk(self.head(length=len(body)) + body), [201])
+
+    def test_each_stage_of_a_capture_is_stored_once(self) -> None:
+        """A page that lost the answer sends the same again; the complete capture names the runs' save it replaces."""
+        capture = "ab" * 16
+        for stage in ("runs", "runs", "complete", "complete", "fonts"):
+            self.send(capture=capture, stage=stage)
+        self.send(capture="cd" * 16, stage="complete")
+        runs = {f.stem: json.loads(f.read_bytes()) for f in self.st.inbox.glob("*.json")}
+        stage = {(d["capture"][:2], d["stage"]): (rid, d.get("replaces")) for rid, d in runs.items()}
+        self.assertEqual(len(runs), 4)
+        self.assertIsNone(stage["ab", "runs"][1])
+        self.assertEqual(stage["ab", "complete"][1], stage["ab", "runs"][0])
+        self.assertEqual(stage["ab", "fonts"][1], stage["ab", "complete"][0])
+        self.assertIsNone(stage["cd", "complete"][1])
+        for odd in ({"capture": "x", "stage": "runs"}, {"capture": capture, "stage": ["runs"]}, {"capture": 5}):
+            self.send(**odd)  # stored as they are: nothing is matched by them
+        self.assertEqual(self.stored(), 7)
+
+    def test_the_first_document_is_sent_once_and_stored_twice(self) -> None:
+        self.send(report={"runs": {"docs": [None, {"observations": [2]}]}})
+        self.send(report={"runs": {"docs": "?"}})
+        self.send(report=None)
+        got = [json.loads(f.read_bytes()) for f in self.st.inbox.glob("*.json")]
+        whole = next(d for d in got if d["report"] and d["report"]["runs"]["docs"] != "?")
+        self.assertEqual(whole["report"]["runs"]["docs"], [whole["snapshot"], {"observations": [2]}])
+
+    def test_behind_a_proxy_its_own_headers_are_left_out(self) -> None:
+        rid = "ef" * 16
+        rows = "X-Forwarded-Port: 443\r\nX-Request-ID: 7\r\nCF-Ray: 1\r\nConnection: close\r\nAccept: */*\r\n"
+        ask = f"GET /api/headers?id={rid}&d=image HTTP/1.1\r\nHost: x\r\n{rows}\r\n"
+        self.assertEqual(self.talk(ask.encode()), [204])
+        self.assertEqual(self.st.noted[rid]["image"], [["GET", ""], ["Accept", "*/*"]])
 
     def test_only_json_numbers_are_stored(self) -> None:
         for value in (b"NaN", b"-Infinity", b"1e999"):

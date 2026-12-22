@@ -399,13 +399,16 @@ def _serve_h2(
     settings, window, priority, decoder = "", "00", [], _decoder()
     first_order = ""  # without hpack: the connection's first request, whose block names every pseudo-header statically
     block, stream_of = b"", 0  # a HEADERS block still waiting for its CONTINUATION frames
-    # the client's first frames in order ([type, stream]) and the priority its HEADERS frame carries (RFC 7540 6.2)
+    # the client's frames up to its first request, in order ([type, stream]): a later request on the connection adds
+    # none; and the priority its HEADERS frame carries (RFC 7540 6.2)
     frames: list[list[int]] = []
+    opened = False
     headers_priority: dict[str, Any] | None = None
     while (fr := _read_frame(f)) is not None:
         typ, flags, stream, data = fr
-        if len(frames) < 16 and not (typ == 4 and flags & 1):  # without the SETTINGS ACK: it races the request
+        if not opened and len(frames) < 16 and not (typ == 4 and flags & 1):  # the SETTINGS ACK races the request
             frames.append([typ, stream])
+        opened = opened or typ == 1
         if typ == 4 and not flags & 1 and not settings:  # the client's first SETTINGS
             settings = ";".join(f"{k}:{v}" for k, v in struct.iter_unpack(">HI", data))
             conn.sendall(_frame(4, 1, 0))
@@ -543,8 +546,11 @@ class _Recent:
     def put(self, key: Any, value: Any) -> None:
         with self._lock:
             now = time.monotonic()
+            self._seen.pop(key, None)  # the newest is the last
             if len(self._seen) >= 4096:
                 self._seen = {k: v for k, v in self._seen.items() if now - v[0] < 60}
+            while len(self._seen) >= 4096:  # all of them recent: the oldest goes
+                del self._seen[next(iter(self._seen))]
             self._seen[key] = (now, value)
 
     def get(self, key: Any, since: float = 0.0) -> Any:
@@ -552,6 +558,12 @@ class _Recent:
         with self._lock:
             got = self._seen.get(key)
         return got[1] if got and time.monotonic() - got[0] < 60 and got[0] >= since else None
+
+    def count(self, first: Any) -> int:
+        """How many keys (first, ...) arrived in the last minute."""
+        now = time.monotonic()
+        with self._lock:
+            return sum(k[0] == first and now - t < 60 for k, (t, _) in self._seen.items())
 
 
 class TlsEcho:
@@ -606,7 +618,7 @@ class TlsEcho:
         self._server = Server((host, port), Handler)
         self.port = int(self._server.server_address[1])
         self.alt_svc = f'h3=":{self.port}"; ma=86400' if alt_svc or quic else ""
-        self.syns, self.quics = _Recent(), _Recent()
+        self.syns, self.quics, self.clients = _Recent(), _Recent(), _Recent()
         if syn:
             raw = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_TCP)  # CAP_NET_RAW
             threading.Thread(target=self._read_syns, args=(raw,), name="lds-echo-syn", daemon=True).start()
@@ -656,10 +668,16 @@ class TlsEcho:
 
     def _extra(self, peer: tuple[str, int] | None, since: float = 0.0) -> dict[str, Any]:
         """The connection's SYN and the QUIC hello its address sent since the connection began: a QUIC Initial is
-        matched by address only, so an earlier browser behind the same address (a home network's NAT) is not taken."""
+        matched by address only, so an earlier browser behind the same address (a home network's NAT) is not taken.
+        Two at once cannot be told apart: address_ja4s is how many different TLS fingerprints (JA4) the address had in
+        the last minute. More than 1: the QUIC hello may be another browser's; 1 does not prove it is this one's (two
+        devices with the same browser share a JA4)."""
         if peer is None or not (self.cors_origins or self.alt_svc):
             return {}
-        return {"tcp": self.syns.get((peer[0], peer[1])), "quic": self.quics.get(peer[0], since)}
+        quic = self.quics.get(peer[0], since)
+        if quic is not None:
+            quic = {**quic, "address_ja4s": self.clients.count(peer[0])}
+        return {"tcp": self.syns.get((peer[0], peer[1])), "quic": quic}
 
     def _handle(self, sock: socket.socket, peer: tuple[str, int] | None = None) -> None:
         began = time.monotonic()
@@ -685,6 +703,8 @@ class TlsEcho:
         j3 = ja3(h)
         fp: dict[str, Any] = {"ja3": j3, "ja3_hash": hashlib.md5(j3.encode(), usedforsecurity=False).hexdigest(),
                               "ja4": ja4(h)}  # fmt: skip
+        if peer is not None:
+            self.clients.put((peer[0], fp["ja4"]), True)
         if self.cors_origins:  # the capture page's answer: every field in the order sent
             fp.update(ja4_r=ja4_r(h), **hello_fields(h))
         f = tls.makefile("rb")

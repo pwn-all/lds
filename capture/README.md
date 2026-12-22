@@ -34,7 +34,9 @@ page of LDS (Local Device Studio) and exports snapshots its Device Lab imports.
 
 - **No analytics or cookies.** Server mode can save captures automatically when the operator enables `--autosave`.
   In static mode, the optional public STUN check shares your IP address with a third party.
-- **Standard web APIs only**, the same in every browser: no plug-ins, no WebAssembly blobs, no tracking libraries.
+- **Standard web APIs only**, the same in every browser: no plug-ins, no tracking libraries. The only WebAssembly is
+  a few small modules written out byte by byte in the source: which proposals the engine knows, and what the processor
+  answers.
 - **Every verdict is explainable**: the value that was read, the rule it was held to, and why the rule exists.
 
 ## Quick start
@@ -149,6 +151,11 @@ lds-capture 1.1.0 uses collector 1.19.0. The new `render.form_controls` measurem
 computed style of 18 default controls in a blank frame, isolated from the page's styles. You can inspect it under
 **Surfaces → render**. If it changes across runs, it drops out of the stable ID without a noise warning.
 
+**Hardware detail** (an option, on by default) adds 47 observations after the three runs, in about half a minute: what a
+page can *measure* beyond what it can ask. Cache sizes, fast and slow cores, the instruction set, the GPU's rounding and
+raster order, hardware codecs, the display's real refresh rate, native controls and text pixels, the language data, the
+headers of every kind of request. [docs/DEEP.md](docs/DEEP.md) lists each one, what it tells, and whether it is stable.
+
 | Area | What is compared |
 |---|---|
 | Consistency | User agent ↔ Client Hints ↔ `navigator.platform` ↔ navigator strings ↔ the JavaScript engine and its API set ↔ features of the claimed version ↔ CPU architecture ↔ GPU (renderer, shader backend, limits) ↔ fonts (system font, family count, Windows 11 and Office families) ↔ system font keywords and colors ↔ speech voices ↔ codecs and content protection ↔ permissions ↔ time zone ↔ languages ↔ screen, window and input; CSS media queries against JavaScript; workers and frames against the page |
@@ -205,9 +212,16 @@ version in the file), exactly what LDS's Device Lab imports: **Device Lab → Im
 - Static mode keeps captures in your browser. If you enable the public STUN check, that service sees your IP address.
 - Server mode uses the page's own server for network checks. By default, the server stores a capture only when
   you press *Send to server* with a token. The report includes the stable ID computed in your browser.
+- *Hardware detail* keeps the times, positions, sizes and pressure of the first taps and pointer moves on the page (up to
+  400 of each kind) and 1.5 seconds of motion sensor readings where the device gives them: no keys, no text, no location, no compass heading.
+  A desktop Chromium asks for the list of screens; iOS asks for motion. Refusing either leaves only that value out.
+- In server mode the page asks its own server for the headers of its own requests (`/api/headers`). They stay in memory
+  only: until the page has read them, or until 100 newer captures.
 - With `--autosave`, a banner announces automatic storage. The page requests camera and microphone access on
   opening and starts a capture on the first tap or keypress, or after eight seconds. It sends the snapshot and
-  report automatically. If you grant font access later, the page can save an updated copy.
+  report automatically after the three runs, and the complete capture again after the hardware detail: the two files
+  share a `capture` id, and the second one names the first (`replaces`). If you grant font
+  access later, the page can save an updated copy.
 
 ## Server reference
 

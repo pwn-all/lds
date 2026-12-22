@@ -91,7 +91,8 @@ const isExpected = (o: Observation | undefined, key: string, path: string) =>
   o?.method === 'measurement' || VOLATILE.has(key) || TIMING_LEAF.test(path.replace(/\[\d+\]$/, '').split('.').pop() ?? '')
 
 // readings that need the person: a press, a wheel notch, running audio, iOS's motion sensors
-const GESTURES = ['browser.tap', 'capabilities.wheel', 'audio.output_latency', 'capabilities.sensors', 'capabilities.sensor_noise']
+const GESTURES = ['browser.tap', 'capabilities.wheel', 'audio.output_latency', 'capabilities.sensors', 'capabilities.sensor_noise',
+  'display.screen_label', 'display.screen_internal', 'display.screens']
 const answered = (o: Observation | undefined) => o?.status === 'available' &&
   !(o.name === 'sensors' && (o.value as { motion?: { events?: number } } | null)?.motion?.events === 0)
 

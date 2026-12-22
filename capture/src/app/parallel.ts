@@ -24,6 +24,7 @@ function run(workers: Worker[], n: number): Promise<number> {
   return new Promise((resolve, reject) => {
     let left = workers.length
     const t0 = performance.now()
+    setTimeout(() => reject(new Error('a worker did not answer')), 20000)
     for (const w of workers) {
       w.onmessage = () => --left === 0 && resolve(performance.now() - t0)
       w.onerror = (e) => reject(new Error(e.message || 'worker failed'))
@@ -37,8 +38,9 @@ export async function measureParallel(): Promise<Parallel | null> {
   if (!hc || typeof Worker !== 'function') return null
   const url = URL.createObjectURL(new Blob([WORKER], { type: 'text/javascript' }))
   const k = Math.min(2 * hc, 32)
-  const pool = Array.from({ length: k }, () => new Worker(url))
+  const pool: Worker[] = []
   try {
+    while (pool.length < k) pool.push(new Worker(url))
     await run(pool, 1e5) // start and warm up every worker (its JIT) before timing
     let n = 2e6
     let single = await run(pool.slice(0, 1), n)

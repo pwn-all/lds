@@ -9,6 +9,7 @@ import Tip from './Tip.vue'
 export interface CaptureOpts {
   benchmarks: boolean
   media: boolean
+  deep: boolean
   lfa: boolean
   publicStun: boolean
 }
@@ -20,6 +21,7 @@ interface Row { key: Key; chip: string; title: string; line: string; tip: string
 const ICON = {
   speed: 'M20.38 8.57l-1.23 1.85a8 8 0 0 1-.22 7.58H5.07A8 8 0 0 1 15.58 6.85l1.85-1.23A10 10 0 0 0 3.35 19a2 2 0 0 0 1.72 1h13.85a2 2 0 0 0 1.74-1 10 10 0 0 0-.27-10.44zm-9.79 6.84a2 2 0 0 0 2.83 0l5.66-8.49-8.49 5.66a2 2 0 0 0 0 2.83z',
   camera: 'M12 15.2a3.2 3.2 0 1 0 0-6.4 3.2 3.2 0 0 0 0 6.4zM9 2 7.17 4H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2h-3.17L15 2H9zm3 15a5 5 0 1 1 0-10 5 5 0 0 1 0 10z',
+  chip: 'M9 3v2H7a2 2 0 0 0-2 2v2H3v2h2v2H3v2h2v2a2 2 0 0 0 2 2h2v2h2v-2h2v2h2v-2h2a2 2 0 0 0 2-2v-2h2v-2h-2v-2h2V9h-2V7a2 2 0 0 0-2-2h-2V3h-2v2h-2V3H9zM7 7h10v10H7V7zm2 2v6h6V9H9z',
   font: 'M2.5 4v3h5v12h3V7h5V4h-13zm19 5h-9v3h3v7h3v-7h3V9z',
   public: 'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm-1 17.93A8 8 0 0 1 4 12c0-.62.08-1.21.21-1.79L9 15v1a2 2 0 0 0 2 2v1.93zm6.9-2.54A2 2 0 0 0 16 16h-1v-3a1 1 0 0 0-1-1H8v-2h2a1 1 0 0 0 1-1V7h2a2 2 0 0 0 2-2v-.41A8 8 0 0 1 17.9 17.39z',
 }
@@ -29,6 +31,8 @@ const rows = computed<Row[]>(() => [
   { key: 'media', chip: 'Camera & mic', icon: ICON.camera, title: 'Camera and microphone', line: 'Names, facing and modes',
     tip: (props.autosave ? 'This page requests access on opening. ' : '') +
       'With this option on, the capture requests access to check camera and microphone names, controls, formats, resolutions and frame rates. No image or sound is kept.' },
+  { key: 'deep', chip: 'Hardware detail', icon: ICON.chip, title: 'Hardware and system detail', line: 'Caches, cores, codecs, GPU arithmetic, text pixels',
+    tip: 'Once after the runs, about half a minute: what the processor, the graphics chip, the encoders and the system\'s text and fonts do, measured rather than asked. Keep the page in front. A desktop browser may ask to see your screens (their names and places).' },
   ...(props.lfaSupported ? [{ key: 'lfa' as Key, chip: 'All fonts', icon: ICON.font, title: 'Every installed font', line: 'The full list through Local Font Access',
     tip: 'The browser asks for Local Font Access when the capture starts; the page then has the complete list of installed fonts instead of a probe of known names.' }] : []),
   ...(props.staticMode ? [{ key: 'publicStun' as Key, chip: 'Public STUN', icon: ICON.public, title: 'Public address through WebRTC', line: 'One request to a public STUN server', warn: true,

@@ -176,6 +176,60 @@ _TYPES: dict[str, tuple[type, ...]] = {
     "list": (list,),
     "dict": (dict,),
 }
+# Collector 1.19.0's "deep" part (capture/src/core/collect/deep, docs/DEEP.md there): measurements of the hardware and
+# the system that the public capture page makes once, after its runs. LDS's session page does not make them, so a
+# document is complete without them, and one that could not be read is no gap in a profile. An available one is an
+# object.
+DEEP: dict[str, tuple[str, ...]] = {
+    "cpu": (
+        "timers",
+        "memory_curve",
+        "instruction_costs",
+        "core_times",
+        "crypto_rates",
+        "instruction_set",
+        "wasm_features",
+        "math_bits",
+        "css_math",
+        "engine_limits",
+    ),
+    "gpu": ("float_bits", "compute_bits", "raster_order", "extra_parameters", "shader_text"),
+    "display": ("frame_pacing",),
+    "audio": ("buffers", "render_samples"),
+    "fonts": ("metrics", "languages", "hyphenation"),
+    "browser": (
+        "interfaces",
+        "engine_surface",
+        "icu",
+        "ui_strings",
+        "load_timing",
+        "request_headers",
+        "input_events",
+        "worker_client_hints",
+    ),
+    "capabilities": (
+        "web_crypto",
+        "quirks",
+        "ai_availability",
+        "eme_policy",
+        "media_grid",
+        "rtc_offer",
+        "rtc_ports",
+        "motion_samples",
+        "video_encoder",
+        "audio_encoder",
+        "rtc_codecs",
+        "media_devices_before",
+    ),
+    "render": (
+        "native_controls",
+        "text_pixels",
+        "encoded_images",
+        "color_conversion",
+        "image_decoders",
+        "path_geometry",
+    ),
+}
 # A browser never exposes these: "unavailable" is the expected, correct value.
 NEVER_AVAILABLE = {("cpu", "model"), ("browser", "oscpu")}  # oscpu is Firefox-only; absent is normal elsewhere
 # Collector 1.3.0 values a capture normally lacks: getScreenDetails() needs the window-management permission granted
@@ -188,6 +242,7 @@ NEVER_AVAILABLE |= {("display", "screens")}  # collector 1.12.0: the same permis
 NEVER_AVAILABLE |= {("capabilities", n) for n in ("wheel", "barcode_formats", "xr", "js_heap", "window_chrome")}
 # Collector 1.11.0: the network fingerprint needs a capture server with a network echo, which LDS's own servers lack
 NEVER_AVAILABLE |= {("browser", n) for n in ("tls_hello", "http2", "http_headers", "tcp_syn", "quic_hello")}
+NEVER_AVAILABLE |= {(category, n) for category, names in DEEP.items() for n in names}
 # Benchmark suite v1.
 SUITE_V1 = (
     "cpu.int_arith",
@@ -401,7 +456,7 @@ def _structure(doc: DeviceSnapshotDoc, issues: Issues) -> None:
 
 def well_typed(category: str, name: str, value: Any) -> bool:
     """The value has its catalog type (names outside the catalog: any)."""
-    kind = CATALOG.get(category, {}).get(name)
+    kind = "dict" if name in DEEP.get(category, ()) else CATALOG.get(category, {}).get(name)
     if kind and kind != "any" and (not isinstance(value, _TYPES[kind]) or isinstance(value, bool) != (kind == "bool")):
         return False
     if kind in ("num", "int"):
@@ -481,7 +536,7 @@ def _ranges(doc: DeviceSnapshotDoc, issues: Issues) -> None:
     rng("display", "device_pixel_ratio", 0.5, 5)
     one_of("display", "color_depth", COLOR_DEPTHS)
     rng("audio", "sample_rate", 3000, 768000)
-    rng("audio", "max_channel_count", 1, 1024)
+    rng("audio", "max_channel_count", 0, 1024)  # 0: a computer without an audio output
     rng("audio", "channel_count", 1, 1024)
     rng("cpu", "logical_processors", 1, 1024)
     rng("cpu", "performance", 0, 4)  # navigator.cpuPerformance: 0 unknown, 1 low ... 4 ultra

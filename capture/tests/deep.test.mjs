@@ -1,0 +1,117 @@
+// The once-per-capture part (src/core/collect/deep): its names, its documentation, what a failing probe leaves.
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { test } from 'node:test'
+import { repeatsFor } from '../src/core/bench/runner.ts'
+import { CATALOG } from '../src/core/collect/catalog.ts'
+import { collectDeep, deepProbes } from '../src/core/collect/deep/index.ts'
+import { coreTimes } from '../src/core/collect/deep/cpu.js'
+import { readDevicesEarly, devicesBefore } from '../src/core/collect/deep/answers.js'
+import { rtcCodecs } from '../src/core/collect/deep/media.js'
+import { framePacing } from '../src/core/collect/deep/timing.js'
+import { fnv, guard, packed } from '../src/core/collect/deep/util.js'
+
+const opts = { instructionSetUrl: '', headersUrl: '', camera: false }
+const names = deepProbes(opts).map(([c, n]) => `${c}.${n}`)
+
+test('deep names are new, unique and valid observation names', () => {
+  assert.equal(new Set(names).size, names.length)
+  const catalog = new Set(Object.entries(CATALOG).flatMap(([c, ns]) => ns.map((n) => `${c}.${n}`)))
+  assert.deepEqual(names.filter((n) => catalog.has(n)), [])
+  for (const n of names) assert.match(n, /^[a-z]+\.[a-z0-9_]{1,64}$/)
+})
+
+test('docs/DEEP.md lists every deep observation once, with whether it varies', () => {
+  const text = readFileSync(new URL('../docs/DEEP.md', import.meta.url), 'utf8')
+  const rows = [...text.matchAll(/^\| `([a-z]+\.[a-z_0-9]+)` \|.*\| (stable|varies) \|$/gm)]
+  assert.deepEqual(rows.map((m) => m[1]).sort(), [...names].sort())
+  const kind = Object.fromEntries(rows.map((m) => [m[1], m[2]]))
+  for (const [c, n, p] of deepProbes(opts)) assert.equal(kind[`${c}.${n}`], p.method === 'measurement' ? 'varies' : 'stable', `${c}.${n}`)
+})
+
+test('without a browser every probe still gives its observation, none throws', async () => {
+  const seen = []
+  const out = await collectDeep(opts, (label, share) => seen.push([label, share]))
+  assert.deepEqual(out.map((o) => `${o.category}.${o.name}`), names)
+  assert.ok(seen.every(([, s]) => s >= 0 && s < 1))
+  for (const o of out) if (o.status !== 'available') assert.equal(o.value, null, o.name)
+  const bits = out.find((o) => o.name === 'math_bits')
+  assert.deepEqual([bits.status, bits.note], ['available', 'read twice: the same'])
+  assert.equal(Buffer.from(bits.value.sin, 'base64').length, 64 * 4)
+})
+
+test('the refresh rate comes from the whole span: 60 Hz on a clock of whole milliseconds', async () => {
+  let n = 0
+  const real = { raf: globalThis.requestAnimationFrame }
+  // frame k at floor(k * 1000 / 60) ms, one frame dropped
+  globalThis.requestAnimationFrame = (f) => setImmediate(() => { n += n === 40 ? 2 : 1; f(Math.floor((n * 1000) / 60)) })
+  try {
+    const r = await framePacing(90)
+    assert.ok(Math.abs(r.hz - 60) < 0.05, String(r.hz))
+    assert.equal(r.dt.length, 90)
+    assert.ok(Math.abs(r.hz_median - 60) > 1) // what a median of such intervals says
+    assert.equal(r.complete, true)
+  } finally {
+    globalThis.requestAnimationFrame = real.raf
+  }
+})
+
+test('a benchmark sample repeats its work only on a coarse clock', () => {
+  assert.equal(repeatsFor(0.1, 2), 1) // Chromium: 100 us steps
+  assert.equal(repeatsFor(1, 5), 8)
+  assert.equal(repeatsFor(1, 0), 64)
+  assert.equal(repeatsFor(1, 120), 1)
+})
+
+test('helpers: FNV-1a, a deadline, gzip that reads back', async () => {
+  assert.equal(fnv('a'), 'e40c292c')
+  assert.deepEqual(await guard(() => new Promise(() => {}), 20), { error: 'Error: timeout' })
+  const z = await packed('x'.repeat(5000))
+  const { gunzipSync } = await import('node:zlib')
+  assert.equal(gunzipSync(Buffer.from(z.gzip, 'base64')).toString(), 'x'.repeat(5000))
+})
+
+test('a page hidden in the middle of the frames leaves a sample that no longer changes', async (t) => {
+  let asked = 0, cancelled = 0
+  let pending
+  Object.assign(globalThis, { requestAnimationFrame: (f) => { asked++; if (asked <= 12) setImmediate(() => f(asked * 16.7)); else pending = f; return asked },
+    cancelAnimationFrame: () => { cancelled++; pending = null } })
+  t.after(() => { delete globalThis.requestAnimationFrame; delete globalThis.cancelAnimationFrame })
+  const real = globalThis.setTimeout
+  const clock = t.mock.method(globalThis, 'setTimeout', (f, ms) => real(f, ms / 100))
+  const r = await framePacing(90)
+  clock.mock.restore()
+  assert.deepEqual([r.complete, r.late.length, cancelled, pending], [false, 12, 1, null])
+})
+
+test('a worker that gives no time ends the core measurement instead of growing its work', async (t) => {
+  const posted = []
+  let ended = 0
+  globalThis.Worker = class {
+    postMessage(m) { posted.push(m[0]); queueMicrotask(() => this.onerror()) }
+    terminate() { ended++ }
+  }
+  t.after(() => { delete globalThis.Worker })
+  const r = await coreTimes()
+  assert.match(r.error, /gave no time/)
+  assert.equal(Math.max(...posted), 1e5)
+  assert.ok(ended >= 12)
+})
+
+test('a device list that never comes, or fails, is an error of its own and not the end of the capture', async (t) => {
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { mediaDevices: { enumerateDevices: () => new Promise(() => {}) } } })
+  const real = globalThis.setTimeout
+  const clock = t.mock.method(globalThis, 'setTimeout', (f, ms) => real(f, ms / 100))
+  await readDevicesEarly() // answers, never rejects
+  clock.mock.restore()
+  assert.match((await devicesBefore()).error, /timeout/)
+})
+
+test('the codec names never ask for the camera by themselves', async (t) => {
+  let asked = 0
+  Object.assign(globalThis, { RTCPeerConnection: class {}, HTMLCanvasElement: class { captureStream() {} } })
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { mediaDevices: { getUserMedia: async () => { asked++; throw new Error('no') } } } })
+  t.after(() => { delete globalThis.RTCPeerConnection; delete globalThis.HTMLCanvasElement })
+  assert.equal(await rtcCodecs(false), null)
+  assert.equal(asked, 0)
+})

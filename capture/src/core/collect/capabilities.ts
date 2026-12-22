@@ -1,4 +1,4 @@
-import { none, ok, probe } from './catalog'
+import { none, ok, probe, withTimeout } from './catalog'
 import { probes as globals } from './globals'
 import { probes as mediaTypes } from './mediaTypes'
 import { probes as surfaces } from './surfaces'
@@ -143,6 +143,13 @@ async function iceShape(): Promise<unknown> {
   }, `${lines.length} candidates in 3 s, no STUN server`)
 }
 
+/** Read before the page asks for the camera, when it will: with the camera allowed a browser gives host candidates by
+ *  address instead of an mDNS name, and an ordinary page has no camera. */
+let early: Promise<unknown>[] | null = null
+/** One reading per run, by an agent of its own each, so that the runs can still differ. */
+export const readIceEarly = (runs: number): Promise<unknown> =>
+  Promise.all((early ??= Array.from({ length: runs }, () => withTimeout(iceShape(), 7000).catch(() => null))))
+
 export function probes(): Probes<'capabilities'> {
   const w = window as unknown as Record<string, unknown>
   const n = navigator as unknown as Record<string, unknown>
@@ -229,6 +236,6 @@ export function probes(): Probes<'capabilities'> {
     ...system(),
     ...globals(),
     ...mediaTypes(),
-    webrtc_ice: probe('RTCPeerConnection ICE candidates (data channel offer, no STUN server)', iceShape, 'api', 8000),
+    webrtc_ice: probe('RTCPeerConnection ICE candidates (data channel offer, no STUN server)', async () => (await early?.shift()) ?? iceShape(), 'api', 12000),
   }
 }

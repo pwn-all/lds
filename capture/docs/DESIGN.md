@@ -28,6 +28,27 @@ modes and the full list of installed fonts are optional.
 with no page stylesheet. The frame uses 100% text size adjustment where supported. If a control is missing or
 the text field has no layout, the observation is unavailable. Changes count as measurement variation.
 
+**The hardware and system detail** ([DEEP.md](DEEP.md), `src/core/collect/deep/`) follows the three runs, once: 47
+observations that are measured, not asked for. They run one at a time, so that a timing is not taken while another probe
+works, and they join the first run's snapshot under names of their own: no earlier observation changes its meaning. A
+probe whose answer should not vary reads it twice in a row and notes whether both readings agree. The other ones keep
+every sample. The probe that has crashed a browser (`capabilities.ai_availability`) runs near the end, and with
+`--autosave` the runs are saved before the part begins. These observations take no part in the verdict or in the stable
+ID yet.
+
+**Order matters.** The page notes three things before it asks for the camera, because a granted camera changes them: the
+device list, the WebRTC candidates (browsers hide local addresses until then) and the pointer events of the first taps.
+A capture holds a screen wake lock where the browser has one.
+
+**Nothing may lose the runs.** Every step between the last run and the first save has a deadline: the camera's answer,
+the device list, the server, the workers, the page's own checks. The save before the hardware detail is tried once for
+at most 30 seconds, the complete one up to four times. Both carry the same `capture` id and a `stage`: the server stores
+a stage once, whatever is sent again, and links the stages with `replaces`. In a tab that is not in front the automatic
+start waits until it is.
+
+**Clocks.** Safari's and WebKitGTK's clock has steps of 1 ms. There a benchmark sample is the mean of as many repeats as
+fill 40 ms (its `repeats`), and `display.frame_pacing` takes the refresh rate from the whole span, not from one frame.
+
 ## Three runs: AVG ± threshold
 
 The whole collection runs three times; each run is fresh (`newRun()`: new workers, frames and echo requests).

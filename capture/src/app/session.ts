@@ -3,9 +3,10 @@
 import { SUITE_NAMES } from '../core/bench'
 import { buildDoc, runBenchmarks, scanDevice, trackConditions } from '../core/capture'
 import type { Progress as CoreProgress } from '../core/capture'
-import { CATALOG, observe } from '../core/collect/catalog'
+import { CATALOG, observe, withTimeout } from '../core/collect/catalog'
 import { probes as fontProbes } from '../core/collect/fonts'
-import { mediaModes } from '../core/collect/media'
+import { collectDeep, readDevicesEarly } from '../core/collect/deep'
+import { granted, mediaModes } from '../core/collect/media'
 import type { DeviceHint, DeviceSnapshotDoc } from '../core/types'
 import { analyze } from './checks'
 import { benchAverages } from './hardware'
@@ -30,12 +31,18 @@ export interface CaptureOptions {
   benchmarks: boolean
   /** camera and microphone modes (asks for both once) */
   media: boolean
+  /** the once-per-capture measurements of the hardware and the system (collect/deep), about 25 s */
+  deep: boolean
   /** queryLocalFonts() started inside the click (Chromium desktop), or null */
   localFonts: Promise<unknown[]> | null
+  /** what else the click asked for (motion sensors, the list of screens): the runs wait for the answers */
+  asked: Promise<unknown> | null
   /** static mode: ask a public STUN server for the public address (it sees the visitor's IP) */
   publicStun: boolean
   device: DeviceHint
   cpuModel: string
+  /** the capture as it stands before the deep part: kept somewhere, a page that dies there loses only that part */
+  beforeDeep?: (r: CaptureResult) => Promise<void>
 }
 export interface Progress {
   run: number
@@ -62,6 +69,39 @@ export interface CaptureResult {
   analysis: Analysis
 }
 
+/** The screen stays on where the browser can: a phone that dims stops the frames and the timers. The browser drops the
+ *  lock when the page is hidden: it is taken again each time the page is back. The answer lets go of it. */
+function stayAwake(): () => void {
+  let lock: WakeLockSentinel | null = null
+  let over = false
+  const drop = (l: WakeLockSentinel | null) => void l?.release().catch(() => null)
+  const take = () => {
+    if (over || document.visibilityState !== 'visible') return
+    navigator.wakeLock?.request('screen').then((l) => (over ? drop(l) : (lock = l)), () => null)
+  }
+  document.addEventListener('visibilitychange', take)
+  take()
+  return () => {
+    over = true
+    document.removeEventListener('visibilitychange', take)
+    drop(lock)
+  }
+}
+
+/** One question for the camera and the microphone, its stream stopped at once, also when the answer comes too late. */
+async function askCapture(ms: number): Promise<boolean> {
+  const stop = (s: MediaStream) => s.getTracks().forEach((t) => t.stop())
+  let answer: Promise<MediaStream> | undefined
+  try {
+    answer = navigator.mediaDevices.getUserMedia({ video: true, audio: true })
+    stop(await withTimeout(answer, ms))
+    return true
+  } catch {
+    answer?.then(stop, () => null)
+    return false // refused, no devices or no answer: mediaModes records them as not granted
+  }
+}
+
 /** Getter hits when the page logs an Error: a DevTools protocol client (automation, or open DevTools) reads it. */
 function cdpHits(): number {
   let hits = 0
@@ -72,10 +112,23 @@ function cdpHits(): number {
 }
 
 export async function capture(mode: Mode, opts: CaptureOptions, onProgress: (p: Progress) => void): Promise<CaptureResult> {
+  const letGo = stayAwake()
+  try {
+    return await captureAwake(mode, opts, onProgress)
+  } finally {
+    letGo()
+  }
+}
+
+// every step after the runs has a deadline: one that never answers must not lose the three runs behind it
+async function captureAwake(mode: Mode, opts: CaptureOptions, onProgress: (p: Progress) => void): Promise<CaptureResult> {
   const startedAt = new Date().toISOString()
+  if (opts.deep) await readDevicesEarly() // before the camera part asks
+  await withTimeout(opts.asked ?? Promise.resolve(), 20000).catch(() => null)
   const docs: DeviceSnapshotDoc[] = []
   const realms: Record<string, RealmResult>[] = []
-  const report = (run: number, label: string, part: number) => onProgress({ run: run + 1, runs: RUNS, label, share: (run + part) / RUNS })
+  const runsShare = opts.deep ? 0.75 : 0.99
+  const report = (run: number, label: string, part: number) => onProgress({ run: run + 1, runs: RUNS, label, share: ((run + part) / RUNS) * runsShare })
   for (let run = 0; run < RUNS; run++) {
     const conditions = trackConditions()
     const scale = opts.benchmarks ? 0.6 : 0.85
@@ -100,24 +153,20 @@ export async function capture(mode: Mode, opts: CaptureOptions, onProgress: (p: 
   }
   const runs = summarize(docs) // before the media part, which only the first run has
   fillFromLaterRuns(docs)
+  let camera = false
   if (opts.media) {
-    onProgress({ run: RUNS, runs: RUNS, label: 'camera and microphone', share: 0.99 })
+    onProgress({ run: RUNS, runs: RUNS, label: 'camera and microphone', share: runsShare })
     const first = docs[0]!
-    try {
-      const s = await navigator.mediaDevices.getUserMedia({ video: true, audio: true })
-      s.getTracks().forEach((t) => t.stop())
-    } catch {
-      // refused or no devices: mediaModes records them as not granted
-    }
-    first.observations.push(...(await mediaModes(first.observations)))
+    camera = await askCapture(60000)
+    first.observations.push(...(await withTimeout(mediaModes(first.observations), 90000).catch(() => [])))
   }
   let server: ServerNet | null = null
   let serverError = ''
   let stunResult: StunResult | null = null
   if (mode.mode === 'server') {
-    onProgress({ run: RUNS, runs: RUNS, label: 'server', share: 0.99 })
+    onProgress({ run: RUNS, runs: RUNS, label: 'server', share: runsShare })
     try {
-      server = await serverNet()
+      server = await withTimeout(serverNet(), 15000)
     } catch (e) {
       serverError = e instanceof Error ? e.message : String(e)
     }
@@ -129,10 +178,21 @@ export async function capture(mode: Mode, opts: CaptureOptions, onProgress: (p: 
   const cdp = cdpHits()
   const noise = await exportNoise()
   const probes = await pageProbes()
-  onProgress({ run: RUNS, runs: RUNS, label: 'cores', share: 0.99 })
+  onProgress({ run: RUNS, runs: RUNS, label: 'cores', share: runsShare })
   const parallel = await measureParallel()
   const analysis = analyze({ observations: docs[0]!.observations, runs, lies: merged, server, stun: stunResult, cdp, exportNoise: noise, bench: benchAverages(docs), parallel, probes })
-  return { mode: mode.mode, startedAt, finishedAt: new Date().toISOString(), docs, realms, lies: merged, runs, server, serverError, stun: stunResult, cdp, exportNoise: noise, probes, parallel, analysis }
+  const result: CaptureResult = { mode: mode.mode, startedAt, finishedAt: new Date().toISOString(), docs, realms, lies: merged, runs, server, serverError, stun: stunResult, cdp, exportNoise: noise, probes, parallel, analysis }
+  if (opts.deep) {
+    // after the runs, so that nothing here changes what they read
+    await opts.beforeDeep?.(result)
+    const at = (path: string) => new URL(path, document.baseURI).href
+    docs[0]!.observations.push(...(await collectDeep({
+      instructionSetUrl: at('./instruction-set.js'), headersUrl: mode.mode === 'server' ? at('./api/headers') : '',
+      camera: camera && (await granted('camera')),
+    }, (label, part) => onProgress({ run: RUNS, runs: RUNS, label, share: runsShare + (0.99 - runsShare) * part }))))
+    result.finishedAt = new Date().toISOString()
+  }
+  return result
 }
 
 /** The capture with the first run's fonts read again with a Local Font Access list that arrived after the runs (the
@@ -141,7 +201,8 @@ export async function withLocalFonts(r: CaptureResult, localFonts: Promise<unkno
   const fp = fontProbes({ localFonts, cpuModel: '' })
   const fresh = await Promise.all(CATALOG.fonts.map((name) => observe('fonts', name, fp[name])))
   const first = r.docs[0]!
-  const doc = { ...first, observations: [...first.observations.filter((o) => o.category !== 'fonts'), ...fresh] }
+  const names = new Set<string>(CATALOG.fonts) // the hardware detail's font measurements stay
+  const doc = { ...first, observations: [...first.observations.filter((o) => o.category !== 'fonts' || !names.has(o.name)), ...fresh] }
   const docs = [doc, ...r.docs.slice(1)]
   const analysis = analyze({ observations: doc.observations, runs: r.runs, lies: r.lies, server: r.server, stun: r.stun, cdp: r.cdp,
     exportNoise: r.exportNoise, bench: benchAverages(r.docs), parallel: r.parallel, probes: r.probes })

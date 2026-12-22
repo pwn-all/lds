@@ -3,6 +3,7 @@
 // (NZ10, NZ11, NZ15, CNV-4), the cost of a hooked getter and the stack API (LIE-5, LIE-6), the WebP encoder (CNV-3)
 // and Widevine's first message (DRM-1). Each runs once, after the three runs, on throwaway canvases, contexts and key
 // sessions; nothing is stored.
+import { withTimeout } from '../core/collect/catalog'
 
 export interface WebglProbe {
   /** getParameter(UNMASKED_RENDERER_WEBGL) on a fresh context before getExtension: stock gives null */
@@ -413,7 +414,7 @@ async function widevine(): Promise<WidevineProbe | null> {
 export async function pageProbes(): Promise<PageProbes> {
   const safe = async <T>(f: () => T | Promise<T>): Promise<T | null> => {
     try {
-      return await f()
+      return await withTimeout(Promise.resolve().then(f), 15000)
     } catch {
       return null
     }

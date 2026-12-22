@@ -12,6 +12,8 @@ import OptionsPanel from './components/OptionsPanel.vue'
 import Tip from './components/Tip.vue'
 import StatusIcon from './components/StatusIcon.vue'
 import { exportName } from '../core/capture'
+import { readIceEarly } from '../core/collect/capabilities'
+import { readDevicesEarly, watchInput } from '../core/collect/deep'
 import { download, ldsSnapshot, report, submission } from './export'
 import { firstGesturePlan } from './gesture'
 import { detectMode } from './mode'
@@ -20,6 +22,7 @@ import { capture, RUNS, withLocalFonts } from './session'
 import type { CaptureResult, Progress } from './session'
 
 const mode = detectMode()
+watchInput()
 const server = mode.mode === 'server' ? mode.server : null
 
 // ---- theme: the system's, or the visitor's choice (kept in this browser only) -----------------------------------
@@ -55,10 +58,11 @@ const browserName = ([
 ] as const).find(([pattern]) => pattern.test(ua))?.[1] ?? 'Browser'
 // every installed font is on wherever the browser has Local Font Access (desktop Chromium); the switch is hidden elsewhere
 const lfaSupported = hasLocalFontAccess()
-const opts = reactive({ benchmarks: true, media: true, lfa: lfaSupported, publicStun: false })
+const opts = reactive({ benchmarks: true, media: true, deep: true, lfa: lfaSupported, publicStun: false })
 const device = reactive<DeviceHint>({
   name: `${{ windows: 'Windows', macos: 'macOS', ios: 'iOS', android: 'Android', linux: 'Linux', chromeos: 'ChromeOS' }[os as string] ?? 'Device'}; ${browserName}`,
-  device_type: /Mobi|iPhone/.test(ua) ? 'phone' : /iPad|Tablet/.test(ua) ? 'tablet' : 'desktop',
+  // an iPad in its default desktop mode says Macintosh; no Mac has a touch screen
+  device_type: /iPad|Tablet/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1) ? 'tablet' : /Mobi|iPhone/.test(ua) ? 'phone' : /Android/.test(ua) ? 'tablet' : 'desktop',
   platform: PLATFORM[os] ?? 'other',
   description: '',
 })
@@ -89,20 +93,36 @@ async function addLateFonts(): Promise<void> {
   const had = r.docs[0]?.observations.find((o) => o.category === 'fonts' && o.name === 'method')?.value === 'local_font_access'
   if (!list?.length || had) return // the capture already had the list (a permission granted earlier needs no gesture)
   result.value = await withLocalFonts(r, Promise.resolve(list))
-  await autoSave(result.value, savedId)
+  await autoSave(result.value, 'fonts')
 }
 function autoStart(): void {
   if (!autoStarted) void start()
 }
+/** The start without a tap: in a tab that nobody looks at the browser holds frames, timers and the camera back, so it
+ *  waits until the tab is in front. */
+function autoStartVisible(): void {
+  if (document.visibilityState !== 'hidden') autoStart()
+  else document.addEventListener('visibilitychange', autoStartVisible, { once: true })
+}
 // iOS gives motion and orientation events only after DeviceMotionEvent/DeviceOrientationEvent.requestPermission(), which
 // works only inside a user gesture: the first tap anywhere (closing the banner, say) asks, then the capture starts. A
 // click, not pointerdown: a touch's pointerdown gives no user activation, the click after it does.
+let asked: Promise<unknown> | null = null
+function askInGesture(): void {
+  const w = window as unknown as Record<string, unknown>
+  const motion = (c: unknown) => (c as { requestPermission?: () => Promise<string> } | undefined)?.requestPermission?.().catch(() => 'denied')
+  // desktop Chromium: the screens by name (window management), asked only with the deep measurements on
+  const screens = opts.deep && typeof w.getScreenDetails === 'function' ? (w.getScreenDetails as () => Promise<unknown>)().catch(() => 'denied') : null
+  asked = Promise.all([motion(w.DeviceMotionEvent), motion(w.DeviceOrientationEvent), screens])
+}
+function startFromButton(): void {
+  askInGesture()
+  void start()
+}
 function firstGesture(): void {
   removeEventListener('click', firstGesture, true)
   removeEventListener('keydown', firstGesture, true)
-  const ask = (c: unknown) => (c as { requestPermission?: () => Promise<string> } | undefined)?.requestPermission?.().catch(() => 'denied')
-  void ask((window as unknown as Record<string, unknown>).DeviceMotionEvent)
-  void ask((window as unknown as Record<string, unknown>).DeviceOrientationEvent)
+  askInGesture()
   const plan = firstGesturePlan({ autoStarted, lfa: opts.lfa, supported: lfaSupported, done: phase.value === 'done' })
   if (plan.askFonts) lateFonts = requestLocalFonts() // the capture began without a gesture: ask now, inside this one
   if (plan.addNow) void addLateFonts()
@@ -113,17 +133,44 @@ onMounted(() => {
   addEventListener('click', firstGesture, { once: true, capture: true })
   addEventListener('keydown', firstGesture, { once: true, capture: true })
   // the camera and microphone at once, as the banner says; the capture starts at the first tap, or after 8 s without one
-  void navigator.mediaDevices?.getUserMedia({ video: true, audio: true }).then((s) => s.getTracks().forEach((t) => t.stop()), () => {})
-  setTimeout(autoStart, 8000)
+  void Promise.all([readIceEarly(RUNS), readDevicesEarly()]).then(() => navigator.mediaDevices?.getUserMedia({ video: true, audio: true })).then((s) => s?.getTracks().forEach((t) => t.stop()), () => {})
+  setTimeout(autoStartVisible, 8000)
 })
-async function autoSave(r: CaptureResult, replaces = ''): Promise<void> {
+/** What the runs' save (before the hardware detail), the complete one and the one with late fonts share: the server
+ *  stores each stage of a capture once, whatever a lost answer makes the page send again, and links them. */
+let captureId = ''
+type Stage = 'runs' | 'complete' | 'fonts'
+const SAVED: Record<Stage, string> = {
+  runs: 'The three runs are saved. The hardware detail is still being measured: please keep this page open.',
+  complete: 'Saved on the server. You can close this page.',
+  fonts: 'Saved on the server, with the fonts. You can close this page.',
+}
+/** One POST with a deadline over the whole exchange: HTTP status, or 0 without an answer. */
+async function post(body: string, ms: number): Promise<[number, string]> {
+  const stop = new AbortController()
+  const timer = setTimeout(() => stop.abort(), ms)
   try {
-    const body = { ...submission(r), ...(replaces ? { replaces } : {}) }
-    const res = await fetch('./api/autosave', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), credentials: 'omit' })
+    const res = await fetch('./api/autosave', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body, credentials: 'omit', signal: stop.signal })
     if (res.status === 201) savedId = String(((await res.json()) as { id?: string }).id ?? '')
-    saved.value = res.status === 201 ? (replaces ? 'Saved on the server, with every installed font.' : 'Saved on the server.') : `Not saved (HTTP ${res.status}).`
+    return [res.status, `HTTP ${res.status}`]
   } catch (e) {
-    saved.value = `Not saved: ${e instanceof Error ? e.message : String(e)}`
+    return [0, stop.signal.aborted ? 'no answer from the server' : e instanceof Error ? e.message : String(e)]
+  } finally {
+    clearTimeout(timer)
+  }
+}
+async function autoSave(r: CaptureResult, stage: Stage): Promise<void> {
+  const body = JSON.stringify({ ...submission(r), capture: captureId, stage, ...(savedId ? { replaces: savedId } : {}) })
+  // the first save must not hold the hardware detail up: one try, the complete capture follows
+  for (let left = stage === 'runs' ? 1 : 4; left > 0; left--) {
+    const [status, why] = await post(body, stage === 'runs' ? 30000 : 60000)
+    if (status === 201) {
+      saved.value = SAVED[stage]
+      return
+    }
+    saved.value = left > 1 ? `Not saved yet (${why}): trying again. Please keep this page open.` : `Not saved: ${why}.`
+    if (status >= 400 && status < 500) return // the same body gets the same answer
+    if (left > 1) await new Promise((next) => setTimeout(next, 3000))
   }
 }
 
@@ -134,14 +181,17 @@ async function start(): Promise<void> {
   phase.value = 'running'
   error.value = ''
   sent.value = ''
+  captureId = [...crypto.getRandomValues(new Uint8Array(16))].map((v) => v.toString(16).padStart(2, '0')).join('')
+  savedId = ''
   progress.value = { run: 1, runs: RUNS, label: 'starting', share: 0 }
   try {
     result.value = await capture(mode, {
-      benchmarks: opts.benchmarks, media: opts.media, localFonts, publicStun: opts.publicStun && !server,
+      benchmarks: opts.benchmarks, media: opts.media, deep: opts.deep, localFonts, asked, publicStun: opts.publicStun && !server,
       device: { ...device, name: device.name.trim() || 'Device' }, cpuModel: '',
+      beforeDeep: autosave ? (r) => autoSave(r, 'runs') : undefined,
     }, (p) => (progress.value = p))
     if (autosave) {
-      await autoSave(result.value)
+      await autoSave(result.value, 'complete')
       await addLateFonts()
     }
     phase.value = 'done'
@@ -276,7 +326,7 @@ const seconds = computed(() => (result.value ? Math.round((Date.parse(result.val
       </div>
       <p class="muted">Capture runs the collection {{ RUNS }} times and compares the runs.</p>
       <div class="row actions">
-        <button type="button" class="btn btn-filled btn-lg" :disabled="phase === 'running'" @click="start">
+        <button type="button" class="btn btn-filled btn-lg" :disabled="phase === 'running'" @click="startFromButton">
           {{ phase === 'running' ? 'Capturing…' : phase === 'done' ? 'Capture again' : 'Capture' }}
         </button>
         <OptionsPanel :opts="opts" :device="device" :lfa-supported="lfaSupported" :static-mode="!server" :autosave="autosave" :disabled="phase === 'running'" :stun-host="PUBLIC_STUN.replace('stun:', '')" />

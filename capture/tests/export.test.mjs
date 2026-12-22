@@ -18,6 +18,8 @@ test('the submission is a capture run that LDS imports by its snapshot', () => {
   const s = submission(r)
   assert.equal(s.snapshot.format, 'lds.device-snapshot')
   assert.equal(s.report.format, 'lds-capture.report')
-  assert.equal(s.report.runs.docs.length, 1)
+  assert.deepEqual(s.report.runs.docs, [null]) // the snapshot, sent once; the server puts it back
+  assert.equal(submission({ ...r, docs: [snap(8), snap(9)] }).report.runs.docs[1].observations[0].value, 9)
+  assert.ok(r.docs[0])
   assert.equal(s.report.analysis.stableId.id, 'example')
 })

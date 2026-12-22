@@ -2942,7 +2942,7 @@ class _Builder:
         depth = self.val("display", "color_depth")
         self.setenv("display", "display.color_depth", "color_depth", depth, depth)
         rate = self.val("display", "refresh_rate_hz")
-        fps = round(rate) if isinstance(rate, int | float) and not isinstance(rate, bool) else None
+        fps = self._frame_rate(rate)
         self.setenv(
             "display",
             "display.refresh_rate_hz",
@@ -2971,6 +2971,29 @@ class _Builder:
                 alternative=ON_DEVICE,
             )
         self.compared("display")
+
+    def _frame_rate(self, rate: Any) -> int | None:
+        """The display's rate. refresh_rate_hz is the median interval: on a clock of whole milliseconds (Safari,
+        Firefox) 16 or 17 ms, so 62.5 or 58.8 for a 60 Hz panel. There such a median stands for the usual rate whose
+        interval rounds to it. display.frame_pacing (collector 1.19.0) has the rate over the whole span, within a few
+        percent of the panel's on that clock and within one on a finer clock."""
+        doc = self.docs.get("display")
+        clock = doc.conditions.timer_resolution_ms if doc else None
+        coarse = clock is not None and clock >= 0.9
+        usual = (24, 30, 48, 50, 60, 75, 90, 100, 120, 144, 165, 240)
+        pacing = self.val("display", "frame_pacing")
+        hz = pacing.get("hz") if isinstance(pacing, dict) else None
+        if isinstance(hz, int | float) and not isinstance(hz, bool) and 1 <= hz <= 1000:
+            nearest = min(usual, key=lambda r: abs(r - hz))
+            return nearest if abs(nearest - hz) <= nearest * (0.05 if coarse else 0.01) else round(hz)
+        if not isinstance(rate, int | float) or isinstance(rate, bool) or rate <= 0:
+            return None
+        if coarse:
+            interval = round(1000 / rate)
+            near = [r for r in usual if abs(1000 / r - interval) < 1]
+            if near:
+                return min(near, key=lambda r: abs(1000 / r - interval))
+        return round(rate)
 
     def _display_color(self) -> None:
         """patch 0049: the device's gamut and HDR, else its class's (emulation.display_color)."""

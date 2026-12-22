@@ -114,7 +114,7 @@ export const RUNTIME: BenchDef[] = [
     }),
   },
   {
-    name: 'runtime.timer_latency', version: 1, warmup: 3, samples: 40,
+    name: 'runtime.timer_latency', version: 1, warmup: 3, samples: 40, averaged: true,
     description: `Mean actual delay of ${TIMER_BATCH} chained setTimeout(0) calls (browsers clamp nested timers to 4 ms)`,
     prepare: () => ({
       expected: TIMER_BATCH,

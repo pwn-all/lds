@@ -1,6 +1,7 @@
 // Known-answer tests through the export paths. Noise that is the same on every read (a per-profile or per-site seed:
 // Brave, LDS's profile noise, Safari's protection) never shows as a change between runs; it shows when a drawing with
 // a known result comes back different through getImageData() or toDataURL(), or a constant through an offline render.
+import { withTimeout } from '../core/collect/catalog'
 
 export interface ExportNoise {
   /** pixels of a known image that come back different, through getImageData() and through the PNG export (of 2048
@@ -64,7 +65,7 @@ async function audioConstant(): Promise<number | null> {
 export async function exportNoise(): Promise<ExportNoise> {
   const safe = async <T>(f: () => Promise<T>): Promise<T | null> => {
     try {
-      return await f()
+      return await withTimeout(Promise.resolve().then(f), 15000)
     } catch {
       return null
     }

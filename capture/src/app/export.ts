@@ -33,9 +33,11 @@ export function report(r: CaptureResult): Record<string, unknown> {
   }
 }
 
-/** What the server's POST ./api/submit takes: a capture run ({snapshot}, which LDS imports as such) and the report. */
+/** What the server's POST ./api/submit takes: a capture run ({snapshot}, which LDS imports as such) and the report. The
+ *  first run's document is the snapshot: it is sent once, null in the report, and the server stores the report whole. */
 export function submission(r: CaptureResult): Record<string, unknown> {
-  return { snapshot: ldsSnapshot(r), report: report(r) }
+  const whole = report(r) as { runs: { docs: unknown[] } }
+  return { snapshot: ldsSnapshot(r), report: { ...whole, runs: { ...whole.runs, docs: [null, ...whole.runs.docs.slice(1)] } } }
 }
 
 export function download(name: string, data: unknown): void {

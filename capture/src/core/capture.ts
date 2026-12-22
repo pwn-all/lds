@@ -4,7 +4,7 @@ import { runBench } from './bench/runner'
 import { probes as audio } from './collect/audio'
 import { probes as browser } from './collect/browser'
 import { probes as capabilities } from './collect/capabilities'
-import { CATALOG, errText, newRun, observe } from './collect/catalog'
+import { CATALOG, errText, newRun, observe, withTimeout } from './collect/catalog'
 import type { CollectOptions, Probe } from './collect/catalog'
 import { probes as cpu, timerResolution } from './collect/cpu'
 import { probes as display } from './collect/display'
@@ -91,7 +91,7 @@ async function battery(): Promise<Record<string, Json> | null> {
   const get = (navigator as unknown as { getBattery?: () => Promise<{ level: number; charging: boolean }> }).getBattery
   if (!get) return null
   try {
-    const b = await get.call(navigator)
+    const b = await withTimeout(get.call(navigator), 3000)
     return { level: b.level, charging: b.charging }
   } catch {
     return null

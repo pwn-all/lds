@@ -31,16 +31,18 @@ interface ScreenDetail {
 interface ScreenDetails { currentScreen: ScreenDetail; screens: ScreenDetail[] }
 
 /** getScreenDetails() when the window-management permission is already granted: the capture never asks for it
- * (collector 1.3.0). */
+ * (collector 1.3.0). A refusal is not kept: the person can allow it between two runs. */
 const screenDetails = (() => {
   let p: Promise<ScreenDetails | 'denied' | undefined> | null = null
-  return () =>
-    (p ??= (async () => {
-      const w = window as unknown as { getScreenDetails?: () => Promise<ScreenDetails> }
-      if (!w.getScreenDetails) return undefined
-      const st = await navigator.permissions.query({ name: 'window-management' as PermissionName }).catch(() => null)
-      return st?.state === 'granted' ? await w.getScreenDetails() : 'denied'
-    })())
+  const read = async (): Promise<ScreenDetails | 'denied' | undefined> => {
+    const w = window as unknown as { getScreenDetails?: () => Promise<ScreenDetails> }
+    if (!w.getScreenDetails) return undefined
+    const st = await navigator.permissions.query({ name: 'window-management' as PermissionName }).catch(() => null)
+    if (st?.state === 'granted') return w.getScreenDetails()
+    p = null
+    return 'denied'
+  }
+  return () => (p ??= read())
 })()
 const DENIED = 'needs the window-management permission, granted before the capture'
 

@@ -9,7 +9,7 @@ from pathlib import Path
 from lds.devicelab.report import build_report
 from lds.devicelab.resolve import COMPARED, COMPARED_VIEW, OWN, resolve
 from lds.devicelab.schemas import DeviceSnapshotDoc, LabProfileCreate
-from lds.devicelab.validator import CATALOG
+from lds.devicelab.validator import CATALOG, DEEP, validate_snapshot
 from tests.support.capture_catalog import capture_catalog
 from tests.unit.test_devicelab_report import VERSION, by_param, host_doc, patched_host
 from tests.unit.test_devicelab_validator import SAMPLE_1_11, upgrade
@@ -115,3 +115,54 @@ def test_the_built_capture_pages_are_of_the_current_collector():
         if page.name == "index.html":  # the public page loads its script from assets/
             text = "".join(f.read_text(encoding="utf-8") for f in (page.parent / "assets").glob("*.js"))
         assert re.search(rf"[\"'`]{re.escape(version[1])}[\"'`]", text), f"{page} is not of collector {version[1]}: build it again"
+
+
+def deep_names() -> dict[str, list[str]]:
+    """The names of capture/src/core/collect/deep/index.ts's deepProbes()."""
+    out: dict[str, list[str]] = {}
+    text = (ROOT / "capture/src/core/collect/deep/index.ts").read_text(encoding="utf-8")
+    for category, name in re.findall(r"^    \['([a-z]+)', '([a-z_0-9]+)', (?:api|measure)\(", text, re.M):
+        out.setdefault(category, []).append(name)
+    return out
+
+
+def test_the_deep_measurements_are_known_and_never_missing():
+    """Collector 1.19.0's once-per-capture measurements: the same names on both sides, an object when available, and no
+    warning for a page that does not make them or a browser without the API."""
+    page = deep_names()
+    assert {c: sorted(ns) for c, ns in page.items()} == {c: sorted(ns) for c, ns in DEEP.items()}
+    assert not {(c, n) for c, ns in DEEP.items() for n in ns} & {(c, n) for c, ns in CATALOG.items() for n in ns}
+
+    def deep(value, status="available"):
+        doc = upgrade(host_doc(), values=copy.deepcopy(SAMPLE_1_11))
+        doc["collector_version"] = "1.19.0"
+        doc["observations"].append({"category": "cpu", "name": "math_bits", "value": value, "status": status})
+        return [i for i in validate_snapshot(doc).issues if "math_bits" in i.message]
+
+    assert deep({"sin": "AAAA"}) == []
+    assert deep(None, "unsupported") == []
+    assert [i.severity for i in deep([1, 2])] == ["error"]
+
+
+def test_a_refresh_rate_read_on_a_millisecond_clock():
+    """A median frame interval of whole milliseconds is 16 or 17: 62.5 or 58.8 Hz for a 60 Hz panel. The rate over the
+    whole span (display.frame_pacing) is the display's; without it the usual rate behind the median."""
+
+    def fps(rate: float, clock: float, hz: float | None = None) -> int | None:
+        doc = upgrade(host_doc())
+        next(o for o in doc["observations"] if o["name"] == "refresh_rate_hz").update(value=rate, status="available")
+        doc["conditions"]["timer_resolution_ms"] = clock
+        if hz is not None:
+            doc["observations"].append(
+                {"category": "display", "name": "frame_pacing", "value": {"hz": hz}, "status": "available"}
+            )
+        snap = DeviceSnapshotDoc.model_validate(doc)
+        r = resolve(LabProfileCreate(name="p", source_snapshot_id="s1"), {"s1": snap}, patched_host())
+        assert r.env is not None
+        return r.env.max_fps
+
+    assert [fps(r, 1) for r in (58.8, 62.5, 30.3, 125, 111.1)] == [60, 60, 30, 120, 120]
+    assert [fps(r, 0.1) for r in (59.9, 163.9, 58.8)] == [60, 164, 59]  # a fine clock: as measured
+    assert fps(163.9, 0.1, 165.01) == 165
+    assert [fps(58.8, 1, hz) for hz in (60.004, 60.564, 119.2)] == [60, 60, 120]  # a busy device's span is a little off
+    assert [fps(59.9, 0.1, hz) for hz in (59.94, 119.88, 143.97, 85.02)] == [60, 120, 144, 85]

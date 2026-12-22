@@ -9,6 +9,8 @@
   client address from X-Forwarded-For when the peer is loopback).
 - GET /api/net: the client's address, the request headers in the order the browser sent them, and p0f's view of the
   client (its API socket, when p0f runs: OS, link/MTU, distance, uptime).
+- GET (POST) /api/headers?id=ID&d=DESTINATION: notes that request's headers (in memory, the last 100 captures);
+  GET /api/headers?report=ID gives them to the page and forgets them. The page itself carries its navigation's headers.
 - POST /api/submit with "Authorization: Bearer <token>": a capture run ({"snapshot": lds.device-snapshot, ...}) into
   <home>/inbox/<id>.json (0600). <home>/token is the token (made on first start). Short-lived extra tokens are lines
   "<token> <expiry, unix s>" in <home>/compare-tokens, read per request (delete a line to revoke); their runs go to
@@ -47,11 +49,12 @@ import struct
 import sys
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs
 
 UTC = timezone.utc  # noqa: UP017 -- datetime.UTC is Python 3.11+, Ubuntu 22.04 has 3.10
 MAX_BODY = 4 * 1024 * 1024
@@ -160,6 +163,36 @@ def p0f_query(path: str, ip: str) -> dict[str, Any] | None:
 
 # ---- the page ------------------------------------------------------------------------------------------------------
 WORKER_CSP = "default-src 'none'; worker-src 'self'; connect-src 'self'"
+# this one worker compiles WebAssembly (two small modules it carries); the page's own CSP does not allow it
+WASM_WORKER, WASM_CSP = "instruction-set.js", "default-src 'none'; script-src 'wasm-unsafe-eval'"
+# every Client Hint: which of them, and what, the browser then sends beside what JavaScript says
+ACCEPT_CH = ", ".join(
+    f"Sec-CH-{name}"
+    for name in "UA-Arch UA-Bitness UA-Form-Factors UA-Full-Version UA-Full-Version-List UA-Model UA-Platform-Version "
+    "UA-WoW64 DPR Device-Memory Viewport-Width Viewport-Height Width Prefers-Color-Scheme Prefers-Reduced-Motion "
+    "Prefers-Reduced-Transparency".split()
+)
+ACCEPT_CH += ", Downlink, ECT, RTT, Save-Data"
+# GET /api/headers?id=<32 hex>&d=<destination> notes the request's headers; ?report=<id> gives them back, &done=1 for the
+# last time
+HEADERS_ID, DESTINATION = re.compile(r"[0-9a-f]{32}"), re.compile(r"[a-z]{1,16}")
+NOTED_CAPTURES, NOTED_REQUESTS, NOTED_BYTES = 100, 24, 8192
+NOTED_ANSWERS = {  # an empty answer of the type each destination expects
+    **dict.fromkeys(("script", "module", "worker"), TYPES[".js"]),
+    "style": TYPES[".css"],
+    "iframe": TYPES[".html"],
+    "font": TYPES[".woff2"],
+    "eventsource": "text/event-stream",
+}
+PRIVATE = {"authorization", "proxy-authorization", "cookie"}  # their presence is noted, not their value
+# what a reverse proxy adds or writes itself: not the browser's
+PROXY = re.compile(
+    r"x-forwarded-.*|x-real-ip|x-client-ip|x-cluster-client-ip|true-client-ip|x-request-id|x-correlation-id|x-amzn-.*"
+    r"|cf-.*|cdn-loop|forwarded|via|traceparent|tracestate|x-b3-.*"
+)
+REWRITTEN = {"host", "connection", "content-length"}  # behind a proxy also these are its own
+STAGE = re.compile(r"runs|complete|fonts")  # the saves of one capture, each stored once
+SAVED_CAPTURES = 1000
 
 
 def csp(echo_origin: str | None) -> str:
@@ -169,7 +202,8 @@ def csp(echo_origin: str | None) -> str:
             "script-src 'self'",
             "style-src 'self' 'unsafe-inline'",  # the probes' own style elements; the page has no user content
             "img-src 'self' data: blob:",
-            "media-src blob: mediastream:",
+            "font-src 'self'",
+            "media-src 'self' blob: mediastream:",
             "worker-src 'self' blob:",
             "frame-src 'self'",
             "connect-src 'self'" + (f" {echo_origin}" if echo_origin else ""),
@@ -198,6 +232,16 @@ def valid_run(doc: object) -> bool:
         and snap.get("format") == "lds.device-snapshot"
         and isinstance(snap.get("observations"), list)
     )
+
+
+def whole(doc: dict[str, Any]) -> dict[str, Any]:
+    """The run as it is stored: the page sends the first run's document once, as the snapshot, and null in the report."""
+    report = doc.get("report")
+    runs = report.get("runs") if isinstance(report, dict) else None
+    docs = runs.get("docs") if isinstance(runs, dict) else None
+    if isinstance(docs, list) and docs and docs[0] is None:
+        docs[0] = doc["snapshot"]
+    return doc
 
 
 class State:
@@ -232,6 +276,9 @@ class State:
         self.hits: dict[str, deque[float]] = {}  # the client that submitted last is last
         self.workers = threading.BoundedSemaphore(WORKERS)
         self.lock = threading.Lock()
+        self.noted: OrderedDict[str, dict[str, list[list[str]]]] = OrderedDict()  # the oldest goes first
+        self.saved: OrderedDict[str, dict[str, str]] = OrderedDict()  # capture id: the run stored per stage
+        self.stage_lock = threading.Lock()  # held over a save: the same stage sent twice at once is stored once
         self.save_lock = threading.Lock()
 
     def save(self, inbox: Path, doc: dict[str, Any]) -> str | None:
@@ -252,6 +299,27 @@ class State:
             except BaseException:
                 tmp.unlink(missing_ok=True)
                 raise
+            return rid
+
+    def save_stage(self, inbox: Path, doc: dict[str, Any]) -> str | None:
+        """save(), once per stage of a capture: a page that lost the answer sends the same again and gets the same id,
+        and a later stage names the run it completes even when the page never learned its id."""
+        capture, stage = doc.get("capture"), doc.get("stage")
+        if not (isinstance(capture, str) and HEADERS_ID.fullmatch(capture)):
+            return self.save(inbox, doc)
+        if not (isinstance(stage, str) and STAGE.fullmatch(stage)):
+            return self.save(inbox, doc)
+        with self.stage_lock:
+            done = self.saved.setdefault(f"{inbox.name}/{capture}", {})
+            if stage in done:
+                return done[stage]
+            if done and not doc.get("replaces"):
+                doc["replaces"] = next(reversed(done.values()))
+            rid = self.save(inbox, doc)
+            if rid is not None:
+                done[stage] = rid
+            while len(self.saved) > SAVED_CAPTURES:
+                self.saved.popitem(last=False)
             return rid
 
     def compare_tokens(self) -> list[str]:
@@ -398,11 +466,15 @@ def handler(st: State) -> type[BaseHTTPRequestHandler]:
                 self.close_connection = True  # a body nobody reads
             path = self.path.split("?", 1)[0]
             if path in ("/", "/index.html"):
+                # the navigation's own headers, for browser.request_headers: escaped, in this answer only
+                own = html.escape(json.dumps(self.own_headers()), quote=True)
+                meta = f'<meta name="lds-navigation" content="{own}">\n'.encode()
                 self.send(
                     200,
-                    st.page,
+                    st.page.replace(b"</head>", meta + b"</head>"),
                     TYPES[".html"],
                     {
+                        "Accept-CH": ACCEPT_CH,
                         "Content-Security-Policy": st.csp,
                         "Cache-Control": "no-store",
                         "Permissions-Policy": PERMISSIONS,
@@ -415,6 +487,9 @@ def handler(st: State) -> type[BaseHTTPRequestHandler]:
             if path == "/api/net":
                 self.net()
                 return
+            if path == "/api/headers":
+                self.noted()
+                return
             if f := self.file(path):
                 cache = "public, max-age=31536000, immutable" if f.parent.name == "assets" else "no-cache"
                 # a script's CSP is its worker's: the realm probe's dedicated worker starts a nested one, and every
@@ -423,20 +498,56 @@ def handler(st: State) -> type[BaseHTTPRequestHandler]:
                     200,
                     f.read_bytes(),
                     TYPES[f.suffix],
-                    {"Cache-Control": cache, "Content-Security-Policy": WORKER_CSP},
+                    {
+                        "Cache-Control": cache,
+                        "Content-Security-Policy": WASM_CSP if f.name == WASM_WORKER else WORKER_CSP,
+                    },
                 )
             else:
                 self.send(404, b"not found\n", "text/plain; charset=utf-8")
 
         do_HEAD = do_GET
 
+        def own_headers(self) -> list[list[str]]:
+            """The method and protocol, then the browser's headers in its order, without a proxy's and without what a
+            private one holds. Behind a proxy the protocol is empty: the browser's own ended there."""
+            rows = [
+                [k, "" if k.lower() in PRIVATE else v]
+                for k, v in self.headers.items()
+                if not PROXY.fullmatch(k.lower()) and not (st.behind_proxy and k.lower() in REWRITTEN)
+            ]
+            if sum(len(k) + len(v) for k, v in rows) > NOTED_BYTES:
+                rows = []
+            return [[self.command, "" if st.behind_proxy else self.request_version], *rows]
+
+        def noted(self) -> None:
+            q: dict[str, list[str]] = {}
+            with contextlib.suppress(ValueError):  # more than two fields: none of them
+                q = parse_qs(self.path.partition("?")[2], max_num_fields=2)
+            if HEADERS_ID.fullmatch(rid := q.get("report", [""])[0]):
+                with st.lock:
+                    seen = dict(st.noted.pop(rid, {}) if "done" in q else st.noted.get(rid, {}))
+                self.json(200, {"requests": seen, "proxied": st.behind_proxy})
+                return
+            rid, dest = q.get("id", [""])[0], q.get("d", [""])[0]
+            if not HEADERS_ID.fullmatch(rid) or not DESTINATION.fullmatch(dest):
+                self.json(400, {"error": "bad id or destination"})
+                return
+            with st.lock:
+                seen = st.noted.setdefault(rid, {})
+                if dest not in seen and len(seen) < NOTED_REQUESTS:
+                    seen[dest] = self.own_headers()
+                while len(st.noted) > NOTED_CAPTURES:
+                    st.noted.popitem(last=False)
+            ctype = NOTED_ANSWERS.get(dest)
+            self.send(200 if ctype else 204, b"", ctype or "text/plain", {"Cache-Control": "no-store"})
+
         def net(self) -> None:
             ip = self.client()
-            private = {"authorization", "proxy-authorization", "cookie"}
             out: dict[str, Any] = {
                 "ip": ip,
                 "http_version": self.request_version,
-                "headers": [[k, "" if k.lower() in private else v] for k, v in self.headers.items()],
+                "headers": [[k, "" if k.lower() in PRIVATE else v] for k, v in self.headers.items()],
                 "p0f": None,
                 "p0f_note": "p0f does not run on this server",
             }
@@ -450,6 +561,14 @@ def handler(st: State) -> type[BaseHTTPRequestHandler]:
 
         def do_POST(self) -> None:
             path = self.path.split("?", 1)[0]
+            if path == "/api/headers":  # a POST and a beacon: noted, the body read past
+                length = self.length()
+                if length is None or length > NOTED_BYTES:
+                    self.refuse(413, "body too large")
+                    return
+                self.body(length, keep=False)
+                self.noted()
+                return
             if path not in ("/api/submit", "/api/autosave") or (path == "/api/autosave" and not st.autosave):
                 self.refuse(404, "not found")
                 return
@@ -498,7 +617,7 @@ def handler(st: State) -> type[BaseHTTPRequestHandler]:
                 if not valid_run(doc):
                     self.json(422, {"error": "not a capture run"})
                     return
-                rid = st.save(inbox, doc)
+                rid = st.save_stage(inbox, whole(doc))
             except (ValueError, RecursionError):
                 self.json(400, {"error": "bad json"})
                 return

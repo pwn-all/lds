@@ -50,7 +50,10 @@ export const SCHEMA_VERSION = 1
 //         capture page's had cover: its earlier captures read cover's insets as auto); that page's viewport
 //         meta is the session page's
 // 1.18.0: render.form_controls
-// 1.19.0: capabilities.mixvisit_mime is named media_type_answers
+// 1.19.0: capabilities.mixvisit_mime is named media_type_answers. The hardware and system detail (collect/deep/,
+//         docs/DEEP.md), once per capture. On a clock of 1 ms a benchmark sample is the mean of enough repeats to fill
+//         40 ms (its "repeats"). capabilities.webrtc_ice is read before the page asks for the camera (a granted camera
+//         makes browsers show local addresses). An iPad that asks for desktop sites is a tablet
 export const COLLECTOR_VERSION = '1.19.0'
 
 export type Category = 'platform' | 'cpu' | 'gpu' | 'display' | 'audio' | 'fonts' | 'browser' | 'capabilities' | 'render'

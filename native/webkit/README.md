@@ -121,3 +121,8 @@ Patches 0132–0138 select declarative push bindings, SVG and form control style
 button CSS, text metrics and media controls. The declarative push preference is independent of the
 PushManager constructor. No push service is installed. `LDS_FOCUS_LIGHT` and `LDS_FOCUS_DARK` supply
 the captured focus ring in RRGGBBAA.
+
+Patches 0139–0144 apply Cocoa focus and editing conventions, iOS input and media behavior, canvas and
+cache limits, and CJK and Arabic font choices. The GTK touch sequence uses `touch_input` radius and force
+when supplied and otherwise uses 12 CSS pixels and 0.45. Mac smooth scrolling assumes natural scrolling
+unless disabled by the device. The input deltas already describe the requested motion.

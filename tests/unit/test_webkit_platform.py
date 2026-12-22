@@ -54,3 +54,15 @@ def test_captured_focus_ring_is_scheme_specific():
     assert env["LDS_FOCUS_LIGHT"] == "112233ff"
     assert "LDS_FOCUS_DARK" not in env
     assert webkit.device_switches(device, {"safari27"})[1]["LdsPayStyle"]
+
+
+def test_pointer_settings_follow_the_identity():
+    have = {"safari_platform", "safari_pointer"}
+    env = {"touch_input": {"radius": 9, "force": 0.5}}
+    phone = webkit.engine_env(env, device={"safari_platform": "iphone"}, features=have)
+    assert (phone["LDS_TOUCH_RADIUS"], phone["LDS_TOUCH_FORCE"]) == ("9.0", "0.5")
+    assert "LDS_NATURAL_SCROLL" not in phone
+    mac = {"safari_platform": "mac"}
+    assert webkit.engine_env(env, device=mac, features=have)["LDS_NATURAL_SCROLL"] == "1"
+    assert "LDS_NATURAL_SCROLL" not in webkit.engine_env(env, device=dict(mac, natural_scroll=False), features=have)
+    assert not webkit.device_switches(mac)[1]["TabsToLinks"]

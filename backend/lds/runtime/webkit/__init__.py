@@ -328,6 +328,7 @@ FEATURE_MARKERS = {
     "media_source_types": ("LDS_MEDIA_SOURCE_TYPES",),  # 0104: MediaSource's own list; audio/aacp, video/mp2t named
     "eme_fairplay": ("LDS_EME",),  # 0034: Safari's FairPlay Streaming key system (com.apple.fps)
     "storage_languages": ("LDS_STORAGE_QUOTA_BYTES", "LDS_ACCEPT_LANGUAGE"),  # 0035: quota, Accept-Language
+    "safari_pointer": ("LDS_TOUCH_RADIUS", "LDS_TOUCH_FORCE", "LDS_NATURAL_SCROLL"),  # 0141
     "focus_colors": ("LDS_FOCUS_LIGHT", "LDS_FOCUS_DARK"),  # 0135
     "apple_css": ("LDS_APPLE_CSS",),  # 0036: -apple-* keywords, system colors, system font sizes
     "render_theme": ("LDS_RENDER_THEME",),  # 0037: Safari's form control style sheet; 0045: its metrics
@@ -778,6 +779,15 @@ def engine_env(
     patches' parameters need, 0068's WebGPU ones (webgpu_env) too. Also the stock WebKitGTK parameter for the audio
     output's channel count and, with 0025, its rate (env.audio_output)."""
     out: dict[str, str] = {**device_env(in_language(device or {}, env), features), **webgl_env(webgl or {})}
+    if "safari_pointer" in features:
+        if out.get("LDS_SAFARI_PLATFORM") in ("iphone", "ipad"):
+            contact = env.get("touch_input") or {}
+            for name, limit in (("radius", 100), ("force", 1)):
+                value = contact.get(name)
+                if isinstance(value, int | float) and 0 < value <= limit:
+                    out[f"LDS_TOUCH_{name.upper()}"] = str(float(value))
+        elif out.get("LDS_SAFARI_PLATFORM") == "mac" and (device or {}).get("natural_scroll", True):
+            out["LDS_NATURAL_SCROLL"] = "1"
     if webgl_caps:
         out.update(caps_env(env.get("webgl_caps") or {}))
     webgpu = {"webgpu", "webgpu_caps"} <= set(features) and env.get("webgpu") != "disabled"
@@ -1185,6 +1195,7 @@ def device_switches(device: dict[str, Any], have: Collection[str] = ()) -> tuple
         if "safari_push" in have:
             prefs["DeclarativeWebPush"] = device.get("declarative_push", True)
         prefs.update(
+            TabsToLinks=bool(device.get("tabs_to_links")),
             LegacyWebRTCOfferOptions=False,
             CSSTextTransformMathAuto=False,
             CoreMathML=False,

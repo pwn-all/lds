@@ -1,0 +1,113 @@
+Subject: [PATCH] LDS: Carry emulated touch geometry, movement and scroll direction
+
+--- a/Source/WebCore/page/EventHandler.h
++++ b/Source/WebCore/page/EventHandler.h
+@@ -762,6 +762,9 @@
+ #if ENABLE(TOUCH_EVENTS) && !ENABLE(IOS_TOUCH_EVENTS)
+     using TouchTargetMap = HashMap<int, RefPtr<EventTarget>>;
+     TouchTargetMap m_originatingTouchPointTargets;
++#if PLATFORM(GTK)
++    HashMap<unsigned, DoublePoint> m_touchScreenPositions;
++#endif
+     RefPtr<Document> m_originatingTouchPointDocument;
+     unsigned m_originatingTouchPointTargetKey { 0 };
+     bool m_touchPressed { false };
+--- a/Source/WebCore/page/EventHandler.cpp
++++ b/Source/WebCore/page/EventHandler.cpp
+@@ -506,6 +506,9 @@
+     clearLatchedState();
+ #if ENABLE(TOUCH_EVENTS) && !ENABLE(IOS_TOUCH_EVENTS)
+     m_originatingTouchPointTargets.clear();
++#if PLATFORM(GTK)
++    m_touchScreenPositions.clear();
++#endif
+     m_originatingTouchPointDocument = nullptr;
+     m_originatingTouchPointTargetKey = 0;
+     m_touchPressed = false;
+@@ -5531,6 +5534,24 @@
+ 
+         // Increment the platform touch id by 1 to avoid storing a key of 0 in the hashmap.
+         unsigned touchPointTargetKey = point.id() + 1;
++#if PLATFORM(WPE) || PLATFORM(GTK)
++        DoublePoint touchDelta { };
++#if PLATFORM(GTK)
++        if (ldsIOS()) {
++            if (pointState == PlatformTouchPoint::TouchPressed)
++                m_touchScreenPositions.set(touchPointTargetKey, point.screenPos());
++            else if (pointState == PlatformTouchPoint::TouchReleased || pointState == PlatformTouchPoint::TouchCancelled)
++                m_touchScreenPositions.remove(touchPointTargetKey);
++            else if (pointState == PlatformTouchPoint::TouchMoved) {
++                auto it = m_touchScreenPositions.find(touchPointTargetKey);
++                if (it != m_touchScreenPositions.end()) {
++                    auto previous = std::exchange(it->value, point.screenPos());
++                    touchDelta = DoublePoint { point.screenPos().x() - previous.x(), point.screenPos().y() - previous.y() };
++                }
++            }
++        }
++#endif
++#endif
+         RefPtr<EventTarget> touchTarget;
+         if (pointState == PlatformTouchPoint::TouchPressed) {
+             HitTestResult result;
+@@ -5607,11 +5628,9 @@
+             }
+         }
+ 
+-        // FIXME: Pass the touch delta for pointermove events by remembering the position per pointerID similar to
+-        // Apple's m_touchLastGlobalPositionAndDeltaMap
+         Ref page = *document->page();
+         page->pointerCaptureController().dispatchEventForTouchAtIndex(
+-            *pointerTarget, event, index, !index, *document->windowProxy(), { 0, 0 });
++            *pointerTarget, event, index, !index, *document->windowProxy(), touchDelta);
+ 
+         // https://w3c.github.io/pointerevents/#suppressing-a-compatibility-mouse-event
+         // If pointerdown was canceled via preventDefault(), suppress compatibility mouse events
+--- a/Source/WebKit/Shared/WebPlatformTouchPoint.cpp
++++ b/Source/WebKit/Shared/WebPlatformTouchPoint.cpp
+@@ -25,6 +25,10 @@
+  */
+ 
+ #include "config.h"
++#include <WebCore/LDSSafari.h>
++#if PLATFORM(GTK)
++#include <glib.h>
++#endif
+ #include "WebTouchEvent.h"
+ 
+ #if ENABLE(TOUCH_EVENTS) && !PLATFORM(IOS_FAMILY)
+@@ -40,6 +44,16 @@
+     , m_rotationAngle(0.0)
+     , m_force(0.0)
+ {
++#if PLATFORM(GTK)
++    if (WebCore::ldsIOS()) {
++        // The emulated GTK touch sequence carries no contact geometry.
++        auto* radius = getenv("LDS_TOUCH_RADIUS");
++        auto* force = getenv("LDS_TOUCH_FORCE");
++        double r = radius ? g_ascii_strtod(radius, nullptr) : 12;
++        m_radius = WebCore::DoubleSize { r, r };
++        m_force = force ? g_ascii_strtod(force, nullptr) : 0.45f;
++    }
++#endif
+ }
+ 
+ WebPlatformTouchPoint::WebPlatformTouchPoint(unsigned id, State state, const WebCore::DoublePoint& screenPosition, const WebCore::DoublePoint& position, const WebCore::DoubleSize& radius, float rotationAngle, float force)
+--- a/Source/WebKit/Shared/WebWheelEvent.cpp
++++ b/Source/WebKit/Shared/WebWheelEvent.cpp
+@@ -24,6 +24,7 @@
+  */
+ 
+ #include "config.h"
++#include <WebCore/LDSSafari.h>
+ #include "WebWheelEvent.h"
+ #include <wtf/text/TextStream.h>
+ 
+@@ -73,6 +74,8 @@
+     , m_granularity(granularity)
+     , m_phase(phase)
+     , m_momentumPhase(momentumPhase)
++    // Smooth deltas from the view already describe the desired scroll direction.
++    , m_directionInvertedFromDevice(hasPreciseScrollingDeltas && ldsSafariPlatform() == LDSSafariPlatform::Mac && getenv("LDS_NATURAL_SCROLL"))
+     , m_hasPreciseScrollingDeltas(hasPreciseScrollingDeltas)
+ {
+     ASSERT(isWheelEventType(type()));

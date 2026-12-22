@@ -1,9 +1,14 @@
 """Safari platform defaults in WebKitGTK."""
 
+import asyncio
+import json
+
 import pytest
 
 from lds.devicelab import engines
+from lds.runtime import webkit
 from tests.integration import test_webkit_safari_apis
+from tests.integration.test_webkit_live import IPHONE_ENV, read
 from tests.integration.test_webkit_safari_apis import needs, needs_webkit, page
 from tests.unit.test_devicelab_engines import docs_of, iphone_doc, safari_doc, with_values
 
@@ -95,3 +100,67 @@ def test_profile_focus_color(url):
     return JSON.stringify(getComputedStyle(document.body).outlineColor);
     """
     assert page(url, script, device=device) == "rgb(17, 34, 51)"
+
+
+@pytest.mark.parametrize("platform", ["mac", "iphone", "ipad"])
+def test_access_key_capture_volume_and_remote_prompt(url, platform):
+    script = """
+    const i = document.createElement("input"), a = new Audio();
+    i.accessKey = "x"; a.volume = 0.25;
+    const capture = "capture" in i;
+    if (capture) i.capture = "environment";
+    const v = document.body.appendChild(document.createElement("video"));
+    await new Promise(done => setTimeout(done, 0));
+    const prompt = await v.remote.prompt().catch(e => e.name);
+    return JSON.stringify([i.accessKeyLabel, capture, i.getAttribute("capture"), a.volume, prompt]);
+    """
+    mobile = platform != "mac"
+    assert page(url, script, device=identity(platform)) == [
+        "⌃⌥x", mobile, "environment" if mobile else None, 1 if platform == "iphone" else 0.25,
+        "InvalidAccessError" if mobile else "NotSupportedError",
+    ]
+
+
+def test_compass_and_canvas_limits(url):
+    script = """
+    const e = document.createEvent("DeviceOrientationEvent");
+    e.initDeviceOrientationEvent("x",false,false,1,2,3,"42",7);
+    const c = document.createElement("canvas"); c.width = 8193; c.height = 8192;
+    const x = c.getContext("2d", {willReadFrequently:true});
+    x.fillRect(0,0,1,1);
+    let pixel;
+    try { pixel = x.getImageData(0,0,1,1).data[3]; } catch (error) { pixel = error.name; }
+    return JSON.stringify([e.webkitCompassHeading,e.webkitCompassAccuracy,pixel]);
+    """
+    heading, accuracy, pixel = page(url, script, device=identity("iphone"))
+    assert [heading, accuracy] == [42, 7]
+    assert pixel in (0, "InvalidStateError")
+
+
+def test_offer_ignores_legacy_dictionary_members(url):
+    script = """
+    const p = new RTCPeerConnection(), hits = [];
+    await p.createOffer({get offerToReceiveAudio(){hits.push("audio");return false},
+        get offerToReceiveVideo(){hits.push("video");return false}}).catch(()=>{});
+    p.close(); return JSON.stringify(hits);
+    """
+    result = webkit.run({}, url, action="call_async", device=identity("mac"), script=script,
+                        build_features=("webrtc",), webrtc_relay=1)
+    assert json.loads(result["result"]) == []
+
+
+async def test_finger_geometry_and_displacement(url):
+    device = identity("iphone")
+    env = dict(IPHONE_ENV, touch_input={"radius": 9, "force": 0.5})
+    live = await webkit.Live.start(env, url, device=device, pointer="coarse", hover=False)
+    try:
+        await read(live, """document.body.style.cssText="touch-action:none;height:100vh";
+            window.moves=[]; onpointerdown=e=>window.contact=[e.width,e.height,e.pressure];
+            onpointermove=e=>moves.push([e.movementX,e.movementY]); 1""")
+        for event, x in [("touchStart", 60), ("touchMove", 80), ("touchMove", 100), ("touchEnd", 100)]:
+            await live.send({"type": "touch", "event": event, "x": x, "y": 100, "id": 1})
+            await asyncio.sleep(0.15)
+        assert await read(live, "JSON.stringify(contact)") == [18, 18, 0.5]
+        assert [20, 0] in await read(live, "JSON.stringify(moves)")
+    finally:
+        await live.close()

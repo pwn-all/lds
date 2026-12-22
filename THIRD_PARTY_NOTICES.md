@@ -121,7 +121,10 @@ Installed or supplied separately, under their own licenses:
   (LibreOffice's dictionaries, converted to UTF-8; each language has its own terms, named in its package's
   `copyright` file: LGPL, GPL, MPL or LPPL) and the Finnish patterns of tex-hyphen
   (<https://github.com/hyphenation/tex-hyphen>, `hyph-fi`, free to distribute with its notice). Chromium's
-  `hyphen-data` has the files of its own `third_party/hyphenation-patterns` with their `LICENSE`.
+  `hyphen-data` has the files of its own `third_party/hyphenation-patterns` with their `LICENSE`, in `mac/` Debian's
+  `hyphen-{ca,cs,es,hr,pl,sk}` and the Finnish patterns, in `android/` AOSP's Polish patterns (MIT, `hyph-pl.lic.txt`),
+  each as its source and as the `.hyb` file AOSP's `mk_hyb_file.py` (Apache-2.0) makes of it. Both directories carry the
+  packages' `copyright` files and the licence texts they name.
 - Libraries of the host that WebKitGTK loads at run time, where they are installed, for the image formats of Apple's devices:
   libheif with its libde265 plugin (LGPL-3.0-or-later) and libtiff (libtiff license).
 - Fonts (the font library holds files the user uploads), GeoIP databases (`.mmdb`), tracker block lists, Android SDK

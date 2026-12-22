@@ -604,6 +604,12 @@ mkdir -p "$ROOT/share/gst-plugin-rtp" && cp "$RSRTP/src/LICENSE-MPL-2.0" "$ROOT/
 for l in "${RUNTIME_LIBS[@]}"; do cp -a "$RT_LIB/$l.so".[0-9]* "$ROOT/lib/"; done
 mkdir -p "$ROOT/share/hyphen"
 cp -a "$HYPHEN"/utf8/hyph_*.dic "$ROOT/share/hyphen/"
+# their terms: LibreOffice's dictionaries share one copyright file; the licence texts it names are Debian's copies
+for l in en-us pl ru; do install -m 644 "$HYPHEN/root/usr/share/doc/hyphen-$l/copyright" "$ROOT/share/hyphen/COPYRIGHT.$l"; done
+install -m 644 "$HYPHEN/root/usr/share/doc/hyphen-de/copyright" "$ROOT/share/hyphen/COPYRIGHT.libreoffice-dictionaries"
+printf 'hyph_fi_FI.dic: hyphenation patterns for Finnish, version 2.2, from tex-hyphen (%s).\n%s\n%s\n' "$HYPHEN_FI_COMMIT" \
+  'Copyright (C) 1986, 1988, 1989 Kauko Saarinen' 'Patterns may be freely distributed' > "$ROOT/share/hyphen/COPYRIGHT.fi"
+install -m 644 /usr/share/common-licenses/{GPL-2,GPL-3,LGPL-2.1,LGPL-3,MPL-1.1,MPL-2.0} "$ROOT/share/hyphen/"
 mkdir -p "$ROOT/lib/lds-math"  # next to libjavascriptcoregtk, where patch 0028 looks (JSC_ldsMathLibrary)
 cp "$CORE_MATH/libcr.so" "$CORE_MATH/libapple.so" "$ROOT/lib/lds-math/"
 cp "$CORE_MATH/src/LICENSE" "$ROOT/lib/lds-math/LICENSE.core-math"

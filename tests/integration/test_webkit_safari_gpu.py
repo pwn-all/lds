@@ -106,3 +106,61 @@ def test_gpu_limits(url, modern):  # noqa: F811
         device=device,
     )
     assert json.loads(result["result"]) == [[1042, modern]] * 2
+
+GL = """
+async function run() {
+    const gl = new OffscreenCanvas(4,4).getContext('webgl2');
+    const pv = gl.getExtension('WEBGL_compressed_texture_pvrtc');
+    const alias = gl.getExtension('WEBKIT_WEBGL_compressed_texture_pvrtc');
+    const clip = gl.getExtension('WEBGL_clip_cull_distance');
+    const ext = gl.getExtension('WEBGL_provoking_vertex');
+    const program = gl.createProgram();
+    for (const [type,code] of [[gl.VERTEX_SHADER,`flat out int id;
+        void main() { id=gl_VertexID;
+            gl_Position=vec4(id==1?3.0:-1.0,id==2?3.0:-1.0,0,1); }`],
+        [gl.FRAGMENT_SHADER,`precision highp float; flat in int id; uniform sampler2D t; out vec4 color;
+        void main(){color=vec4(texture(t,vec2(0.5)).r,float(id)*0.5,0.0,1.0);}`]]) {
+        const s = gl.createShader(type);
+        gl.shaderSource(s,'#version 300 es\\n'+code);
+        gl.compileShader(s);
+        gl.attachShader(program,s);
+    }
+    gl.linkProgram(program);
+    gl.useProgram(program);
+    gl.bindTexture(gl.TEXTURE_2D,gl.createTexture());
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);
+    const pixels = [];
+    for (let format=0x8c00;format<=0x8c03;format++) {
+        const data = new Uint32Array(8);
+        for (let i=1;i<8;i+=2) data[i]=0x83F0FC00;
+        gl.compressedTexImage2D(gl.TEXTURE_2D,0,format,format&1 ? 16 : 8,8,0,new Uint8Array(data.buffer));
+        for (const mode of [ext.FIRST_VERTEX_CONVENTION_WEBGL,ext.LAST_VERTEX_CONVENTION_WEBGL]) {
+            ext.provokingVertexWEBGL(mode);
+            gl.drawArrays(gl.TRIANGLES,0,3);
+            const pixel = new Uint8Array(4);
+            gl.readPixels(1,1,1,1,gl.RGBA,gl.UNSIGNED_BYTE,pixel);
+            pixels.push(pixel[0]>240, pixel[1]>240);
+        }
+    }
+    return [pv===alias,[...gl.getParameter(gl.COMPRESSED_TEXTURE_FORMATS)].filter(x=>x>=0x8c00&&x<=0x8c03),
+        gl.getParameter(gl.MAX_ELEMENT_INDEX),gl.getParameter(gl.UNIFORM_BUFFER_OFFSET_ALIGNMENT),
+        gl.getParameter(gl.ALIASED_POINT_SIZE_RANGE)[1], gl.getParameter(gl.MAX_TEXTURE_LOD_BIAS),
+        gl.getParameter(clip.MAX_CULL_DISTANCES_WEBGL), gl.getParameter(clip.MAX_COMBINED_CLIP_AND_CULL_DISTANCES_WEBGL),
+        pixels,gl.getError()];
+}
+"""
+
+
+def test_webgl_formats_and_flat_interpolation(url):  # noqa: F811
+    needs("safari_gpu", "0190")
+    out = webkit.run(
+        {},
+        url,
+        action="call_async",
+        script=GL + BOTH,
+        webgl={"workers": True},
+        device={"safari272": "ios"},
+        timeout_ms=60000,
+    )
+    expected = [True, list(range(0x8C00, 0x8C04)), 4294967294, 16, 511, 15, 0, 0, [True, False, True, True] * 4, 0]
+    assert json.loads(out["result"]) == [expected, expected]

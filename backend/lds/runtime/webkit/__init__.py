@@ -802,6 +802,9 @@ def engine_env(
         if "safari_gpu" in features and device and device.get("safari272") in ("mac", "ios"):
             out["LDS_SAFARI_GPU"] = device["safari272"]
             out["LDS_SWIFTSHADER_UBO"] = str(device.get("gpu_uniform_alignment", 16))
+            for key in ("point_size", "lod_bias"):
+                if value := device.get(f"gpu_{key}"):
+                    out[f"LDS_SAFARI_{key.upper()}"] = str(value)
             if device.get("wgsl_subgroups", bool(device.get("safari27"))):
                 out["LDS_SAFARI_WGSL_SUBGROUPS"] = "1"
             if webgpu:

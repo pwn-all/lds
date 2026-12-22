@@ -1,0 +1,60 @@
+Subject: [PATCH] LDS: safari rasterization
+
+--- a/src/Vulkan/VkConfig.hpp
++++ b/src/Vulkan/VkConfig.hpp
+@@ -95,7 +95,7 @@ constexpr float MAX_SAMPLER_LOD_BIAS = 15.0;
+ // is clamped to +-126 (a Mali GPU's MAX_TEXTURE_LOD_BIAS) and points are drawn up to 1024 pixels across (Direct3D
+ // 11's and a phone GPU's): both are only clamps, which the float LOD and the clipped point quad hold; stock 15, 1023.
+ constexpr float LDS_SAMPLER_LOD_BIAS = 126.0;
+-inline float SamplerLodBias() { return LdsLimits() ? LDS_SAMPLER_LOD_BIAS : MAX_SAMPLER_LOD_BIAS; }
++float SamplerLodBias();
+ 
+ static_assert(MAX_IMAGE_LEVELS_1D <= sw::MIPMAP_LEVELS);
+ static_assert(MAX_IMAGE_LEVELS_2D <= sw::MIPMAP_LEVELS);
+@@ -128,7 +128,7 @@ constexpr size_t MAX_INLINE_UNIFORM_BLOCK_SIZE = 256;
+ 
+ constexpr float MAX_POINT_SIZE = 1023.0;
+ constexpr float LDS_POINT_SIZE = 1024.0;  // patch 0023 (swiftshader_point_lod), as SamplerLodBias()
+-inline float PointSize() { return LdsLimits() ? LDS_POINT_SIZE : MAX_POINT_SIZE; }
++float PointSize();
+ 
+ constexpr int MAX_SAMPLER_ALLOCATION_COUNT = 4000;
+ 
+--- a/src/Vulkan/VkPhysicalDevice.cpp
++++ b/src/Vulkan/VkPhysicalDevice.cpp
+@@ -800,6 +800,35 @@ bool LdsSafariGPU()
+ 	return on;
+ }
+ 
++static float SafariLimit(const char *name, long fallback, long maximum)
++{
++	const char *text = std::getenv(name);
++	if(text)
++	{
++		char *end = nullptr;
++		long value = std::strtol(text, &end, 10);
++		if(!*end && value > 0 && value <= maximum)
++		{
++			return static_cast<float>(value);
++		}
++	}
++	return static_cast<float>(fallback);
++}
++
++float PointSize()
++{
++	static const float value = LdsSafariGPU() ? SafariLimit("LDS_SAFARI_POINT_SIZE", 511, 1024)
++	                                         : LdsLimits() ? LDS_POINT_SIZE : MAX_POINT_SIZE;
++	return value;
++}
++
++float SamplerLodBias()
++{
++	static const float value = LdsSafariGPU() ? SafariLimit("LDS_SAFARI_LOD_BIAS", 15, 126)
++	                                         : LdsLimits() ? LDS_SAMPLER_LOD_BIAS : MAX_SAMPLER_LOD_BIAS;
++	return value;
++}
++
+ bool LdsExt()
+ {
+ 	static const bool on = [] {

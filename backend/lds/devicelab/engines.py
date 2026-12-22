@@ -1844,6 +1844,21 @@ def webkit_device(docs: dict[str, DeviceSnapshotDoc], env: dict[str, Any] | None
             extra = gpu_doc.value("gpu", "extra_parameters")
             if isinstance(extra, dict) and extra.get("UNIFORM_BUFFER_OFFSET_ALIGNMENT") in (16, 32, 64, 128, 256):
                 out["gpu_uniform_alignment"] = int(extra["UNIFORM_BUFFER_OFFSET_ALIGNMENT"])
+            params = gpu_doc.value("gpu", "webgl.extension_parameters")
+            if isinstance(params, dict):
+                points = params.get(
+                    "webgl2.core.ALIASED_POINT_SIZE_RANGE", params.get("webgl.core.ALIASED_POINT_SIZE_RANGE")
+                )
+                bias = params.get("webgl2.core.MAX_TEXTURE_LOD_BIAS")
+                if (
+                    isinstance(points, list)
+                    and len(points) == 2
+                    and isinstance(points[1], int)
+                    and 1 <= points[1] <= 1024
+                ):
+                    out["gpu_point_size"] = points[1]
+                if isinstance(bias, int) and 2 <= bias <= 126:
+                    out["gpu_lod_bias"] = bias
             wgsl = gpu_doc.value("gpu", "webgpu.wgsl_features")
             if isinstance(wgsl, list):
                 out["wgsl_subgroups"] = "subgroup_id" in wgsl and "subgroup_uniformity" in wgsl

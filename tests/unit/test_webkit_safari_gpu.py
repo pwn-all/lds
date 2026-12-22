@@ -14,6 +14,10 @@ def test_safari_gpu_capture_and_version():
             "platform.os_version": "27.2",
             "browser.version": "27.2",
             "gpu.extra_parameters": {"UNIFORM_BUFFER_OFFSET_ALIGNMENT": 32},
+            "gpu.webgl.extension_parameters": {
+                "webgl.core.ALIASED_POINT_SIZE_RANGE": [1, 255],
+                "webgl2.core.MAX_TEXTURE_LOD_BIAS": 12,
+            },
             "gpu.webgpu.wgsl_features": ["subgroup_id", "subgroup_uniformity"],
         },
     )
@@ -22,6 +26,8 @@ def test_safari_gpu_capture_and_version():
     args = webkit.engine_env({"webgpu_caps": caps}, device=device, features=FEATURES)
     assert args["LDS_SAFARI_GPU"] == "ios"
     assert args["LDS_SWIFTSHADER_UBO"] == "32"
+    assert args["LDS_SAFARI_POINT_SIZE"] == "255"
+    assert args["LDS_SAFARI_LOD_BIAS"] == "12"
     assert args["LDS_SAFARI_WGSL_SUBGROUPS"] == "1"
     assert args["LDS_WEBGPU_LIMITS"] == (
         "maxBindGroups=7,maxDynamicUniformBuffersPerPipelineLayout=65535,minUniformBufferOffsetAlignment=64"

@@ -202,6 +202,7 @@ DEEP: dict[str, tuple[str, ...]] = {
         "engine_surface",
         "icu",
         "ui_strings",
+        "behaviour",
         "load_timing",
         "request_headers",
         "input_events",

@@ -1137,3 +1137,122 @@ async def test_profile_host_candidates(api, container, page, platform):
             assert all(host.endswith(".local") for host in hosts)
     finally:
         await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})
+
+
+@pytest.mark.skipif("editing_shortcuts" not in MANIFEST.get("features", []), reason="needs platform editing")
+@pytest.mark.parametrize("platform", ["android", "macos", "windows"])
+async def test_platform_input_and_manifest(tmp_path, platform):
+    """Use a private headless clipboard and observe the browser's automatic manifest requests."""
+    from playwright.async_api import async_playwright
+
+    from lds.schemas.environment import BrowserEnvironmentConfig
+
+    android, mac, win = platform == "android", platform == "macos", platform == "windows"
+    hits = []
+    manifest = {
+        "name": "Example",
+        "short_name": "Example",
+        "display": "standalone",
+        "start_url": "/",
+        "icons": [
+            {"src": f"/{purpose}.png", "type": "image/png", "sizes": "512x512", "purpose": purpose}
+            for purpose in ("any", "maskable")
+        ],
+        "screenshots": [
+            {"src": f"/{size}.png", "type": "image/png", "sizes": "512x512", "form_factor": size}
+            for size in ("wide", "narrow")
+        ],
+    }
+
+    class App(_Handler):
+        def do_GET(self):
+            hits.append(self.path)
+            if self.path == "/manifest.json":
+                mime, body = "application/manifest+json", json.dumps(manifest).encode()
+            elif self.path.endswith(".png"):
+                mime, body = "image/png", image
+            else:
+                mime, body = (
+                    "text/html",
+                    b'<!doctype html><link rel="manifest" href="/manifest.json"><input value="two words">',
+                )
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    env = BrowserEnvironmentConfig.model_validate(identity(platform))
+    flags = emulation.chromium_flags(env) + emulation.platform_flags(env, MANIFEST)
+    async with async_playwright() as pw:
+        context = await pw.chromium.launch_persistent_context(
+            str(tmp_path),
+            executable_path=str(NATIVE_BUILD),
+            args=flags,
+            headless=True,
+            permissions=["clipboard-read", "clipboard-write"],
+        )
+        try:
+            tab = await context.new_page()
+            image = base64.b64decode(
+                await tab.evaluate("""() => {
+              const c=document.createElement('canvas')
+              c.width=c.height=512
+              c.getContext('2d').fillRect(0,0,512,512)
+              return c.toDataURL().split(',')[1]
+            }""")
+            )
+            with ThreadingHTTPServer(("127.0.0.1", 0), App) as server:
+                threading.Thread(target=server.serve_forever, daemon=True).start()
+                try:
+                    await tab.goto(f"http://127.0.0.1:{server.server_port}/")
+                    for _ in range(100):
+                        if ("/narrow.png" if android else "/any.png") in hits:
+                            break
+                        await asyncio.sleep(0.1)
+                    assert "/manifest.json" in hits and ("/maskable.png" if android else "/any.png") in hits, hits
+                    assert ("/narrow.png" in hits) == android and "/wide.png" not in hits, hits
+                    await tab.evaluate("""() => {
+                       window.events = []
+                       for (const name of ['mousedown','mouseup','contextmenu'])
+                         addEventListener(name,e=>{events.push(name); if(name==='contextmenu') e.preventDefault()})
+                    }""")
+                    await tab.mouse.click(300, 100, button="right")
+                    assert await tab.evaluate("events") == (
+                        ["mousedown", "mouseup", "contextmenu"] if win else ["mousedown", "contextmenu", "mouseup"]
+                    )
+                    await tab.evaluate("events.length=0")
+                    await tab.keyboard.down("Control")
+                    await tab.mouse.click(300, 100)
+                    await tab.keyboard.up("Control")
+                    assert ("contextmenu" in await tab.evaluate("events")) == mac
+                    field = tab.locator("input")
+                    await field.focus()
+                    await field.evaluate("el=>el.setSelectionRange(9,9)")
+                    await tab.keyboard.press("Meta+a" if mac else "Control+a")
+                    assert await field.evaluate("el=>[el.selectionStart,el.selectionEnd]") == [0, 9]
+                    await field.evaluate("el=>el.setSelectionRange(9,9)")
+                    await tab.keyboard.press(
+                        "Alt+ArrowLeft" if android else "Alt+Backspace" if mac else "Control+Backspace"
+                    )
+                    assert await field.evaluate("el=>el.selectionStart") == (0 if android else 4)
+                    if win:
+                        await tab.keyboard.press("Alt+Backspace")
+                        assert await field.input_value() == "two words"
+                    await tab.set_content(
+                        "<style>body{margin:0}div{font:20px monospace}</style><div contenteditable>one two three</div>"
+                    )
+                    await tab.mouse.dblclick(60, 10)
+                    assert await tab.evaluate("getSelection().toString()") == ("two " if win else "two")
+                    await tab.keyboard.press("Backspace")
+                    deleted = await tab.locator("div").text_content()
+                    assert deleted.replace("\xa0", " ") == ("one  three" if android else "one three")
+                    text = await tab.evaluate(r"""async () => {
+                      await navigator.clipboard.writeText('two\nwords')
+                      return navigator.clipboard.readText()
+                    }""")
+                    assert text == ("two\r\nwords" if win else "two\nwords")
+                finally:
+                    server.shutdown()
+        finally:
+            await context.close()

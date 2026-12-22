@@ -1,0 +1,41 @@
+LDS-Features: editing_gestures
+--- a/third_party/blink/renderer/core/frame/web_frame_widget_impl.cc
++++ b/third_party/blink/renderer/core/frame/web_frame_widget_impl.cc
+@@ -1325,17 +1325,13 @@
+ 
+   // Dispatch the contextmenu event regardless of if the click was swallowed.
+   if (!GetPage()->GetSettings().GetShowContextMenuOnMouseUp()) {
+-#if BUILDFLAG(IS_MAC)
++    const bool mac = GetPage()->GetSettings().GetEditingBehaviorType() ==
++                     mojom::blink::EditingBehavior::kEditingMacBehavior;
+     if (event.button == WebMouseEvent::Button::kRight ||
+-        (event.button == WebMouseEvent::Button::kLeft &&
++        (mac && event.button == WebMouseEvent::Button::kLeft &&
+          event.GetModifiers() & WebMouseEvent::kControlKey)) {
+       MouseContextMenu(event);
+     }
+-#else
+-    if (event.button == WebMouseEvent::Button::kRight) {
+-      MouseContextMenu(event);
+-    }
+-#endif
+   }
+ }
+ 
+--- a/third_party/blink/renderer/core/page/drag_controller.cc
++++ b/third_party/blink/renderer/core/page/drag_controller.cc
+@@ -1573,11 +1573,9 @@
+ bool DragController::IsCopyKeyDown(const DragData& drag_data) const {
+   const int modifiers = drag_data.GetModifiers();
+ 
+-#if BUILDFLAG(IS_MAC)
+-  return modifiers & WebInputEvent::kAltKey;
+-#else
+-  return modifiers & WebInputEvent::kControlKey;
+-#endif
++  const bool mac = page_->GetSettings().GetEditingBehaviorType() ==
++                   mojom::blink::EditingBehavior::kEditingMacBehavior;
++  return modifiers & (mac ? WebInputEvent::kAltKey : WebInputEvent::kControlKey);
+ }
+ 
+ DragState& DragController::GetDragState() {

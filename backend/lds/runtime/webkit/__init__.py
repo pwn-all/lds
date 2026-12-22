@@ -274,7 +274,13 @@ KEY_FEATURES = (
     ("HTMLAnchorElement", "attributionSourceId", "PrivateClickMeasurement"),
     ("HTMLAnchorElement", "attributionSourceNonce", "PrivateClickMeasurementFraudPrevention"),
     ("PointerEvent", "altitudeAngle", "AltitudeAngle"),
-    ("PointerEvent", "azimuthAngle", "AltitudeAngle"),
+    ("PointerEvent", "azimuthAngle", "AzimuthAngle"),
+    ("window", "GPUError", "NativeGPUError"),
+    ("GPUAdapterInfo", "subgroupMinSize", "NativeSubgroups"),
+    ("GPUAdapterInfo", "subgroupMaxSize", "NativeSubgroups"),
+    ("GPUTexture", "textureBindingViewDimension", "NativeGPUView"),
+    ("ServiceWorkerRegistration", "getNotifications", "NotificationEvent"),
+    ("ServiceWorkerRegistration", "showNotification", "NotificationEvent"),
     ("Element", "currentCSSZoom", "EnableElementCurrentCSSZoom"),
     ("FontFace", "ascentOverride", "CSSFontFaceMetricOverrideDescriptors"),
     ("CSSFontFaceDescriptors", "ascentOverride", "CSSFontFaceMetricOverrideDescriptors"),
@@ -1126,13 +1132,14 @@ SAFARI273_KEYS = (
 )  # fmt: skip
 # Safari 27.2 (an iPhone) had these and none of the next; Safari 27.3 (a Mac) has both.
 SAFARI272_MEMBERS = (
-    "AltitudeAngle", "CanvasColorSpace", "CaptionDisplaySettings", "EnableElementCurrentCSSZoom",
+    "AltitudeAngle", "AzimuthAngle", "CanvasColorSpace", "CaptionDisplaySettings", "EnableElementCurrentCSSZoom",
     "InputTypeColorEnhancements", "LdsPayStyle", "MediaSessionCaptureToggleAPI",
     "PrivateClickMeasurementFraudPrevention", "SupportHDRDisplay", "SwitchControl",
 )  # fmt: skip
 SAFARI273_MEMBERS = (
     "IteratorChunking", "IteratorIncludes", "IteratorJoin", "IntlEraMonthcode", "WasmMemory64",
-    "CSSFontFaceMetricOverrideDescriptors", "TrackConfiguration", "LdsDuplex", "LdsRemoveTrack", "NativeZip",
+    "CSSFontFaceMetricOverrideDescriptors", "TrackConfiguration", "NativeGPUError", "NativeGPUView", "NativeSubgroups",
+    "LdsDuplex", "LdsRemoveTrack", "NativeZip",
 )  # fmt: skip
 
 
@@ -1149,6 +1156,8 @@ def _safari_features(device: dict[str, Any]) -> dict[str, bool]:
             RemotePlayback=True,
             MediaSessionCoordinator=platform == "mac",
             MediaSessionPlaylist=modern and platform == "mac",
+            NativeBrowserReadonly=not modern,
+            NotificationEvent=platform == "mac",
             NativePayError=True,
             NativeAuth=True,
             NativeAssertion=True,

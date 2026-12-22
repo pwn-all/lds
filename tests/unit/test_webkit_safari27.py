@@ -243,3 +243,30 @@ def test_webauthn_extensions_are_a_separate_observation_including_an_explicit_em
         assert answers["capabilities"] == {"hybridTransport": False, **{f"extension:{key}": True for key in expected}}
         assert answers["hybrid"] is answers["conditional"] is False
     assert device(doc, **{"browser.version": "26.0"})["webauthn"]["capabilities"] == {"hybridTransport": False}
+
+
+@pytest.mark.parametrize("platform,modern", [("mac", True), ("ios", False)])
+def test_safari_interfaces_follow_release_until_measured(platform, modern):
+    d = {"safari27" if modern else "safari272": platform}
+    selected = webkit._safari_features(d)
+    assert selected["AzimuthAngle"] and selected["CanvasColorSpace"]
+    assert selected["NotificationEvent"] is (platform == "mac")
+    assert selected["NativeBrowserReadonly"] is (not modern)
+    for key in ("NativeGPUError", "NativeGPUView", "NativeSubgroups"):
+        assert selected[key] is modern
+
+    d = device(
+        safari_doc(),
+        **{
+            "browser.version": "27.3",
+            "browser.interfaces": {
+                "GPUTexture": ["", "", "format:"],
+                "GPUAdapterInfo": ["", "", "vendor:"],
+                "PointerEvent": ["", "", "altitudeAngle:"],
+                "ServiceWorkerRegistration": ["", "", "scope:"],
+            },
+        },
+    )
+    selected = webkit._safari_features(d)
+    assert not selected["NativeGPUView"] and not selected["NativeSubgroups"]
+    assert selected["AltitudeAngle"] and not selected["AzimuthAngle"] and not selected["NotificationEvent"]

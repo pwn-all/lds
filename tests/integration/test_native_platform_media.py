@@ -779,3 +779,25 @@ async def test_rtc_profiles_offer_and_first_available_encoder(api, container, pa
         assert seen["h264"] == [["H265", "H264"], "video/H264"]
     finally:
         await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})
+
+
+@pytest.mark.skipif("profile_hyphenation" not in MANIFEST.get("features", []), reason="needs profile dictionaries")
+@pytest.mark.parametrize("platform", ["macos", "android"])
+async def test_profile_dictionary_breaks(api, container, page, platform):
+    source = (Path(__file__).resolve().parents[2] / "capture/src/core/collect/deep/text.js").read_text()
+    probe = source[source.index("const HYPH ="):].replace("export function hyphenation", "function hyphenation")
+    env = identity(platform)
+    if platform == "android":
+        env.update(PHONE)
+    p, sock = await start(api, container, env)
+    try:
+        assert (await control.call(sock, "navigate", {"url": page}))["ok"]
+        result = await run(sock, "(() => {const guard=f=>f();\n" + probe + "\nreturn hyphenation().breaks})()")
+        expected = {
+            "es": [5, 10, 16, 22], "cs": [6, 11, 17, 21, 27], "hr": [7, 13, 18, 24, 30],
+            "fi": [7, 13, 19, 24, 29, 35], "pl": [4, 10, 16, 22, 27],
+            "sk": [6, 11, 17, 22, 28], "ca": [5, 11, 16], "bg": [],
+        } if platform == "macos" else {"pl": [4, 8, 12, 16, 19, 24, 27], "fi": [], "sk": []}
+        assert {k: result[k] for k in expected} == expected
+    finally:
+        await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})

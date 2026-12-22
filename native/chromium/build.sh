@@ -160,6 +160,11 @@ if [ -f lds/icu_desktop.py ]; then
   python3 lds/icu_desktop.py third_party/icu "$DL/icudtl-edge.dat" "$JOBS"
 fi
 
+# Patch 0151. Build and verify the offline profile dictionaries before replacing any installed files.
+if [ -f "$HERE/patches/0151-lds-profile-hyphenation.patch" ]; then
+  python3 "$HERE/tools/hyphenation.py" "$WORK/hyphenation" "$DL/hyphen-data"
+fi
+
 # Install: the binary, its resources and the metadata LDS checks before using native parameters.
 install -d "$DEST/locales"
 for f in chrome chrome_crashpad_handler chrome_sandbox icudtl.dat v8_context_snapshot.bin snapshot_blob.bin \
@@ -171,6 +176,14 @@ install -m 644 "$OUT"/locales/*.pak "$DEST/locales/"
 # Patch 0144. Chromium’s Minikin dictionaries for offline Mac profiles.
 install -d "$DEST/hyphen-data"
 install -m 644 third_party/hyphenation-patterns/{hyb/*.hyb,LICENSE} "$DEST/hyphen-data/"
+if [ -d "$DL/hyphen-data" ]; then
+  for platform in mac android; do
+    install -d "$DEST/hyphen-data/$platform"
+    # Include source patterns and their notices alongside the compiled dictionaries.
+    install -m 644 "$DL/hyphen-data/$platform/"* "$DEST/hyphen-data/$platform/"
+  done
+  install -m 644 /usr/share/common-licenses/{GPL-2,GPL-3,LGPL-2.1} "$DEST/hyphen-data/mac/"
+fi
 [ -d "$OUT/MEIPreload" ] && cp -r "$OUT/MEIPreload" "$DEST/"
 # Chrome on Android's ICU data (its locales, collation and break dictionaries) for --lds-icu-data=android (patch 0049)
 [ -e third_party/icu/android/icudtl.dat ] && install -m 644 third_party/icu/android/icudtl.dat "$DEST/icudtl-android.dat"

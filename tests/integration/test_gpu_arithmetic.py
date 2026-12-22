@@ -12,12 +12,47 @@ from tests.integration.test_webkit_safari_apis import needs, page, url  # noqa: 
 SOURCE = (Path(__file__).parents[2] / "capture/src/core/collect/deep/gpu.js").read_text()
 FLOAT = SOURCE[SOURCE.index("async function floatBits()") : SOURCE.index("/** WebGPU:")]
 COMPUTE = SOURCE[SOURCE.index("async function computeBits()") :]
+EXTRA = r"""
+function unequal(gl) {
+    const p = gl.createProgram();
+    for (const [type, text] of [
+        [gl.VERTEX_SHADER, 'void main(){ gl_Position=vec4(gl_VertexID==1?3.:-1.,gl_VertexID==2?3.:-1.,0.,1.); }'],
+        [gl.FRAGMENT_SHADER, 'precision highp float; uniform float a,b; out vec4 c;' +
+        'void main(){float x=gl_FragCoord.x*exp2(-24.); c=vec4(( ((a+x)-b)*16777216.+2.)/4.,0.,0.,1.);}']]) {
+        const s = gl.createShader(type);
+        gl.shaderSource(s, '#version 300 es\n'+text);
+        gl.compileShader(s);
+        gl.attachShader(p,s);
+    }
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw Error(gl.getProgramInfoLog(p));
+    gl.useProgram(p);
+    gl.uniform1f(gl.getUniformLocation(p,'a'), 1);
+    gl.uniform1f(gl.getUniformLocation(p,'b'), 1+2**-23);
+    gl.disable(gl.DITHER);
+    gl.drawArrays(gl.TRIANGLES,0,3);
+    const rgba = new Uint8Array(16);
+    gl.readPixels(0,0,4,1,gl.RGBA,gl.UNSIGNED_BYTE,rgba);
+    return Array.from(rgba.filter((_,i) => i%4 === 0));
+}
+function fusedMod(f) {
+    const start = 64*f.functions.indexOf('mod(x, 0.7)');
+    const values = new Float32Array(Uint8Array.from(atob(f.highp), c=>c.charCodeAt(0)).buffer);
+    const divisor = Math.fround(.7);
+    return start >= 0 && values.slice(start,start+64).every((v,i) => {
+        const x = Math.fround((i-31.5)*Math.fround(.6100001));
+        return v === Math.fround(x-Math.floor(Math.fround(x/divisor))*divisor);
+    });
+}
+"""
 SCRIPT = f"""
 const b64 = data => btoa(String.fromCharCode(...data)), limit = p => p;
 {FLOAT}
 {COMPUTE}
+{EXTRA}
 const f = await floatBits(), gl = document.createElement('canvas').getContext('webgl2');
 return JSON.stringify({{special:f.special, same:f.mediump === f.highp,
+    unequal:unequal(gl), mod:fusedMod(f),
     bits:({PRECISION})().computed, compute:await computeBits(),
     lines:Array.from(gl.getParameter(gl.ALIASED_LINE_WIDTH_RANGE)), grid:gl.getParameter(gl.SUBPIXEL_BITS)}});
 """
@@ -33,6 +68,7 @@ def check_apple(out, safari):
     assert special["intBitsToFloat(7 / int(z))"] == "00000007"
     assert special["dFdy(gl_FragCoord.x * gl_FragCoord.y)"] == "42160000"
     assert out["same"] and list(out["bits"].values()) == [32] * 6
+    assert out["unequal"] == [32, 96, 159, 223] and out["mod"]
     assert out["lines"] == [1, 1] and out["grid"] == 4
     compute = out["compute"]
     assert compute["u.w / u.w"] == "7fc00000"

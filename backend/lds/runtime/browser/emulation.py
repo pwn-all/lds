@@ -1223,6 +1223,7 @@ BUILD_ONLY_FEATURES = frozenset(
         "mali_shader_arithmetic",  # patch 0186, the Mali mode of shader_arithmetic
         "mali_vulkan_shaders",  # patch 0187, Vulkan shader options for the Mali class
         "mali_rasterization",  # patch 0188, wide lines and subpixel grid
+        "metal_remainder",  # patch 0189, fused floating-point remainder on Metal
         "apple_shader_round",  # patch 0145, Metal rounding of exact halves with math_precise
         "native_endings",  # patch 0156, native Blob and File text
         "platform_modifiers",  # patch 0157, keyboard, selection and navigation

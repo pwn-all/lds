@@ -194,6 +194,12 @@ export function engineSurface() {
       const p = document.featurePolicy || document.permissionsPolicy
       return p ? p.allowedFeatures().length : null
     })
+    // which ones this page may not use: its header's, and what the system's browser refuses
+    out.policy_denied = tryv(() => {
+      const p = document.featurePolicy || document.permissionsPolicy
+      const allowed = new Set(p?.allowedFeatures())
+      return p ? [...p.features()].filter((f) => !allowed.has(f)).sort() : null
+    })
     out.media_constraints = tryv(() =>
       navigator.mediaDevices && navigator.mediaDevices.getSupportedConstraints
         ? Object.keys(navigator.mediaDevices.getSupportedConstraints()).sort()

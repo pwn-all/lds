@@ -98,7 +98,7 @@ SAFARI_BEACON_PRIORITY = "u=7, i"  # a POST with Sec-Fetch-Dest empty and Sec-Fe
 # Safari's order of the other names: CFNetwork keeps a request's headers in a CFDictionary, so the order on the wire is
 # that of its buckets (_cf_order), whatever the request. Where two names want one bucket the one put in first has it:
 # these are the orders of putting them in that give every request of the captures (Safari 27.3 on a Mac, 27.2 and
-# Chrome 159 on an iPhone). A name not listed is the page's own and goes in before them. No capture: a Mac's Referer.
+# Chrome 159 on an iPhone). A name not listed is the page's own and goes in before them.
 SAFARI_INSERTED = {
     "macos": ["accept", "content-type", "origin", "referer", "sec-fetch-mode", "cache-control", "sec-fetch-dest",
               "user-agent", "sec-fetch-site", "pragma"],
@@ -107,21 +107,20 @@ SAFARI_INSERTED = {
     "ios_chrome": ["sec-fetch-site", "origin", "cache-control", "content-type", "referer", "accept", "sec-fetch-mode",
                    "sec-fetch-dest", "user-agent", "pragma"],
 }  # fmt: skip
-# Captured orders that these do not give: the media stack's own requests, and
+# Captured orders that these do not give: the media stack's own requests, a module script or a font with a Referer, and
 SAFARI_MEDIA = ["accept", "accept-encoding", "x-playback-session-id", "sec-fetch-site", "range", "sec-fetch-mode",
                  "user-agent", "sec-fetch-dest"]  # fmt: skip
+SAFARI_REFERER_ORIGIN = ["sec-fetch-site", "accept", "origin", "sec-fetch-mode", "user-agent", "referer",
+                         "sec-fetch-dest"]  # fmt: skip
 SAFARI_ORDERS = {
     "macos": [
         SAFARI_MEDIA,
+        SAFARI_REFERER_ORIGIN,
         ["accept", "sec-fetch-site", "origin", "pragma", "sec-fetch-mode", "user-agent", "sec-fetch-dest",
          "cache-control"],  # fetch() with cache: no-store in Safari 27.2
     ],
     "ios": [SAFARI_MEDIA],
-    "ios_chrome": [
-        SAFARI_MEDIA,
-        ["sec-fetch-site", "accept", "origin", "sec-fetch-mode", "user-agent", "referer",
-         "sec-fetch-dest"],  # a module script or a font with a Referer
-    ],
+    "ios_chrome": [SAFARI_MEDIA, SAFARI_REFERER_ORIGIN],
 }  # fmt: skip
 _CF_SIZES = ((3, 3), (6, 7), (11, 13), (19, 23), (32, 41), (52, 71), (85, 127))  # names it holds, buckets
 
@@ -161,7 +160,7 @@ def header_order_for(os_family: str | None, browser: str | None) -> str | None:
 
 
 def request_headers(
-    target: str | None, headers: list[tuple[str, str]], orders: str | None = None
+    target: str | None, headers: list[tuple[str, str]], orders: str | None = None, method: str = "GET"
 ) -> list[tuple[str, str | None]]:
     """The headers the proxy sends for one browser request, in the order curl must keep (curl-impersonate otherwise
     moves them into its model's navigation order): the browser's own, shaped as the claimed browser's network layer
@@ -174,7 +173,8 @@ def request_headers(
         return out
     dest = next((v for k, v in out if k.lower() == "sec-fetch-dest"), None)
     mode = next((v for k, v in out if k.lower() == "sec-fetch-mode"), None)
-    priority = SAFARI_BEACON_PRIORITY if (dest, mode) == ("empty", "no-cors") else SAFARI_PRIORITY.get(dest or "")
+    beacon = (method, dest, mode) == ("POST", "empty", "no-cors")
+    priority = SAFARI_BEACON_PRIORITY if beacon else SAFARI_PRIORITY.get(dest or "")
     if "priority" not in names and priority:
         out.append(("priority", priority))  # curl leaves it out of HTTP/1.1 itself, as Safari does
     out = [(k, SAFARI_ACCEPT_ENCODING if k.lower() == "accept-encoding" and v and "gzip" in v else v) for k, v in out]

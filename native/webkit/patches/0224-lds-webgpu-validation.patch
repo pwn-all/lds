@@ -12,7 +12,7 @@ Subject: [PATCH] LDS: validate Safari texture dimensions, layout limits and map 
  #if !USE(DAWN)
  #include <WebGPU/WebGPUExt.h>
  #include <wtf/BlockPtr.h>
-@@ -113,8 +116,10 @@ void BufferImpl::destroy()
+@@ -113,8 +116,10 @@
  
  void BufferImpl::generateAValidationError()
  {
@@ -27,7 +27,7 @@ Subject: [PATCH] LDS: validate Safari texture dimensions, layout limits and map 
  void BufferImpl::setLabelInternal(const String& label)
 --- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUBufferImpl.h
 +++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUBufferImpl.h
-@@ -48,6 +48,9 @@ public:
+@@ -48,6 +48,9 @@
      }
  
      virtual ~BufferImpl();
@@ -37,7 +37,7 @@ Subject: [PATCH] LDS: validate Safari texture dimensions, layout limits and map 
  
  private:
      friend class DowncastConvertToBackingContext;
-@@ -73,6 +76,9 @@ private:
+@@ -73,6 +76,9 @@
  
      void setLabelInternal(const String&) final;
  
@@ -49,7 +49,7 @@ Subject: [PATCH] LDS: validate Safari texture dimensions, layout limits and map 
  };
 --- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUDeviceImpl.cpp
 +++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUDeviceImpl.cpp
-@@ -109,6 +109,156 @@ static WGPUStringView dawnStringView(const std::optional<CString>& string)
+@@ -109,6 +109,156 @@
      return string ? dawnStringView(*string) : WGPUStringView { nullptr, WGPU_STRLEN };
  }
  
@@ -125,7 +125,7 @@ Subject: [PATCH] LDS: validate Safari texture dimensions, layout limits and map 
 +        if (descriptor.usage & WGPUTextureUsage_StorageBinding || !(descriptor.usage & WGPUTextureUsage_RenderAttachment))
 +            return "createTexture: descriptor.sampleCount > 1 and (descriptor.usage & WGPUTextureUsage_StorageBinding) || !(descriptor.usage & WGPUTextureUsage_RenderAttachment)"_s;
 +    }
-+    if (descriptor.mipLevelCount > static_cast<uint32_t>(std::bit_width(largest)))
++    if (descriptor.mipLevelCount > (descriptor.dimension == WGPUTextureDimension_1D ? 1 : static_cast<uint32_t>(std::bit_width(largest))))
 +        return "createTexture: descriptor.mipLevelCount > maximumMiplevelCount(descriptor.dimension, descriptor.size)"_s;
 +    if (descriptor.dimension == WGPUTextureDimension_1D && descriptor.usage & WGPUTextureUsage_RenderAttachment)
 +        return "createTexture: descriptor.usage & WGPUTextureUsage_RenderAttachment && descriptor.dimension == WGPUTextureDimension_1D"_s;
@@ -206,7 +206,7 @@ Subject: [PATCH] LDS: validate Safari texture dimensions, layout limits and map 
  DeviceImpl::DeviceImpl(WebGPUPtr<WGPUDevice>&& device, Ref<SupportedFeatures>&& features, Ref<SupportedLimits>&& limits, ConvertToBackingContext& convertToBackingContext)
      : Device(WTF::move(features), WTF::move(limits))
      , m_backing(device.copyRef())
-@@ -149,7 +299,12 @@ RefPtr<Buffer> DeviceImpl::createBuffer(const BufferDescriptor& descriptor)
+@@ -149,7 +299,12 @@
          .size = descriptor.size,
          .mappedAtCreation = descriptor.mappedAtCreation,
      };
@@ -220,7 +220,7 @@ Subject: [PATCH] LDS: validate Safari texture dimensions, layout limits and map 
  }
  
  RefPtr<Texture> DeviceImpl::createTexture(const TextureDescriptor& descriptor)
-@@ -171,6 +326,14 @@ RefPtr<Texture> DeviceImpl::createTexture(const TextureDescriptor& descriptor)
+@@ -171,6 +326,14 @@
          .viewFormatCount = backingTextureFormats.size(),
          .viewFormats = backingTextureFormats.size() ? backingTextureFormats.span().data() : nullptr,
      };
@@ -235,7 +235,7 @@ Subject: [PATCH] LDS: validate Safari texture dimensions, layout limits and map 
      return TextureImpl::create(adoptWebGPU(wgpuDeviceCreateTexture(m_backing.get(), &backingDescriptor)), descriptor.format, descriptor.dimension, convertToBackingContext);
  }
  
-@@ -233,7 +396,17 @@ RefPtr<BindGroupLayout> DeviceImpl::createBindGroupLayout(const BindGroupLayoutD
+@@ -233,7 +396,17 @@
          .entryCount = backingEntries.size(),
          .entries = backingEntries.size() ? backingEntries.span().data() : nullptr,
      };
@@ -254,7 +254,7 @@ Subject: [PATCH] LDS: validate Safari texture dimensions, layout limits and map 
  }
  
  RefPtr<PipelineLayout> DeviceImpl::createPipelineLayout(const PipelineLayoutDescriptor& descriptor)
-@@ -255,7 +428,17 @@ RefPtr<PipelineLayout> DeviceImpl::createPipelineLayout(const PipelineLayoutDesc
+@@ -255,7 +428,17 @@
          .bindGroupLayouts = backingBindGroupLayouts.size() ? backingBindGroupLayouts.span().data() : nullptr,
          .immediateSize = 0,
      };
@@ -273,7 +273,7 @@ Subject: [PATCH] LDS: validate Safari texture dimensions, layout limits and map 
  }
  
  RefPtr<BindGroup> DeviceImpl::createBindGroup(const BindGroupDescriptor& descriptor)
-@@ -292,27 +475,6 @@ RefPtr<BindGroup> DeviceImpl::createBindGroup(const BindGroupDescriptor& descrip
+@@ -292,27 +475,6 @@
  }
  
  #if PLATFORM(GTK)
@@ -301,7 +301,7 @@ Subject: [PATCH] LDS: validate Safari texture dimensions, layout limits and map 
  static Ref<CompilationInfo> checkShader(DeviceImpl& device, const String& source, String& validation)
  {
      HashSet<String> enabled;
-@@ -375,26 +537,17 @@ RefPtr<ShaderModule> DeviceImpl::createShaderModule(const ShaderModuleDescriptor
+@@ -375,26 +537,17 @@
          .nextInChain = &wgsl.chain,
          .label = dawnStringView(label),
      };
@@ -336,7 +336,7 @@ Subject: [PATCH] LDS: validate Safari texture dimensions, layout limits and map 
  static std::optional<CString> dawnEntryPoint(const String& entryPoint)
 --- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUDeviceImpl.h
 +++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUDeviceImpl.h
-@@ -48,6 +48,7 @@ enum class DeviceLostReason : uint8_t;
+@@ -48,6 +48,7 @@
  
  #if USE(DAWN)
  #if PLATFORM(GTK)

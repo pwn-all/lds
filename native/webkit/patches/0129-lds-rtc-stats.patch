@@ -11,13 +11,13 @@ Subject: [PATCH] LDS: rtc stats
  
  #define GST_USE_UNSTABLE_API
  #include <gst/webrtc/webrtc.h>
-@@ -438,7 +440,81 @@
+@@ -438,8 +440,82 @@
          : adapter(adapter) { }
  
      DOMMapAdapter* adapter;
 +    HashMap<String, String> identifiers;
  };
-+
+ 
 +static String ldsStatField(const GstStructure* stats, const char* key)
 +{
 +    return String::fromUTF8(gst_structure_get_string(stats, key));
@@ -90,14 +90,14 @@ Subject: [PATCH] LDS: rtc stats
 +        return true;
 +    });
 +}
- 
++
  static gboolean fillReportCallback(const GValue* value, Ref<ReportHolder>& reportHolder)
  {
-@@ -449,6 +525,21 @@
- 
+     if (!GST_VALUE_HOLDS_STRUCTURE(value))
+@@ -450,6 +526,21 @@
      if (!reportHolder->adapter) [[unlikely]]
          return TRUE;
-+
+ 
 +    GUniquePtr<GstStructure> mapped;
 +    if (!reportHolder->identifiers.isEmpty()) {
 +        mapped.reset(gst_structure_copy(structure));
@@ -112,9 +112,10 @@ Subject: [PATCH] LDS: rtc stats
 +        }
 +        structure = mapped.get();
 +    }
- 
++
      auto& report = *reportHolder->adapter;
  
+     if (auto webkitStatsType = gstStructureGetString(structure, "webkit-stats-type"_s)) {
 @@ -627,6 +718,8 @@
          }
          auto report = RTCStatsReport::create([stats = WTF::move(stats)](auto& mapAdapter) mutable {

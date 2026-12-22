@@ -32,17 +32,14 @@ from lds.services.accuracy import Accuracy
 PARAMETER = "network.webrtc_ice"
 MECHANISM = "NATIVE (LDS WebKitGTK: GStreamer WebRTC, ICE through the session's UDP relay, patch 0009)"
 # The addresses a page learns are the device class's on this network (an mDNS host, the network's exit); the candidate
-# lines are librice's (foundations, priorities, no libwebrtc extensions), consistent but not Safari's own.
+# lines have Safari's form (patches 0126 and 0127), their foundations are librice's own.
 ACCURACY: Accuracy = "plausible"
 PLAN_REASON = (
     "RTCPeerConnection on the engine's WebRTC (GStreamer, librice): every ICE datagram and name goes through the "
     "session's UDP relay on its network, host candidates carry an mDNS name as Safari's, no ICE-TCP"
 )
 NO_ROUTE = "WebRTC is on only with the session's UDP relay, and the session has no route: {why}"
-LIMITS = (
-    "candidate lines are librice's, not libwebrtc's (foundations, priorities, no generation/network-cost); TURN over "
-    "TCP/TLS and ICE-TCP are not sent"
-)
+LIMITS = "candidate lines have Safari's form with librice's foundations; TURN over TCP/TLS and ICE-TCP are not sent"
 if sys.platform == "darwin":  # the Cocoa port: Safari's own libwebrtc, its sockets through the relay (mac 0017)
     MECHANISM = "NATIVE (LDS WebKit: libwebrtc, ICE through the session's UDP relay, native/webkit/mac 0017)"
     ACCURACY = "class"  # Safari's own candidate lines; the addresses are the device class's on this network

@@ -19,44 +19,109 @@ Subject: [PATCH] LDS: Convert required payment members and dispatch cancellation
  
      const unsigned short STATUS_SUCCESS = 0;
      const unsigned short STATUS_FAILURE = 1;
-@@ -75,3 +75,19 @@
+@@ -75,3 +75,70 @@
  ] dictionary ApplePayPaymentCredentialStatusResponse {
      required DOMString paymentCredentialStatus;
  };
 +
++// The members whose conversion can throw, in Safari's types (ApplePayRequestBase.idl, ApplePayPaymentRequest.idl,
++// ApplePayLineItem.idl): an unknown keyword is a TypeError before the gesture check.
++enum ApplePayMerchantCapability {
++    "supports3DS",
++    "supportsEMV",
++    "supportsCredit",
++    "supportsDebit",
++    "supportsInstantFundsOut"
++};
++
++enum ApplePayContactField {
++    "email",
++    "name",
++    "phoneticName",
++    "phone",
++    "postalAddress"
++};
++
++enum ApplePayShippingType {
++    "shipping",
++    "delivery",
++    "storePickup",
++    "servicePickup"
++};
++
++enum ApplePayShippingContactEditingMode {
++    "available",
++    "enabled",
++    "storePickup"
++};
++
++enum ApplePayLineItemType {
++    "pending",
++    "final"
++};
++
++enum ApplePayPaymentTiming {
++    "immediate",
++    "recurring",
++    "deferred",
++    "automaticReload"
++};
++
 +dictionary ApplePayRequestBase {
 +    required DOMString countryCode;
-+    required sequence<DOMString> merchantCapabilities;
++    required sequence<ApplePayMerchantCapability> merchantCapabilities;
++    sequence<ApplePayContactField> requiredBillingContactFields;
++    sequence<ApplePayContactField> requiredShippingContactFields;
++    ApplePayShippingContactEditingMode shippingContactEditingMode;
++    sequence<DOMString> supportedCountries = [];
 +    required sequence<DOMString> supportedNetworks;
 +};
 +
 +dictionary ApplePayLineItem {
 +    DOMString amount;
 +    DOMString label;
++    ApplePayPaymentTiming paymentTiming = "immediate";
++    ApplePayLineItemType type = "final";
 +};
 +
 +dictionary ApplePayPaymentRequest : ApplePayRequestBase {
 +    required DOMString currencyCode;
++    sequence<ApplePayLineItem> lineItems;
++    ApplePayShippingType shippingType = "shipping";
 +    required ApplePayLineItem total;
 +};
 --- a/Source/WebCore/Modules/applepay/lds/LDSApplePay.h
 +++ b/Source/WebCore/Modules/applepay/lds/LDSApplePay.h
-@@ -60,7 +60,20 @@
+@@ -60,7 +60,34 @@
  class ApplePaySession final : public ActiveDOMObject, public EventTarget, public RefCounted<ApplePaySession> {
      WTF_MAKE_TZONE_ALLOCATED(ApplePaySession);
  public:
 -    static ExceptionOr<Ref<ApplePaySession>> create(Document&, unsigned version, JSC::Strong<JSC::JSObject>&& paymentRequest);
++    enum class MerchantCapability : uint8_t { Supports3DS, SupportsEMV, SupportsCredit, SupportsDebit, SupportsInstantFundsOut };
++    enum class ContactField : uint8_t { Email, Name, PhoneticName, Phone, PostalAddress };
++    enum class ShippingType : uint8_t { Shipping, Delivery, StorePickup, ServicePickup };
++    enum class ShippingContactEditingMode : uint8_t { Available, Enabled, StorePickup };
++    enum class LineItemType : uint8_t { Pending, Final };
++    enum class PaymentTiming : uint8_t { Immediate, Recurring, Deferred, AutomaticReload };
 +    struct RequestBase {
 +        String countryCode;
-+        Vector<String> merchantCapabilities;
++        Vector<MerchantCapability> merchantCapabilities;
++        std::optional<Vector<ContactField>> requiredBillingContactFields;
++        std::optional<Vector<ContactField>> requiredShippingContactFields;
++        std::optional<ShippingContactEditingMode> shippingContactEditingMode;
++        Vector<String> supportedCountries;
 +        Vector<String> supportedNetworks;
 +    };
 +    struct LineItem {
 +        String amount;
 +        String label;
++        PaymentTiming paymentTiming { PaymentTiming::Immediate };
++        LineItemType type { LineItemType::Final };
 +    };
 +    struct PaymentRequest : RequestBase {
 +        String currencyCode;
++        std::optional<Vector<LineItem>> lineItems;
++        ShippingType shippingType { ShippingType::Shipping };
 +        LineItem total;
 +    };
 +    static ExceptionOr<Ref<ApplePaySession>> create(Document&, unsigned version, PaymentRequest&&);

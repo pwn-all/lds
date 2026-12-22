@@ -279,6 +279,9 @@ def test_safari_272_runtime_and_reference_time(version, release):
     for lines, answer in ((["a=rtcp-fb:111 rrtr"], "27.2"), (["a=rtpmap:111 opus/48000/2"], "27")):
         d = device(doc, **{"capabilities.rtc_offer": {"sdp": lines}})
         assert webkit.device_env(d, have)["LDS_SAFARI_RTC"] == (answer if release else "27.2" if answer == "27.2" else "27")
+    # the launch keeps the device's profile version
+    session = webkit.engine_env({"platform": "iPhone"}, device=device(doc), features=have)
+    assert session["LDS_SAFARI_RTC"] == env["LDS_SAFARI_RTC"]
     old = webkit.device_env(device(doc), {"safari27", "safari_platform", "safari_rtc", "math_library"})
     assert "JSC_ldsSafari" not in old and old["LDS_SAFARI_RTC"] == "27" and old["JSC_ldsMathLibrary"] == "cr"
 
@@ -290,7 +293,7 @@ def test_safari_interfaces_follow_release_until_measured(platform, modern):
     assert selected["AzimuthAngle"] and selected["CanvasColorSpace"]
     assert selected["NativePaySetup"] and selected["NativeDigital"]
     assert selected["NotificationEvent"] is (platform == "mac")
-    assert selected["NativeBrowserReadonly"] is (not modern)
+    assert selected["NativeBrowserReadonly"] is True
     assert selected["NativeTouchGeometry"] is selected["NativeTouchGesture"] is (platform == "ios")
     assert selected["NativeFitTolerance"] and selected["NativeOldFontTech"] is (not modern)
     assert selected["LdsHyphenateChars"] is selected["NativeHighlights"] is selected["CSSIfFunction"] is modern

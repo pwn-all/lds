@@ -1714,17 +1714,14 @@ def _webkit_lists(doc: DeviceSnapshotDoc, keys: dict[str, Any]) -> dict[str, set
             lists["MediaSource.static"] = {k.rstrip("():=") for k in row[1].split()}
         if name == "Iterator":
             lists["Iterator.prototype"] = {k.rstrip("():=") for k in row[2].split()}
-    if "window" not in lists:
-        # A partial table only gives positive evidence for constructors it contains.
-        if "Object" in constructors and "Window" in constructors:
-            lists["window"] = constructors
-        elif constructors:
-            lists["constructors"] = constructors
+    if "window" not in lists and constructors:
+        # A table without the window's own row only gives positive evidence for the constructors it contains.
+        lists["constructors"] = constructors
     return lists
 
 
 def _safari_version(doc: DeviceSnapshotDoc) -> tuple[int, int]:
-    """Use Safari's release, or the OS release for an iOS browser with an unrelated major version."""
+    """Use Safari's release, or the OS release for an iOS browser with an unrelated major version; (0, 0): not told."""
     ua = str(doc.value("platform", "user_agent") or "")
     if doc.value("browser", "family") == "safari":
         version = doc.value("browser", "version")
@@ -1732,6 +1729,12 @@ def _safari_version(doc: DeviceSnapshotDoc) -> tuple[int, int]:
     elif doc.value("platform", "os_family") in ("ios", "ipados"):
         version = doc.value("platform", "os_version")
         prefix = r"\bOS "
+        if "Macintosh" in ua and str(version or "10").startswith("10"):
+            # The desktop-class user agent has a frozen system (10.15.7), in the capture's os_version too: iPadOS as
+            # far as its window tells, 27.3 (DisposableStack) or the release before
+            keys = doc.value("capabilities", "global_keys")
+            names = keys.get("window") if isinstance(keys, dict) else None
+            return (27, 2) if isinstance(names, list) and names and "DisposableStack" not in names else (27, 3)
     else:
         return (0, 0)
     number = r"(\d{1,3})(?:[._](\d+))?(?=[._\s]|$)"
@@ -2098,11 +2101,10 @@ def engine_output(docs: dict[str, DeviceSnapshotDoc]) -> dict[str, Any]:
     }
     if ver >= (15, 2):  # 0118: Safari 15.2+ Display P3 canvas colorSpace
         out["canvas_color_space"] = True
-    if ver >= (15, 0):
-        out["webrtc_h265"] = True
+    out["webrtc_h265"] = ver >= (15, 0)
+    out["webrtc_vp9_profile2"] = ver >= (17, 0)
     if ver >= (17, 0):  # 0123: Safari 17+ MediaCapabilities, WebCodecs, VP9 Profile 2
         out["media_capabilities"] = "safari"
-        out["webrtc_vp9_profile2"] = True
     if grid := safari_media_grid(docs):  # 0123: the device's MediaCapabilities answers
         out["media_grid"] = grid
     if (family := v("platform", "os_family")) in ("macos", "ios", "ipados"):  # 0084, 0183: CoreText's text rules

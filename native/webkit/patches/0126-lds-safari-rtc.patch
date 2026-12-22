@@ -3,7 +3,7 @@ Subject: [PATCH] LDS: safari rtc
 LDS-Features: safari_rtc
 --- /dev/null
 +++ b/Source/WebCore/Modules/mediastream/gstreamer/LDSSafariRTC.h
-@@ -0,0 +1,297 @@
+@@ -0,0 +1,298 @@
 +// Local Device Studio: Safari 27 RTP parameters shared by capabilities,
 +// webrtcbin's transceivers and the generated local descriptions.
 +#pragma once
@@ -104,7 +104,8 @@ LDS-Features: safari_rtc
 +
 +// Only transform locally generated SDP, before setLocalDescription. Leave
 +// ICE, DTLS, SSRC, msid, direction and the remote payload map intact.
-+inline void prepare(GstSDPMessage* message, bool offer)
++template<typename NextMid>
++inline void prepare(GstSDPMessage* message, bool offer, NextMid&& nextMid)
 +{
 +    std::string bundle = "BUNDLE";
 +    for (unsigned i = 0; i < gst_sdp_message_medias_len(message); ++i) {
@@ -125,7 +126,7 @@ LDS-Features: safari_rtc
 +            }
 +        }
 +        if (!rejected && offer && data && mid.starts_with("application"))
-+            mid = std::to_string(i);
++            mid = nextMid();
 +        bundle += " " + mid;
 +        if (rejected)
 +            continue;
@@ -383,38 +384,53 @@ LDS-Features: safari_rtc
      auto sdpString = GMallocString::unsafeAdoptFromUTF8(gst_sdp_message_as_text(description->sdp));
      return { { fromSessionDescriptionType(*description.get()), sdpString.span() } };
  }
-@@ -750,6 +758,38 @@
+@@ -750,6 +758,53 @@
      }
  }
  
++// libwebrtc's identifiers of new media sections: a counter per connection
++// that skips every identifier either side has used. Each offer takes new
++// ones for the sections it adds.
++String GStreamerMediaEndpoint::ldsNextMid()
++{
++    while (!m_ldsMids.add(String::number(m_ldsMidCounter)).isNewEntry)
++        ++m_ldsMidCounter;
++    return String::number(m_ldsMidCounter++);
++}
++
 +// webrtcbin associates a local offer by pending_mid. Give it that MID
 +// via the first codec before create-offer, including the implicit offer.
-+static void ldsPrepareMids(const GRefPtr<GstElement>& bin)
++void GStreamerMediaEndpoint::ldsPrepareMids()
 +{
 +    if (!LDSSafariRTC::enabled())
 +        return;
-+    GUniqueOutPtr<GstWebRTCSessionDescription> current;
-+    g_object_get(bin.get(), "current-local-description", &current.outPtr(), nullptr);
-+    unsigned next = current ? gst_sdp_message_medias_len(current->sdp) : 0;
-+    forEachTransceiver(bin, [&](auto&& transceiver) {
++    for (auto property : { "current-local-description"_s, "current-remote-description"_s, "pending-local-description"_s, "pending-remote-description"_s }) {
++        GUniqueOutPtr<GstWebRTCSessionDescription> description;
++        g_object_get(m_webrtcBin.get(), property.characters(), &description.outPtr(), nullptr);
++        for (unsigned i = 0; description && i < gst_sdp_message_medias_len(description->sdp); ++i) {
++            if (auto* mid = gst_sdp_media_get_attribute_val(gst_sdp_message_get_media(description->sdp, i), "mid"))
++                m_ldsMids.add(String::fromUTF8(mid));
++        }
++    }
++    forEachTransceiver(m_webrtcBin, [&](auto&& transceiver) {
 +        GUniqueOutPtr<char> mid;
 +        GRefPtr<GstCaps> prefs;
 +        g_object_get(transceiver.get(), "mid", &mid.outPtr(), "codec-preferences", &prefs.outPtr(), nullptr);
 +        if (!mid && prefs && gst_caps_get_size(prefs.get())) {
 +            GRefPtr caps = adoptGRef(gst_caps_copy(prefs.get()));
-+            gst_structure_set(gst_caps_get_structure(caps.get(), 0), "a-mid", G_TYPE_STRING, String::number(next++).ascii().data(), nullptr);
++            gst_structure_set(gst_caps_get_structure(caps.get(), 0), "a-mid", G_TYPE_STRING, ldsNextMid().ascii().data(), nullptr);
 +            g_object_set(transceiver.get(), "codec-preferences", caps.get(), nullptr);
 +        }
 +        return false;
 +    });
 +}
 +
-+static String ldsGeneratedSDP(GstWebRTCSessionDescription* description)
++String GStreamerMediaEndpoint::ldsGeneratedSDP(GstWebRTCSessionDescription* description)
 +{
 +    if (!LDSSafariRTC::enabled())
 +        return sdpAsString(description->sdp);
 +    bool offer = description->type == GST_WEBRTC_SDP_TYPE_OFFER;
-+    LDSSafariRTC::prepare(description->sdp, offer);
++    LDSSafariRTC::prepare(description->sdp, offer, [&] { return std::string(ldsNextMid().ascii().data()); });
 +    auto text = GMallocString::unsafeAdoptFromUTF8(gst_sdp_message_as_text(description->sdp));
 +    return String::fromUTF8(text.utf8());
 +}
@@ -422,15 +438,15 @@ LDS-Features: safari_rtc
  void GStreamerMediaEndpoint::doSetLocalDescription(const RTCSessionDescription* description)
  {
      RefPtr initialDescription = description;
-@@ -761,6 +801,7 @@
+@@ -761,6 +816,7 @@
          case GST_WEBRTC_SIGNALING_STATE_HAVE_LOCAL_OFFER:
          case GST_WEBRTC_SIGNALING_STATE_HAVE_REMOTE_PRANSWER: {
              GST_DEBUG_OBJECT(m_pipeline.get(), "Empty local description, generating an offer");
-+            ldsPrepareMids(m_webrtcBin);
++            ldsPrepareMids();
              g_signal_emit_by_name(m_webrtcBin.get(), "create-offer", nullptr, promise);
              auto result = gst_promise_wait(promise);
              const auto reply = gst_promise_get_reply(promise);
-@@ -781,7 +822,7 @@
+@@ -781,7 +837,7 @@
  
              GUniqueOutPtr<GstWebRTCSessionDescription> sessionDescription;
              gst_structure_get(reply, "offer", GST_TYPE_WEBRTC_SESSION_DESCRIPTION, &sessionDescription.outPtr(), nullptr);
@@ -439,7 +455,7 @@ LDS-Features: safari_rtc
              break;
          }
          case GST_WEBRTC_SIGNALING_STATE_HAVE_LOCAL_PRANSWER:
-@@ -816,7 +857,7 @@
+@@ -816,7 +872,7 @@
              } else
                  description.reset(sessionDescription.release());
  
@@ -448,15 +464,15 @@ LDS-Features: safari_rtc
              break;
          }
          case GST_WEBRTC_SIGNALING_STATE_CLOSED:
-@@ -1401,6 +1442,7 @@
+@@ -1401,6 +1457,7 @@
  {
      // https://gitlab.freedesktop.org/gstreamer/gst-plugins-bad/-/merge_requests/1877
      // FIXME: Plumb options.voiceActivityDetection.
-+    ldsPrepareMids(m_webrtcBin);
++    ldsPrepareMids();
      initiate(true, gst_structure_new("webrtcbin-offer-options", "ice-restart", G_TYPE_BOOLEAN, options.iceRestart, nullptr));
  }
  
-@@ -1758,6 +1800,16 @@
+@@ -1758,6 +1815,16 @@
      Vector<RTCRtpCodec> codecs;
  
      auto rtpExtensions = kind == "video"_s ? registryScanner.videoRtpExtensions() : registryScanner.audioRtpExtensions();
@@ -473,7 +489,7 @@ LDS-Features: safari_rtc
      for (auto& extension : rtpExtensions) {
          if (m_rtpHeaderExtensions.contains(extension.uri))
              continue;
-@@ -1806,6 +1858,10 @@
+@@ -1806,6 +1873,10 @@
              codecs = registryScanner.audioRtpCapabilities(GStreamerRegistryScanner::Configuration::Decoding).codecs;
      }
  
@@ -484,7 +500,7 @@ LDS-Features: safari_rtc
      if (init.streams.isEmpty()) {
          switchOn(source, [&](Ref<RealtimeOutgoingAudioSourceGStreamer>& source) {
              source->setMediaStreamID("-"_s);
-@@ -1845,6 +1901,11 @@
+@@ -1845,6 +1916,11 @@
      GST_DEBUG_OBJECT(m_pipeline.get(), "Adding %s transceiver for payload %" GST_PTR_FORMAT, desc.utf8(), caps.get());
  #endif
  
@@ -496,7 +512,7 @@ LDS-Features: safari_rtc
      // FIXME: None of this (excepted direction) is passed to webrtcbin yet.
      GUniquePtr<GstStructure> initData(gst_structure_new("transceiver-init-data", "direction", GST_TYPE_WEBRTC_RTP_TRANSCEIVER_DIRECTION, direction, nullptr));
  
-@@ -1896,7 +1957,7 @@
+@@ -1896,7 +1972,7 @@
              gst_value_set_structure(&value, encodingData.returnValue().get());
              gst_value_list_append_and_take_value(&encodingsValue, &value);
          } else {
@@ -505,7 +521,7 @@ LDS-Features: safari_rtc
              GValue value = G_VALUE_INIT;
              g_value_init(&value, GST_TYPE_STRUCTURE);
              gst_value_set_structure(&value, encodingData.get());
-@@ -1944,16 +2005,19 @@
+@@ -1944,16 +2020,19 @@
              return Exception { ExceptionCode::TypeError, "Empty rid"_s };
      } else {
          String fallbackCodec = emptyString();
@@ -526,8 +542,15 @@ LDS-Features: safari_rtc
              GValue value = G_VALUE_INIT;
              g_value_init(&value, GST_TYPE_STRUCTURE);
              gst_value_set_structure(&value, encodingData.get());
-@@ -2446,7 +2510,17 @@
+@@ -2444,9 +2523,24 @@
+     if (description && sdpMLineIndex < gst_sdp_message_medias_len(description->sdp)) {
+         const auto media = gst_sdp_message_get_media(description->sdp, sdpMLineIndex);
          mid = unsafeSpan(gst_sdp_media_get_attribute_val(media, "mid"));
++        // libwebrtc names the credentials in a signalled candidate, not in
++        // the candidate lines of the description.
++        auto* ufrag = gst_sdp_media_get_attribute_val(media, "ice-ufrag");
++        if (auto position = candidateString.find(" network-cost "_s); LDSSafariRTC::enabled() && ufrag && position != notFound)
++            candidateString = makeString(StringView(candidateString).left(position), " ufrag "_s, unsafeSpan(ufrag), StringView(candidateString).substring(position));
      }
  
 -    callOnMainThread([protectedThis = Ref(*this), this, sdp = candidateString.isolatedCopy(), sdpMLineIndex, descriptions = WTF::move(descriptions), mid = WTF::move(mid)]() mutable {
@@ -545,7 +568,7 @@ LDS-Features: safari_rtc
          if (isStopped())
              return;
          auto peerConnectionBackend = this->peerConnectionBackend();
-@@ -2456,7 +2530,9 @@
+@@ -2456,7 +2550,9 @@
          m_statsCollector->invalidateCache();
  
          GST_DEBUG_OBJECT(m_pipeline.get(), "Notifying ICE candidate: %s", sdp.ascii().data());
@@ -556,7 +579,7 @@ LDS-Features: safari_rtc
      });
  }
  
-@@ -2469,7 +2545,7 @@
+@@ -2469,7 +2565,7 @@
          if (!peerConnectionBackend)
              return;
  
@@ -565,7 +588,7 @@ LDS-Features: safari_rtc
  #ifndef GST_DISABLE_GST_DEBUG
          GST_DEBUG_OBJECT(pipeline(), "Created SDP %s: %s", description->type == GST_WEBRTC_SDP_TYPE_OFFER ? "offer" : "answer", sdpString.utf8().data());
  #endif
-@@ -2975,6 +3051,9 @@
+@@ -2975,6 +3071,9 @@
  
      gst_sdp_message_copy(sdp, &message.outPtr());
  
@@ -575,7 +598,7 @@ LDS-Features: safari_rtc
      // As per RFC 8829 section 5.3.1, "For each supported RTP header extension that is
      // present in the offer, an "a=extmap" line" should be added to the answer.
      unsigned totalMedias = gst_sdp_message_medias_len(message.get());
-@@ -2986,6 +3065,13 @@
+@@ -2986,6 +3085,13 @@
          for (unsigned ii = 0; ii < totalAttributes; ii++) {
              const auto attribute = gst_sdp_media_get_attribute(offerMedia, ii);
              auto key = StringView::fromLatin1(attribute->key);
@@ -654,3 +677,19 @@ LDS-Features: safari_rtc
          auto result = toRtpCodecCapability(codec, dynamicPayloadType, msid);
          if (result.hasException())
              return result.releaseException();
+--- a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerMediaEndpoint.h
++++ b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerMediaEndpoint.h
+@@ -219,6 +219,13 @@
+ 
+     RefPtr<UniqueSSRCGenerator> m_ssrcGenerator;
+ 
++    // LDS (0126)
++    String ldsNextMid();
++    void ldsPrepareMids();
++    String ldsGeneratedSDP(GstWebRTCSessionDescription*);
++    HashSet<String> m_ldsMids;
++    unsigned m_ldsMidCounter { 0 };
++
+     using SSRC = unsigned;
+     HashMap<SSRC, RefPtr<GStreamerIncomingTrackProcessor>> m_trackProcessors;
+ 

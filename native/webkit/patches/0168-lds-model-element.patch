@@ -2,7 +2,7 @@ Subject: [PATCH] LDS: use WebKit model bindings and replaced layout without a mo
 
 --- a/Source/WTF/Scripts/Preferences/UnifiedWebPreferences.yaml
 +++ b/Source/WTF/Scripts/Preferences/UnifiedWebPreferences.yaml
-@@ -6116,7 +6116,7 @@ ModelElementEnabled:
+@@ -6116,7 +6116,7 @@
    category: html
    humanReadableName: "HTML <model> element"
    humanReadableDescription: "Enable HTML <model> element"
@@ -40,7 +40,7 @@ Subject: [PATCH] LDS: use WebKit model bindings and replaced layout without a mo
  #include "ScreenProperties.h"
  #include "ScriptController.h"
  #include "Settings.h"
-@@ -2126,4 +2128,97 @@ std::optional<double> HTMLModelElement::getEffectiveDynamicRangeLimitValue() con
+@@ -2126,4 +2128,125 @@
  
  } // namespace WebCore
  
@@ -50,12 +50,16 @@ Subject: [PATCH] LDS: use WebKit model bindings and replaced layout without a mo
 +#include "DOMPointReadOnly.h"
 +#include "DOMPromiseProxy.h"
 +#include "ElementInlines.h"
++#include "Event.h"
++#include "EventNames.h"
 +#include "HTMLNames.h"
 +#include "JSDOMPromiseDeferred.h"
 +#include "RenderReplaced.h"
 +#include "RenderBoxModelObjectInlines.h"
 +#include "RenderObjectNode.h"
 +#include "StyleComputedStyle+GettersInlines.h"
++#include "StyleProperties.h"
++#include "TaskSource.h"
 +#include <wtf/TZoneMallocInlines.h>
 +
 +namespace WebCore {
@@ -110,8 +114,10 @@ Subject: [PATCH] LDS: use WebKit model bindings and replaced layout without a mo
 +        if (!m_ready->isFulfilled())
 +            m_ready->reject(Exception { ExceptionCode::AbortError });
 +        m_ready = makeUniqueRef<ReadyPromise>();
-+        if (!newValue.isEmpty())
++        if (!newValue.isEmpty()) {
 +            m_ready->reject(Exception { ExceptionCode::NetworkError });
++            queueTaskToDispatchEvent(TaskSource::DOMManipulation, Event::create(eventNames().errorEvent, Event::CanBubble::No, Event::IsCancelable::No));
++        }
 +    } else if (name == HTMLNames::environmentmapAttr) {
 +        if (!m_environment->isFulfilled())
 +            m_environment->reject(Exception { ExceptionCode::AbortError });
@@ -119,6 +125,28 @@ Subject: [PATCH] LDS: use WebKit model bindings and replaced layout without a mo
 +        if (!newValue.isEmpty())
 +            m_environment->reject(Exception { ExceptionCode::NetworkError });
 +    }
++}
++
++bool HTMLModelElement::hasPresentationalHintsForAttribute(const QualifiedName& name) const
++{
++    return name == HTMLNames::widthAttr || name == HTMLNames::heightAttr || HTMLElement::hasPresentationalHintsForAttribute(name);
++}
++
++void HTMLModelElement::collectPresentationalHintsForAttribute(const QualifiedName& name, const AtomString& value, MutableStyleProperties& style)
++{
++    if (name == HTMLNames::widthAttr) {
++        addHTMLLengthToStyle(style, CSSPropertyWidth, value);
++        applyAspectRatioFromWidthAndHeightAttributesToStyle(value, attributeWithoutSynchronization(HTMLNames::heightAttr), style);
++    } else if (name == HTMLNames::heightAttr) {
++        addHTMLLengthToStyle(style, CSSPropertyHeight, value);
++        applyAspectRatioFromWidthAndHeightAttributesToStyle(attributeWithoutSynchronization(HTMLNames::widthAttr), value, style);
++    } else
++        HTMLElement::collectPresentationalHintsForAttribute(name, value, style);
++}
++
++bool HTMLModelElement::isURLAttribute(const Attribute& attribute) const
++{
++    return attribute.name() == HTMLNames::srcAttr || attribute.name() == HTMLNames::environmentmapAttr || HTMLElement::isURLAttribute(attribute);
 +}
 +
 +ExceptionOr<void> HTMLModelElement::setEntityTransform(const DOMMatrixReadOnly&)
@@ -140,7 +168,7 @@ Subject: [PATCH] LDS: use WebKit model bindings and replaced layout without a mo
  #endif // ENABLE(MODEL_ELEMENT)
 --- a/Source/WebCore/Modules/model-element/HTMLModelElement.h
 +++ b/Source/WebCore/Modules/model-element/HTMLModelElement.h
-@@ -399,4 +399,58 @@ private:
+@@ -399,4 +399,61 @@
  
  } // namespace WebCore
  
@@ -188,6 +216,9 @@ Subject: [PATCH] LDS: use WebKit model bindings and replaced layout without a mo
 +    HTMLModelElement(const QualifiedName&, Document&);
 +    RenderPtr<RenderElement> createElementRenderer(Style::ComputedStyle&&, const RenderTreePosition&) final;
 +    void attributeChanged(const QualifiedName&, const AtomString&, const AtomString&, AttributeModificationReason) final;
++    bool hasPresentationalHintsForAttribute(const QualifiedName&) const final;
++    void collectPresentationalHintsForAttribute(const QualifiedName&, const AtomString&, MutableStyleProperties&) final;
++    bool isURLAttribute(const Attribute&) const final;
 +
 +    UniqueRef<ReadyPromise> m_ready;
 +    UniqueRef<DOMPromiseProxy<IDLUndefined>> m_environment;
@@ -251,7 +282,7 @@ Subject: [PATCH] LDS: use WebKit model bindings and replaced layout without a mo
  
 --- a/Source/WebCore/html/HTMLTagNames.in
 +++ b/Source/WebCore/html/HTMLTagNames.in
-@@ -84,7 +84,7 @@ marquee
+@@ -84,7 +84,7 @@
  menu
  meta
  meter interfaceName=HTMLMeterElement
@@ -262,7 +293,7 @@ Subject: [PATCH] LDS: use WebKit model bindings and replaced layout without a mo
  noembed interfaceName=HTMLElement
 --- a/Source/WebCore/rendering/RenderObject.h
 +++ b/Source/WebCore/rendering/RenderObject.h
-@@ -149,7 +149,7 @@ public:
+@@ -149,7 +149,7 @@
          Media,
          MenuList,
          Meter,

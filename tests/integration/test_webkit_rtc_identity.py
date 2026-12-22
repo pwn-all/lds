@@ -1,6 +1,7 @@
 """Safari on the GStreamer ports. Run against a prefix with the RTC patches."""
 
 import json
+import re
 
 import pytest
 
@@ -205,7 +206,34 @@ def test_safari_offer_and_candidates(url):
     for mid, index, port, priority, candidate in got["host"]:
         assert str(index) == mid and 49152 <= port <= 65535
         assert priority == 2113937151 and " network-cost 999" in candidate and " network-id " not in candidate
-        assert f"a={candidate}" in got["local"].split("m=")[index + 1]
+        section = got["local"].split("m=")[index + 1]
+        ufrag = re.search(r"a=ice-ufrag:(\S+)", section)[1]
+        # the page's candidate names the session it belongs to, the line in the description does not
+        assert f" generation 0 ufrag {ufrag} network-cost 999" in candidate
+        assert "a=" + candidate.replace(f" ufrag {ufrag}", "") in section
+
+
+MIDS = """
+const pc = new RTCPeerConnection(), out = [];
+const mids = async () => {
+    const o = await pc.createOffer();
+    out.push([...o.sdp.matchAll(/^a=mid:(.+?)\\r?$/gm)].map(m => m[1]));
+    return o;
+};
+pc.addTransceiver('audio'); pc.createDataChannel('d');
+await mids(); await mids();
+await pc.setLocalDescription(await mids());
+await mids();
+pc.addTransceiver('video');
+await mids();
+pc.close();
+return JSON.stringify(out);
+"""
+
+
+def test_mids_of_repeated_offers(url):
+    """An offer nobody applied uses its names up; the next one gives new names, and applied sections keep theirs."""
+    assert run(url, MIDS) == [["0", "1"], ["2", "3"], ["4", "5"], ["4", "5"], ["4", "5", "6"]]
 
 
 CALL = """

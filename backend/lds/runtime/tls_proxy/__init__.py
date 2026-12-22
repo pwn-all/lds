@@ -641,7 +641,7 @@ class _Upstream:
         over the upstream (any HTTP/3 failure too: the origin is then asked over TCP for H3_RETRY_S)."""
         from curl_cffi.const import CurlHttpVersion, CurlOpt
 
-        shaped = request_headers(self.proxy.impersonate, list(headers.items()), self.proxy.header_order)
+        shaped = request_headers(self.proxy.impersonate, list(headers.items()), self.proxy.header_order, method)
         order = header_order(shaped)
         request = {"method": method, "headers": shaped, "data": body or None, "allow_redirects": False, "url": url,
                    "stream": True}  # fmt: skip

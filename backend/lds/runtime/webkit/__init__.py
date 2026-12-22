@@ -268,7 +268,6 @@ KEY_FEATURES = (
     ("computed_style", "wrap-inside", "CSSWrapInside"),
     ("computed_style", "dynamic-range-limit", "SupportHDRDisplay"),
     ("computed_style", "font-variant-emoji", "CSSFontVariantEmoji"),
-    ("computed_style", "hyphenate-limit-chars", "LdsHyphenateChars"),
     ("computed_style", "-apple-pay-button-style", "LdsPayStyle"),
     ("CSSStyleProperties", "-webkit-tap-highlight-color", "LdsTapHighlight"),
     ("CSSStyleProperties", "-webkit-overflow-scrolling", "LegacyOverflowScrollingTouch"),
@@ -899,7 +898,7 @@ def engine_env(
         if "ice_ports" in features:
             out["LDS_ICE_PORTS"] = "high"
         if "safari_rtc" in features:
-            out["LDS_SAFARI_RTC"] = "27"  # RTP profile version, independent of the user agent
+            out.setdefault("LDS_SAFARI_RTC", "27")  # RTP profile version (device_env has the device's: 27.2)
     if env.get("platform"):
         out["LDS_NAVIGATOR_PLATFORM"] = str(env["platform"])  # 0001
     if env.get("hardware_concurrency"):
@@ -1101,11 +1100,9 @@ def device_env(device: dict[str, Any], features: Collection[str] = ()) -> dict[s
         out["LDS_MEDIA_GRID"] = ",".join(f"{row}={cells}" for row, cells in sorted(grid.items()))
     if (decoders := device.get("image_decoders")) and "extra_image_decoders" in features:  # 0119
         out["LDS_IMAGE_DECODERS"] = str(decoders)
-    if device.get("hyphenation") == "safari" and "safari_hyphenation" in features:  # 0122
-        p = prefix()
-        hyphen_dir = (p / "share" / "hyphen") if p else None
-        chosen = hyphen_dir if (hyphen_dir and hyphen_dir.is_dir()) else Path("/usr/share/hyphen")
-        out["LDS_HYPHENATION_DIR"] = str(chosen)
+    if device.get("hyphenation") == "safari" and "safari_hyphenation" in features and (p := prefix()):  # 0122
+        # the build's own dictionaries; without them no word is hyphenated, never by this host's
+        out["LDS_HYPHENATION_DIR"] = str(p / "share" / "hyphen")
         out["LDS_HYPHENATION_LOCALES"] = SAFARI_HYPHENATION_LOCALES
     return out
 
@@ -1222,6 +1219,7 @@ SAFARI273_MEMBERS = (
 )  # fmt: skip
 
 
+WEBRTC_CODEC_PREFERENCES = {"webrtc_h265": "WebRTCH265Codec", "webrtc_vp9_profile2": "WebRTCVP9Profile2Codec"}
 # WebAssembly's stock preferences a capture's cpu.wasm_features answers (engines.wasm_preferences)
 WASM_PREFERENCES = ("WasmMemory64", "WasmMultiMemory", "WasmRelaxedSIMD", "WasmJSTypes")
 
@@ -1242,7 +1240,7 @@ def _safari_features(device: dict[str, Any]) -> dict[str, bool]:
             MediaSessionPlaylist=modern and platform == "mac",
             EnvironmentMediaWorker=True,
             EnvironmentLegacyKeys=True,
-            NativeBrowserReadonly=not modern,
+            NativeBrowserReadonly=True,
             WebTransport=True,
             ModelElement=modern or platform == "ios",
             NativeTouchGeometry=platform == "ios",
@@ -1351,10 +1349,9 @@ def device_switches(device: dict[str, Any], have: Collection[str] = ()) -> tuple
             prefs[name] = enabled
     if device.get("canvas_color_space") and "canvas_color_space" in have:  # 0118: Display P3 canvas colorSpace
         prefs["CanvasColorSpace"] = True
-    if device.get("webrtc_h265"):
-        prefs["WebRTCH265Codec"] = True
-    if device.get("webrtc_vp9_profile2"):
-        prefs["WebRTCVP9Profile2Codec"] = True
+    for key, preference in WEBRTC_CODEC_PREFERENCES.items():
+        if key in device:  # by the device's release; a session without one is a current Safari's (_launch)
+            prefs[preference] = device[key] is True
     if sys.platform != "darwin" and not ("safari_transport" in have and selected.get("NativeTransportTimeout")):
         prefs[WEBTRANSPORT] = False
     return features, prefs
@@ -1831,7 +1828,7 @@ def _launch(
             for name in names:
                 params.pop(name, None)
     if "LDS_SAFARI_RTC" in params and "webrtc" in build_features:
-        prefs.update(WebRTCH265Codec=True, WebRTCVP9Profile2Codec=True)
+        prefs = {**dict.fromkeys(WEBRTC_CODEC_PREFERENCES.values(), True), **prefs}
     if "LDS_WEBGL_IN_WORKERS" in params:  # 0017 with the stock switch, never one without the other
         prefs[WEBGL_IN_WORKERS] = True
     if "webgl_gpu_process" in have and params.get("LDS_WEBGL_SWIFTSHADER") == "1":  # 0072: WebGL off the page's process

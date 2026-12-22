@@ -52,21 +52,31 @@ Subject: [PATCH] LDS: Parse payment button appearance and additional button type
  weight
 --- a/Source/WebCore/style/values/primitives/StyleKeyword+Mappings.h
 +++ b/Source/WebCore/style/values/primitives/StyleKeyword+Mappings.h
-@@ -397,6 +397,13 @@
+@@ -365,6 +365,9 @@
+ #if ENABLE(APPLE_PAY)
+     case StyleAppearance::ApplePayButton:
+         return CSSValueApplePayButton;
++#else
++    case StyleAppearance::ApplePayButtonKeyword:
++        return CSSValueApplePayButton;
+ #endif
+     case StyleAppearance::ColorWell:
+     case StyleAppearance::ColorWellSwatch:
+@@ -397,6 +400,13 @@
      if (valueID == CSSValueAuto)
          return StyleAppearance::Auto;
  
 +#if !ENABLE(APPLE_PAY) && (PLATFORM(GTK) || PLATFORM(WIN))
 +    // The keyword list includes the payment button. The platform appearance enum omits it.
 +    if (valueID == CSSValueApplePayButton)
-+        return StyleAppearance::Button;
++        return StyleAppearance::ApplePayButtonKeyword;
 +    if (valueID > CSSValueApplePayButton)
 +        return StyleAppearance(valueID - CSSValueBase - 1 + static_cast<unsigned>(StyleAppearance::Base));
 +#endif
      return StyleAppearance(valueID - CSSValueBase + static_cast<unsigned>(StyleAppearance::Base));
  }
  
-@@ -2147,7 +2154,7 @@
+@@ -2147,7 +2157,7 @@
  #undef FOR_EACH
  
  #define TYPE ApplePayButtonType
@@ -86,3 +96,56 @@ Subject: [PATCH] LDS: Parse payment button appearance and additional button type
      Reload,
      AddMoney,
      TopUp,
+--- a/Source/WebCore/platform/StyleAppearance.cpp
++++ b/Source/WebCore/platform/StyleAppearance.cpp
+@@ -91,6 +91,10 @@
+     case StyleAppearance::ApplePayButton:
+         ts << "apple-pay-button"_s;
+         break;
++#else
++    case StyleAppearance::ApplePayButtonKeyword:
++        ts << "apple-pay-button"_s;
++        break;
+ #endif
+ #if ENABLE(ATTACHMENT_ELEMENT)
+     case StyleAppearance::Attachment:
+--- a/Source/WebCore/platform/StyleAppearance.h
++++ b/Source/WebCore/platform/StyleAppearance.h
+@@ -76,7 +76,11 @@
+     SearchFieldCancelButton,
+     SliderThumbHorizontal,
+     SliderThumbVertical,
+-    Switch
++    Switch,
++#if !ENABLE(APPLE_PAY)
++    // The keyword of a port without the button. It is drawn as Button.
++    ApplePayButtonKeyword,
++#endif
+ };
+ 
+ constexpr int appearanceBitWidth = 7;
+--- a/Source/WebCore/rendering/RenderTheme.cpp
++++ b/Source/WebCore/rendering/RenderTheme.cpp
+@@ -143,6 +143,12 @@
+     }
+ 
+     auto appearance = style.usedAppearance();
++#if !ENABLE(APPLE_PAY)
++    if (appearance == StyleAppearance::ApplePayButtonKeyword) {
++        appearance = StyleAppearance::Button;
++        style.setUsedAppearance(appearance);
++    }
++#endif
+     if (appearance == StyleAppearance::BaseSelect) {
+         if (isAnyOf<HTMLSelectElement, SelectPopoverElement>(element)) [[likely]] {
+             style.setUsedAppearance(StyleAppearance::Base);
+@@ -671,6 +677,9 @@
+ #if ENABLE(APPLE_PAY)
+     case StyleAppearance::ApplePayButton:
+         return ApplePayButtonPart::create();
++#else
++    case StyleAppearance::ApplePayButtonKeyword:
++        break;
+ #endif
+ #if ENABLE(ATTACHMENT_ELEMENT)
+     case StyleAppearance::Attachment:

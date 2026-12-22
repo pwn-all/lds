@@ -2,7 +2,7 @@ Subject: [PATCH] LDS: support navigation precommit callbacks and transition prom
 
 --- a/Source/WebCore/CMakeLists.txt
 +++ b/Source/WebCore/CMakeLists.txt
-@@ -1437,6 +1437,8 @@ set(WebCore_NON_SVG_IDL_FILES
+@@ -1437,6 +1437,8 @@
      page/NavigationCurrentEntryChangeEvent.idl
      page/NavigationDestination.idl
      page/NavigationHistoryEntry.idl
@@ -13,7 +13,7 @@ Subject: [PATCH] LDS: support navigation precommit callbacks and transition prom
      page/NavigationTransition.idl
 --- a/Source/WebCore/Sources.txt
 +++ b/Source/WebCore/Sources.txt
-@@ -4665,6 +4665,8 @@ JSNavigationCurrentEntryChangeEvent.cpp
+@@ -4665,6 +4665,8 @@
  JSNavigationDestination.cpp
  JSNavigationHistoryEntry.cpp
  JSNavigationInterceptHandler.cpp
@@ -35,7 +35,7 @@ Subject: [PATCH] LDS: support navigation precommit callbacks and transition prom
          },
 --- a/Source/WebCore/page/DeprecatedGlobalSettings.cpp
 +++ b/Source/WebCore/page/DeprecatedGlobalSettings.cpp
-@@ -211,6 +211,18 @@ bool DeprecatedGlobalSettings::ldsOldFontTechEnabled()
+@@ -211,6 +211,18 @@
      return enabled;
  }
  
@@ -56,7 +56,7 @@ Subject: [PATCH] LDS: support navigation precommit callbacks and transition prom
      static const bool enabled = ldsSafariKey("+NativeSVG,", "-NativeSVG,", ldsBeforeSafari27());
 --- a/Source/WebCore/page/DeprecatedGlobalSettings.h
 +++ b/Source/WebCore/page/DeprecatedGlobalSettings.h
-@@ -123,6 +123,8 @@ public:
+@@ -123,6 +123,8 @@
      static bool ldsHighlightsEnabled();
      static bool ldsFitToleranceEnabled();
      static bool ldsOldFontTechEnabled();
@@ -67,7 +67,7 @@ Subject: [PATCH] LDS: support navigation precommit callbacks and transition prom
      static bool ldsPayErrorEnabled();
 --- a/Source/WebCore/page/NavigateEvent.cpp
 +++ b/Source/WebCore/page/NavigateEvent.cpp
-@@ -128,6 +128,11 @@ ExceptionOr<void> NavigateEvent::intercept(Document& document, NavigationInterce
+@@ -128,6 +128,11 @@
  
      ASSERT(!m_interceptionState || m_interceptionState == InterceptionState::Intercepted);
  
@@ -89,7 +89,7 @@ Subject: [PATCH] LDS: support navigation precommit callbacks and transition prom
  #include "NavigationNavigationType.h"
  
  namespace WebCore {
-@@ -85,6 +86,7 @@ public:
+@@ -85,6 +86,7 @@
  
      struct NavigationInterceptOptions {
          RefPtr<NavigationInterceptHandler> handler;
@@ -97,7 +97,7 @@ Subject: [PATCH] LDS: support navigation precommit callbacks and transition prom
          std::optional<NavigationFocusReset> focusReset;
          std::optional<NavigationScrollBehavior> scroll;
      };
-@@ -93,6 +95,7 @@ public:
+@@ -93,6 +95,7 @@
      static Ref<NavigateEvent> create(RefPtr<DOMWrapperWorld>&&, const AtomString& type, Init&&, AbortController*);
  
      NavigationNavigationType navigationType() const { return m_navigationType; }
@@ -105,7 +105,7 @@ Subject: [PATCH] LDS: support navigation precommit callbacks and transition prom
      bool canIntercept() const { return m_canIntercept; }
      bool userInitiated() const { return m_userInitiated; }
      bool hashChange() const { return m_hashChange; }
-@@ -113,6 +116,7 @@ public:
+@@ -113,6 +116,7 @@
  
      void finish(Document&, InterceptionHandlersDidFulfill, FocusDidChange);
  
@@ -113,7 +113,7 @@ Subject: [PATCH] LDS: support navigation precommit callbacks and transition prom
      Vector<Ref<NavigationInterceptHandler>>& handlers() LIFETIME_BOUND { return m_handlers; }
  
  private:
-@@ -128,6 +132,7 @@ private:
+@@ -128,6 +132,7 @@
      const Ref<AbortSignal> m_signal;
      const RefPtr<DOMFormData> m_formData;
      String m_downloadRequest;
@@ -123,7 +123,7 @@ Subject: [PATCH] LDS: support navigation precommit callbacks and transition prom
      const RefPtr<Element> m_sourceElement;
 --- a/Source/WebCore/page/NavigateEvent.idl
 +++ b/Source/WebCore/page/NavigateEvent.idl
-@@ -65,6 +65,7 @@ dictionary NavigateEventInit : EventInit {
+@@ -65,6 +65,7 @@
  
  dictionary NavigationInterceptOptions {
    NavigationInterceptHandler handler;
@@ -149,7 +149,7 @@ Subject: [PATCH] LDS: support navigation precommit callbacks and transition prom
  #include "NavigationHistoryEntry.h"
  #include "NavigationNavigationType.h"
  #include "NavigationScheduler.h"
-@@ -1059,6 +1061,45 @@ void Navigation::abortOngoingNavigation(NavigateEvent& event)
+@@ -1059,6 +1061,49 @@
      }
  }
  
@@ -165,6 +165,10 @@ Subject: [PATCH] LDS: support navigation precommit callbacks and transition prom
 +{
 +    if (!m_event || m_event->signal().aborted() || (m_event->navigationType() != NavigationNavigationType::Push && m_event->navigationType() != NavigationNavigationType::Replace))
 +        return Exception { ExceptionCode::InvalidStateError };
++    // The controller of a removed frame can still be called.
++    auto* globalObject = document.globalObject();
++    if (!globalObject || !document.isFullyActive())
++        return Exception { ExceptionCode::InvalidStateError };
 +    auto target = document.parseURL(url);
 +    if (!target.isValid())
 +        return Exception { ExceptionCode::SyntaxError };
@@ -174,7 +178,7 @@ Subject: [PATCH] LDS: support navigation precommit callbacks and transition prom
 +        return Exception { ExceptionCode::TypeError };
 +    if (!options.state.isUndefined()) {
 +        Vector<Ref<MessagePort>> ports;
-+        auto result = SerializedScriptValue::create(*document.globalObject(), options.state, { }, ports, SerializationForStorage::Yes);
++        auto result = SerializedScriptValue::create(*globalObject, options.state, { }, ports, SerializationForStorage::Yes);
 +        if (result.hasException())
 +            return result.releaseException();
 +        if (!m_event || m_event->signal().aborted())
@@ -185,7 +189,7 @@ Subject: [PATCH] LDS: support navigation precommit callbacks and transition prom
 +            m_tracker->setSerializedState(state.ptr());
 +    }
 +    if (!options.info.isUndefined())
-+        m_event->infoWrapper().set(*document.globalObject(), m_event->wrapper(), options.info);
++        m_event->infoWrapper().set(*globalObject, m_event->wrapper(), options.info);
 +    if (options.history != "auto"_s)
 +        m_event->setNavigationType(options.history == "replace"_s ? NavigationNavigationType::Replace : NavigationNavigationType::Push);
 +    m_event->destination().setURL(WTF::move(target));
@@ -195,7 +199,7 @@ Subject: [PATCH] LDS: support navigation precommit callbacks and transition prom
  class PromiseSettlementObserver : public RefCounted<PromiseSettlementObserver> {
  public:
      using SuccessSteps = Function<void()>;
-@@ -1161,12 +1202,10 @@ private:
+@@ -1161,12 +1206,10 @@
  };
  
  // https://html.spec.whatwg.org/multipage/nav-history-apis.html#inner-navigate-event-firing-algorithm Step 32
@@ -209,7 +213,7 @@ Subject: [PATCH] LDS: support navigation precommit callbacks and transition prom
      RefPtr fromNavigationHistoryEntry = currentEntry();
      ASSERT(fromNavigationHistoryEntry);
      if (!fromNavigationHistoryEntry) {
-@@ -1177,9 +1216,17 @@ void Navigation::setupInterceptionState(NavigateEvent& event, NavigationNavigati
+@@ -1177,9 +1220,17 @@
      {
          auto& domGlobalObject = *downcast<JSDOMGlobalObject>(document.globalObject());
          JSC::JSLockHolder locker(domGlobalObject.vm());
@@ -228,7 +232,16 @@ Subject: [PATCH] LDS: support navigation precommit callbacks and transition prom
      if (navigationType == NavigationNavigationType::Traverse) {
          m_suppressNormalScrollRestorationDuringOngoingNavigation = true;
          // For intercepted traverse navigations, update the Navigation API state and fire currententrychange.
-@@ -1445,8 +1492,51 @@ Navigation::DispatchResult Navigation::innerDispatchNavigateEvent(NavigationNavi
+@@ -1328,7 +1379,7 @@
+ }
+ 
+ // https://html.spec.whatwg.org/multipage/nav-history-apis.html#inner-navigate-event-firing-algorithm
+-Navigation::DispatchResult Navigation::innerDispatchNavigateEvent(NavigationNavigationType navigationType, Ref<NavigationDestination>&& destination, const String& downloadRequestFilename, FormState* formState, SerializedScriptValue* classicHistoryAPIState, Element* sourceElement)
++Navigation::DispatchResult Navigation::innerDispatchNavigateEvent(NavigationNavigationType navigationType, Ref<NavigationDestination>&& destination, const String& downloadRequestFilename, FormState* formState, SerializedScriptValue* classicHistoryAPIState, Element* sourceElement, Function<void()>&& commitTraversal)
+ {
+     if (hasEntriesAndEventsDisabled()) {
+         ASSERT(m_methodTrackers.isEmpty());
+@@ -1445,8 +1496,53 @@
      // FIXME: Prepare to run script given navigation's relevant settings object.
  
      // Step 32:
@@ -247,7 +260,7 @@ Subject: [PATCH] LDS: support navigation precommit callbacks and transition prom
 +            }
 +            if (m_ongoingNavigateEvent != event.ptr() || !document->isFullyActive())
 +                return DispatchResult::Aborted;
-+            auto success = [weakThis = WeakPtr { this }, event, controller, document, apiMethodTracker, abortController, state = RefPtr { classicHistoryAPIState }] {
++            auto success = [weakThis = WeakPtr { this }, event, controller, document, apiMethodTracker, abortController, state = RefPtr { classicHistoryAPIState }, commitTraversal = WTF::move(commitTraversal)] {
 +                controller->finish();
 +                RefPtr navigation = weakThis.get();
 +                if (!navigation || navigation->m_ongoingNavigateEvent != event.ptr() || !document->isFullyActive())
@@ -256,6 +269,8 @@ Subject: [PATCH] LDS: support navigation precommit callbacks and transition prom
 +                navigation->commitInterception(event, navigationType, event->destination(), *document, state.get());
 +                if (navigation->m_ongoingNavigateEvent == event.ptr())
 +                    navigation->handleSameDocumentNavigation(event, navigationType, apiMethodTracker.get(), *abortController, *document);
++                if (commitTraversal && navigation->frame() && navigation->m_ongoingNavigateEvent == event.ptr())
++                    commitTraversal();
 +            };
 +            auto failure = [weakThis = WeakPtr { this }, event, controller, document, apiMethodTracker](JSC::JSValue reason) {
 +                controller->finish();
@@ -274,16 +289,34 @@ Subject: [PATCH] LDS: support navigation precommit callbacks and transition prom
 +                navigation->dispatchEvent(ErrorEvent::create(global, eventNames().navigateerrorEvent, { }, { }, 0, 0, { global.vm(), reason }));
 +            };
 +            PromiseSettlementObserver::waitForAll(*document, promises, WTF::move(success), WTF::move(failure));
-+            return DispatchResult::Intercepted;
++            return navigationType == NavigationNavigationType::Traverse ? DispatchResult::Deferred : DispatchResult::Intercepted;
 +        }
 +        commitInterception(event, navigationType, destination, *document, classicHistoryAPIState);
 +    }
  
      if (endResultIsSameDocument) {
          if (auto result = handleSameDocumentNavigation(event.get(), navigationType, apiMethodTracker.get(), *abortController, *document))
+@@ -1468,7 +1564,7 @@
+ }
+ 
+ // https://html.spec.whatwg.org/multipage/nav-history-apis.html#fire-a-traverse-navigate-event
+-Navigation::DispatchResult Navigation::dispatchTraversalNavigateEvent(HistoryItem& historyItem)
++Navigation::DispatchResult Navigation::dispatchTraversalNavigateEvent(HistoryItem& historyItem, Function<void()>&& commit)
+ {
+     RefPtr currentItem = frame() ? frame()->loader().history().currentItem() : nullptr;
+     bool isSameDocument = currentItem && currentItem->documentSequenceNumber() == historyItem.documentSequenceNumber();
+@@ -1483,7 +1579,7 @@
+     // FIXME: Set destinations state
+     Ref destination = NavigationDestination::create(historyItem.url(), WTF::move(destinationEntry), isSameDocument);
+ 
+-    return innerDispatchNavigateEvent(NavigationNavigationType::Traverse, WTF::move(destination), { });
++    return innerDispatchNavigateEvent(NavigationNavigationType::Traverse, WTF::move(destination), { }, nullptr, nullptr, nullptr, WTF::move(commit));
+ }
+ 
+ // https://html.spec.whatwg.org/multipage/nav-history-apis.html#fire-a-push/replace/reload-navigate-event
 --- a/Source/WebCore/page/Navigation.h
 +++ b/Source/WebCore/page/Navigation.h
-@@ -65,6 +65,7 @@ public:
+@@ -65,6 +65,7 @@
      const String& key() const { return m_key; }
      void setKey(const String& key) { m_key = key; }
      JSValueInWrappedObject& info() { return m_info; }
@@ -291,17 +324,31 @@ Subject: [PATCH] LDS: support navigation precommit callbacks and transition prom
      SerializedScriptValue* serializedState() const { return m_serializedState.get(); }
      DeferredPromise& committedPromise() { return m_committedPromise; }
      const DeferredPromise& committedPromise() const { return m_committedPromise; }
-@@ -270,6 +271,7 @@ private:
+@@ -167,8 +168,9 @@
+ 
+     ExceptionOr<void> updateCurrentEntry(UpdateCurrentEntryOptions&&);
+ 
+-    enum class DispatchResult : uint8_t { Completed, Aborted, Intercepted };
+-    DispatchResult dispatchTraversalNavigateEvent(HistoryItem&);
++    // Deferred: precommit handlers run first, then `commit` of the traversal.
++    enum class DispatchResult : uint8_t { Completed, Aborted, Intercepted, Deferred };
++    DispatchResult dispatchTraversalNavigateEvent(HistoryItem&, Function<void()>&& commit = { });
+     bool dispatchPushReplaceReloadNavigateEvent(const URL&, NavigationNavigationType, bool isSameDocument, FormState*, SerializedScriptValue* classicHistoryAPIState = nullptr, Element* sourceElement = nullptr);
+     bool dispatchDownloadNavigateEvent(const URL&, const String& downloadFilename, Element* sourceElement = nullptr);
+ 
+@@ -269,7 +271,8 @@
+     bool hasEntriesAndEventsDisabled() const;
      Result performTraversal(JSC::JSGlobalObject&, const String& key, Navigation::Options, Ref<DeferredPromise>&& committed, Ref<DeferredPromise>&& finished);
      ExceptionOr<RefPtr<SerializedScriptValue>> serializeState(JSC::JSValue state);
-     DispatchResult innerDispatchNavigateEvent(NavigationNavigationType, Ref<NavigationDestination>&&, const String& downloadRequestFilename, FormState* = nullptr, SerializedScriptValue* classicHistoryAPIState = nullptr, Element* sourceElement = nullptr);
+-    DispatchResult innerDispatchNavigateEvent(NavigationNavigationType, Ref<NavigationDestination>&&, const String& downloadRequestFilename, FormState* = nullptr, SerializedScriptValue* classicHistoryAPIState = nullptr, Element* sourceElement = nullptr);
++    DispatchResult innerDispatchNavigateEvent(NavigationNavigationType, Ref<NavigationDestination>&&, const String& downloadRequestFilename, FormState* = nullptr, SerializedScriptValue* classicHistoryAPIState = nullptr, Element* sourceElement = nullptr, Function<void()>&& commitTraversal = { });
 +    void commitInterception(NavigateEvent&, NavigationNavigationType, NavigationDestination&, Document&, SerializedScriptValue*);
      void setupInterceptionState(NavigateEvent&, NavigationNavigationType, NavigationDestination&, Document&, SerializedScriptValue* classicHistoryAPIState);
      std::optional<DispatchResult> handleSameDocumentNavigation(NavigateEvent&, NavigationNavigationType, NavigationAPIMethodTracker*, AbortController&, Document&);
  
 --- a/Source/WebCore/page/NavigationDestination.h
 +++ b/Source/WebCore/page/NavigationDestination.h
-@@ -50,6 +50,7 @@ public:
+@@ -50,6 +50,7 @@
      int64_t index() const { return m_entry ? m_entry->index() : -1; };
      bool sameDocument() const { return m_isSameDocument; };
      JSC::JSValue getState(JSDOMGlobalObject&) const;
@@ -442,7 +489,7 @@ Subject: [PATCH] LDS: support navigation precommit callbacks and transition prom
 +] callback NavigationPrecommitHandler = Promise<undefined> (NavigationPrecommitController controller);
 --- a/Source/WebCore/page/NavigationTransition.cpp
 +++ b/Source/WebCore/page/NavigationTransition.cpp
-@@ -34,18 +34,33 @@ namespace WebCore {
+@@ -34,18 +34,33 @@
  
  WTF_MAKE_TZONE_ALLOCATED_IMPL(NavigationTransition);
  
@@ -479,7 +526,7 @@ Subject: [PATCH] LDS: support navigation precommit callbacks and transition prom
  void NavigationTransition::resolvePromise()
  {
      m_finished->resolve();
-@@ -53,11 +68,15 @@ void NavigationTransition::resolvePromise()
+@@ -53,11 +68,15 @@
  
  void NavigationTransition::rejectPromise(Exception& exception, JSC::JSValue exceptionObject)
  {
@@ -506,7 +553,7 @@ Subject: [PATCH] LDS: support navigation precommit callbacks and transition prom
  #include "NavigationNavigationType.h"
  
  namespace WebCore {
-@@ -38,10 +38,13 @@ class Exception;
+@@ -38,10 +38,13 @@
  class NavigationTransition final : public RefCounted<NavigationTransition> {
      WTF_MAKE_TZONE_ALLOCATED(NavigationTransition);
  public:
@@ -521,7 +568,7 @@ Subject: [PATCH] LDS: support navigation precommit callbacks and transition prom
      DOMPromise& finished();
  
      void resolvePromise();
-@@ -49,10 +52,14 @@ public:
+@@ -49,10 +52,14 @@
      void rejectPromise(JSC::JSValue exceptionObject);
  
  private:
@@ -547,3 +594,23 @@ Subject: [PATCH] LDS: support navigation precommit callbacks and transition prom
 +  [EnabledByDeprecatedGlobalSetting=LdsTransitionEnabled] readonly attribute Promise<undefined> committed;
    readonly attribute Promise<undefined> finished;
  };
+--- a/Source/WebCore/loader/FrameLoader.cpp
++++ b/Source/WebCore/loader/FrameLoader.cpp
+@@ -4761,7 +4761,16 @@
+             // https://html.spec.whatwg.org/multipage/nav-history-apis.html#fire-a-traverse-navigate-event
+             if (RefPtr window = frame().document()->window()) {
+                 if (RefPtr navigation = window->navigation(); navigation->frame()) {
+-                    if (navigation->dispatchTraversalNavigateEvent(item) == Navigation::DispatchResult::Aborted)
++                    auto commit = [frame = WeakPtr { frame() }, item = Ref { item }, loadType] {
++                        RefPtr protectedFrame = frame.get();
++                        if (!protectedFrame || !protectedFrame->page())
++                            return;
++                        Ref loader = protectedFrame->loader();
++                        loader->m_loadType = loadType;
++                        loader->loadSameDocumentItem(item);
++                    };
++                    auto result = navigation->dispatchTraversalNavigateEvent(item, WTF::move(commit));
++                    if (result == Navigation::DispatchResult::Aborted || result == Navigation::DispatchResult::Deferred)
+                         return;
+                     // In case the event detached the frame.
+                     if (!navigation->frame())

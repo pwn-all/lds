@@ -14,22 +14,8 @@ from tests.unit.test_devicelab_engines import docs_of, iphone_doc, safari_doc
 PATCHES_DIR = Path(__file__).resolve().parents[2] / "native" / "webkit" / "patches"
 
 
-def _doc_with_version(
-    base: DeviceSnapshotDoc,
-    *,
-    version: str,
-    ua: str | None = None,
-    family: str | None = None,
-    os_ver: str | None = None,
-) -> DeviceSnapshotDoc:
+def _with(base: DeviceSnapshotDoc, updates: dict) -> DeviceSnapshotDoc:
     d = copy.deepcopy(base)
-    updates = {("browser", "version"): version}
-    if ua is not None:
-        updates[("platform", "user_agent")] = ua
-    if family is not None:
-        updates[("browser", "family")] = family
-    if os_ver is not None:
-        updates[("platform", "os_version")] = os_ver
     seen = set()
     for obs in d.observations:
         key = (obs.category, obs.name)
@@ -41,6 +27,24 @@ def _doc_with_version(
         if (cat, name) not in seen:
             d.observations.append(template.model_copy(update={"category": cat, "name": name, "value": val, "status": "available"}))
     return d
+
+
+def _doc_with_version(
+    base: DeviceSnapshotDoc,
+    *,
+    version: str,
+    ua: str | None = None,
+    family: str | None = None,
+    os_ver: str | None = None,
+) -> DeviceSnapshotDoc:
+    updates = {("browser", "version"): version}
+    if ua is not None:
+        updates[("platform", "user_agent")] = ua
+    if family is not None:
+        updates[("browser", "family")] = family
+    if os_ver is not None:
+        updates[("platform", "os_version")] = os_ver
+    return _with(base, updates)
 
 
 def test_safari_27_engine_output_sets_all_part_b_keys():
@@ -99,8 +103,7 @@ def test_older_safari_identities_are_version_gated():
     assert out16["image_decoders"] == "tiff"
     assert out16.get("canvas_color_space") is True
     assert "media_capabilities" not in out16
-    assert "webrtc_vp9_profile2" not in out16
-    assert out16.get("webrtc_h265") is True
+    assert (out16["webrtc_h265"], out16["webrtc_vp9_profile2"]) == (True, False)
 
     # Safari 15.1: predates Display P3 canvas colorSpace (15.2)
     doc15 = _doc_with_version(
@@ -138,7 +141,33 @@ def test_chrome_on_ios_version_gates_by_ios_version_not_chrome_major():
     assert out27["canvas_color_space"] is True
 
 
-def test_device_env_and_switches_require_manifest_features():
+def test_ipad_browser_with_a_desktop_user_agent_is_dated_by_its_window():
+    ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/159 Version/27.3 Safari/605.1.15"
+    ipad = _doc_with_version(iphone_doc(), version="159.0.0.0", family="chrome", os_ver="10.15.7", ua=ua)
+    ipad = _with(ipad, {("platform", "os_family"): "ipados"})
+    for names, release in ((None, (27, 3)), (["DisposableStack", "Object"], (27, 3)), (["Object"], (27, 2))):
+        doc = ipad if names is None else _with(ipad, {("capabilities", "global_keys"): {"window": names}})
+        assert engines._safari_version(doc) == release
+        out = engines.engine_output(docs_of(doc))
+        assert (out["image_decoders"], out["media_capabilities"]) == ("heif,tiff", "safari")
+
+
+def test_interface_table_without_the_windows_row_only_adds_constructors():
+    table = {name: ["", "", ""] for name in ("Object", "Window", "TouchEvent", "ManagedMediaSource")}
+    doc = _with(iphone_doc(), {("browser", "interfaces"): table})
+    lists = engines._webkit_lists(doc, {})
+    assert "window" not in lists and lists["constructors"] >= set(table)
+
+
+def test_webrtc_codecs_follow_the_release_and_default_to_a_current_safari():
+    _, prefs = webkit.device_switches({"webrtc_h265": True, "webrtc_vp9_profile2": False})
+    assert (prefs["WebRTCH265Codec"], prefs["WebRTCVP9Profile2Codec"]) == (True, False)
+    _, prefs = webkit.device_switches({})
+    assert not {"WebRTCH265Codec", "WebRTCVP9Profile2Codec"} & set(prefs)  # _launch fills them in
+
+
+def test_device_env_and_switches_require_manifest_features(monkeypatch, tmp_path):
+    monkeypatch.setattr(webkit, "prefix", lambda: tmp_path)
     device = {
         "image_encoder": "safari",
         "canvas_color_space": True,
@@ -177,7 +206,7 @@ def test_device_env_and_switches_require_manifest_features():
     assert env_new["LDS_IMAGE_DECODERS"] == "heif,tiff"
     assert env_new["LDS_MEDIA_REQUESTS"] == "safari"
     assert env_new["LDS_UI_LOCALE"] == "ru"
-    assert env_new["LDS_HYPHENATION_DIR"].endswith("hyphen")
+    assert env_new["LDS_HYPHENATION_DIR"] == str(tmp_path / "share" / "hyphen")  # never this host's own
     assert env_new["LDS_HYPHENATION_LOCALES"] == webkit.SAFARI_HYPHENATION_LOCALES
     assert env_new["LDS_MEDIA_CAPABILITIES"] == "safari"
     _, prefs_new = webkit.device_switches(device, have=all_feats)

@@ -2,7 +2,7 @@ Subject: [PATCH] LDS: Package HEVC WebCodecs parameter sets by Safari platform
 
 --- a/Source/WebCore/platform/graphics/gstreamer/VideoEncoderGStreamer.cpp
 +++ b/Source/WebCore/platform/graphics/gstreamer/VideoEncoderGStreamer.cpp
-@@ -400,6 +400,94 @@ static Vector<uint8_t> ldsAVCAccessUnit(std::span<const uint8_t> data, bool anne
+@@ -400,6 +400,125 @@
      return result;
  }
  
@@ -68,9 +68,40 @@ Subject: [PATCH] LDS: Package HEVC WebCodecs parameter sets by Safari platform
 +    return result;
 +}
 +
-+static Vector<uint8_t> ldsHEVCAccessUnit(std::span<const uint8_t> data)
++// The parameter sets of a configuration record, as Annex B units.
++static Vector<uint8_t> ldsHEVCParameterSets(std::span<const uint8_t> record)
 +{
 +    Vector<uint8_t> result;
++    if (record.size() < 23)
++        return result;
++    auto rest = record.subspan(23);
++    for (unsigned i = 0; i < record[22] && rest.size() >= 3; ++i) {
++        unsigned count = (rest[1] << 8) | rest[2];
++        rest = rest.subspan(3);
++        for (unsigned j = 0; j < count && rest.size() >= 2; ++j) {
++            size_t length = (rest[0] << 8) | rest[1];
++            if (length > rest.size() - 2)
++                return result;
++            result.append(std::span<const uint8_t> { std::array<uint8_t, 4> { 0, 0, 0, 1 } });
++            result.append(rest.subspan(2, length));
++            rest = rest.subspan(2 + length);
++        }
++    }
++    return result;
++}
++
++static Vector<uint8_t> ldsHEVCAccessUnit(std::span<const uint8_t> data, bool annexB, bool key, const Vector<uint8_t>& parameterSets)
++{
++    Vector<uint8_t> result;
++    if (key && annexB)
++        result.append(parameterSets.span());
++    auto appendUnit = [&](std::span<const uint8_t> unit) {
++        if (annexB) {
++            result.append(std::span<const uint8_t> { std::array<uint8_t, 4> { 0, 0, 0, 1 } });
++            result.append(unit.subspan(4));
++        } else
++            result.append(unit);
++    };
 +    bool hasTiming = false;
 +    while (data.size() >= 6) {
 +        size_t size = (static_cast<uint32_t>(data[0]) << 24) | (data[1] << 16) | (data[2] << 8) | data[3];
@@ -79,14 +110,14 @@ Subject: [PATCH] LDS: Package HEVC WebCodecs parameter sets by Safari platform
 +        auto type = (data[4] >> 1) & 63;
 +        if (type < 32) {
 +            auto start = result.size();
-+            result.append(data.first(size + 4));
++            appendUnit(data.first(size + 4));
 +            // With no leading pictures either IDR form is valid.
 +            if (type == 20 && !ldsIOS())
 +                result[start + 4] = (19 << 1) | (data[4] & 1);
 +        } else if (ldsIOS() && type == 39 && !hasTiming && size > 2 && !data[6]) {
 +            // A single prefix SEI carrying the encoder's buffering period.
 +            // x265 can supply it both in headers and before the IDR.
-+            result.append(data.first(size + 4));
++            appendUnit(data.first(size + 4));
 +            hasTiming = true;
 +        }
 +        data = data.subspan(4 + size);
@@ -97,18 +128,22 @@ Subject: [PATCH] LDS: Package HEVC WebCodecs parameter sets by Safari platform
  GStreamerInternalVideoEncoder::GStreamerInternalVideoEncoder(const VideoEncoder::Config& config, VideoEncoder::DescriptionCallback&& descriptionCallback, VideoEncoder::OutputCallback&& outputCallback)
      : m_config(config)
      , m_descriptionCallback(WTF::move(descriptionCallback))
-@@ -440,7 +528,9 @@ GStreamerInternalVideoEncoder::GStreamerInternalVideoEncoder(const VideoEncoder:
+@@ -440,7 +559,13 @@
                  auto avc = ldsAVCConfiguration(buffer.span<uint8_t>(), configuration.colorSpace->transfer == PlatformVideoTransferCharacteristics::Iec6196621 && configuration.colorSpace->fullRange.value_or(false), encoder->m_parameterSets);
                  if (!encoder->m_config.useAnnexB)
                      configuration.description = WTF::move(avc);
 -            } else
-+            } else if (encoder->m_safariWebCodecs && encoder->m_isH26x)
-+                configuration.description = ldsHEVCConfiguration(buffer.span<uint8_t>());
++            } else if (encoder->m_safariWebCodecs && encoder->m_isH26x) {
++                auto hevc = ldsHEVCConfiguration(buffer.span<uint8_t>());
++                encoder->m_parameterSets = ldsHEVCParameterSets(hevc.span());
++                if (!encoder->m_config.useAnnexB)
++                    configuration.description = WTF::move(hevc);
++            }
 +            else
                  configuration.description = buffer.createVector();
          }
          encoder->m_descriptionCallback(WTF::move(configuration));
-@@ -469,9 +559,14 @@ GStreamerInternalVideoEncoder::GStreamerInternalVideoEncoder(const VideoEncoder:
+@@ -469,9 +594,14 @@
          GST_TRACE_OBJECT(m_harness->element(), "Notifying encoded%s frame", isKeyFrame ? " key" : "");
          GstMappedBuffer encodedImage(outputBuffer, GST_MAP_READ);
  
@@ -118,13 +153,22 @@ Subject: [PATCH] LDS: Package HEVC WebCodecs parameter sets by Safari platform
 -            encodedFrame.data = ldsAVCAccessUnit(encodedImage.span<uint8_t>(), m_config.useAnnexB, isKeyFrame, m_parameterSets);
 +            data = ldsAVCAccessUnit(encodedImage.span<uint8_t>(), m_config.useAnnexB, isKeyFrame, m_parameterSets);
 +        else if (m_safariWebCodecs && m_isH26x)
-+            data = ldsHEVCAccessUnit(encodedImage.span<uint8_t>());
++            data = ldsHEVCAccessUnit(encodedImage.span<uint8_t>(), m_config.useAnnexB, isKeyFrame, m_parameterSets);
 +        else
 +            data = encodedImage.createVector();
 +        VideoEncoder::EncodedFrame encodedFrame { WTF::move(data), isKeyFrame, m_timestamp, m_duration, temporalIndex };
          if (m_safariWebCodecs && m_isH26x && isKeyFrame)
              m_lastKeyTimestamp = m_timestamp;
          m_outputCallback({ WTF::move(encodedFrame) });
+@@ -494,7 +624,7 @@
+     m_isH26x = codecName.startsWith("avc1."_s) || codecName.startsWith("hvc1."_s) || codecName.startsWith("hev1."_s);
+     GST_DEBUG_OBJECT(m_harness->element(), "Initializing encoder for codec %s", codecName.ascii().data());
+     IntSize size { static_cast<int>(m_config.width), static_cast<int>(m_config.height) };
+-    if (!videoEncoderSetCodec(WEBKIT_VIDEO_ENCODER(m_harness->element()), { codecName, m_config.useAnnexB && !m_safariAVC, m_safariWebCodecs }, size, { }, true))
++    if (!videoEncoderSetCodec(WEBKIT_VIDEO_ENCODER(m_harness->element()), { codecName, m_config.useAnnexB && !(m_safariWebCodecs && m_isH26x), m_safariWebCodecs }, size, { }, true))
+         return "Unable to set encoder format"_s;
+ 
+     applyRates();
 --- a/Source/WebCore/platform/gstreamer/VideoEncoderPrivateGStreamer.cpp
 +++ b/Source/WebCore/platform/gstreamer/VideoEncoderPrivateGStreamer.cpp
 @@ -20,6 +20,7 @@
@@ -135,7 +179,7 @@ Subject: [PATCH] LDS: Package HEVC WebCodecs parameter sets by Safari platform
  
  #if ENABLE(VIDEO) && USE(GSTREAMER)
  
-@@ -385,6 +386,10 @@ static bool videoEncoderSetEncoder(WebKitVideoEncoder* self, EncoderId encoderId
+@@ -385,6 +386,10 @@
          g_object_set(priv->outputCapsFilter.get(), "caps", outputCaps.get(), nullptr);
          g_object_set(priv->parser.get(), "config-interval", 0, nullptr);
      }
@@ -146,7 +190,7 @@ Subject: [PATCH] LDS: Package HEVC WebCodecs parameter sets by Safari platform
      if (safariWebCodecs && encoderId == Vp9)
          g_object_set(priv->encoder.get(), "error-resilient", 0, "frame-parallel-decoding", FALSE, nullptr);
  
-@@ -1035,6 +1040,11 @@ static void webkit_video_encoder_class_init(WebKitVideoEncoderClass* klass)
+@@ -1035,6 +1040,11 @@
                  options = "vbv-maxrate=0:vbv-bufsize=0"_s;
                  break;
              };

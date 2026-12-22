@@ -62,7 +62,7 @@ Subject: [PATCH] LDS: expose Safari container conditions, highlight hits and CSS
  #include <WebCore/HighlightVisibility.h>
  #include <wtf/HashMap.h>
  #include <wtf/RefCounted.h>
-@@ -37,11 +38,25 @@ class DOMMapAdapter;
+@@ -37,11 +38,25 @@
  class DOMString;
  class Highlight;
  class StaticRange;
@@ -107,7 +107,7 @@ Subject: [PATCH] LDS: expose Safari container conditions, highlight hits and CSS
  };
 --- a/Source/WebCore/css/CSSContainerRule.h
 +++ b/Source/WebCore/css/CSSContainerRule.h
-@@ -31,14 +31,21 @@ namespace WebCore {
+@@ -31,14 +31,21 @@
  
  class StyleRuleContainer;
  
@@ -131,7 +131,7 @@ Subject: [PATCH] LDS: expose Safari container conditions, highlight hits and CSS
      const StyleRuleContainer& NODELETE styleRuleContainer() const;
 --- a/Source/WebCore/css/CSSContainerRule.idl
 +++ b/Source/WebCore/css/CSSContainerRule.idl
-@@ -32,5 +32,11 @@ typedef USVString CSSOMString;
+@@ -32,5 +32,11 @@
  ] interface CSSContainerRule : CSSConditionRule {
      readonly attribute CSSOMString containerName;
      readonly attribute CSSOMString containerQuery;
@@ -155,27 +155,9 @@ Subject: [PATCH] LDS: expose Safari container conditions, highlight hits and CSS
  #include "CSSParser.h"
  #include "CSSPropertyParserConsumer+Font.h"
  #include "CSSPropertyParserState.h"
-@@ -198,6 +201,17 @@ CSSSupportsParser::SupportsResult CSSSupportsParser::consumeSupportsFontTechFunc
-     if (technologies.isEmpty())
-         return Unsupported;
-     ASSERT(technologies.size() == 1);
-+    if (DeprecatedGlobalSettings::ldsOldFontTechEnabled()) {
-+        switch (technologies[0]) {
-+        case FontTechnology::ColorColrv1:
-+        case FontTechnology::ColorCbdt:
-+        case FontTechnology::Incremental:
-+        case FontTechnology::FeaturesGraphite:
-+            return Unsupported;
-+        default:
-+            break;
-+        }
-+    }
-     return FontCustomPlatformData::supportsTechnology(technologies[0]) ? Supported : Unsupported;
- }
- 
 --- a/Source/WebCore/css/scripts/process-css-properties.py
 +++ b/Source/WebCore/css/scripts/process-css-properties.py
-@@ -3641,6 +3641,8 @@ class GenerateCSSPropertyNames:
+@@ -3641,6 +3641,8 @@
              CSSPropertyID findCSSProperty(const char* characters, unsigned length)
              {
                  // Safari 27 accepts these standard names alongside the prefixed ones.
@@ -184,7 +166,7 @@ Subject: [PATCH] LDS: expose Safari container conditions, highlight hits and CSS
                  if (length == 11 && !memcmp(characters, "user-select", 11) && DeprecatedGlobalSettings::ldsUserSelectEnabled())
                      return CSSPropertyWebkitUserSelect;
                  if (length == 21 && !memcmp(characters, "hyphenate-limit-lines", 21) && DeprecatedGlobalSettings::ldsLinesEnabled())
-@@ -4622,6 +4624,8 @@ class GenerateCSSStylePropertiesPropertyNames:
+@@ -4622,6 +4624,8 @@
                  idl_attribute_name = name_or_alias
  
              extended_attributes_values = [f"DelegateToSharedSyntheticAttribute=propertyValueFor{variant}IDLAttribute", "CallWith=PropertyName"]
@@ -193,7 +175,7 @@ Subject: [PATCH] LDS: expose Safari container conditions, highlight hits and CSS
              if name_or_alias in ("user-select", "hyphenate-limit-lines"):
                  flag = "LdsUserSelectEnabled" if name_or_alias == "user-select" else "LdsLinesEnabled"
                  extended_attributes_values += ["EnabledByDeprecatedGlobalSetting=" + flag]
-@@ -4644,6 +4648,7 @@ class GenerateCSSStylePropertiesPropertyNames:
+@@ -4644,6 +4648,7 @@
                  for alias in property.aliases:
                      name_or_alias_to_property[alias] = property
  
@@ -203,7 +185,7 @@ Subject: [PATCH] LDS: expose Safari container conditions, highlight hits and CSS
              names_and_aliases_with_properties = sorted(list(name_or_alias_to_property.items()), key=lambda x: x[0])
 --- a/Source/WebCore/page/DeprecatedGlobalSettings.cpp
 +++ b/Source/WebCore/page/DeprecatedGlobalSettings.cpp
-@@ -187,6 +187,30 @@ bool DeprecatedGlobalSettings::ldsBrowserReadonlyEnabled()
+@@ -187,6 +187,30 @@
      return enabled;
  }
  
@@ -236,7 +218,7 @@ Subject: [PATCH] LDS: expose Safari container conditions, highlight hits and CSS
      static const bool enabled = ldsSafariKey("+NativeSVG,", "-NativeSVG,", ldsBeforeSafari27());
 --- a/Source/WebCore/page/DeprecatedGlobalSettings.h
 +++ b/Source/WebCore/page/DeprecatedGlobalSettings.h
-@@ -119,6 +119,10 @@ public:
+@@ -119,6 +119,10 @@
      static bool ldsGPUViewEnabled();
      static bool ldsSubgroupsEnabled();
      static bool ldsBrowserReadonlyEnabled();
@@ -247,3 +229,14 @@ Subject: [PATCH] LDS: expose Safari container conditions, highlight hits and CSS
      static bool ldsSVGEnabled();
      static bool ldsQuotaEnabled();
      static bool ldsPayErrorEnabled();
+--- a/Source/WebCore/platform/graphics/skia/FontCustomPlatformDataSkia.cpp
++++ b/Source/WebCore/platform/graphics/skia/FontCustomPlatformDataSkia.cpp
+@@ -156,7 +156,7 @@
+ 
+ bool FontCustomPlatformData::supportsTechnology(const FontTechnology& technology)
+ {
+-    if (DeprecatedGlobalSettings::ldsSafari27Enabled())
++    if (DeprecatedGlobalSettings::ldsSafari27Enabled() || DeprecatedGlobalSettings::ldsOldFontTechEnabled())
+         return technology != FontTechnology::ColorColrv1 && technology != FontTechnology::ColorCbdt
+             && technology != FontTechnology::Incremental && technology != FontTechnology::FeaturesGraphite;
+     // FIXME: define supported technologies for this platform (webkit.org/b/256310).

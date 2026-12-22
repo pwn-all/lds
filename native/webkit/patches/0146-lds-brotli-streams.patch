@@ -61,17 +61,19 @@ Subject: [PATCH] LDS: Support streaming Brotli compression and decoding on GTK
  #endif
      return compressZlib(input);
  }
-@@ -157,4 +160,35 @@
+@@ -157,4 +160,37 @@
      return compressedData.releaseNonNull();
  }
  
 +#if PLATFORM(GTK)
 +ExceptionOr<Ref<JSC::ArrayBuffer>> CompressionStreamEncoder::compressBrotli(std::span<const uint8_t> input)
 +{
-+    if (!m_brotli)
++    if (!m_brotli) {
 +        m_brotli.reset(BrotliEncoderCreateInstance(nullptr, nullptr, nullptr));
-+    if (!m_brotli)
-+        return Exception { ExceptionCode::OutOfMemoryError };
++        // Apple's libcompression encodes at level 2. The library's default of 11 is for offline use.
++        if (!m_brotli || !BrotliEncoderSetParameter(m_brotli.get(), BROTLI_PARAM_QUALITY, 2))
++            return Exception { ExceptionCode::OutOfMemoryError };
++    }
 +
 +    auto* stream = m_brotli.get();
 +    auto* next = input.data();

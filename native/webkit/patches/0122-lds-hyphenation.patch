@@ -27,7 +27,7 @@ diff --git a/Source/WebCore/platform/text/hyphen/HyphenationLibHyphen.cpp b/Sour
  #include <wtf/Language.h>
  #include <wtf/NeverDestroyed.h>
  #include <wtf/TZoneMallocInlines.h>
-@@ -67,26 +70,66 @@
+@@ -67,26 +70,67 @@
      return StringView(fileName).substring(prefixLength, fileName.length() - prefixLength - suffixLength).convertToASCIILowercaseAtom();
  }
  
@@ -63,8 +63,9 @@ diff --git a/Source/WebCore/platform/text/hyphen/HyphenationLibHyphen.cpp b/Sour
 +
 +static void scanDirectoryForDictionaries(const String& directoryPathString, const HashSet<String>& allowList, HashMap<AtomString, Vector<String>>& availableLocales)
 +{
++    static const bool ordered = getenv("LDS_HYPHENATION_DIR") || getenv("LDS_HYPHENATION_LOCALES");
 +    auto fileNames = FileSystem::listDirectory(directoryPathString);
-+    std::sort(fileNames.begin(), fileNames.end(), [](const String& a, const String& b) {
++    if (ordered) std::sort(fileNames.begin(), fileNames.end(), [](const String& a, const String& b) {
 +        return codePointCompareLessThan(a, b);
 +    });
 +
@@ -92,7 +93,7 @@ diff --git a/Source/WebCore/platform/text/hyphen/HyphenationLibHyphen.cpp b/Sour
 +        if (dividerPosition != notFound) {
 +            auto baseLocale = StringView(localeReplacingUnderscores).left(dividerPosition).toAtomString();
 +            auto& paths = availableLocales.add(baseLocale, Vector<String>()).iterator->value;
-+            if (ldsIsPreferredBaseLocale(localeReplacingUnderscores))
++            if (ordered && ldsIsPreferredBaseLocale(localeReplacingUnderscores))
 +                paths.insert(0, filePath);
 +            else
 +                paths.append(filePath);
@@ -100,7 +101,7 @@ diff --git a/Source/WebCore/platform/text/hyphen/HyphenationLibHyphen.cpp b/Sour
      }
  }
  
-@@ -97,8 +140,25 @@
+@@ -97,8 +141,25 @@
      static HashMap<AtomString, Vector<String>> availableLocales;
  
      if (!scannedLocales) {

@@ -91,6 +91,8 @@ async def test_http2_to_the_browser_then_http3_after_alt_svc_on_a_direct_network
     assert first[:2] == (3, "h2") and first[2]["http_version"] == "h2"  # HTTP/2 leg; the origin's Alt-Svc learnt
     assert second[:2] == (3, "h3") and second[2]["http_version"] == "h3"  # then HTTP/3 to the origin
     assert legacy[:2] == (2, "h3")
+    for echoed in (second[2], expected):  # how the hello is cut into CRYPTO frames is drawn anew for each connection
+        assert echoed["tls"]["initial"].pop("crypto_frames")
     assert second[2]["tls"] == expected["tls"] and second[2]["tls"]["ja4"].startswith("q13")  # curl's Safari model
     assert second[2]["http3"]["settings"] == expected["http3"]["settings"]
 

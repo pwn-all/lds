@@ -16,6 +16,9 @@ from lds.runtime.tls_proxy.profiles import impersonate_for
 from tests.conftest import no_webkitgtk, webkit_or_fail
 
 SAFARI_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Safari/605.1.15"
+# what Safari 27.2 on a Mac sends for a cross-origin fetch with cache: "no-store", in its order
+SAFARI_FETCH = ["accept", "sec-fetch-site", "origin", "pragma", "sec-fetch-mode", "user-agent", "sec-fetch-dest",
+                "cache-control", "accept-language", "priority", "accept-encoding"]  # fmt: skip
 
 # a TLS echo that answers a request with its ClientHello as JSON (ja3_hash, ja4): LDS_TEST_JA3_URL; without one, the
 # JA3 checks skip
@@ -173,7 +176,6 @@ def test_webkits_fetch_reaches_the_origin_with_safaris_headers_in_safaris_order(
     from curl_cffi.const import CurlOpt
 
     from lds.diagnostics.tls_echo import TlsEcho
-    from lds.runtime.tls_proxy.profiles import SAFARI_ORDERS, SAFARI_TAIL
 
     echo = TlsEcho(name="echo.test", cors_origins=("https://capture.example",), loopback_origins=True)
     (tmp_path / "echo.pem").write_bytes(echo.cert_pem)
@@ -216,7 +218,7 @@ def test_webkits_fetch_reaches_the_origin_with_safaris_headers_in_safaris_order(
         echo.close()
     got = json.loads(out["result"])
     names = [k for k, _ in got["http2"]["headers"] if not k.startswith(":")]
-    assert names == [*SAFARI_ORDERS["macos"][1], *SAFARI_TAIL], names
+    assert names == SAFARI_FETCH, names
     sent = dict(got["http2"]["headers"])
     assert sent["priority"] == "u=3, i" and sent["accept-encoding"] == "gzip, deflate, br, zstd"
     assert sent["origin"].startswith("http://127.0.0.1:")
@@ -237,7 +239,6 @@ def test_a_webkit_sessions_capture_page_reads_the_echo_through_its_route(tmp_pat
     from lds.devicelab.tls import Route
     from lds.diagnostics.browser import CAPTURE_PAGE
     from lds.diagnostics.tls_echo import TlsEcho
-    from lds.runtime.tls_proxy.profiles import SAFARI_ORDERS, SAFARI_TAIL
 
     if not CAPTURE_PAGE.is_file():
         pytest.skip("the capture page is not built (npm run build)")
@@ -264,7 +265,7 @@ def test_a_webkit_sessions_capture_page_reads_the_echo_through_its_route(tmp_pat
     seen = doc.value("browser", "http_headers")
     assert isinstance(seen, dict), doc.obs("browser", "http_headers")
     names = [k for k, _ in seen["headers"] if not k.startswith(":")]
-    assert seen["http_version"] == "h2" and names == [*SAFARI_ORDERS["macos"][1], *SAFARI_TAIL], seen
+    assert seen["http_version"] == "h2" and names == SAFARI_FETCH, seen
 
 
 @needs_engine
@@ -387,3 +388,50 @@ def test_websocket_goes_to_the_upstream_never_straight_to_the_target(tmp_path):
     assert answer.startswith(b"HTTP/1.1 502") and b"X-LDS-TLS-Error" in answer, answer
     assert greeting and greeting[0][:1] == b"\x05", greeting  # the upstream got the request (a SOCKS5 greeting)
     assert proxy.last_error
+
+
+@needs_engine
+@pytest.mark.parametrize("partitioned", [False, True])
+def test_a_refused_websocket_keeps_the_sites_status(tmp_path, partitioned):
+    """The browser hears the site's own refusal, after early hints and without what a page may not send on; its cookies
+    only where this proxy keeps them apart by site."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Site(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            self.wfile.write(b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\n")
+            self.send_response(403, "Not for you")
+            self.send_header("Set-Cookie", "a=1; Expires=Fri, 01 Jan 2100 00:00:00 GMT; Path=/")
+            self.send_header("Set-Cookie", "b=2; Path=/")
+            self.send_header("Content-Length", "6")
+            self.end_headers()
+            self.wfile.write(b"secret")
+
+        def log_message(self, *a):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Site)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    port = server.server_address[1]
+    try:
+        with TlsProxy(ca_dir=tmp_path) as proxy:
+            proxy.partitioned_cookies = partitioned
+            s = socket.create_connection(proxy.address, timeout=15)
+            s.sendall(
+                f"GET http://127.0.0.1:{port}/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\n".encode()
+                + b"Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            )
+            got = b""
+            while part := s.recv(4096):
+                got += part
+            s.close()
+    finally:
+        server.shutdown()
+    status, *fields = got.removesuffix(b"\r\n\r\n").split(b"\r\n")
+    assert status == b"HTTP/1.1 403 Not for you", got
+    cookies = [f.split(b": ", 1)[1] for f in fields if f.lower().startswith(b"set-cookie")]
+    assert cookies == ([b"a=1; Expires=Fri, 01 Jan 2100 00:00:00 GMT; Path=/", b"b=2; Path=/"] if partitioned else [])
+    assert b"secret" not in got and b"X-LDS-TLS-Error" not in got, got

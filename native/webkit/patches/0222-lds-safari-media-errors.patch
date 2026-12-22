@@ -1,0 +1,234 @@
+Subject: [PATCH] LDS: keep platform diagnostics out of Safari media and RTC errors
+
+--- a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerMediaEndpoint.cpp
++++ b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerMediaEndpoint.cpp
+@@ -18,6 +18,7 @@
+  */
+ 
+ #include "config.h"
++#include "LDSSafari.h"
+ #include "GStreamerMediaEndpoint.h"
+ 
+ #if USE(GSTREAMER_WEBRTC)
+@@ -874,7 +875,7 @@ void GStreamerMediaEndpoint::doSetLocalDescription(const RTCSessionDescription*
+                     auto errorMessage = makeString("Unable to set local description, error: "_s, unsafeSpan(error->message));
+                     GST_ERROR_OBJECT(m_webrtcBin.get(), "%s", errorMessage.utf8().data());
+                     if (auto peerConnectionBackend = this->peerConnectionBackend())
+-                        peerConnectionBackend->setLocalDescriptionFailed(Exception { ExceptionCode::OperationError, WTF::move(errorMessage) });
++                        peerConnectionBackend->setLocalDescriptionFailed(Exception { ExceptionCode::OperationError, ldsSafari() ? "Unable to set local description"_s : WTF::move(errorMessage) });
+                     return;
+                 }
+                 if (auto peerConnectionBackend = this->peerConnectionBackend())
+@@ -902,7 +903,7 @@ void GStreamerMediaEndpoint::doSetLocalDescription(const RTCSessionDescription*
+                     auto errorMessage = makeString("Unable to set local description, error: "_s, unsafeSpan(error->message));
+                     GST_ERROR_OBJECT(m_webrtcBin.get(), "%s", errorMessage.utf8().data());
+                     if (auto peerConnectionBackend = this->peerConnectionBackend())
+-                        peerConnectionBackend->setLocalDescriptionFailed(Exception { ExceptionCode::OperationError, WTF::move(errorMessage) });
++                        peerConnectionBackend->setLocalDescriptionFailed(Exception { ExceptionCode::OperationError, ldsSafari() ? "Unable to set local description"_s : WTF::move(errorMessage) });
+                     return;
+                 }
+                 if (auto peerConnectionBackend = this->peerConnectionBackend())
+@@ -1012,7 +1013,7 @@ void GStreamerMediaEndpoint::doSetLocalDescription(const RTCSessionDescription*
+                 peerConnectionBackend->setLocalDescriptionFailed(Exception { ExceptionCode::InvalidStateError, "Failed to set local answer sdp: no pending remote description."_s });
+                 return;
+             }
+-            peerConnectionBackend->setLocalDescriptionFailed(Exception { ExceptionCode::OperationError, String::fromUTF8(error->message) });
++            peerConnectionBackend->setLocalDescriptionFailed(Exception { ExceptionCode::OperationError, ldsSafari() ? "Unable to apply session local description"_s : String::fromUTF8(error->message) });
+         } else
+             peerConnectionBackend->setLocalDescriptionFailed(Exception { ExceptionCode::OperationError, "Unable to apply session local description"_s });
+     });
+@@ -2647,7 +2648,7 @@ void GStreamerMediaEndpoint::createSessionDescriptionFailed(RTCSdpType sdpType,
+         if (!peerConnectionBackend)
+             return;
+ 
+-        auto exc = Exception { ExceptionCode::OperationError, error ? String::fromUTF8(error->message) : "Unknown Error"_s };
++        auto exc = Exception { ExceptionCode::OperationError, error && !ldsSafari() ? String::fromUTF8(error->message) : "Unknown Error"_s };
+         if (sdpType == RTCSdpType::Offer) {
+             peerConnectionBackend->createOfferFailed(WTF::move(exc));
+             return;
+--- a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerWebRTCUtils.cpp
++++ b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerWebRTCUtils.cpp
+@@ -18,6 +18,7 @@
+  */
+ 
+ #include "config.h"
++#include "LDSSafari.h"
+ 
+ #if ENABLE(WEB_RTC) && USE(GSTREAMER_WEBRTC)
+ #include "GStreamerWebRTCUtils.h"
+@@ -51,7 +52,7 @@ RefPtr<RTCError> toRTCError(GError* rtcError)
+     auto detail = toRTCErrorDetailType(static_cast<GstWebRTCError>(rtcError->code));
+     if (!detail)
+         return nullptr;
+-    return RTCError::create(*detail, String::fromUTF8(rtcError->message));
++    return RTCError::create(*detail, ldsSafari() ? ""_s : String::fromUTF8(rtcError->message));
+ }
+ 
+ static inline double toWebRTCBitRatePriority(RTCPriorityType priority)
+--- a/Source/WebCore/platform/audio/gstreamer/AudioDecoderGStreamer.cpp
++++ b/Source/WebCore/platform/audio/gstreamer/AudioDecoderGStreamer.cpp
+@@ -87,7 +87,7 @@ private:
+ void GStreamerAudioDecoder::create(const String& codecName, const Config& config, CreateCallback&& callback, OutputCallback&& outputCallback)
+ {
+     if (!ensureGStreamerInitialized()) [[unlikely]] {
+-        callback(makeUnexpected("GStreamer initialization failed"_s));
++        callback(makeUnexpected(ldsSafari() ? "Codec is not supported"_s : "GStreamer initialization failed"_s));
+         return;
+     }
+ 
+@@ -100,7 +100,7 @@ void GStreamerAudioDecoder::create(const String& codecName, const Config& config
+     auto lookupResult = scanner.webCodecsDecoder(codecName);
+     if (!lookupResult) {
+         GST_WARNING("No decoder found for codec %s", codecName.utf8().data());
+-        callback(makeUnexpected(makeString("No decoder found for codec "_s, codecName)));
++        callback(makeUnexpected(ldsSafari() ? "Codec is not supported"_s : makeString("No decoder found for codec "_s, codecName)));
+         return;
+     }
+     GRefPtr<GstElement> element = gst_element_factory_create(lookupResult.factory.get(), nullptr);
+@@ -108,7 +108,7 @@ void GStreamerAudioDecoder::create(const String& codecName, const Config& config
+     Ref decoder = adoptRef(*new GStreamerAudioDecoder(codecName, config, WTF::move(outputCallback), WTF::move(element)));
+     Ref internalDecoder = decoder->m_internalDecoder;
+     if (!internalDecoder->isConfigured()) {
+-        callback(makeUnexpected(makeString("Internal audio decoder failed to configure for codec "_s, codecName)));
++        callback(makeUnexpected(ldsSafari() ? "Codec is not supported"_s : makeString("Internal audio decoder failed to configure for codec "_s, codecName)));
+         return;
+     }
+ 
+--- a/Source/WebCore/platform/audio/gstreamer/AudioEncoderGStreamer.cpp
++++ b/Source/WebCore/platform/audio/gstreamer/AudioEncoderGStreamer.cpp
+@@ -91,7 +91,7 @@ private:
+ Ref<AudioEncoder::CreatePromise> GStreamerAudioEncoder::create(const String& codecName, const AudioEncoder::Config& config, DescriptionCallback&& descriptionCallback, OutputCallback&& outputCallback)
+ {
+     if (!ensureGStreamerInitialized()) [[unlikely]]
+-        return CreatePromise::createAndReject("GStreamer initialization failed"_s);
++        return CreatePromise::createAndReject(ldsSafari() ? "Codec is not supported"_s : "GStreamer initialization failed"_s);
+ 
+     static std::once_flag debugRegisteredFlag;
+     std::call_once(debugRegisteredFlag, [] {
+@@ -130,14 +130,14 @@ Ref<AudioEncoder::CreatePromise> GStreamerAudioEncoder::create(const String& cod
+         auto& scanner = GStreamerRegistryScanner::singleton();
+         auto lookupResult = scanner.isCodecSupported(GStreamerRegistryScanner::Configuration::Encoding, codecName);
+         if (!lookupResult)
+-            return CreatePromise::createAndReject(makeString("No GStreamer encoder found for codec "_s, codecName));
++            return CreatePromise::createAndReject(ldsSafari() ? "Codec is not supported"_s : makeString("No GStreamer encoder found for codec "_s, codecName));
+         element = gst_element_factory_create(lookupResult.factory.get(), nullptr);
+     }
+     auto internalEncoder = GStreamerInternalAudioEncoder::create(WTF::move(descriptionCallback), WTF::move(outputCallback), WTF::move(element));
+     auto error = internalEncoder->initialize(codecName, config);
+     if (!error.isEmpty()) {
+         GST_WARNING("Error creating encoder: %s", error.ascii().data());
+-        return CreatePromise::createAndReject(makeString("GStreamer encoding initialization failed with error: "_s, codecName));
++        return CreatePromise::createAndReject(ldsSafari() ? "Codec is not supported"_s : makeString("GStreamer encoding initialization failed with error: "_s, codecName));
+     }
+     auto encoder = adoptRef(*new GStreamerAudioEncoder(WTF::move(internalEncoder)));
+     return CreatePromise::createAndResolve(WTF::move(encoder));
+--- a/Source/WebCore/platform/graphics/MediaPlayer.cpp
++++ b/Source/WebCore/platform/graphics/MediaPlayer.cpp
+@@ -24,6 +24,7 @@
+  */
+ 
+ #include "config.h"
++#include "LDSSafari.h"
+ #include "MediaPlayer.h"
+ 
+ #if ENABLE(VIDEO)
+@@ -2349,6 +2350,10 @@ String convertEnumerationToString(MediaPlayer::ViewportVisibility enumerationVal
+ 
+ String MediaPlayer::lastErrorMessage() const
+ {
++    // AVFoundation inherits MediaPlayerPrivateInterface's null error
++    // message. HTMLMediaElement supplies its own text after metadata.
++    if (ldsSafari())
++        return { };
+     return m_lastErrorMessage;
+ }
+ 
+--- a/Source/WebCore/platform/graphics/gstreamer/VideoDecoderGStreamer.cpp
++++ b/Source/WebCore/platform/graphics/gstreamer/VideoDecoderGStreamer.cpp
+@@ -103,7 +103,7 @@ private:
+ void GStreamerVideoDecoder::create(const String& codecName, const Config& config, CreateCallback&& callback, OutputCallback&& outputCallback)
+ {
+     if (!ensureGStreamerInitialized()) [[unlikely]] {
+-        callback(makeUnexpected("GStreamer initialization failed"_s));
++        callback(makeUnexpected(ldsSafari() ? "Codec is not supported"_s : "GStreamer initialization failed"_s));
+         return;
+     }
+ 
+@@ -122,14 +122,14 @@ void GStreamerVideoDecoder::create(const String& codecName, const Config& config
+ 
+     if (!lookupResult) {
+         GST_WARNING("No decoder found for codec %s", codecName.utf8().data());
+-        callback(makeUnexpected(makeString("No decoder found for codec "_s, codecName)));
++        callback(makeUnexpected(ldsSafari() ? "Codec is not supported"_s : makeString("No decoder found for codec "_s, codecName)));
+         return;
+     }
+ 
+     GRefPtr<GstElement> element = gst_element_factory_create(lookupResult.factory.get(), nullptr);
+     if (!element) {
+         GST_WARNING("Unable to create decoder for codec %s", codecName.utf8().data());
+-        callback(makeUnexpected(makeString("Unable to create decoder for codec "_s, codecName)));
++        callback(makeUnexpected(ldsSafari() ? "Codec is not supported"_s : makeString("Unable to create decoder for codec "_s, codecName)));
+         return;
+     }
+ 
+@@ -137,7 +137,7 @@ void GStreamerVideoDecoder::create(const String& codecName, const Config& config
+     Ref internalDecoder = decoder->m_internalDecoder;
+     if (!internalDecoder->isConfigured()) {
+         GST_WARNING("Internal video decoder failed to configure for codec %s", codecName.utf8().data());
+-        callback(makeUnexpected(makeString("Internal video decoder failed to configure for codec "_s, codecName)));
++        callback(makeUnexpected(ldsSafari() ? "Codec is not supported"_s : makeString("Internal video decoder failed to configure for codec "_s, codecName)));
+         return;
+     }
+ 
+--- a/Source/WebCore/platform/graphics/gstreamer/VideoEncoderGStreamer.cpp
++++ b/Source/WebCore/platform/graphics/gstreamer/VideoEncoderGStreamer.cpp
+@@ -122,7 +122,7 @@ void GStreamerVideoEncoder::create(const String& codecName, const VideoEncoder::
+ Expected<Ref<GStreamerVideoEncoder>, String> GStreamerVideoEncoder::create(const String& codecName, const VideoEncoder::Config& config, DescriptionCallback&& descriptionCallback, OutputCallback&& outputCallback, bool safariWebCodecs)
+ {
+     if (!ensureGStreamerInitialized()) [[unlikely]]
+-        return makeUnexpected("GStreamer initialization failed"_s);
++        return makeUnexpected(safariWebCodecs ? "Codec is not supported"_s : "GStreamer initialization failed"_s);
+ 
+     static std::once_flag debugRegisteredFlag;
+     std::call_once(debugRegisteredFlag, [] {
+@@ -131,14 +131,14 @@ Expected<Ref<GStreamerVideoEncoder>, String> GStreamerVideoEncoder::create(const
+     registerWebKitGStreamerVideoEncoder();
+     auto& scanner = GStreamerRegistryScanner::singleton();
+     if (!scanner.isCodecSupported(GStreamerRegistryScanner::Configuration::Encoding, codecName))
+-        return makeUnexpected(makeString("No GStreamer encoder found for codec "_s, codecName));
++        return makeUnexpected(safariWebCodecs ? "Codec is not supported"_s : makeString("No GStreamer encoder found for codec "_s, codecName));
+     auto encoder = adoptRef(*new GStreamerVideoEncoder(config, WTF::move(descriptionCallback), WTF::move(outputCallback)));
+ 
+     Ref internalEncoder = encoder->m_internalEncoder;
+     auto error = internalEncoder->initialize(codecName, safariWebCodecs);
+     if (!error.isEmpty()) {
+         GST_WARNING("Error creating encoder: %s", error.ascii().data());
+-        return makeUnexpected(makeString("GStreamer encoding initialization failed with error: "_s, error));
++        return makeUnexpected(safariWebCodecs ? "Codec is not supported"_s : makeString("GStreamer encoding initialization failed with error: "_s, error));
+     }
+ 
+     return encoder;
+--- a/Source/WebCore/workers/service/server/SWServerJobQueue.cpp
++++ b/Source/WebCore/workers/service/server/SWServerJobQueue.cpp
+@@ -24,6 +24,7 @@
+  */
+ 
+ #include "config.h"
++#include "LDSSafari.h"
+ #include "SWServerJobQueue.h"
+ 
+ #include "ExceptionData.h"
+@@ -85,7 +86,12 @@ void SWServerJobQueue::scriptFetchFinished(const ServiceWorkerJobDataIdentifier&
+ 
+     if (!result.error.isNull()) {
+         // Invoke Reject Job Promise with job and TypeError.
+-        server->rejectJob(job, ExceptionData { ExceptionCode::TypeError, makeString("Script URL "_s, job.scriptURL.string(), " fetch resulted in error: "_s, result.error.localizedDescription()) });
++        // Soup propagates the GError domain and diagnostic. Keep WebCore's
++        // own service worker response validation errors intact.
++        auto& domain = result.error.domain();
++        bool systemError = ldsSafari() && (domain.startsWith("g-"_s) || domain.startsWith("soup-"_s));
++        auto description = systemError ? result.error.sanitizedDescription() : result.error.localizedDescription();
++        server->rejectJob(job, ExceptionData { ExceptionCode::TypeError, makeString("Script URL "_s, job.scriptURL.string(), " fetch resulted in error: "_s, description) });
+ 
+         // If newestWorker is null, invoke Clear Registration algorithm passing registration as its argument.
+         if (!newestWorker)

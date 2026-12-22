@@ -75,3 +75,30 @@ async function run() {
         text = f"1 error generated while compiling the shader:\n1:{offset}: {message}"
         expected.append([["GPUValidationError", text] if message else None, errors, errors])
     assert both(url, script.replace("SHADERS", json.dumps([s[0] for s in SHADERS]))) == [[expected, []]] * 2
+
+
+def test_media_errors(url):  # noqa: F811
+    needs("safari_messages", "0221")
+    script = """
+    const junk = new Uint8Array(64).fill(7);
+    async function fail(doc) {
+        const video = doc.createElement('video');
+        const blob = URL.createObjectURL(new Blob([junk], {type:'video/mp4'}));
+        try {
+            const failed = new Promise(resolve => video.onerror = resolve);
+            video.src = blob;
+            await failed;
+            return [video.error.code, video.error.message];
+        } finally {
+            video.removeAttribute('src');
+            video.load();
+            URL.revokeObjectURL(blob);
+        }
+    }
+    const frame = document.body.appendChild(document.createElement('iframe'));
+    const audio = new OfflineAudioContext(1, 1, 44100);
+    return JSON.stringify([await fail(document), await fail(frame.contentDocument),
+        await audio.decodeAudioData(junk.buffer).then(() => 'ok', e => [e.name, e.message])]);
+    """
+    result = webkit.run({}, url, action="call_async", device=DEVICE, timeout_ms=60000, script=script)
+    assert json.loads(result["result"]) == [[4, ""], [4, ""], ["EncodingError", "Decoding failed"]]

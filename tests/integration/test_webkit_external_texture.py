@@ -62,6 +62,9 @@ async function run() {
         d.pushErrorScope('validation');
         const tex = d.importExternalTexture({source});
         const again = d.importExternalTexture({source});
+        tex.label = 'first';
+        if (video ? tex !== again : tex === again || again.label !== '')
+            return 'unexpected repeated import identity or label';
         const cg = d.createBindGroup({layout,entries:[
             {binding:0,resource:tex},{binding:1,resource:{buffer:out}}]});
         const rg = d.createBindGroup({layout:render.getBindGroupLayout(0),entries:[

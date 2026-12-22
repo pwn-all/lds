@@ -1,0 +1,79 @@
+Subject: [PATCH] LDS: keep VideoFrame import identities and labels independent
+
+--- a/Source/WebCore/Modules/WebGPU/GPUDevice.cpp
++++ b/Source/WebCore/Modules/WebGPU/GPUDevice.cpp
+@@ -446,8 +446,14 @@ ExceptionOr<Ref<GPUExternalTexture>> GPUDevice::importExternalTexture(GPUExterna
+             if (codecs->isDetached())
+                 return failed();
+             for (auto& entry : codecs->m_externalTextures) {
+-                if (entry.first.ptr() == m_backing.ptr() && entry.second->displayP3() == frame.displayP3)
+-                    return entry.second.copyRef();
++                if (entry.first.ptr() != m_backing.ptr() || entry.second->displayP3() != frame.displayP3)
++                    continue;
++                // A VideoFrame import has its own JS identity and label. Its
++                // immutable pixels and close signal belong to the frame.
++                Ref texture = GPUExternalTexture::create(Ref { entry.second->backing() });
++                texture->setVideoFrameLabel(descriptor.label);
++                texture->setDisplayP3(frame.displayP3);
++                return texture;
+             }
+             source = codecs->internalFrame();
+             auto& data = codecs->data();
+@@ -471,6 +477,7 @@ ExceptionOr<Ref<GPUExternalTexture>> GPUDevice::importExternalTexture(GPUExterna
+         Ref result = GPUExternalTexture::create(backing.releaseNonNull());
+         result->setDisplayP3(frame.displayP3);
+         if (codecs) {
++            result->setVideoFrameLabel(descriptor.label);
+             codecs->m_externalTextures.append(std::make_pair(m_backing.copyRef(), result.copyRef()));
+             return result;
+         }
+--- a/Source/WebCore/Modules/WebGPU/GPUExternalTexture.cpp
++++ b/Source/WebCore/Modules/WebGPU/GPUExternalTexture.cpp
+@@ -30,11 +30,21 @@ namespace WebCore {
+ 
+ String GPUExternalTexture::label() const
+ {
++#if USE(DAWN) && PLATFORM(GTK)
++    if (m_videoFrameLabel)
++        return *m_videoFrameLabel;
++#endif
+     return m_backing->label();
+ }
+ 
+ void GPUExternalTexture::setLabel(String&& label)
+ {
++#if USE(DAWN) && PLATFORM(GTK)
++    if (m_videoFrameLabel) {
++        m_videoFrameLabel = WTF::move(label);
++        return;
++    }
++#endif
+     m_backing->setLabel(WTF::move(label));
+ }
+ 
+--- a/Source/WebCore/Modules/WebGPU/GPUExternalTexture.h
++++ b/Source/WebCore/Modules/WebGPU/GPUExternalTexture.h
+@@ -26,6 +26,7 @@
+ #pragma once
+ 
+ #include "WebGPUExternalTexture.h"
++#include <optional>
+ #include <wtf/Ref.h>
+ #include <wtf/RefCountedAndCanMakeWeakPtr.h>
+ #include <wtf/WeakPtr.h>
+@@ -49,6 +50,7 @@ public:
+     void undestroy();
+ 
+ #if USE(DAWN) && PLATFORM(GTK)
++    void setVideoFrameLabel(const String& label) { m_videoFrameLabel = label; }
+     bool displayP3() const { return m_displayP3; }
+     void setDisplayP3(bool value) { m_displayP3 = value; }
+ #endif
+@@ -61,6 +63,7 @@ private:
+ 
+     const Ref<WebGPU::ExternalTexture> m_backing;
+ #if USE(DAWN) && PLATFORM(GTK)
++    std::optional<String> m_videoFrameLabel;
+     bool m_displayP3 { false };
+ #endif
+ };

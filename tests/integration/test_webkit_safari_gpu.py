@@ -133,7 +133,7 @@ async function run() {
     for (let format=0x8c00;format<=0x8c03;format++) {
         const data = new Uint32Array(8);
         for (let i=1;i<8;i+=2) data[i]=0x83F0FC00;
-        gl.compressedTexImage2D(gl.TEXTURE_2D,0,format,format&1 ? 16 : 8,8,0,new Uint8Array(data.buffer));
+        gl.compressedTexImage2D(gl.TEXTURE_2D,0,format,8,8,0,new Uint8Array(data.buffer));
         for (const mode of [ext.FIRST_VERTEX_CONVENTION_WEBGL,ext.LAST_VERTEX_CONVENTION_WEBGL]) {
             ext.provokingVertexWEBGL(mode);
             gl.drawArrays(gl.TRIANGLES,0,3);
@@ -212,3 +212,114 @@ def test_debug_shader_translation(url):  # noqa: F811
         False,
     ]
     assert json.loads(out["result"]) == [expected, expected]
+
+ARITHMETIC = """
+async function run() {
+    const adapter = await navigator.gpu.requestAdapter(), device = await adapter.requestDevice();
+    const module = device.createShaderModule({code:`
+        @group(0) @binding(0) var<storage,read_write> bits:array<u32>;
+        @group(0) @binding(1) var<uniform> a:vec4f;
+        @compute @workgroup_size(1) fn main() {
+            bits[0] = bitcast<u32>(fma(a.x,a.x,a.y));
+            bits[1] = bitcast<u32>(a.x*a.x+a.y);
+            bits[2] = bitcast<u32>(a.w/a.w);
+            bits[3] = bitcast<u32>(sqrt(-a.x));
+            bits[4] = bitcast<u32>(log(a.w));
+            bits[5] = bitcast<u32>(atan2(a.w,a.w));
+            bits[6] = bitcast<u32>(tanh(a.x*90.0));
+            bits[7] = bitcast<u32>(length(vec3f(a.x,2,3)));
+            bits[8] = bitcast<u32>(length(vec3f(a.w)));
+            bits[9] = bitcast<u32>(sqrt(a.z));
+        }`});
+    const pipeline = await device.createComputePipelineAsync({layout:'auto',compute:{module,entryPoint:'main'}});
+    const input = device.createBuffer({size:16,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});
+    const output = device.createBuffer({size:40,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC});
+    const read = device.createBuffer({size:40,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
+    device.queue.writeBuffer(input,0,new Float32Array([1+2**-23,-(1+2**-22),4,0]));
+    const encoder = device.createCommandEncoder(), pass = encoder.beginComputePass();
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0,device.createBindGroup({layout:pipeline.getBindGroupLayout(0),
+        entries:[{binding:0,resource:{buffer:output}},{binding:1,resource:{buffer:input}}]}));
+    pass.dispatchWorkgroups(1);
+    pass.end();
+    encoder.copyBufferToBuffer(output,0,read,0,40);
+    device.queue.submit([encoder.finish()]);
+    await read.mapAsync(GPUMapMode.READ);
+    return [...new Uint32Array(read.getMappedRange())];
+}
+"""
+
+
+def test_compute_arithmetic(url):  # noqa: F811
+    needs("safari_gpu", "0190")
+    out = webkit.run(
+        {},
+        url,
+        action="call_async",
+        script=ARITHMETIC + BOTH,
+        device={"webgpu": True, "safari272": "mac", "safari27": "mac"},
+        timeout_ms=60000,
+    )
+    nan = 0x7FC00000
+    expected = [0x28800000, 0, nan, 0, 0xFF800000, nan, nan, 0x406F7750, 0, 0x40000000]
+    assert json.loads(out["result"]) == [expected, expected]
+
+
+POINT = """
+async function run() {
+    const gl = new OffscreenCanvas(4,4).getContext('webgl2');
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,gl.createBuffer());
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,new Uint32Array([0xfffffffe]),gl.STATIC_DRAW);
+    const colors = [];
+    for (const precision of ['lowp','mediump','highp']) {
+        const prog = gl.createProgram();
+        for (const [type,src] of [[gl.VERTEX_SHADER,`
+            flat out highp float v;
+            void main() {
+                v=test();
+                gl_PointSize=4.0;
+                gl_Position=vec4(0,0,0,1);
+                if (uint(gl_VertexID)!=4294967294u) gl_Position.x=4.0;
+            }`],[gl.FRAGMENT_SHADER,`
+            flat in highp float v;
+            out highp vec4 color;
+            void main(){ color=vec4(v,test(),0.0,1.0); }`]]) {
+            const s=gl.createShader(type);
+            gl.shaderSource(s,`#version 300 es
+                precision ${precision} float;
+                uniform float a, b, k;
+                highp float test() { float s=a+exp2(-k); return s-b>0.0 ? 1.0 : 0.0; }
+                ` + src);
+            gl.compileShader(s);
+            gl.attachShader(prog,s);
+        }
+        gl.linkProgram(prog);
+        gl.useProgram(prog);
+        gl.uniform1f(gl.getUniformLocation(prog,'a'),1);
+        gl.uniform1f(gl.getUniformLocation(prog,'k'),32);
+        for (const b of [1,2]) {
+            gl.uniform1f(gl.getUniformLocation(prog,'b'),b);
+            gl.clear(gl.COLOR_BUFFER_BIT);
+            gl.drawElements(gl.POINTS,1,gl.UNSIGNED_INT,0);
+            const v=new Uint8Array(4);
+            gl.readPixels(1,1,1,1,gl.RGBA,gl.UNSIGNED_BYTE,v);
+            colors.push(v[0]>240,v[1]>240);
+        }
+    }
+    return [colors,gl.getError()];
+}
+"""
+
+
+def test_maximum_element_index_and_precision(url):  # noqa: F811
+    needs("safari_gpu", "0190")
+    out = webkit.run(
+        {},
+        url,
+        action="call_async",
+        script=POINT + BOTH,
+        webgl={"workers": True},
+        device={"safari272": "ios"},
+        timeout_ms=60000,
+    )
+    assert json.loads(out["result"]) == [[[True, True, False, False] * 3, 0]] * 2

@@ -1,0 +1,217 @@
+Subject: [PATCH] LDS: safari shader arithmetic
+
+--- a/src/Pipeline/ShaderCore.hpp
++++ b/src/Pipeline/ShaderCore.hpp
+@@ -111,6 +111,19 @@ struct LdsRender
+ };
+ const LdsRender &GetLdsRender();
+ 
++// Only arithmetic results are canonicalized. Loads, bitcasts and copies
++// preserve every payload bit, including NaNs used to transport integer data.
++inline RValue<SIMD::Float> LdsSelectFloat(RValue<SIMD::Int> mask, RValue<SIMD::Float> yes,
++                                         RValue<SIMD::Float> no)
++{
++	return As<SIMD::Float>((mask & As<SIMD::Int>(yes)) | (~mask & As<SIMD::Int>(no)));
++}
++
++inline RValue<SIMD::Float> LdsCanonicalFloat(RValue<SIMD::Float> value)
++{
++	return LdsSelectFloat(IsNan(value), As<SIMD::Float>(SIMD::Int(0x7FC00000)), value);
++}
++
+ // Vulkan 'SPIR-V Extended Instructions for GLSL' (GLSL.std.450) compliant transcendental functions
+ RValue<SIMD::Float> Sin(RValue<SIMD::Float> x, bool relaxedPrecision);
+ RValue<SIMD::Float> Cos(RValue<SIMD::Float> x, bool relaxedPrecision);
+--- a/src/Pipeline/SpirvShaderArithmetic.cpp
++++ b/src/Pipeline/SpirvShaderArithmetic.cpp
+@@ -451,18 +451,55 @@ void SpirvEmitter::EmitBinaryOp(Spirv::InsnIterator insn)
+ 			dst.move(i, CmpLE(lhs.Int(i), rhs.Int(i)));
+ 			break;
+ 		case spv::OpFAdd:
+-			dst.move(i, lhs.Float(i) + rhs.Float(i));
++			{
++				auto result = lhs.Float(i) + rhs.Float(i);
++				dst.move(i, vk::LdsSafariGPU() ? LdsCanonicalFloat(result) : result);
++			}
+ 			break;
+ 		case spv::OpFSub:
+-			dst.move(i, lhs.Float(i) - rhs.Float(i));
++			{
++				auto difference = lhs.Float(i) - rhs.Float(i);
++				if(!vk::LdsSafariGPU())
++				{
++					dst.move(i, difference);
++					break;
++				}
++
++				// Fast math in graphics shaders may cancel equal uniform terms
++				// in (a + x) - b. Keep the small addend before rounding the sum.
++				auto uniform = [&](uint32_t id) {
++					auto load = shader.getObject(id).definition;
++					return load.opcode() == spv::OpLoad &&
++					       shader.getObjectType(load.word(3)).storageClass == spv::StorageClassUniform;
++				};
++				auto sum = shader.getObject(insn.word(3)).definition;
++				if(shader.executionModel != spv::ExecutionModelGLCompute &&
++				   sum.opcode() == spv::OpFAdd && uniform(insn.word(4)) && uniform(sum.word(3)))
++				{
++					auto base = Operand(shader, *this, sum.word(3)).Float(i);
++					auto addend = Operand(shader, *this, sum.word(4)).Float(i);
++					auto cancel = CmpEQ(base, rhs.Float(i)) & ~IsInf(base);
++					dst.move(i, LdsCanonicalFloat(LdsSelectFloat(cancel, addend, difference)));
++				}
++				else
++				{
++					dst.move(i, LdsCanonicalFloat(difference));
++				}
++			}
+ 			break;
+ 		case spv::OpFMul:
+-			dst.move(i, lhs.Float(i) * rhs.Float(i));
++			{
++				auto result = lhs.Float(i) * rhs.Float(i);
++				dst.move(i, vk::LdsSafariGPU() ? LdsCanonicalFloat(result) : result);
++			}
+ 			break;
+ 		case spv::OpFDiv:
+ 			// TODO(b/169760262): Optimize using reciprocal instructions (2.5 ULP).
+ 			// TODO(b/222218659): Optimize for RelaxedPrecision (2.5 ULP).
+-			dst.move(i, lhs.Float(i) / rhs.Float(i));
++			{
++				auto result = lhs.Float(i) / rhs.Float(i);
++				dst.move(i, vk::LdsSafariGPU() ? LdsCanonicalFloat(result) : result);
++			}
+ 			break;
+ 		case spv::OpFMod:
+ 			// TODO(b/126873455): Inaccurate for values greater than 2^24.
+--- a/src/Pipeline/SpirvShaderGLSLstd450.cpp
++++ b/src/Pipeline/SpirvShaderGLSLstd450.cpp
+@@ -110,7 +110,7 @@ void SpirvEmitter::EmitExtGLSLstd450(Spirv::InsnIterator insn)
+ 					const char *output = std::getenv("LDS_ANGLE_SHADER_OUTPUT");
+ 					return output && std::string_view(output) == "msl:apple";
+ 				}();
+-				if(apple && GetLdsRender().mathPrecise)
++				if((apple || vk::LdsSafariGPU()) && GetLdsRender().mathPrecise)
+ 				{
+ 					auto x = src.Float(i);
+ 					auto whole = Trunc(x);
+@@ -339,7 +339,19 @@ void SpirvEmitter::EmitExtGLSLstd450(Spirv::InsnIterator insn)
+ 			SIMD::Float d = FDot(shader.getObjectType(insn.word(5)).componentCount, x, x);
+ 			Spirv::Decorations r = shader.GetDecorationsForId(insn.resultId());
+ 
+-			dst.move(0, Sqrt(d, r.RelaxedPrecision));
++			auto root = Sqrt(d, r.RelaxedPrecision);
++			if(vk::LdsSafariGPU())
++			{
++				// Use the reciprocal length used by normalize. Keep zero
++				// and infinity out of the indeterminate product.
++				auto special = CmpEQ(d, SIMD::Float(0.0f)) | IsInf(d);
++				auto length = d * (SIMD::Float(1.0f) / root);
++				dst.move(0, LdsCanonicalFloat(LdsSelectFloat(special, root, length)));
++			}
++			else
++			{
++				dst.move(0, root);
++			}
+ 		}
+ 		break;
+ 	case GLSLstd450Normalize:
+@@ -506,7 +518,15 @@ void SpirvEmitter::EmitExtGLSLstd450(Spirv::InsnIterator insn)
+ 			auto c = Operand(shader, *this, insn.word(7));
+ 			for(auto i = 0u; i < type.componentCount; i++)
+ 			{
+-				dst.move(i, MulAdd(a.Float(i), b.Float(i), c.Float(i)));
++				// Only the explicit fused operation rounds once.
++				if(vk::LdsSafariGPU())
++				{
++					dst.move(i, LdsCanonicalFloat(rr::FMA(a.Float(i), b.Float(i), c.Float(i))));
++				}
++				else
++				{
++					dst.move(i, MulAdd(a.Float(i), b.Float(i), c.Float(i)));
++				}
+ 			}
+ 		}
+ 		break;
+@@ -663,7 +683,8 @@ void SpirvEmitter::EmitExtGLSLstd450(Spirv::InsnIterator insn)
+ 
+ 			for(auto i = 0u; i < type.componentCount; i++)
+ 			{
+-				dst.move(i, Tanh(val.Float(i), d.RelaxedPrecision));
++				auto result = Tanh(val.Float(i), d.RelaxedPrecision);
++				dst.move(i, vk::LdsSafariGPU() ? LdsCanonicalFloat(result) : result);
+ 			}
+ 		}
+ 		break;
+@@ -708,7 +729,16 @@ void SpirvEmitter::EmitExtGLSLstd450(Spirv::InsnIterator insn)
+ 
+ 			for(auto i = 0u; i < type.componentCount; i++)
+ 			{
+-				dst.move(i, Atan2(x.Float(i), y.Float(i), d.RelaxedPrecision));
++				auto result = Atan2(x.Float(i), y.Float(i), d.RelaxedPrecision);
++				if(vk::LdsSafariGPU())
++				{
++					auto special = CmpEQ(x.Float(i), SIMD::Float(0.0f)) & CmpEQ(y.Float(i), SIMD::Float(0.0f));
++					dst.move(i, LdsCanonicalFloat(LdsSelectFloat(special, As<SIMD::Float>(SIMD::Int(0x7FC00000)), result)));
++				}
++				else
++				{
++					dst.move(i, result);
++				}
+ 			}
+ 		}
+ 		break;
+@@ -742,7 +772,16 @@ void SpirvEmitter::EmitExtGLSLstd450(Spirv::InsnIterator insn)
+ 
+ 			for(auto i = 0u; i < type.componentCount; i++)
+ 			{
+-				dst.move(i, Log(val.Float(i), d.RelaxedPrecision));
++				auto result = Log(val.Float(i), d.RelaxedPrecision);
++				if(vk::LdsSafariGPU())
++				{
++					auto special = CmpEQ(val.Float(i), SIMD::Float(0.0f));
++					dst.move(i, LdsCanonicalFloat(LdsSelectFloat(special, As<SIMD::Float>(SIMD::UInt(0xFF800000u)), result)));
++				}
++				else
++				{
++					dst.move(i, result);
++				}
+ 			}
+ 		}
+ 		break;
+@@ -764,7 +803,16 @@ void SpirvEmitter::EmitExtGLSLstd450(Spirv::InsnIterator insn)
+ 
+ 			for(auto i = 0u; i < type.componentCount; i++)
+ 			{
+-				dst.move(i, Log2(val.Float(i), d.RelaxedPrecision));
++				auto result = Log2(val.Float(i), d.RelaxedPrecision);
++				if(vk::LdsSafariGPU())
++				{
++					auto special = CmpEQ(val.Float(i), SIMD::Float(0.0f));
++					dst.move(i, LdsCanonicalFloat(LdsSelectFloat(special, As<SIMD::Float>(SIMD::UInt(0xFF800000u)), result)));
++				}
++				else
++				{
++					dst.move(i, result);
++				}
+ 			}
+ 		}
+ 		break;
+@@ -775,7 +823,16 @@ void SpirvEmitter::EmitExtGLSLstd450(Spirv::InsnIterator insn)
+ 
+ 			for(auto i = 0u; i < type.componentCount; i++)
+ 			{
+-				dst.move(i, Sqrt(val.Float(i), d.RelaxedPrecision));
++				auto result = Sqrt(val.Float(i), d.RelaxedPrecision);
++				if(vk::LdsSafariGPU())
++				{
++					auto special = CmpLT(val.Float(i), SIMD::Float(0.0f));
++					dst.move(i, LdsCanonicalFloat(LdsSelectFloat(special, SIMD::Float(0.0f), result)));
++				}
++				else
++				{
++					dst.move(i, result);
++				}
+ 			}
+ 		}
+ 		break;

@@ -1,0 +1,90 @@
+Subject: [PATCH] LDS: safari webgpu
+
+LDS-Features: safari_gpu
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUAdapterImpl.cpp
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUAdapterImpl.cpp
+@@ -119,6 +119,12 @@ static Vector<String> ownFeatureNames(WGPUAdapter adapter, ConvertToBackingConte
+             result.append(WTF::move(name));
+     }
+     wgpuSupportedFeaturesFreeMembers(supported);
++    // Safari names the float render targets provided by Dawn core. Blending
++    // on 32-bit channels still requires the separate float32-blendable feature.
++    if (ldsEnvironment("LDS_SAFARI_GPU") && wgpuAdapterHasFeature(adapter, WGPUFeatureName_CoreFeaturesAndLimits)) {
++        result.append("float16-renderable"_s);
++        result.append("float32-renderable"_s);
++    }
+     return result;
+ }
+ 
+@@ -337,7 +343,18 @@ void AdapterImpl::requestDevice(const DeviceDescriptor& descriptor, CompletionHa
+     Ref convertToBackingContext = m_convertToBackingContext;
+ 
+     Vector<WGPUFeatureName> features;
++    Vector<String> requestedFeatureNames;
+     for (auto featureName : descriptor.requiredFeatures) {
++        if (featureName == FeatureName::Float16Renderable || featureName == FeatureName::Float32Renderable) {
++            String name = featureName == FeatureName::Float16Renderable ? "float16-renderable"_s : "float32-renderable"_s;
++            if (!this->features().features().contains(name)) {
++                callback(nullptr);
++                return;
++            }
++            if (!requestedFeatureNames.contains(name))
++                requestedFeatureNames.append(WTF::move(name));
++            continue;
++        }
+         auto feature = convertToBackingContext->convertToBacking(featureName);
+         if (feature == WGPUFeatureName_Force32) {
+             callback(nullptr);
+@@ -452,7 +469,6 @@ void AdapterImpl::requestDevice(const DeviceDescriptor& descriptor, CompletionHa
+         .userdata2 = nullptr,
+     };
+ 
+-    Vector<String> requestedFeatureNames;
+     for (auto feature : features) {
+         if (auto name = convertToBackingContext->featureName(feature); !name.isNull())
+             requestedFeatureNames.append(WTF::move(name));
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUCreateImpl.cpp
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUCreateImpl.cpp
+@@ -57,6 +57,13 @@ RefPtr<GPU> create(ScheduleWorkFunction&& scheduleWorkFunction, const WebCore::P
+         .requiredFeatures = &timedWaitAny,
+         .requiredLimits = nullptr,
+     };
++    const char* blocked[] = { "subgroup_id", "subgroup_uniformity" };
++    WGPUDawnWGSLBlocklist blocklist = WGPU_DAWN_WGSL_BLOCKLIST_INIT;
++    if (getenv("LDS_SAFARI_GPU") && !getenv("LDS_SAFARI_WGSL_SUBGROUPS")) {
++        blocklist.blocklistedFeatures = blocked;
++        blocklist.blocklistedFeatureCount = std::size(blocked);
++        descriptor.nextInChain = &blocklist.chain;
++    }
+     auto instance = adoptWebGPU(wgpuCreateInstance(&descriptor));
+     if (!instance)
+         return nullptr;
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUImpl.cpp
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUImpl.cpp
+@@ -69,7 +69,10 @@ void GPUImpl::requestAdapter(const RequestAdapterOptions& options, CompletionHan
+         .backendType = WGPUBackendType_Vulkan,
+         .compatibleSurface = nullptr,
+     };
+-    UNUSED_PARAM(options); // one adapter, whatever the page prefers: Safari's Metal adapter has no fallback either
++    if (options.forceFallbackAdapter && getenv("LDS_SAFARI_GPU")) {
++        callback(nullptr);
++        return;
++    }
+     using Handler = Function<void(WGPURequestAdapterStatus, WGPUAdapter)>;
+     auto* handler = new Handler([convertToBackingContext, callback = WTF::move(callback)](WGPURequestAdapterStatus status, WGPUAdapter adapter) mutable {
+         WGPUAdapterInfo info = WGPU_ADAPTER_INFO_INIT;
+--- a/Source/WebCore/Modules/WebGPU/WGSLLanguageFeatures.cpp
++++ b/Source/WebCore/Modules/WebGPU/WGSLLanguageFeatures.cpp
+@@ -35,8 +35,10 @@ void WGSLLanguageFeatures::initializeSetLike(DOMSetAdapter& set) const
+     set.add<IDLDOMString>("packed_4x8_integer_dot_product"_s);
+     set.add<IDLDOMString>("pointer_composite_access"_s);
+     set.add<IDLDOMString>("readonly_and_readwrite_storage_textures"_s);
+-    set.add<IDLDOMString>("subgroup_id"_s);
+-    set.add<IDLDOMString>("subgroup_uniformity"_s);
++    if (!getenv("LDS_SAFARI_GPU") || getenv("LDS_SAFARI_WGSL_SUBGROUPS")) {
++        set.add<IDLDOMString>("subgroup_id"_s);
++        set.add<IDLDOMString>("subgroup_uniformity"_s);
++    }
+     set.add<IDLDOMString>("texture_formats_tier1"_s);
+     set.add<IDLDOMString>("unrestricted_pointer_parameters"_s);
+ }

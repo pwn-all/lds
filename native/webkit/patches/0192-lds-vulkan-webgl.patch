@@ -1,0 +1,123 @@
+Subject: [PATCH] LDS: vulkan webgl
+
+--- a/Source/ThirdParty/ANGLE/src/libANGLE/renderer/vulkan/ContextVk.cpp
++++ b/Source/ThirdParty/ANGLE/src/libANGLE/renderer/vulkan/ContextVk.cpp
+@@ -5908,6 +5908,9 @@ angle::Result ContextVk::syncState(const gl::Context *context,
+                 break;
+             }
+             case gl::state::DIRTY_BIT_PROVOKING_VERTEX:
++                mGraphicsPipelineDesc->updateProvokingVertex(
++                    &mGraphicsPipelineTransition, glState.getProvokingVertex() ==
++                                                     gl::ProvokingVertexConvention::FirstVertexConvention);
+                 break;
+             case gl::state::DIRTY_BIT_CLIP_CONTROL:
+                 updateViewport(vk::GetImpl(glState.getDrawFramebuffer()), glState.getViewport(),
+--- a/Source/ThirdParty/ANGLE/src/libANGLE/renderer/vulkan/vk_cache_utils.cpp
++++ b/Source/ThirdParty/ANGLE/src/libANGLE/renderer/vulkan/vk_cache_utils.cpp
+@@ -3423,7 +3423,7 @@ void GraphicsPipelineDesc::initDefaults(const ErrorContext *context,
+         mShaders.shaders.bits.depthWrite                        = 0;
+         mShaders.shaders.bits.stencilTest                       = 0;
+         mShaders.shaders.bits.nonZeroStencilWriteMaskWorkaround = 0;
+-        mShaders.shaders.bits.padding                           = 0;
++        mShaders.shaders.bits.provokeFirst                      = 0;
+         SetBitField(mShaders.shaders.bits.depthCompareOp, VK_COMPARE_OP_LESS);
+         mShaders.shaders.emulatedDitherControl = 0;
+         mShaders.shaders.padding               = 0;
+@@ -4025,13 +4025,14 @@ void GraphicsPipelineDesc::initializePipelineShadersState(
+         pNextPtr                                        = &stateOut->rasterLineState.pNext;
+     }
+ 
+-    // Always set provoking vertex mode to last if available.
++    // The convention is part of the cached rasterization state.
+     if (context->getFeatures().provokingVertex.enabled)
+     {
+         stateOut->provokingVertexState.sType =
+             VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT;
+         stateOut->provokingVertexState.provokingVertexMode =
+-            VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
++            mShaders.shaders.bits.provokeFirst ? VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT
++                                               : VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
+         *pNextPtr = &stateOut->provokingVertexState;
+         pNextPtr  = &stateOut->provokingVertexState.pNext;
+     }
+@@ -4382,6 +4383,13 @@ void GraphicsPipelineDesc::updatePrimitiveRestartEnabled(GraphicsPipelineTransit
+     transition->set(ANGLE_GET_TRANSITION_BIT(mVertexInput.inputAssembly.bits));
+ }
+ 
++void GraphicsPipelineDesc::updateProvokingVertex(GraphicsPipelineTransitionBits *transition,
++                                                  bool first)
++{
++    mShaders.shaders.bits.provokeFirst = first;
++    transition->set(ANGLE_GET_TRANSITION_BIT(mShaders.shaders.bits));
++}
++
+ void GraphicsPipelineDesc::updatePolygonMode(GraphicsPipelineTransitionBits *transition,
+                                              gl::PolygonMode polygonMode)
+ {
+--- a/Source/ThirdParty/ANGLE/src/libANGLE/renderer/vulkan/vk_cache_utils.h
++++ b/Source/ThirdParty/ANGLE/src/libANGLE/renderer/vulkan/vk_cache_utils.h
+@@ -614,7 +614,7 @@ struct PackedPreRasterizationAndFragmentStates final
+         // Whether the pipeline needs access to protected content (shader stages copy)
+         uint32_t isProtectedContext : 1;
+ 
+-        uint32_t padding : 1;
++        uint32_t provokeFirst : 1;
+     } bits;
+ 
+     // Affecting specialization constants
+@@ -972,6 +972,7 @@ class GraphicsPipelineDesc final
+     void updateDepthClipControl(GraphicsPipelineTransitionBits *transition, bool negativeOneToOne);
+ 
+     // Raster states
++    void updateProvokingVertex(GraphicsPipelineTransitionBits *transition, bool first);
+     void updatePolygonMode(GraphicsPipelineTransitionBits *transition, gl::PolygonMode polygonMode);
+     void updateCullMode(GraphicsPipelineTransitionBits *transition,
+                         const gl::RasterizerState &rasterState);
+--- a/Source/ThirdParty/ANGLE/src/libANGLE/renderer/vulkan/vk_caps_utils.cpp
++++ b/Source/ThirdParty/ANGLE/src/libANGLE/renderer/vulkan/vk_caps_utils.cpp
+@@ -644,7 +644,12 @@ void Renderer::ensureCapsInitialized() const
+     // OpenGL ES 3.2 requires a minimum value of 2^24-1 for GL_MAX_ELEMENT_INDEX.
+     // 2^30-1 is chosen as an arbitrary value larger than the minimum requirement, but
+     // avoiding integer limits and overflows in math.
+-    mNativeCaps.maxElementIndex = (1 << 30) - 1;
++    // WebGL uses buffer-backed attributes. ANGLE validates their limits in
++    // int64_t before drawing and Vulkan consumes unsigned indices directly.
++    const bool safari = !angle::GetEnvironmentVar("LDS_SAFARI_GPU").empty();
++    mNativeCaps.maxElementIndex = safari ? std::min(limitsVk.maxDrawIndexedIndexValue, 0xfffffffeu)
++                                         : (1 << 30) - 1;
++    mNativeExtensions.provokingVertexANGLE = safari && mFeatures.provokingVertex.enabled;
+ 
+     mNativeCaps.max3DTextureSize = rx::LimitToInt(limitsVk.maxImageDimension3D);
+     mNativeCaps.max2DTextureSize =
+@@ -1302,7 +1307,7 @@ void Renderer::ensureCapsInitialized() const
+         mNativeExtensions.clipCullDistanceANGLE = true;
+         mNativeCaps.maxClipDistances            = limitsVk.maxClipDistances;
+ 
+-        if (mPhysicalDeviceFeatures.shaderCullDistance &&
++        if (!safari && mPhysicalDeviceFeatures.shaderCullDistance &&
+             limitsVk.maxCullDistances >= kMaxCullDistancePerSpec &&
+             limitsVk.maxCombinedClipAndCullDistances >= kMaxCombinedClipAndCullDistancePerSpec)
+         {
+--- a/Source/ThirdParty/ANGLE/src/libANGLE/validationES.h
++++ b/Source/ThirdParty/ANGLE/src/libANGLE/validationES.h
+@@ -20,6 +20,7 @@
+ #include <GLES2/gl2.h>
+ #include <GLES3/gl3.h>
+ #include <GLES3/gl31.h>
++#include <cstdlib>
+ 
+ namespace egl
+ {
+@@ -1181,7 +1182,11 @@ ANGLE_INLINE bool ValidateDrawElementsCommon(const Context *context,
+ 
+             // MAX_ELEMENT_INDEX bounds the raw index value, before basevertex is added (GLES 3.2
+             // section 10.5).
+-            if (ANGLE_UNLIKELY(indexRange.end() >= context->getCaps().maxElementIndex))
++            const GLint64 maxIndex = context->getCaps().maxElementIndex;
++            // The largest non-restart index is valid on Safari's Vulkan path.
++            if (ANGLE_UNLIKELY(indexRange.end() >= maxIndex) &&
++                !(indexRange.end() == 0xfffffffeu && maxIndex == 0xfffffffeu &&
++                  std::getenv("LDS_SAFARI_GPU")))
+             {
+                 ANGLE_VALIDATION_ERROR(GL_INVALID_OPERATION, err::kExceedsMaxElement);
+                 return false;

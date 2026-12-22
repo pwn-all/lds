@@ -1,0 +1,465 @@
+Subject: [PATCH] LDS: pvrtc
+
+--- a/Source/ThirdParty/ANGLE/GLESv2.cmake
++++ b/Source/ThirdParty/ANGLE/GLESv2.cmake
+@@ -194,6 +194,7 @@ set(libangle_image_util_sources
+     "src/image_util/copyimage.cpp"
+     "src/image_util/imageformats.cpp"
+     "src/image_util/loadimage.cpp"
++    "src/image_util/loadimage_pvrtc.cpp"
+     "src/image_util/loadimage_astc.cpp"
+     "src/image_util/loadimage_etc.cpp"
+     "src/image_util/loadimage_paletted.cpp"
+--- a/Source/ThirdParty/ANGLE/src/image_util/loadimage.h
++++ b/Source/ThirdParty/ANGLE/src/image_util/loadimage.h
+@@ -1208,6 +1208,35 @@ inline void LoadPalettedToRGBA8(const ImageLoadContext &context,
+                                 size_t outputRowPitch,
+                                 size_t outputDepthPitch);
+ 
++// Local Device Studio (patch 0081): PVRTC1, whole images (no partial updates), decoded to RGBA8
++// (loadimage_pvrtc.cpp); the RGB formats' alpha is 255.
++void LoadPVRTC1ToRGBA8Impl(size_t width,
++                           size_t height,
++                           size_t depth,
++                           bool twoBpp,
++                           bool alpha,
++                           const uint8_t *input,
++                           size_t inputDepthPitch,
++                           uint8_t *output,
++                           size_t outputRowPitch,
++                           size_t outputDepthPitch);
++
++template <uint32_t bpp, bool alpha>
++inline void LoadPVRTC1ToRGBA8(const ImageLoadContext &context,
++                              size_t width,
++                              size_t height,
++                              size_t depth,
++                              const uint8_t *input,
++                              size_t inputRowPitch,
++                              size_t inputDepthPitch,
++                              uint8_t *output,
++                              size_t outputRowPitch,
++                              size_t outputDepthPitch)
++{
++    LoadPVRTC1ToRGBA8Impl(width, height, depth, bpp == 2, alpha, input, inputDepthPitch, output,
++                          outputRowPitch, outputDepthPitch);
++}
++
+ }  // namespace angle
+ 
+ #include "loadimage.inc"
+--- /dev/null
++++ b/Source/ThirdParty/ANGLE/src/image_util/loadimage_pvrtc.cpp
+@@ -0,0 +1,233 @@
++//
++// Copyright 2026 Local Device Studio.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++//
++
++// loadimage_pvrtc.cpp: Local Device Studio (patch 0081). Decodes PVRTC1
++// (GL_IMG_texture_compression_pvrtc) to RGBA8, for a Vulkan device without the format, as the
++// Khronos Data Format Specification's "PVRTC Compressed Texture Image Formats" describes it
++// (derived from Imagination's PVRTC Texture Compression User Guide).
++
++#ifdef UNSAFE_BUFFERS_BUILD
++#    pragma allow_unsafe_buffers
++#endif
++
++#include "image_util/loadimage.h"
++
++#include <algorithm>
++#include <array>
++#include <vector>
++
++namespace angle
++{
++namespace
++{
++
++// A low-resolution image's colour: 5-bit red, green and blue, 4-bit alpha.
++using Color = std::array<int, 4>;
++
++int Expand3(uint32_t v)  // C2C1C0 -> C2C1C0C2C1
++{
++    return static_cast<int>((v << 2) | (v >> 1));
++}
++
++int Expand4(uint32_t v)  // C3C2C1C0 -> C3C2C1C0C3
++{
++    return static_cast<int>((v << 1) | (v >> 3));
++}
++
++// Colour B is bits 31..16 of a word's colour data, colour A bits 15..1 (bit 0 is the modulation
++// flag M); bit 15 of each half is its opacity flag.
++Color UnpackColor(uint32_t half, bool colorB)
++{
++    if (half & 0x8000)  // opaque: RGB 555 (B) or 554 (A)
++    {
++        return {static_cast<int>((half >> 10) & 0x1F), static_cast<int>((half >> 5) & 0x1F),
++                colorB ? static_cast<int>(half & 0x1F) : Expand4((half >> 1) & 0xF), 0xF};
++    }
++    // translucent: ARGB 3444 (B) or 3443 (A); the 3-bit alpha is padded with a zero
++    return {Expand4((half >> 8) & 0xF), Expand4((half >> 4) & 0xF),
++            colorB ? Expand4(half & 0xF) : Expand3((half >> 1) & 0x7),
++            static_cast<int>(((half >> 12) & 0x7) << 1)};
++}
++
++uint32_t ReadLE32(const uint8_t *p)
++{
++    return p[0] | (p[1] << 8) | (p[2] << 16) | (static_cast<uint32_t>(p[3]) << 24);
++}
++
++// The word (x, y) of a grid of width x height words is at this index: reflected Morton order,
++// the bits of x and y interleaved with y's lower, the larger dimension's remaining bits on top.
++size_t ReflectedMortonOffset(uint32_t x, uint32_t y, uint32_t width, uint32_t height)
++{
++    const uint32_t minDim = std::min(width, height);
++    size_t offset         = 0;
++    uint32_t shift        = 0;
++    for (uint32_t mask = 1; mask < minDim; mask <<= 1, ++shift)
++    {
++        offset |= static_cast<size_t>((y & mask) | ((x & mask) << 1)) << shift;
++    }
++    return offset | (static_cast<size_t>((x | y) >> shift) << (2 * shift));
++}
++
++struct Word
++{
++    Color a, b;
++    uint32_t modulation;
++    bool modulationFlag;  // M: punch-through (4bpp), interpolated modulation (2bpp)
++};
++
++constexpr uint8_t kPunchThrough   = 0x80;  // a weight's flag: alpha 0
++constexpr uint8_t kInterpolated   = 0xFF;  // a 2bpp texel without stored modulation
++constexpr uint8_t kWeights[4]     = {0, 3, 5, 8};
++constexpr uint8_t kPunchWeights[4] = {0, 4, 4 | kPunchThrough, 8};
++}  // anonymous namespace
++
++void LoadPVRTC1ToRGBA8Impl(size_t width,
++                           size_t height,
++                           size_t depth,
++                           bool twoBpp,
++                           bool alpha,
++                           const uint8_t *input,
++                           size_t inputDepthPitch,
++                           uint8_t *output,
++                           size_t outputRowPitch,
++                           size_t outputDepthPitch)
++{
++    if (width == 0 || height == 0)
++    {
++        return;
++    }
++    const uint32_t bw = twoBpp ? 8 : 4;
++    const uint32_t bh = 4;
++    // The image's own words: colour samples and modulation wrap at them (a mip level of one word
++    // takes all its samples from it, as modern decoders do); the data holds at least 2x2 words.
++    const uint32_t lw   = static_cast<uint32_t>((width + bw - 1) / bw);
++    const uint32_t lh   = static_cast<uint32_t>((height + bh - 1) / bh);
++    const uint32_t sw   = std::max(lw, 2u);
++    const uint32_t sh   = std::max(lh, 2u);
++    const uint32_t pw   = lw * bw;
++    const uint32_t ph   = lh * bh;
++    const int fraction  = twoBpp ? 5 : 4;  // log2(bw * bh): the interpolation's fraction bits
++    std::vector<Word> words(static_cast<size_t>(lw) * lh);
++    std::vector<uint8_t> weights(static_cast<size_t>(pw) * ph);
++
++    for (size_t z = 0; z < depth; ++z)
++    {
++        const uint8_t *src = input + z * inputDepthPitch;
++        for (uint32_t wy = 0; wy < lh; ++wy)
++        {
++            for (uint32_t wx = 0; wx < lw; ++wx)
++            {
++                // inside the sw x sh words for power-of-two dimensions, which validation requires
++                const size_t offset = ReflectedMortonOffset(wx, wy, sw, sh);
++                const bool inside   = offset < static_cast<size_t>(sw) * sh;
++                const uint32_t modulation = inside ? ReadLE32(src + offset * 8) : 0;
++                const uint32_t color      = inside ? ReadLE32(src + offset * 8 + 4) : 0;
++                Word &w                   = words[wy * lw + wx];
++                w = {UnpackColor(color & 0xFFFF, false), UnpackColor(color >> 16, true), modulation,
++                     (color & 1) != 0};
++                for (uint32_t py = 0; py < bh; ++py)
++                {
++                    for (uint32_t px = 0; px < bw; ++px)
++                    {
++                        uint8_t &weight = weights[(wy * bh + py) * pw + wx * bw + px];
++                        if (!twoBpp)  // 2 bits a texel in raster order
++                        {
++                            const uint32_t bits = (modulation >> (2 * (py * 4 + px))) & 3;
++                            weight = w.modulationFlag ? kPunchWeights[bits] : kWeights[bits];
++                        }
++                        else if (!w.modulationFlag)  // 1 bit a texel: image A or B
++                        {
++                            weight = ((modulation >> (py * 8 + px)) & 1) ? 8 : 0;
++                        }
++                        else if (((px + py) & 1) != 0)
++                        {
++                            weight = kInterpolated;
++                        }
++                        else  // the checkerboard's stored texels, 2 bits each in raster order
++                        {
++                            const uint32_t i = (py * 8 + px) / 2;
++                            uint32_t bits    = (modulation >> (2 * i)) & 3;
++                            // (0, 0) has 1 bit (bit 0 selects HV or H/V), and so has (4, 2) when
++                            // bit 0 is set (bit 20 is F): the bit counts twice
++                            if (i == 0 || (i == 10 && (modulation & 1)))
++                            {
++                                bits = (bits & 2) ? 3 : 0;
++                            }
++                            weight = kWeights[bits];
++                        }
++                    }
++                }
++            }
++        }
++
++        if (twoBpp)  // texels without stored modulation: the rounded mean of neighbours' weights
++        {
++            auto at = [&](uint32_t x, uint32_t y) {
++                return static_cast<int>(weights[(y % ph) * pw + x % pw]);
++            };
++            for (uint32_t y = 0; y < ph; ++y)
++            {
++                for (uint32_t x = 0; x < pw; ++x)
++                {
++                    uint8_t &weight = weights[y * pw + x];
++                    if (weight != kInterpolated)
++                    {
++                        continue;
++                    }
++                    const uint32_t modulation = words[(y / bh) * lw + x / bw].modulation;
++                    const int h = at(x + pw - 1, y) + at(x + 1, y);
++                    const int v = at(x, y + ph - 1) + at(x, y + 1);
++                    weight      = static_cast<uint8_t>(!(modulation & 1)         ? (h + v + 2) / 4
++                                                       : (modulation >> 20) & 1 ? (v + 1) / 2
++                                                                                 : (h + 1) / 2);
++                }
++            }
++        }
++
++        // Images A and B: each word's colours sit on texel (bw / 2, bh / 2) of its area and are
++        // interpolated bilinearly between the four nearest words, wrapping at the edges.
++        for (uint32_t y = 0; y < height; ++y)
++        {
++            const uint32_t fy = y + ph - bh / 2;  // y - bh / 2, kept positive
++            const uint32_t yr = fy % bh;
++            const uint32_t y0 = (fy / bh) % lh, y1 = (y0 + 1) % lh;
++            uint8_t *row      = output + z * outputDepthPitch + y * outputRowPitch;
++            for (uint32_t x = 0; x < width; ++x)
++            {
++                const uint32_t fx = x + pw - bw / 2;
++                const uint32_t xr = fx % bw;
++                const uint32_t x0 = (fx / bw) % lw, x1 = (x0 + 1) % lw;
++                const Word &p = words[y0 * lw + x0], &q = words[y0 * lw + x1];
++                const Word &r = words[y1 * lw + x0], &s = words[y1 * lw + x1];
++                const int wp = (bw - xr) * (bh - yr), wq = xr * (bh - yr);
++                const int wr = (bw - xr) * yr, ws = xr * yr;
++                const uint8_t weight = weights[y * pw + x];
++                const int m          = weight & ~kPunchThrough;
++                for (int c = 0; c < 4; ++c)
++                {
++                    const int va = p.a[c] * wp + q.a[c] * wq + r.a[c] * wr + s.a[c] * ws;
++                    const int vb = p.b[c] * wp + q.b[c] * wq + r.b[c] * wr + s.b[c] * ws;
++                    // 5.4 (2bpp: 5.5) fixed point to 8 bits, alpha 4.4 (4.5)
++                    auto to8 = [&](int v) {
++                        return c == 3 ? (v >> (fraction - 4)) + (v >> fraction)
++                                      : (v >> (fraction - 3)) + (v >> (fraction + 2));
++                    };
++                    row[x * 4 + c] = static_cast<uint8_t>((to8(va) * (8 - m) + to8(vb) * m) / 8);
++                }
++                if (!alpha)
++                {
++                    row[x * 4 + 3] = 255;
++                }
++                else if (weight & kPunchThrough)
++                {
++                    row[x * 4 + 3] = 0;
++                }
++            }
++        }
++    }
++}
++
++}  // namespace angle
+--- a/Source/ThirdParty/ANGLE/src/libANGLE/renderer/load_functions_data.json
++++ b/Source/ThirdParty/ANGLE/src/libANGLE/renderer/load_functions_data.json
+@@ -860,6 +860,26 @@
+       "GL_UNSIGNED_INT_2_10_10_10_REV": "LoadToNative<GLuint, 1>"
+     }
+   },
++  "GL_COMPRESSED_RGB_PVRTC_4BPPV1_IMG": {
++    "R8G8B8A8_UNORM": {
++      "GL_UNSIGNED_BYTE": "LoadPVRTC1ToRGBA8<4, false>"
++    }
++  },
++  "GL_COMPRESSED_RGB_PVRTC_2BPPV1_IMG": {
++    "R8G8B8A8_UNORM": {
++      "GL_UNSIGNED_BYTE": "LoadPVRTC1ToRGBA8<2, false>"
++    }
++  },
++  "GL_COMPRESSED_RGBA_PVRTC_4BPPV1_IMG": {
++    "R8G8B8A8_UNORM": {
++      "GL_UNSIGNED_BYTE": "LoadPVRTC1ToRGBA8<4, true>"
++    }
++  },
++  "GL_COMPRESSED_RGBA_PVRTC_2BPPV1_IMG": {
++    "R8G8B8A8_UNORM": {
++      "GL_UNSIGNED_BYTE": "LoadPVRTC1ToRGBA8<2, true>"
++    }
++  },
+   "GL_ETC1_RGB8_OES": {
+     "R8G8B8A8_UNORM": {
+       "GL_UNSIGNED_BYTE": "LoadETC1RGB8ToRGBA8"
+--- a/Source/ThirdParty/ANGLE/src/libANGLE/renderer/load_functions_table_autogen.cpp
++++ b/Source/ThirdParty/ANGLE/src/libANGLE/renderer/load_functions_table_autogen.cpp
+@@ -1923,6 +1923,54 @@ LoadImageFunctionInfo DEPTH_COMPONENT32_OES_to_default(GLenum type)
+     }
+ }
+ 
++LoadImageFunctionInfo COMPRESSED_RGB_PVRTC_4BPPV1_IMG_to_R8G8B8A8_UNORM(GLenum type)
++{
++    switch (type)
++    {
++        case GL_UNSIGNED_BYTE:
++            return LoadImageFunctionInfo(LoadPVRTC1ToRGBA8<4, false>, true);
++        default:
++            UNREACHABLE();
++            return LoadImageFunctionInfo(UnreachableLoadFunction, true);
++    }
++}
++
++LoadImageFunctionInfo COMPRESSED_RGB_PVRTC_2BPPV1_IMG_to_R8G8B8A8_UNORM(GLenum type)
++{
++    switch (type)
++    {
++        case GL_UNSIGNED_BYTE:
++            return LoadImageFunctionInfo(LoadPVRTC1ToRGBA8<2, false>, true);
++        default:
++            UNREACHABLE();
++            return LoadImageFunctionInfo(UnreachableLoadFunction, true);
++    }
++}
++
++LoadImageFunctionInfo COMPRESSED_RGBA_PVRTC_4BPPV1_IMG_to_R8G8B8A8_UNORM(GLenum type)
++{
++    switch (type)
++    {
++        case GL_UNSIGNED_BYTE:
++            return LoadImageFunctionInfo(LoadPVRTC1ToRGBA8<4, true>, true);
++        default:
++            UNREACHABLE();
++            return LoadImageFunctionInfo(UnreachableLoadFunction, true);
++    }
++}
++
++LoadImageFunctionInfo COMPRESSED_RGBA_PVRTC_2BPPV1_IMG_to_R8G8B8A8_UNORM(GLenum type)
++{
++    switch (type)
++    {
++        case GL_UNSIGNED_BYTE:
++            return LoadImageFunctionInfo(LoadPVRTC1ToRGBA8<2, true>, true);
++        default:
++            UNREACHABLE();
++            return LoadImageFunctionInfo(UnreachableLoadFunction, true);
++    }
++}
++
+ LoadImageFunctionInfo ETC1_RGB8_OES_to_ETC1_R8G8B8_UNORM_BLOCK(GLenum type)
+ {
+     switch (type)
+@@ -4552,6 +4600,50 @@ LoadFunctionMap GetLoadFunctionsMap(GLenum internalFormat, FormatID angleFormat)
+                     return DEPTH_COMPONENT32_OES_to_default;
+             }
+         }
++        case GL_COMPRESSED_RGB_PVRTC_4BPPV1_IMG:
++        {
++            switch (angleFormat)
++            {
++                case FormatID::R8G8B8A8_UNORM:
++                    return COMPRESSED_RGB_PVRTC_4BPPV1_IMG_to_R8G8B8A8_UNORM;
++                default:
++                    break;
++            }
++            break;
++        }
++        case GL_COMPRESSED_RGB_PVRTC_2BPPV1_IMG:
++        {
++            switch (angleFormat)
++            {
++                case FormatID::R8G8B8A8_UNORM:
++                    return COMPRESSED_RGB_PVRTC_2BPPV1_IMG_to_R8G8B8A8_UNORM;
++                default:
++                    break;
++            }
++            break;
++        }
++        case GL_COMPRESSED_RGBA_PVRTC_4BPPV1_IMG:
++        {
++            switch (angleFormat)
++            {
++                case FormatID::R8G8B8A8_UNORM:
++                    return COMPRESSED_RGBA_PVRTC_4BPPV1_IMG_to_R8G8B8A8_UNORM;
++                default:
++                    break;
++            }
++            break;
++        }
++        case GL_COMPRESSED_RGBA_PVRTC_2BPPV1_IMG:
++        {
++            switch (angleFormat)
++            {
++                case FormatID::R8G8B8A8_UNORM:
++                    return COMPRESSED_RGBA_PVRTC_2BPPV1_IMG_to_R8G8B8A8_UNORM;
++                default:
++                    break;
++            }
++            break;
++        }
+         case GL_ETC1_RGB8_OES:
+         {
+             switch (angleFormat)
+--- a/Source/ThirdParty/ANGLE/src/libANGLE/renderer/vulkan/vk_format_utils.cpp
++++ b/Source/ThirdParty/ANGLE/src/libANGLE/renderer/vulkan/vk_format_utils.cpp
+@@ -10,6 +10,7 @@
+ 
+ #include <array>
+ 
++#include "common/system_utils.h"
+ #include "common/unsafe_buffers.h"
+ #include "image_util/loadimage.h"
+ #include "libANGLE/Texture.h"
+@@ -23,6 +24,13 @@ namespace rx
+ {
+ namespace
+ {
++// Decode PVRTC1 to RGBA8 on upload when Vulkan has no native format.
++bool LdsPvrtcEmulated(const angle::Format &format)
++{
++    static const bool apple = !angle::GetEnvironmentVar("LDS_SAFARI_GPU").empty();
++    return apple && gl::IsPVRTC1Format(format.glInternalFormat) && !format.isSRGB;
++}
++
+ void FillTextureFormatCaps(vk::Renderer *renderer,
+                            angle::FormatID formatID,
+                            gl::TextureCaps *outTextureCaps)
+@@ -271,6 +279,17 @@ void FormatTable::initialize(Renderer *renderer, gl::TextureCapsMap *outTextureC
+ 
+         format.initialize(renderer, intendedAngleFormat);
+         format.mIntendedFormatID = intendedFormatID;
++        if (!format.valid() && LdsPvrtcEmulated(intendedAngleFormat))
++        {
++            format.mIntendedGLFormat              = intendedAngleFormat.glInternalFormat;
++            format.mActualSampleOnlyImageFormatID = angle::FormatID::R8G8B8A8_UNORM;
++            format.mImageInitializerFunction = nullptr;
++            if (intendedAngleFormat.alphaBits == 0)  // the RGB formats: alpha 1, as ETC1's
++            {
++                format.mImageInitializerFunction =
++                    angle::Initialize4ComponentData<GLubyte, 0x00, 0x00, 0x00, 0xFF>;
++            }
++        }
+ 
+         if (!format.valid())
+         {

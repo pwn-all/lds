@@ -378,6 +378,7 @@ PATCH_FEATURES = {
     "picture_in_picture": "LDS_PICTURE_IN_PICTURE",  # 0044: the standard Picture-in-Picture API, no window
     "crios_globals": "LDS_CRIOS_SCRIPTS",  # 0051: Chrome for iOS's page-world scripts (__gCrWeb, _injected_<id>)
     # 0068: the device's WebGPU features (an allow-list); with it LDS_WEBGPU_LIMITS and LDS_WEBGPU_ADAPTER (webgpu_env)
+    "safari_gpu": "LDS_SAFARI_GPU",  # 0190: SwiftShader and Dawn on Safari 27.2+
     "webgpu_caps": "LDS_WEBGPU_FEATURES",
     "webgl_swiftshader": "LDS_WEBGL_SWIFTSHADER",  # 0071: WebGL on ANGLE's Vulkan and the prefix's SwiftShader
     "noise_surfaces": "LDS_NOISE_SURFACES",  # 0074: 0006's noise on the listed surfaces only (canvas, webgl, audio)
@@ -805,6 +806,22 @@ def engine_env(
         out["LDS_WEBGL_SWIFTSHADER"] = "1"
     if "webgpu_swiftshader" in features and (webgpu or software):  # its one SwiftShader's
         out.update(swiftshader_env(env))
+        if "safari_gpu" in features and device and device.get("safari272") in ("mac", "ios"):
+            out["LDS_SAFARI_GPU"] = device["safari272"]
+            out["LDS_SWIFTSHADER_UBO"] = str(device.get("gpu_uniform_alignment", 16))
+            for key in ("point_size", "lod_bias"):
+                if value := device.get(f"gpu_{key}"):
+                    out[f"LDS_SAFARI_{key.upper()}"] = str(value)
+            if device.get("wgsl_subgroups", bool(device.get("safari27"))):
+                out["LDS_SAFARI_WGSL_SUBGROUPS"] = "1"
+            if webgpu:
+                limits = {
+                    "maxBindGroups": 11,
+                    "maxDynamicUniformBuffersPerPipelineLayout": 44 if device["safari272"] == "mac" else 65535,
+                    "minUniformBufferOffsetAlignment": 32,
+                    **((env.get("webgpu_caps") or {}).get("limits") or {}),
+                }
+                out.update(webgpu_env({"limits": limits}, {}))
     rate = (env.get("audio_output") or {}).get("sample_rate")
     if "audio_sample_rate" in features and isinstance(rate, int) and 3000 <= rate <= 384000:  # 0025
         out["LDS_AUDIO_SAMPLE_RATE"] = str(rate)

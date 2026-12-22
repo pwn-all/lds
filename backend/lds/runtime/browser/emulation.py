@@ -1213,6 +1213,7 @@ BUILD_ONLY_FEATURES = frozenset(
         "clipboard_text",  # patch 0178
         "editing_gestures",  # patch 0179
         "editing_shortcuts",  # patch 0180
+        "ipv4_only_gathering",  # patch 0181
         "android_audio_period",  # patch 0149: Android's interactive and RTC output periods
         "mac_audio_period",  # patch 0143, --lds-api-platform=mac uses CoreAudio's buffer limit
         "profile_hyphenation",  # patch 0151: Mac dictionaries and Android Polish via --lds-api-platform

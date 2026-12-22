@@ -1423,6 +1423,7 @@ def test_safari_api_set_and_engine_output_reach_the_engine_only_with_the_prefixs
     others = {"LDS_AUDIO_SAMPLE_RATE", "LDS_CRIOS_SCRIPTS", "LDS_WEBGPU_FEATURES", "LDS_WEBGL_SWIFTSHADER",
               "LDS_NOISE_SURFACES", "LDS_AUDIO_OUTPUT_LATENCY",  # 0076: engine_env's audio output
               "LDS_CORETEXT",  # 0084, 0183: Safari's text rules
+              "LDS_SAFARI_GPU",  # 0190-0194: Safari's WebGL and WebGPU (test_webkit_safari_gpu)
               "LDS_FINGERPRINTING_PROTECTIONS",  # 0087: a Mac's Safari captured with it (test_device_accuracy)
               # the prefix's dictionaries, the locale, the ports, the captured codecs and the release's names
               # (test_webkit_safari_b, test_rtc_identity, test_webkit_safari27)

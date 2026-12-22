@@ -1849,6 +1849,28 @@ def webkit_device(docs: dict[str, DeviceSnapshotDoc], env: dict[str, Any] | None
             out["safari_platform"] = "mac" if plat == "mac" else "ipad" if tablet else "iphone"
         if version >= (27, 2) or modern:
             out["safari272"] = plat
+            gpu_doc = docs.get("gpu") or doc
+            extra = gpu_doc.value("gpu", "extra_parameters")
+            if isinstance(extra, dict) and extra.get("UNIFORM_BUFFER_OFFSET_ALIGNMENT") in (16, 32, 64, 128, 256):
+                out["gpu_uniform_alignment"] = int(extra["UNIFORM_BUFFER_OFFSET_ALIGNMENT"])
+            params = gpu_doc.value("gpu", "webgl.extension_parameters")
+            if isinstance(params, dict):
+                points = params.get(
+                    "webgl2.core.ALIASED_POINT_SIZE_RANGE", params.get("webgl.core.ALIASED_POINT_SIZE_RANGE")
+                )
+                bias = params.get("webgl2.core.MAX_TEXTURE_LOD_BIAS")
+                if (
+                    isinstance(points, list)
+                    and len(points) == 2
+                    and isinstance(points[1], int)
+                    and 1 <= points[1] <= 1024
+                ):
+                    out["gpu_point_size"] = points[1]
+                if isinstance(bias, int) and 2 <= bias <= 126:
+                    out["gpu_lod_bias"] = bias
+            wgsl = gpu_doc.value("gpu", "webgpu.wgsl_features")
+            if isinstance(wgsl, list):
+                out["wgsl_subgroups"] = "subgroup_id" in wgsl and "subgroup_uniformity" in wgsl
     video = want.get("capabilities.video_codecs") or {}
     audio = want.get("capabilities.audio_codecs") or {}
     mixed = (docs.get("capabilities") or doc).value("capabilities", "media_type_answers") if doc else None

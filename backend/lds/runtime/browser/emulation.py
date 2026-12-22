@@ -1206,6 +1206,7 @@ BUILD_ONLY_FEATURES = frozenset(
         "bionic_path_length",  # patch 0152: --lds-libm=bionic for Blink path traversal
         "mac_hyphenation",  # patch 0144, --lds-api-platform=mac limits Minikin dictionaries
         "apple_shader_round",  # patch 0145, Metal rounding of exact halves with math_precise
+        "arm_simd_nan",  # patch 0163, ARM default NaNs in Wasm SIMD
         "linked_hlsl",  # patch 0165, translated source after linking
         "form_controls",  # patch 0155, --lds-api-platform=mac|win: form controls without Linux's own style sheet
         "coretext_miss_cache",  # patch 0135: remember absent PostScript names during CoreText fallback
@@ -1310,8 +1311,20 @@ def chromium_flags(env: BrowserEnvironmentConfig, features: Iterable[str] = ()) 
         flags.append(f"--ssl-version-min={env.tls_min_version}")
     if env.audio_output and env.audio_output.buffer_frames:  # the device's AudioContext.baseLatency (Pulse output)
         flags.append(f"--audio-buffer-size={env.audio_output.buffer_frames}")
-    if env.js_stack_kb:  # V8's own flag: the device's JS stack (a stock switch, every build); ARM64's frames (0115)
-        flags.append(f"--js-flags=--stack-size={env.js_stack_kb}{' --lds-arm64-frames' * env.js_arm64_frames}")
+    js_flags = []
+    stack = env.js_stack_kb or (ANDROID_STACK_KB if android(env) else None)
+    if stack:
+        js_flags.append(f"--stack-size={stack}")
+        if env.js_arm64_frames:
+            js_flags.append("--lds-arm64-frames")
+    if android(env):
+        js_flags.append(f"--wasm-stack-switching-stack-size={ANDROID_STACK_KB}")
+    if sys.platform.startswith("linux") and libm(env) == "cr" and "libm" not in env.host_classes:
+        # V8 159's alternate pow uses LLVM libc's accurate double implementation,
+        # including constant folding and optimized calls (ARM FMA with patch 0146).
+        js_flags.append("--no-use-std-math-pow")
+    if js_flags:
+        flags.append(f"--js-flags={' '.join(js_flags)}")
     if env.portable_rendering:  # Skia's baseline code paths, not this CPU's; 2D canvas rasterized on the CPU
         flags += ["--disable-skia-runtime-opts", "--disable-accelerated-2d-canvas"]
     if env.disable_background_networking:  # both are in chrome_switches.cc of Chromium 157
@@ -2022,7 +2035,8 @@ LONG_FILE_SWITCHES = ("lds-font-fallback", "lds-system-colors", "lds-speech-voic
                       "lds-audio-devices")  # fmt: skip
 
 
-V8_STACK_KB = 984  # V8's default --stack-size
+V8_STACK_KB = 984  # desktop --stack-size
+ANDROID_STACK_KB = 952  # v8/src/common/globals.h, 64-bit Android
 # What a renderer's main thread holds of V8's stack (its environment, arguments and native frames) before a page's
 # script recurses, in Chrome 158 (bytes: the stack less the warmed-up recursion's depth times its frame, 64 bytes on
 # ARM64, 48 on x86-64), the mean of a timer task's and a page script's: macOS on Apple silicon 12352 (15551 on a MacBook

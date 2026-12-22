@@ -2543,20 +2543,22 @@ class _Builder:
             return
         arch_doc = self.docs.get(self.class_doc or "platform")
         arm = arch_doc is not None and doc_arch(arch_doc) == "arm"
+        osn = os_name(arch_doc) if arch_doc else None
+        stack = emulation.ANDROID_STACK_KB if osn == "android" else V8_STACK_KB
         if arm and emulation.ARM_HOST:
-            self.env["js_stack_kb"] = V8_STACK_KB  # the launch adds what LDS's environment takes (file_switches)
-            self.row("browser", "cpu.js_stack", depth, V8_STACK_KB, plan="INFO", reason=JS_STACK_ARM)
+            self.env["js_stack_kb"] = stack  # the launch adds what LDS's environment takes (file_switches)
+            self.row("browser", "cpu.js_stack", depth, stack, plan="INFO", reason=JS_STACK_ARM)
             return
         if arm and "arm64_frames" in self.host.features:
             # a Mac's renderer holds more of the stack than this host's before a page runs; another device's is
             # not measured (taken as this host's)
-            base, osn = emulation.V8_STACK_BASE, os_name(arch_doc) if arch_doc else None
+            base = emulation.V8_STACK_BASE
             held = base[osn] - base.get(self.host.host_os, base[osn]) if osn in base else 0
-            kb = V8_STACK_KB - round(held / 1024)
+            kb = stack - round(held / 1024)
             self.env["js_stack_kb"], self.env["js_arm64_frames"] = kb, True
             self.row("browser", "cpu.js_stack", depth, kb, plan="INFO", reason=JS_STACK_ARM64_FRAMES)
             return
-        kb = max(128, min(V8_STACK_KB, round(V8_STACK_KB * depth / V8_DEPTH)))
+        kb = max(128, min(stack, round(V8_STACK_KB * depth / V8_DEPTH)))
         if kb < V8_STACK_KB:
             self.env["js_stack_kb"] = kb
             self.row("browser", "cpu.js_stack", depth, kb, plan="INFO", reason=JS_STACK_REASON)

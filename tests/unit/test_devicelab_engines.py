@@ -1284,7 +1284,10 @@ def test_an_iphone_capture_gives_the_webkit_session_its_screen_window_and_event_
     assert {k: v for k, v in device.items() if k in screen} == screen
     # Safari's API set (its own test) and what its engine gives; an iPhone plays HEVC, but never says smooth
     assert device["media_grid"]["decode/hevc"] == "e" * 8 and device["media_grid"]["decode/h264"] == "E" * 8
-    rest = {k: v for k, v in device.items() if k not in screen and k != "media_grid"}
+    # what WebGL names the GPU selects the software renderer's arithmetic (test_gpu_arithmetic)
+    gpu = {"mode": "device", "unmasked_renderer": "Apple GPU", "unmasked_vendor": "Apple Inc.", "webgpu": {}}
+    assert device["gpu_identity"] == gpu
+    rest = {k: v for k, v in device.items() if k not in screen and k not in ("media_grid", "gpu_identity")}
     assert rest == {**IPHONE_SAFARI, **SAFARI_17}
     assert {k: v for k, v in webkit.device_env(device).items() if k not in PLATFORM_ENV} == {
         "LDS_SCREEN_AVAIL": "0,0,390,844", "LDS_COLOR_GAMUT": "p3", "LDS_DYNAMIC_RANGE": "high",

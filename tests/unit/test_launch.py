@@ -614,6 +614,9 @@ USES = {
     "angle_precision_highp": lambda r: "--disable-angle-features=enablePrecisionQualifiers" in r.args,
     # patch 0025: the software bucket's allow-lists name WEBGL_blend_func_extended and the other ext-mode extensions
     "swiftshader_ext": lambda r: "ext" in r.switches.get("lds-swiftshader", "").split(","),
+    "swiftshader_shader_f16": lambda r: "ext" in r.switches.get("lds-swiftshader", "").split(","),
+    "swiftshader_primitive_index": lambda r: "ext" in r.switches.get("lds-swiftshader", "").split(","),
+    "swiftshader_atomic_vec2u": lambda r: "ext" in r.switches.get("lds-swiftshader", "").split(","),
     # patch 0026: a device's Metal renderer; patch 0027: every SwiftShader launch (GPU math, 8-bit filtering weights)
     "angle_shader_output": lambda r: r.switches.get("lds-angle-shader-output") == "msl:apple",
     "swiftshader_render": lambda r: r.switches.get("lds-swiftshader-render") == "math,filter8",

@@ -686,6 +686,10 @@ NATIVE_FEATURES = frozenset(
         "swiftshader_fp16",  # patch 0024: --lds-swiftshader=fp16, mediump/lowp in binary16 on SwiftShader
         "angle_precision_highp",  # patch 0024: with the stock enablePrecisionQualifiers off, mediump reported highp
         "swiftshader_ext",  # patch 0025: --lds-swiftshader=ext, the device's extensions SwiftShader lacks
+        # WebGPU's features of the same ext mode: a profile with one of them needs the mode (gained_webgpu_features)
+        "swiftshader_shader_f16",  # patch 0054: shader-f16
+        "swiftshader_primitive_index",  # patch 0055: primitive-index
+        "swiftshader_atomic_vec2u",  # patch 0184: atomic-vec2u-min-max
         "angle_shader_output",  # patch 0026: --lds-angle-shader-output, translated shaders in the device's language
         "swiftshader_render",  # patch 0027: --lds-swiftshader-render, filtering weights and math as a GPU's
         "swiftshader_math_modes",  # patch 0027: its math_precise (Apple's GPUs) and tan_rcp12 (a Mali's tan)
@@ -1186,9 +1190,6 @@ BUILD_ONLY_FEATURES = frozenset(
         "swiftshader_viewport",  # patch 0023: viewports reported to 65536 (drawn to 16384) behind the same switch
         "swiftshader_buffers",  # patch 0183, WebGPU buffer tiers in limits mode
         "swiftshader_webgpu_limits",  # patch 0029: WebGPU's highest tiers behind the same --lds-swiftshader=limits
-        "swiftshader_shader_f16",  # patch 0054: WebGPU's shader-f16 behind the same --lds-swiftshader=ext
-        "swiftshader_primitive_index",  # patch 0055: WebGPU's primitive-index behind the same --lds-swiftshader=ext
-        "swiftshader_atomic_vec2u",  # patch 0184: atomic-vec2u-min-max behind the same --lds-swiftshader=ext
         "swiftshader_affinity",  # patch 0093: SwiftShader's threads on the process's CPUs (manager: cpu_cores)
         "proprietary_codecs",  # args.gn: H.264 and AAC as in Google Chrome
         "metric_compat_gate",  # patch 0037: no metric-compatible substitute with --lds-font-platform=mac|win

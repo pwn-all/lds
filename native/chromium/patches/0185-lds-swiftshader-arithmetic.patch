@@ -20,10 +20,10 @@ LDS-Features: shader_arithmetic
    }
    bool alignment = false;
 +  bool arithmetic = false;
+   bool subgroups = false;
+   constexpr std::string_view sizes[] = {"4", "8", "16", "32", "64", "128"};
    for (std::string_view m :
-        base::SplitStringPiece(value, ",", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL)) {
-     if (!std::ranges::contains(kLdsSwiftShaderModes, m)) {
-@@ -150,6 +156,11 @@
+@@ -161,6 +167,11 @@
          return std::nullopt;
        alignment = true;
      }
@@ -35,19 +35,20 @@ LDS-Features: shader_arithmetic
      modes.push_back(m);
    }
    return modes;
-@@ -177,8 +188,12 @@
+@@ -189,9 +200,13 @@
    set("rgba8_4444", "LDS_RGBA8_4444");
    set("rgba8_5551", "LDS_RGBA8_5551");
    // Patch 0148. Vulkan descriptor offsets, independent of the WebGPU tier.
 +  env->UnSetVar("LDS_GPU_ARITHMETIC");
 +  env->UnSetVar("LDS_SAFARI_GPU");
    env->UnSetVar("LDS_SWIFTSHADER_UBO");
+   env->UnSetVar("LDS_SWIFTSHADER_SUBGROUPS");
    for (std::string_view m : modes) {
 +    if (LdsArithmeticMode(m))
 +      env->SetVar("LDS_GPU_ARITHMETIC", std::string(m));
+     if (m.starts_with("sg"))
+       env->SetVar("LDS_SWIFTSHADER_SUBGROUPS", std::string(m.substr(2)));
      if (m.starts_with("ubo"))
-       env->SetVar("LDS_SWIFTSHADER_UBO", std::string(m.substr(3)));
-   }
 --- a/third_party/swiftshader/src/Pipeline/ShaderCore.hpp
 +++ b/third_party/swiftshader/src/Pipeline/ShaderCore.hpp
 @@ -19,6 +19,7 @@
@@ -86,7 +87,7 @@ LDS-Features: shader_arithmetic
  RValue<SIMD::Float> Cos(RValue<SIMD::Float> x, bool relaxedPrecision);
 --- a/third_party/swiftshader/src/Pipeline/SpirvShader.cpp
 +++ b/third_party/swiftshader/src/Pipeline/SpirvShader.cpp
-@@ -1588,6 +1588,9 @@
+@@ -1600,6 +1600,9 @@
  		HasMatrixStride = true;
  		MatrixStride = static_cast<int32_t>(arg);
  		break;
@@ -96,7 +97,7 @@ LDS-Features: shader_arithmetic
  	case spv::DecorationRelaxedPrecision:
  		RelaxedPrecision = true;
  		break;
-@@ -1664,6 +1667,7 @@
+@@ -1676,6 +1679,7 @@
  	Block |= src.Block;
  	BufferBlock |= src.BufferBlock;
  	RelaxedPrecision |= src.RelaxedPrecision;
@@ -106,7 +107,7 @@ LDS-Features: shader_arithmetic
  }
 --- a/third_party/swiftshader/src/Pipeline/SpirvShader.hpp
 +++ b/third_party/swiftshader/src/Pipeline/SpirvShader.hpp
-@@ -720,6 +720,7 @@
+@@ -721,6 +721,7 @@
  		bool Block : 1;
  		bool BufferBlock : 1;
  		bool RelaxedPrecision : 1;
@@ -114,7 +115,7 @@ LDS-Features: shader_arithmetic
  		bool RowMajor : 1;      // RowMajor if true; ColMajor if false
  		bool InsideMatrix : 1;  // pseudo-decoration for whether we're inside a matrix.
  		bool NonUniform : 1;
-@@ -745,6 +746,7 @@
+@@ -746,6 +747,7 @@
  		    , Block{ false }
  		    , BufferBlock{ false }
  		    , RelaxedPrecision{ false }
@@ -528,3 +529,34 @@ LDS-Features: shader_arithmetic
  struct Configuration
  {
  	enum class AffinityPolicy : int
+--- a/content/app/lds_switches_g.inc
++++ b/content/app/lds_switches_g.inc
+@@ -32,7 +32,7 @@
+     // extensions (gpu/config/lds_swiftshader.h)
+     {.name = "lds-swiftshader",
+      .problem = [](std::string_view v) {
+-       return gpu::LdsSwiftShaderModes(v) ? nullptr : "expected limits, fp16, ext, sg<min>-<max>, rgba8_565, rgba8_4444, rgba8_5551 and at most one of ubo16, ubo32, ubo64, ubo128";
++       return gpu::LdsSwiftShaderModes(v) ? nullptr : "expected limits, fp16, ext, sg<min>-<max>, rgba8_565, rgba8_4444, rgba8_5551 and at most one each of ubo16, ubo32, ubo64, ubo128 and apple, mali, generic";
+      }},
+     // patch 0027: SwiftShader's filtering weights and transcendental functions as a GPU's
+     {.name = "lds-swiftshader-render",
+--- a/lds/g_unittest.cc
++++ b/lds/g_unittest.cc
+@@ -76,14 +76,14 @@
+   }
+   EXPECT_EQ(gpu::LdsSwiftShaderModes("limits,fp16")->size(), 2u);
+   for (const char* value : {"ubo16", "ubo32", "limits,ubo64", "ubo128,ext", "rgba8_565", "ubo16,rgba8_4444,rgba8_5551",
+-                            "sg8-16", "sg128-128,ext"})
++                            "sg8-16", "sg128-128,ext", "mali,fp16"})
+     EXPECT_EQ(lds::LdsSwitchProblem("lds-swiftshader", value), nullptr);
+   for (const char* bad :
+        {"highp", "limits,", ",fp16", "limits,,fp16", " limits", "LIMITS", "ext,", "extensions",
+-        "ubo8", "ubo16,ubo32", "ubo255", "rgba8_888", "sg16-8", "sg8-9", "sg4", "sg8-8,sg8-16"}) {
++        "ubo8", "ubo16,ubo32", "ubo255", "rgba8_888", "sg16-8", "sg8-9", "sg4", "sg8-8,sg8-16", "apple,mali"}) {
+     EXPECT_FALSE(gpu::LdsSwiftShaderModes(bad).has_value()) << bad;
+     EXPECT_STREQ(lds::LdsSwitchProblem("lds-swiftshader", bad),
+-                 "expected limits, fp16, ext, sg<min>-<max>, rgba8_565, rgba8_4444, rgba8_5551 and at most one of ubo16, ubo32, ubo64, ubo128")
++                 "expected limits, fp16, ext, sg<min>-<max>, rgba8_565, rgba8_4444, rgba8_5551 and at most one each of ubo16, ubo32, ubo64, ubo128 and apple, mali, generic")
+         << bad;
+   }
+ }

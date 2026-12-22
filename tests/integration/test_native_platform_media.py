@@ -567,3 +567,46 @@ async def test_shader_round_uses_the_apple_tie_rule_only_for_apple(api, containe
         assert await run(sock, SHADER_ROUND) == want
     finally:
         await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})
+
+
+@pytest.mark.skipif(not {"arm_math", "apple_css_math"} <= set(MANIFEST.get("features", [])),
+                    reason="needs Chromium with ARM and CSS math")
+@pytest.mark.parametrize("platform", ["macos", "android", "windows"])
+async def test_math_cold_optimized_and_worker(api, container, page, platform):
+    if not sys.platform.startswith("linux") or " fma " not in Path("/proc/cpuinfo").read_text():
+        pytest.skip("requires x64 with FMA3")
+    p, sock = await start(api, container, identity(platform))
+    try:
+        assert (await control.call(sock, "navigate", {"url": page}))["ok"]
+        bits = await run(sock, """(async () => {
+          function values() {
+            const hex = n => new BigUint64Array(new Float64Array([n]).buffer)[0].toString(16)
+            function literal() { return Math.atan(11 * 0.31 - 9) }
+            function variable(x) { return Math.atan(x * 0.31 - 9) }
+            const cold = hex(variable(11))
+            let sum = 0
+            for (let i = 0; i < 50000; ++i) sum += literal() + variable(i % 50)
+            return [cold, hex(literal()), hex(variable(11)), Number.isFinite(sum)]
+          }
+          const url = URL.createObjectURL(new Blob(['postMessage((' + values + ')())'], {type:'text/javascript'}))
+          const worker = new Worker(url)
+          try {
+            const data = await new Promise((resolve,reject) => {
+              worker.onmessage = e => resolve(e.data)
+              worker.onerror = e => reject(Error(e.message))
+            })
+            return [values(),data]
+          } finally { worker.terminate(); URL.revokeObjectURL(url) }
+        })()""")
+        expected = "bff64cea113fb4f6" if platform == "windows" else "bff64cea113fb4f7"
+        assert bits == [[expected] * 3 + [True]] * 2
+        if platform == "macos":
+            source = (Path(__file__).resolve().parents[2] / "capture/src/core/collect/deep/cpu.js").read_text()
+            fn = "async function cssMath()" + source.split("export async function cssMath()")[1].split("\n}")[0] + "\n}"
+            css = await run(sock, f"({fn})()")
+            assert css["hypot"] == [0,0,0,0,0,0,0,1,1,0,0,-0.5,0,-0.5,-0.5,0]
+            assert css["sin"] == [0,0,1,0,1,-3.5,-3,1,-6,0,7,-13,0,-4.5,-100000,0]
+            assert css["cos"] == [0,0,0,0,-1,1,0,-16.5,1,11,-1,1,-2,22,0,475]
+            assert css["tan"] == [0,0,-0.5,1,-0.5,-5.5,0,0,1,0,-0.5,1,0,-42,1,0]
+    finally:
+        await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})

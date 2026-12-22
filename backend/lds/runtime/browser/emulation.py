@@ -1203,6 +1203,7 @@ BUILD_ONLY_FEATURES = frozenset(
         "webrtc_hevc",  # patch 0150: HEVC reception and captured levels with --lds-webrtc-codecs
         "windows_audio_period",  # patch 0170
         "audio_encoder_defaults",  # patch 0171
+        "widevine_audio",  # patch 0172
         "offline_hyphenation",  # patch 0173
         "hevc_configuration",  # patch 0175
         "android_audio_period",  # patch 0149: Android's interactive and RTC output periods

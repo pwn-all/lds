@@ -1,0 +1,81 @@
+Subject: [PATCH] LDS: Select iOS SVG and switch rules and size refreshed switches
+
+--- a/Source/WebCore/CMakeLists.txt
++++ b/Source/WebCore/CMakeLists.txt
+@@ -2993,9 +2993,11 @@
+         add_custom_command(
+             OUTPUT ${WebCore_DERIVED_SOURCES_DIR}/LDSUserAgentStyleSheets${_lds_platform}.h ${WebCore_DERIVED_SOURCES_DIR}/LDSUserAgentStyleSheets${_lds_platform}Data.cpp
+             MAIN_DEPENDENCY ${WEBCORE_DIR}/css/make-css-file-arrays.pl
+-            DEPENDS ${WEBCORE_DIR}/css/html.css ${WEBCORE_DIR}/bindings/scripts/preprocessor.pm
++            DEPENDS ${WEBCORE_DIR}/css/html.css ${WEBCORE_DIR}/css/svg.css ${WEBCORE_DIR}/css/htmlSwitchControl.css ${WEBCORE_DIR}/bindings/scripts/preprocessor.pm
+             COMMAND ${CMAKE_COMMAND} -E copy ${WEBCORE_DIR}/css/html.css ${WebCore_DERIVED_SOURCES_DIR}/ldsHtml${_lds_platform}.css
+-            COMMAND ${PERL_EXECUTABLE} ${WEBCORE_DIR}/css/make-css-file-arrays.pl --defines "${FEATURE_DEFINES_WITH_SPACE_SEPARATOR} ${_lds_defines}" ${WebCore_DERIVED_SOURCES_DIR}/LDSUserAgentStyleSheets${_lds_platform}.h ${WebCore_DERIVED_SOURCES_DIR}/LDSUserAgentStyleSheets${_lds_platform}Data.cpp ${WebCore_DERIVED_SOURCES_DIR}/ldsHtml${_lds_platform}.css
++            COMMAND ${CMAKE_COMMAND} -E copy ${WEBCORE_DIR}/css/svg.css ${WebCore_DERIVED_SOURCES_DIR}/ldsSvg${_lds_platform}.css
++            COMMAND ${CMAKE_COMMAND} -E copy ${WEBCORE_DIR}/css/htmlSwitchControl.css ${WebCore_DERIVED_SOURCES_DIR}/ldsSwitch${_lds_platform}.css
++            COMMAND ${PERL_EXECUTABLE} ${WEBCORE_DIR}/css/make-css-file-arrays.pl --defines "${FEATURE_DEFINES_WITH_SPACE_SEPARATOR} ${_lds_defines}" ${WebCore_DERIVED_SOURCES_DIR}/LDSUserAgentStyleSheets${_lds_platform}.h ${WebCore_DERIVED_SOURCES_DIR}/LDSUserAgentStyleSheets${_lds_platform}Data.cpp ${WebCore_DERIVED_SOURCES_DIR}/ldsHtml${_lds_platform}.css ${WebCore_DERIVED_SOURCES_DIR}/ldsSvg${_lds_platform}.css ${WebCore_DERIVED_SOURCES_DIR}/ldsSwitch${_lds_platform}.css
+             VERBATIM)
+         list(APPEND WebCore_SOURCES ${WebCore_DERIVED_SOURCES_DIR}/LDSUserAgentStyleSheets${_lds_platform}Data.cpp)
+     endforeach ()
+--- a/Source/WebCore/style/UserAgentStyle.cpp
++++ b/Source/WebCore/style/UserAgentStyle.cpp
+@@ -27,6 +27,7 @@
+  */
+ 
+ #include "config.h"
++#include "LDSSafari.h"
+ #include "UserAgentStyle.h"
+ 
+ #include "CSSCounterStyleRegistry.h"
+@@ -211,7 +212,12 @@
+     if (is<HTMLElement>(element)) {
+         if (RefPtr input = dynamicDowncast<HTMLInputElement>(element)) {
+             if (!htmlSwitchControlStyleSheet && input->isSwitch()) {
+-                htmlSwitchControlStyleSheet = parseUASheet(StringImpl::createWithoutCopying(htmlSwitchControlUserAgentStyleSheet));
++                std::span<const char> sheet { htmlSwitchControlUserAgentStyleSheet };
++#if PLATFORM(GTK) || PLATFORM(WIN)
++                if (ldsIOS())
++                    sheet = ldsSwitchIOSUserAgentStyleSheet;
++#endif
++                htmlSwitchControlStyleSheet = parseUASheet(StringImpl::createWithoutCopying(sheet));
+                 addToDefaultStyle(protect(*htmlSwitchControlStyleSheet));
+             }
+         }
+@@ -236,7 +242,12 @@
+ 
+     } else if (is<SVGElement>(element)) {
+         if (!svgStyleSheet) {
+-            svgStyleSheet = parseUASheet(StringImpl::createWithoutCopying(svgUserAgentStyleSheet));
++            std::span<const char> sheet { svgUserAgentStyleSheet };
++#if PLATFORM(GTK) || PLATFORM(WIN)
++            if (ldsIOS())
++                sheet = ldsSvgIOSUserAgentStyleSheet;
++#endif
++            svgStyleSheet = parseUASheet(StringImpl::createWithoutCopying(sheet));
+             addToDefaultStyle(protect(*svgStyleSheet));
+         }
+     }
+--- a/Source/WebCore/rendering/RenderTheme.cpp
++++ b/Source/WebCore/rendering/RenderTheme.cpp
+@@ -20,6 +20,7 @@
+  */
+ 
+ #include "config.h"
++#include "LDSSafari.h"
+ #include "RenderTheme.h"
+ 
+ #include "BorderShape.h"
+@@ -1702,6 +1703,14 @@
+ 
+ void RenderTheme::adjustSwitchStyle(Style::ComputedStyle& style, const Element*) const
+ {
++    if (ldsSafari()) {
++        if (style.width().isSizingKeywordOrAuto() || style.height().isSizingKeywordOrAuto()) {
++            auto height = (ldsIOS() ? 31.f : 18.f) * usedZoomForComputedStyle(style);
++            style.setLogicalWidth(Style::PreferredSize::Fixed { height * (64.f / 28.f) });
++            style.setLogicalHeight(Style::PreferredSize::Fixed { height });
++        }
++        return;
++    }
+     // FIXME: This probably has the same flaw as
+     // RenderTheme::adjustButtonOrCheckboxOrColorWellOrInnerSpinButtonOrRadioStyle() by not taking
+     // min-width/min-height into account.

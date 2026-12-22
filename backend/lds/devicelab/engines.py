@@ -1818,6 +1818,26 @@ def webkit_device(docs: dict[str, DeviceSnapshotDoc], env: dict[str, Any] | None
             modern = True
         if modern:
             out["safari27"] = plat
+        if version >= (27, 0) or modern:
+            surface_doc = docs.get("capabilities") or doc
+            wheel = surface_doc.value("capabilities", "wheel")
+            if isinstance(wheel, dict) and isinstance(wheel.get("direction_inverted_from_device"), bool):
+                out["natural_scroll"] = wheel["direction_inverted_from_device"]
+            colors = surface_doc.value("capabilities", "apple_system_colors")
+            if isinstance(colors, dict):
+                out["focus_colors"] = {
+                    scheme: palette["-webkit-focus-ring-color"]
+                    for scheme, palette in colors.items()
+                    if isinstance(palette, dict) and "-webkit-focus-ring-color" in palette
+                }
+            # A fallback set of constructor names cannot rule out a lowercase Window attribute.
+            window = lists.get("window", set())
+            if (isinstance(names, list) and names) or "document" in window:
+                out["declarative_push"] = "pushManager" in window
+            navigator = doc.value("platform", "navigator_platform")
+            ua = str(doc.value("platform", "user_agent") or "")
+            tablet = os_family == "ipados" or navigator in ("iPad", "MacIntel") or "iPad" in ua
+            out["safari_platform"] = "mac" if plat == "mac" else "ipad" if tablet else "iphone"
         if version >= (27, 2) or modern:
             out["safari272"] = plat
     video = want.get("capabilities.video_codecs") or {}

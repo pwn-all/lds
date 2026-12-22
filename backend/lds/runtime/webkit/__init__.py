@@ -46,6 +46,7 @@ import hmac
 import itertools
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -327,6 +328,8 @@ FEATURE_MARKERS = {
     "media_source_types": ("LDS_MEDIA_SOURCE_TYPES",),  # 0104: MediaSource's own list; audio/aacp, video/mp2t named
     "eme_fairplay": ("LDS_EME",),  # 0034: Safari's FairPlay Streaming key system (com.apple.fps)
     "storage_languages": ("LDS_STORAGE_QUOTA_BYTES", "LDS_ACCEPT_LANGUAGE"),  # 0035: quota, Accept-Language
+    "safari_pointer": ("LDS_TOUCH_RADIUS", "LDS_TOUCH_FORCE", "LDS_NATURAL_SCROLL"),  # 0141
+    "focus_colors": ("LDS_FOCUS_LIGHT", "LDS_FOCUS_DARK"),  # 0135
     "apple_css": ("LDS_APPLE_CSS",),  # 0036: -apple-* keywords, system colors, system font sizes
     "render_theme": ("LDS_RENDER_THEME",),  # 0037: Safari's form control style sheet; 0045: its metrics
     "portable_raster": ("LDS_SKIA_PORTABLE", "LDS_TEXT_RENDERING"),  # 0038: Skia without the host ISA, Apple text
@@ -360,6 +363,7 @@ PRECISIONS = tuple(
 # read by libjavascriptcoregtk; the others' names are compiled into libwebkit2gtk, where every runner looks for those
 # it sets.
 PATCH_FEATURES = {
+    "safari_platform": "LDS_SAFARI_PLATFORM",  # 0131: Mac, iPhone or iPad page defaults
     "safari27": "LDS_SAFARI_KEYS",  # 0109: Safari 27 WebKit and JavaScriptCore surface
     "audio_sample_rate": "LDS_AUDIO_SAMPLE_RATE",  # 0025: AudioContext.sampleRate and baseLatency
     "audio_dsp_apple": "LDS_AUDIO_DSP",  # 0026: vDSP's packed FFT layout (=apple)
@@ -437,7 +441,7 @@ MATH_LIBRARY = "cr"  # lds-math/libcr.so in the prefix: CORE-MATH's correctly ro
 # CoreText with LDS_CORETEXT=mac (UAX #53 under morx, no optional ligature through a reordered cluster, morx machines
 # that skip deleted glyphs, an Arabic morx font's own mark advances, no AAT pair kerning across a mark).
 MANIFEST_FEATURES = frozenset({"apple_icu", "form_control_metrics", "capture_speakers", "webgpu_swiftshader",
-                               "webgpu_gpu_process", "webgl_gpu_process", "capture_groups",
+                               "safari_push", "webgpu_gpu_process", "webgl_gpu_process", "capture_groups",
                                "noise_audio_realtime", "profile_noise_v3", "profile_noise_v4", "noise_webgl_export",
                                "webgpu_external_video", "camera_controls", "noise_readback_webgl",
                                "noise_parallel_rows", "webrtc_tcp_relay", "webrtc_turn_tls",
@@ -775,6 +779,15 @@ def engine_env(
     patches' parameters need, 0068's WebGPU ones (webgpu_env) too. Also the stock WebKitGTK parameter for the audio
     output's channel count and, with 0025, its rate (env.audio_output)."""
     out: dict[str, str] = {**device_env(in_language(device or {}, env), features), **webgl_env(webgl or {})}
+    if "safari_pointer" in features:
+        if out.get("LDS_SAFARI_PLATFORM") in ("iphone", "ipad"):
+            contact = env.get("touch_input") or {}
+            for name, limit in (("radius", 100), ("force", 1)):
+                value = contact.get(name)
+                if isinstance(value, int | float) and 0 < value <= limit:
+                    out[f"LDS_TOUCH_{name.upper()}"] = str(float(value))
+        elif out.get("LDS_SAFARI_PLATFORM") == "mac" and (device or {}).get("natural_scroll", True):
+            out["LDS_NATURAL_SCROLL"] = "1"
     if webgl_caps:
         out.update(caps_env(env.get("webgl_caps") or {}))
     webgpu = {"webgpu", "webgpu_caps"} <= set(features) and env.get("webgpu") != "disabled"
@@ -894,6 +907,13 @@ def device_env(device: dict[str, Any], features: Collection[str] = ()) -> dict[s
     }
     if "LDS_SAFARI_RTC" in out and "safari_rtc_codecs" in features and (lists := device.get("webrtc_codecs")):
         out["LDS_WEBRTC_CODECS"] = "\n".join(f"{key}={','.join(values)}" for key, values in lists.items())
+    if "safari_platform" in features and device.get("safari_platform") in ("mac", "iphone", "ipad"):
+        out["LDS_SAFARI_PLATFORM"] = device["safari_platform"]
+        if "focus_colors" in features:
+            for scheme in ("light", "dark"):
+                color = (device.get("focus_colors") or {}).get(scheme)
+                if isinstance(color, str) and re.fullmatch("[0-9a-fA-F]{8}", color):
+                    out[f"LDS_FOCUS_{scheme.upper()}"] = color
     if "safari27" in features:
         selected = _safari_features(device)
         native = [
@@ -1142,6 +1162,8 @@ def _safari_features(device: dict[str, Any]) -> dict[str, bool]:
             PrivateClickMeasurement=not modern,
         )
         selected.update(dict.fromkeys(SAFARI272_MEMBERS, True))
+    if device.get("safari_platform"):
+        selected["LdsPayStyle"] = True
     if modern:
         selected["SourceBufferChangeType"] = True
     known = {feature for _obj, _name, feature in KEY_FEATURES}
@@ -1174,6 +1196,25 @@ def device_switches(device: dict[str, Any], have: Collection[str] = ()) -> tuple
     elif device.get("render_theme") == "ios":
         # UnifiedWebPreferences.yaml:2522-2534. A single value, without editable components.
         prefs.update(InputTypeMonth=True, InputTypeWeek=True, DateTimeInputsEditableComponents=False)
+    if (platform := device.get("safari_platform")) in ("mac", "iphone", "ipad"):
+        if "safari_push" in have:
+            prefs["DeclarativeWebPush"] = device.get("declarative_push", True)
+        prefs.update(
+            TabsToLinks=bool(device.get("tabs_to_links")),
+            LegacyWebRTCOfferOptions=False,
+            CSSTextTransformMathAuto=False,
+            CoreMathML=False,
+            TextAreasAreResizable=platform == "mac",
+            ServiceWorkerInstallEvent=True,
+            FileSystem=True,
+            AccessHandle=True,
+            FileSystemHandleSerialization=True,
+            InlineMediaPlaybackRequiresPlaysInlineAttribute=platform == "iphone",
+            MediaDataLoadsAutomatically=platform != "iphone",
+        )
+        if platform == "iphone" and sys.platform == "linux":
+            # Allow the video presentation path even when the document API is hidden.
+            prefs["VideoFullscreenRequiresElementFullscreen"] = True
     if device.get("device_orientation") in ("ios", "w3c"):
         features.add("device_orientation")
         if device["device_orientation"] == "ios":

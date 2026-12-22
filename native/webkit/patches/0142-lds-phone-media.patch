@@ -1,0 +1,101 @@
+Subject: [PATCH] LDS: Apply phone volume, fullscreen and preloading behavior
+
+--- a/Source/WebCore/html/HTMLMediaElement.cpp
++++ b/Source/WebCore/html/HTMLMediaElement.cpp
+@@ -25,6 +25,7 @@
+  */
+ 
+ #include "config.h"
++#include "LDSSafari.h"
+ #include "HTMLMediaElement.h"
+ 
+ #if ENABLE(VIDEO)
+@@ -502,7 +503,7 @@
+ #if PLATFORM(IOS)
+     return PAL::currentUserInterfaceIdiomIsSmallScreen();
+ #else
+-    return false;
++    return ldsIPhone();
+ #endif
+ }
+ 
+@@ -4553,6 +4554,9 @@
+         mediaSession->removeBehaviorRestriction(MediaElementSession::InvisibleAutoplayNotPermitted);
+     }
+ 
++    // GTK uses element fullscreen. Request it while the play gesture is still active.
++    if (ldsIPhone() && processingUserGestureForMedia() && mediaSession->requiresFullscreenForVideoPlayback() && !isFullscreen())
++        enterFullscreen();
+     m_pendingPlayPromises.append(WTF::move(promise));
+     playInternal();
+ }
+@@ -7830,6 +7834,8 @@
+ 
+ void HTMLMediaElement::didBecomeFullscreenElement()
+ {
++    if (ldsIPhone() && isVideo() && isInWindowOrStandardFullscreen(fullscreenMode()))
++        scheduleEvent(eventNames().webkitbeginfullscreenEvent);
+     ALWAYS_LOG(LOGIDENTIFIER, ", fullscreen mode = ", fullscreenMode());
+     m_waitingToEnterFullscreen = false;
+     setChangingVideoFullscreenMode(false);
+@@ -7846,6 +7852,8 @@
+ 
+ void HTMLMediaElement::didStopBeingFullscreenElement()
+ {
++    if (ldsIPhone() && isVideo())
++        scheduleEvent(eventNames().webkitendfullscreenEvent);
+     setChangingVideoFullscreenMode(false);
+ }
+ 
+--- a/Source/WebCore/Modules/remoteplayback/RemotePlayback.cpp
++++ b/Source/WebCore/Modules/remoteplayback/RemotePlayback.cpp
+@@ -24,6 +24,7 @@
+  */
+ 
+ #include "config.h"
++#include "LDSSafari.h"
+ #include "RemotePlayback.h"
+ 
+ #if ENABLE(VIDEO)
+@@ -223,7 +224,7 @@
+         // 5. OPTIONALLY, if the user agent knows a priori that showing the UI for this particular media element
+         //    is not feasible, reject promise with a NotSupportedError and abort all remaining steps.
+ #if !(PLATFORM(IOS) || PLATFORM(VISION))
+-        if (playback.m_mediaElement->readyState() < HTMLMediaElementEnums::HAVE_METADATA) {
++        if (!ldsIOS() && playback.m_mediaElement->readyState() < HTMLMediaElementEnums::HAVE_METADATA) {
+             ERROR_LOG_WITH_THIS(&playback, identifier, "promise rejected, readyState = ", playback.m_mediaElement->readyState());
+             promise->reject(ExceptionCode::NotSupportedError);
+             return;
+--- a/Source/WebCore/platform/graphics/gstreamer/MediaPlayerPrivateGStreamer.cpp
++++ b/Source/WebCore/platform/graphics/gstreamer/MediaPlayerPrivateGStreamer.cpp
+@@ -24,6 +24,7 @@
+  */
+ 
+ #include "config.h"
++#include "LDSSafari.h"
+ #include "MediaPlayerPrivateGStreamer.h"
+ #include "TrackPrivateBaseGStreamer.h"
+ 
+@@ -459,7 +460,12 @@
+ void MediaPlayerPrivateGStreamer::prepareToPlay()
+ {
+     GST_DEBUG_OBJECT(pipeline(), "Prepare to play");
++    auto oldState = readyState();
+     m_preload = MediaPlayer::Preload::Auto;
++    if (oldState != readyState()) {
++        if (RefPtr player = m_player.get())
++            player->readyStateChanged();
++    }
+     if (m_isDelayingLoad) {
+         m_isDelayingLoad = false;
+         commitLoad();
+@@ -2145,6 +2151,9 @@
+ 
+ MediaPlayer::ReadyState MediaPlayerPrivateGStreamer::readyState() const
+ {
++    // A paused GStreamer pipeline can preroll frames even for metadata-only loads.
++    if (ldsIPhone() && m_preload == MediaPlayer::Preload::MetaData && !isMediaSource() && !isMediaStreamPlayer())
++        return std::min(m_readyState, MediaPlayer::ReadyState::HaveMetadata);
+     return m_readyState;
+ }
+ 

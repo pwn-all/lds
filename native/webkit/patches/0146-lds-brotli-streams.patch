@@ -1,0 +1,188 @@
+Subject: [PATCH] LDS: Support streaming Brotli compression and decoding on GTK
+
+--- a/Source/WebCore/PlatformGTK.cmake
++++ b/Source/WebCore/PlatformGTK.cmake
+@@ -66,7 +66,9 @@
+     platform/text/enchant/TextCheckerEnchant.h
+ )
+ 
++pkg_check_modules(LDS_BROTLI REQUIRED IMPORTED_TARGET libbrotlienc libbrotlidec)
+ list(APPEND WebCore_PRIVATE_LIBRARIES
++    PkgConfig::LDS_BROTLI
+     Tasn1::Tasn1
+ )
+ 
+--- a/Source/WebCore/Modules/compression/CompressionStreamEncoder.h
++++ b/Source/WebCore/Modules/compression/CompressionStreamEncoder.h
+@@ -29,6 +29,11 @@
+ #include "ExceptionOr.h"
+ #include "Formats.h"
+ #include "ZStream.h"
++#if PLATFORM(GTK)
++#include "LDSSafari.h"
++#include <brotli/encode.h>
++#include <memory>
++#endif
+ #include <JavaScriptCore/Forward.h>
+ #include <wtf/RefCounted.h>
+ #include <wtf/RefPtr.h>
+@@ -41,7 +46,10 @@
+     static ExceptionOr<Ref<CompressionStreamEncoder>> create(unsigned char formatChar)
+     {
+         auto format = static_cast<Formats::CompressionFormat>(formatChar);
+-#if !PLATFORM(COCOA)
++#if PLATFORM(GTK)
++        if (format == Formats::CompressionFormat::Brotli && !ldsSafari())
++            return Exception { ExceptionCode::NotSupportedError, "Unsupported algorithm"_s };
++#elif !PLATFORM(COCOA)
+         if (format == Formats::CompressionFormat::Brotli)
+             return Exception { ExceptionCode::NotSupportedError, "Unsupported algorithm"_s };
+ #endif
+@@ -72,6 +80,10 @@
+     const size_t startingAllocationSize = 16384; // 16KB
+     const size_t maxAllocationSize = 1073741824; // 1GB
+ 
++#if PLATFORM(GTK)
++    ExceptionOr<Ref<JSC::ArrayBuffer>> compressBrotli(std::span<const uint8_t>);
++    std::unique_ptr<BrotliEncoderState, decltype(&BrotliEncoderDestroyInstance)> m_brotli { nullptr, BrotliEncoderDestroyInstance };
++#endif
+     bool m_didFinish { false };
+     const Formats::CompressionFormat m_format;
+ 
+--- a/Source/WebCore/Modules/compression/CompressionStreamEncoder.cpp
++++ b/Source/WebCore/Modules/compression/CompressionStreamEncoder.cpp
+@@ -84,6 +84,9 @@
+ #if PLATFORM(COCOA)
+     if (m_format == Formats::CompressionFormat::Brotli)
+         return compressAppleCompressionFramework(input);
++#elif PLATFORM(GTK)
++    if (m_format == Formats::CompressionFormat::Brotli)
++        return compressBrotli(input);
+ #endif
+     return compressZlib(input);
+ }
+@@ -157,4 +160,35 @@
+     return compressedData.releaseNonNull();
+ }
+ 
++#if PLATFORM(GTK)
++ExceptionOr<Ref<JSC::ArrayBuffer>> CompressionStreamEncoder::compressBrotli(std::span<const uint8_t> input)
++{
++    if (!m_brotli)
++        m_brotli.reset(BrotliEncoderCreateInstance(nullptr, nullptr, nullptr));
++    if (!m_brotli)
++        return Exception { ExceptionCode::OutOfMemoryError };
++
++    auto* stream = m_brotli.get();
++    auto* next = input.data();
++    size_t remaining = input.size();
++    Vector<uint8_t> output;
++    std::array<uint8_t, 16384> chunk;
++    for (;;) {
++        auto* destination = chunk.data();
++        size_t available = chunk.size();
++        auto operation = m_didFinish ? BROTLI_OPERATION_FINISH : BROTLI_OPERATION_PROCESS;
++        if (!BrotliEncoderCompressStream(stream, operation, &remaining, &next, &available, &destination, nullptr))
++            return Exception { ExceptionCode::TypeError, "Failed to compress data."_s };
++        if (!output.tryAppend(std::span { chunk }.first(chunk.size() - available)))
++            return Exception { ExceptionCode::OutOfMemoryError };
++        if (m_didFinish ? BrotliEncoderIsFinished(stream) : !remaining && !BrotliEncoderHasMoreOutput(stream))
++            break;
++    }
++    RefPtr buffer = JSC::ArrayBuffer::tryCreate(output.span());
++    if (!buffer)
++        return Exception { ExceptionCode::OutOfMemoryError };
++    return buffer.releaseNonNull();
++}
++#endif
++
+ } // namespace WebCore
+--- a/Source/WebCore/Modules/compression/DecompressionStreamDecoder.h
++++ b/Source/WebCore/Modules/compression/DecompressionStreamDecoder.h
+@@ -30,6 +30,11 @@
+ #include "Formats.h"
+ #include "SharedBuffer.h"
+ #include "ZStream.h"
++#if PLATFORM(GTK)
++#include "LDSSafari.h"
++#include <brotli/decode.h>
++#include <memory>
++#endif
+ #include <JavaScriptCore/ArrayBuffer.h>
+ #include <JavaScriptCore/Forward.h>
+ #include <cstring>
+@@ -73,6 +78,10 @@
+     const size_t startingAllocationSize = 16384; // 16KB
+     const size_t maxAllocationSize = 1073741824; // 1GB
+ 
++#if PLATFORM(GTK)
++    ExceptionOr<Ref<JSC::ArrayBuffer>> decompressBrotli(std::span<const uint8_t>);
++    std::unique_ptr<BrotliDecoderState, decltype(&BrotliDecoderDestroyInstance)> m_brotli { nullptr, BrotliDecoderDestroyInstance };
++#endif
+     bool m_didFinish { false };
+     bool m_didDetectExtraBytes { false };
+     const Formats::CompressionFormat m_format;
+--- a/Source/WebCore/Modules/compression/DecompressionStreamDecoder.cpp
++++ b/Source/WebCore/Modules/compression/DecompressionStreamDecoder.cpp
+@@ -36,7 +36,10 @@
+ ExceptionOr<Ref<DecompressionStreamDecoder>> DecompressionStreamDecoder::create(unsigned char formatChar)
+ {
+     auto format = static_cast<Formats::CompressionFormat>(formatChar);
+-#if !PLATFORM(COCOA)
++#if PLATFORM(GTK)
++    if (format == Formats::CompressionFormat::Brotli && !ldsSafari())
++        return Exception { ExceptionCode::NotSupportedError, "Unsupported algorithm"_s };
++#elif !PLATFORM(COCOA)
+     if (format == Formats::CompressionFormat::Brotli)
+         return Exception { ExceptionCode::NotSupportedError, "Unsupported algorithm"_s };
+ #endif
+@@ -76,6 +79,9 @@
+ #if PLATFORM(COCOA)
+     if (m_format == Formats::CompressionFormat::Brotli)
+         return decompressAppleCompressionFramework(input);
++#elif PLATFORM(GTK)
++    if (m_format == Formats::CompressionFormat::Brotli)
++        return decompressBrotli(input);
+ #endif
+     return decompressZlib(input);
+ }
+@@ -186,4 +192,39 @@
+     return decompressedData.releaseNonNull();
+ }
+ 
++#if PLATFORM(GTK)
++ExceptionOr<Ref<JSC::ArrayBuffer>> DecompressionStreamDecoder::decompressBrotli(std::span<const uint8_t> input)
++{
++    if (!m_brotli)
++        m_brotli.reset(BrotliDecoderCreateInstance(nullptr, nullptr, nullptr));
++    if (!m_brotli)
++        return Exception { ExceptionCode::OutOfMemoryError };
++
++    auto* stream = m_brotli.get();
++    auto* next = input.data();
++    size_t remaining = input.size();
++    Vector<uint8_t> output;
++    std::array<uint8_t, 16384> chunk;
++    for (;;) {
++        auto* destination = chunk.data();
++        size_t available = chunk.size();
++        auto result = BrotliDecoderDecompressStream(stream, &remaining, &next, &available, &destination, nullptr);
++        if (result == BROTLI_DECODER_RESULT_ERROR || (m_didFinish && result == BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT))
++            return Exception { ExceptionCode::TypeError, "Failed to decode data."_s };
++        if (!output.tryAppend(std::span { chunk }.first(chunk.size() - available)))
++            return Exception { ExceptionCode::OutOfMemoryError };
++        if (result == BROTLI_DECODER_RESULT_SUCCESS) {
++            m_didDetectExtraBytes = !!remaining;
++            break;
++        }
++        if (result == BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT)
++            break;
++    }
++    RefPtr buffer = JSC::ArrayBuffer::tryCreate(output.span());
++    if (!buffer)
++        return Exception { ExceptionCode::OutOfMemoryError };
++    return buffer.releaseNonNull();
++}
++#endif
++
+ } // namespace WebCore

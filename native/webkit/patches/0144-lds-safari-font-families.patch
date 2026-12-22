@@ -1,0 +1,65 @@
+Subject: [PATCH] LDS: Set script-specific standard families and Arabic fallback
+
+--- a/Source/WebCore/page/SettingsBase.cpp
++++ b/Source/WebCore/page/SettingsBase.cpp
+@@ -86,7 +86,12 @@
+ 
+ void SettingsBase::initializeDefaultFontFamilies()
+ {
+-    // Other platforms can set up fonts from a client, but on Mac, we want it in WebCore to share code between WebKit1 and WebKit2.
++    if (!ldsSafari())
++        return;
++    setStandardFontFamily(ldsIOS() ? "PingFang TC"_s : "Songti TC"_s, USCRIPT_TRADITIONAL_HAN);
++    setStandardFontFamily(ldsIOS() ? "PingFang SC"_s : "Songti SC"_s, USCRIPT_SIMPLIFIED_HAN);
++    setStandardFontFamily("Hiragino Mincho ProN"_s, USCRIPT_KATAKANA_OR_HIRAGANA);
++    setStandardFontFamily(ldsIOS() ? "Apple SD Gothic Neo"_s : "AppleMyungjo"_s, USCRIPT_HANGUL);
+ }
+ 
+ #if ENABLE(MEDIA_SOURCE)
+--- a/Source/WebCore/platform/graphics/Font.cpp
++++ b/Source/WebCore/platform/graphics/Font.cpp
+@@ -28,6 +28,7 @@
+  */
+ 
+ #include "config.h"
++#include "LDSSafari.h"
+ #include "Font.h"
+ 
+ #include "FontInlines.h"
+@@ -393,6 +394,14 @@
+         return nullptr;
+ #endif
+ 
++#if USE(SKIA)
++    if (ldsIOS() && GlyphPage::pageNumberIsUsedForArabic(pageNumber)) {
++        auto family = font.platformData().familyName();
++        if (family == "Arial"_s || family == "Times New Roman"_s)
++            return nullptr;
++    }
++#endif
++
+     unsigned glyphPageSize = GlyphPage::sizeForPageNumber(pageNumber);
+ 
+     unsigned start = GlyphPage::startingCodePointInPageNumber(pageNumber);
+--- a/Source/WebCore/platform/graphics/skia/FontCacheSkia.cpp
++++ b/Source/WebCore/platform/graphics/skia/FontCacheSkia.cpp
+@@ -24,6 +24,7 @@
+  */
+ 
+ #include "config.h"
++#include "LDSSafari.h"
+ #include "FontCache.h"
+ 
+ #include "Font.h"
+@@ -527,6 +528,11 @@
+     FontPlatformData alternateFontData(WTF::move(typeface), size, syntheticBold, syntheticOblique, description.orientation(), description.widthVariant(), description.textRenderingMode(), WTF::move(features));
+     alternateFontData.updateSizeWithFontSizeAdjust(description.fontSizeAdjust(), size);
+ 
++    if (ldsIOS() && baseCharacter >= 0x600 && baseCharacter <= 0x6FF) {
++        auto family = alternateFontData.familyName();
++        if (family == "Arial"_s || family == "Times New Roman"_s)
++            return fontForFamily(description, "Geeza Pro"_s);
++    }
+     return fontForPlatformData(alternateFontData);
+ }
+ 

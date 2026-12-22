@@ -11,7 +11,7 @@ About 10 CPU hours and 30 GB of disk. Enable the `deb-src` entries of your APT s
 
 ```sh
 sudo apt build-dep webkit2gtk
-sudo apt install cargo libssl-dev python3-jinja2 python3-cairo python3-gi-cairo ninja-build
+sudo apt install cargo libssl-dev libbrotli-dev python3-jinja2 python3-cairo python3-gi-cairo ninja-build
 cargo install cargo-c --version 0.10.13 --locked --bin cargo-cinstall
 sudo install -m 0755 "${CARGO_HOME:-$HOME/.cargo}/bin/cargo-cinstall" /usr/local/bin/
 sudo native/webkit/build.sh
@@ -110,3 +110,23 @@ report lists missing capabilities under `capabilities.webrtc_codecs.missing_on_h
 The local offer sets the payload numbers and extension IDs used by the packetizers. The answer keeps the
 peer's assignments. BUNDLE shares one socket among media sections with the same ICE credentials. Two peers in
 one web process can use their private mDNS names to exchange data through Rice without a public STUN server.
+
+## Safari platform defaults
+
+Patch 0131 reads `LDS_SAFARI_PLATFORM` (`mac`, `iphone`, `ipad`) for Safari 27 and browsers on iOS 27.
+This selects the editing behavior before the first document and the iOS media buffer budget. The runner
+sets the corresponding WebKit preferences before view creation, including the worker preferences.
+
+Patches 0132–0138 select declarative push bindings, SVG and form control styles, focus colors, payment
+button CSS, text metrics and media controls. The declarative push preference is independent of the
+PushManager constructor. No push service is installed. `LDS_FOCUS_LIGHT` and `LDS_FOCUS_DARK` supply
+the captured focus ring in RRGGBBAA.
+
+Patches 0139–0144 apply Cocoa focus and editing conventions, iOS input and media behavior, canvas and
+cache limits, and CJK and Arabic font choices. The GTK touch sequence uses `touch_input` radius and force
+when supplied and otherwise uses 12 CSS pixels and 0.45. Mac smooth scrolling assumes natural scrolling
+unless disabled by the device. The input deltas already describe the requested motion.
+
+Patch 0145 converts the required Apple Pay request fields and reports the error of a dismissed session.
+Patch 0146 links the GTK build to libbrotlienc and libbrotlidec for Safari 27 compression streams.
+Run `tests/integration/test_webkit_safari_platform.py` against the new installation.

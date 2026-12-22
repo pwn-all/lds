@@ -1,0 +1,135 @@
+Subject: [PATCH] LDS: Use Cocoa access keys and keyboard and mouse focus rules
+
+--- a/Source/WebCore/html/HTMLElement.cpp
++++ b/Source/WebCore/html/HTMLElement.cpp
+@@ -24,6 +24,7 @@
+  */
+ 
+ #include "config.h"
++#include "LDSSafari.h"
+ #include "HTMLElement.h"
+ 
+ #include "AXObjectCache.h"
+@@ -758,9 +759,10 @@
+     if (modifiers.contains(PlatformEvent::Modifier::AltKey))
+         result.append(WTF::Unicode::optionKey);
+ #else
+-    // Currently accessKeyModifier in non-cocoa platforms is hardcoded to Alt, so no reason to do extra work here.
+-    // If this ever becomes configurable, make this code use EventHandler::accessKeyModifiers().
+-    result.append("Alt+"_s);
++    if (ldsSafari())
++        result.append(upArrowhead, WTF::Unicode::optionKey);
++    else
++        result.append("Alt+"_s);
+ #endif
+ 
+     result.append(accessKey);
+--- a/Source/WebCore/page/EventHandler.cpp
++++ b/Source/WebCore/page/EventHandler.cpp
+@@ -27,6 +27,7 @@
+  */
+ 
+ #include "config.h"
++#include "LDSSafari.h"
+ #include "EventHandler.h"
+ 
+ #include "AXObjectCache.h"
+@@ -4977,8 +4978,7 @@
+ #if PLATFORM(COCOA)
+     return isKeyboardOptionTab(focusEventData);
+ #else
+-    UNUSED_PARAM(focusEventData);
+-    return false;
++    return ldsSafari() && isKeyboardOptionTab(focusEventData);
+ #endif
+ }
+ 
+@@ -5006,7 +5006,10 @@
+ 
+ bool EventHandler::tabsToAllFormControls(const FocusEventData& focusEventData) const
+ {
+-#if PLATFORM(COCOA)
++#if !PLATFORM(COCOA)
++    if (!ldsSafari())
++        return true;
++#endif
+     RefPtr page = m_frame->page();
+     if (!page)
+         return false;
+@@ -5027,11 +5030,6 @@
+         return !handlingOptionTab;
+ 
+     return handlingOptionTab;
+-#else
+-    UNUSED_PARAM(focusEventData);
+-    // We always allow tabs to all controls
+-    return true;
+-#endif
+ }
+ 
+ void EventHandler::defaultTextInputEventHandler(TextEvent& event)
+@@ -5736,6 +5734,8 @@
+ #if !PLATFORM(COCOA)
+ OptionSet<PlatformEvent::Modifier> EventHandler::accessKeyModifiers()
+ {
++    if (ldsSafari())
++        return { PlatformEvent::Modifier::ControlKey, PlatformEvent::Modifier::AltKey };
+     return PlatformEvent::Modifier::AltKey;
+ }
+ 
+--- a/Source/WebCore/html/HTMLFormControlElement.cpp
++++ b/Source/WebCore/html/HTMLFormControlElement.cpp
+@@ -23,6 +23,7 @@
+  */
+ 
+ #include "config.h"
++#include "LDSSafari.h"
+ #include "HTMLFormControlElement.h"
+ 
+ #include "AXObjectCache.h"
+@@ -228,15 +229,15 @@
+ 
+ bool HTMLFormControlElement::isMouseFocusable() const
+ {
+-#if (PLATFORM(GTK) || PLATFORM(WPE))
+-    return HTMLElement::isMouseFocusable();
+-#else
++#if PLATFORM(GTK) || PLATFORM(WPE)
++    if (!ldsSafari())
++        return HTMLElement::isMouseFocusable();
++#endif
+     // FIXME: We can remove needsFormControlToBeMouseFocusable if there are no more quirks
+     // or if we decide to change the default behavior and make form control elements focusable
+     if (!!tabIndexSetExplicitly() || protect(document())->quirks().needsFormControlToBeMouseFocusable())
+         return HTMLElement::isMouseFocusable();
+     return false;
+-#endif
+ }
+ 
+ void HTMLFormControlElement::runFocusingStepsForAutofocus()
+--- a/Source/WebCore/html/HTMLAnchorElement.cpp
++++ b/Source/WebCore/html/HTMLAnchorElement.cpp
+@@ -23,6 +23,7 @@
+  */
+ 
+ #include "config.h"
++#include "LDSSafari.h"
+ #include "HTMLAnchorElement.h"
+ 
+ #include "Chrome.h"
+@@ -110,11 +111,13 @@
+ 
+ bool HTMLAnchorElement::isMouseFocusable() const
+ {
+-#if !(PLATFORM(GTK) || PLATFORM(WPE))
++#if PLATFORM(GTK) || PLATFORM(WPE)
++    if (!ldsSafari())
++        return HTMLElement::isMouseFocusable();
++#endif
+     // Only allow links with tabIndex or contentEditable to be mouse focusable.
+     if (isLink() && !protect(document())->quirks().needsAnchorToBeMouseFocusable())
+         return HTMLElement::supportsFocus();
+-#endif
+ 
+     return HTMLElement::isMouseFocusable();
+ }

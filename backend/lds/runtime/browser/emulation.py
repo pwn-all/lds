@@ -1368,7 +1368,7 @@ AAC_SYSTEMS = frozenset({"macos", "windows", "android"})
 def aac_encoder(env: BrowserEnvironmentConfig, features: Iterable[str] = ()) -> bool:
     """Whether the profile's Chromium encodes AAC: an identity of AAC_SYSTEMS on a Mac or Windows host (the
     platform's encoder), or on Linux with patch 0097 (aac_encoder: FFmpeg's). A Linux build without it has none, so
-    the identity's AAC stays off there (its MIME answers say so: capabilities.mixvisit_mime)."""
+    the identity's AAC stays off there (its MIME answers say so: capabilities.media_type_answers)."""
     # a profile without an identity (desktop-linux: "the browser as it is on this host") presents this host's own OS:
     # on Windows its MediaRecorder had no AAC while its User-Agent said Windows (round 12)
     own = {"darwin": "macos", "win32": "windows"}.get(sys.platform, "linux")

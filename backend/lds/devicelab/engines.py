@@ -1095,8 +1095,8 @@ SAFARI_CONTAINERS = {"audio/wav": None, "audio/x-wav": None, "audio/wave": None,
                      "audio/flac": None, "audio/x-m4a": "audio/mp4", "video/quicktime": "video/mp4",
                      "video/x-m4v": "video/mp4", "audio/x-aiff": None, "audio/aiff": None,
                      "application/vnd.apple.mpegurl": "video/mp4", "application/x-mpegurl": "video/mp4"}  # fmt: skip
-# The containers macOS Safari 27.2 also answers "maybe" for (a MacBook Air, MixVisit's media types): 3GPP, MPEG-TS and
-# -PS, AVI, Ogg, WAVE; an iPhone's come from its capture's MixVisit answers (collector 1.13.0, media_types). HLS: both
+# The containers macOS Safari 27.2 also answers "maybe" for (a MacBook Air's capture): 3GPP, MPEG-TS and
+# -PS, AVI, Ogg, WAVE; an iPhone's come from its capture's media type answers (collector 1.13.0, media_types). HLS: both
 # (Apple's own).
 SAFARI_MAC_CONTAINERS = {"audio/3gpp": "audio/mp4", "audio/3gpp2": "audio/mp4", "video/3gpp": "video/mp4",
                          "video/3gpp2": "video/mp4", "video/mp2t": "video/mp4", "video/mpeg": None,
@@ -1217,29 +1217,29 @@ def _type_items(t: str) -> tuple[str, list[str]]:
     return container.strip().lower(), ["mp4a.40" if c.startswith("mp4a.40") else c.split(".")[0] for c in codecs]
 
 
-def mixvisit_answers(value: Any) -> dict[str, dict[str, Any]]:
-    """capabilities.mixvisit_mime's answers per MixVisit type (collector 1.13.0), {} when not captured."""
+def media_type_answers(value: Any) -> dict[str, dict[str, Any]]:
+    """capabilities.media_type_answers' answers per type (collector 1.13.0), {} when not captured."""
     answers = value.get("answers") if isinstance(value, dict) else None
     return {t: a for t, a in answers.items() if isinstance(a, dict)} if isinstance(answers, dict) else {}
 
 
 def media_types(video: dict[str, Any], audio: dict[str, Any], plat: str = "ios",
-                mixvisit: dict[str, dict[str, Any]] | None = None) -> str:  # fmt: skip
+                answered: dict[str, dict[str, Any]] | None = None) -> str:  # fmt: skip
     """LDS_MEDIA_TYPES for the device's captured answers (patch 0033): each captured container with the codecs it
     answered true for (by family: avc1, hvc1/hev1, vp09, mp4a.40, ...), Safari's other containers
-    (SAFARI_CONTAINERS, and on a Mac SAFARI_MAC_CONTAINERS), and every type of MixVisit's list (`mixvisit`,
-    mixvisit_answers) its canPlayType answered; a codec it answered "" for in a container is not allowed there (hev1:
+    (SAFARI_CONTAINERS, and on a Mac SAFARI_MAC_CONTAINERS), and every type of the capture's list (`answered`,
+    media_type_answers) its canPlayType answered; a codec it answered "" for in a container is not allowed there (hev1:
     Safari plays HEVC only as hvc1)."""
     allowed: dict[str, set[str]] = {}
-    mixvisit = mixvisit or {}
-    played = [t for t, a in mixvisit.items() if a.get("audioSupport") or a.get("videoSupport")]
+    answered = answered or {}
+    played = [t for t, a in answered.items() if a.get("audioSupport") or a.get("videoSupport")]
     for t, ok in [*video.items(), *audio.items(), *((t, True) for t in played)]:
         if not ok:
             continue
         container, families = _type_items(t)
         items = allowed.setdefault(container, set())
         for family in families:
-            items |= {family, "hev1"} if family == "hvc1" and not mixvisit else {family}
+            items |= {family, "hev1"} if family == "hvc1" and not answered else {family}
     for vid, aud in (("video/webm", "audio/webm"), ("video/mp4", "audio/mp4")):  # its audio track's codecs too:
         if vid in allowed:  # video/webm; codecs="vp9, opus" as Safari answers
             allowed[vid] |= allowed.get(aud, set())
@@ -1247,17 +1247,17 @@ def media_types(video: dict[str, Any], audio: dict[str, Any], plat: str = "ios",
         allowed.setdefault(container, set(allowed.get(like, set())) if like else set())
     for container, codecs in (SAFARI_MAC_CODECS if plat == "mac" else {}).items():
         allowed.setdefault(container, set()).update(codecs)
-    for t, a in mixvisit.items():  # a codec the device does not play in that container
+    for t, a in answered.items():  # a codec the device does not play in that container
         container, families = _type_items(t)
         if len(families) == 1 and not (a.get("audioSupport") or a.get("videoSupport")) and container in allowed:
             allowed[container].discard(families[0])
     return " ".join(f"{c}:{k}" if k else c for c in sorted(allowed) for k in (sorted(allowed[c]) or [""]))
 
 
-def recorder_types(mixvisit: dict[str, dict[str, Any]] | None) -> str:
+def recorder_types(answered: dict[str, dict[str, Any]] | None) -> str:
     """LDS_MEDIA_ENCODE_TYPES: the types the device's MediaRecorder.isTypeSupported answered true for among
-    MixVisit's (an iPhone's and a Mac's Safari 27.2: AV1 in MP4, not HEVC), else Safari's recorder (SAFARI_RECORDER)."""
-    recorded = [t for t, a in (mixvisit or {}).items() if a.get("mediaRecorderSupport") is True]
+    the capture's (Safari 27.2, iPhone and Mac: AV1 in MP4, not HEVC), else Safari's recorder (SAFARI_RECORDER)."""
+    recorded = [t for t, a in (answered or {}).items() if a.get("mediaRecorderSupport") is True]
     if not recorded:
         return SAFARI_RECORDER
     items = {f"{c}:{f}" if f else c for c, fs in map(_type_items, recorded) for f in (fs or [""])}
@@ -1265,11 +1265,11 @@ def recorder_types(mixvisit: dict[str, dict[str, Any]] | None) -> str:
 
 
 def media_source_types(video: dict[str, Any], audio: dict[str, Any],
-                       mixvisit: dict[str, dict[str, Any]] | None) -> str | None:  # fmt: skip
-    """LDS_MEDIA_SOURCE_TYPES (patch 0104) where the device's MediaSource answers MixVisit's types (a Mac's Safari;
+                       answered: dict[str, dict[str, Any]] | None) -> str | None:  # fmt: skip
+    """LDS_MEDIA_SOURCE_TYPES (patch 0104) where the device's MediaSource answers the capture's types (a Mac's Safari;
     an iPhone has no MediaSource): the capture's codec maps (MediaSource.isTypeSupported) and those types, so
     MediaSource answers as the device's (hev1 yes, audio/flac no) where canPlayType differs; None otherwise."""
-    sourced = [t for t, a in (mixvisit or {}).items() if a.get("mediaSourceSupport") is True]
+    sourced = [t for t, a in (answered or {}).items() if a.get("mediaSourceSupport") is True]
     if not sourced:
         return None
     pairs = [_type_items(t) for t, ok in [*video.items(), *audio.items()] if ok] + [_type_items(t) for t in sourced]
@@ -1283,17 +1283,17 @@ GST_MSE_CONTAINERS = frozenset({"audio/mpeg", "audio/mp3", "audio/mp4", "audio/a
                                 "audio/flac", "audio/x-flac", "audio/x-m4a", "video/mp4", "video/webm"})  # fmt: skip
 MSE_CONTAINERS_0106 = frozenset({"audio/aacp", "audio/ogg", "audio/3gpp", "audio/3gpp2", "video/quicktime",
                                  "video/3gpp", "video/3gpp2", "video/mp2t"})  # fmt: skip
-MIXVISIT_0104 = ("audio/aacp", "video/mp2t")  # the names patch 0104 gives WebKitGTK's elements
-WEBKIT_MIXVISIT_REASON = (
-    "MixVisit's 58 MIME types (their hash, judged from the session's capture page): canPlayType, "
+MEDIA_TYPES_0104 = ("audio/aacp", "video/mp2t")  # the names patch 0104 gives WebKitGTK's elements
+WEBKIT_MEDIA_TYPES_REASON = (
+    "58 MIME types (their hash, judged from the session's capture page): canPlayType, "
     "MediaSource and MediaRecorder answers from the capture's own (LDS_MEDIA_TYPES, LDS_MEDIA_ENCODE_TYPES, 0104's "
     "LDS_MEDIA_SOURCE_TYPES; 0106 demuxes a Mac's QuickTime, 3GPP, MPEG-TS, Ogg and AAC+ there), each still needing "
     "this host's GStreamer elements"
 )
 
 
-def mixvisit_gaps(answers: dict[str, dict[str, Any]], features: frozenset[str], platform: str = sys.platform) -> str:
-    """Why a WebKit session cannot give the device's MixVisit answers ("" when it can): a library without patch 0104
+def media_type_gaps(answers: dict[str, dict[str, Any]], features: frozenset[str], platform: str = sys.platform) -> str:
+    """Why a WebKit session cannot give the device's media type answers ("" when it can): a library without patch 0104
     (audio/aacp and video/mp2t unnamed, MediaSource's own list), on the GStreamer ports a MediaSource container
     AppendPipeline does not demux, or one only 0106 does (a Mac's Safari takes Ogg, QuickTime, 3GPP, MPEG-TS and AAC+)
     on a library without it, on Cocoa (without mac 0040) a type the device's MediaSource takes and its canPlayType does
@@ -1308,7 +1308,7 @@ def mixvisit_gaps(answers: dict[str, dict[str, Any]], features: frozenset[str], 
                 "LDS_MEDIA_TYPES; rebuild it (native/webkit/mac)"
             )
         return ""
-    played = [t for t in MIXVISIT_0104 if any(answers.get(t, {}).get(k) for k in ("audioSupport", "videoSupport"))]
+    played = [t for t in MEDIA_TYPES_0104 if any(answers.get(t, {}).get(k) for k in ("audioSupport", "videoSupport"))]
     if (sourced or played) and "media_source_types" not in features:
         return (f"needs WebKit patch 0104 ({', '.join(played) or 'MediaSource answers of their own'}): this library "
                 "predates it; rebuild it (native/webkit/build.sh)")  # fmt: skip
@@ -1657,12 +1657,12 @@ def webkit_device(docs: dict[str, DeviceSnapshotDoc], env: dict[str, Any] | None
         return out
     video = want.get("capabilities.video_codecs") or {}
     audio = want.get("capabilities.audio_codecs") or {}
-    mixed = (docs.get("capabilities") or doc).value("capabilities", "mixvisit_mime") if doc else None
-    mixvisit = mixvisit_answers(mixed)
-    if video or audio or mixvisit:  # 0033
-        out["media_types"] = media_types(video, audio, plat, mixvisit)
-    out["media_encode_types"] = recorder_types(mixvisit)
-    if sourced := media_source_types(video, audio, mixvisit):  # 0104
+    mixed = (docs.get("capabilities") or doc).value("capabilities", "media_type_answers") if doc else None
+    answered = media_type_answers(mixed)
+    if video or audio or answered:  # 0033
+        out["media_types"] = media_types(video, audio, plat, answered)
+    out["media_encode_types"] = recorder_types(answered)
+    if sourced := media_source_types(video, audio, answered):  # 0104
         out["media_source_types"] = sourced
     out["eme"] = "fairplay"  # 0034
     out["storage_api"] = True  # navigator.storage: the stock StorageAPI preferences, on in Safari
@@ -2275,7 +2275,7 @@ CAPTURED_ROWS = {
     "capabilities.camera_photo": "camera_photo",
     "capabilities.camera_modes": "camera_modes",
     "capabilities.camera_answers": "camera_modes",
-    "capabilities.mixvisit_mime": "media_types",
+    "capabilities.media_type_answers": "media_types",
 }  # parameter -> resolver key
 
 

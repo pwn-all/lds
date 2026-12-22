@@ -104,7 +104,7 @@ export function coverage(): Json {
   return out
 }
 
-// FingerprintJS's fontPreferences: one text in each style, in an iframe whose body is 4000px wide over lines of words
+// Font preferences: one text in each style, in an iframe whose body is 4000px wide over lines of words
 const PREFERENCES: Record<string, string> = {
   default: '', apple: 'font:-apple-system-body', serif: 'font-family:serif', sans: 'font-family:sans-serif',
   mono: 'font-family:monospace', min: 'font-size:1px', system: 'font-family:system-ui',
@@ -131,7 +131,7 @@ export function systemKeywords(): Json {
   }
 }
 
-/** {style: width in CSS px}: FingerprintJS's recipe (Chromium's zoom 1/devicePixelRatio, WebKit's zoom reset). */
+/** {style: width in CSS px} (Chromium's zoom 1/devicePixelRatio, WebKit's zoom reset). */
 export function preferences(): Json {
   const f = document.createElement('iframe')
   f.style.cssText = 'position:absolute;left:-9999px;top:0;width:100px;height:100px;border:0;visibility:hidden'
@@ -190,7 +190,7 @@ export function probes(opts: CollectOptions): Probes<'fonts'> {
         : none('unavailable', 'no probe ran: Local Font Access listed the fonts'),
     'probe', PROBE_TIMEOUT_MS),
     coverage: probe('canvas 2D: one letter per script and an emoji against the .notdef box', coverage, 'measurement'),
-    preferences: probe("FingerprintJS's fontPreferences: a text's width per default style", preferences, 'measurement'),
+    preferences: probe("a text's width per default style", preferences, 'measurement'),
     system_keywords: probe('getComputedStyle of font: caption, icon, menu, message-box, small-caption, status-bar',
       systemKeywords),
   }

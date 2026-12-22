@@ -69,7 +69,7 @@ export interface PageProbes {
 }
 export interface WidevineProbe {
   /** SignedMessage type: 4 a service-certificate request (privacy mode: Google's VMP-signed Chrome, Edge), 1 a licence
-   *  request with the client id in clear (a build without Google's VMP signature: iphey's "whale") */
+   *  request with the client id in clear (a build without Google's VMP signature) */
   type: number | null
   /** the clear request's client_info: platform_name, architecture_name, model_name, widevine_cdm_version */
   client: Record<string, string>

@@ -192,7 +192,7 @@ function stage(): HTMLDivElement {
   return s
 }
 
-// Transformed boxes (CreepJS's domrect module: rotations, skews, scales, 3D) and a text in each generic family
+// Transformed boxes (rotations, skews, scales, 3D) and a text in each generic family
 const BOXES = [
   'width:100px;height:50px;transform:rotate(17deg)',
   'width:100px;height:50px;transform:skew(12deg, 7deg)',
@@ -237,8 +237,8 @@ export function domRects(): Json {
   }
 }
 
-// Emoji of several Unicode versions and kinds (ZWJ sequences, flags, skin tones, keycaps), as CreepJS and
-// Fingerprint's emoji box measure them: the emoji set of the OS, and its version, shows in their metrics
+// Emoji of several Unicode versions and kinds (ZWJ sequences, flags, skin tones, keycaps),
+// measured: the emoji set of the OS, and its version, shows in their metrics
 const EMOJI = [
   '☺️', '☂️', '☃️', '⛑️', '✌️', '❤️', '#️⃣',
   '\u{1F004}', '\u{1F0CF}', '\u{1F30D}', '\u{1F3A8}', '\u{1F600}', '\u{1F603}', '\u{1F642}', '\u{1F44B}\u{1F3FD}',

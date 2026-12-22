@@ -72,7 +72,7 @@ export async function hashBuffer(buf: AudioBuffer, mask = 0xffffffff): Promise<s
   return [...new Uint8Array(d)].map((v) => v.toString(16).padStart(2, '0')).join('')
 }
 
-/** FingerprintJS' audio recipe: a 10 kHz triangle through a dynamics compressor, the sum of |samples| 4500..4999. */
+/** The common audio recipe: a 10 kHz triangle through a dynamics compressor, the sum of |samples| 4500..4999. */
 export async function compressorSum(): Promise<number> {
   const ctx = new OfflineAudioContext(1, 5000, 44100)
   const osc = ctx.createOscillator()
@@ -115,7 +115,7 @@ export async function audioNoise(): Promise<{ exact: boolean; max_deviation: num
   return { exact: dev === 0, max_deviation: dev, repeat_same: repeat }
 }
 
-/** CreepJS's audio integrity checks after an offline render (a triangle through a compressor and an analyser): the
+/** Audio integrity checks after an offline render (a triangle through a compressor and an analyser): the
  *  compressor's reduction, getChannelData against copyFromChannel, a written AudioBuffer read back, the analyser's
  *  frequency and time-domain sums (finite bins only, and how many are -Infinity). */
 export async function bufferIntegrity(): Promise<unknown> {

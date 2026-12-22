@@ -1,6 +1,6 @@
 import { none, ok, probe } from './catalog'
 import { probes as globals } from './globals'
-import { probes as mixvisit } from './mixvisit'
+import { probes as mediaTypes } from './mediaTypes'
 import { probes as surfaces } from './surfaces'
 import { probes as system } from './system'
 import type { Probes } from './catalog'
@@ -228,7 +228,7 @@ export function probes(): Probes<'capabilities'> {
     ...surfaces(),
     ...system(),
     ...globals(),
-    ...mixvisit(),
+    ...mediaTypes(),
     webrtc_ice: probe('RTCPeerConnection ICE candidates (data channel offer, no STUN server)', iceShape, 'api', 8000),
   }
 }

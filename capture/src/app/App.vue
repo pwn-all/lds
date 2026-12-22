@@ -433,7 +433,7 @@ const seconds = computed(() => (result.value ? Math.round((Date.parse(result.val
       <section class="card" aria-labelledby="h-surfaces">
         <div class="row">
           <h2 id="h-surfaces">Surfaces</h2>
-          <Tip label="surfaces" text="Every value the page read, by area, with a hash per value and per area (as CreepJS shows them). Open a value for the raw reading of the first run." />
+          <Tip label="surfaces" text="Every value the page read, by area, with a hash per value and per area. Open a value for the raw reading of the first run." />
         </div>
         <details v-for="s in surfaces" :key="s.cat" class="surface">
           <summary><span class="surface-name">{{ s.cat }}</span><code class="mono small muted">{{ s.hash }}</code></summary>

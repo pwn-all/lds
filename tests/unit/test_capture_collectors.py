@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def test_the_backend_catalog_is_the_capture_pages():
     """Every name the capture page emits has a type in the validator's catalog and the other way round: a name only
-    one side knows is neither type-checked nor reported missing (capabilities.mixvisit_mime, collector 1.13.0)."""
+    one side knows is neither type-checked nor reported missing (capabilities.media_type_answers, collector 1.13.0)."""
     page = capture_catalog()
     assert set(page) == set(CATALOG)
     for category, names in page.items():
@@ -65,21 +65,21 @@ def test_global_keys_compare_the_engines_surface_not_the_pages_stylesheet():
     assert view(None) is None and view({"window": []}) == {"window": []}  # nothing to filter: as it was
 
 
-def test_mixvisit_mime_is_checked_from_collector_1_13():
-    """capabilities.mixvisit_mime (collector 1.13.0) is a dict; an earlier document is complete without it."""
+def test_media_type_answers_is_checked_from_collector_1_13():
+    """capabilities.media_type_answers (collector 1.13.0) is a dict; an earlier document is complete without it."""
     from lds.devicelab.validator import validate_snapshot
 
     def missing(doc: dict) -> list[str]:
-        return [i.message for i in validate_snapshot(doc).issues if i.code == "not_collected" and "mixvisit_mime" in i.message]
+        return [i.message for i in validate_snapshot(doc).issues if i.code == "not_collected" and "media_type_answers" in i.message]
 
     older = upgrade(host_doc(), version="1.12.2")
     assert missing(older) == []
     newer = upgrade(host_doc(), version="1.13.0")
-    assert len(missing(newer)) == 1 and missing(newer)[0].endswith(", mixvisit_mime"), missing(newer)
-    newer["observations"].append({"category": "capabilities", "name": "mixvisit_mime", "value": ["audio/mpeg"],
+    assert len(missing(newer)) == 1 and missing(newer)[0].endswith(", media_type_answers"), missing(newer)
+    newer["observations"].append({"category": "capabilities", "name": "media_type_answers", "value": ["audio/mpeg"],
                                   "status": "available", "source": "", "method": "api", "note": ""})  # fmt: skip
     types = [i.message for i in validate_snapshot(newer).issues if i.code == "type"]
-    assert types == ["capabilities.mixvisit_mime must be a dict, got list"], types
+    assert types == ["capabilities.media_type_answers must be a dict, got list"], types
 
 
 def test_every_capture_page_has_the_same_viewport_meta():

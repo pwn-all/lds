@@ -1,5 +1,5 @@
-// Collector 1.11.0: the engine's surface as public fingerprinting tools list it (CreepJS's window, navigator, HTML
-// element, document and computed-style keys), the WebRTC codecs, Intl's formatted output in the default locale, and
+// Collector 1.11.0: the engine's surface (window, navigator, HTML element, document and
+// computed-style keys), the WebRTC codecs, Intl's formatted output in the default locale, and
 // storage flags.
 import { none, probe } from './catalog'
 import type { Probe } from './catalog'

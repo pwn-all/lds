@@ -158,7 +158,7 @@ MSE = """(async function () {
 
 def test_media_source_answers_from_its_own_list_on_the_cocoa_port():
     """mac 0040 (0104's LDS_MEDIA_SOURCE_TYPES on Cocoa): a Mac's Safari answers MediaSource from AVFoundation's parser,
-    hev1 yes where canPlayType says "", audio/flac no where canPlayType says "maybe" (the capture's MixVisit
+    hev1 yes where canPlayType says "", audio/flac no where canPlayType says "maybe" (the capture's media types
     answers); MediaSource.isTypeSupported and MediaCapabilities for media-source take the list, canPlayType and
     MediaCapabilities for a file LDS_MEDIA_TYPES."""
     if "media_source_types" not in webkit.features():

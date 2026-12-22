@@ -1,6 +1,5 @@
-// Collector 1.11.0: what public fingerprinting tools read besides the window (CreepJS's worker, iframe, headless and
-// stealth modules; FingerprintJS's navigator extras): the worker scopes, a same-origin iframe, the inputs of CreepJS's
-// "like headless" and "stealth" scores, the navigator's legacy surface and the engine's time zone data.
+// Collector 1.11.0: what a page can read besides the window: the worker scopes, a same-origin iframe, the hints of a
+// headless or script-patched browser, the navigator's legacy surface and the engine's time zone data.
 import SCOPE_SCRIPT from '../capture-sw.js?raw'
 import { errText, none, perRun, probe, withTimeout } from './catalog'
 import type { Probe } from './catalog'
@@ -129,7 +128,7 @@ function constructible(runtime: Any): Record<string, Json> {
   return out
 }
 
-/** CreepJS's headless and stealth inputs, item by item. */
+/** Headless and stealth inputs, item by item. */
 async function headlessInputs(): Promise<Json> {
   const w = window as unknown as Any
   const keys = Object.keys(window)
@@ -253,7 +252,7 @@ export function probes(): Record<ScopeName, Probe> {
     navigator_extras: probe('navigator.plugins, mimeTypes, doNotTrack, globalPrivacyControl, ...', navigatorExtras),
     worker_scopes: probe('Worker, SharedWorker (blob:) and ServiceWorker (capture-sw.js): navigator, Intl, WebGL',
       async () => (typeof Blob === 'function' ? scopes() : none('unsupported', 'no Blob')), 'api', 3 * SCOPE_MS),
-    headless_inputs: probe("CreepJS's headless and stealth inputs", headlessInputs, 'probe', 3 * SCOPE_MS),
+    headless_inputs: probe('headless and stealth inputs', headlessInputs, 'probe', 3 * SCOPE_MS),
     iframe_parity: probe('a same-origin about:blank iframe against the window', iframeParity, 'probe'),
     timezone_engine: probe('Date.getTimezoneOffset, Date.toString, Intl.DateTimeFormat().resolvedOptions()', timezoneEngine),
   }

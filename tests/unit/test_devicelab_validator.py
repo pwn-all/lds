@@ -301,8 +301,8 @@ def test_a_collector_1_18_document_has_the_default_form_controls():
     assert "type" in codes(validate_snapshot(doc), "error")
 
 
-def test_a_collector_1_13_document_keeps_mixvisit_mime_and_the_default_camera():
-    """1.13.0 adds capabilities.mixvisit_mime (MixVisit's 58 media types and its hash) and capture page 7 adds
+def test_a_collector_1_13_document_keeps_media_type_answers_and_the_default_camera():
+    """1.13.0 adds capabilities.media_type_answers (58 media types and its hash) and capture page 7 adds
     capabilities.camera_default (getUserMedia({video: true}) before any constraint) and the same fields on each other
     camera in camera_modes: the document stays valid and keeps them as given, and the cameras' modes read the same."""
     from lds.devicelab.resolve import camera_modes
@@ -318,13 +318,26 @@ def test_a_collector_1_13_document_keeps_mixvisit_mime_and_the_default_camera():
     default = {"label": "camera 1, facing front", "same_as_main": True, "settings": {"width": 720, "height": 1280,
                "frameRate": 30}, "capabilities": {}, **seen, "photo": photo}  # fmt: skip
     colors = {("capabilities", "apple_system_colors"): {"light": {}, "dark": {}}}
-    new = {("capabilities", "mixvisit_mime"): mime, ("capabilities", "camera_default"): default}
+    new = {("capabilities", "media_type_answers"): mime, ("capabilities", "camera_default"): default}
     # the 1.12 line's names, which a 1.13 collector has too (fix-parity merged into the 1.13.0 line)
     v12 = {("fonts", "system_keywords"): {}, ("display", "screens"): [], ("cpu", "performance"): 3}
     doc = upgrade(load("windows_chrome_nvidia"), "1.13.0", {**SAMPLE_1_11, **colors, **v12, **new})
     assert validate_snapshot(doc).status == "VALID"
     stored = DeviceSnapshotDoc.model_validate(doc)
-    assert stored.value("capabilities", "mixvisit_mime") == mime
+    assert stored.value("capabilities", "media_type_answers") == mime
+    # collectors before 1.19.0 named it mixvisit_mime: found by the current name, stored (and hashed) as given, checked
+    # like the current one, and never both names at once
+    obs(doc, "capabilities", "media_type_answers")["name"] = "mixvisit_mime"
+    assert validate_snapshot(doc).status == "VALID"
+    earlier = DeviceSnapshotDoc.model_validate(doc)
+    assert earlier.value("capabilities", "media_type_answers") == mime
+    assert "mixvisit_mime" in [o["name"] for o in earlier.model_dump()["observations"]]
+    wrong = {**doc, "observations": [{**o, "value": []} if o["name"] == "mixvisit_mime" else o
+                                     for o in doc["observations"]]}  # fmt: skip
+    assert "type" in codes(validate_snapshot(wrong), "error")
+    doc["observations"].append({**obs(doc, "capabilities", "mixvisit_mime"), "name": "media_type_answers"})
+    assert "schema" in codes(validate_snapshot(doc), "error")
+    doc["observations"].pop()
     assert stored.value("capabilities", "camera_default") == default
     back = {"label": "camera 0, facing back", "settings": {"width": 640, "height": 480, "frameRate": 30},
             "capabilities": {"width": {"max": 4000}, "height": {"max": 3000}}}  # fmt: skip

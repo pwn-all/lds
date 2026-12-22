@@ -62,8 +62,8 @@ export const CATALOG = {
     'global_keys', 'webrtc_codecs', 'intl_output', 'storage_flags',
     // collector 1.11.2: Safari's -apple-system-* colors
     'apple_system_colors',
-    // collector 1.13.0: MixVisit's media-type answers and hash (collect/mixvisit.ts)
-    'mixvisit_mime',
+    // collector 1.13.0: media-type answers and their hash (collect/mediaTypes.ts); named mixvisit_mime before 1.19.0
+    'media_type_answers',
   ],
   render: ['canvas_geometry', 'canvas_text', 'canvas_encoders', 'text_metrics', 'canvas_noise', 'canvas_cpu', 'dom_rects',
     'emoji_metrics', 'text_scripts',

@@ -145,7 +145,7 @@ browser.
 
 ## What it checks
 
-lds-capture 1.1.0 uses collector 1.18.0. The new `render.form_controls` measurement records the box size and
+lds-capture 1.1.0 uses collector 1.19.0. The new `render.form_controls` measurement records the box size and
 computed style of 18 default controls in a blank frame, isolated from the page's styles. You can inspect it under
 **Surfaces → render**. If it changes across runs, it drops out of the stable ID without a noise warning.
 
@@ -154,16 +154,12 @@ computed style of 18 default controls in a blank frame, isolated from the page's
 | Consistency | User agent ↔ Client Hints ↔ `navigator.platform` ↔ navigator strings ↔ the JavaScript engine and its API set ↔ features of the claimed version ↔ CPU architecture ↔ GPU (renderer, shader backend, limits) ↔ fonts (system font, family count, Windows 11 and Office families) ↔ system font keywords and colors ↔ speech voices ↔ codecs and content protection ↔ permissions ↔ time zone ↔ languages ↔ screen, window and input; CSS media queries against JavaScript; workers and frames against the page |
 | Device hardware | Cameras (how many, which way they face, names, torch/zoom/focus), microphones and speakers, motion sensors, speed against real devices of the class, real cores against `hardwareConcurrency`, timer resolution |
 | Tampering | ~110 fingerprinting APIs in eleven JavaScript realms (page, frames, a sandboxed frame, workers): `Function.prototype.toString`, names, own keys, descriptors, receiver checks, error stacks, a fresh frame's pristine functions; WebGL answers a native engine never gives; the cost of a hooked getter |
-| Automation | `navigator.webdriver`, headless user agents, driver globals, stealth-plugin traces, the notification-permission quirk, missing `window.chrome`/plugins, SwiftShader in workers, DevTools-protocol console reads, CreepJS's like-headless hints |
+| Automation | `navigator.webdriver`, headless user agents, driver globals, stealth-plugin traces, the notification-permission quirk, missing `window.chrome`/plugins, SwiftShader in workers, DevTools-protocol console reads, like-headless hints |
 | Noise | Values that change between the three runs; known images and samples read back through `getImageData()`, `toDataURL()`, OffscreenCanvas, WebGL's `readPixels`, audio buffers and an offline render; element rects across APIs |
 | Network (server) | TLS ClientHello (JA3, JA4, GREASE, every field in order) and HTTP/2 (Akamai fingerprint) against the browser family, headers and Client Hints against JavaScript in every realm, TCP SYN (p0f signature and p0f's own OS guess), the WebRTC public address through the server's STUN and candidates without one |
 
-The research behind these choices (what CreepJS, FingerprintJS, Pixelscan, iphey, BrowserScan, BrowserLeaks and
-others read and how they judge) is in [docs/DESIGN.md](docs/DESIGN.md). [docs/SIGNALS.md](docs/SIGNALS.md) catalogues
-every inconsistency signal found while comparing real devices, antidetect browsers and the checkers, with the real
-devices that show it anyway and the check here that covers it. [docs/BENCHMARK.md](docs/BENCHMARK.md) runs the same browsers
-(real ones, antidetect profiles, device emulation, automation) through this page, CreepJS, FingerprintJS, BotD,
-Pixelscan, iphey and BrowserScan.
+[docs/DESIGN.md](docs/DESIGN.md) explains how the page collects and judges. [docs/SIGNALS.md](docs/SIGNALS.md) catalogues
+every inconsistency signal, with the real devices that show it anyway and the check here that covers it.
 
 ## How the three runs work
 
@@ -273,6 +269,3 @@ people's devices (above all with `--autosave`), you are the controller of that d
 
 MIT — see [LICENSE](LICENSE). Third-party terms: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
-The checks build on public work and ideas from CreepJS, FingerprintJS, BotD, fpscanner, BrowserLeaks, Incolumitas,
-the JA4 and Akamai HTTP/2 fingerprint papers and p0f; the closed services (Pixelscan, iphey, BrowserScan) were studied
-by their behaviour only. No code was copied from them.

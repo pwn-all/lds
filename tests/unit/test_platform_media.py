@@ -363,25 +363,25 @@ def test_media_containers_enables_audio_3gpp_for_identities_that_support_it():
     assert media_containers_of(chrome_mime) == []
 
     doc = fixture("windows_chrome_nvidia")
-    doc["observations"] = [o for o in doc["observations"] if o["name"] != "mixvisit_mime"] + [
-        {"category": "capabilities", "name": "mixvisit_mime", "status": "available", "method": "api",
+    doc["observations"] = [o for o in doc["observations"] if o["name"] != "media_type_answers"] + [
+        {"category": "capabilities", "name": "media_type_answers", "status": "available", "method": "api",
          "source": "", "value": edge_mime, "note": ""}
     ]
     r_with, rows_with = plan(doc, ALL)
     assert r_with.env is not None and r_with.env.media_containers == ["audio/3gpp"]
-    assert rows_with["capabilities.mixvisit_mime"].plan == "APPLY"
-    assert rows_with["capabilities.mixvisit_mime"].mechanism == PATCHED
+    assert rows_with["capabilities.media_type_answers"].plan == "APPLY"
+    assert rows_with["capabilities.media_type_answers"].mechanism == PATCHED
 
     r_old, rows_old = plan(doc, ALL - {"media_containers"})
     assert r_old.env is not None and r_old.env.media_containers is None
-    assert rows_old["capabilities.mixvisit_mime"].plan == "UNSUPPORTED"
-    assert "media_containers" in rows_old["capabilities.mixvisit_mime"].reason
+    assert rows_old["capabilities.media_type_answers"].plan == "UNSUPPORTED"
+    assert "media_containers" in rows_old["capabilities.media_type_answers"].reason
 
     doc_chrome = fixture("windows_chrome_nvidia")
-    doc_chrome["observations"] = [o for o in doc_chrome["observations"] if o["name"] != "mixvisit_mime"] + [
-        {"category": "capabilities", "name": "mixvisit_mime", "status": "available", "method": "api",
+    doc_chrome["observations"] = [o for o in doc_chrome["observations"] if o["name"] != "media_type_answers"] + [
+        {"category": "capabilities", "name": "media_type_answers", "status": "available", "method": "api",
          "source": "", "value": chrome_mime, "note": ""}
     ]
     r_ch, rows_ch = plan(doc_chrome, ALL - {"media_containers"})
     assert r_ch.env is not None and r_ch.env.media_containers is None
-    assert rows_ch["capabilities.mixvisit_mime"].plan == "APPLY"
+    assert rows_ch["capabilities.media_type_answers"].plan == "APPLY"

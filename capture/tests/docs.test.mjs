@@ -22,5 +22,5 @@ test('the documented stable ID component limit matches the complete catalogue', 
   const observations = Object.entries(CATALOG).flatMap(([category, names]) =>
     names.map((name) => ({ category, name, status: 'available', value: true })))
   const { components } = stableId(observations, null)
-  assert.ok(read('docs/BENCHMARK.md').includes(`up to ${components.length} components`))
+  assert.ok(read('docs/DESIGN.md').includes(`up to ${components.length} components`))
 })

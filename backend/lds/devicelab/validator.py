@@ -149,7 +149,7 @@ CATALOG_1_12: dict[str, dict[str, str]] = {"fonts": {"system_keywords": "dict"},
 # Collector 1.12.1: navigator.cpuPerformance, Chrome's CPU class (1-4; Blink only)
 CATALOG_1_12_1: dict[str, dict[str, str]] = {"cpu": {"performance": "int"}}
 # Collector 1.13.0: 58 media types' answers (canPlayType, MediaSource, MediaRecorder) and their hash
-CATALOG_1_13: dict[str, dict[str, str]] = {"capabilities": {"mixvisit_mime": "dict"}}
+CATALOG_1_13: dict[str, dict[str, str]] = {"capabilities": {"media_type_answers": "dict"}}
 # Collector 1.13.3: text_metrics' string measured run by run per family (which script's fallback differs)
 CATALOG_1_13_3: dict[str, dict[str, str]] = {"render": {"text_scripts": "dict"}}
 # Collector 1.14.0: every adapter and GPU a page reaches per powerPreference (a second GPU where one is reachable)
@@ -332,7 +332,7 @@ def validate_snapshot(
 def _structure(doc: DeviceSnapshotDoc, issues: Issues) -> None:
     for o in doc.observations:
         p = f"{o.category}.{o.name}"
-        kind = CATALOG.get(o.category, {}).get(o.name)
+        kind = CATALOG.get(o.category, {}).get(o.current_name)
         if o.status in UNAVAILABLE_STATUSES:
             if (o.category, o.name) in NEVER_AVAILABLE:
                 continue
@@ -355,7 +355,7 @@ def _structure(doc: DeviceSnapshotDoc, issues: Issues) -> None:
                 category=o.category,
                 parameter=p,
             )
-        if not well_typed(o.category, o.name, o.value):
+        if not well_typed(o.category, o.current_name, o.value):
             matches_kind = (
                 kind in _TYPES and isinstance(o.value, _TYPES[kind]) and isinstance(o.value, bool) == (kind == "bool")
             )

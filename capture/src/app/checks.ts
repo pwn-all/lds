@@ -1,8 +1,8 @@
 // The verdict: every signal with its status, value and a plain explanation (shown behind (?)). Consistency across
-// surfaces as iphey, Pixelscan and BrowserScan judge it (UA ↔ Client Hints ↔ platform ↔ GPU ↔ fonts ↔ voices ↔ time
-// zone ↔ network), tampering (realm-probe in eleven realms, the page probes), automation and headless inputs (CreepJS,
-// sannysoft), and noise (the three runs, known-answer paths). docs/SIGNALS.md catalogues every signal with its source
-// and the real devices that show it. Pure: it reads the observations, realm results, probes and the server's view.
+// surfaces (UA ↔ Client Hints ↔ platform ↔ GPU ↔ fonts ↔ voices ↔ time zone ↔ network), tampering (realm-probe in eleven
+// realms, the page probes), automation and headless inputs, and noise (the three runs, known-answer paths).
+// docs/SIGNALS.md catalogues every signal with its source and the real devices that show it. Pure: it reads the
+// observations, realm results, probes and the server's view.
 import { FONT_CANDIDATES } from '../core/fontCandidates'
 import type { Json, Observation } from '../core/types'
 import { hash53, stableJson } from './hash'
@@ -54,7 +54,7 @@ export interface Analysis {
   signals: Signal[]
   counts: Record<Status, number>
   stableId: StableId
-  /** CreepJS-style hashes: per category and per observation (first run) */
+  /** hashes per category and per observation (first run) */
   hashes: Record<string, { hash: string; items: Record<string, string> }>
 }
 
@@ -197,7 +197,7 @@ export function analyze(x: Inputs): Analysis {
     ].filter(Boolean) as string[]
     const missing = need[os] && !has(need[os]!) ? need[os] : null
     // fewest families real devices of each OS found with this page's candidate list (Windows 11 106, macOS 161-163,
-    // iOS 97, Android 27-30): an empty or foreign font set finds far fewer (Pixelscan Masking, iphey butterfly)
+    // iOS 97, Android 27-30): an empty or foreign font set finds far fewer
     const least: Partial<Record<Os, number>> = { windows: 60, macos: 100, ios: 60, android: 15 }
     const few = fonts.length < (least[os] ?? 0) && v('fonts.method') !== 'local_font_access'
     const he = rec('platform.ua_data')?.high_entropy as Record<string, Json> | undefined
@@ -221,7 +221,7 @@ export function analyze(x: Inputs): Analysis {
     ].filter(Boolean) as string[]
     add('ua_fonts', 'consistency', missing ? 'fail' : warns.length ? 'warn' : 'pass', 'Fonts fit the OS',
       missing ? `no ${missing}, every ${os} has it` : warns.length ? warns.join('; ') : `${fonts.length} known families`,
-      'Each OS ships its own fonts: Segoe UI on Windows (Segoe UI Variable and Segoe Fluent Icons from Windows 11; Windows Server has Gulim, Dotum and MingLiU but no Mongolian Baiti), Helvetica Neue and Apple Color Emoji on Apple devices (every Mac also GB18030 Bitmap; an iPhone none of a Mac\'s Geneva, Monaco or Tahoma, and on iOS 27 no Kefa), Roboto on Android. A missing system font, far fewer families than the OS has, or another OS\'s emoji font says the fonts come from another system than the user agent claims (Pixelscan "Masking", iphey "butterfly"). Installed fonts (Office, design apps) add families, so extra fonts only warn.')
+      'Each OS ships its own fonts: Segoe UI on Windows (Segoe UI Variable and Segoe Fluent Icons from Windows 11; Windows Server has Gulim, Dotum and MingLiU but no Mongolian Baiti), Helvetica Neue and Apple Color Emoji on Apple devices (every Mac also GB18030 Bitmap; an iPhone none of a Mac\'s Geneva, Monaco or Tahoma, and on iOS 27 no Kefa), Roboto on Android. A missing system font, far fewer families than the OS has, or another OS\'s emoji font says the fonts come from another system than the user agent claims. Installed fonts (Office, design apps) add families, so extra fonts only warn.')
   }
   const voices = Array.isArray(v('capabilities.speech_voices')) ? (v('capabilities.speech_voices') as { name?: string; uri?: string | null; local?: boolean }[]) : null
   if (voices) {
@@ -311,7 +311,7 @@ export function analyze(x: Inputs): Analysis {
       return `${k} (${Object.keys(by).filter((r) => JSON.stringify(by[r]) !== ref).join(', ')})`
     }
     add('realm_values', 'consistency', st, 'Workers and frames report the same', d.length ? d.map(odd).join('; ') : `${x.lies.answered} realms agree`,
-      'Workers and frames have their own navigator, Intl, WebGL, canvas and window position, and in server mode their requests carry their own User-Agent and Accept-Language headers. An override injected into the page only leaves the worker\'s or frame\'s true values; CreepJS and iphey compare them. Safari\'s fingerprinting protection gives a frame its own size as its screen (information in WebKit) and may salt canvas per realm, and workers have their own font settings, so canvas and text differences warn.')
+      'Workers and frames have their own navigator, Intl, WebGL, canvas and window position, and in server mode their requests carry their own User-Agent and Accept-Language headers. An override injected into the page only leaves the worker\'s or frame\'s true values. Safari\'s fingerprinting protection gives a frame its own size as its screen (information in WebKit) and may salt canvas per realm, and workers have their own font settings, so canvas and text differences warn.')
   }
 
   if (ipadDesktop) {
@@ -339,7 +339,7 @@ export function analyze(x: Inputs): Analysis {
     const expected = [...new Set(x.lies.lies.filter((l) => crios && own(l)).map((l) => l.api))]
     add('lies', 'tampering', n ? 'fail' : expected.length ? 'info' : 'pass', 'No API is overridden by a script',
       n ? `${apis.length} APIs: ${apis.slice(0, 6).join(', ')}${apis.length > 6 ? '…' : ''}` : expected.length ? `${expected.join(', ')}: Chrome on iOS defines it itself` : `${x.lies.answered} realms checked`,
-      'Native browser functions have a fixed shape: their source reads "[native code]", they have only a length and a name, throw a TypeError on a foreign object and sit on the prototype. A JavaScript override (stealth plugins, extensions, antidetects that inject scripts) breaks one of these in some realm. This is CreepJS\'s "lies" with our own tests. Chrome on iOS runs on WebKit and adds its own scripts to every page; its navigator.credentials (the passkey bridge) is its own, not a lie.')
+      'Native browser functions have a fixed shape: their source reads "[native code]", they have only a length and a name, throw a TypeError on a foreign object and sit on the prototype. A JavaScript override (stealth plugins, extensions, antidetects that inject scripts) breaks one of these in some realm. Chrome on iOS runs on WebKit and adds its own scripts to every page; its navigator.credentials (the passkey bridge) is its own, not a lie.')
   }
   const gk0 = rec('capabilities.global_keys')
   const cr = (Array.isArray(gk0?.window) ? gk0.window : []).filter((k): k is string => typeof k === 'string' && CRIOS_GLOBALS.test(k))
@@ -375,7 +375,7 @@ export function analyze(x: Inputs): Analysis {
   ].filter(Boolean) as string[]
   add('automation', 'automation', stealth.length || autos.some((a) => /webdriver|Headless/.test(a)) ? 'fail' : autos.length ? 'warn' : 'pass', 'No automation or headless traces',
     [...stealth, ...autos].join('; ') || 'none',
-    'What automated and headless browsers show: navigator.webdriver, "HeadlessChrome", globals their drivers leave (cdc_…, __playwright…, callPhantom), stealth plugins\' traces (constructible chrome.runtime functions, an iframe proxy), a denied notification permission that still prompts, no window.chrome or plugins in desktop Chrome, a software renderer in workers, a window without outer size (BotD, sannysoft, CreepJS\'s headless and stealth scores).')
+    'What automated and headless browsers show: navigator.webdriver, "HeadlessChrome", globals their drivers leave (cdc_…, __playwright…, callPhantom), stealth plugins\' traces (constructible chrome.runtime functions, an iframe proxy), a denied notification permission that still prompts, no window.chrome or plugins in desktop Chrome, a software renderer in workers, a window without outer size.')
 
   // ---- noise ----------------------------------------------------------------------------------------------------
   if (x.runs && x.runs.runs > 1) {
@@ -547,7 +547,7 @@ export function appleRelease(ua: string): number {
   if (safari && !/CriOS|FxiOS|EdgiOS|OPiOS|GSA\//.test(ua)) return Number(safari[1])
   return Number(/(?:iPhone|CPU) OS (\d+)_/.exec(ua)?.[1] ?? 0)
 }
-// MixVisit types Safari (AVFoundation) answers on real iPhones and Macs on Safari 27, and the ones it refuses; the types
+// media types Safari (AVFoundation) answers on real iPhones and Macs on Safari 27, and the ones it refuses; the types
 // a Mac's MediaSource takes
 const APPLE_PLAYS = ['audio/3gpp', 'audio/aacp', 'audio/basic', 'audio/vnd.wave', 'video/quicktime', 'video/x-msvideo', 'video/mpeg',
   'video/3gpp2', 'video/mp4; codecs="hvc1"']
@@ -641,7 +641,7 @@ export function protections(signals: Signal[], c: { ua: string; webkit: boolean;
 
 const fmtOff = (m: number) => `${m <= 0 ? '+' : '-'}${String(Math.floor(Math.abs(m) / 60)).padStart(2, '0')}:${String(Math.abs(m) % 60).padStart(2, '0')}`
 
-/** FingerprintJS-like: one hash of the stable components only, without those that changed between runs. */
+/** One hash of the stable components only, without those that changed between runs. */
 export function stableId(observations: Observation[], runs: RunsSummary | null): StableId {
   const changed = new Set([...(runs?.noise ?? []), ...(runs?.varying ?? []), ...(runs?.statusChanged ?? [])])
   const picked: Record<string, Json> = {}
@@ -703,13 +703,13 @@ const CHROME_REGIONAL = new Set(['en-US', 'en-GB', 'es-419', 'fr-CA', 'pt-BR', '
 // Chrome on iOS's page scripts (a real iPhone's capture): own properties and globals it defines in every page
 const CRIOS_OWN = new Set(['navigator.credentials'])
 const CRIOS_GLOBALS = /^(__gCrWeb|gcrweb|_injected_[a-z_]+)$/
-// globals automation drivers leave (BotD, sannysoft); Selenium's ChromeDriver also names its cache key cdc_<random>_Array
+// globals automation drivers leave; Selenium's ChromeDriver also names its cache key cdc_<random>_Array
 const DRIVER_GLOBALS = /^(\$?cdc_|\$wdc_|__webdriver|__selenium|__fxdriver|__driver_|_Selenium_IDE_Recorder|callSelenium|_selenium|__nightmare|callPhantom|_phantom$|phantom$|domAutomation|__playwright|__pwInitScripts|__puppeteer)|^[a-z]{3}_.*_(Array|Promise|Symbol)$/
 // features each engine version has (the claimed version must have them): [global, Chromium major, Safari version]
 const SINCE: [string, number, number][] = [['ViewTransition', 113, 18.2], ['Iterator', 124, 26], ['Float16Array', 137, 26], ['CloseWatcher', 122, 0]]
 // the languages of Google Chrome's network voices (Google Deutsch, Google français …), on every desktop OS
 const GOOGLE_VOICES = new Set(['de', 'en', 'es', 'fr', 'hi', 'id', 'it', 'ja', 'ko', 'nl', 'pl', 'pt', 'ru', 'zh'])
-// classic Microsoft Office families (FingerprintJS reads them): Office installs them together
+// classic Microsoft Office families: Office installs them together
 const OFFICE = ['Agency FB', 'Book Antiqua', 'Bookman Old Style', 'Century', 'Century Gothic', 'Garamond', 'Haettenschweiler',
   'Lucida Bright', 'Lucida Handwriting', 'Lucida Sans', 'Monotype Corsiva', 'MS Outlook', 'MS Reference Specialty']
 // system colors' defaults: Highlight in a light scheme
@@ -749,7 +749,7 @@ export function moreSignals(c: Ctx): Signal[] {
     chromium && secure && apis.device_memory === false && ['fail', 'no navigator.deviceMemory (every Chromium has it on secure pages)'],
   ], js ? `${js}, the API set of ${webkit ? 'WebKit' : chromium ? 'Chromium' : 'this engine'}` : 'no engine answers'),
   'The JavaScript engine and the API set match the user agent\'s engine',
-  'Chromium runs V8 and exposes navigator.deviceMemory, getBattery and userAgentData; Safari (every browser on iOS) runs JavaScriptCore, has GestureEvent, rejects the idle-detection permission name and exports canvas WebP as PNG. Their error messages differ too ("Cannot read properties of null" against "null is not an object"). A user agent of the other engine is a changed user agent: CreepJS, BotD and Device Lab compare them.')
+  'Chromium runs V8 and exposes navigator.deviceMemory, getBattery and userAgentData; Safari (every browser on iOS) runs JavaScriptCore, has GestureEvent, rejects the idle-detection permission name and exports canvas WebP as PNG. Their error messages differ too ("Cannot read properties of null" against "null is not an object"). A user agent of the other engine is a changed user agent.')
 
   // ---- user agent strings and Client Hints --------------------------------------------------------------------
   const vendor = typeof v('platform.vendor') === 'string' ? String(v('platform.vendor')) : ''
@@ -790,7 +790,7 @@ export function moreSignals(c: Ctx): Signal[] {
     add('ua_version', 'consistency', judge([missing.length > 0 && ['warn', `no ${missing.join(', ')}: an older engine than ${chromium ? `Chrome ${major}` : `Safari ${safariVer}`}`]],
       `${chromium ? `Chrome ${major}` : `Safari ${safariVer}`} features present`),
     'The engine is as new as the user agent says',
-    'Each browser version ships new JavaScript and DOM features (Float16Array in Chrome 135, Iterator helpers in 122). An engine without the features its claimed version has is older than the user agent: CreepJS and Pixelscan estimate the version from features.')
+    'Each browser version ships new JavaScript and DOM features (Float16Array in Chrome 135, Iterator helpers in 122). An engine without the features its claimed version has is older than the user agent.')
   }
 
   // ---- CPU, memory and architecture -----------------------------------------------------------------------------
@@ -802,7 +802,7 @@ export function moreSignals(c: Ctx): Signal[] {
     /Apple M\d/.test(c.renderer) && arch === 'x86' && ['warn', 'an Apple Silicon GPU with x86 Client Hints (an Intel build under Rosetta)'],
   ], `${arch || 'no hints'}, NaN sign byte ${String(nan ?? '?')}`),
   'CPU architecture agrees with the GPU and Client Hints',
-  'Infinity − Infinity stored in a Float32Array has the sign bit set on x86 (FingerprintJS reads 255) and clear on ARM (127). Apple Silicon Macs, iPhones and phones are ARM. An x86 value under an ARM identity shows the machine that really runs the browser.')
+  'Infinity − Infinity stored in a Float32Array has the sign bit set on x86 (the top byte is 255) and clear on ARM (127). Apple Silicon Macs, iPhones and phones are ARM. An x86 value under an ARM identity shows the machine that really runs the browser.')
 
   const mem = v('cpu.device_memory_gb')
   const hc = v('cpu.logical_processors')
@@ -812,7 +812,7 @@ export function moreSignals(c: Ctx): Signal[] {
       typeof hc === 'number' && (!Number.isInteger(hc) || hc < 1 || hc > 256) && ['fail', `hardwareConcurrency ${hc}`],
     ], `${String(hc ?? '?')} threads, ${String(mem ?? '?')} GB`),
     'Memory and thread count are values browsers report',
-    'navigator.deviceMemory is rounded to one of 0.25, 0.5, 1, 2, 4, 8, 16 or 32; hardwareConcurrency is a positive whole number. Anything else was typed in (CreepJS "trash").')
+    'navigator.deviceMemory is rounded to one of 0.25, 0.5, 1, 2, 4, 8, 16 or 32; hardwareConcurrency is a positive whole number. Anything else was typed in.')
   }
 
   // ---- input and the system's look ------------------------------------------------------------------------------
@@ -822,7 +822,7 @@ export function moreSignals(c: Ctx): Signal[] {
     c.mobileUa && pointer === 'fine' && ['warn', 'a fine pointer on a phone'],
   ], `pointer ${String(pointer ?? '?')}, ${c.touch} touch points`),
   'Pointer and touch fit the form factor',
-  'A desktop has a mouse or touchpad (pointer: fine); a phone a finger (coarse). A desktop browser without any pointer runs on a server console or in a container (iphey noticed it).')
+  'A desktop has a mouse or touchpad (pointer: fine); a phone a finger (coarse). A desktop browser without any pointer runs on a server console or in a container.')
 
   const sk = asRec(v('fonts.system_keywords'))
   const fam = (k: string) => String(asRec(sk?.[k])?.family ?? '')
@@ -840,7 +840,7 @@ export function moreSignals(c: Ctx): Signal[] {
       os !== 'windows' && link === '0066ccff' && ['warn', 'LinkText is Windows\' #0066cc'],
     ], `font: menu ${fam('menu') || '?'}, Highlight #${hl || '?'}`),
     'System fonts and colors fit the OS',
-    'CSS system keywords (font: menu, status-bar) and system colors (Highlight, LinkText) come from the OS: Segoe UI and #0066cc links on Windows, -apple-menu in Safari, #80bcfe highlight on a Mac. A browser that renders another OS\'s defaults runs there; CreepJS reads them as a platform hint.')
+    'CSS system keywords (font: menu, status-bar) and system colors (Highlight, LinkText) come from the OS: Segoe UI and #0066cc links on Windows, -apple-menu in Safari, #80bcfe highlight on a Mac. A browser that renders another OS\'s defaults runs there.')
   }
 
   // ---- GPU ------------------------------------------------------------------------------------------------------
@@ -895,7 +895,7 @@ export function moreSignals(c: Ctx): Signal[] {
       !w.caveat && gOs !== 'software' && ['warn', 'WebGL is software though the renderer names a GPU (failIfMajorPerformanceCaveat)'],
     ], `native answers${w.rate !== null ? `, ${w.rate} reads/ms` : ''}`),
     'WebGL answers as a native engine',
-    'A real engine answers UNMASKED_RENDERER only after WEBGL_debug_renderer_info is requested, refuses textures above its limit, lists only extensions it gives, and fetches the renderer from its GPU process (BrowserScan counts the reads: "WebGL exception"). Answers patched in JavaScript, or limits only reported, break one of these.')
+    'A real engine answers UNMASKED_RENDERER only after WEBGL_debug_renderer_info is requested, refuses textures above its limit, lists only extensions it gives, and fetches the renderer from its GPU process, so its first reads take longer. Answers patched in JavaScript, or limits only reported, break one of these.')
   }
 
   // ---- noise ----------------------------------------------------------------------------------------------------
@@ -918,7 +918,7 @@ export function moreSignals(c: Ctx): Signal[] {
       k.shift_changed > 0 && ['warn', `pixel-aligned rectangles moved 64 px differ in ${k.shift_changed} pixels`],
     ], 'every read path agrees'),
     'Canvas reads agree between paths',
-    'The same drawing on an element and an OffscreenCanvas, a sub-rectangle against the whole, a cleared canvas, and pixel-aligned rectangles 64 px apart read the same in every browser without noise. Noise keyed to the read or to the pixel\'s position (CreepJS "pixel data modified") changes one of them. Curves are left out of the shift: their anti-aliased edges change with the position in every engine.')
+    'The same drawing on an element and an OffscreenCanvas, a sub-rectangle against the whole, a cleared canvas, and pixel-aligned rectangles 64 px apart read the same in every browser without noise. Noise keyed to the read or to the pixel\'s position changes one of them. Curves are left out of the shift: their anti-aliased edges change with the position in every engine.')
   }
   const bi = asRec(v('audio.buffer_integrity'))
   if (bi || p?.audio_replay !== undefined) {
@@ -928,7 +928,7 @@ export function moreSignals(c: Ctx): Signal[] {
       typeof p?.audio_replay === 'number' && p.audio_replay > 0 && ['warn', `a buffer played back changed in ${p.audio_replay} of 256 samples`],
     ], 'buffers read back exactly'),
     'Audio buffers read back exactly',
-    'An AudioBuffer returns what was written into it, getChannelData and copyFromChannel return the same samples, and a buffer played through an offline context comes out unchanged. CreepJS calls a hooked buffer "sample noise"; Safari\'s protection changes rendered audio by design.')
+    'An AudioBuffer returns what was written into it, getChannelData and copyFromChannel return the same samples, and a buffer played through an offline context comes out unchanged. A hooked buffer breaks one of these; Safari\'s protection changes rendered audio by design.')
   }
   if (p?.geometry) {
     const gm = p.geometry
@@ -946,7 +946,7 @@ export function moreSignals(c: Ctx): Signal[] {
         : ['warn', `canvas and DOM widths of one text differ by ${gm.canvas_vs_dom.toFixed(2)} px`]),
     ], 'rects and text metrics agree'),
     'Element and text geometry is exact',
-    'Layout positions boxes on a 1/64 px grid, and getBoundingClientRect, getClientRects and IntersectionObserver report the same box. Chromium\'s grid is 1/64 of a device pixel (a fractional device pixel ratio or zoom puts CSS values off the CSS grid, as on a real Pixel at 2.55), so a box counts as off the grid only when it is off both. Noise added to rects (CreepJS DOMRect lies) or text metrics lands off the grid or on one API only; that part only warns.')
+    'Layout positions boxes on a 1/64 px grid, and getBoundingClientRect, getClientRects and IntersectionObserver report the same box. Chromium\'s grid is 1/64 of a device pixel (a fractional device pixel ratio or zoom puts CSS values off the CSS grid, as on a real Pixel at 2.55), so a box counts as off the grid only when it is off both. Noise added to rects or text metrics lands off the grid or on one API only; that part only warns.')
   }
 
   // ---- tampering: getter cost and the stack API ---------------------------------------------------------------
@@ -976,7 +976,7 @@ export function moreSignals(c: Ctx): Signal[] {
       w.type === 1 && !!vendor && ['warn', `the licence request carries the client id in clear (no privacy mode): a Chromium build without ${vendor}'s VMP signature`],
     ], w.type === 4 ? 'service certificate requested (privacy mode)' : `licence request${plat ? `: ${plat}, ${arch}` : ''}`),
     'Widevine fits the browser',
-    'A page may ask the Widevine CDM for a licence request (no video, no licence server). Google Chrome and Edge on Windows and macOS are VMP-signed and first ask for the service certificate, keeping their client id private; a Chromium build without that signature sends a licence request whose client info (OS, CPU architecture, CDM) anyone can read. iphey marks that "whale". An OS or architecture there unlike the user agent\'s is another machine. Run only for desktop Chromium under a Windows or macOS user agent; nothing is read when protected content is blocked.')
+    'A page may ask the Widevine CDM for a licence request (no video, no licence server). Google Chrome and Edge on Windows and macOS are VMP-signed and first ask for the service certificate, keeping their client id private; a Chromium build without that signature sends a licence request whose client info (OS, CPU architecture, CDM) anyone can read. An OS or architecture there unlike the user agent\'s is another machine. Run only for desktop Chromium under a Windows or macOS user agent; nothing is read when protected content is blocked.')
   }
 
   // ---- speech, media, permissions ------------------------------------------------------------------------------
@@ -992,7 +992,7 @@ export function moreSignals(c: Ctx): Signal[] {
       def && typeof def.lang === 'string' && prim(def.lang) !== want && ['info', `default voice ${String(def.name)} (${def.lang}), language ${c.langs[0]}`],
     ], def ? `${String(def.name)} (${String(def.lang)})` : `${voices.length} voices`),
     'Voices speak the browser\'s language',
-    'The default speech voice follows the OS\'s language, and a voice list of many languages (Safari\'s; Google Chrome on a desktop adds Google\'s network voices in 14 languages) has one for the language the browser asks pages in. CreepJS paints Time zone and Intl red when the default voice differs from the locale, but an OS in another language than the browser is common, so that is information; a many-language list without the browser\'s language at all (English voices only beside German) warns.')
+    'The default speech voice follows the OS\'s language, and a voice list of many languages (Safari\'s; Google Chrome on a desktop adds Google\'s network voices in 14 languages) has one for the language the browser asks pages in. A default voice in another language than the locale is information, because an OS in another language than the browser is common; a many-language list without the browser\'s language at all (English voices only beside German) warns.')
   }
   const vc = asRec(v('capabilities.video_codecs'))
   const av1 = asRec(asRec(v('capabilities.media_decoding'))?.['video/mp4; codecs="av01.0.05M.08"'])
@@ -1013,7 +1013,7 @@ export function moreSignals(c: Ctx): Signal[] {
       chromium && !c.brave && eme['com.widevine.alpha'] === null && ['info', 'no Widevine: a Chromium build, or protected content blocked in the settings'],
     ], Object.keys(eme).filter((k) => eme[k] !== null).join(', ') || 'none'),
     'Content protection fits the browser',
-    'Safari on a Mac offers FairPlay (com.apple.fps); Google Chrome offers Widevine unless the person blocked protected content. iphey shows "whale" for unsigned Chromium builds under Chrome\'s name; this page makes no licence request here.')
+    'Safari on a Mac offers FairPlay (com.apple.fps); Google Chrome offers Widevine unless the person blocked protected content; unsigned Chromium builds under Chrome\'s name offer none. This check makes no licence request.')
   }
   const devs = Array.isArray(v('capabilities.media_devices')) ? (v('capabilities.media_devices') as Rec[]) : null
   if (devs?.length) {
@@ -1028,10 +1028,10 @@ export function moreSignals(c: Ctx): Signal[] {
     const states = Object.values(perm).filter((s) => s === 'granted' || s === 'denied' || s === 'prompt')
     add('permissions', 'consistency', judge([
       states.length >= 5 && states.every((s) => s === 'denied') && ['warn', 'every permission denied (an automation tool that granted some denies the rest)'],
-      perm['idle-detection'] === 'denied' && ['info', 'idle-detection denied: iphey shows "leopard" for it, and real GrapheneOS Pixels answer so'],
+      perm['idle-detection'] === 'denied' && ['info', 'idle-detection denied, as real GrapheneOS Pixels answer'],
     ], `${states.length} states`),
     'Permission states are plausible',
-    'A fresh browser answers "prompt" for most permissions. All denied is what DevTools-driven automation leaves. Some phones deny idle-detection themselves (GrapheneOS), which iphey marks "leopard": that is the device\'s own answer.')
+    'A fresh browser answers "prompt" for most permissions. All denied is what DevTools-driven automation leaves. Some phones deny idle-detection themselves (GrapheneOS): that is the device\'s own answer.')
   }
 
   // ---- languages in workers, like-headless, plugins --------------------------------------------------------------
@@ -1041,7 +1041,7 @@ export function moreSignals(c: Ctx): Signal[] {
   if (wLang && wLoc) {
     add('worker_language', 'consistency', wLang === wLoc ? ['pass', wLang] : ['info', `worker language ${wLang}, Intl ${wLoc}`],
     'A worker\'s language equals its Intl locale',
-    'CreepJS paints "Worker language" red when a worker\'s navigator.language differs from its Intl locale. Real Chrome does that whenever the UI language is not first in the language list (ru-RU listed, Intl "ru"), so it is information only.')
+    'A worker\'s navigator.language can differ from its Intl locale. Real Chrome does that whenever the UI language is not first in the language list (ru-RU listed, Intl "ru"), so it is information only.')
   }
   if (hi) {
     const ch = chromium
@@ -1061,8 +1061,8 @@ export function moreSignals(c: Ctx): Signal[] {
     ]
     const on = flags.filter(([, b]) => b).map(([n]) => n)
     add('like_headless', 'automation', on.length ? ['info', `${on.length} of 16: ${on.join(', ')}`] : ['pass', 'none'],
-    'Like-headless hints (CreepJS)',
-    'CreepJS counts 16 environment hints that headless browsers often show, as "like headless" percent. Real devices score 13–38 % (a Mac\'s Chrome 31 % with a light theme), so this never decides alone.')
+    'Like-headless hints',
+    '16 environment hints that headless browsers often show, counted. Real devices score 13–38 % (a Mac\'s Chrome 31 % with a light theme), so this never decides alone.')
   }
   if (ne && typeof ne.pdf_viewer_enabled === 'boolean' && Array.isArray(ne.plugins) && (chromium || webkit)) {
     const n = ne.plugins.length
@@ -1071,7 +1071,7 @@ export function moreSignals(c: Ctx): Signal[] {
     add('plugins', 'automation', ok ? ['pass', `PDF viewer ${ne.pdf_viewer_enabled ? 'on' : 'off'}, ${n} plugins`]
       : ['fail', `pdfViewerEnabled ${ne.pdf_viewer_enabled} with ${n} plugins and ${m} mime types`],
     'Plugins fit the PDF viewer',
-    'Chromium and Safari list exactly five PDF plugins and two mime types when their PDF viewer is on, and none when it is off. Other numbers were written by a script (sannysoft, CreepJS "pdfIsDisabled").')
+    'Chromium and Safari list exactly five PDF plugins and two mime types when their PDF viewer is on, and none when it is off. Other numbers were written by a script.')
   }
 
   const fams = Array.isArray(v('fonts.families')) ? (v('fonts.families') as string[]) : null
@@ -1080,16 +1080,16 @@ export function moreSignals(c: Ctx): Signal[] {
     add('office_fonts', 'consistency', judge([
       os !== 'windows' && office.length > 0 && ['warn', `Windows Office fonts on ${os}: ${office.slice(0, 4).join(', ')}`],
       os === 'windows' && office.length > 0 && office.length < 6 && ['warn', `${office.length} of ${OFFICE.length} classic Office families (${office.join(', ')}): Office installs them together`],
-      os === 'windows' && office.length === 0 && ['info', 'no Office fonts (a PC without Office; FingerprintJS may count that against it)'],
+      os === 'windows' && office.length === 0 && ['info', 'no Office fonts (a PC without Office)'],
     ], `${office.length} of ${OFFICE.length} classic Office families`),
     'Office fonts are all there or none',
-    'Microsoft Office installs its classic families together (Century Gothic, Agency FB, Lucida Sans, MS Outlook, Monotype Corsiva …); Windows alone has none of them. A few of them without the rest are fonts picked by hand, and they do not exist on phones or Linux. FingerprintJS reads them; many real PCs have no Office, so none is information.')
+    'Microsoft Office installs its classic families together (Century Gothic, Agency FB, Lucida Sans, MS Outlook, Monotype Corsiva …); Windows alone has none of them. A few of them without the rest are fonts picked by hand, and they do not exist on phones or Linux. Many real PCs have no Office, so none is information.')
   }
   const quota = v('browser.storage_quota_mb')
   if (typeof quota === 'number' && chromium) {
     add('storage_quota', 'consistency', quota < 1024 ? ['warn', `${quota} MB (a private window or a profile in memory)`] : ['pass', `${quota} MB`],
     'Storage quota is a normal profile\'s',
-    'Chrome gives a site a share of the disk (gigabytes). A quota of a few hundred megabytes is an Incognito window or a profile kept in memory: Pixelscan writes "Incognito Window", BrowserScan deducts 10 %.')
+    'Chrome gives a site a share of the disk (gigabytes). A quota of a few hundred megabytes is an Incognito window or a profile kept in memory.')
   }
 
   // ---- WebRTC without a STUN server ------------------------------------------------------------------------------
@@ -1131,7 +1131,7 @@ export function moreSignals(c: Ctx): Signal[] {
     'iOS version in the user agent fits the browser',
     'Safari from iOS 26 keeps "iPhone OS 18_x" in its user agent (a real iPhone on iOS 27.2: 18_7 with Version/27.2) and names its own version after Version/; Chrome on iOS writes the real iOS version (27_2_1). A Safari user agent with a recent iOS version, or Chrome on iOS with Safari\'s frozen one, was written by hand.')
   }
-  const mime = asRec(asRec(v('capabilities.mixvisit_mime'))?.answers)
+  const mime = asRec(asRec(v('capabilities.media_type_answers'))?.answers)
   if (mime && webkit && (iphone || macSafari) && release >= 26) {
     const play = (t: string) => typeof asRec(mime[t])?.audioSupport === 'string' && asRec(mime[t])!.audioSupport !== ''
     const ms = (t: string) => asRec(mime[t])?.mediaSourceSupport === true
@@ -1145,7 +1145,7 @@ export function moreSignals(c: Ctx): Signal[] {
       msRefused.length > 0 && ['warn', `MediaSource refuses ${msRefused.join(', ')} (Safari on a Mac takes them)`],
     ], `${Object.keys(mime).length} types as Safari answers`),
     'Media types fit Safari',
-    'canPlayType, MediaSource and MediaRecorder answers for MixVisit\'s 58 types (iphey\'s Mime Types) come from the media stack: Safari (AVFoundation) plays 3GPP, QuickTime, AVI, MPEG, AAC+ and HEVC as hvc1 but not hev1, Ogg video or Matroska; an iPhone has no MediaSource, a Mac\'s takes Ogg, QuickTime, 3GPP, MPEG-TS, AAC+ and hev1. Real iPhones and Macs on Safari 27 answer so in every capture; another media stack (GStreamer, Chromium) answers otherwise.')
+    'canPlayType, MediaSource and MediaRecorder answers for 58 types come from the media stack: Safari (AVFoundation) plays 3GPP, QuickTime, AVI, MPEG, AAC+ and HEVC as hvc1 but not hev1, Ogg video or Matroska; an iPhone has no MediaSource, a Mac\'s takes Ogg, QuickTime, 3GPP, MPEG-TS, AAC+ and hev1. Real iPhones and Macs on Safari 27 answer so in every capture; another media stack (GStreamer, Chromium) answers otherwise.')
   }
   const sent = asRec(v('browser.http_headers'))?.headers
   if (Array.isArray(sent) && ((iphone && (safariUa || crios)) || (macSafari && !c.touch))) {
@@ -1170,7 +1170,7 @@ export function moreSignals(c: Ctx): Signal[] {
       r >= 0.7 && r <= 1.3 && Math.abs(r - 1) > 0.01 && ['info', `recursion depth ${depth}, a real ${iphone ? 'iPhone on iOS 27.2' : 'Mac on Safari 27.2'} reaches ${stackRef} (another JavaScriptCore release)`],
     ], `recursion depth ${depth}`),
     'JavaScript stack fits the device',
-    'How deep a plain recursion goes before "Maximum call stack size exceeded" follows the main thread\'s stack and the engine\'s frames (iphey\'s Stack Overflow Counter). JavaScriptCore on an iPhone has a 1 MB stack: 9271 in every real capture on iOS 27.2 (Safari and Chrome); Safari on a Mac 53232. A desktop engine under an iPhone user agent goes far deeper. Chrome varies with its compiler (10 000 to 19 000), so it is not compared.')
+    'How deep a plain recursion goes before "Maximum call stack size exceeded" follows the main thread\'s stack and the engine\'s frames. JavaScriptCore on an iPhone has a 1 MB stack: 9271 in every real capture on iOS 27.2 (Safari and Chrome); Safari on a Mac 53232. A desktop engine under an iPhone user agent goes far deeper. Chrome varies with its compiler (10 000 to 19 000), so it is not compared.')
   }
   const voiceCount = Array.isArray(v('capabilities.speech_voices')) ? (v('capabilities.speech_voices') as Json[]).length : 0
   if (os === 'android' && chromium && voiceCount > 20) {

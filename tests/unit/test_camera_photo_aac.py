@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 from lds.core.errors import LdsError
-from lds.devicelab.resolve import HostInfo, camera_modes, camera_photos, mixvisit_view, resolve
+from lds.devicelab.resolve import HostInfo, camera_modes, camera_photos, media_types_view, resolve
 from lds.devicelab.schemas import DeviceSnapshotDoc, ExpectedRow, LabProfileCreate
 from lds.schemas.environment import BrowserEnvironmentConfig
 
@@ -162,12 +162,12 @@ def snapshot(observations):
 
 
 def test_the_resolver_reads_the_camera_photo_and_mime_fields_and_adds_their_rows():
-    """capabilities.camera_default, camera_photo and mixvisit_mime: each a row the session's own capture verifies
+    """capabilities.camera_default, camera_photo and media_type_answers: each a row the session's own capture verifies
     (report.observed reads the session's values as the device's), the file camera's formats and photo state."""
     from lds.devicelab import report
 
     mime = {"hash": "c9955faf2f6aa901", "kept": ["audio/mp4; codecs=\"mp4a.40.2\""], "answers": {}}
-    doc = snapshot([("camera_modes", PIXEL_MODES), ("camera_default", PIXEL_DEFAULT), ("mixvisit_mime", mime)])
+    doc = snapshot([("camera_modes", PIXEL_MODES), ("camera_default", PIXEL_DEFAULT), ("media_type_answers", mime)])
     feats = ["user_agent", "client_hints", "camera_formats", "camera_photo", "codecs_deny"]
     host = HostInfo("linux", {"id": "b1", "version": "158.0.8127.88", "major": 158, "features": feats}, True,
                     {"Roboto"}, None, library_families={"Roboto"})  # fmt: skip
@@ -176,9 +176,9 @@ def test_the_resolver_reads_the_camera_photo_and_mime_fields_and_adds_their_rows
     assert r.env.camera_photo[BACK]["photo"]["fillLightMode"] == ["off", "auto", "flash"]
     got = {row.parameter: row for row in r.rows}
     assert got["capabilities.camera_default"].requested == {"width": 640, "height": 480, "frameRate": 30}
-    assert got["capabilities.mixvisit_mime"].requested == mixvisit_view(mime)
+    assert got["capabilities.media_type_answers"].requested == media_types_view(mime)
     assert got["capabilities.camera_photo"].plan == "APPLY"
-    for name in ("camera_default", "camera_photo", "mixvisit_mime", "camera_modes"):  # the session showed the same
+    for name in ("camera_default", "camera_photo", "media_type_answers", "camera_modes"):  # the session showed the same
         row = ExpectedRow.model_validate(got[f"capabilities.{name}"].model_dump())
         assert report.observed(doc, row) == row.requested, name
 

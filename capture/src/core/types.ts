@@ -27,7 +27,8 @@ export const SCHEMA_VERSION = 1
 // 1.12.1: cpu.performance, navigator.cpuPerformance (Chrome's CPU class)
 // 1.12.2: audio.output_latency once the context has rendered (earlier collectors read Chrome's 0 right after new
 //         AudioContext())
-// 1.13.0: capabilities.mixvisit_mime, MixVisit's 58 media types (canPlayType, MSE, MediaRecorder) and its hash
+// 1.13.0: capabilities.media_type_answers (mixvisit_mime before 1.19.0), 58 media types (canPlayType, MSE,
+//         MediaRecorder) and their hash
 // 1.13.1: capabilities.speech_voices settles only once the list has a local voice, else after 4 s (1.11.4-1.13.0
 //         pages took Chrome on macOS's first list, Google's network voices only)
 // 1.13.2: fonts.families also probes the other names Windows gives its fonts' files (weights, variable fonts' named
@@ -39,7 +40,7 @@ export const SCHEMA_VERSION = 1
 //         can reach one
 // 1.15.0: capabilities.global_keys' window list leaves out array indices: the page's child frames of the moment (a
 //         probe's frame made "0" appear in one run of three on real Chrome), not the browser's surface
-// 1.16.0: font candidate "GB18030 Bitmap" (a bitmap-only family every Mac has; Pixelscan waits for it)
+// 1.16.0: font candidate "GB18030 Bitmap" (a bitmap-only family every Mac has)
 // 1.16.1: font candidate "Devanagari MT" (Chrome's serif Devanagari on a Mac; it was missing, so no capture recorded it)
 // 1.17.0: the editing probe's element at 16 px, so iOS does not zoom the page in to it (a real iPhone's innerWidth
 //         read 16/15 narrower afterwards)
@@ -48,7 +49,9 @@ export const SCHEMA_VERSION = 1
 // 1.17.2: display.safe_area's auto reading with viewport-fit=auto set, whatever the page's own meta says (the public
 //         capture page's had cover: its earlier captures read cover's insets as auto); that page's viewport
 //         meta is the session page's
-export const COLLECTOR_VERSION = '1.18.0'
+// 1.18.0: render.form_controls
+// 1.19.0: capabilities.mixvisit_mime is named media_type_answers
+export const COLLECTOR_VERSION = '1.19.0'
 
 export type Category = 'platform' | 'cpu' | 'gpu' | 'display' | 'audio' | 'fonts' | 'browser' | 'capabilities' | 'render'
 export const CATEGORIES: Category[] = ['platform', 'cpu', 'gpu', 'display', 'audio', 'fonts', 'browser', 'capabilities', 'render']

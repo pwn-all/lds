@@ -34,8 +34,8 @@ from lds.devicelab.resolve import (
     camera_photos,
     facing_view,
     media_caps_view,
+    media_types_view,
     microphone_view,
-    mixvisit_view,
     sensor_shape,
     voices_view,
     webauthn_view,
@@ -174,8 +174,8 @@ def _observed(doc: DeviceSnapshotDoc, row: ExpectedRow) -> Any:
         want = row.requested if isinstance(row.requested, dict) else {}
         return {k: {n: x for n, x in s.items() if n != "photo" or "photo" in _dict(want.get(k))}
                 for k, s in seen.items() if k in _measured(seen, want)} or None  # fmt: skip
-    if p == "capabilities.mixvisit_mime":
-        return mixvisit_view(v("capabilities", "mixvisit_mime"))
+    if p == "capabilities.media_type_answers":
+        return media_types_view(v("capabilities", "media_type_answers"))
     if p == "capabilities.microphone_modes":
         return microphone_view(v("capabilities", "microphone_modes"))
     if p == "capabilities.media_caps":  # MediaCapabilities and WebCodecs hardware answers per codec

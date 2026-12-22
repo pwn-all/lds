@@ -332,7 +332,7 @@ test('FNT-16, HW-10, SPK-9, RLM-5: Office fonts, storage quota, voice languages,
   const office = ['Agency FB', 'Book Antiqua', 'Bookman Old Style', 'Century', 'Century Gothic', 'Garamond', 'Haettenschweiler', 'Lucida Bright', 'Lucida Sans', 'Monotype Corsiva', 'MS Outlook', 'MS Reference Specialty']
   assert.equal(status(run(patch(windows(), 'fonts.families', (f) => [...f, ...office])), 'office_fonts'), 'pass')
   assert.equal(status(run([...pixel(), o('fonts.families', ['Roboto', 'Century Gothic'])]), 'office_fonts'), 'warn')
-  assert.equal(status(run([...windows(), o('browser.storage_quota_mb', 512)]), 'storage_quota'), 'warn', 'Pixelscan: Incognito Window')
+  assert.equal(status(run([...windows(), o('browser.storage_quota_mb', 512)]), 'storage_quota'), 'warn', 'a private window')
   assert.equal(status(run([...windows(), o('browser.storage_quota_mb', 10240)]), 'storage_quota'), 'pass')
   const english = ['en-US', 'en-GB', 'en-AU', 'en-IN', 'en-IE'].map((lang, i) => ({ name: `Voice ${i}`, lang, local: true, default: i === 0 }))
   const de = set(set(set(windows(), 'browser.languages', ['de-DE', 'de']), 'browser.language', 'de-DE'), 'capabilities.speech_voices', english)
@@ -478,7 +478,7 @@ test('real devices, second batch: Safari\'s per-realm WebGL and editing state, a
   assert.deepEqual(v.signals.filter((s) => s.status === 'warn' || s.status === 'fail').map((s) => s.id), [])
 })
 
-test('DRM-1: Widevine\'s first message (iphey whale)', async () => {
+test('DRM-1: Widevine\'s first message', async () => {
   const { widevineMessage, protoFields } = await import('../src/app/probes.ts')
   // protocol buffers: a length-delimited field and a varint
   const enc = new TextEncoder()
@@ -511,7 +511,7 @@ test('UA-21, MED-7, HDR-5, HW-14, FNT-17 to FNT-19, AUD-6, SPK-10, RLM-6, CNV-4:
   assert.equal(status(run(iphone(CRIOS_UA.replace('27_2_1', '18_7'))), 'ios_ua'), 'warn', 'Chrome on iOS with Safari\'s frozen version')
   // MED-7: reduced from real Safari 27 answers
   const ans = (a, ms = false) => ({ audioSupport: a, videoSupport: a, mediaSourceSupport: ms, mediaRecorderSupport: false })
-  const mime = (answers) => o('capabilities.mixvisit_mime', { hash: 'x', answers })
+  const mime = (answers) => o('capabilities.media_type_answers', { hash: 'x', answers })
   const IOS_MIME = { 'audio/3gpp': ans('maybe'), 'video/quicktime': ans('maybe'), 'video/mp4; codecs="hvc1"': ans('probably'),
     'video/mp4; codecs="hev1"': ans(''), 'video/x-matroska': ans(''), 'video/ogg': ans('') }
   const MAC_MIME = { ...IOS_MIME, 'video/quicktime': ans('maybe', true), 'video/mp2t': ans('maybe', true), 'audio/ogg': ans('maybe', true), 'video/mp4; codecs="hev1"': ans('', true) }

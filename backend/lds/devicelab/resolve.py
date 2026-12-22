@@ -1088,7 +1088,7 @@ CAMERA_PHOTO_REASON = (
     "(patch 0096) or a WebKit session's camera (0079); applyConstraints() takes values within them and getSettings() "
     "shows them; the settings are those the device had then, not live"
 )
-MIXVISIT_REASON = (
+MEDIA_TYPES_REASON = (
     "the 58 MIME types (their hash): canPlayType, MediaSource and MediaRecorder answers, which the device's codecs "
     "(patches 0049, 0051, 0058), extra MimeUtil containers (patch 0134, audio/3gpp) and MediaRecorder AAC (Chrome's "
     "platform encoder on macOS, Windows and Android; this Linux build's FFmpeg one, patch 0097) decide"
@@ -1502,7 +1502,7 @@ EXTRA_MEDIA_CONTAINERS = ("audio/3gpp",)
 
 
 def media_containers_of(value: Any) -> list[str]:
-    """Extra MimeUtil containers supported by canPlayType in capabilities.mixvisit_mime (e.g. audio/3gpp on Edge on
+    """Extra MimeUtil containers supported by canPlayType in capabilities.media_type_answers (e.g. audio/3gpp on Edge on
     Windows; MediaSource and MediaRecorder stay false)."""
     if not isinstance(value, dict):
         return []
@@ -1517,8 +1517,8 @@ def media_containers_of(value: Any) -> list[str]:
     return [c for c in EXTRA_MEDIA_CONTAINERS if isinstance(kept, list) and c in kept]
 
 
-def mixvisit_view(value: Any) -> dict[str, Any] | None:
-    """capabilities.mixvisit_mime's hash (MixVisit's Mime Types) and the types it kept."""
+def media_types_view(value: Any) -> dict[str, Any] | None:
+    """capabilities.media_type_answers' hash and the types it kept."""
     if not isinstance(value, dict) or not isinstance(value.get("hash"), str):
         return None
     return {"hash": value["hash"], "kept": value.get("kept")}
@@ -3378,13 +3378,14 @@ class _Builder:
             self.env["camera_photo"] = dict(list(want.items())[:16])
             self.row("browser", "capabilities.camera_photo", photos, self.env["camera_photo"], key="camera_photo",
                      reason=CAMERA_PHOTO_REASON)  # fmt: skip
-        if (mime := mixvisit_view(v("mixvisit_mime"))) is not None:  # MIME types hash
-            if containers := media_containers_of(v("mixvisit_mime")):
+        if (mime := media_types_view(v("media_type_answers"))) is not None:  # MIME types hash
+            if containers := media_containers_of(v("media_type_answers")):
                 self.env["media_containers"] = containers
-                self.row("browser", "capabilities.mixvisit_mime", mime, mime, key="media_containers",
-                         reason=MIXVISIT_REASON)  # fmt: skip
+                self.row("browser", "capabilities.media_type_answers", mime, mime, key="media_containers",
+                         reason=MEDIA_TYPES_REASON)  # fmt: skip
             else:
-                self.row("browser", "capabilities.mixvisit_mime", mime, mime, key="codecs_deny", reason=MIXVISIT_REASON)
+                self.row("browser", "capabilities.media_type_answers", mime, mime, key="codecs_deny",
+                         reason=MEDIA_TYPES_REASON)  # fmt: skip
         # voices: the device's list in its order
         voices = voices_view(v("speech_voices"))
         missing = NOT_CAPTURED_SC5
@@ -5859,18 +5860,18 @@ class _Builder:
                     self.row("browser", parameter, want, want, "UNSUPPORTED", key="camera_modes",
                              reason=engines.not_applied("camera_modes"), alternative=ON_DEVICE)  # fmt: skip
                 self.rows[-1][0].mechanism = how or UNSUPPORTED
-        # MixVisit's Mime Types (collector 1.13.0): 0033's lists from the capture's own answers
+        # The media type answers (collector 1.13.0): 0033's lists from the capture's own answers
         # (engines.media_types, recorder_types, media_source_types), judged from the session's capture page
-        mixed = cams.value("capabilities", "mixvisit_mime") if cams else None
-        if (mime := mixvisit_view(mixed)) is not None:
-            how = engines.applies("capabilities.mixvisit_mime", "media_types", mime, features)
-            if (gap := engines.mixvisit_gaps(engines.mixvisit_answers(mixed), features)) or not how:
-                self.row("browser", "capabilities.mixvisit_mime", mime, mime, "UNSUPPORTED", key="media_types",
+        mixed = cams.value("capabilities", "media_type_answers") if cams else None
+        if (mime := media_types_view(mixed)) is not None:
+            how = engines.applies("capabilities.media_type_answers", "media_types", mime, features)
+            if (gap := engines.media_type_gaps(engines.media_type_answers(mixed), features)) or not how:
+                self.row("browser", "capabilities.media_type_answers", mime, mime, "UNSUPPORTED", key="media_types",
                          reason=gap or engines.not_applied("media_types"), alternative=ON_DEVICE)  # fmt: skip
                 how = None
             else:
-                self.row("browser", "capabilities.mixvisit_mime", mime, mime, key="media_types",
-                         reason=engines.plan_reason("media_types", how, engines.WEBKIT_MIXVISIT_REASON))  # fmt: skip
+                self.row("browser", "capabilities.media_type_answers", mime, mime, key="media_types",
+                         reason=engines.plan_reason("media_types", how, engines.WEBKIT_MEDIA_TYPES_REASON))  # fmt: skip
             self.rows[-1][0].mechanism = how or UNSUPPORTED
         # the device's WebGL beyond env.webgl_caps: WebKit patches 0017-0019, where the library has them
         for adapter, parameter, source, want, key, acc, why in (
@@ -5941,7 +5942,8 @@ def typed_snapshot(doc: DeviceSnapshotDoc) -> DeviceSnapshotDoc:
     """A value of the wrong JSON type (the snapshot's validation reports it) counts as not captured here; an entry the
     capture has no value for stays, with its status and note (why it is missing: no such API, a permission)."""
     keep = [o for o in doc.observations
-            if o.status not in ("available", "user_declared") or well_typed(o.category, o.name, o.value)]  # fmt: skip
+            if o.status not in ("available", "user_declared")
+            or well_typed(o.category, o.current_name, o.value)]  # fmt: skip
     return doc if len(keep) == len(doc.observations) else doc.model_copy(update={"observations": keep})
 
 

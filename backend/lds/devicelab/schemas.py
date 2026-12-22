@@ -78,6 +78,11 @@ Json = Annotated[JsonValue, AfterValidator(_standard_json)]
 JsonObject = Annotated[dict[str, JsonValue], AfterValidator(_standard_json)]
 
 
+# {(category, an earlier collector's name): the name since}. A stored document keeps its own names (its sha256 covers
+# them); every reader asks for the current one.
+RENAMED = {("capabilities", "mixvisit_mime"): "media_type_answers"}  # collector 1.19.0
+
+
 class Observation(Strict):
     category: Category
     name: str = Field(pattern=r"^[a-z0-9_]+(\.[a-z0-9_]+)*$", max_length=64)
@@ -86,6 +91,10 @@ class Observation(Strict):
     source: str = Field(default="", max_length=200)  # the API / method it came from
     method: Method = "api"
     note: str = Field(default="", max_length=500)
+
+    @property
+    def current_name(self) -> str:
+        return RENAMED.get((self.category, self.name), self.name)
 
 
 class BenchStats(Strict):
@@ -179,7 +188,7 @@ class DeviceSnapshotDoc(Strict):
 
     @model_validator(mode="after")
     def _unique(self) -> DeviceSnapshotDoc:
-        keys = [(o.category, o.name) for o in self.observations]
+        keys = [(o.category, o.current_name) for o in self.observations]
         if len(keys) != len(set(keys)):
             raise ValueError("observation (category, name) pairs must be unique")
         names = [b.name for b in self.benchmarks]
@@ -188,7 +197,7 @@ class DeviceSnapshotDoc(Strict):
         return self
 
     def obs(self, category: str, name: str) -> Observation | None:
-        return next((o for o in self.observations if o.category == category and o.name == name), None)
+        return next((o for o in self.observations if o.category == category and o.current_name == name), None)
 
     def value(self, category: str, name: str) -> Any:
         """The value of an available (or user-declared) observation, else None."""

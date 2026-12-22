@@ -29,7 +29,7 @@ export function timerResolution(): number {
   return Math.round(min * 1e6) / 1e6
 }
 
-/** Fixed Math inputs (FingerprintJS' set and a few more): the engine's math library, not the CPU's speed. V8 has
+/** Fixed Math inputs: the engine's math library, not the CPU's speed. V8 has
  *  its own fdlibm port on every platform; JavaScriptCore calls the OS libm (Apple's, glibc). */
 export function mathResults(): Record<string, number> {
   const M = Math
@@ -42,7 +42,7 @@ export function mathResults(): Record<string, number> {
   }
 }
 
-/** The high byte of Infinity - Infinity stored as a float32 (FingerprintJS "architecture"): x86's default NaN has
+/** The high byte of Infinity - Infinity stored as a float32: x86's default NaN has
  *  the sign bit set (255), ARM's does not (127). */
 export function nanSign(): number {
   const f = new Float32Array(1)
@@ -64,7 +64,7 @@ export async function libmTrig(): Promise<unknown> {
   return (await sha256(JSON.stringify(values))) ?? none('unavailable', 'crypto.subtle needs a secure context')
 }
 
-/** The engine's messages for standard errors (CreepJS's engine module, without eval: the LAN page's CSP has no
+/** The engine's messages for standard errors (without eval: the LAN page's CSP has no
  *  unsafe-eval) and how deep a plain recursion goes before the stack overflows (once). JavaScriptCore quotes the
  *  failing expression, so each names globals only (a bundler renames locals); inputs come from JSON so none is folded. */
 export function jsEngine(): Record<string, Json> {

@@ -1934,7 +1934,7 @@ def test_an_apple_devices_js_stack_follows_its_recursion_depth():
 
 
 def test_a_macs_safari_also_lists_its_other_containers():
-    """macOS Safari 27.2 answers "maybe" for HLS, 3GPP, MPEG-TS and -PS, AVI, Ogg and WAVE too (MixVisit's
+    """macOS Safari 27.2 answers "maybe" for HLS, 3GPP, MPEG-TS and -PS, AVI, Ogg and WAVE too (the capture's
     list): a Mac's LDS_MEDIA_TYPES lists them (0033 still needs this host's GStreamer elements);
     an iPhone's are not captured, so its list has only HLS (Apple's own, WEBKIT_GST_ENABLE_HLS_SUPPORT) more."""
     assert webkit.device_env({"hls": True})["WEBKIT_GST_ENABLE_HLS_SUPPORT"] == "1"

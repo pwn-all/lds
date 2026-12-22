@@ -15,8 +15,7 @@ export const FONT_CANDIDATES: string[] = [
   'Aptos', 'Batang', 'Gulim', 'Dotum', 'Gungsuh', 'PMingLiU', 'MingLiU', 'KaiTi', 'FangSong', 'DFKai-SB', 'Meiryo',
   'Meiryo UI', 'Mangal', 'Latha', 'Raavi', 'Shruti', 'Tunga', 'Gautami', 'Kartika', 'Vrinda', 'Iskoola Pota',
   // the other names Windows gives those fonts' files (their weights, the variable fonts' named instances) and Windows
-  // 11's newer families: a capture without them was a closed set iphey called "inconsistent browser fingerprint
-  // (butterfly)"; with them, Trustworthy
+  // 11's newer families (a Windows PC has them all)
   'Calibri Light', 'Candara Light', 'Corbel Light', 'Leelawadee UI Semilight', 'Malgun Gothic Semilight',
   'Microsoft JhengHei Light', 'Microsoft JhengHei UI', 'Microsoft JhengHei UI Light', 'Microsoft YaHei Light',
   'Microsoft YaHei UI', 'Microsoft YaHei UI Light', 'MingLiU_HKSCS-ExtB', 'MingLiU_MSCS-ExtB', 'PMingLiU-ExtB',

@@ -1,13 +1,12 @@
-// Collector 1.13.0: MixVisit's "Mime Types" entry as checker pages that use MixVisit show it, re-implemented (no code
-// copied): for each type the canPlayType() of an Audio and of a <video>, MediaSource.isTypeSupported() and
+// Collector 1.13.0: the media stack's answers. For each type the canPlayType() of an Audio and of a <video>, MediaSource.isTypeSupported() and
 // MediaRecorder.isTypeSupported(); the types with any answer, in list order, as JSON.stringify'd; its hash the first 16
 // hex digits of that JSON's SHA-256.
 import { ok, probe } from './catalog'
 import type { Probe } from './catalog'
 import type { Json } from '../types'
 
-// MixVisit's 58 types, in its order (the order is part of the hash)
-export const MIXVISIT_TYPES = [
+// The order is part of the hash
+export const MEDIA_TYPES = [
   'audio/mpeg', 'audio/mp3', 'audio/mp4', 'audio/mp4; codecs="mp4a.40.2"', 'audio/aac', 'audio/aacp', 'audio/ogg',
   'audio/ogg; codecs="vorbis"', 'audio/ogg; codecs="opus"', 'audio/opus', 'audio/wav', 'audio/wav; codecs="1"',
   'audio/webm', 'audio/webm; codecs="opus"', 'audio/flac', 'audio/x-flac', 'audio/x-wav', 'audio/x-m4a', 'audio/3gpp',
@@ -24,13 +23,13 @@ export const MIXVISIT_TYPES = [
 type Answer = { audioSupport: string; videoSupport: string; mediaSourceSupport: boolean; mediaRecorderSupport: boolean }
 type Typed = { isTypeSupported?: (t: string) => boolean }
 
-/** Every type's four answers (MixVisit's key names), the types it keeps and its hash (null without crypto.subtle). */
+/** Every type's four answers, the types it keeps and its hash (null without crypto.subtle). */
 async function mimeTypes(): Promise<unknown> {
   const w = window as unknown as { MediaSource?: Typed; MediaRecorder?: Typed }
   const audio = new Audio()
   const video = document.createElement('video')
   const answers: Record<string, Answer> = {}
-  for (const t of MIXVISIT_TYPES) {
+  for (const t of MEDIA_TYPES) {
     answers[t] = {
       audioSupport: audio.canPlayType(t), videoSupport: video.canPlayType(t),
       mediaSourceSupport: w.MediaSource?.isTypeSupported?.(t) || false,
@@ -48,9 +47,9 @@ async function mimeTypes(): Promise<unknown> {
     hash ? '' : 'no hash: crypto.subtle needs a secure context (https or file)')
 }
 
-export function probes(): Record<'mixvisit_mime', Probe> {
+export function probes(): Record<'media_type_answers', Probe> {
   return {
-    mixvisit_mime: probe('MixVisit\'s 58 types: Audio/<video> canPlayType, MediaSource/MediaRecorder.isTypeSupported',
+    media_type_answers: probe('58 types: Audio/<video> canPlayType, MediaSource/MediaRecorder.isTypeSupported',
       mimeTypes),
   }
 }

@@ -133,7 +133,7 @@ const FEATURES: Record<string, string[]> = {
   update: ['none', 'slow', 'fast'], 'overflow-block': ['none', 'scroll', 'paged'], 'overflow-inline': ['none', 'scroll'],
 }
 
-/** Media features CreepJS and others read (the value that matches, null where none does: a feature the browser lacks),
+/** Media features (the value that matches, null where none does: a feature the browser lacks),
  *  monochrome's bit depth, device-width/height and resolution found by search (compared with screen and
  *  devicePixelRatio), and the visual viewport. */
 function mediaFeatures(): Record<string, Json> {

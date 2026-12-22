@@ -1124,13 +1124,15 @@ SAFARI273_KEYS = (
     "NativeQuota", "HeadingOffset", "LdsGPC", "CSSTextDecorationInset", "CSSWhiteSpaceTrim", "CSSWrapInside",
     "CloseWatcher", "Temporal", "CSSFunctionAtRule", "IndexedDBGetAllRecordsAndGetAllOptions", "OriginAgentCluster",
 )  # fmt: skip
+# Safari 27.2 (an iPhone) had these and none of the next; Safari 27.3 (a Mac) has both.
+SAFARI272_MEMBERS = (
+    "AltitudeAngle", "CanvasColorSpace", "CaptionDisplaySettings", "EnableElementCurrentCSSZoom",
+    "InputTypeColorEnhancements", "LdsPayStyle", "MediaSessionCaptureToggleAPI",
+    "PrivateClickMeasurementFraudPrevention", "SupportHDRDisplay", "SwitchControl",
+)  # fmt: skip
 SAFARI273_MEMBERS = (
     "IteratorChunking", "IteratorIncludes", "IteratorJoin", "IntlEraMonthcode", "WasmMemory64",
-    "CSSFontFaceMetricOverrideDescriptors", "SupportHDRDisplay", "AltitudeAngle", "CanvasColorSpace",
-    "EnableElementCurrentCSSZoom", "InputTypeColorEnhancements", "SwitchControl",
-    "PrivateClickMeasurementFraudPrevention", "TrackConfiguration",
-    "MediaSessionCaptureToggleAPI", "CaptionDisplaySettings", "SourceBufferChangeType",
-    "LdsDuplex", "LdsRemoveTrack", "LdsHyphenateChars", "LdsPayStyle", "NativeZip",
+    "CSSFontFaceMetricOverrideDescriptors", "TrackConfiguration", "LdsDuplex", "LdsRemoveTrack", "NativeZip",
 )  # fmt: skip
 
 
@@ -1139,7 +1141,7 @@ def _safari_features(device: dict[str, Any]) -> dict[str, bool]:
     platform = device.get("safari272") or device.get("safari27")
     selected: dict[str, bool] = {}
     if platform or device.get("render_theme") in ("ios", "mac"):
-        selected.update(dict.fromkeys(SAFARI273_KEYS, modern))
+        selected.update(dict.fromkeys((*SAFARI273_KEYS, *SAFARI273_MEMBERS), modern))
         selected["NativeSVG"] = not modern
         selected["LdsTapHighlight"] = modern or (platform or device.get("render_theme")) == "ios"
     if platform in ("ios", "mac"):
@@ -1155,12 +1157,15 @@ def _safari_features(device: dict[str, Any]) -> dict[str, bool]:
             NativeWriting=True,
             NativeCapitalize=platform == "ios",
             EnterKeyHint=True,
+            CSSFontVariantEmoji=False,
+            LdsHyphenateChars=False,
+            PrivateClickMeasurement=not modern,
         )
+        selected.update(dict.fromkeys(SAFARI272_MEMBERS, True))
     if device.get("safari_platform"):
         selected["LdsPayStyle"] = True
     if modern:
-        selected.update(dict.fromkeys(SAFARI273_MEMBERS, True))
-        selected.update(CSSFontVariantEmoji=False, PrivateClickMeasurement=False)
+        selected["SourceBufferChangeType"] = True
     known = {feature for _obj, _name, feature in KEY_FEATURES}
     selected.update({k: bool(on) for k, on in (device.get("key_features") or {}).items() if k in known})
     return selected

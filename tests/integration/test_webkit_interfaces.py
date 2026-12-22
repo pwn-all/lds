@@ -253,3 +253,85 @@ def test_transport(url, modern):  # noqa: F811
     )
     error = [True, "WebTransportError", "session", ""]
     assert result == [[modern] * 5 + [not modern], "SyntaxError", "SyntaxError", "SyntaxError", [error, error]]
+
+
+@pytest.mark.parametrize("modern", [True, False])
+def test_image_decoder_window_and_worker(url, modern):  # noqa: F811
+    needs("safari_image_decoder", "0170")
+    got = page(
+        url,
+        """
+        async function probe(data) {
+            const api = [typeof ImageDecoder, typeof ImageTrack, typeof ImageTrackList];
+            if (typeof ImageDecoder === 'undefined') return api;
+            const name = p => p.then(() => '', e => e.name);
+            const d = new ImageDecoder({type:'image/png', data, premultiplyAlpha:'none',
+                colorSpaceConversion:'none', preferAnimation:false});
+            const pending = name(d.decode());
+            d.reset();
+            await Promise.all([d.tracks.ready, d.completed]);
+            const track = d.tracks[0];
+            const values = [api, await ImageDecoder.isTypeSupported('image/png'),
+                await ImageDecoder.isTypeSupported('image/unknown'), d.type, d.complete,
+                d.tracks.length, d.tracks.selectedIndex, track === d.tracks.selectedTrack,
+                [...d.tracks][0] === track, track.frameCount, track.animated, track.repetitionCount, await pending];
+            const first = await d.decode({frameIndex:0,completeFramesOnly:true});
+            const pixels = new Uint8Array(first.image.allocationSize());
+            await first.image.copyTo(pixels);
+            values.push(first.complete, first.image instanceof VideoFrame, first.image.codedWidth,
+                first.image.codedHeight, pixels[1] > 240, await name(d.decode({frameIndex:1})));
+            first.image.close();
+            track.selected = false;
+            values.push(d.tracks.selectedIndex, await name(d.decode()));
+            d.close();
+            values.push(d.tracks.length, await name(d.decode()));
+            const stream = new ReadableStream({start(c) {
+                c.enqueue(new Uint8Array(data,0,8)); c.enqueue(new Uint8Array(data,8)); c.close();
+            }});
+            const s = new ImageDecoder({type:'image/png', data:stream, desiredWidth:4, desiredHeight:3});
+            const f = await s.decode({completeFramesOnly:false});
+            await s.completed;
+            values.push(s.complete,f.image.codedWidth,f.image.codedHeight);
+            f.image.close();
+            s.close();
+            return values;
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = canvas.height = 2;
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#00ff00'; ctx.fillRect(0,0,2,2);
+        const data = await (await new Promise(resolve => canvas.toBlob(resolve))).arrayBuffer();
+        const worker = new Worker(URL.createObjectURL(new Blob([
+            probe.toString(), ';onmessage=e=>probe(e.data).then(postMessage.bind(self),e=>postMessage(String(e)))'
+        ],{type:'text/javascript'})));
+        const response = new Promise((resolve,reject) => {
+            worker.onmessage = e => resolve(e.data); worker.onerror = reject;
+        });
+        worker.postMessage(data);
+        const results = [await probe(data), await response];
+        worker.terminate();
+        return JSON.stringify(results);
+        """,
+        device=profile(modern),
+    )
+    expected = [
+        ["function"] * 3, True, False, "image/png", True, 1, 0, True, True, 1, False, 0, "AbortError",
+        True, True, 2, 2, True, "RangeError", -1, "InvalidStateError", 0, "InvalidStateError", True, 4, 3,
+    ] if modern else ["undefined"] * 3
+    assert got == [expected, expected]
+
+
+def test_transport_timeout(url):  # noqa: F811
+    needs("safari_transport", "0169")
+    got = page(
+        url,
+        """
+        const start = performance.now();
+        const t = new WebTransport("https://example.invalid/");
+        const result = await Promise.all([t.ready, t.closed].map(p => p.catch(e => [e.name,e.source,e.message])));
+        return JSON.stringify([performance.now() - start, result]);
+        """,
+        device=profile(False),
+    )
+    assert 29000 <= got[0] < 45000
+    assert got[1] == [["WebTransportError", "session", ""]] * 2

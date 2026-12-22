@@ -211,6 +211,7 @@ KEY_FEATURES = (
     ("window", "AuthenticatorAssertionResponse", "NativeAssertion"),
     ("window", "AuthenticatorAttestationResponse", "NativeAttestation"),
     ("window", "HTMLModelElement", "ModelElement"),
+    ("window", "ImageDecoder", "NativeImageDecoder"),
     ("window", "WebTransportWriter", "NativeTransportWriter"),
     ("WebTransport", "exportKeyingMaterial", "NativeTransportExport"),
     ("WebTransport", "responseHeaders", "NativeResponseHeaders"),
@@ -466,7 +467,7 @@ MATH_LIBRARY = "cr"  # lds-math/libcr.so in the prefix: CORE-MATH's correctly ro
 # CoreText with LDS_CORETEXT=mac (UAX #53 under morx, no optional ligature through a reordered cluster, morx machines
 # that skip deleted glyphs, an Arabic morx font's own mark advances, no AAT pair kerning across a mark).
 MANIFEST_FEATURES = frozenset({"apple_icu", "form_control_metrics", "capture_speakers", "webgpu_swiftshader",
-                               "safari_push", "safari_transport",
+                               "safari_push", "safari_transport", "safari_image_decoder",
                                "webgpu_gpu_process", "webgl_gpu_process", "capture_groups",
                                "noise_audio_realtime", "profile_noise_v3", "profile_noise_v4", "noise_webgl_export",
                                "webgpu_external_video", "camera_controls", "noise_readback_webgl",
@@ -1161,7 +1162,7 @@ SAFARI273_MEMBERS = (
     "CSSFontFaceMetricOverrideDescriptors", "TrackConfiguration", "NativeGPUError", "NativeGPUView", "NativeSubgroups",
     "LdsDuplex", "LdsRemoveTrack", "NativeZip", "LdsHyphenateChars", "NativeConditions", "NativeHighlights",
     "NativeTransition", "NativePrecommit", "NativeTransportWriter", "NativeTransportExport",
-    "NativeResponseHeaders", "NativeTransportOverride", "NativeBufferedDatagrams",
+    "NativeResponseHeaders", "NativeTransportOverride", "NativeBufferedDatagrams", "NativeImageDecoder",
 )  # fmt: skip
 
 

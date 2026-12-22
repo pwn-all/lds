@@ -307,3 +307,19 @@ def test_webtransport_versions_and_inventory():
         d["key_features"] = {"WebTransport": False, "NativeTransportWriter": False}
         assert not webkit.device_switches(d, have)[1]["WebTransport"]
         assert "-NativeTransportWriter," in webkit.device_env(d, have)["LDS_SAFARI_KEYS"]
+
+
+def test_image_decoder_follows_version_and_window_inventory():
+    for version, names, expected in [
+        ("26.0", None, False),
+        ("27.2", None, False),
+        ("27.3", None, True),
+        ("27.2", ["Array", "ImageDecoder"], True),
+        ("27.3", ["Array", "ImageBitmap"], False),
+    ]:
+        d = device(
+            safari_doc(),
+            **{"browser.version": version, "capabilities.global_keys": {"window": names} if names else {}},
+        )
+        env = webkit.device_env(d, {"safari27"})
+        assert ("+NativeImageDecoder," in env.get("LDS_SAFARI_KEYS", "")) is expected

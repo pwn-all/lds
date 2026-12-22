@@ -315,8 +315,7 @@ def test_relaxed_simd_cold_and_warm(url, runs):
         "min": "0000c07f00000080000000000000c07f",
         "q15mulr": "ff7f0180852200000000000000000000",
     }
-    if not Path("/proc/cpuinfo").exists() or "fma" in Path("/proc/cpuinfo").read_text().split():
-        expected.update(f32_madd="0000803290c275329c99994ad7a33035", f32_nmadd="000000c048e11ac0989999ca713dae41")
+    expected.update(f32_madd="0000803290c275329c99994ad7a33035", f32_nmadd="000000c048e11ac0989999ca713dae41")
     assert result["nan"] == ["7fc00000"] * 4
     assert result.get("relaxed"), result
     assert {key: result["relaxed"][key] for key in expected} == expected
@@ -366,7 +365,7 @@ def test_scalar_wasm_default_nan_and_payloads(url, runs):
     for row, positive, negative in zip(
         result, ("7fc00000", "7ff8000000000000"), ("ffc00000", "fff8000000000000"), strict=True
     ):
-        assert row == [[[positive, positive, negative[:-3] + "321", positive]] * 5, negative, negative, negative]
+        assert row == [[[positive, positive, negative[:-3] + "321", negative]] * 5, negative, negative, negative]
 
 
 def test_safari_272_runtime(url):

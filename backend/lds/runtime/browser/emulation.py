@@ -1810,6 +1810,15 @@ def swiftshader_flags(env: BrowserEnvironmentConfig, features: frozenset[str]) -
         modes.append("ext")
     flags = [f"--lds-swiftshader={','.join(modes)}"] if modes else []
     render = WebGLRender(dither=False, math=False) if native else webgl_render(env)
+    if env.webgl_render is None:
+        # Device Lab supplies measured modes. A renderer-only identity can use
+        # the same class defaults without overriding an explicit render profile.
+        if "apple" in modes:
+            render.math_precise = True
+        elif "mali" in modes:
+            render.tan_rcp = True
+            if mali_uniforms:
+                render.dither = True
     if (items := render_items(render, features)) and "swiftshader_render" in features and not native:
         flags.append(f"--lds-swiftshader-render={','.join(items)}")
     # the device's worker threads (patch 0072): how WebGL's and WebGPU's work spreads across them shows their count

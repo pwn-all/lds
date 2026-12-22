@@ -209,3 +209,30 @@ async def test_line_coverage_and_subpixel_edges(mode):
         assert out == [[1, 4095.9375], 8, [1, 3, 8, 40, 64], [255, 0, 0, 0], 0]
     else:
         assert out == [[1, 1], 4, [1] * 5, [255, 255, 255, 0], 0]
+
+
+@pytest.mark.chromium
+@pytest.mark.skipif("shader_arithmetic" not in _features(), reason="needs SwiftShader arithmetic")
+async def test_generic_and_unclassified_arithmetic():
+    script = f"""async () => {{
+      const b64 = data => btoa(String.fromCharCode(...data));
+      {FLOAT}
+      return (await floatBits()).special;
+    }}"""
+    inherited = {"LDS_GPU_ARITHMETIC": "apple"}
+    stock = await run(script, env=inherited)
+    generic = await run(script, "--lds-swiftshader=generic", env=inherited)
+    assert stock["pow(-2.0 * o, 2.0 * o)"] == "40800000"
+    assert generic["log(z)"] == "ff800000"
+    assert generic["pow(-2.0 * o, 2.0 * o)"] == generic["sqrt(-o)"] == "7fc00000"
+
+
+@pytest.mark.usefixtures("webkit_engine")
+def test_webkit_unclassified_arithmetic(url, monkeypatch):  # noqa: F811
+    needs("shader_arithmetic", "SwiftShader arithmetic")
+    monkeypatch.setenv("LDS_GPU_ARITHMETIC", "apple")
+    script = f"""const b64 = data => btoa(String.fromCharCode(...data));
+        {FLOAT}
+        return JSON.stringify((await floatBits()).special);"""
+    stock = page(url, script, {"webgl": "swiftshader"}, {"safari272": "mac"})
+    assert stock["pow(-2.0 * o, 2.0 * o)"] == "40800000"

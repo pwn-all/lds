@@ -1741,7 +1741,8 @@ def webkit_device(docs: dict[str, DeviceSnapshotDoc], env: dict[str, Any] | None
         gpu_doc = docs.get("gpu") or doc
         adapter = gpu_doc.value("gpu", "webgpu.adapter")
         renderer = gpu_doc.value("gpu", "webgl.unmasked_renderer")
-        if isinstance(adapter, dict) or isinstance(renderer, str):
+        vendor = gpu_doc.value("gpu", "webgl.unmasked_vendor")
+        if isinstance(adapter, dict) or isinstance(renderer, str) or isinstance(vendor, str):
             out["gpu_identity"] = {
                 "mode": "device",
                 "webgpu": {
@@ -1750,6 +1751,7 @@ def webkit_device(docs: dict[str, DeviceSnapshotDoc], env: dict[str, Any] | None
                     if isinstance(adapter, dict) and isinstance(adapter.get(k), str)
                 },
                 "unmasked_renderer": renderer if isinstance(renderer, str) else "",
+                "unmasked_vendor": vendor if isinstance(vendor, str) else "",
             }
         out["safari_rtc"] = True
         if rtc := want.get("capabilities.webrtc_codecs"):

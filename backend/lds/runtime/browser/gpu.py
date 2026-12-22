@@ -296,12 +296,18 @@ def shader_arithmetic(identity: dict[str, Any]) -> str | None:
     vendor = (adapter.get("vendor") or "").strip().lower()
     architecture = (adapter.get("architecture") or "").strip().lower()
     renderer = identity.get("unmasked_renderer") or ""
-    if re.search(r"swiftshader|llvmpipe|software rasterizer", renderer, re.I):
+    if re.search(r"swiftshader|llvmpipe|software rasterizer|microsoft basic render driver", renderer, re.I):
         return None
-    if vendor == "apple" or (not vendor and gpu_vendor(renderer) == "apple"):
+    fallback = gpu_vendor(renderer) or gpu_vendor(identity.get("unmasked_vendor"))
+    if vendor == "apple" or (not vendor and fallback == "apple"):
         return "apple"
     if vendor in ("arm", "mali") or (
-        not vendor and (architecture in ("valhall", "bifrost", "midgard") or re.search(r"\bMali\b", renderer, re.I))
+        not vendor
+        and (
+            fallback == "arm"
+            or architecture in ("valhall", "bifrost", "midgard")
+            or re.search(r"\bMali\b", renderer, re.I)
+        )
     ):
         return "mali"
     return "generic" if vendor or architecture or renderer or identity.get("unmasked_vendor") else None

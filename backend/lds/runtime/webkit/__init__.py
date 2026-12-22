@@ -842,6 +842,8 @@ def engine_env(
             identity = env.get("webgl_identity") or (device or {}).get("gpu_identity") or {}
             if arithmetic := shader_arithmetic(identity):
                 out["LDS_GPU_ARITHMETIC"] = arithmetic
+                if arithmetic == "mali" and env.get("shader_precision") != "highp":
+                    out["LDS_SWIFTSHADER_FP16"] = "1"
         if "safari_gpu" in features and device and device.get("safari272") in ("mac", "ios"):
             out["LDS_SAFARI_GPU"] = device["safari272"]
             out["LDS_SWIFTSHADER_UBO"] = str(device.get("gpu_uniform_alignment", 16))
@@ -1854,6 +1856,8 @@ def _launch(
     scale = int(dsf) if float(dsf) == int(dsf) and int(dsf) >= 1 else 1  # GDK scale is integer-only
     where = prefix()
     procenv = {**os.environ, **(runner_env(where) if where else {})}
+    for var in ("LDS_GPU_ARITHMETIC", "LDS_SAFARI_GPU", "LDS_SWIFTSHADER_FP16"):
+        procenv.pop(var, None)
     for var in ("LDS_WEBRTC_UDP_RELAY", "LDS_NEXT_HOP_HEADER", "LDS_ICE_PORTS", "LDS_SAFARI_RTC", "LDS_WEBRTC_CODECS"):
         procenv.pop(var, None)
     if proxy:  # WebKit's DNS prefetch asks the default GProxyResolver (libproxy: these variables), not the WebContext:

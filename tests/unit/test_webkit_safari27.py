@@ -323,3 +323,22 @@ def test_image_decoder_follows_version_and_window_inventory():
         )
         env = webkit.device_env(d, {"safari27"})
         assert ("+NativeImageDecoder," in env.get("LDS_SAFARI_KEYS", "")) is expected
+
+
+def test_browser_descriptor_and_worker_static_override_release():
+    for token, readonly in [("browser", True), ("browser:", True), ("browser=", False)]:
+        d = device(
+            iphone_doc(),
+            **{
+                "browser.version": "27.2",
+                "browser.interfaces": {"globalThis": ["", "Array() " + token, ""]},
+            },
+        )
+        assert webkit._safari_features(d)["NativeBrowserReadonly"] is readonly
+    d = device(
+        safari_doc(),
+        **{"browser.version": "27.3", "browser.interfaces": {"MediaSource": ["EventTarget", "isTypeSupported()", ""]}},
+    )
+    assert not webkit._safari_features(d)["EnvironmentMediaWorker"]
+    assert webkit.device_env({"safari27": "mac"}, {"safari27"})["LDS_TOUCH_EVENTS"] == "none"
+    assert webkit.device_env({"safari272": "ios"}, {"safari27"})["LDS_TOUCH_EVENTS"] == "touch"

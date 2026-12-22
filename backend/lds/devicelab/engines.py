@@ -1695,6 +1695,12 @@ def _webkit_lists(doc: DeviceSnapshotDoc, keys: dict[str, Any]) -> dict[str, set
         target = targets.get(name, name)
         members = row[1] if name in ("globalThis", "ApplePaySession", "Iterator", "Symbol") else row[2]
         lists.setdefault(target, {k.rstrip("():=") for k in members.split()})
+        if name == "globalThis":
+            descriptors = set(members.split())
+            if descriptors & {"browser", "browser:", "browser="}:
+                lists["window.readonly"] = {"browser"} if "browser=" not in descriptors else set()
+        if name == "MediaSource":
+            lists["MediaSource.static"] = {k.rstrip("():=") for k in row[1].split()}
         if name == "Iterator":
             lists["Iterator.prototype"] = {k.rstrip("():=") for k in row[2].split()}
     if "window" not in lists:

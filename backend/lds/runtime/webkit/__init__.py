@@ -218,6 +218,7 @@ KEY_FEATURES = (
     ("WebTransportSendStream", "getWriter", "NativeTransportOverride"),
     ("WebTransportDatagramDuplexStream", "incomingMaxBufferedDatagrams", "NativeBufferedDatagrams"),
     ("window", "browser", "EnvironmentNamespace"),
+    ("window.readonly", "browser", "NativeBrowserReadonly"),
     ("window", "ApplePaySession", "EnvironmentApplePay"),
     ("window", "TouchEvent", "EnvironmentTouch"),
     ("Touch", "radiusX", "NativeTouchGeometry"),
@@ -226,6 +227,7 @@ KEY_FEATURES = (
     ("window", "Notification", "Notifications"),
     ("window", "PushManager", "PushAPI"),
     ("window", "MediaSourceHandle", "EnvironmentMediaWorker"),
+    ("MediaSource.static", "canConstructInDedicatedWorker", "EnvironmentMediaWorker"),
     ("window", "WebKitMediaKeys", "EnvironmentLegacyKeys"),
     ("HTMLMediaElement", "webkitKeys", "EnvironmentLegacyKeys"),
     ("window", "ManagedMediaSource", "ManagedMediaSource"),
@@ -961,9 +963,12 @@ def device_env(device: dict[str, Any], features: Collection[str] = ()) -> dict[s
         out["LDS_FINGERPRINTING_PROTECTIONS"] = "ios"
     if device.get("apple_pay") in APPLE_PAY and "apple_pay" in features:  # 0043: canMakePayments()'s answer
         out["LDS_APPLE_PAY"] = str(device["apple_pay"])
-    if device.get("touch_events") is False:  # 0011: Safari on macOS has no Touch Events API
+    touch_events = device.get("touch_events")
+    if touch_events is None and (platform := device.get("safari272") or device.get("safari27")) in ("ios", "mac"):
+        touch_events = platform == "ios"
+    if touch_events is False:  # 0011: Safari on macOS has no Touch Events API
         out["LDS_TOUCH_EVENTS"] = "none"
-    elif device.get("touch_events") is True:  # mac 0022: the Cocoa port's are off unless asked (GTK: stock, present)
+    elif touch_events is True:  # mac 0022: the Cocoa port's are off unless asked (GTK: stock, present)
         out["LDS_TOUCH_EVENTS"] = "touch"
     if avail := device.get("avail"):  # 0012
         out["LDS_SCREEN_AVAIL"] = ",".join(str(int(avail[k])) for k in ("left", "top", "width", "height"))

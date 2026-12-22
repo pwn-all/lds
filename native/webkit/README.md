@@ -71,3 +71,14 @@ python3 native/webkit/mac/manifest.py ~/wk
 | macOS | `~/Library/Application Support/LDS/lds-webkit-<version>` |
 
 `lds doctor` shows the WebKit build LDS will use.
+
+## WebRTC on the GStreamer ports
+
+Patch 0125 binds the relay sockets of an Apple identity in the range 49152–65535. Patches 0126–0129 select
+Safari 27's RTP parameters with `LDS_SAFARI_RTC=27`. GStreamer still supplies the codecs, ICE credentials and
+DTLS fingerprints. A codec needs its encoder or decoder and RTP plugin on the host. In particular, AV1 needs
+the GStreamer AV1 RTP payloader and depayloader in addition to the video codec.
+
+The local offer sets the payload numbers and extension IDs used by the packetizers. The answer keeps the
+peer's assignments. BUNDLE shares one socket among media sections with the same ICE credentials. Two peers in
+one web process can use their private mDNS names to exchange data through Rice without a public STUN server.

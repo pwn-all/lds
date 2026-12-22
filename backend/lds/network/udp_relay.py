@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import ipaddress
 import os
 import re
@@ -45,6 +46,7 @@ import secrets
 import socket
 import ssl
 import struct
+import sys
 import time
 import urllib.parse
 from collections.abc import Awaitable, Callable
@@ -136,6 +138,30 @@ class _PlainProto(asyncio.DatagramProtocol):
             self.queue.put_nowait((str(addr[0]), int(addr[1]), data))
 
 
+def _bind_apple_udp(sock: socket.socket) -> None:
+    """Bind a WebKit relay's direct socket in the Apple ephemeral range, including in a network namespace."""
+    if hasattr(socket, "SOL_IP") and sys.platform.startswith("linux"):
+        try:
+            # Linux 6.3 IP_LOCAL_PORT_RANGE. The option only narrows the namespace's range.
+            sock.setsockopt(socket.SOL_IP, getattr(socket, "IP_LOCAL_PORT_RANGE", 51), struct.pack("=HH", 49152, 65535))
+            sock.bind(("", 0))
+        except OSError:
+            pass
+        else:
+            if sock.getsockname()[1] < 49152:
+                raise OSError(errno.EADDRNOTAVAIL, "UDP port outside the requested range")
+            return
+    for _ in range(64):
+        try:
+            sock.bind(("", 49152 + secrets.randbelow(16384)))
+        except OSError as error:
+            if error.errno not in (errno.EADDRINUSE, errno.EACCES):
+                raise
+        else:
+            return
+    raise OSError(errno.EADDRINUSE, "no available UDP port in the requested range")
+
+
 class PlainUdpSession:
     """A flow's UDP socket on a network that carries UDP itself: Socks5UdpSession's interface without a proxy. Only
     IPv4 address destinations are sent (shortcut: IPv6 destinations are dropped, as in a namespace; add a v6 socket
@@ -145,9 +171,16 @@ class PlainUdpSession:
         self._transport, self._proto = transport, proto
 
     @classmethod
-    async def open(cls, sock: socket.socket | None = None) -> PlainUdpSession:
+    async def open(cls, sock: socket.socket | None = None, *, apple: bool = False) -> PlainUdpSession:
         """`sock`: a UDP socket made elsewhere (in the session's network namespace); else one of this host."""
         loop = asyncio.get_running_loop()
+        if apple:
+            sock = sock or socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                _bind_apple_udp(sock)
+            except OSError:
+                sock.close()
+                raise
         if sock is None:
             # a client socket of the direct network (as a browser's), bound to no particular interface
             transport, proto = await loop.create_datagram_endpoint(_PlainProto, local_addr=("0.0.0.0", 0))  # noqa: S104
@@ -384,7 +417,7 @@ class _UdpFlows:
         self._stun_task: asyncio.Task[None] | None = None
         self._stun_tries: dict[bytes, int] = {}  # transaction ID -> sends so far
         self._stun_asked: dict[bytes, tuple[str, int]] = {}  # tier 2: transaction ID -> the server the page asked
-        self._stun_ports: dict[Key, int] = {}  # a socket's mapped port (a tier-2 answer's, else made for tier 3)
+        self._stun_ports: dict[Key, int] = {}  # a tier-2 mapping or the socket's own port for tier 3
         self.max_flows = max_flows
         self.idle_s = idle_s
         self.block_local = block_local
@@ -456,7 +489,8 @@ class _UdpFlows:
                     self._stun_asked.pop(next(iter(self._stun_asked)))
                 return to
         if self.stun.exit_ip and ":" not in dst:  # tier 3 (an IPv6 socket's server: an IPv4 exit maps none)
-            port = self._stun_ports.setdefault(key, 1024 + secrets.randbelow(64512))
+            # A port-preserving NAT unless an actual mapping is already known.
+            port = self._stun_ports.setdefault(key, key[1])
             while len(self._stun_ports) > _STUN_KEEP:
                 self._stun_ports.pop(next(iter(self._stun_ports)))
             self.stats["stun_tier3"] += 1

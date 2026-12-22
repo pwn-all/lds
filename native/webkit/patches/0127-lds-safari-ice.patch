@@ -1,0 +1,139 @@
+Subject: [PATCH] LDS: safari ice
+
+--- a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerIceAgent.cpp
++++ b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerIceAgent.cpp
+@@ -36,6 +36,7 @@
+ #include <wtf/HashSet.h>
+ #include <wtf/Markable.h>
+ #include <wtf/MonotonicTime.h>
++#include <wtf/NeverDestroyed.h>
+ #include <wtf/Noncopyable.h>
+ #include <wtf/RunLoop.h>
+ #include <wtf/TZoneMalloc.h>
+@@ -73,9 +74,35 @@
+     Closed
+ };
+ 
++// Local Device Studio: resolve only our own process's live mDNS names.
++// The placeholder is never a route to a host socket. Deliver a check for
++// one of our own candidates through the other stream's ordinary Rice input.
++struct LDSLocalIcePeer {
++    String name;
++    String address;
++    unsigned stream;
++    GThreadSafeWeakPtr<WebKitGstIceAgent> agent;
++};
++
++static Lock ldsPeerLock;
++static Vector<LDSLocalIcePeer>& ldsIcePeers() WTF_REQUIRES_LOCK(ldsPeerLock)
++{
++    static NeverDestroyed<Vector<LDSLocalIcePeer>> peers;
++    return peers;
++}
++
++static bool ldsSafariIce()
++{
++    return !g_strcmp0(g_getenv("LDS_SAFARI_RTC"), "27");
++}
++
+ typedef struct _WebKitGstIceAgentPrivate {
+     ~_WebKitGstIceAgentPrivate()
+     {
++        if (!ldsMdnsName.isEmpty() && ldsSafariIce()) {
++            Locker locker { ldsPeerLock };
++            ldsIcePeers().removeAllMatching([&](const auto& peer) { return peer.name == ldsMdnsName; });
++        }
+         if (onCandidateNotify)
+             onCandidateNotify(onCandidateData);
+ 
+@@ -159,6 +186,13 @@
+             tokens[i + 1] = "0.0.0.0"_s;
+         else if (tokens[i] == "rport"_s)
+             tokens[i + 1] = "0"_s;
++    }
++    if (ldsSafariIce()) {
++        tokens[2] = tokens[2].convertToASCIILowercase();
++        tokens.append("generation"_s);
++        tokens.append("0"_s);
++        tokens.append("network-cost"_s);
++        tokens.append("999"_s);
+     }
+     return makeStringByJoining(tokens.span(), " "_s);
+ }
+@@ -529,6 +563,19 @@
+ 
+     GST_DEBUG_OBJECT(ice, "Processing SDP ICE candidate: %s", candidateSdp);
+     auto backend = WEBKIT_GST_WEBRTC_ICE_BACKEND(ice);
++    CString localCandidate;
++    if (ldsSafariIce() && ldsObfuscatesCandidates()) {
++        auto parts = String::fromUTF8(candidateSdp).split(' ');
++        if (parts.size() >= 8 && parts[4].endsWith(".local"_s) && parts[7] == "host"_s) {
++            Locker locker { ldsPeerLock };
++            auto address = makeString("192.0.2.1:"_s, parts[5]);
++            if (ldsIcePeers().containsIf([&](const auto& peer) { return peer.name == parts[4] && peer.address == address; })) {
++                parts[4] = "192.0.2.1"_s;
++                localCandidate = makeStringByJoining(parts.span(), " "_s).utf8();
++                candidateSdp = localCandidate.data();
++            }
++        }
++    }
+     GUniquePtr<RiceCandidate> candidate(rice_candidate_new_from_sdp_string(candidateSdp));
+     if (candidate) {
+         GST_DEBUG_OBJECT(ice, "Adding remote candidate: %s", candidateSdp);
+@@ -936,6 +983,28 @@
+     if (!backend)
+         return;
+ 
++    if (ldsSafariIce() && ldsObfuscatesCandidates() && protocol == RTCIceProtocol::Udp && to.startsWith("192.0.2.1:"_s)) {
++        Locker locker { ldsPeerLock };
++        for (auto& peer : ldsIcePeers()) {
++            if (peer.address != to)
++                continue;
++            auto target = peer.agent.get();
++            unsigned destination = peer.stream;
++            locker.unlockEarly();
++            if (!target)
++                return;
++            target->priv->runLoop->dispatch([weak = GThreadSafeWeakPtr(target.get()), destination, from = from.isolatedCopy(), to = to.isolatedCopy(), data = WTF::move(data)]() mutable {
++                auto receiver = weak.get();
++                if (!receiver || webkitGstWebRTCIceAgentIsClosed(receiver.get()))
++                    return;
++                findStreamAndApply(receiver.get(), destination, [&](const auto* stream) {
++                    webkitGstWebRTCIceStreamHandleIncomingData(stream, RTCIceProtocol::Udp, WTF::move(from), WTF::move(to), WTF::move(data));
++                });
++            });
++            return;
++        }
++        return;
++    }
+     backend->send(streamId, protocol, WTF::move(from), WTF::move(to), WTF::move(data));
+ }
+ 
+@@ -969,11 +1038,14 @@
+             GST_DEBUG_OBJECT(agent, "Agent %s, no need to notify gathered candidate anymore", priv->state == AgentState::Closed ? "was closed" : "is closing");
+             return;
+         }
+-        auto sdp = GMallocString::unsafeAdoptFromUTF8(rice_candidate_to_sdp_string(&candidate.gathered.candidate));
++        // Set the priority on the candidate Rice installs, before serialization.
++        auto& local = candidate.gathered.candidate;
++        if (ldsSafariIce() && ldsObfuscatesCandidates() && local.candidate_type == RICE_CANDIDATE_TYPE_HOST)
++            local.priority = (126u << 24) | (30u << 8) | (256 - local.component_id);
++        auto sdp = GMallocString::unsafeAdoptFromUTF8(rice_candidate_to_sdp_string(&local));
+ 
+         // Both relay bases have the same port and mDNS name. Keep both for
+         // connectivity checks but signal the host candidate only once.
+-        auto& local = candidate.gathered.candidate;
+         if (ldsObfuscatesCandidates() && local.candidate_type == RICE_CANDIDATE_TYPE_HOST && rice_address_get_family(local.address) == RICE_ADDRESS_FAMILY_IPV6) {
+             webkitGstWebRTCIceStreamAddLocalGatheredCandidate(stream, candidate.gathered);
+             return;
+@@ -990,6 +1062,10 @@
+         String strippedSdp(sdp.span().subspan(2));
+         if (ldsObfuscatesCandidates())
+             strippedSdp = ldsCandidateForPage(priv->ldsMdnsName, strippedSdp);
++        if (ldsSafariIce() && ldsObfuscatesCandidates() && local.candidate_type == RICE_CANDIDATE_TYPE_HOST) {
++            Locker peerLocker { ldsPeerLock };
++            ldsIcePeers().append(LDSLocalIcePeer { priv->ldsMdnsName.isolatedCopy(), riceAddressToString(local.address), streamId, GThreadSafeWeakPtr(agent) });
++        }
+         priv->onCandidate(GST_WEBRTC_ICE(agent), streamId, strippedSdp.utf8().data(), priv->onCandidateData);
+         webkitGstWebRTCIceStreamAddLocalGatheredCandidate(stream, candidate.gathered);
+     });

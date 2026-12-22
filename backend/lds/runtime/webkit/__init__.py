@@ -46,6 +46,7 @@ import hmac
 import itertools
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -260,6 +261,8 @@ PATCH_FEATURES = {
     "audio_output_latency": "LDS_AUDIO_OUTPUT_LATENCY",  # 0076: AudioContext.outputLatency, the device's (GTK, Windows)
     "coretext_text": "LDS_CORETEXT",  # 0084: CoreText's advances, emoji, metrics, boxes and cascade (=mac)
     "path_coverage_apple": "LDS_PATH_COVERAGE",  # 0086: a path's anti-aliasing as CoreGraphics' (=apple)
+    "ice_ports": "LDS_ICE_PORTS",  # 0125: Apple devices use the high UDP port range
+    "safari_rtc": "LDS_SAFARI_RTC",  # 0126: Safari 27's RTP negotiation
     "fingerprinting_protections": "LDS_FINGERPRINTING_PROTECTIONS",  # 0087: Safari's own fingerprinting protection
     "fingerprinting_protections_ios": "LDS_FINGERPRINTING_PROTECTIONS",  # 0103: an iPhone's (=ios, iOS's screen rule)
 }
@@ -674,6 +677,16 @@ def engine_env(
         out["LDS_POINTER"] = pointer
     if touch and hover is not None:
         out["LDS_HOVER"] = "hover" if hover else "none"
+    ua = env.get("user_agent") or ""
+    if "ice_ports" in features and (
+        env.get("platform") in ("MacIntel", "iPhone", "iPod", "iPad")
+        or any(token in ua for token in ("Macintosh", "iPhone", "iPod", "iPad"))
+    ):
+        out["LDS_ICE_PORTS"] = "high"
+    if "safari_rtc" in features and "LDS_ICE_PORTS" in out and "safari_rtc" not in (device or {}):
+        match = re.search(r"OS (\d+)" if "CriOS/" in ua else r"Version/(\d+)", ua)
+        if match and int(match[1]) >= 27:
+            out["LDS_SAFARI_RTC"] = "27"
     if env.get("platform"):
         out["LDS_NAVIGATOR_PLATFORM"] = str(env["platform"])  # 0001
     if env.get("hardware_concurrency"):
@@ -715,6 +728,8 @@ DEVICE_PATCHES = {
     "picture_in_picture": (True, "picture_in_picture", "1"),
     "coretext": ("mac", "coretext_text", "mac"),
     "path_coverage": ("apple", "path_coverage_apple", "apple"),
+    "apple_ice": (True, "ice_ports", "high"),
+    "safari_rtc": (True, "safari_rtc", "27"),
     "fingerprinting_protections": (True, "fingerprinting_protections", "1"),
 }
 
@@ -1439,6 +1454,8 @@ def _launch(
         if feature not in have:
             for name in names:
                 params.pop(name, None)
+    if "LDS_SAFARI_RTC" in params and "webrtc" in build_features:
+        prefs.update(WebRTCH265Codec=True, WebRTCVP9Profile2Codec=True)
     if "LDS_WEBGL_IN_WORKERS" in params:  # 0017 with the stock switch, never one without the other
         prefs[WEBGL_IN_WORKERS] = True
     if "webgl_gpu_process" in have and params.get("LDS_WEBGL_SWIFTSHADER") == "1":  # 0072: WebGL off the page's process
@@ -1473,7 +1490,7 @@ def _launch(
     scale = int(dsf) if float(dsf) == int(dsf) and int(dsf) >= 1 else 1  # GDK scale is integer-only
     where = prefix()
     procenv = {**os.environ, **(runner_env(where) if where else {})}
-    for var in ("LDS_WEBRTC_UDP_RELAY", "LDS_NEXT_HOP_HEADER"):  # only this run's own (below), never inherited
+    for var in ("LDS_WEBRTC_UDP_RELAY", "LDS_NEXT_HOP_HEADER", "LDS_ICE_PORTS", "LDS_SAFARI_RTC"):
         procenv.pop(var, None)
     if proxy:  # WebKit's DNS prefetch asks the default GProxyResolver (libproxy: these variables), not the WebContext:
         procenv = {k: v for k, v in procenv.items() if k.lower() not in ("http_proxy", "https_proxy", "no_proxy")}

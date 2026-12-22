@@ -1,0 +1,141 @@
+Subject: [PATCH] LDS: rtp extensions
+
+--- a/Source/WebCore/platform/mediastream/gstreamer/GStreamerRTPPacketizer.cpp
++++ b/Source/WebCore/platform/mediastream/gstreamer/GStreamerRTPPacketizer.cpp
+@@ -30,6 +30,8 @@
+ #include <wtf/text/StringToIntegerConversion.h>
+ #include <wtf/text/WTFString.h>
+ 
++#include "LDSSafariRTC.h"
++
+ namespace WebCore {
+ 
+ GST_DEBUG_CATEGORY(webkit_webrtc_rtp_packetizer_debug);
+@@ -75,6 +77,44 @@
+ {
+     if (!gst_check_version(1, 24, 0)) {
+         GST_WARNING_OBJECT(m_bin.get(), "GStreamer 1.24 is required for configuring extensions on the RTP payloaders. Simulcast will not work.");
++        return;
++    }
++
++    // IDs are sparse, and in an answer they belong to the remote
++    // offerer. Take them from this packetizer's negotiated RTP caps.
++    if (LDSSafariRTC::enabled()) {
++        GRefPtr<GstCaps> caps;
++        g_object_get(m_capsFilter.get(), "caps", &caps.outPtr(), nullptr);
++        if (!caps || !gst_caps_get_size(caps.get()))
++            return;
++        auto* structure = gst_caps_get_structure(caps.get(), 0);
++        for (int i = 0; i < gst_structure_n_fields(structure); ++i) {
++            auto* field = gst_structure_nth_field_name(structure, i);
++            auto name = StringView::fromLatin1(field);
++            if (!name.startsWith("extmap-"_s))
++                continue;
++            auto id = parseInteger<unsigned>(name.substring(7));
++            if (!id || !*id || *id > 255)
++                continue;
++            auto* value = gst_structure_get_value(structure, field);
++            if (GST_VALUE_HOLDS_ARRAY(value) && gst_value_array_get_size(value) > 1)
++                value = gst_value_array_get_value(value, 1);
++            if (!G_VALUE_HOLDS_STRING(value))
++                continue;
++            auto* uri = g_value_get_string(value);
++            bool mid = !g_strcmp0(uri, GST_RTP_HDREXT_BASE "sdes:mid");
++            bool rid = !g_strcmp0(uri, GST_RTP_HDREXT_BASE "sdes:rtp-stream-id");
++            if ((!mid && !rid) || (mid && m_midExtension) || (rid && (m_ridExtension || rtpStreamId().isEmpty())))
++                continue;
++            auto& extension = mid ? m_midExtension : m_ridExtension;
++            extension = adoptGRef(gst_rtp_header_extension_create_from_uri(uri));
++            if (!extension)
++                continue;
++            gst_rtp_header_extension_set_id(extension.get(), *id);
++            if (rid)
++                g_object_set(extension.get(), "rid", rtpStreamId().utf8().data(), nullptr);
++            g_signal_emit_by_name(m_payloader.get(), "add-extension", extension.get());
++        }
+         return;
+     }
+ 
+@@ -124,6 +164,9 @@
+     }
+ 
+     m_mid = mid;
++    if (LDSSafariRTC::enabled() && !m_midExtension)
++        return;
++
+     if (m_midExtension) {
+         g_object_set(m_midExtension.get(), "mid", mid.utf8().data(), nullptr);
+         GST_DEBUG_OBJECT(m_bin.get(), "Existing mid extension %" GST_PTR_FORMAT " updated with mid %s", m_midExtension.get(), mid.utf8().data());
+--- a/Source/WebCore/platform/mediastream/gstreamer/GStreamerVideoRTPPacketizer.cpp
++++ b/Source/WebCore/platform/mediastream/gstreamer/GStreamerVideoRTPPacketizer.cpp
+@@ -33,6 +33,8 @@
+ #include <wtf/text/MakeString.h>
+ #include <wtf/text/StringToIntegerConversion.h>
+ 
++#include "LDSSafariRTC.h"
++
+ namespace WebCore {
+ 
+ GST_DEBUG_CATEGORY(webkit_webrtc_video_rtp_packetizer_debug);
+@@ -162,23 +164,27 @@
+     m_frameRateCapsFilter = makeGStreamerElement("capsfilter"_s);
+     gst_bin_add_many(GST_BIN_CAST(m_bin.get()), m_videoRate.get(), m_frameRateCapsFilter.get(), nullptr);
+ 
+-    auto lastIdentifier = findLastExtensionId(rtpCaps.get());
+-    auto rtpStreamId = this->rtpStreamId();
+-    if (!rtpStreamId.isEmpty()) {
+-        GST_DEBUG_OBJECT(m_bin.get(), "Configuring rtp-stream-id extension for rid: %s", rtpStreamId.ascii().data());
+-        GRefPtr extension = adoptGRef(gst_rtp_header_extension_create_from_uri(GST_RTP_HDREXT_BASE "sdes:rtp-stream-id"));
++    if (LDSSafariRTC::enabled())
++        configureExtensions();
++    else {
++        auto lastIdentifier = findLastExtensionId(rtpCaps.get());
++        auto rtpStreamId = this->rtpStreamId();
++        if (!rtpStreamId.isEmpty()) {
++            GST_DEBUG_OBJECT(m_bin.get(), "Configuring rtp-stream-id extension for rid: %s", rtpStreamId.ascii().data());
++            GRefPtr extension = adoptGRef(gst_rtp_header_extension_create_from_uri(GST_RTP_HDREXT_BASE "sdes:rtp-stream-id"));
++            lastIdentifier++;
++            gst_rtp_header_extension_set_id(extension.get(), lastIdentifier);
++            g_object_set(extension.get(), "rid", rtpStreamId.ascii().data(), nullptr);
++            g_signal_emit_by_name(m_payloader.get(), "add-extension", extension.get());
++        }
++
++        GRefPtr extension = adoptGRef(gst_rtp_header_extension_create_from_uri(GST_RTP_HDREXT_BASE "sdes:mid"));
+         lastIdentifier++;
+         gst_rtp_header_extension_set_id(extension.get(), lastIdentifier);
+-        g_object_set(extension.get(), "rid", rtpStreamId.ascii().data(), nullptr);
+         g_signal_emit_by_name(m_payloader.get(), "add-extension", extension.get());
+-    }
+-
+-    GRefPtr extension = adoptGRef(gst_rtp_header_extension_create_from_uri(GST_RTP_HDREXT_BASE "sdes:mid"));
+-    lastIdentifier++;
+-    gst_rtp_header_extension_set_id(extension.get(), lastIdentifier);
+-    g_signal_emit_by_name(m_payloader.get(), "add-extension", extension.get());
+-
+-    // TODO: Repaired stream-id extension?
++
++        // TODO: Repaired stream-id extension?
++    }
+ 
+     if (m_encodingParameters)
+         configure(m_encodingParameters.get());
+--- a/Source/WebCore/platform/mediastream/gstreamer/GStreamerAudioRTPPacketizer.cpp
++++ b/Source/WebCore/platform/mediastream/gstreamer/GStreamerAudioRTPPacketizer.cpp
+@@ -28,6 +28,8 @@
+ #include <gst/rtp/rtp.h>
+ #include <wtf/text/MakeString.h>
+ #include <wtf/text/StringToIntegerConversion.h>
++
++#include "LDSSafariRTC.h"
+ 
+ namespace WebCore {
+ 
+@@ -147,6 +149,8 @@
+     : GStreamerRTPPacketizer(WTF::move(encoder), WTF::move(payloader), WTF::move(encodingParameters), WTF::move(payloadType))
+ {
+     g_object_set(m_capsFilter.get(), "caps", rtpCaps.get(), nullptr);
++    if (LDSSafariRTC::enabled())
++        configureExtensions();
+     GST_DEBUG_OBJECT(m_bin.get(), "RTP caps: %" GST_PTR_FORMAT, rtpCaps.get());
+ 
+     m_audioconvert = makeGStreamerElement("audioconvert"_s);

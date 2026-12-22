@@ -1,0 +1,240 @@
+"""Safari 27 on the GStreamer ports. Run against a prefix with the RTC patches."""
+
+import json
+
+import pytest
+
+from lds.runtime import webkit
+from tests.integration import test_webkit_safari_apis as safari
+
+url = safari.url
+
+pytestmark = pytest.mark.usefixtures("webkit_engine")
+
+
+def expected_offer(av1=True):
+    """The stable lines of a sendrecv offer with audio, video and a data channel."""
+    session = """v=0
+o=-
+s=-
+t=0 0
+a=group:BUNDLE 0 1 2
+a=extmap-allow-mixed"""
+    audio = """m=audio 9 UDP/TLS/RTP/SAVPF 111 63 9 0 8 13 110 126
+c=IN IP4 0.0.0.0
+a=rtcp:9 IN IP4 0.0.0.0
+a=setup:actpass
+a=mid:0
+a=extmap:1 urn:ietf:params:rtp-hdrext:ssrc-audio-level
+a=extmap:2 http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time
+a=extmap:3 http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01
+a=extmap:4 urn:ietf:params:rtp-hdrext:sdes:mid
+a=sendrecv
+a=rtcp-mux
+a=rtcp-rsize
+a=rtcp-xr:rcvr-rtt=all
+a=rtpmap:111 opus/48000/2
+a=rtcp-fb:111 transport-cc
+a=fmtp:111 minptime=10;useinbandfec=1
+a=rtpmap:63 red/48000/2
+a=fmtp:63 111/111
+a=rtpmap:9 G722/8000
+a=rtpmap:0 PCMU/8000
+a=rtpmap:8 PCMA/8000
+a=rtpmap:13 CN/8000
+a=rtpmap:110 telephone-event/48000
+a=rtpmap:126 telephone-event/8000"""
+    video = """m=video 9 UDP/TLS/RTP/SAVPF 96 97 98 99 100 101 102 103 35 36 104 107 108 109 114 115 37 38 116 117 118
+c=IN IP4 0.0.0.0
+a=rtcp:9 IN IP4 0.0.0.0
+a=setup:actpass
+a=mid:1
+a=extmap:14 urn:ietf:params:rtp-hdrext:toffset
+a=extmap:2 http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time
+a=extmap:13 urn:3gpp:video-orientation
+a=extmap:3 http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01
+a=extmap:5 http://www.webrtc.org/experiments/rtp-hdrext/playout-delay
+a=extmap:6 http://www.webrtc.org/experiments/rtp-hdrext/video-content-type
+a=extmap:7 http://www.webrtc.org/experiments/rtp-hdrext/video-timing
+a=extmap:8 http://www.webrtc.org/experiments/rtp-hdrext/color-space
+a=extmap:4 urn:ietf:params:rtp-hdrext:sdes:mid
+a=extmap:10 urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id
+a=extmap:11 urn:ietf:params:rtp-hdrext:sdes:repaired-rtp-stream-id
+a=sendrecv
+a=rtcp-mux
+a=rtcp-rsize
+a=rtcp-xr:rcvr-rtt=all"""
+    if not av1:
+        video = video.replace(" 37 38 ", " ")
+    lines = (session + "\n" + audio + "\n" + video).splitlines()
+    for pt, rtx, codec in [
+        (96, 97, "H264"),
+        (98, 99, "H264"),
+        (100, 101, "H264"),
+        (102, 103, "H264"),
+        (35, 36, "H265"),
+        (104, 107, "VP8"),
+        (108, 109, "VP9"),
+        (114, 115, "VP9"),
+        (37, 38, "AV1"),
+        (116, 117, "red"),
+    ]:
+        if codec == "AV1" and not av1:
+            continue
+        lines.append(f"a=rtpmap:{pt} {codec}/90000")
+        if codec != "red":
+            lines.extend(f"a=rtcp-fb:{pt} {fb}" for fb in ("goog-remb", "transport-cc", "ccm fir", "nack", "nack pli"))
+        if codec == "H264":
+            mode, profile = int(pt < 100), "640c1f" if pt in (96, 100) else "42e01f"
+            lines.append(f"a=fmtp:{pt} level-asymmetry-allowed=1;packetization-mode={mode};profile-level-id={profile}")
+        if codec == "VP9":
+            lines.append(f"a=fmtp:{pt} profile-id={0 if pt == 108 else 2}")
+        lines.extend([f"a=rtpmap:{rtx} rtx/90000", f"a=fmtp:{rtx} apt={pt}"])
+    return (
+        lines
+        + """a=rtpmap:118 ulpfec/90000
+m=application 9 UDP/DTLS/SCTP webrtc-datachannel
+c=IN IP4 0.0.0.0
+a=setup:actpass
+a=mid:2
+a=sctp-port:5000
+a=max-message-size:262144""".splitlines()
+    )
+
+
+def stable(sdp):
+    transient = (
+        "a=ice-",
+        "a=fingerprint:",
+        "a=msid:",
+        "a=msid-semantic:",
+        "a=ssrc",
+        "a=candidate:",
+        "a=end-of-candidates",
+    )
+    return ["o=-" if s.startswith("o=- ") else s for s in sdp.splitlines() if not s.startswith(transient)]
+
+
+def run(address, script):
+    safari.needs("safari_rtc", "0126")
+    safari.needs("ice_ports", "0125")
+    # Two peers in the same web process, no external STUN or TURN server.
+    env = {"platform": "MacIntel", "user_agent": "Mozilla/5.0 (Macintosh) Version/27.3 Safari/605.1.15"}
+    result = webkit.run(
+        env, address, script=script, action="call_async", timeout_ms=60000, build_features=("webrtc",), webrtc_relay=1
+    )
+    return json.loads(result["result"])
+
+
+OFFER = """
+const frame = document.body.appendChild(document.createElement('iframe'));
+const w = frame.contentWindow, pc = new w.RTCPeerConnection(), host = [];
+pc.addTransceiver('audio'); pc.addTransceiver('video'); pc.createDataChannel('probe');
+const ready = new Promise(resolve => {
+    pc.onicecandidate = ({candidate: c}) => {
+        if (!c) resolve();
+        else if (c.type === 'host') host.push([c.sdpMid, c.sdpMLineIndex, c.port, c.priority, c.candidate]);
+    };
+});
+const offer = await pc.createOffer();
+await pc.setLocalDescription(offer);
+await Promise.race([ready, new Promise(r => setTimeout(r, 5000))]);
+const mids = pc.getTransceivers().map(t => t.mid);
+const caps = [w.RTCRtpSender, w.RTCRtpReceiver].map(r => ['audio','video'].map(k => r.getCapabilities(k)));
+const local = pc.localDescription.sdp;
+pc.close();
+return JSON.stringify({offer: offer.sdp, host, local, mids, caps});
+"""
+
+
+def test_safari_offer_and_candidates(url):
+    got = run(url, OFFER)
+    for audio, video in got["caps"]:
+        assert [c["mimeType"] for c in audio["codecs"]] == [
+            "audio/opus",
+            "audio/red",
+            "audio/G722",
+            "audio/PCMU",
+            "audio/PCMA",
+            "audio/CN",
+            "audio/telephone-event",
+            "audio/telephone-event",
+        ]
+        assert [c["mimeType"] for c in video["codecs"]][:6] == [
+            "video/H264",
+            "video/rtx",
+            "video/H264",
+            "video/H264",
+            "video/H264",
+            "video/H265",
+        ]
+        for media, section in [(audio, "audio"), (video, "video")]:
+            lines = got["offer"].split("m=" + section)[1].split("m=")[0].splitlines()
+            assert [e["uri"] for e in media["headerExtensions"]] == [
+                s.split(" ", 1)[1] for s in lines if s.startswith("a=extmap:")
+            ]
+    av1 = any(c["mimeType"] == "video/AV1" for pair in got["caps"] for c in pair[1]["codecs"])
+    assert stable(got["offer"]) == expected_offer(av1)
+    assert stable(got["local"]) == stable(got["offer"])
+    assert got["mids"] == ["0", "1"]
+    assert {row[0] for row in got["host"]} == {"0", "1", "2"}
+    for mid, index, port, priority, candidate in got["host"]:
+        assert str(index) == mid and 49152 <= port <= 65535
+        assert priority == 2113937151 and " network-cost 999" in candidate and " network-id " not in candidate
+        assert f"a={candidate}" in got["local"].split("m=")[index + 1]
+
+
+CALL = """
+const a = new RTCPeerConnection(), b = new RTCPeerConnection(), ac = new AudioContext();
+const dest = ac.createMediaStreamDestination(), osc = ac.createOscillator();
+osc.connect(dest); osc.start(); ac.resume();
+const canvas = document.createElement('canvas'), ctx = canvas.getContext('2d');
+const timer = setInterval(() => {ctx.fillStyle = Date.now() % 2 ? 'red' : 'blue'; ctx.fillRect(0,0,300,150)}, 40);
+const stream = canvas.captureStream(15);
+stream.addTrack(dest.stream.getAudioTracks()[0]);
+a.addTrack(stream.getAudioTracks()[0], stream);
+a.addTrack(stream.getVideoTracks()[0], stream);
+let message = '', received = {}, ids = [], channels = [];
+b.ondatachannel = e => { channels.push(e.channel); e.channel.onmessage = m => message = m.data; };
+const dc = a.createDataChannel('loop');
+dc.onopen = () => dc.send('loopback');
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+async function gather(pc, desc) {
+    await pc.setLocalDescription(desc);
+    for (let i=0; i<100 && !pc.localDescription.sdp.includes('a=candidate:'); ++i) await sleep(50);
+    return pc.localDescription;
+}
+try {
+    await b.setRemoteDescription(await gather(a, await a.createOffer()));
+    const answer = await b.createAnswer();
+    await a.setRemoteDescription(await gather(b, answer));
+    for (let i=0; i<80; ++i) {
+        await sleep(250);
+        const stats = await b.getStats();
+        ids = [...stats.keys()];
+        stats.forEach(s => {
+            if (s.type === 'inbound-rtp' && s.packetsReceived > 0)
+                received[s.kind] = stats.get(s.codecId)?.payloadType;
+        });
+        if (message && received.audio && received.video) break;
+    }
+    return JSON.stringify({message, received, ids, state: b.connectionState,
+        answer:answer.sdp, local:b.localDescription.sdp, mids:b.getTransceivers().map(t => t.mid)});
+} finally {
+    clearInterval(timer); osc.stop(); stream.getTracks().forEach(t => t.stop()); ac.close(); a.close(); b.close();
+}
+"""
+
+
+def test_safari_audio_video_and_data_loopback(url):
+    got = run(url, CALL)
+    assert got["message"] == "loopback" and got["state"] == "connected", got
+    assert got["mids"] == ["0", "1"]
+    assert "a=group:BUNDLE 0 1 2" in got["answer"] and "a=rtpmap:111 opus/48000/2" in got["answer"]
+    assert stable(got["answer"]) == stable(got["local"])
+    assert got["received"]["audio"] == 111
+    video = got["received"]["video"]
+    assert video in (96, 98, 100, 102, 35, 104, 108, 114, 37)
+    assert f"a=rtpmap:{video} " in got["answer"]
+    assert {"P", "T01"} <= set(got["ids"])
+    assert all("stats" not in name and "candidate" not in name for name in got["ids"])

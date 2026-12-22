@@ -1601,6 +1601,14 @@ def webkit_device(docs: dict[str, DeviceSnapshotDoc], env: dict[str, Any] | None
     doc = _source(docs)
     want = {p: requested for _a, p, _s, requested, _k, _acc, _why in device_plan(docs, env)}
     out: dict[str, Any] = {}
+    if doc and doc.value("platform", "os_family") in ("macos", "ios", "ipados"):
+        out["apple_ice"] = True
+        # Chrome on iOS uses the OS WebKit. Its Chrome major says nothing about Safari.
+        safari = doc.value("browser", "family") == "safari"
+        version = doc.value("browser", "version") if safari else doc.value("platform", "os_version")
+        major = str(version or "").split(".")[0]
+        if major.isdigit():
+            out["safari_rtc"] = int(major) >= 27
     iw, ih = (_int(doc.value("display", f"inner_{d}")) if doc else None for d in ("width", "height"))
     if view := (env or {}).get("viewport"):
         iw, ih = view["width"], view["height"]

@@ -1,0 +1,656 @@
+Subject: [PATCH] LDS: safari rtc
+
+LDS-Features: safari_rtc
+--- /dev/null
++++ b/Source/WebCore/Modules/mediastream/gstreamer/LDSSafariRTC.h
+@@ -0,0 +1,297 @@
++// Local Device Studio: Safari 27 RTP parameters shared by capabilities,
++// webrtcbin's transceivers and the generated local descriptions.
++#pragma once
++
++#include <gst/sdp/gstsdpmessage.h>
++#include <algorithm>
++#include <array>
++#include <string>
++#include <string_view>
++#include <vector>
++
++namespace LDSSafariRTC {
++
++inline bool enabled()
++{
++    return !g_strcmp0(g_getenv("LDS_SAFARI_RTC"), "27");
++}
++
++struct Codec {
++    int pt;
++    const char* name;
++    unsigned rate;
++    const char* fmtp;
++    int rtx { 0 };
++};
++
++inline constexpr auto codecs = std::to_array<Codec>({
++    { 111, "opus", 48000, "minptime=10;useinbandfec=1" },
++    { 63, "red", 48000, "111/111" },
++    { 9, "G722", 8000, "" },
++    { 0, "PCMU", 8000, "" },
++    { 8, "PCMA", 8000, "" },
++    { 13, "CN", 8000, "" },
++    { 110, "telephone-event", 48000, "" },
++    { 126, "telephone-event", 8000, "" },
++    { 96, "H264", 90000, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640c1f", 97 },
++    { 98, "H264", 90000, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f", 99 },
++    { 100, "H264", 90000, "level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=640c1f", 101 },
++    { 102, "H264", 90000, "level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42e01f", 103 },
++    { 35, "H265", 90000, "", 36 },
++    { 104, "VP8", 90000, "", 107 },
++    { 108, "VP9", 90000, "profile-id=0", 109 },
++    { 114, "VP9", 90000, "profile-id=2", 115 },
++    { 37, "AV1", 90000, "", 38 },
++    { 116, "red", 90000, "", 117 },
++    { 118, "ulpfec", 90000, "" },
++});
++
++struct Extension {
++    unsigned id;
++    const char* uri;
++    bool audio;
++    bool video;
++};
++
++inline constexpr Extension extensions[] = {
++    { 1, "urn:ietf:params:rtp-hdrext:ssrc-audio-level", true, false },
++    { 14, "urn:ietf:params:rtp-hdrext:toffset", false, true },
++    { 2, "http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time", true, true },
++    { 13, "urn:3gpp:video-orientation", false, true },
++    { 3, "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01", true, true },
++    { 5, "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay", false, true },
++    { 6, "http://www.webrtc.org/experiments/rtp-hdrext/video-content-type", false, true },
++    { 7, "http://www.webrtc.org/experiments/rtp-hdrext/video-timing", false, true },
++    { 8, "http://www.webrtc.org/experiments/rtp-hdrext/color-space", false, true },
++    { 4, "urn:ietf:params:rtp-hdrext:sdes:mid", true, true },
++    { 10, "urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id", false, true },
++    { 11, "urn:ietf:params:rtp-hdrext:sdes:repaired-rtp-stream-id", false, true },
++};
++
++inline void addFormat(GstSDPMedia* media, int pt, const std::string& mapping, const std::string& fmtp, bool feedback)
++{
++    auto number = std::to_string(pt);
++    gst_sdp_media_add_format(media, number.c_str());
++    auto prefix = number + " ";
++    gst_sdp_media_add_attribute(media, "rtpmap", (prefix + mapping).c_str());
++    if (feedback) {
++        if (pt == 111)
++            gst_sdp_media_add_attribute(media, "rtcp-fb", "111 transport-cc");
++        else {
++            for (auto value : { "goog-remb", "transport-cc", "ccm fir", "nack", "nack pli" })
++                gst_sdp_media_add_attribute(media, "rtcp-fb", (prefix + value).c_str());
++        }
++    }
++    if (!fmtp.empty())
++        gst_sdp_media_add_attribute(media, "fmtp", (prefix + fmtp).c_str());
++}
++
++inline void addCodec(GstSDPMedia* media, const Codec& codec)
++{
++    auto mapping = std::string(codec.name) + "/" + std::to_string(codec.rate);
++    if (codec.pt == 111 || codec.pt == 63)
++        mapping += "/2";
++    addFormat(media, codec.pt, mapping, codec.fmtp, codec.pt == 111 || (codec.rtx && codec.pt != 116));
++    if (codec.rtx)
++        addFormat(media, codec.rtx, "rtx/90000", "apt=" + std::to_string(codec.pt), false);
++}
++
++// Only transform locally generated SDP, before setLocalDescription. Leave
++// ICE, DTLS, SSRC, msid, direction and the remote payload map intact.
++inline void prepare(GstSDPMessage* message, bool offer)
++{
++    std::string bundle = "BUNDLE";
++    for (unsigned i = 0; i < gst_sdp_message_medias_len(message); ++i) {
++        auto* media = const_cast<GstSDPMedia*>(gst_sdp_message_get_media(message, i));
++        auto* kind = gst_sdp_media_get_media(media);
++        bool video = !g_strcmp0(kind, "video");
++        bool data = !g_strcmp0(kind, "application");
++        auto* originalMid = gst_sdp_media_get_attribute_val(media, "mid");
++        if (!originalMid)
++            continue;
++        std::string mid(originalMid);
++        bool rejected = !gst_sdp_media_get_port(media);
++        if (offer && rejected) {
++            // Gst represents a valueless bundle-only attribute by nullptr.
++            for (unsigned n = 0; n < gst_sdp_media_attributes_len(media); ++n) {
++                if (!g_strcmp0(gst_sdp_media_get_attribute(media, n)->key, "bundle-only"))
++                    rejected = false;
++            }
++        }
++        if (!rejected && offer && data && mid.starts_with("application"))
++            mid = std::to_string(i);
++        bundle += " " + mid;
++        if (rejected)
++            continue;
++
++        // Keep the order and subset of primary codecs selected by the
++        // transceiver, including setCodecPreferences. Never insert a missing
++        // encoder. RTX apt is consumed from the negotiated SDP by webrtcbin.
++        std::vector<const Codec*> selected;
++        if (offer && !data) {
++            // A locally allocated RTX PT may equal the preferred PT of a
++            // codec the page disabled. Check the mapping, never just the PT.
++            for (unsigned n = 0; n < gst_sdp_media_attributes_len(media); ++n) {
++                auto* a = gst_sdp_media_get_attribute(media, n);
++                if (g_strcmp0(a->key, "rtpmap") || !a->value)
++                    continue;
++                std::string value(a->value);
++                auto mapping = value.substr(0, value.find('/'));
++                bool matched = false;
++                for (auto& codec : codecs) {
++                    auto expected = std::to_string(codec.pt) + " " + codec.name;
++                    if ((codec.rate == 90000) == video && !g_ascii_strcasecmp(mapping.c_str(), expected.c_str())) {
++                        selected.push_back(&codec);
++                        matched = true;
++                        break;
++                    }
++                }
++                // A subsequent offer may reuse a peer's different payload
++                // map. Keep it intact in that case.
++                if (!matched && g_ascii_strcasecmp(mapping.substr(mapping.find(' ') + 1).c_str(), "rtx")) {
++                    selected.clear();
++                    break;
++                }
++            }
++        }
++        bool rebuild = !selected.empty() && std::ranges::none_of(selected, [](auto* codec) {
++            return codec->pt == 63 || codec->pt == 13 || codec->pt == 116 || codec->pt == 118;
++        });
++        using Attribute = std::pair<std::string, std::string>;
++        std::vector<Attribute> attributes;
++        for (unsigned n = 0; n < gst_sdp_media_attributes_len(media); ++n) {
++            auto* a = gst_sdp_media_get_attribute(media, n);
++            std::string key(a->key);
++            std::string value(a->value ? a->value : "");
++            if (key == "mid" || key == "rtcp-mux-only" || key == "rtcp" || key == "rtcp-xr"
++                || (key == "bundle-only" && gst_sdp_media_get_port(media)))
++                continue;
++            if (rebuild && (key == "rtpmap" || key == "fmtp" || key == "rtcp-fb" || key == "extmap"))
++                continue;
++            if (!offer && key == "fmtp") {
++                // Keep the negotiated values and sort parameters by name.
++                auto start = value.find(' ') + 1;
++                if (start && value.find(';') != std::string::npos) {
++                    std::vector<std::string> fields;
++                    for (auto pos = start; pos < value.size();) {
++                        auto end = value.find(';', pos);
++                        fields.push_back(value.substr(pos, end - pos));
++                        if (end == std::string::npos)
++                            break;
++                        pos = end + 1;
++                    }
++                    std::ranges::sort(fields);
++                    value.resize(start);
++                    for (auto& field : fields) {
++                        if (value.size() > start)
++                            value += ';';
++                        value += field;
++                    }
++                }
++            }
++            if (key == "rtpmap") {
++                for (auto name : { "opus", "telephone-event", "rtx", "red", "ulpfec" }) {
++                    auto start = value.find(' ') + 1;
++                    if (start && !g_ascii_strcasecmp(value.substr(start, value.find('/', start) - start).c_str(), name))
++                        value.replace(start, strlen(name), name);
++                }
++            }
++            attributes.emplace_back(key, value);
++        }
++        while (gst_sdp_media_attributes_len(media))
++            gst_sdp_media_remove_attribute(media, 0);
++        auto emit = [&](std::string_view key) {
++            for (auto& a : attributes) {
++                if (a.first == key) {
++                    gst_sdp_media_add_attribute(media, a.first.c_str(), a.second.c_str());
++                    a.first.clear();
++                }
++            }
++        };
++        if (!data)
++            gst_sdp_media_add_attribute(media, "rtcp", "9 IN IP4 0.0.0.0");
++        for (auto key : { "ice-ufrag", "ice-pwd", "ice-options", "fingerprint", "setup" })
++            emit(key);
++        gst_sdp_media_add_attribute(media, "mid", mid.c_str());
++        if (data) {
++            emit("sctp-port");
++            if (std::ranges::none_of(attributes, [](auto& a) { return a.first == "max-message-size"; }))
++                gst_sdp_media_add_attribute(media, "max-message-size", "262144");
++        } else {
++            if (rebuild) {
++                for (auto& ext : extensions) {
++                    if (video ? ext.video : ext.audio)
++                        gst_sdp_media_add_attribute(media, "extmap", (std::to_string(ext.id) + " " + ext.uri).c_str());
++                }
++            } else
++                emit("extmap");
++            for (auto key : { "sendrecv", "recvonly", "sendonly", "inactive", "msid", "rtcp-mux", "rtcp-rsize" })
++                emit(key);
++            gst_sdp_media_add_attribute(media, "rtcp-xr", "rcvr-rtt=all");
++        }
++        if (rebuild) {
++            while (gst_sdp_media_formats_len(media))
++                gst_sdp_media_remove_format(media, 0);
++            auto addAuxiliary = [&](int pt) {
++                for (auto& codec : codecs) {
++                    if (codec.pt == pt)
++                        addCodec(media, codec);
++                }
++            };
++            for (auto* codec : selected) {
++                addCodec(media, *codec);
++                if (codec->pt == 111)
++                    addAuxiliary(63);
++                if (codec->pt == 8)
++                    addAuxiliary(13);
++            }
++            if (video) {
++                addAuxiliary(116);
++                addAuxiliary(118);
++            }
++        }
++        for (auto& a : attributes) {
++            if (!a.first.empty())
++                gst_sdp_media_add_attribute(media, a.first.c_str(), a.second.c_str());
++        }
++    }
++    if (offer && gst_sdp_message_get_attribute_val(message, "group")) {
++        for (unsigned n = 0; n < gst_sdp_message_attributes_len(message); ++n) {
++            if (!g_strcmp0(gst_sdp_message_get_attribute(message, n)->key, "group")) {
++                gst_sdp_message_remove_attribute(message, n);
++                gst_sdp_message_add_attribute(message, "group", bundle.c_str());
++                break;
++            }
++        }
++    }
++    if (offer && gst_sdp_message_medias_len(message))
++        gst_sdp_message_add_attribute(message, "extmap-allow-mixed", nullptr);
++}
++
++// MAX_COMPAT uses one ICE socket and identical credentials for BUNDLE.
++// Signal that actual socket for all non-rejected m-lines sharing it.
++inline bool sharesTransport(const GstSDPMessage* sdp, unsigned index)
++{
++    auto* first = gst_sdp_message_get_media(sdp, 0);
++    auto* media = gst_sdp_message_get_media(sdp, index);
++    auto* ufrag = gst_sdp_media_get_attribute_val(first, "ice-ufrag");
++    return gst_sdp_message_get_attribute_val(sdp, "group") && ufrag && gst_sdp_media_get_port(media)
++        && !g_strcmp0(ufrag, gst_sdp_media_get_attribute_val(media, "ice-ufrag"))
++        && !g_strcmp0(gst_sdp_media_get_attribute_val(first, "ice-pwd"), gst_sdp_media_get_attribute_val(media, "ice-pwd"));
++}
++
++inline void shareCandidates(GstSDPMessage* sdp)
++{
++    for (unsigned i = 1; i < gst_sdp_message_medias_len(sdp); ++i) {
++        if (!sharesTransport(sdp, i))
++            continue;
++        auto* media = const_cast<GstSDPMedia*>(gst_sdp_message_get_media(sdp, i));
++        if (gst_sdp_media_get_attribute_val(media, "candidate"))
++            continue;
++        auto* first = gst_sdp_message_get_media(sdp, 0);
++        for (unsigned n = 0; auto* candidate = gst_sdp_media_get_attribute_val_n(first, "candidate", n); ++n)
++            gst_sdp_media_add_attribute(media, "candidate", candidate);
++    }
++}
++
++} // namespace LDSSafariRTC
+--- /dev/null
++++ b/Source/WebCore/Modules/mediastream/gstreamer/LDSSafariCapabilities.h
+@@ -0,0 +1,48 @@
++#pragma once
++
++#include "LDSSafariRTC.h"
++#include "RTCRtpCapabilities.h"
++
++namespace WebCore {
++
++inline int ldsPayload(const RTCRtpCodec& codec)
++{
++    for (auto& entry : LDSSafariRTC::codecs) {
++        if (codec.clockRate == entry.rate && codec.mimeType.endsWith(String::fromLatin1(entry.name))
++            && equalIgnoringNullity(codec.sdpFmtpLine, String::fromLatin1(entry.fmtp)))
++            return entry.pt;
++    }
++    return -1;
++}
++
++// Keep the scanner's encoder/decoder availability. Redundancy formats
++// belong to the RTP session, never to the primary packetizer list.
++inline std::optional<RTCRtpCapabilities> ldsCapabilities(std::optional<RTCRtpCapabilities> native, bool video, bool auxiliary = true)
++{
++    if (!native || !LDSSafariRTC::enabled())
++        return native;
++    RTCRtpCapabilities result;
++    for (auto& ext : LDSSafariRTC::extensions) {
++        if (video ? ext.video : ext.audio)
++            result.headerExtensions.append({ String::fromLatin1(ext.uri) });
++    }
++    for (auto& entry : LDSSafariRTC::codecs) {
++        if ((entry.rate == 90000) != video)
++            continue;
++        auto idx = native->codecs.findIf([&](const auto& codec) { return ldsPayload(codec) == entry.pt; });
++        if (idx != notFound) {
++            result.codecs.append(native->codecs[idx]);
++            if (auxiliary && video && result.codecs.size() == 1)
++                result.codecs.append({ "video/rtx"_s, 90000, { }, { } });
++        } else if (auxiliary && (entry.pt == 63 || entry.pt == 13 || entry.pt == 116 || entry.pt == 118)) {
++            auto type = makeString(video ? "video/"_s : "audio/"_s, String::fromLatin1(entry.name));
++            std::optional<unsigned short> channels;
++            if (!video)
++                channels = entry.pt == 63 ? 2 : 1;
++            result.codecs.append({ WTF::move(type), entry.rate, channels, String::fromLatin1(entry.fmtp) });
++        }
++    }
++    return result;
++}
++
++} // namespace WebCore
+--- a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerMediaEndpoint.cpp
++++ b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerMediaEndpoint.cpp
+@@ -71,6 +71,8 @@
+ GST_DEBUG_CATEGORY(webkit_webrtc_endpoint_debug);
+ #define GST_CAT_DEFAULT webkit_webrtc_endpoint_debug
+ 
++#include "LDSSafariCapabilities.h"
++
+ namespace WebCore {
+ 
+ GStreamerMediaEndpoint::GStreamerMediaEndpoint(GStreamerPeerConnectionBackend& peerConnection)
+@@ -435,6 +437,10 @@
+         bundlePolicy = GST_WEBRTC_BUNDLE_POLICY_MAX_BUNDLE;
+     } else
+         bundlePolicy = bundlePolicyFromConfiguration(configuration);
++    // webrtcbin rejects BALANCED. MAX_COMPAT offers BUNDLE and keeps
++    // nonzero ports for all of the media sections.
++    if (LDSSafariRTC::enabled() && bundlePolicy == GST_WEBRTC_BUNDLE_POLICY_BALANCED)
++        bundlePolicy = GST_WEBRTC_BUNDLE_POLICY_MAX_COMPAT;
+     g_object_set(m_webrtcBin.get(), "bundle-policy", bundlePolicy, nullptr);
+ 
+     auto iceTransportPolicy = iceTransportPolicyFromConfiguration(configuration);
+@@ -499,6 +505,8 @@
+         }
+     }
+ 
++    if (LDSSafariRTC::enabled() && StringView(name).endsWith("local"_s) && description->type == GST_WEBRTC_SDP_TYPE_OFFER)
++        LDSSafariRTC::shareCandidates(description->sdp);
+     auto sdpString = GMallocString::unsafeAdoptFromUTF8(gst_sdp_message_as_text(description->sdp));
+     return { { fromSessionDescriptionType(*description.get()), sdpString.span() } };
+ }
+@@ -750,6 +758,38 @@
+     }
+ }
+ 
++// webrtcbin associates a local offer by pending_mid. Give it that MID
++// via the first codec before create-offer, including the implicit offer.
++static void ldsPrepareMids(const GRefPtr<GstElement>& bin)
++{
++    if (!LDSSafariRTC::enabled())
++        return;
++    GUniqueOutPtr<GstWebRTCSessionDescription> current;
++    g_object_get(bin.get(), "current-local-description", &current.outPtr(), nullptr);
++    unsigned next = current ? gst_sdp_message_medias_len(current->sdp) : 0;
++    forEachTransceiver(bin, [&](auto&& transceiver) {
++        GUniqueOutPtr<char> mid;
++        GRefPtr<GstCaps> prefs;
++        g_object_get(transceiver.get(), "mid", &mid.outPtr(), "codec-preferences", &prefs.outPtr(), nullptr);
++        if (!mid && prefs && gst_caps_get_size(prefs.get())) {
++            GRefPtr caps = adoptGRef(gst_caps_copy(prefs.get()));
++            gst_structure_set(gst_caps_get_structure(caps.get(), 0), "a-mid", G_TYPE_STRING, String::number(next++).ascii().data(), nullptr);
++            g_object_set(transceiver.get(), "codec-preferences", caps.get(), nullptr);
++        }
++        return false;
++    });
++}
++
++static String ldsGeneratedSDP(GstWebRTCSessionDescription* description)
++{
++    if (!LDSSafariRTC::enabled())
++        return sdpAsString(description->sdp);
++    bool offer = description->type == GST_WEBRTC_SDP_TYPE_OFFER;
++    LDSSafariRTC::prepare(description->sdp, offer);
++    auto text = GMallocString::unsafeAdoptFromUTF8(gst_sdp_message_as_text(description->sdp));
++    return String::fromUTF8(text.utf8());
++}
++
+ void GStreamerMediaEndpoint::doSetLocalDescription(const RTCSessionDescription* description)
+ {
+     RefPtr initialDescription = description;
+@@ -761,6 +801,7 @@
+         case GST_WEBRTC_SIGNALING_STATE_HAVE_LOCAL_OFFER:
+         case GST_WEBRTC_SIGNALING_STATE_HAVE_REMOTE_PRANSWER: {
+             GST_DEBUG_OBJECT(m_pipeline.get(), "Empty local description, generating an offer");
++            ldsPrepareMids(m_webrtcBin);
+             g_signal_emit_by_name(m_webrtcBin.get(), "create-offer", nullptr, promise);
+             auto result = gst_promise_wait(promise);
+             const auto reply = gst_promise_get_reply(promise);
+@@ -781,7 +822,7 @@
+ 
+             GUniqueOutPtr<GstWebRTCSessionDescription> sessionDescription;
+             gst_structure_get(reply, "offer", GST_TYPE_WEBRTC_SESSION_DESCRIPTION, &sessionDescription.outPtr(), nullptr);
+-            initialDescription = RTCSessionDescription::create(RTCSdpType::Offer, sdpAsString(sessionDescription->sdp));
++            initialDescription = RTCSessionDescription::create(RTCSdpType::Offer, ldsGeneratedSDP(sessionDescription.get()));
+             break;
+         }
+         case GST_WEBRTC_SIGNALING_STATE_HAVE_LOCAL_PRANSWER:
+@@ -816,7 +857,7 @@
+             } else
+                 description.reset(sessionDescription.release());
+ 
+-            initialDescription = RTCSessionDescription::create(RTCSdpType::Answer, sdpAsString(description->sdp));
++            initialDescription = RTCSessionDescription::create(RTCSdpType::Answer, ldsGeneratedSDP(description.get()));
+             break;
+         }
+         case GST_WEBRTC_SIGNALING_STATE_CLOSED:
+@@ -1401,6 +1442,7 @@
+ {
+     // https://gitlab.freedesktop.org/gstreamer/gst-plugins-bad/-/merge_requests/1877
+     // FIXME: Plumb options.voiceActivityDetection.
++    ldsPrepareMids(m_webrtcBin);
+     initiate(true, gst_structure_new("webrtcbin-offer-options", "ice-restart", G_TYPE_BOOLEAN, options.iceRestart, nullptr));
+ }
+ 
+@@ -1758,6 +1800,16 @@
+     Vector<RTCRtpCodec> codecs;
+ 
+     auto rtpExtensions = kind == "video"_s ? registryScanner.videoRtpExtensions() : registryScanner.audioRtpExtensions();
++    if (LDSSafariRTC::enabled()) {
++        rtpExtensions.clear();
++        for (auto& ext : LDSSafariRTC::extensions) {
++            if (kind == "video"_s ? ext.video : ext.audio) {
++                auto uri = String::fromLatin1(ext.uri);
++                m_rtpHeaderExtensions.add(uri, ext.id);
++                rtpExtensions.append({ WTF::move(uri) });
++            }
++        }
++    }
+     for (auto& extension : rtpExtensions) {
+         if (m_rtpHeaderExtensions.contains(extension.uri))
+             continue;
+@@ -1806,6 +1858,10 @@
+             codecs = registryScanner.audioRtpCapabilities(GStreamerRegistryScanner::Configuration::Decoding).codecs;
+     }
+ 
++    if (LDSSafariRTC::enabled()) {
++        auto caps = ldsCapabilities(RTCRtpCapabilities { codecs, { } }, kind == "video"_s, false);
++        codecs = WTF::move(caps->codecs);
++    }
+     if (init.streams.isEmpty()) {
+         switchOn(source, [&](Ref<RealtimeOutgoingAudioSourceGStreamer>& source) {
+             source->setMediaStreamID("-"_s);
+@@ -1844,6 +1900,11 @@
+     auto desc = GMallocString::unsafeAdoptFromUTF8(g_enum_to_string(GST_TYPE_WEBRTC_RTP_TRANSCEIVER_DIRECTION, direction));
+     GST_DEBUG_OBJECT(m_pipeline.get(), "Adding %s transceiver for payload %" GST_PTR_FORMAT, desc.utf8(), caps.get());
+ #endif
++
++    if (LDSSafariRTC::enabled()) {
++        for (unsigned i = 0; i < codecs.size(); ++i)
++            gst_structure_set(gst_caps_get_structure(caps.get(), i), "payload", G_TYPE_INT, ldsPayload(codecs[i]), nullptr);
++    }
+ 
+     // FIXME: None of this (excepted direction) is passed to webrtcbin yet.
+     GUniquePtr<GstStructure> initData(gst_structure_new("transceiver-init-data", "direction", GST_TYPE_WEBRTC_RTP_TRANSCEIVER_DIRECTION, direction, nullptr));
+@@ -1896,7 +1957,7 @@
+             gst_value_set_structure(&value, encodingData.returnValue().get());
+             gst_value_list_append_and_take_value(&encodingsValue, &value);
+         } else {
+-            GUniquePtr<GstStructure> encodingData(gst_structure_new("encoding-parameters", "encoding-name", G_TYPE_STRING, "opus", "payload", G_TYPE_INT, 96, "active", G_TYPE_BOOLEAN, TRUE, nullptr));
++            GUniquePtr<GstStructure> encodingData(gst_structure_new("encoding-parameters", "encoding-name", G_TYPE_STRING, "opus", "payload", G_TYPE_INT, LDSSafariRTC::enabled() ? 111 : 96, "active", G_TYPE_BOOLEAN, TRUE, nullptr));
+             GValue value = G_VALUE_INIT;
+             g_value_init(&value, GST_TYPE_STRUCTURE);
+             gst_value_set_structure(&value, encodingData.get());
+@@ -1944,16 +2005,19 @@
+             return Exception { ExceptionCode::TypeError, "Empty rid"_s };
+     } else {
+         String fallbackCodec = emptyString();
++        int fallbackPayload = 97;
+         for (auto& codec : codecs) {
+             if (codec.mimeType == "video/H264"_s || codec.mimeType == "video/VP8"_s) {
+                 fallbackCodec = codec.mimeType.substring(6);
++                if (LDSSafariRTC::enabled())
++                    fallbackPayload = ldsPayload(codec);
+                 break;
+             }
+         }
+ 
+         GST_DEBUG_OBJECT(m_pipeline.get(), "Fallback codec: %s", fallbackCodec.ascii().data());
+         if (!fallbackCodec.isEmpty()) {
+-            GUniquePtr<GstStructure> encodingData(gst_structure_new("encoding-parameters", "encoding-name", G_TYPE_STRING, fallbackCodec.ascii().data(), "payload", G_TYPE_INT, 97, "active", G_TYPE_BOOLEAN, TRUE, nullptr));
++            GUniquePtr<GstStructure> encodingData(gst_structure_new("encoding-parameters", "encoding-name", G_TYPE_STRING, fallbackCodec.ascii().data(), "payload", G_TYPE_INT, fallbackPayload, "active", G_TYPE_BOOLEAN, TRUE, nullptr));
+             GValue value = G_VALUE_INIT;
+             g_value_init(&value, GST_TYPE_STRUCTURE);
+             gst_value_set_structure(&value, encodingData.get());
+@@ -2446,7 +2510,17 @@
+         mid = unsafeSpan(gst_sdp_media_get_attribute_val(media, "mid"));
+     }
+ 
+-    callOnMainThread([protectedThis = Ref(*this), this, sdp = candidateString.isolatedCopy(), sdpMLineIndex, descriptions = WTF::move(descriptions), mid = WTF::move(mid)]() mutable {
++    Vector<std::pair<unsigned, String>> bundled;
++    if (LDSSafariRTC::enabled() && !sdpMLineIndex && description && description->type == GST_WEBRTC_SDP_TYPE_OFFER) {
++        for (unsigned i = 1; i < gst_sdp_message_medias_len(description->sdp); ++i) {
++            if (LDSSafariRTC::sharesTransport(description->sdp, i)) {
++                auto* media = gst_sdp_message_get_media(description->sdp, i);
++                bundled.append({ i, String::fromUTF8(gst_sdp_media_get_attribute_val(media, "mid")) });
++            }
++        }
++    }
++
++    callOnMainThread([protectedThis = Ref(*this), this, sdp = candidateString.isolatedCopy(), sdpMLineIndex, descriptions = WTF::move(descriptions), mid = WTF::move(mid), bundled = WTF::move(bundled)]() mutable {
+         if (isStopped())
+             return;
+         auto peerConnectionBackend = this->peerConnectionBackend();
+@@ -2456,7 +2530,9 @@
+         m_statsCollector->invalidateCache();
+ 
+         GST_DEBUG_OBJECT(m_pipeline.get(), "Notifying ICE candidate: %s", sdp.ascii().data());
+-        peerConnectionBackend->newICECandidate(WTF::move(sdp), WTF::move(mid), sdpMLineIndex, { }, WTF::move(descriptions));
++        peerConnectionBackend->newICECandidate(String(sdp), WTF::move(mid), sdpMLineIndex, { }, WTF::move(descriptions));
++        for (auto& [index, otherMid] : bundled)
++            peerConnectionBackend->newICECandidate(String(sdp), WTF::move(otherMid), index, { }, std::nullopt);
+     });
+ }
+ 
+@@ -2469,7 +2545,7 @@
+         if (!peerConnectionBackend)
+             return;
+ 
+-        auto sdpString = sdpAsString(description->sdp);
++        auto sdpString = ldsGeneratedSDP(description.get());
+ #ifndef GST_DISABLE_GST_DEBUG
+         GST_DEBUG_OBJECT(pipeline(), "Created SDP %s: %s", description->type == GST_WEBRTC_SDP_TYPE_OFFER ? "offer" : "answer", sdpString.utf8().data());
+ #endif
+@@ -2975,6 +3051,9 @@
+ 
+     gst_sdp_message_copy(sdp, &message.outPtr());
+ 
++    if (LDSSafariRTC::enabled() && pendingRemoteDescription.contains("a=extmap-allow-mixed"_s))
++        gst_sdp_message_add_attribute(message.get(), "extmap-allow-mixed", nullptr);
++
+     // As per RFC 8829 section 5.3.1, "For each supported RTP header extension that is
+     // present in the offer, an "a=extmap" line" should be added to the answer.
+     unsigned totalMedias = gst_sdp_message_medias_len(message.get());
+@@ -2986,6 +3065,13 @@
+         for (unsigned ii = 0; ii < totalAttributes; ii++) {
+             const auto attribute = gst_sdp_media_get_attribute(offerMedia, ii);
+             auto key = StringView::fromLatin1(attribute->key);
++            if (LDSSafariRTC::enabled() && key == "rtcp-rsize"_s && gst_sdp_media_get_port(media)) {
++                bool present = false;
++                for (unsigned j = 0; j < gst_sdp_media_attributes_len(media); ++j)
++                    present |= !g_strcmp0(gst_sdp_media_get_attribute(media, j)->key, "rtcp-rsize");
++                if (!present)
++                    gst_sdp_media_add_attribute(media, "rtcp-rsize", nullptr);
++            }
+             if (key != "extmap"_s)
+                 continue;
+ 
+--- a/Source/WebCore/platform/mediastream/gstreamer/GStreamerWebRTCProvider.cpp
++++ b/Source/WebCore/platform/mediastream/gstreamer/GStreamerWebRTCProvider.cpp
+@@ -32,6 +32,8 @@
+ #include "PlatformMediaEncodingConfiguration.h"
+ #include <wtf/TZoneMallocInlines.h>
+ 
++#include "LDSSafariCapabilities.h"
++
+ namespace WebCore {
+ 
+ WTF_MAKE_TZONE_ALLOCATED_IMPL(GStreamerWebRTCProvider);
+@@ -53,9 +55,9 @@
+ std::optional<RTCRtpCapabilities> GStreamerWebRTCProvider::receiverCapabilities(const String& kind)
+ {
+     if (kind == "audio"_s)
+-        return audioDecodingCapabilities();
++        return ldsCapabilities(audioDecodingCapabilities(), false);
+     if (kind == "video"_s)
+-        return videoDecodingCapabilities();
++        return ldsCapabilities(videoDecodingCapabilities(), true);
+ 
+     return { };
+ }
+@@ -63,9 +65,9 @@
+ std::optional<RTCRtpCapabilities> GStreamerWebRTCProvider::senderCapabilities(const String& kind)
+ {
+     if (kind == "audio"_s)
+-        return audioEncodingCapabilities();
++        return ldsCapabilities(audioEncodingCapabilities(), false);
+     if (kind == "video"_s)
+-        return videoEncodingCapabilities();
++        return ldsCapabilities(videoEncodingCapabilities(), true);
+     return { };
+ }
+ 
+--- a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpTransceiverBackend.cpp
++++ b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpTransceiverBackend.cpp
+@@ -34,6 +34,8 @@
+ GST_DEBUG_CATEGORY(webkit_webrtc_transceiver_debug);
+ #define GST_CAT_DEFAULT webkit_webrtc_transceiver_debug
+ 
++#include "LDSSafariCapabilities.h"
++
+ namespace WebCore {
+ 
+ WTF_MAKE_TZONE_ALLOCATED_IMPL(GStreamerRtpTransceiverBackend);
+@@ -130,6 +132,8 @@
+     const auto codecName = components[1];
+ 
+     int payloadType = payloadTypeForEncodingName(codecName).value_or(dynamicPayloadType++);
++    if (LDSSafariRTC::enabled() && ldsPayload(codec) >= 0)
++        payloadType = ldsPayload(codec);
+     GRefPtr caps = adoptGRef(gst_caps_new_simple("application/x-rtp", "media", G_TYPE_STRING, mediaType.ascii().data(), "encoding-name", G_TYPE_STRING, codecName.ascii().data(), "clock-rate", G_TYPE_INT, codec.clockRate, "payload", G_TYPE_INT, payloadType, nullptr));
+     if (codec.channels)
+         gst_caps_set_simple(caps.get(), "channels", G_TYPE_INT, *codec.channels, nullptr);
+@@ -181,6 +185,9 @@
+     GRefPtr gstCodecs = adoptGRef(gst_caps_new_empty());
+     int dynamicPayloadType = 96;
+     for (auto& codec : codecs) {
++        if (LDSSafariRTC::enabled() && (codec.mimeType.endsWith("/rtx"_s) || codec.mimeType.endsWith("/red"_s)
++            || codec.mimeType.endsWith("/ulpfec"_s) || codec.mimeType.endsWith("/CN"_s)))
++            continue;
+         auto result = toRtpCodecCapability(codec, dynamicPayloadType, msid);
+         if (result.hasException())
+             return result.releaseException();

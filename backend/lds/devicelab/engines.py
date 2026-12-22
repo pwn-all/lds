@@ -1830,7 +1830,10 @@ def webkit_device(docs: dict[str, DeviceSnapshotDoc], env: dict[str, Any] | None
                     for scheme, palette in colors.items()
                     if isinstance(palette, dict) and "-webkit-focus-ring-color" in palette
                 }
-            out["declarative_push"] = "window" not in lists or "pushManager" in lists["window"]
+            # A fallback set of constructor names cannot rule out a lowercase Window attribute.
+            window = lists.get("window", set())
+            if (isinstance(names, list) and names) or "document" in window:
+                out["declarative_push"] = "pushManager" in window
             navigator = doc.value("platform", "navigator_platform")
             ua = str(doc.value("platform", "user_agent") or "")
             tablet = os_family == "ipados" or navigator in ("iPad", "MacIntel") or "iPad" in ua

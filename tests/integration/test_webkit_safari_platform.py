@@ -327,3 +327,17 @@ def test_source_buffer_initial_budget(url, platform):
     catch(e) {return JSON.stringify(e.name);}
     """
     assert page(url, script, device=identity(platform)) == ("accepted" if platform == "mac" else "QuotaExceededError")
+
+
+@pytest.mark.parametrize("natural", [True, False])
+async def test_smooth_scroll_direction(url, natural):
+    device = dict(identity("mac"), natural_scroll=natural)
+    live = await webkit.Live.start({}, url, device=device)
+    try:
+        await read(live, """window.wheels=[];
+            onwheel=e=>wheels.push([e.webkitDirectionInvertedFromDevice, Math.sign(e.deltaY)]); 1""")
+        await live.send({"type": "wheel", "x": 60, "y": 60, "deltaX": 0, "deltaY": 120})
+        await asyncio.sleep(0.4)
+        assert [natural, 1] in await read(live, "JSON.stringify(wheels)")
+    finally:
+        await live.close()

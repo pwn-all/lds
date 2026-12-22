@@ -1,0 +1,25 @@
+Subject: [PATCH] LDS: Recognize smooth scrolling from the GTK virtual pointer
+
+--- a/Source/WebKit/Shared/gtk/WebEventFactory.cpp
++++ b/Source/WebKit/Shared/gtk/WebEventFactory.cpp
+@@ -31,6 +31,7 @@
+ #include "GtkUtilities.h"
+ #include "GtkVersioning.h"
+ #include "WebEventConversion.h"
++#include <WebCore/LDSSafari.h>
+ #include <WebCore/Scrollbar.h>
+ #include <WebCore/WindowsKeyboardCodes.h>
+ #include <gdk/gdk.h>
+@@ -330,6 +331,12 @@
+ 
+ WebWheelEvent WebEventFactory::createWebWheelEvent(const GdkEvent* event, const WebCore::IntPoint& position, const WebCore::IntPoint& globalPosition, const WebCore::FloatSize& delta, const WebCore::FloatSize& wheelTicks, WebWheelEvent::Phase phase, WebWheelEvent::Phase momentumPhase, bool hasPreciseDeltas)
+ {
++#if !USE(GTK4)
++    // The GTK runner sends smooth trackpad deltas through the seat's virtual mouse.
++    // Classify them here, after conversion to pixels, to keep the scroll distance.
++    if (event && event->type == GDK_SCROLL && event->scroll.direction == GDK_SCROLL_SMOOTH && ldsSafariPlatform() == LDSSafariPlatform::Mac)
++        hasPreciseDeltas = true;
++#endif
+     return WebWheelEvent({ WebEventType::Wheel, modifiersForEvent(event), monotonicTimeForEvent(event) }, position, globalPosition, delta, wheelTicks, WebWheelEvent::Granularity::ScrollByPixelWheelEvent, phase, momentumPhase, hasPreciseDeltas);
+ }
+ 

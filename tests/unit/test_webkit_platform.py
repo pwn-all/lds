@@ -75,3 +75,14 @@ def test_phone_video_presentation_preserves_hidden_document_api(monkeypatch):
     prefs = webkit.device_switches(device, {"safari27"})[1]
     assert not prefs["FullScreen"] and prefs["VideoFullscreenRequiresElementFullscreen"]
     assert not prefs["FileSystem"]
+
+
+@pytest.mark.parametrize("names,expected", [([], True), (["document", "PushManager"], False), (["pushManager"], True)])
+def test_push_attribute_uses_window_properties(names, expected):
+    doc = with_values(safari_doc(), **{
+        "browser.version": "27.2",
+        "browser.interfaces": {"Object": ["", "", ""], "Window": ["", "", ""]},
+        "capabilities.global_keys": {"window": names},
+    })
+    device = engines.webkit_device(docs_of(doc))
+    assert webkit.device_switches(device, {"safari_push"})[1]["DeclarativeWebPush"] is expected

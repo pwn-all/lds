@@ -122,8 +122,8 @@ Installed or supplied separately, under their own licenses:
   `copyright` file: LGPL, GPL, MPL or LPPL) and the Finnish patterns of tex-hyphen
   (<https://github.com/hyphenation/tex-hyphen>, `hyph-fi`, free to distribute with its notice). Chromium's
   `hyphen-data` has the files of its own `third_party/hyphenation-patterns` with their `LICENSE`.
-- Libraries of the host the WebKitGTK build links for a Mac's and an iPhone's image formats: libheif and libde265 (LGPL-3.0-or-later)
-  and libtiff (libtiff license).
+- Libraries of the host that WebKitGTK loads at run time, where they are installed, for the image formats of Apple's devices:
+  libheif with its libde265 plugin (LGPL-3.0-or-later) and libtiff (libtiff license).
 - Fonts (the font library holds files the user uploads), GeoIP databases (`.mmdb`), tracker block lists, Android SDK
   and system images: chosen and installed by the user. The repository contains no font files.
 

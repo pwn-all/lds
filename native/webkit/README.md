@@ -74,6 +74,20 @@ path, `JSC_ldsArmRelaxedSIMD` also selects Arm relaxed SIMD results and scalar W
 With these settings absent the build keeps its previous behavior. Run
 `tests/integration/test_webkit_safari27.py` against the installed prefix.
 
+## Images, media and texts of an Apple identity
+
+Each patch does nothing without its variable. The backend sets them for the Safari release the profile presents.
+
+| Patch | Variable or preference | What a page gets |
+|---|---|---|
+| 0117 | `LDS_IMAGE_ENCODER=safari` | PNG and JPEG of `toDataURL()` and `toBlob()` in the containers Safari writes |
+| 0118 | the `CanvasColorSpace` feature | `colorSpace: "display-p3"` for 2D canvas and `ImageData` |
+| 0119 | `LDS_IMAGE_DECODERS=heif,tiff` | HEIC, HEIF and TIFF images, and their names in `Accept`, where the host has libheif (with an HEVC decoder) and libtiff |
+| 0120 | `LDS_MEDIA_REQUESTS=safari` | the headers and ranges of Safari's media element: a two-byte probe, then the file |
+| 0121 | `LDS_UI_LOCALE=<locale>` | form validation messages and control labels in Safari's words |
+| 0122 | `LDS_HYPHENATION_DIR`, `LDS_HYPHENATION_LOCALES` | `hyphens: auto` for the languages Safari hyphenates, with the dictionaries `build.sh` puts into `share/hyphen` |
+| 0123 | `LDS_MEDIA_CAPABILITIES=safari`, `LDS_MEDIA_GRID` | MediaCapabilities and WebCodecs answers of the device: supported, smooth and power efficient by codec, size and frame rate |
+
 ## Where LDS looks for builds
 
 | OS | Location |

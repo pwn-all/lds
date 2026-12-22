@@ -533,6 +533,7 @@ async def test_chrome_159_mac_media_and_arm_operations(api, container, page):
         "encode_webrtc/h264": "SSSSSSSS", "encode_record/vp8": "SSSSSSSS",
     }
     env = {**identity("macos"), "media_grid": grid, "webrtc_codecs": {"send": formats, "receive": formats},
+           "api_features": {"FencedFrames": False},  # the device's window has none
            "audio_output": {"sample_rate": 48000, "channels": 2, "buffer_frames": 256}}
     p, sock = await start(api, container, env)
     try:

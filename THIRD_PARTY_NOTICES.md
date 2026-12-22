@@ -117,10 +117,10 @@ Installed or supplied separately, under their own licenses:
   V3), zlib (zlib license), libpng (libpng license), zxing-cpp (Apache-2.0), Flite (BSD-style), the librice crates
   (MIT OR Apache-2.0), gst-plugin-rtp (MPL-2.0), VulkanMemoryAllocator (MIT) and ICU's time-zone data (Unicode License V3). Each keeps its
   licence; whoever distributes a build owes their notices.
-- Hyphenation dictionaries in the installed engines. WebKitGTK's `share/hyphen` has 20 of Debian's `hyphen-*` packages
-  (LibreOffice's dictionaries, converted to UTF-8; each language has its own terms, named in its package's
-  `copyright` file: LGPL, GPL, MPL or LPPL) and the Finnish patterns of tex-hyphen
-  (<https://github.com/hyphenation/tex-hyphen>, `hyph-fi`, free to distribute with its notice). Chromium's
+- Hyphenation dictionaries in the installed engines. WebKitGTK's `share/hyphen` has 18 of Debian's `hyphen-*` packages
+  (LibreOffice's dictionaries, converted to UTF-8 and merged for libhyphen; each language has its own terms, named in its
+  package's `copyright` file: LGPL, GPL, MPL or LPPL) and the Finnish, Ukrainian and Greek patterns of tex-hyphen
+  (<https://github.com/hyphenation/tex-hyphen>: free to distribute, MIT, MIT). Chromium's
   `hyphen-data` has the files of its own `third_party/hyphenation-patterns` with their `LICENSE`, in `mac/` Debian's
   `hyphen-{ca,cs,es,hr,pl,sk}` and the Finnish patterns, in `android/` AOSP's Polish patterns (MIT, `hyph-pl.lic.txt`),
   each as its source and as the `.hyb` file AOSP's `mk_hyb_file.py` (Apache-2.0) makes of it. Both directories carry the

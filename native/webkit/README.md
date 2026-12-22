@@ -85,7 +85,7 @@ Each patch does nothing without its variable. The backend sets them for the Safa
 | 0119 | `LDS_IMAGE_DECODERS=heif,tiff` | HEIC, HEIF and TIFF images, and their names in `Accept`, where the host has libheif (with an HEVC decoder) and libtiff |
 | 0120 | `LDS_MEDIA_REQUESTS=safari` | the headers and ranges of Safari's media element: a two-byte probe, then the file |
 | 0121 | `LDS_UI_LOCALE=<locale>` | form validation messages and control labels in Safari's words |
-| 0122 | `LDS_HYPHENATION_DIR`, `LDS_HYPHENATION_LOCALES` | `hyphens: auto` for the languages Safari hyphenates, with the dictionaries `build.sh` puts into `share/hyphen` |
+| 0122 | `LDS_HYPHENATION_DIR`, `LDS_HYPHENATION_LOCALES` | `hyphens: auto` for the languages Safari hyphenates, with the dictionaries `build.sh` puts into `share/hyphen` (`hyphenation.py` merges their patterns as libhyphen needs them) |
 | 0123 | `LDS_MEDIA_CAPABILITIES=safari`, `LDS_MEDIA_GRID` | MediaCapabilities and WebCodecs answers of the device: supported, smooth and power efficient by codec, size and frame rate |
 
 ## Where LDS looks for builds

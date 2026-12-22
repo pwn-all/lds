@@ -242,12 +242,47 @@ def test_0121_russian_ui_validation_strings(server):
     assert res["range_low"] == "Значение должно быть больше или равно 5"
 
 
+# word, break points of the first letters of each line in a box of seven monospace characters: Safari 27 on macOS and iOS
+HYPHENATED = {
+    "en": ("incomprehensibilities", [5, 11, 17]),
+    "en-GB": ("incomprehensibilities", [5, 8, 14]),
+    "de": ("Geschwindigkeitsbegrenzung", [2, 8, 11, 16, 22]),
+    "fr": ("anticonstitutionnellement", [4, 10, 16, 21]),
+    "es": ("electroencefalografista", [4, 9, 15, 21]),
+    "it": ("precipitevolissimevolmente", [5, 11, 16, 21]),
+    "pt": ("inconstitucionalissimamente", [6, 12, 18, 22]),
+    "nl": ("aansprakelijkheidsverzekering", [3, 9, 13, 18, 23]),
+    "sv": ("realisationsvinstbeskattning", [5, 7, 12, 17, 19, 24]),
+    "da": ("arbejdsmarkedsuddannelserne", [2, 7, 10, 16, 22]),
+    "fi": ("epäjärjestelmällistyttämättömyydellänsä", [6, 12, 18, 23, 28, 34]),
+    "pl": ("konstantynopolitańczykowianeczka", [3, 9, 15, 21, 26]),
+    "hu": ("megszentségteleníthetetlenségeskedéseitekért", [3, 8, 13, 18, 23, 28, 33, 38]),
+    "hr": ("prijestolonasljednikovičičinima", [6, 12, 17, 23, 29]),
+    "ca": ("anticonstitucionalment", [4, 10, 15]),
+    "tr": ("muvaffakiyetsizleştiricileştiriveremeyebileceklerimizdenmişsinizcesine", []),
+    "bg": ("непротивоконституционствувателствувайте", []),
+    "sl": ("starocerkvenoslovanščina", []),
+}
+# these need every pattern of their dictionary (native/webkit/hyphenation.py)
+HYPHENATED_MERGED = {
+    "nb": ("menneskerettighetsorganisasjon", [3, 8, 14, 20, 26]),
+    "cs": ("nejneobhospodařovávatelnějšími", [5, 10, 16, 20, 26]),
+    "ru": ("достопримечательность", [5, 10, 16]),
+    "uk": ("дихлордифенілтрихлорметилметан", [6, 10, 16, 22, 27]),
+    "el": ("ηλεκτροεγκεφαλογράφημα", [3, 8, 13, 18]),
+    "sk": ("najneobhospodarovateľnejšieho", [5, 10, 16, 21, 27]),
+}
+
+
 @needs_webkit
 def test_0122_hyphenation_breaks_safari_languages(server):
     needs("safari_hyphenation", "0122")
+    want = dict(HYPHENATED)
+    if (webkit.prefix() / "share/hyphen/COPYRIGHT.tex-hyphen").exists():  # a prefix built with the merged dictionaries
+        want |= HYPHENATED_MERGED
     base_url, _ = server
     script = """
-      const words = { en: 'incomprehensibilities', 'en-GB': 'incomprehensibilities', de: 'Geschwindigkeitsbegrenzung', fi: 'epäjärjestelmällistyttämättömyydellänsä', tr: 'muvaffakiyetsizleştiricileştiriveremeyebileceklerimizdenmişsinizcesine' };
+      const words = WORDS;
       const host = document.createElement('div');
       host.style.cssText = 'position:absolute;left:-9999px;top:0;width:7ch;font:16px monospace;line-height:20px';
       document.body.append(host);
@@ -266,13 +301,8 @@ def test_0122_hyphenation_breaks_safari_languages(server):
         out[lang] = at;
       }
       return JSON.stringify(out);
-    """
-    res = page(f"{base_url}/", script, device=MAC27)
-    assert res["en"] == [5, 11, 17]
-    assert res["en-GB"] == [5, 8, 14]
-    assert res["de"] == [2, 8, 11, 16, 22]
-    assert res["fi"] == [6, 12, 18, 23, 28, 34]
-    assert res["tr"] == []
+    """.replace("WORDS", json.dumps({lang: word for lang, (word, _) in want.items()}))
+    assert page(f"{base_url}/", script, device=MAC27) == {lang: breaks for lang, (_, breaks) in want.items()}
 
 
 @needs_webkit

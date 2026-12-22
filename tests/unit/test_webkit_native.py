@@ -839,3 +839,34 @@ def test_rice_bases_match_both_address_families():
     assert "rice_address_get_family(address.get()) != rice_address_get_family(server.get())" in code
     for peer in ("from", "data->to"):
         assert f"ldsWithHost({peer}.startsWith('[') ? ldsPlaceholderHost6 : ldsPlaceholderHost," in code
+
+
+def hyphenation():
+    spec = importlib.util.spec_from_file_location("lds_hyphenation", NATIVE / "hyphenation.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_hyphenation_patterns_are_merged_into_every_pattern_that_ends_with_them():
+    """libhyphen applies one pattern at each letter, the longest beginning's: "ab" has to be in "cab", and in "xab", which
+    only begins the pattern "xabz". A pattern with "/" and the settings stay as they are, each level is merged alone."""
+    module = hyphenation()
+    assert module.merged(["a1b", "2ca3b", "x4abz"]) == ["a1b", "2ca3b", "xa1b", "x4abz"]
+    assert module.merged(["1a", "a2"]) == ["1a2"]
+    text = "% note\nLEFTHYPHENMIN 2\n1b\nNEXTLEVEL\n1c\nab1c\nd1/e=,1,1\n"
+    assert module.prepared(text) == "LEFTHYPHENMIN 2\n1b\nNEXTLEVEL\nd1/e=,1,1\nab1c\n1c\n"
+    text = module.prepared("LEFTHYPHENMIN 2\n1c\nab2c\n")
+    assert text == "LEFTHYPHENMIN 2\nab2c\n1c\n"  # the higher value wins in the merged one
+    assert module.prepared(text) == text
+
+
+def test_the_prefix_ships_each_dictionary_it_offers_with_its_terms():
+    module = hyphenation()
+    shipped = {*module.DEBIAN, *module.TEX}
+    offered = set(re.findall(r'"([a-z]{2}_[A-Z]{2})"_s', "\n".join(ADDED[next(n for n in ADDED if n.startswith("0122"))])))
+    assert len(shipped) == 21 and offered <= shipped, offered - shipped
+    for lang in ("en-us", "pl", "ru"):
+        assert lang in re.search(r"for l in ([a-z -]+); do install .*COPYRIGHT", BUILD)[1].split()
+    for name in module.TEX:
+        assert f"hyph_{name}.dic: Copyright" in BUILD

@@ -204,40 +204,29 @@ if [ "$(cat "$RUNTIME/.done" 2>/dev/null)" != "${RUNTIME_DEBS[*]}" ]; then  # un
 fi
 
 # Open-source libhyphen dictionaries for the 21 languages Safari hyphenates (patch 0122: LDS_HYPHENATION_DIR points
-# here inside the bubblewrap sandbox). Converted to UTF-8 so WebKitGTK's UTF-8 HyphenationLibHyphen matches non-ASCII
-# words (Debian's hyphen-{de,pt,nl,sv,no,da,pl,cs,ru,el,hr,sk} ship legacy single-byte encodings). Finnish is not
-# packaged as a Debian hyphen-* deb; its freely-distributable TeX pattern file is pinned by commit and SHA-256.
+# here inside the bubblewrap sandbox), in UTF-8 and with the patterns merged as libhyphen needs them (hyphenation.py).
+# Finnish, Ukrainian and Greek are the TeX patterns, whose break points are Safari's; pinned by commit and SHA-256.
 HYPHEN_DEBS=(hyphen-en-us hyphen-en-gb hyphen-de hyphen-fr hyphen-es hyphen-it hyphen-pt-pt hyphen-nl
-             hyphen-sv hyphen-no hyphen-da hyphen-pl hyphen-cs hyphen-hu hyphen-ru hyphen-uk hyphen-el
-             hyphen-hr hyphen-sk hyphen-ca)
-HYPHEN_FI_COMMIT=5684c0f51c0b81133db2efbe60a408b4155a3ff5
-HYPHEN_FI_SHA256=ccabb0b3f403eca9999c0cd73b75d16b0220f2052d8f6aad2f98b5f1854dc027
+             hyphen-sv hyphen-no hyphen-da hyphen-pl hyphen-cs hyphen-hu hyphen-ru hyphen-hr hyphen-sk hyphen-ca)
+HYPHEN_TEX_COMMIT=5684c0f51c0b81133db2efbe60a408b4155a3ff5
+HYPHEN_TEX=(
+  "ccabb0b3f403eca9999c0cd73b75d16b0220f2052d8f6aad2f98b5f1854dc027 hyph-fi.pat.txt"
+  "48c8640eb073bee879fb3d57cd91068bf70129b0bb8f7f5db6ecf9e056b57d1e hyph-uk.pat.txt"
+  "ae58ac05e9c88dcfa6a2ebecb2fd6aebb08c3f36c4bf3c4e96984c0a2a71ad2e hyph-el-monoton.pat.txt"
+)
 HYPHEN="$DEPS/hyphen"
-if [ "$(cat "$HYPHEN/.done" 2>/dev/null)" != "${HYPHEN_DEBS[*]} $HYPHEN_FI_SHA256" ]; then
-  rm -rf "$HYPHEN" && mkdir -p "$HYPHEN/debs" "$HYPHEN/root" "$HYPHEN/utf8"
+HYPHEN_STAMP="${HYPHEN_DEBS[*]} ${HYPHEN_TEX[*]} $(sha256sum < "$HERE/hyphenation.py")"
+if [ "$(cat "$HYPHEN/.done" 2>/dev/null)" != "$HYPHEN_STAMP" ]; then
+  rm -rf "$HYPHEN" && mkdir -p "$HYPHEN/debs" "$HYPHEN/root" "$HYPHEN/tex" "$HYPHEN/utf8"
   (cd "$HYPHEN/debs" && apt-get download "${HYPHEN_DEBS[@]}")
   for d in "$HYPHEN"/debs/*.deb; do dpkg-deb -x "$d" "$HYPHEN/root"; done
-  curl -fsSL -A lds-build -o "$HYPHEN/hyph-fi.pat.txt" \
-    "https://raw.githubusercontent.com/hyphenation/tex-hyphen/$HYPHEN_FI_COMMIT/hyph-utf8/tex/generic/hyph-utf8/patterns/txt/hyph-fi.pat.txt"
-  echo "$HYPHEN_FI_SHA256  $HYPHEN/hyph-fi.pat.txt" | sha256sum -c --quiet
-  python3 - "$HYPHEN/root/usr/share/hyphen" "$HYPHEN/utf8" "$HYPHEN/hyph-fi.pat.txt" <<'PY'
-import pathlib, sys
-src, dst, fi_pat = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])
-keep = (
-    "hyph_en_US.dic", "hyph_en_GB.dic", "hyph_de_DE.dic", "hyph_fr_FR.dic", "hyph_es_ES.dic",
-    "hyph_it_IT.dic", "hyph_pt_PT.dic", "hyph_nl_NL.dic", "hyph_sv_SE.dic", "hyph_nb_NO.dic",
-    "hyph_da_DK.dic", "hyph_pl_PL.dic", "hyph_cs_CZ.dic", "hyph_hu_HU.dic", "hyph_ru_RU.dic",
-    "hyph_uk_UA.dic", "hyph_el_GR.dic", "hyph_hr_HR.dic", "hyph_sk_SK.dic", "hyph_ca_ES.dic",
-)
-for name in keep:
-    raw = (src / name).read_bytes()
-    nl = raw.index(b"\n")
-    cset = raw[:nl].decode("ascii").strip().lower().replace("iso8859-", "iso-8859-")
-    out = raw if cset == "utf-8" else b"UTF-8\n" + raw[nl + 1:].decode(cset).encode("utf-8")
-    (dst / name).write_bytes(out)
-(dst / "hyph_fi_FI.dic").write_text("UTF-8\nLEFTHYPHENMIN 2\nRIGHTHYPHENMIN 2\n" + fi_pat.read_text("utf-8"), "utf-8")
-PY
-  echo "${HYPHEN_DEBS[*]} $HYPHEN_FI_SHA256" > "$HYPHEN/.done"
+  for f in "${HYPHEN_TEX[@]}"; do
+    curl -fsSL -A lds-build -o "$HYPHEN/tex/${f#* }" \
+      "https://raw.githubusercontent.com/hyphenation/tex-hyphen/$HYPHEN_TEX_COMMIT/hyph-utf8/tex/generic/hyph-utf8/patterns/txt/${f#* }"
+  done
+  (cd "$HYPHEN/tex" && printf '%s\n' "${HYPHEN_TEX[@]/ /  }" | sha256sum -c --quiet)
+  python3 "$HERE/hyphenation.py" "$HYPHEN/root/usr/share/hyphen" "$HYPHEN/tex" "$HYPHEN/utf8"
+  echo "$HYPHEN_STAMP" > "$HYPHEN/.done"
 fi
 
 # CORE-MATH (MIT licence; correctly rounded libm functions) is the LDS math library "cr" that JavaScriptCore loads with
@@ -607,8 +596,25 @@ cp -a "$HYPHEN"/utf8/hyph_*.dic "$ROOT/share/hyphen/"
 # their terms: LibreOffice's dictionaries share one copyright file; the licence texts it names are Debian's copies
 for l in en-us pl ru; do install -m 644 "$HYPHEN/root/usr/share/doc/hyphen-$l/copyright" "$ROOT/share/hyphen/COPYRIGHT.$l"; done
 install -m 644 "$HYPHEN/root/usr/share/doc/hyphen-de/copyright" "$ROOT/share/hyphen/COPYRIGHT.libreoffice-dictionaries"
-printf 'hyph_fi_FI.dic: hyphenation patterns for Finnish, version 2.2, from tex-hyphen (%s).\n%s\n%s\n' "$HYPHEN_FI_COMMIT" \
-  'Copyright (C) 1986, 1988, 1989 Kauko Saarinen' 'Patterns may be freely distributed' > "$ROOT/share/hyphen/COPYRIGHT.fi"
+cat > "$ROOT/share/hyphen/COPYRIGHT.tex-hyphen" <<EOF
+From tex-hyphen, https://github.com/hyphenation/tex-hyphen, commit $HYPHEN_TEX_COMMIT, merged for libhyphen:
+hyph_fi_FI.dic: Copyright (C) 1986, 1988, 1989 Kauko Saarinen. Patterns may be freely distributed.
+hyph_uk_UA.dic: Copyright (C) 1998-2001 Maksym Polyakov. MIT licence, below.
+hyph_el_GR.dic: Copyright (C) 2008-2011 Dimitrios Filippou. MIT licence, below.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the Software without restriction, including without limitation the
+rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit
+persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the
+Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE
+WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+EOF
 install -m 644 /usr/share/common-licenses/{GPL-2,GPL-3,LGPL-2.1,LGPL-3,MPL-1.1,MPL-2.0} "$ROOT/share/hyphen/"
 mkdir -p "$ROOT/lib/lds-math"  # next to libjavascriptcoregtk, where patch 0028 looks (JSC_ldsMathLibrary)
 cp "$CORE_MATH/libcr.so" "$CORE_MATH/libapple.so" "$ROOT/lib/lds-math/"

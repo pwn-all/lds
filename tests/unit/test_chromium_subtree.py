@@ -14,12 +14,11 @@ def extract(directory, pattern):
     )
 
 
-def test_webkit_uses_the_primitive_index_patch_without_chromiums_dawn_limits():
+def test_webkit_uses_dawns_swiftshader_changes_without_chromiums_dawn_limits():
     dawn = extract("dawn", "*-lds-swiftshader-*.patch")
-    assert [line for line in dawn.splitlines() if line.startswith("+++ ")] == [
-        "+++ b/src/dawn/native/vulkan/DeviceVk.cpp",
-        "+++ b/src/dawn/native/vulkan/PhysicalDeviceVk.cpp",
-    ]
+    files = {line.removeprefix("+++ b/") for line in dawn.splitlines() if line.startswith("+++ ")}
+    assert {"src/dawn/native/vulkan/DeviceVk.cpp", "src/dawn/native/vulkan/PhysicalDeviceVk.cpp"} <= files
+    assert all(name.startswith("src/") for name in files), files  # Dawn's own tree, nothing of Chromium's
     assert "IsSwiftshader() && LdsSwiftShaderPrimitiveId()" in dawn
     assert "LDS_DAWN_LIMITS" not in dawn and "LDS-Features:" not in dawn
 

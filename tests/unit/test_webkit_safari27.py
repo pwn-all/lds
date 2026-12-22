@@ -273,3 +273,12 @@ def test_safari_interfaces_follow_release_until_measured(platform, modern):
     selected = webkit._safari_features(d)
     assert not selected["NativeGPUView"] and not selected["NativeSubgroups"]
     assert selected["AltitudeAngle"] and not selected["AzimuthAngle"] and not selected["NotificationEvent"]
+
+
+def test_media_workers_need_build_support_and_follow_capture():
+    d = {"safari272": "ios"}
+    have = {"safari27", "media_source_workers"}
+    assert "media_source_workers" in webkit.device_switches(d, have)[0]
+    assert "media_source_workers" not in webkit.device_switches(d, {"safari27"})[0]
+    d["key_features"] = {"EnvironmentMediaWorker": False}
+    assert "media_source_workers" not in webkit.device_switches(d, have)[0]

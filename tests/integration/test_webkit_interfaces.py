@@ -133,3 +133,28 @@ def test_touch_bindings(url, modern):  # noqa: F811
         assert values == ["undefined", "undefined"]
     else:
         assert values == [True, 2, 30, "touchstart", True, 1.5, 90, "direct", 0, False, True, True, True, True, True]
+
+
+@pytest.mark.parametrize("modern", [True, False])
+def test_worker_media_source(url, modern):  # noqa: F811
+    needs("media_source_workers", "0164")
+    device = profile(modern) | {"managed_media_source": True, "key_features": {"MediaSource": modern}}
+    values = page(
+        url,
+        """
+        const src = new Blob([`
+            const C = self.MediaSource || ManagedMediaSource;
+            const m = new C();
+            postMessage([typeof MediaSource, m.readyState, m.handle instanceof MediaSourceHandle]);
+        `], {type:'text/javascript'});
+        const worker = new Worker(URL.createObjectURL(src));
+        const result = await new Promise((resolve,reject)=>{
+            worker.onmessage = e => resolve(e.data);
+            worker.onerror = reject;
+        });
+        worker.terminate();
+        return JSON.stringify([typeof MediaSourceHandle, self.MediaSource?.canConstructInDedicatedWorker ?? null, ...result]);
+        """,
+        device=device,
+    )
+    assert values == ["function", True if modern else None, "function" if modern else "undefined", "closed", True]

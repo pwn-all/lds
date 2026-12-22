@@ -145,7 +145,9 @@ def test_ipad_browser_with_a_desktop_user_agent_is_dated_by_its_window():
     ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/159 Version/27.3 Safari/605.1.15"
     ipad = _doc_with_version(iphone_doc(), version="159.0.0.0", family="chrome", os_ver="10.15.7", ua=ua)
     ipad = _with(ipad, {("platform", "os_family"): "ipados"})
-    for names, release in ((None, (27, 3)), (["DisposableStack", "Object"], (27, 3)), (["Object"], (27, 2))):
+    for names, release in (
+        (None, (0, 0)), (["Object"], (0, 0)), (["Navigation"], (27, 2)), (["DisposableStack", "Navigation"], (27, 3)),
+    ):  # fmt: skip
         doc = ipad if names is None else _with(ipad, {("capabilities", "global_keys"): {"window": names}})
         assert engines._safari_version(doc) == release
         out = engines.engine_output(docs_of(doc))

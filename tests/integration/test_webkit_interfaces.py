@@ -85,7 +85,8 @@ def test_style_and_ranges(url, modern):  # noqa: F811
         """,
         device=profile(modern),
     )
-    assert values == ["3px", *([modern] * 7), "card" if modern else None, modern]
+    # Safari 27.3 refuses these font technologies, as 27.2 does
+    assert values == ["3px", *([modern] * 3), *([False] * 4), "card" if modern else None, modern]
 
 
 @pytest.mark.parametrize("modern", [True, False])

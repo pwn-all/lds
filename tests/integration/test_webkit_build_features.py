@@ -74,6 +74,8 @@ SURFACES = """JSON.stringify({
   overflow_scrolling_css: CSS.supports('-webkit-overflow-scrolling', 'touch'),
   touch_callout_css: CSS.supports('-webkit-touch-callout', 'none'),
   webgpu: 'gpu' in navigator && typeof GPUAdapter === 'function',
+  legacy_encrypted_media: typeof WebKitMediaKeys === 'function',
+  media_source_workers: typeof MediaSourceHandle === 'function',
 })"""
 
 
@@ -104,7 +106,7 @@ def test_the_prefix_is_verified_and_has_every_build_feature():
     assert want["source"].items() <= info["source"].items(), info["source"]
     series_dir = REPO / want["series"]
     # build.sh's own (no series patch declares them): Apple's ICU, the prefix's SwiftShader (lib/), its HarfBuzz
-    built = {"apple_icu", "webgpu_swiftshader", "coretext_marks"}
+    built = {"apple_icu", "webgpu_swiftshader", "swiftshader_subgroups", "shader_arithmetic", "coretext_marks"}
     patch_features = set(webkit.PATCH_FEATURES) | (webkit.MANIFEST_FEATURES - built)  # LDS-Features lines
     assert set(info["features"]) - patch_features - built == set(webkit.BUILD_SWITCHES), info["features"]
     assert set(webkit.features()) >= set(webkit.BUILD_SWITCHES) | {"touch"}
@@ -387,7 +389,7 @@ def test_an_apple_devices_api_switches_and_audio_gesture(url):
     The runner's evaluate is a user gesture with a few seconds' transient activation: the context is made later."""
     names = {"window": ["WebTransport", "FileSystemHandle", "FileSystemWritableFileStream"],
              "navigator": ["share", "canShare"], "document": ["title"]}  # fmt: skip
-    own = {f: n in names[o] for o, n, f in webkit.KEY_FEATURES}
+    own = {f: n in names.get(o, ()) for o, n, f in webkit.KEY_FEATURES}
     script = """const out = {fs: 'fullscreenEnabled' in document, pl: 'exitPointerLock' in document,
       cw: typeof CloseWatcher, t: typeof Temporal, wt: typeof WebTransport, share: typeof navigator.share,
       write: typeof window.FileSystemFileHandle?.prototype?.createWritable};
@@ -395,9 +397,9 @@ def test_an_apple_devices_api_switches_and_audio_gesture(url):
     const ac = new AudioContext(); await new Promise(r => setTimeout(r, 500));
     out.audio = ac.state; ac.close(); return JSON.stringify(out);"""
     res = webkit.run({}, url, action="call_async", script=script, device={"key_features": own, "audio_gesture": True})
-    # WebTransport only where the port has a session (Cocoa's Network.framework): GTK's and Windows' stub stays off
+    # WebTransport where the port has a session: Cocoa's Network.framework, LDS's own on Linux; Windows' stub stays off
     assert json.loads(res["result"]) == {"fs": False, "pl": False, "cw": "undefined", "t": "undefined",
-                                         "wt": "function" if webkit.MAC else "undefined", "share": "function",
+                                         "wt": "undefined" if webkit.WINDOWS else "function", "share": "function",
                                          "write": "function", "audio": "suspended"}  # fmt: skip
     stock = json.loads(webkit.run({}, url, action="call_async", script=script)["result"])
     # the control: the port's defaults (GTK's audio depends on this host's sink: a Device Lab session's ran at once);

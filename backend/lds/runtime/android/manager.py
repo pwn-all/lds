@@ -23,6 +23,7 @@ from lds.core.errors import Conflict, LdsError, NotFound
 from lds.core.logging import get_logger
 from lds.core.paths import ensure_private_dir
 from lds.models.orm import AndroidInstance, Profile
+from lds.platform.process import still_running
 from lds.runtime.android import console as con
 from lds.runtime.android.adb import Adb
 from lds.runtime.android.sdk import Sdk, emulator_info, find_sdk, run_tool
@@ -541,8 +542,7 @@ class AndroidRuntimeManager:
                     p = psutil.Process(inst.pid)
                     if not asked:
                         p.send_signal(signal.SIGTERM)
-                    _gone, left = await asyncio.to_thread(psutil.wait_procs, [p], 30)
-                    for q in left:
+                    for q in await asyncio.to_thread(still_running, [p], 30):
                         q.kill()
             await self._set(device_id, status="stopped", pid=None, console_port=None)
         await self.c.audit.record("device.stop", actor=actor, target_type="device", target_id=device_id)

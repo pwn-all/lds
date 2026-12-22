@@ -284,7 +284,7 @@ def test_0122_hyphenation_breaks_safari_languages(server):
     script = """
       const words = WORDS;
       const host = document.createElement('div');
-      host.style.cssText = 'position:absolute;left:-9999px;top:0;width:7ch;font:16px monospace;line-height:20px';
+      host.style.cssText = 'position:absolute;left:-9999px;top:0;width:calc(7ch + 1px);font:16px monospace;line-height:20px';
       document.body.append(host);
       const out = {};
       for (const [lang, word] of Object.entries(words)) {

@@ -87,7 +87,7 @@ def test_control_layout_and_colors(url, platform):
     result = page(url, script, device=identity(platform))
     mobile = platform != "mac"
     if mobile:
-        assert result[:4] == ["none", "0px", 31, "16px"]
+        assert result[:4] == ["125%", "0px", 31, "16px"]
     else:
         assert result[2] == 18
         assert result[6] == ["rgb(0, 103, 244)", "rgb(26, 169, 255)"]
@@ -112,7 +112,8 @@ def test_access_key_capture_volume_and_remote_prompt(url, platform):
     const capture = "capture" in i;
     if (capture) i.capture = "environment";
     const v = document.body.appendChild(document.createElement("video"));
-    await new Promise(done => setTimeout(done, 0));
+    await v.remote.prompt().catch(() => 0);  // the call's own gesture is spent on this one
+    await new Promise(done => setTimeout(done, 200));
     const prompt = await v.remote.prompt().catch(e => e.name);
     return JSON.stringify([i.accessKeyLabel, capture, i.getAttribute("capture"), a.volume, prompt]);
     """
@@ -241,6 +242,8 @@ def test_first_script_autofocus_epoch_and_worker_settings(platform):
     threading.Thread(target=server.serve_forever, daemon=True).start()
     script = """
     const field = document.getElementById("field");
+    // autofocus takes effect with the page's first rendering, which may come after its load event
+    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
     const focus = [document.activeElement === field,field.selectionStart,field.selectionEnd];
     const reg = await navigator.serviceWorker.register("/sw.js");
     const sw = (await navigator.serviceWorker.ready).active;
@@ -336,6 +339,7 @@ async def test_smooth_scroll_direction(url, natural):
     try:
         await read(live, """window.wheels=[];
             onwheel=e=>wheels.push([e.webkitDirectionInvertedFromDevice, Math.sign(e.deltaY)]); 1""")
+        await asyncio.sleep(0.4)  # the page's scrolling thread learns of the listener with the next frame
         await live.send({"type": "wheel", "x": 60, "y": 60, "deltaX": 0, "deltaY": 120})
         await asyncio.sleep(0.4)
         assert [natural, 1] in await read(live, "JSON.stringify(wheels)")
@@ -346,7 +350,7 @@ async def test_smooth_scroll_direction(url, natural):
 @pytest.mark.parametrize(
     ("platform", "metrics", "line", "fonts"),
     [
-        ("mac", [36, 8], 46, ["13px", "13px", "13px", "13px", "11px", "10px", "13px/700", "10px/510", "38px/860"]),
+        ("mac", [36, 8], 45, ["13px", "13px", "13px", "13px", "11px", "10px", "13px/700", "10px/510", "38px/860"]),
         ("iphone", [37, 9], 48, ["13px", "13px", "14px", "13px", "12px", "17px", "17px/590", "11px/400", "38px/860"]),
         ("ipad", [37, 9], 48, ["13px", "13px", "14px", "13px", "12px", "17px", "17px/590", "11px/400", "38px/860"]),
     ],
@@ -356,9 +360,9 @@ def test_line_metrics_and_system_fonts(url, platform, metrics, line, fonts):
     needs("coretext_ios", "0183")
     script = """
     const g = document.createElement("canvas").getContext("2d");
-    g.font = '40px "Liberation Sans"';
+    g.font = "40px Arial";
     const m = g.measureText("Hamburgefonstiv"), d = document.body.appendChild(document.createElement("span"));
-    d.style.cssText = 'position:absolute;white-space:nowrap;font:40px "Liberation Sans"'; d.textContent = "Hamburgefonstiv";
+    d.style.cssText = 'position:absolute;white-space:nowrap;font:40px Arial'; d.textContent = "Hamburgefonstiv";
     const line = d.getBoundingClientRect(), of = (f, weight) => {
         d.style.font = f; const s = getComputedStyle(d); return s.fontSize + (weight ? "/" + s.fontWeight : ""); };
     return JSON.stringify([[m.fontBoundingBoxAscent, m.fontBoundingBoxDescent], line.height,

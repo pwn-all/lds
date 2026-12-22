@@ -676,6 +676,7 @@ NATIVE_FEATURES = frozenset(
         "webgl_caps_pls_reported",
         "webgl_max_contexts",  # patch 0021: --lds-webgl-max-contexts
         "media_hw",  # patch 0022: --lds-media-hw
+        "packed_targets",  # patch 0164, --lds-swiftshader packed format fallbacks
         "swiftshader_ubo",  # patch 0148: --lds-swiftshader=ubo16,ubo32,ubo64 or ubo128
         "swiftshader_limits",  # patch 0023: --lds-swiftshader=limits, SwiftShader's limits up to the device's
         "swiftshader_fp16",  # patch 0024: --lds-swiftshader=fp16, mediump/lowp in binary16 on SwiftShader
@@ -1205,6 +1206,15 @@ BUILD_ONLY_FEATURES = frozenset(
         "bionic_path_length",  # patch 0152: --lds-libm=bionic for Blink path traversal
         "mac_hyphenation",  # patch 0144, --lds-api-platform=mac limits Minikin dictionaries
         "apple_shader_round",  # patch 0145, Metal rounding of exact halves with math_precise
+        "native_endings",  # patch 0156, native Blob and File text
+        "platform_modifiers",  # patch 0157, keyboard, selection and navigation
+        "mac_layout",  # patch 0158, focus ring, system font and low-latency canvas
+        "platform_dates",  # patch 0159, date and time controls
+        "platform_sampling",  # patch 0160, profiler interval
+        "android_page",  # patch 0161, viewport hints and browser bindings
+        "platform_font_names",  # patch 0162, family aliases and spacing
+        "arm_simd_nan",  # patch 0163, ARM default NaNs in Wasm SIMD
+        "linked_hlsl",  # patch 0165, translated source after linking
         "form_controls",  # patch 0155, --lds-api-platform=mac|win: form controls without Linux's own style sheet
         "coretext_miss_cache",  # patch 0135: remember absent PostScript names during CoreText fallback
         "coretext_emoji_large",  # patch 0121 with --lds-font-platform=mac: an emoji beyond 256 px as Skia measures it
@@ -1308,8 +1318,24 @@ def chromium_flags(env: BrowserEnvironmentConfig, features: Iterable[str] = ()) 
         flags.append(f"--ssl-version-min={env.tls_min_version}")
     if env.audio_output and env.audio_output.buffer_frames:  # the device's AudioContext.baseLatency (Pulse output)
         flags.append(f"--audio-buffer-size={env.audio_output.buffer_frames}")
-    if env.js_stack_kb:  # V8's own flag: the device's JS stack (a stock switch, every build); ARM64's frames (0115)
-        flags.append(f"--js-flags=--stack-size={env.js_stack_kb}{' --lds-arm64-frames' * env.js_arm64_frames}")
+    js_flags = []
+    stack = env.js_stack_kb or (ANDROID_STACK_KB if android(env) else None)
+    if stack:
+        js_flags.append(f"--stack-size={stack}")
+        if env.js_arm64_frames:
+            js_flags.append("--lds-arm64-frames")
+    if android(env):
+        js_flags.append(f"--wasm-stack-switching-stack-size={ANDROID_STACK_KB}")
+        # The stock switch counts megapixels (four bytes per pixel). Android limits a
+        # decoded image to RAM / 25 bytes, or three megapixels on low-end devices.
+        if ram := physical_memory(env):
+            flags.append(f"--max-decoded-image-size-mb={3 if ram <= 1024 else round(ram / 100)}")
+    if sys.platform.startswith("linux") and libm(env) == "cr" and "libm" not in env.host_classes:
+        # V8 159's alternate pow uses LLVM libc's accurate double implementation,
+        # including constant folding and optimized calls (ARM FMA with patch 0146).
+        js_flags.append("--no-use-std-math-pow")
+    if js_flags:
+        flags.append(f"--js-flags={' '.join(js_flags)}")
     if env.portable_rendering:  # Skia's baseline code paths, not this CPU's; 2D canvas rasterized on the CPU
         flags += ["--disable-skia-runtime-opts", "--disable-accelerated-2d-canvas"]
     if env.disable_background_networking:  # both are in chrome_switches.cc of Chromium 157
@@ -1346,6 +1372,9 @@ def chromium_flags(env: BrowserEnvironmentConfig, features: Iterable[str] = ()) 
     if (e := editing(env)) is not None:  # the platform's selection and caret movement (stock setting)
         edit = f"editingBehaviorType={EDITING_TYPE[e]},selectTrailingWhitespaceEnabled={str(e == 'win').lower()}"
         settings = f"{settings},{edit}" if settings else edit
+    if android(env):
+        # Apply to every WebView, including cross-site subframes without a main-frame widget.
+        settings = ",".join(filter(None, (settings, "forceAndroidOverlayScrollbar=true")))
     if _touch(env):  # touch events and a touch screen
         flags += ["--touch-events=enabled", f"--blink-settings=maxTouchPoints={env.max_touch_points},{settings}"]
     elif settings:
@@ -1479,7 +1508,7 @@ API_FEATURES = frozenset(
         "CSSSystemAccentColor", "DigitalGoods", "DigitalGoodsV2_1", "DisplayCutoutAPI", "DocumentPictureInPictureAPI",
         "DocumentPictureInPicturePreferInitialPlacement", "DocumentPictureInPictureUserActivation", "ElementCapture",
         "EyeDropperAPI", "FileHandling", "FileSystemObserver", "FontAccess", "GetDisplayMedia", "InstallElement",
-        "MediaCapture",
+        "MediaCapture", "UseLowQualityInterpolation",
         "MediaStreamTrackWebSpeech", "NavigatorContentUtils", "NetInfoDownlinkMax", "NotificationConstructor",
         "NotificationContentImage", "OrientationEvent", "RegionCapture", "RemotePlaybackBackend",
         "RTCDiagnosticLogging", "WebBluetooth", "WebHID", "WebNFC", "WebShare", "WebSpeechRecognitionContext",
@@ -1669,6 +1698,7 @@ def webgl_render(env: BrowserEnvironmentConfig) -> WebGLRender:
         math_precise=r.math_precise,
         tan_rcp=r.tan_rcp,
         uniform_alignment=r.uniform_alignment,
+        packed_rgba8=r.packed_rgba8,
     )
 
 
@@ -1709,6 +1739,16 @@ def swiftshader_flags(env: BrowserEnvironmentConfig, features: frozenset[str]) -
     modes, precision = [], None if native else shader_precision(env)
     if not native and "swiftshader_ubo" in features and (alignment := uniform_alignment(env)) < 256:
         modes.append(f"ubo{alignment}")
+    if not native and "packed_targets" in features:
+        renderer = env.webgl_identity.unmasked_renderer if env.webgl_identity else None
+        backend = gpu.shader_output(renderer) or ""
+        # Metal uses native packed formats on Apple GPU family 1 and up.
+        # ANGLE D3D11 disables B5G6R5 on AMD. Other driver limits come from the device.
+        metal = backend.startswith("msl:") and backend != "msl:apple"
+        packed = env.webgl_render.packed_rgba8 if env.webgl_render else {}
+        for name, suffix in (("RGB565", "565"), ("RGBA4", "4444"), ("RGB5_A1", "5551")):
+            if packed.get(name, metal or (backend == "hlsl:amd" and name == "RGB565")):
+                modes.append(f"rgba8_{suffix}")
     webgpu = env.webgpu_caps if webgpu_software(env, features) else None  # its adapter is SwiftShader's too
     # limits (and ext) change WebGL's SwiftShader as well: --lds-webgl-caps lowers what the profile names, the
     # validator warns about the rest (webgpu_changes_webgl)
@@ -2009,7 +2049,8 @@ LONG_FILE_SWITCHES = ("lds-font-fallback", "lds-system-colors", "lds-speech-voic
                       "lds-audio-devices")  # fmt: skip
 
 
-V8_STACK_KB = 984  # V8's default --stack-size
+V8_STACK_KB = 984  # desktop --stack-size
+ANDROID_STACK_KB = 952  # v8/src/common/globals.h, 64-bit Android
 # What a renderer's main thread holds of V8's stack (its environment, arguments and native frames) before a page's
 # script recurses, in Chrome 158 (bytes: the stack less the warmed-up recursion's depth times its frame, 64 bytes on
 # ARM64, 48 on x86-64), the mean of a timer task's and a page script's: macOS on Apple silicon 12352 (15551 on a MacBook
@@ -2052,6 +2093,22 @@ def cpu_performance(env: BrowserEnvironmentConfig) -> int | None:
         return env.cpu_performance
     os_name = gpu.profile_os(env)  # none declared: this machine's own, as raster_arch's (an Apple-silicon Mac's)
     return chrome_ranges.cpu_performance_tier(hc, os_name, chrome_ranges.arm_cpu(os_name, _architecture(env)))
+
+
+def minimum_logical_font_size(env: BrowserEnvironmentConfig) -> int | None:
+    """Chrome's localized web preference in the profile's UI language."""
+    platform = chrome_ranges.target_os(env)
+    if platform == "android":
+        return 6  # WebPreferences default, no desktop font preference registered
+    if platform not in ("macos", "windows"):
+        return None
+    ui = exit_locale.chrome_locale(env.locale or env.languages[0], platform)
+    # locale_settings_{mac,win}.grd and platform_locale_settings/*.xtb.
+    if ui in {"zh-CN", "zh-TW"}:
+        return 12
+    if ui in {"ar", "fa", "ja", "ko", "th"}:
+        return 10
+    return 9 if platform == "macos" and ui == "en-US" else 6
 
 
 def profile_prefs(env: BrowserEnvironmentConfig, third_party_cookies: str) -> dict[str, Any]:
@@ -2099,6 +2156,7 @@ def profile_prefs(env: BrowserEnvironmentConfig, third_party_cookies: str) -> di
     # Protected content: Chrome 158's "Don't allow sites to use content protection services" unless
     # the profile allows it; requestMediaKeySystemAccess then rejects every key system but Clear Key, no CDM reached
     prefs["webkit"] = {"webprefs": {"fonts": fonts, "encrypted_media_enabled": bool(env.enable_widevine)}}
+    prefs["webkit"]["webprefs"]["minimum_logical_font_size"] = minimum_logical_font_size(env)
     # Chrome's own override of navigator.cpuPerformance (chrome_content_browser_client.cc, read for every
     # renderer at its start); None removes it, the host's class comes back
     prefs["cpu_performance_tier_override"] = cpu_performance(env)

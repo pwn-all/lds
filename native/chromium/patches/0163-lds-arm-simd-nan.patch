@@ -1,0 +1,147 @@
+LDS-Features: arm_simd_nan
+--- a/v8/src/wasm/baseline/liftoff-compiler.cc
++++ b/v8/src/wasm/baseline/liftoff-compiler.cc
+@@ -5357,27 +5357,32 @@
+     if (v8_flags.lds_arm_default_nan) {
+       if (opcode == kExprI16x8DotI8x16I7x16S) return EmitLdsSignedDot(false);
+       if (opcode == kExprI32x4DotI8x16I7x16AddS) return EmitLdsSignedDot(true);
+-      bool f32 = opcode == kExprF32x4RelaxedMin || opcode == kExprF32x4RelaxedMax;
+-      bool f64 = opcode == kExprF64x2RelaxedMin || opcode == kExprF64x2RelaxedMax;
+-      if (f32 || f64) {
+-        SimdOp(decoder, LdsArmOpcode(opcode), nullptr, nullptr);
+-        auto value = __ PopToRegister({});
++      opcode = LdsArmOpcode(opcode);
++      if (const auto* pattern = LdsSimdNaN(opcode)) {
++        EmitSimdOp(opcode);
+         LiftoffRegList pinned;
+-        pinned.set(value);
+-        auto sign = __ GetUnusedRegister(kFpReg, pinned);
+-        if (f32) {
+-          __ emit_f32x4_ne(sign, value, value);
+-          __ emit_i32x4_shli(sign, sign, 31);
++        auto value = pinned.set(__ PopToRegister(pinned));
++        auto mask = __ GetUnusedRegister(kFpReg, pinned);
++        __ emit_s128_const(mask, pattern->bytes);
++        if (pattern->bits == 32) {
++          __ emit_i32x4_eq(mask, value, mask);
++          __ emit_i32x4_shli(mask, mask, 31);
++        } else if (pattern->bits == 64) {
++          __ emit_i64x2_eq(mask, value, mask);
++          __ emit_i64x2_shli(mask, mask, 63);
+         } else {
+-          __ emit_f64x2_ne(sign, value, value);
+-          __ emit_i64x2_shli(sign, sign, 63);
++          __ emit_i16x8_eq(mask, value, mask);
++          __ emit_i16x8_shli(mask, mask, 15);
+         }
+-        __ emit_s128_and_not(sign, value, sign);
+-        return __ PushRegister(kS128, sign);
++        __ emit_s128_and_not(mask, value, mask);
++        return __ PushRegister(kS128, mask);
+       }
+-      opcode = LdsArmOpcode(opcode);
+     }
+ #endif
++    EmitSimdOp(opcode);
++  }
++
++  void EmitSimdOp(WasmOpcode opcode) {
+     CHECK(CpuFeatures::SupportsSimd128());
+     switch (opcode) {
+       case wasm::kExprI8x16Swizzle:
+--- a/v8/src/wasm/lds-arm-simd.h
++++ b/v8/src/wasm/lds-arm-simd.h
+@@ -27,6 +27,57 @@
+   }
+ }
+ 
++// Local Device Studio (patch 0163). These operations can produce an
++// indefinite NaN from non-NaN inputs. Min/max on x64 can also synthesize
++// that pattern. Do not change payloads, bit operations or lane moves.
++struct LdsNaNPattern {
++  int bits;
++  uint8_t bytes[16];
++};
++
++inline const LdsNaNPattern* LdsSimdNaN(WasmOpcode op) {
++  static constexpr LdsNaNPattern half = {
++      16, {0, 0xfe, 0, 0xfe, 0, 0xfe, 0, 0xfe, 0, 0xfe, 0, 0xfe, 0, 0xfe, 0, 0xfe}};
++  static constexpr LdsNaNPattern single = {
++      32, {0, 0, 0xc0, 0xff, 0, 0, 0xc0, 0xff, 0, 0, 0xc0, 0xff, 0, 0, 0xc0, 0xff}};
++  static constexpr LdsNaNPattern dbl = {
++      64, {0, 0, 0, 0, 0, 0, 0xf8, 0xff, 0, 0, 0, 0, 0, 0, 0xf8, 0xff}};
++  switch (op) {
++    case kExprF16x8Sqrt:
++    case kExprF16x8Add:
++    case kExprF16x8Sub:
++    case kExprF16x8Mul:
++    case kExprF16x8Div:
++    case kExprF16x8Min:
++    case kExprF16x8Max:
++    case kExprF16x8Qfma:
++    case kExprF16x8Qfms:
++      return &half;
++    case kExprF32x4Sqrt:
++    case kExprF32x4Add:
++    case kExprF32x4Sub:
++    case kExprF32x4Mul:
++    case kExprF32x4Div:
++    case kExprF32x4Min:
++    case kExprF32x4Max:
++    case kExprF32x4Qfma:
++    case kExprF32x4Qfms:
++      return &single;
++    case kExprF64x2Sqrt:
++    case kExprF64x2Add:
++    case kExprF64x2Sub:
++    case kExprF64x2Mul:
++    case kExprF64x2Div:
++    case kExprF64x2Min:
++    case kExprF64x2Max:
++    case kExprF64x2Qfma:
++    case kExprF64x2Qfms:
++      return &dbl;
++    default:
++      return nullptr;
++  }
++}
++
+ // Signed byte products, summed in pairs of 32-bit lanes. For dot,
+ // truncate each sum to 16 bits (wrap on -128 * -128 twice). For
+ // dot-add, keep full precision and add even and odd lanes before the bias.
+--- a/v8/src/wasm/turboshaft-graph-interface.cc
++++ b/v8/src/wasm/turboshaft-graph-interface.cc
+@@ -3444,20 +3444,26 @@
+         }
+         return;
+       }
+-      bool f32 = opcode == kExprF32x4RelaxedMin || opcode == kExprF32x4RelaxedMax;
+-      bool f64 = opcode == kExprF64x2RelaxedMin || opcode == kExprF64x2RelaxedMax;
+       opcode = LdsArmOpcode(opcode);
+-      if (f32 || f64) {
+-        SimdOp(decoder, opcode, args, result);
++      if (const auto* pattern = LdsSimdNaN(opcode)) {
++        EmitSimdOp(decoder, opcode, args, result);
+         auto value = result->get<Simd128>();
+-        auto nan = __ Simd128Binop(value, value, f32 ? Bin::kF32x4Ne : Bin::kF64x2Ne);
+-        auto sign = __ Simd128Shift(nan, __ Word32Constant(f32 ? 31 : 63),
+-                                    f32 ? Shift::kI32x4Shl : Shift::kI64x2Shl);
++        const auto eq = pattern->bits == 32 ? Bin::kI32x4Eq
++                      : pattern->bits == 64 ? Bin::kI64x2Eq : Bin::kI16x8Eq;
++        const auto shl = pattern->bits == 32 ? Shift::kI32x4Shl
++                       : pattern->bits == 64 ? Shift::kI64x2Shl : Shift::kI16x8Shl;
++        auto mask = __ Simd128Binop(value, __ Simd128Constant(pattern->bytes), eq);
++        auto sign = __ Simd128Shift(mask, __ Word32Constant(pattern->bits - 1), shl);
+         result->op = __ Simd128Binop(value, sign, Bin::kS128AndNot);
+         return;
+       }
+     }
+ #endif
++    EmitSimdOp(decoder, opcode, args, result);
++  }
++
++  void EmitSimdOp(FullDecoder* decoder, WasmOpcode opcode, const Value* args,
++                  Value* result) {
+     switch (opcode) {
+ #define HANDLE_BINARY_OPCODE(kind)                                            \
+   case kExpr##kind:                                                           \

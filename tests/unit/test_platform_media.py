@@ -41,7 +41,9 @@ def test_a_phone_gets_its_class_display_media_xr_heap_and_android_icu_data():
     assert "lds-wheel" not in s and "lds-codecs-deny" not in s and "lds-system-colors" not in s
     flags = emulation.chromium_flags(env(**ANDROID))
     settings = next(f for f in flags if f.startswith("--blink-settings="))
-    assert settings.endswith(",editingBehaviorType=3,selectTrailingWhitespaceEnabled=false")
+    assert settings.endswith(
+        ",editingBehaviorType=3,selectTrailingWhitespaceEnabled=false,forceAndroidOverlayScrollbar=true"
+    )
     assert not any(f.startswith("--enable-features=") for f in flags)  # a phone has overlay scrollbars already
     # without patch 0049 nothing of it is passed (the browser would refuse an unknown switch), --lds-max-fps stays
     old = switches(env(**ANDROID, device_memory=8, max_fps=60), ALL - MEDIA)
@@ -499,3 +501,34 @@ def test_captured_uniform_alignment_overrides_the_gpu_class(alignment):
     e = r.env.model_copy(update={"webgl": "swiftshader"})
     mode = switches(e).get("lds-swiftshader", "")
     assert (f"ubo{alignment}" in mode) == (alignment != 256)
+
+
+def test_packed_color_storage_follows_each_captured_format():
+    from tests.unit.test_swiftshader_class import with_obs
+    from tests.unit.test_webgl_device_caps import host, no_gpu, pixel
+    from tests.unit.test_webgl_device_caps import plan as gpu_plan
+
+    formats = {"RGBA4": [6408, 5121], "RGB565": [6407, 33635], "RGB5_A1": [6408, 32820], "RGBA16F": False}
+    doc = with_obs(pixel(), **{"gpu:extra_parameters": {"renderable": formats}})
+    r, rows = gpu_plan(doc, host(no_gpu(), ALL))
+    row = rows["gpu.extra_parameters"]
+    assert _same(row, observed(doc, row), doc, r.env, "", None)
+    e = r.env.model_copy(update={"webgl": "swiftshader"})
+    modes = switches(e)["lds-swiftshader"].split(",")
+    assert [m for m in modes if m.startswith("rgba8_")] == ["rgba8_4444"]
+    assert "rgba8_" not in switches(e, ALL - {"packed_targets"}).get("lds-swiftshader", "")
+
+
+@pytest.mark.parametrize(
+    ("renderer", "fallbacks"),
+    [
+        ("Apple, ANGLE Metal Renderer: Apple", []),
+        ("Intel Inc., ANGLE Metal Renderer: Intel", ["rgba8_565", "rgba8_4444", "rgba8_5551"]),
+        ("AMD, Radeon Direct3D11 vs_5_0 ps_5_0", ["rgba8_565"]),
+        ("NVIDIA, GeForce Direct3D11 vs_5_0 ps_5_0", []),
+    ],
+)
+def test_packed_color_storage_without_a_capture(renderer, fallbacks):
+    e = env(webgl="swiftshader", webgl_identity={"mode": "device", "unmasked_renderer": f"ANGLE ({renderer})"})
+    modes = switches(e).get("lds-swiftshader", "").split(",")
+    assert [m for m in modes if m.startswith("rgba8_")] == fallbacks

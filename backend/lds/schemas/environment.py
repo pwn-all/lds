@@ -563,6 +563,8 @@ class WebGLRender(Strict):
     math_precise: bool = False
     # tan with a 12-bit reciprocal of cos, as a Mali's (patch 0027 tan_rcp12: 2^-12 where GPUs have about 2^-20)
     tan_rcp: bool = False
+    # The device stores these packed render targets as RGBA8 when its GPU lacks native support.
+    packed_rgba8: dict[Literal["RGB565", "RGBA4", "RGB5_A1"], bool] = Field(default_factory=dict)
     # WebGL2 uniform buffer range offsets on SwiftShader. WebGPU has its own limit.
     uniform_alignment: Literal[16, 32, 64, 128, 256] | None = None
 

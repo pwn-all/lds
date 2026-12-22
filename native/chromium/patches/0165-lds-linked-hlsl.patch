@@ -1,0 +1,320 @@
+LDS-Features: linked_hlsl
+--- a/third_party/angle/src/libANGLE/Program.cpp
++++ b/third_party/angle/src/libANGLE/Program.cpp
+@@ -1068,6 +1068,16 @@
+     mLinkingState                    = std::move(linkingState);
+     mLinkingState->linkingFromBinary = false;
+     mLinkingState->linkEvent = std::make_unique<MainLinkLoadEvent>(mainLinkTask, mainLinkEvent);
++    if (isWebGL)
++    {
++        for (Shader *shader : mAttachedShaders)
++        {
++            if (shader)
++            {
++                shader->trackLdsLink(id());
++            }
++        }
++    }
+ 
+     return angle::Result::Continue;
+ }
+@@ -1304,6 +1314,21 @@
+         }
+     }
+ 
++    // Local Device Studio (patch 0165). D3D attaches compiler input to
++    // the compiled shader that participated in a successful source link.
++    if (context->isWebGL() && !linkingState->linkingFromBinary)
++    {
++        Shader *vs = mAttachedShaders[ShaderType::Vertex];
++        Shader *fs = mAttachedShaders[ShaderType::Fragment];
++        if (vs && fs && vs->getCompiledState() == mState.mAttachedShaders[ShaderType::Vertex] &&
++            fs->getCompiledState() == mState.mAttachedShaders[ShaderType::Fragment])
++        {
++            Shader::AppendLdsLinkInfo(context, vs, fs, getExecutable(),
++                                      linkingState->resources.varyingPacking.getOutputPacking(
++                                          ShaderType::Vertex));
++        }
++    }
++
+     // Mark implementation-specific unreferenced uniforms as ignored.
+     std::vector<ImageBinding> *imageBindings = getExecutable().getImageBindings();
+     mProgram->markUnusedUniformLocations(&mState.mExecutable->mUniformLocations,
+--- a/third_party/angle/src/libANGLE/Shader.cpp
++++ b/third_party/angle/src/libANGLE/Shader.cpp
+@@ -29,6 +29,7 @@
+ #include "libANGLE/Display.h"
+ #include "libANGLE/MemoryShaderCache.h"
+ #include "libANGLE/Program.h"
++#include "libANGLE/VaryingPacking.h"
+ #include "libANGLE/ResourceManager.h"
+ #include "libANGLE/renderer/GLImplFactory.h"
+ #include "libANGLE/renderer/ShaderImpl.h"
+@@ -734,10 +735,227 @@
+     return *mLdsDebugInfo;
+ }
+ 
++// A translated-source query can precede the first LINK_STATUS query.
++// Keep linking asynchronous until a page asks for the compiled text.
++void Shader::trackLdsLink(ShaderProgramID program)
++{
++    if (GetLdsShaderOutput().language == "hlsl")
++    {
++        mLdsPendingLink = program;
++    }
++}
++
++void Shader::resolveLdsLink(const Context *context)
++{
++    if (mLdsPendingLink)
++    {
++        ShaderProgramID program = *mLdsPendingLink;
++        mLdsPendingLink.reset();
++        context->getProgramResolveLink(program);
++    }
++}
++
++// Local Device Studio (patch 0165). DynamicHLSL depends on RendererD3D.
++// Fill the translator's WebGL interface slots from this link's register
++// packing and output locations, before the temporary link state goes away.
++void Shader::AppendLdsLinkInfo(const Context *context,
++                               Shader *vertex,
++                               Shader *fragment,
++                               const ProgramExecutable &executable,
++                               const VaryingPacking &packing)
++{
++    if (GetLdsShaderOutput().language != "hlsl")
++    {
++        return;
++    }
++
++    auto source = [context](Shader *shader) {
++        const std::string info = shader->ldsDebugInfo(context);
++        const std::string start = "// INITIAL HLSL BEGIN\n\n";
++        const size_t end = info.find("\n// INITIAL HLSL END");
++        return info.starts_with(start) && end != std::string::npos
++                   ? info.substr(start.size(), end - start.size())
++                   : std::string();
++    };
++    std::string vs = source(vertex);
++    std::string ps = source(fragment);
++    if (vs.empty() || ps.empty())
++    {
++        return;
++    }
++    auto type = [](GLenum glType, int count) {
++        GLenum component = VariableComponentType(glType);
++        std::string name = component == GL_INT ? "int" : component == GL_UNSIGNED_INT ? "uint" : "float";
++        return count == 1 ? name : name + std::to_string(count);
++    };
++
++    std::ostringstream attributes, init;
++    attributes << "struct VS_INPUT\n{\n";
++    unsigned int index = 0;
++    for (const auto &attr : executable.getProgramInputs())
++    {
++        GLenum format = attr.getType();
++        std::string name = attr.isBuiltIn() ? attr.name : "_u" + attr.name;
++        std::string value = "input." + name;
++        if (attr.isBuiltIn())
++        {
++            bool id = name == "gl_VertexID";
++            attributes << " uint " << name << " : " << (id ? "SV_VertexID" : "SV_InstanceID");
++            if (id)
++                value += " + dx_VertexID";
++        }
++        else
++        {
++            if (IsMatrixType(format))
++            {
++                attributes << "    float" << VariableRowCount(format) << "x" << VariableColumnCount(format);
++                value = "transpose(" + value + ")";
++            }
++            else
++            {
++                attributes << "    " << type(format, VariableComponentCount(format));
++            }
++            attributes << " " << name << " : TEXCOORD" << index;
++            index += VariableRegisterCount(format);
++        }
++        attributes << ";\n";
++        init << "    " << name << " = " << value << ";\n";
++    }
++    attributes << "};\n\nvoid initAttributes(VS_INPUT input)\n{\n" << init.str() << "}\n";
++    angle::ReplaceSubstring(&vs, "@@ VERTEX ATTRIBUTES @@", attributes.str());
++    angle::ReplaceSubstring(&vs, "@@ MAIN PROLOGUE @@", "    initAttributes(input);\n");
++
++    std::ostringstream fields, output, prologue;
++    unsigned int semantic = packing.getMaxSemanticIndex();
++    fields << "{\n    float4 dx_Position : SV_Position;\n"
++           << "    float4 gl_Position : TEXCOORD" << semantic++ << ";\n";
++    output << "VS_OUTPUT generateOutput(VS_INPUT input)\n{\n    VS_OUTPUT output;\n"
++           << "    output.gl_Position = gl_Position;\n"
++           << "    output.dx_Position.x = gl_Position.x;\n"
++           << "    output.dx_Position.y = clipControlOrigin * gl_Position.y;\n"
++           << "    if (clipControlZeroToOne)\n    {\n"
++           << "        output.dx_Position.z = gl_Position.z;\n    } else {\n"
++           << "        output.dx_Position.z = (gl_Position.z + gl_Position.w) * 0.5;\n    }\n"
++           << "    output.dx_Position.w = gl_Position.w;\n";
++    if (ps.find("GL_USES_FRAG_COORD") != std::string::npos)
++    {
++        fields << "    float4 gl_FragCoord : TEXCOORD" << semantic++ << ";\n";
++        output << "    output.gl_FragCoord = gl_Position;\n";
++        prologue << "    float rhw = 1.0 / input.gl_FragCoord.w;\n"
++                 << "    gl_FragCoord.x = input.dx_Position.x - dx_FragCoordOffset.x;\n"
++                 << "    gl_FragCoord.y = input.dx_Position.y - dx_FragCoordOffset.y;\n"
++                 << "    gl_FragCoord.z = input.dx_Position.z;\n    gl_FragCoord.w = rhw;\n";
++    }
++    if (ps.find("GL_USES_POINT_COORD") != std::string::npos)
++    {
++        fields << "    float2 gl_PointCoord : TEXCOORD" << semantic << ";\n";
++        output << "    output.gl_PointCoord = float2(0.5, 0.5);\n";
++        prologue << "    gl_PointCoord.x = input.gl_PointCoord.x;\n"
++                 << "    gl_PointCoord.y = 1.0 - input.gl_PointCoord.y;\n";
++    }
++    if (vs.find("GL_USES_POINT_SIZE") != std::string::npos)
++    {
++        fields << "    float gl_PointSize : PSIZE;\n";
++        output << "    output.gl_PointSize = gl_PointSize;\n";
++    }
++    std::string params = "PS_INPUT input";
++    if (ps.find("GL_USES_FRONT_FACING") != std::string::npos)
++    {
++        params += ", bool isFrontFace : SV_IsFrontFace";
++        prologue << "    gl_FrontFacing = isFrontFace;\n";
++    }
++    index = 0;
++    for (const auto &reg : packing.getRegisterList())
++    {
++        const auto &packed = *reg.packedVarying;
++        const auto &var = packed.varying();
++        int columns = VariableColumnCount(TransposeMatrixType(var.type));
++        std::string name = "_u" + var.name;
++        if (packed.isStructField())
++            name = "_u" + packed.getParentStructName() + "." + name;
++        if (var.isArray())
++            name += "[" + std::to_string(reg.varyingArrayIndex) + "]";
++        if (IsMatrixType(var.type))
++            name += "[" + std::to_string(reg.varyingRowIndex) + "]";
++        fields << "    ";
++        if (packed.interpolation == sh::INTERPOLATION_FLAT)
++            fields << "nointerpolation ";
++        else if (packed.interpolation == sh::INTERPOLATION_CENTROID)
++            fields << "centroid ";
++        fields << type(var.type, columns) << " v" << index << " : TEXCOORD" << index << ";\n";
++        output << "    output.v" << index << " = " << name << ";\n";
++        if (!packed.vertexOnly())
++        {
++            prologue << "    " << name << " = input.v" << index;
++            if (columns < 4)
++                prologue << "." << std::string("xyz").substr(0, columns);
++            prologue << ";\n";
++        }
++        ++index;
++    }
++    fields << "};\n";
++    output << "\n    return output;\n}";
++    angle::ReplaceSubstring(&vs, "@@ VERTEX OUTPUT @@", output.str());
++    angle::ReplaceSubstring(&ps, "@@ PIXEL MAIN PARAMETERS @@", params);
++    angle::ReplaceSubstring(&ps, "@@ MAIN PROLOGUE @@", prologue.str());
++
++    std::ostringstream targets, copy;
++    targets << "struct PS_OUTPUT\n{\n";
++    auto target = [&](GLenum format, const std::string &name, const std::string &value, size_t slot) {
++        targets << "    " << type(format, VariableComponentCount(format)) << " " << name
++                << " : SV_TARGET" << slot << ";\n";
++        copy << "    output." << name << " = " << value << ";\n";
++    };
++    if (fragment->getCompiledState()->shaderVersion == 100)
++    {
++        // GetDefaultOutputLayoutFromShader starts with the first output.
++        target(GL_FLOAT_VEC4, "gl_Color0", "gl_Color[0]", 0);
++    }
++    else
++    {
++        const auto &outputs = executable.getOutputVariables();
++        const auto &locations = executable.getOutputLocations();
++        for (size_t slot = 0; slot < locations.size(); ++slot)
++        {
++            const auto &loc = locations[slot];
++            if (!loc.used() || loc.index >= outputs.size())
++                continue;
++            const auto &var = outputs[loc.index];
++            std::string name = "out_" + var.name;
++            std::string element = std::to_string(loc.arrayIndex);
++            target(var.getType(), name + (var.isArray() ? element : ""),
++                   name + (var.isArray() ? "[" + element + "]" : ""), 0);
++            break;
++        }
++    }
++    if (ps.find("GL_USES_FRAG_DEPTH") != std::string::npos)
++    {
++        targets << "    float gl_Depth : SV_Depth;\n";
++        copy << "    output.gl_Depth = gl_Depth; \n";
++    }
++    targets << "};\n\nPS_OUTPUT generateOutput()\n{\n    PS_OUTPUT output;\n"
++            << copy.str() << "    return output;\n}\n";
++    angle::ReplaceSubstring(&ps, "@@ PIXEL OUTPUT @@", targets.str());
++
++    auto append = [](Shader *shader, const std::string &input) {
++        std::string &info = *shader->mLdsDebugInfo;
++        const std::string marker = "// COMPILER INPUT HLSL BEGIN\n\n";
++        size_t end = info.rfind("\n// ");
++        if (end != std::string::npos)
++        {
++            size_t start = std::min(info.find(marker), end);
++            info.replace(start, end - start, marker + input + "\n// COMPILER INPUT HLSL END\n");
++        }
++    };
++    append(vertex, "struct VS_OUTPUT\n" + fields.str() + vs);
++    append(fragment, "struct PS_INPUT\n" + fields.str() + "\n" + ps);
++}
++
+ int Shader::getTranslatedSourceWithDebugInfoLength(const Context *context)
+ {
+     resolveCompile(context);
+ 
++    resolveLdsLink(context);
+     const std::string debugInfo = ldsDebugInfo(context);
+     if (debugInfo.empty())
+     {
+@@ -778,6 +996,7 @@
+                                               char *buffer)
+ {
+     resolveCompile(context);
++    resolveLdsLink(context);
+     const std::string debugInfo = ldsDebugInfo(context);
+     GetSourceImpl(debugInfo, bufSize, length, buffer);
+ }
+@@ -852,6 +1071,7 @@
+     mLdsSource = mState.mSource;
+     mLdsOptions = options;
+     mLdsDebugInfo.reset();
++    mLdsPendingLink.reset();
+ 
+     // Find a shader in Blob Cache
+     Compiler *compiler = context->getCompiler();
+--- a/third_party/angle/src/libANGLE/Shader.h
++++ b/third_party/angle/src/libANGLE/Shader.h
+@@ -175,6 +175,12 @@
+ 
+     // Block until compilation is finished and resolve it.
+     void resolveCompile(const Context *context);
++    void trackLdsLink(ShaderProgramID program);
++    static void AppendLdsLinkInfo(const Context *context,
++                                  Shader *vertex,
++                                  Shader *fragment,
++                                  const class ProgramExecutable &executable,
++                                  const class VaryingPacking &packing);
+ 
+     // Writes a shader's binary to the output memory buffer.
+     angle::Result serialize(const Context *context, angle::MemoryBuffer *binaryOut) const;
+@@ -234,6 +240,8 @@
+     std::shared_ptr<const std::string> mLdsSource;
+     ShCompileOptions mLdsOptions;
+     std::optional<std::string> mLdsDebugInfo;
++    std::optional<ShaderProgramID> mLdsPendingLink;
++    void resolveLdsLink(const Context *context);
+ 
+     ShaderProgramManager *mResourceManager;
+ };

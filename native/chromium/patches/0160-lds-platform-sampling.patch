@@ -1,0 +1,54 @@
+LDS-Features: platform_sampling
+--- a/third_party/blink/renderer/core/timing/profiler_group.cc
++++ b/third_party/blink/renderer/core/timing/profiler_group.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "third_party/blink/renderer/core/timing/profiler_group.h"
+ 
++#include "third_party/blink/public/common/lds_api_platform.h"
++
+ #include <algorithm>
+ 
+ #include "base/time/time.h"
+@@ -146,7 +148,11 @@
+ }
+ 
+ base::TimeDelta ProfilerGroup::GetBaseSampleInterval() {
+-  return base::Milliseconds(kBaseSampleIntervalMs);
++  // Local Device Studio (patch 0160). Time::kMinLowResolutionThresholdMs
++  // is declared only in Windows builds.
++  return base::Milliseconds(lds::GetApiPlatform() == lds::ApiPlatform::kWin
++                                ? 16
++                                : kBaseSampleIntervalMs);
+ }
+ 
+ ProfilerGroup::ProfilerGroup(v8::Isolate* isolate)
+@@ -243,13 +249,14 @@
+       // This effectively means that we gather samples at the multiple of the
+       // base sampling interval that's greater than or equal to the requested
+       // interval.
++      const int base_ms = static_cast<int>(GetBaseSampleInterval().InMilliseconds());
+       int effective_sample_interval_ms =
+           static_cast<int>(sample_interval.InMilliseconds());
+-      if (effective_sample_interval_ms % kBaseSampleIntervalMs != 0 ||
++      if (effective_sample_interval_ms % base_ms != 0 ||
+           effective_sample_interval_ms == 0) {
+         effective_sample_interval_ms +=
+-            (kBaseSampleIntervalMs -
+-             effective_sample_interval_ms % kBaseSampleIntervalMs);
++            (base_ms -
++             effective_sample_interval_ms % base_ms);
+       }
+ 
+       auto* profiler = MakeGarbageCollected<Profiler>(
+@@ -309,8 +316,8 @@
+   // interval in the worst case.
+   cpu_profiler_->SetUsePreciseSampling(false);
+ #endif  // BUILDFLAG(IS_WIN)
+-  cpu_profiler_->SetSamplingInterval(kBaseSampleIntervalMs *
+-                                     base::Time::kMicrosecondsPerMillisecond);
++  cpu_profiler_->SetSamplingInterval(
++      static_cast<int>(GetBaseSampleInterval().InMicroseconds()));
+ }
+ 
+ void ProfilerGroup::TeardownV8Profiler() {

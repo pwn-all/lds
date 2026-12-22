@@ -793,7 +793,7 @@ def test_an_arm_devices_js_stack_is_v8s_own_on_an_arm_host(monkeypatch):
     monkeypatch.setattr(emulation, "ARM_HOST", False)  # a Mac host's own suite too
     assert resolve(profile(), {"s1": phone}, host()).env.js_stack_kb == 883  # an x86 host: the device's depth
     monkeypatch.setattr(emulation, "ARM_HOST", True)
-    assert resolve(profile(), {"s1": phone}, host()).env.js_stack_kb == 984  # V8's own
+    assert resolve(profile(), {"s1": phone}, host()).env.js_stack_kb == 952  # Android
     # the launch gives back what the switches' environment and the --lds-* switches take of the renderer's stack
     flags = ["--lds-platform=MacIntel", "--js-flags=--stack-size=984", "--lds-speech-voices=" + "v" * 30000]
     monkeypatch.setattr(emulation.sys, "platform", "darwin")
@@ -825,9 +825,9 @@ def test_an_arm_devices_js_frames_are_arm64s_on_an_x86_host(monkeypatch):
     feats = [*STOCK, "arm64_frames"]
     r = resolve(profile(), {"s1": mac}, host(features=feats))
     assert (r.env.js_stack_kb, r.env.js_arm64_frames) == (979, True)
-    assert "--js-flags=--stack-size=979 --lds-arm64-frames" in emulation.chromium_flags(r.env)
+    assert any(f.startswith("--js-flags=--stack-size=979 --lds-arm64-frames") for f in emulation.chromium_flags(r.env))
     assert resolve(profile(), {"s1": mac}, host(features=feats, os_name="windows")).env.js_stack_kb == 983
-    assert resolve(profile(), {"s1": phone}, host(features=feats)).env.js_stack_kb == 984  # a phone's: not measured
+    assert resolve(profile(), {"s1": phone}, host(features=feats)).env.js_stack_kb == 952
     old = resolve(profile(), {"s1": mac}, host())  # a build without 0115: the x86 scale
     assert (old.env.js_stack_kb, old.env.js_arm64_frames) == (883, False)
     x86 = resolve(profile(), {"s1": snap("windows_chrome_nvidia.json")}, host(features=feats))

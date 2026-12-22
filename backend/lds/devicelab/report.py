@@ -335,6 +335,11 @@ def _same(
         return abs(seen - req) <= max(2, req / 20)  # measured from requestAnimationFrame intervals: never exact
     per_key = ("gpu.webgl.precision", "gpu.webgl2.samples", "gpu.webgl2.msaa_levels", "gpu.webgl.translated_shader",
                "gpu.webgl.dither", "gpu.webgl.filtering", "gpu.extra_parameters")  # fmt: skip
+    if p == "gpu.extra_parameters" and isinstance(req, dict) and isinstance(seen, dict):
+        formats = _dict(seen.get("renderable"))
+        return all(formats.get(k) == v for k, v in _dict(req.get("renderable")).items()) and all(
+            seen.get(k) == v for k, v in req.items() if k != "renderable"
+        )
     if p in per_key and isinstance(req, dict) and isinstance(seen, dict):
         return all(seen.get(k) == x for k, x in req.items())  # the formats (sample counts, language, traits) applied
     if p == "gpu.webgl.math" and isinstance(req, dict) and isinstance(seen, dict):

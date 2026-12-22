@@ -1,12 +1,12 @@
 LDS-Features: windows_audio_period
 --- a/content/renderer/media/renderer_webaudiodevice_impl.cc
 +++ b/content/renderer/media/renderer_webaudiodevice_impl.cc
-@@ -214,6 +214,23 @@
+@@ -214,6 +214,21 @@
        return scaled_default_buffer_size;
      }
    }
-+  // WASAPI playback and exact hints use multiples of the default period.
-+  // Keep the minimum period for the IAudioClient3 low latency case.
++  // WASAPI playback and exact hints use multiples of the default period,
++  // which is also the shortest one of most drivers (IAudioClient3).
 +  if (blink::lds::GetApiPlatform() == blink::lds::ApiPlatform::kWin) {
 +    const int period = scaled_default_buffer_size;
 +    if (latency_hint.Category() == WebAudioLatencyHint::kCategoryBalanced) {
@@ -15,10 +15,8 @@ LDS-Features: windows_audio_period
 +    if (latency_hint.Category() == WebAudioLatencyHint::kCategoryPlayback) {
 +      return std::ceil(0.02 * resolved_context_sample_rate / period) * period;
 +    }
-+    if (latency_hint.Category() == WebAudioLatencyHint::kCategoryExact &&
-+        std::round(latency_hint.Seconds() * resolved_context_sample_rate) >
-+            period) {
-+      min_buffer_size = period;
++    if (latency_hint.Category() == WebAudioLatencyHint::kCategoryExact) {
++      min_buffer_size = max_buffer_size = period;
 +    }
 +  }
 +

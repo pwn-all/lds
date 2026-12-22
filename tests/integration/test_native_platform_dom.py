@@ -222,6 +222,7 @@ async def test_form_patterns(tmp_path, origin, platform, language):
                 assert "April 2024" in month
             else:  # macOS keeps the locale's own small letter, the others show the name standing alone
                 assert ("апрель 2024" if platform == "macos" else "Апрель 2024") in month
+                assert ("г." in month) == (platform != "windows")  # Windows' own pattern ends with the year
             suffix = ("\u202fPM" if platform == "android" else " PM") if en else ""
             prefix = day + (" " if platform == "windows" else ", ")
             for i, message in enumerate(times):

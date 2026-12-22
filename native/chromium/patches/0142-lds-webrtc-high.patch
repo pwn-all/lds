@@ -75,17 +75,17 @@ LDS-Features: webrtc_high
        const webrtc::SdpVideoFormat& format,
        std::optional<std::string> scalability_mode,
        std::optional<webrtc::Resolution> resolution) const override {
-+    // MediaCapabilities can ask for Constrained High (640c) when the
-+    // sender lists High (6400). Both accept the same software CBP stream.
++    // MediaCapabilities may ask for a profile the sender does not list. The
++    // software factory takes the nearest format of that name for it, so the
++    // device answers with its software encoder when it has one of the name.
 +    if (media::LdsWebRtcCodecsFromSwitch() &&
-+        base::EqualsCaseInsensitiveASCII(format.name, webrtc::kH264CodecName) &&
 +        !LdsDeviceHas(format, /*send=*/true)) {
-+      auto high = webrtc::CreateH264Format(webrtc::H264Profile::kProfileHigh,
-+                                          webrtc::H264Level::kLevel3_1, "1");
-+      auto constrained = webrtc::CreateH264Format(
-+          webrtc::H264Profile::kProfileConstrainedHigh, webrtc::H264Level::kLevel3_1, "1");
-+      if (constrained.IsSameCodec(format) && LdsDeviceHas(high, /*send=*/true)) {
-+        return software_encoder_factory_.QueryCodecSupport(format, scalability_mode, resolution);
++      for (const auto& software : LdsDeviceFormats(
++               software_encoder_factory_.GetSupportedFormats(), /*send=*/true)) {
++        if (base::EqualsCaseInsensitiveASCII(software.name, format.name)) {
++          return software_encoder_factory_.QueryCodecSupport(
++              format, scalability_mode, resolution);
++        }
 +      }
 +    }
      if (!LdsDeviceHas(format, /*send=*/true)) {  // patch 0087: MediaCapabilities' webrtc answers

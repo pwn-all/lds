@@ -418,6 +418,7 @@ PATCH_FEATURES = {
     "path_coverage_apple": "LDS_PATH_COVERAGE",  # 0086: a path's anti-aliasing as CoreGraphics' (=apple)
     "ice_ports": "LDS_ICE_PORTS",  # 0125: Apple devices use the high UDP port range
     "safari_rtc": "LDS_SAFARI_RTC",  # 0126: the Safari RTP profile on every Apple device
+    "safari_lan_candidates": "LDS_RTC_LAN_ADDRESS",  # 0237: a host candidate's address after capture permission
     "safari_rtc_codecs": "LDS_WEBRTC_CODECS",  # 0130: captured audio/video codecs and extensions by direction
     "fingerprinting_protections": "LDS_FINGERPRINTING_PROTECTIONS",  # 0087: Safari's own fingerprinting protection
     "fingerprinting_protections_ios": "LDS_FINGERPRINTING_PROTECTIONS",  # 0103: an iPhone's (=ios, iOS's screen rule)
@@ -772,6 +773,13 @@ def available() -> bool:
     return status()[0] == "ok"
 
 
+def lan_address(env: dict[str, Any]) -> str:
+    """LDS_RTC_LAN_ADDRESS: the profile's own address on a home network, the same in every session."""
+    own = env.get("noise_seed") or json.dumps(env, sort_keys=True, default=str)
+    net, host = hashlib.sha256(f"lds-lan/{own}".encode()).digest()[:2]
+    return f"192.168.{net}.{2 + host % 252}"
+
+
 def noise_key(seed: str) -> str:
     """LDS_NOISE_KEY for a profile noise seed: K = U64LE(HMAC-SHA256(seed, "lds-noise/profile/v1")[0:8]), the key
     LDS Chromium patch 0007 derives from --lds-farbling-seed, as 16 lowercase hex digits."""
@@ -928,6 +936,8 @@ def engine_env(
             out["LDS_FONT_RENDER"] = "system"
     if "safari_ui_strings" in features and (ui_loc := env.get("locale") or (env.get("languages") or [None])[0]):
         out["LDS_UI_LOCALE"] = str(ui_loc)  # 0121: localized validation and form control strings
+    if "LDS_SAFARI_RTC" in out and "safari_lan_candidates" in features:
+        out["LDS_RTC_LAN_ADDRESS"] = lan_address(env)  # 0237
     return out
 
 
@@ -1884,7 +1894,8 @@ def _launch(
     procenv.pop("LDS_EXTERNAL_TEXTURE", None)
     for var in ("LDS_GPU_ARITHMETIC", "LDS_SAFARI_GPU", "LDS_SWIFTSHADER_FP16"):
         procenv.pop(var, None)
-    for var in ("LDS_WEBRTC_UDP_RELAY", "LDS_NEXT_HOP_HEADER", "LDS_ICE_PORTS", "LDS_SAFARI_RTC", "LDS_WEBRTC_CODECS"):
+    for var in ("LDS_WEBRTC_UDP_RELAY", "LDS_NEXT_HOP_HEADER", "LDS_ICE_PORTS", "LDS_SAFARI_RTC", "LDS_WEBRTC_CODECS",
+                "LDS_RTC_LAN_ADDRESS"):  # fmt: skip
         procenv.pop(var, None)
     if proxy:  # WebKit's DNS prefetch asks the default GProxyResolver (libproxy: these variables), not the WebContext:
         procenv = {k: v for k, v in procenv.items() if k.lower() not in ("http_proxy", "https_proxy", "no_proxy")}

@@ -198,3 +198,12 @@ The companion Dawn patch `dawn/0232-lds-automatic-layout.patch` limits
 automatically inferred layouts to the requested device's bind group count.
 Include the Dawn dependency rebuild when installing 0231. A device with the
 default four groups otherwise rejects the internal array of sixteen slots.
+
+## Host candidates after capture permission on Linux
+
+Patch 0237 adds `safari_lan_candidates`. Safari stops hiding the device's
+addresses from a page the person let use a camera or microphone. There
+`LDS_RTC_LAN_ADDRESS`, an address on a home network made for the profile,
+stands in place of the mDNS name in the candidates and descriptions. Two
+connections of one page still reach each other through it. It is never an
+address of the machine and nothing is sent to it.

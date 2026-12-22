@@ -1,0 +1,173 @@
+Subject: [PATCH] LDS: give a page with capture permission a home address, as Safari does
+
+LDS-Features: safari_lan_candidates
+--- a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerIceAgent.cpp
++++ b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerIceAgent.cpp
+@@ -82,6 +82,7 @@ struct LDSLocalIcePeer {
+     String address;
+     unsigned stream;
+     GThreadSafeWeakPtr<WebKitGstIceAgent> agent;
++    const void* owner; // agents that show the host's address share one name
+ };
+ 
+ static Lock ldsPeerLock;
+@@ -102,7 +103,7 @@ typedef struct _WebKitGstIceAgentPrivate {
+     {
+         if (!ldsMdnsName.isEmpty() && ldsSafariIce()) {
+             Locker locker { ldsPeerLock };
+-            ldsIcePeers().removeAllMatching([&](const auto& peer) { return peer.name == ldsMdnsName; });
++            ldsIcePeers().removeAllMatching([&](const auto& peer) { return peer.owner == this; });
+         }
+         if (onCandidateNotify)
+             onCandidateNotify(onCandidateData);
+@@ -143,6 +144,7 @@ typedef struct _WebKitGstIceAgentPrivate {
+     GRefPtr<GSource> recvSource;
+     bool forceRelay { false };
+     String ldsMdnsName;
++    std::atomic<bool> ldsShowsHostAddress { false };
+     Lock ldsTlsLock;
+     HashMap<String, String> ldsTlsNames WTF_GUARDED_BY_LOCK(ldsTlsLock); // LDS (0083): a turns: server's address -> its URL host
+ } WebKitGstIceAgentPrivate;
+@@ -172,20 +174,28 @@ static bool ldsObfuscatesCandidates()
+     return enabled;
+ }
+ 
+-static String ldsCandidateForPage(String& mdnsName, const String& candidate)
++// The address a page with capture permission gets in place of the mDNS name, as in Safari: the profile's own on a home
++// network (LDS_RTC_LAN_ADDRESS), never an address of this machine.
++static String ldsLanAddress()
+ {
++    return String::fromUTF8(g_getenv("LDS_RTC_LAN_ADDRESS"));
++}
++
++static String ldsCandidateForPage(String& mdnsName, const String& candidate, const String& lanAddress)
++{
++    bool showsAddress = !lanAddress.isEmpty() && (mdnsName.isEmpty() || mdnsName == lanAddress);
+     auto tokens = candidate.split(' ');
+     if (tokens.size() < 8 || tokens[6] != "typ"_s)
+         return candidate;
+     if (tokens[7] == "host"_s) {
+         if (mdnsName.isEmpty())
+-            mdnsName = makeString(createVersion4UUIDString(), ".local"_s);
++            mdnsName = showsAddress ? lanAddress : makeString(createVersion4UUIDString(), ".local"_s);
+         tokens[4] = mdnsName;
+     }
+     for (size_t i = 8; i + 1 < tokens.size(); i++) {
+         if (tokens[i] == "raddr"_s)
+-            tokens[i + 1] = "0.0.0.0"_s;
+-        else if (tokens[i] == "rport"_s)
++            tokens[i + 1] = showsAddress ? lanAddress : "0.0.0.0"_s;
++        else if (tokens[i] == "rport"_s && !showsAddress)
+             tokens[i + 1] = "0"_s;
+     }
+     if (ldsSafariIce()) {
+@@ -567,7 +577,7 @@ static void webkitGstWebRTCIceAgentAddCandidate(GstWebRTCICE* ice, GstWebRTCICES
+     CString localCandidate;
+     if (ldsSafariIce() && ldsObfuscatesCandidates()) {
+         auto parts = String::fromUTF8(candidateSdp).split(' ');
+-        if (parts.size() >= 8 && parts[4].endsWith(".local"_s) && parts[7] == "host"_s) {
++        if (parts.size() >= 8 && (parts[4].endsWith(".local"_s) || parts[4] == ldsLanAddress()) && parts[7] == "host"_s) {
+             Locker locker { ldsPeerLock };
+             auto address = makeString("192.0.2.1:"_s, parts[5]);
+             if (ldsIcePeers().containsIf([&](const auto& peer) { return peer.name == parts[4] && peer.address == address; })) {
+@@ -1014,6 +1024,11 @@ void webkitGstWebRTCIceAgentWakeup(WebKitGstIceAgent* agent)
+     g_main_context_wakeup(agent->priv->runLoop->mainContext());
+ }
+ 
++void webkitGstWebRTCIceAgentShowHostAddress(WebKitGstIceAgent* agent)
++{
++    agent->priv->ldsShowsHostAddress = true;
++}
++
+ void webkitGstWebRTCIceAgentGatheringDoneForStream(WebKitGstIceAgent* agent, unsigned streamId)
+ {
+     findStreamAndApply(agent, streamId, [](const auto* stream) {
+@@ -1062,10 +1077,10 @@ void webkitGstWebRTCIceAgentLocalCandidateGatheredForStream(WebKitGstIceAgent* a
+         ASSERT(startsWith(sdp.span(), "a="_s));
+         String strippedSdp(sdp.span().subspan(2));
+         if (ldsObfuscatesCandidates())
+-            strippedSdp = ldsCandidateForPage(priv->ldsMdnsName, strippedSdp);
++            strippedSdp = ldsCandidateForPage(priv->ldsMdnsName, strippedSdp, priv->ldsShowsHostAddress ? ldsLanAddress() : String());
+         if (ldsSafariIce() && ldsObfuscatesCandidates() && local.candidate_type == RICE_CANDIDATE_TYPE_HOST) {
+             Locker peerLocker { ldsPeerLock };
+-            ldsIcePeers().append(LDSLocalIcePeer { priv->ldsMdnsName.isolatedCopy(), riceAddressToString(local.address), streamId, GThreadSafeWeakPtr(agent) });
++            ldsIcePeers().append(LDSLocalIcePeer { priv->ldsMdnsName.isolatedCopy(), riceAddressToString(local.address), streamId, GThreadSafeWeakPtr(agent), priv });
+         }
+         priv->onCandidate(GST_WEBRTC_ICE(agent), streamId, strippedSdp.utf8().data(), priv->onCandidateData);
+         webkitGstWebRTCIceStreamAddLocalGatheredCandidate(stream, candidate.gathered);
+--- a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerIceAgent.h
++++ b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerIceAgent.h
+@@ -126,6 +126,7 @@ GstWebRTCICETransport *webkitGstWebRTCIceAgentCreateTransport(WebKitGstIceAgent*
+ void webkitGstWebRTCIceAgentSend(WebKitGstIceAgent*, unsigned, WebCore::RTCIceProtocol, String&& from, String&& to, WebCore::SharedMemory::Handle&&);
+ 
+ void webkitGstWebRTCIceAgentWakeup(WebKitGstIceAgent*);
++void webkitGstWebRTCIceAgentShowHostAddress(WebKitGstIceAgent*); // Local Device Studio (0237)
+ void webkitGstWebRTCIceAgentGatheringDoneForStream(WebKitGstIceAgent*, unsigned);
+ void webkitGstWebRTCIceAgentLocalCandidateGatheredForStream(WebKitGstIceAgent*, unsigned, RiceAgentGatheredCandidate&);
+ void webkitGstWebRTCIceAgentComponentStateChangedForStream(WebKitGstIceAgent*, unsigned, RiceAgentComponentStateChange&);
+--- a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerMediaEndpoint.cpp
++++ b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerMediaEndpoint.cpp
+@@ -358,6 +358,18 @@ bool GStreamerMediaEndpoint::initializePipeline()
+     return true;
+ }
+ 
++void GStreamerMediaEndpoint::ldsShowHostAddress()
++{
++#if USE(LIBRICE) && GST_CHECK_VERSION(1, 20, 0)
++    if (!m_webrtcBin)
++        return;
++    GRefPtr<GstWebRTCICE> agent;
++    g_object_get(m_webrtcBin.get(), "ice-agent", &agent.outPtr(), nullptr);
++    if (agent && WEBKIT_IS_GST_WEBRTC_ICE_BACKEND(agent.get()))
++        webkitGstWebRTCIceAgentShowHostAddress(WEBKIT_GST_WEBRTC_ICE_BACKEND(agent.get()));
++#endif
++}
++
+ void GStreamerMediaEndpoint::teardownPipeline()
+ {
+     ASSERT(m_pipeline);
+--- a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerMediaEndpoint.h
++++ b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerMediaEndpoint.h
+@@ -59,6 +59,7 @@ public:
+     ~GStreamerMediaEndpoint();
+ 
+     bool setConfiguration(MediaEndpointConfiguration&);
++    void ldsShowHostAddress();
+     void restartIce();
+ 
+     void doSetLocalDescription(const RTCSessionDescription*);
+--- a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerPeerConnectionBackend.cpp
++++ b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerPeerConnectionBackend.cpp
+@@ -113,7 +113,7 @@ GStreamerPeerConnectionBackend::GStreamerPeerConnectionBackend(RTCPeerConnection
+     , m_udpPortsRange(WTF::move(udpPortsRange))
+     , m_endpoint(GStreamerMediaEndpoint::create(*this))
+ {
+-    disableICECandidateFiltering();
++    PeerConnectionBackend::disableICECandidateFiltering();
+ 
+ #if !RELEASE_LOG_DISABLED && !defined(GST_DISABLE_GST_DEBUG)
+     // PeerConnectionBackend relies on the Document logger, so to prevent duplicate messages in case
+@@ -126,6 +126,13 @@ GStreamerPeerConnectionBackend::GStreamerPeerConnectionBackend(RTCPeerConnection
+ #endif
+ }
+ 
++// Local Device Studio (0237): capture permission, or a page that has it, lifts the filter.
++void GStreamerPeerConnectionBackend::disableICECandidateFiltering()
++{
++    PeerConnectionBackend::disableICECandidateFiltering();
++    m_endpoint->ldsShowHostAddress();
++}
++
+ GStreamerPeerConnectionBackend::~GStreamerPeerConnectionBackend()
+ {
+ #if !RELEASE_LOG_DISABLED && !defined(GST_DISABLE_GST_DEBUG)
+--- a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerPeerConnectionBackend.h
++++ b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerPeerConnectionBackend.h
+@@ -58,6 +58,7 @@ public:
+ private:
+     void prepareForClose() final;
+     void close() final;
++    void disableICECandidateFiltering() final;
+     void doCreateOffer(RTCOfferOptions&&) final;
+     void doCreateAnswer(RTCAnswerOptions&&) final;
+     void doSetLocalDescription(const RTCSessionDescription*) final;

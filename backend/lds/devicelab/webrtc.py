@@ -54,8 +54,8 @@ SAFARI_ICE = {"types": ["host"], "protocols": ["udp"], "host": ["mdns"], "raddr_
 # filtering for a page with capture permission (RTCController), so the device's shape lists its own LAN address
 CAPTURE_HOSTS = (
     "; the device's page saw {device}: with capture permission (the capture page opens the camera first) Safari lists "
-    "the device's own addresses, without it an mDNS name; a session's page gets the mDNS name either way, never an "
-    "address of this host or a made-up one"
+    "the device's own addresses, without it an mDNS name; this check asks for no permission, and with it a session's "
+    "page gets a home address made for the profile (0237; else the name either way), never an address of this host"
 )
 # call_async body: the candidates of a data-channel offer (with one STUN server when set), at most 8 s
 PROBE = """const servers = __STUN__ ? [{urls: 'stun:' + __STUN__}] : [];

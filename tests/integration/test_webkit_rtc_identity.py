@@ -117,7 +117,7 @@ def stable(sdp):
     return ["o=-" if s.startswith("o=- ") else s for s in sdp.splitlines() if not s.startswith(transient)]
 
 
-def run(address, script, device=None, version="27.3"):
+def run(address, script, device=None, version="27.3", **more):
     safari.needs("safari_rtc", "0126")
     safari.needs("ice_ports", "0125")
     # Two peers in the same web process, no external STUN or TURN server.
@@ -131,6 +131,7 @@ def run(address, script, device=None, version="27.3"):
         timeout_ms=60000,
         build_features=("webrtc",),
         webrtc_relay=1,
+        **more,
     )
     return json.loads(result["result"])
 
@@ -211,6 +212,45 @@ def test_safari_offer_and_candidates(url):
         # the page's candidate names the session it belongs to, the line in the description does not
         assert f" generation 0 ufrag {ufrag} network-cost 999" in candidate
         assert "a=" + candidate.replace(f" ufrag {ufrag}", "") in section
+
+
+ADDRESSES = """
+const hosts = async () => {
+    const a = new RTCPeerConnection(), b = new RTCPeerConnection(), seen = [];
+    a.onicecandidate = b.onicecandidate = ({candidate: c}) => c?.type === 'host' && seen.push(c.address);
+    let message = '';
+    b.ondatachannel = e => e.channel.onmessage = m => message = m.data;
+    const dc = a.createDataChannel('loop');
+    dc.onopen = () => dc.send('loopback');
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+    const gather = async (pc, desc) => {
+        await pc.setLocalDescription(desc);
+        for (let i = 0; i < 100 && !pc.localDescription.sdp.includes('a=candidate:'); ++i) await sleep(50);
+        return pc.localDescription;
+    };
+    await b.setRemoteDescription(await gather(a, await a.createOffer()));
+    await a.setRemoteDescription(await gather(b, await b.createAnswer()));
+    for (let i = 0; i < 80 && !message; ++i) await sleep(100);
+    const lines = a.localDescription.sdp.split('\\r\\n').filter(l => / typ host/.test(l)).map(l => l.split(' ')[4]);
+    a.close(); b.close();
+    return [[...new Set(seen)], [...new Set(lines)], message];
+};
+const before = await hosts();
+(await navigator.mediaDevices.getUserMedia({audio: true})).getTracks().forEach(t => t.stop());
+return JSON.stringify([before, await hosts(), await hosts()]);
+"""
+
+
+def test_home_address_after_capture_permission(url):
+    """0237: an mDNS name until the page may use a microphone, then the profile's own address, and the peers connect."""
+    safari.needs("safari_lan_candidates", "0237")
+    before, *after = run(url, ADDRESSES, permissions={"microphone": "granted"})
+    assert len(before[0]) == 2 and all(name.endswith(".local") for name in before[0] + before[1])
+    assert before[2] == "loopback"
+    for hosts, lines, message in after:
+        assert hosts == lines and len(hosts) == 1 and hosts[0].startswith("192.168."), hosts
+        assert message == "loopback"
+    assert after[0] == after[1]
 
 
 MIDS = """

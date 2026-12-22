@@ -194,3 +194,17 @@ async def test_stun_fallback_preserves_local_port_until_a_mapping_is_known(monke
             relay._stun_ports[key] = mapped
         relay._stun(key, "192.0.2.5", 3478, b"", b"x" * 12)
         assert udp_relay._mapped_port(await asyncio.wait_for(replies.get(), 1)) == (mapped or key[1])
+
+
+def test_lan_address_belongs_to_the_profile():
+    """0237: one home address per profile, the same in every session; none without Safari's RTC."""
+    have = RTC | {"safari_lan_candidates"}
+    first, second = ({"platform": "MacIntel", "noise_seed": seed * 32} for seed in ("ab", "cd"))
+    address = webkit.engine_env(first, features=have)["LDS_RTC_LAN_ADDRESS"]
+    assert address == webkit.engine_env({**first, "locale": "ru-RU"}, features=have)["LDS_RTC_LAN_ADDRESS"]
+    assert address != webkit.engine_env(second, features=have)["LDS_RTC_LAN_ADDRESS"]
+    for number in range(300):
+        parts = webkit.lan_address({"platform": "iPhone", "number": number}).split(".")
+        assert parts[:2] == ["192", "168"] and 0 <= int(parts[2]) <= 255 and 2 <= int(parts[3]) <= 253
+    assert "LDS_RTC_LAN_ADDRESS" not in webkit.engine_env(first, features=RTC)
+    assert "LDS_RTC_LAN_ADDRESS" not in webkit.engine_env({"platform": "Linux"}, features=have)

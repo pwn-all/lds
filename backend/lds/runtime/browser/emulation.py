@@ -1202,6 +1202,7 @@ BUILD_ONLY_FEATURES = frozenset(
         "android_audio_period",  # patch 0149: Android's interactive and RTC output periods
         "mac_audio_period",  # patch 0143, --lds-api-platform=mac uses CoreAudio's buffer limit
         "profile_hyphenation",  # patch 0151: Mac dictionaries and Android Polish via --lds-api-platform
+        "bionic_path_length",  # patch 0152: --lds-libm=bionic for Blink path traversal
         "mac_hyphenation",  # patch 0144, --lds-api-platform=mac limits Minikin dictionaries
         "apple_shader_round",  # patch 0145, Metal rounding of exact halves with math_precise
         "coretext_miss_cache",  # patch 0135: remember absent PostScript names during CoreText fallback

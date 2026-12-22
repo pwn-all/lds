@@ -801,3 +801,24 @@ async def test_profile_dictionary_breaks(api, container, page, platform):
         assert {k: result[k] for k in expected} == expected
     finally:
         await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})
+
+
+@pytest.mark.skipif("bionic_path_length" not in MANIFEST.get("features", []), reason="needs Bionic path lengths")
+@pytest.mark.parametrize("platform", ["android", "macos"])
+async def test_svg_path_distances(api, container, page, platform):
+    p, sock = await start(api, container, identity(platform))
+    try:
+        assert (await control.call(sock, "navigate", {"url": page}))["ok"]
+        result = await run(sock, """(() => {
+          const path = document.createElementNS('http://www.w3.org/2000/svg','path')
+          path.setAttribute('d','M10,80 Q52.5,10 95,80 T180,80')
+          const pt = path.getPointAtLength(path.getTotalLength()/3)
+          path.setAttribute('d','M20,20 A30,50 30 1,0 100,100')
+          return [pt.x, pt.y, path.getTotalLength()]
+        })()""")
+        assert result == {
+            "android": [70.30093383789062, 51.14019775390625, 235.5672607421875],
+            "macos": [70.3009262084961, 51.140193939208984, 235.56723022460938],
+        }[platform]
+    finally:
+        await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})

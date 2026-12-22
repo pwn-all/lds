@@ -452,3 +452,50 @@ def test_wasm_nan_is_an_architecture_fallback_for_the_device_class():
                                 "method": "api", "source": "", "value": 255, "note": ""})
     explicit, _ = plan(doc)
     assert explicit.env.default_nan == "x86"
+
+
+def test_android_runtime_features_and_destination_resampling():
+    desktop = {"InstallElement", "WebAppInstallation", "WebSpeechTimestamps", "WebAudioBypassOutputBuffering"}
+    table = {"Android": [], "Linux": sorted(desktop), "Mac": sorted(desktop)}
+    e = env(**ANDROID)
+    assert emulation.blink_features(e, table, frozenset()) == ([], sorted(desktop))
+    assert emulation.blink_features(env(**MAC), table, frozenset()) == ([], [])
+    off = next(s for s in emulation.chromium_flags(e) if s.startswith("--disable-features="))
+    android = {"InstallElement", "WebAppInstallation", "WebAudioRemoveAudioDestinationResampler"}
+    assert android <= set(off.partition("=")[2].split(","))
+    assert not any(f in s for s in emulation.chromium_flags(env(**MAC)) for f in android)
+
+
+@pytest.mark.parametrize(("platform", "renderer", "want"), [
+    (MAC, "ANGLE (Apple, ANGLE Metal Renderer: Apple M4)", 16),
+    (ANDROID, "ANGLE (ARM, Mali-G715, OpenGL ES 3.2)", 16),
+    (ANDROID, "NVIDIA Tegra", 16), (ANDROID, "Adreno (TM) 740", 256), (WINDOWS, "Intel", 256),
+])
+def test_webgl_alignment_defaults_and_independent_webgpu_limit(platform, renderer, want):
+    e = env(**platform, webgl="swiftshader", webgl_identity={"mode": "device", "unmasked_renderer": renderer},
+            webgpu="gpu", webgpu_caps={"limits": {"minUniformBufferOffsetAlignment": 256}})
+    assert emulation.uniform_alignment(e) == want
+    assert ("ubo16" in switches(e).get("lds-swiftshader", "")) == (want == 16)
+    assert "ubo16" not in switches(e, ALL - {"swiftshader_ubo"}).get("lds-swiftshader", "")
+    assert b64(switches(e)["lds-webgpu-caps"])["limits"] == {"minUniformBufferOffsetAlignment": 256}
+
+
+@pytest.mark.parametrize("alignment", [16, 32, 64, 128, 256, 17, "16"])
+def test_captured_uniform_alignment_overrides_the_gpu_class(alignment):
+    from tests.unit.test_swiftshader_class import with_obs
+    from tests.unit.test_webgl_device_caps import host, no_gpu, pixel
+    from tests.unit.test_webgl_device_caps import plan as gpu_plan
+
+    key = "UNIFORM_BUFFER_OFFSET_ALIGNMENT"
+    doc = with_obs(pixel(), **{"gpu:extra_parameters": {key: alignment, "RED_BITS": 8}})
+    r, rows = gpu_plan(doc, host(no_gpu(), ALL))
+    if alignment in (17, "16"):
+        assert "gpu.extra_parameters" not in rows
+        return
+    assert r.env.webgl_render.uniform_alignment == alignment
+    row = rows["gpu.extra_parameters"]
+    assert row.requested == {key: alignment} and row.plan == "APPLY"
+    assert _same(row, observed(doc, row), doc, r.env, "", None)
+    e = r.env.model_copy(update={"webgl": "swiftshader"})
+    mode = switches(e).get("lds-swiftshader", "")
+    assert (f"ubo{alignment}" in mode) == (alignment != 256)

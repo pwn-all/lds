@@ -604,6 +604,7 @@ USES = {
     "webgl_max_contexts": _has("lds-webgl-max-contexts"),
     "media_hw": _has("lds-media-hw"),
     # SwiftShader as the class (patches 0023, 0024): the bucket's limits above its stock ones, Android's binary16
+    "swiftshader_ubo": lambda r: "ubo16" in r.switches.get("lds-swiftshader", "").split(","),
     "swiftshader_limits": lambda r: "limits" in r.switches.get("lds-swiftshader", "").split(","),
     "swiftshader_fp16": lambda r: "fp16" in r.switches.get("lds-swiftshader", "").split(","),
     "angle_precision_highp": lambda r: "--disable-angle-features=enablePrecisionQualifiers" in r.args,
@@ -767,7 +768,7 @@ async def test_launch_uses_every_feature_of_the_rm_build(api, container, tmp_pat
         (socks_udp, everything, no_gpu),  # WebGL auto: SwiftShader with the software bucket's identity
         (None, {"webrtc_policy": "off", "battery": "host"}, None),  # a desktop's battery: on mains
         (None, {"webgl_identity": {"mode": "masked"}}, None),  # GPU not checked: no bucket, empty GPUAdapterInfo
-        (None, {"shader_precision": "highp", "webgl_render": {"math_precise": True, "tan_rcp": True}},
+        (None, {"shader_precision": "highp", "webgl_render": {"math_precise": True, "tan_rcp": True, "uniform_alignment": 16}},
          no_gpu),  # a desktop class on SwiftShader: mediump as highp; an Apple GPU's sin, a Mali's tan
         (None, {"webgl_identity": {"mode": "device", "unmasked_renderer": MAC_RENDERER,  # Metal translations
                                    "power": {"high-performance": {"unmasked_renderer": AMD_RENDERER}}}}, None),

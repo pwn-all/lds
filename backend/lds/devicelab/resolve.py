@@ -4768,6 +4768,27 @@ class _Builder:
                 self.row("webgl", f"gpu.{k}", v, plan="UNSUPPORTED", reason=why, alternative=BUILD_ALT)
             return
         render: dict[str, Any] = {}
+        extra = self.val("gpu", "extra_parameters")
+        alignment = extra.get("UNIFORM_BUFFER_OFFSET_ALIGNMENT") if isinstance(extra, dict) else None
+        if webgl2 and isinstance(alignment, int) and alignment in (16, 32, 64, 128, 256):
+            if "swiftshader_ubo" in self.host.features:
+                render["uniform_alignment"] = alignment
+                self.row(
+                    "webgl",
+                    "gpu.extra_parameters",
+                    extra,
+                    {"UNIFORM_BUFFER_OFFSET_ALIGNMENT": alignment},
+                    key="webgl_render",
+                    reason="SwiftShader uniform buffer descriptor alignment (patch 0148)",
+                )
+            elif alignment != 256:
+                self.row(
+                    "webgl",
+                    "gpu.extra_parameters",
+                    extra,
+                    plan="UNSUPPORTED",
+                    reason="this build needs swiftshader_ubo to change the 256-byte alignment",
+                )
         default = f"{NOT_CAPTURED}; LDS's defaults apply: "
         dither = vals["webgl.dither"]
         if isinstance(dither, dict) and all(isinstance(dither.get(f), bool) for f in DITHER_FORMATS):

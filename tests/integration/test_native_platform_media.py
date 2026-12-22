@@ -610,3 +610,85 @@ async def test_math_cold_optimized_and_worker(api, container, page, platform):
             assert css["tan"] == [0,0,-0.5,1,-0.5,-5.5,0,0,1,0,-0.5,1,0,-42,1,0]
     finally:
         await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})
+
+
+UNIFORM_DRAW = r"""(async () => {
+  const gl = document.createElement("canvas").getContext("webgl2")
+  const program = gl.createProgram()
+  for (const [type, body] of [
+    [gl.VERTEX_SHADER, 'void main(){gl_Position=vec4(0,0,0,1);gl_PointSize=1.;}'],
+    [gl.FRAGMENT_SHADER, 'precision highp float;layout(std140) uniform Color {vec4 value;};out vec4 color;void main(){color=value;}']
+  ]) {
+    const shader = gl.createShader(type)
+    gl.shaderSource(shader, "#version 300 es\n" + body)
+    gl.compileShader(shader)
+    gl.attachShader(program, shader)
+  }
+  gl.linkProgram(program)
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw Error(gl.getProgramInfoLog(program))
+  gl.useProgram(program)
+  gl.uniformBlockBinding(program, gl.getUniformBlockIndex(program, "Color"), 0)
+  const b = gl.createBuffer(), u = gl.UNIFORM_BUFFER
+  gl.bindBuffer(u,b)
+  gl.bufferData(u,512,gl.STATIC_DRAW)
+  gl.bufferSubData(u,16,new Float32Array([0,1,0,1]))
+  gl.bufferSubData(u,256,new Float32Array([1,0,0,1]))
+  gl.viewport(0,0,1,1)
+  const draw = offset => {
+    gl.bindBufferRange(u,0,b,offset,16)
+    const error = gl.getError()
+    if (error) return error
+    gl.drawArrays(gl.POINTS,0,1)
+    const pixel = new Uint8Array(4)
+    gl.readPixels(0,0,1,1,gl.RGBA,gl.UNSIGNED_BYTE,pixel)
+    return Array.from(pixel)
+  }
+  const adapter = await navigator.gpu.requestAdapter()
+  return [gl.getParameter(gl.UNIFORM_BUFFER_OFFSET_ALIGNMENT),draw(256),draw(16),draw(4),
+          adapter.limits.minUniformBufferOffsetAlignment]
+})()"""
+
+
+@pytest.mark.skipif("swiftshader_ubo" not in MANIFEST.get("features", []), reason="needs SwiftShader UBO offsets")
+@pytest.mark.parametrize("alignment", [16, 256])
+async def test_webgl_uniform_offset_and_webgpu_limit(api, container, page, alignment):
+    env = {**identity("macos"), "webgl_render": {"uniform_alignment": alignment}, "webgpu": "gpu",
+           "webgpu_caps": {"limits": {"minUniformBufferOffsetAlignment": 256}}, "noise": "device"}
+    p, sock = await start(api, container, env)
+    try:
+        assert (await control.call(sock, "navigate", {"url": page}))["ok"]
+        invalid = 0x0501
+        assert await run(sock, UNIFORM_DRAW) == [
+            alignment, [255, 0, 0, 255], [0, 255, 0, 255] if alignment == 16 else invalid, invalid, 256
+        ]
+    finally:
+        await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})
+
+
+@pytest.mark.skipif("android_audio_period" not in MANIFEST.get("features", []), reason="needs Android audio periods")
+async def test_android_installation_and_audio_periods(api, container, page):
+    env = {**identity("android"), **PHONE, "audio_output": {"sample_rate": 48000, "channels": 2, "buffer_frames": 240}}
+    p, sock = await start(api, container, env)
+    try:
+        assert (await control.call(sock, "navigate", {"url": page}))["ok"]
+        seen = await run(sock, """(async () => {
+          const frames = async (latencyHint,sampleRate) => {
+            const c = new AudioContext({latencyHint,sampleRate})
+            const n = Math.round(c.baseLatency*c.sampleRate)
+            await c.close()
+            return n
+          }
+          const result = [await frames('balanced',48000)]
+          for (const rate of [8000,16000,22050,44100,48000,96000,192000])
+            result.push(await frames('interactive',rate))
+          function features(w) {
+            const p = w.document.featurePolicy
+            return ['HTMLInstallElement' in w,'InstallResultEvent' in w,
+                    p.features().includes('web-app-installation')]
+          }
+          const frame = document.body.appendChild(document.createElement('iframe'))
+          return [features(window),features(frame.contentWindow),result]
+        })()""")
+        assert seen == [[False] * 3, [False] * 3, [960] + [240] * 7]
+    finally:
+        await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})

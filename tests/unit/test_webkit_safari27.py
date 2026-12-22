@@ -124,9 +124,11 @@ def test_user_agent_fallback_without_key_lists(version, modern, crios):
         _, prefs = webkit.device_switches(d, have)
         enabled = bool(have and modern)
         assert env.get("LDS_SAFARI_27") == (("ios" if crios else "mac") if enabled else None)
-        assert env.get("JSC_ldsIteratorZip") == ("true" if enabled else None)
-        for name in ("WasmMemory64", "InputTypeColorEnhancements", "LdsDuplex"):
-            assert prefs.get(name) is (True if enabled else None)
+        assert env.get("JSC_ldsIteratorZip") == (str(modern).lower() if have else None)
+        for name in ("WasmMemory64", "TrackConfiguration", "LdsDuplex"):  # new in 27.3
+            assert prefs.get(name) is (modern if have else None)
+        for name in ("InputTypeColorEnhancements", "SwitchControl", "AltitudeAngle"):  # an iPhone's 27.2 has them
+            assert prefs.get(name) is (True if have and (modern or version == "27.2") else None)
         assert prefs.get("ExplicitResourceManagement") is (modern if have else None)
         assert prefs.get("RemotePlayback") is (True if have and (modern or version == "27.2") else None)
         assert "IsARIANotify" not in prefs and "ModelElement" not in prefs

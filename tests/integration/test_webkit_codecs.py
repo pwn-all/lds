@@ -60,8 +60,9 @@ def test_audio_round_trip(url, device, codec):
     const desc = new Uint8Array(meta.description);
     const decoded = [];
     for (const description of cfg.codec === "opus" ? [desc] : [desc, desc.slice(31,33)]) {
-        let samples = 0, peak = 0;
+        let samples = 0, peak = 0, format;
         const dec = new AudioDecoder({output(f){
+            format ??= f.format;
             const pcm = new Float32Array(f.numberOfFrames);
             f.copyTo(pcm, {planeIndex:0, format:"f32-planar"});
             samples += f.numberOfFrames;
@@ -72,7 +73,7 @@ def test_audio_round_trip(url, device, codec):
         for (const chunk of chunks) dec.decode(chunk);
         await dec.flush();
         dec.close();
-        decoded.push([samples,peak]);
+        decoded.push([samples,peak,format]);
     }
     return JSON.stringify({desc:Array.from(desc),decoded,errors,
         packets:chunks.map(c=>[c.byteLength,c.timestamp,c.duration])});
@@ -84,7 +85,8 @@ def test_audio_round_trip(url, device, codec):
         assert desc == "4f707573486561640101380180bb0000000000"
     else:
         assert desc == "038080802200000004808080144014001800000000000000000005808080021188068080800102"
-    for count, peak in result["decoded"]:
+    for count, peak, sample_format in result["decoded"]:
+        assert sample_format == "f32"
         assert count >= 11000 and 0.3 < peak < 1.1, result
     packets = result["packets"]
     if codec == "opus":
@@ -327,3 +329,32 @@ def test_stock_audio_encoder_support(url):
         (await AudioEncoder.isConfigSupported({...cfg,codec})).supported)));
     """
     assert page(url, script) == [True, True]
+
+
+def test_audio_packet_clock_and_channel_configuration(url, device):
+    script = """
+    const out = [];
+    for (const codec of ["mp4a.40.2","opus"]) {
+        const chunks = [], errors = [], sampleRate = codec === "opus" ? 48000 : 44100;
+        const cfg = {codec,sampleRate,numberOfChannels:2,bitrate:128000};
+        if (codec === "opus") cfg.opus = {frameDuration:2500};
+        let meta;
+        const enc = new AudioEncoder({
+            output(c,m){ chunks.push([c.timestamp,c.duration]); meta ??= m.decoderConfig; },
+            error(e){ errors.push(String(e)); }
+        });
+        enc.configure(cfg);
+        const frame = new AudioData({...cfg,format:"f32",numberOfFrames:4096,
+            timestamp:123000,data:new Float32Array(8192)});
+        enc.encode(frame); frame.close();
+        await enc.flush();
+        enc.close();
+        out.push([chunks.slice(0,3),Array.from(new Uint8Array(meta.description)),errors]);
+    }
+    return JSON.stringify(out);
+    """
+    aac, opus = page(url, script, device=device)
+    assert aac[2] == opus[2] == []
+    assert bytes(aac[1])[31:33] == bytes.fromhex("1210")
+    assert aac[0] == [[123000 + i * 1024000000 // 44100, 1024000000 // 44100] for i in range(3)]
+    assert opus[0] == [[123000 + i * 2500, 2500] for i in range(3)]

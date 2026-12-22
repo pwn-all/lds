@@ -150,9 +150,7 @@ def test_worker_media_source(url, modern):  # noqa: F811
         url,
         """
         const src = new Blob([`
-            const C = self.MediaSource || ManagedMediaSource;
-            const m = new C();
-            postMessage([typeof MediaSource, m.readyState, m.handle instanceof MediaSourceHandle]);
+            postMessage([typeof MediaSource, typeof ManagedMediaSource, typeof MediaSourceHandle]);
         `], {type:'text/javascript'});
         const worker = new Worker(URL.createObjectURL(src));
         const result = await new Promise((resolve,reject)=>{
@@ -164,7 +162,7 @@ def test_worker_media_source(url, modern):  # noqa: F811
         """,
         device=device,
     )
-    assert values == ["function", True if modern else None, "function" if modern else "undefined", "closed", True]
+    assert values == ["undefined", None, "undefined", "undefined", "undefined"]
 
 
 def test_legacy_media_keys(url):  # noqa: F811
@@ -377,3 +375,60 @@ async def test_touch_contact_and_rotation(url):  # noqa: F811
         assert contacts[-1] == [2, 11, 11, 0, "direct", 2, 90]
     finally:
         await live.close()
+
+
+def test_gstreamer_worker_media_source_gate(url):  # noqa: F811
+    """Even a caller explicitly setting the worker preference cannot bypass the platform check."""
+    needs("media_source_workers", "0164")
+    script = """
+    function run() {
+        const C = self.MediaSource || self.ManagedMediaSource;
+        if (!C) return postMessage("blocked");
+        const ms = new C(), handle = ms.handle;
+        postMessage(handle, [handle]);
+        ms.onsourceopen = async () => {
+            const types = ['audio/mp4; codecs="mp4a.40.2"', 'video/mp4; codecs="mp4a.40.2"'];
+            const sb = ms.addSourceBuffer(types[0]);
+            const segment = await new Promise(resolve => onmessage = e => resolve(e.data));
+            const update = fn => new Promise((resolve, reject) => {
+                sb.onupdateend = resolve;
+                sb.onerror = () => reject(Error("append"));
+                fn();
+            });
+            sb.mode = 'sequence';
+            for (let i = 0; ; ++i) {
+                sb.changeType(types[i % 2]);
+                if (i === 8) sb.onupdatestart = () => postMessage("appending");
+                await update(() => sb.appendBuffer(segment));
+                if (i > 2) await update(() => sb.remove(0, sb.buffered.end(0) - 0.5));
+            }
+        };
+    }
+    const v = document.querySelector('video');
+    v.muted = true;
+    const w = new Worker(URL.createObjectURL(new Blob(['('+run.toString()+')()'], {type:'text/javascript'})));
+    const result = await new Promise((resolve, reject) => {
+        w.onerror = e => reject(Error(e.message));
+        w.onmessage = async ({data}) => {
+            if (typeof data === 'string') {
+                w.terminate();
+                v.srcObject = null;
+                return resolve(data);
+            }
+            v.srcObject = data;
+            v.play().catch(() => {});
+            const stream = new AudioContext().createMediaStreamDestination().stream;
+            const recorder = new MediaRecorder(stream, {mimeType:'audio/mp4'});
+            const chunks = [];
+            recorder.ondataavailable = e => chunks.push(e.data);
+            recorder.onstop = async () => w.postMessage(await new Blob(chunks).arrayBuffer());
+            recorder.start();
+            setTimeout(() => recorder.stop(), 1000);
+        };
+    });
+    return JSON.stringify([MediaSource.canConstructInDedicatedWorker, result]);
+    """
+    out = webkit.run(
+        {}, url, action="call_async", script=script, device=profile(True), build_features={"media_source_workers"}
+    )
+    assert out["result"] == '[false,"blocked"]'

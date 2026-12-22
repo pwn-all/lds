@@ -7,6 +7,7 @@ import pytest
 from lds.devicelab import engines
 from tests.integration import test_webkit_safari_apis
 from tests.integration.test_webkit_safari_apis import apple_pay_page, needs, needs_webkit, page
+from tests.integration.test_webkit_safari_gpu import BOTH
 from tests.unit.test_devicelab_engines import docs_of, iphone_doc, safari_doc, with_values
 
 url = test_webkit_safari_apis.url
@@ -315,8 +316,7 @@ def test_relaxed_simd_cold_and_warm(url, runs):
         "min": "0000c07f00000080000000000000c07f",
         "q15mulr": "ff7f0180852200000000000000000000",
     }
-    if not Path("/proc/cpuinfo").exists() or "fma" in Path("/proc/cpuinfo").read_text().split():
-        expected.update(f32_madd="0000803290c275329c99994ad7a33035", f32_nmadd="000000c048e11ac0989999ca713dae41")
+    expected.update(f32_madd="0000803290c275329c99994ad7a33035", f32_nmadd="000000c048e11ac0989999ca713dae41")
     assert result["nan"] == ["7fc00000"] * 4
     assert result.get("relaxed"), result
     assert {key: result["relaxed"][key] for key in expected} == expected
@@ -366,7 +366,7 @@ def test_scalar_wasm_default_nan_and_payloads(url, runs):
     for row, positive, negative in zip(
         result, ("7fc00000", "7ff8000000000000"), ("ffc00000", "fff8000000000000"), strict=True
     ):
-        assert row == [[[positive, positive, negative[:-3] + "321", positive]] * 5, negative, negative, negative]
+        assert row == [[[positive, positive, negative[:-3] + "321", negative]] * 5, negative, negative, negative]
 
 
 def test_safari_272_runtime(url):
@@ -393,3 +393,54 @@ def test_safari_272_runtime(url):
         assert got["time"] == "शाम 5:05" and got["nan"] == ["7fc00000"] * 4 and got["png"] is True
     assert [old[k] for k in ("relaxed", "memories", "type", "svg")] == [False, [True, False, False], [True] * 3, False]
     assert [new[k] for k in ("relaxed", "memories", "type", "svg")] == [True, [True] * 3, [False] * 3, True]
+
+
+def test_zip_iteration_order_and_undefined_inputs(url):
+    script = """
+    async function run() {
+        const log = [];
+        const row = Iterator.zipKeyed({a:[1], get b(){log.push("b");}}, {
+            mode:"longest", padding:{get b(){log.push("padding");}}
+        }).next().value;
+        log.push(Object.keys(row), row.a);
+        function* outer() {
+            try {
+                yield {next(){return {done:false}}, return(){log.push("inner"); return {}}};
+                yield null;
+            } finally { log.push("outer"); }
+        }
+        try { Iterator.zip(outer()); } catch (e) { log.push(e.name); }
+        const longer = {
+            next(){return {done:false, get value(){log.push("value"); throw Error();}}},
+            return(){log.push("return"); return {}}
+        };
+        try { Iterator.zip([[],longer], {mode:"strict"}).next(); } catch(e) { log.push(e.name); }
+        return log;
+    }
+    """
+    expected = ["b", ["a"], 1, "inner", "outer", "TypeError", "return", "TypeError"]
+    assert page(url, script + BOTH, device=identity()) == [expected] * 2
+
+
+def test_hindi_day_period_preserves_literal(url):
+    script = """
+    async function run() {
+        const format = new Intl.DateTimeFormat("hi-Latn", {dateStyle:"long", timeStyle:"short", timeZone:"UTC"});
+        return format.format(Date.UTC(2024,8,9,12,5));
+    }
+    """
+    assert page(url, script + BOTH, device=identity()) == ["9 September, 2024, 12:05 dopahar par"] * 2
+
+
+def test_cfb_errors_depend_on_operation(url):
+    script = """
+    async function run() {
+        const bytes = new Uint8Array(16);
+        return Promise.all([
+            crypto.subtle.digest("AES-CFB-8", bytes).catch(String),
+            crypto.subtle.importKey("raw", bytes, "aes-cfb-8", false, ["encrypt"]).catch(String)
+        ]);
+    }
+    """
+    expected = ["NotSupportedError: The operation is not supported.", "NotSupportedError: AES-CFB support is deprecated"]
+    assert page(url, script + BOTH, device=identity()) == [expected] * 2

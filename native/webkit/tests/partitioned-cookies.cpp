@@ -32,6 +32,24 @@ static std::string get(Store& store, const char* top, bool http = false, const c
 int main(int argc, char** argv)
 {
     assert(argc == 2);
+    assert(Store::Attributes("x=1;  pArTiTioNeD = true; Secure; Path = / ").partitioned);
+    assert(!Store::Attributes("Partitioned=1; unavailable=Partitioned").partitioned);
+    {
+        Store store;
+        assert(!store.secondsToExpiry());
+        assert(put(store, a, "short=1; Secure; Max-Age=1") == Result::Added);
+        assert(store.secondsToExpiry() == 1);
+        g_usleep(1100000);
+        assert(get(store, a).empty());
+        int events = 0;
+        auto expired = [&](const char* top, const char*, SoupCookie* cookie, bool script) {
+            assert(script && !strcmp(top, a) && !strcmp(soup_cookie_get_name(cookie), "short"));
+            ++events;
+        };
+        store.expire(expired);
+        store.expire(expired);
+        assert(events == 1 && !store.secondsToExpiry());
+    }
     {
         Store store(argv[1]);
         assert(put(store, a, "p=v; Secure; Path=/") == Result::Added);
@@ -39,6 +57,10 @@ int main(int argc, char** argv)
         assert(get(store, a) == "p=new");
         assert(get(store, b).empty() && get(store, "http://first.test").empty());
         assert(get(store, a, true, "https://other.test/").empty());
+        assert(get(store, a, true, "https://child.frame.embed.test/").empty());
+        assert(put(store, a, "missing=top; Secure") == Result::Added);
+        assert(put(store, "", "missing=top; Secure") == Result::Rejected);
+        assert(put(store, a, "missing=; Secure; Max-Age=0") == Result::Deleted);
         assert(get(store, a, true, "http://frame.embed.test/sub/file").empty());
         assert(put(store, b, "p=separate; Secure; Path=/") == Result::Added);
         assert(get(store, b) == "p=separate");

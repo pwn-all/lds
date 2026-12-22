@@ -1,0 +1,228 @@
+Subject: [PATCH] LDS: deliver partition expiry events and honor frame grant loss
+
+--- a/Source/WebCore/platform/network/NetworkStorageSession.h
++++ b/Source/WebCore/platform/network/NetworkStorageSession.h
+@@ -350,6 +350,8 @@ private:
+     static void cookiesDidChange(NetworkStorageSession*, SoupCookie* oldCookie, SoupCookie* newCookie, SoupCookieJar*);
+ 
+     std::unique_ptr<class PartitionedCookieStore> m_partitions;
++    mutable unsigned m_partitionExpirySource { 0 };
++    void schedulePartitionExpiry() const;
+     bool storePartitionCookie(const URL&, const URL&, SoupCookie*, const char*, bool script, bool sameSite) const;
+     void clearPartitionCookies(const String&, const String&, bool, bool);
+     HTTPCookieAcceptPolicy m_cookieAcceptPolicy;
+--- a/Source/WebCore/platform/network/soup/NetworkStorageSessionSoup.cpp
++++ b/Source/WebCore/platform/network/soup/NetworkStorageSessionSoup.cpp
+@@ -87,14 +87,38 @@ NetworkStorageSession::NetworkStorageSession(PAL::SessionID sessionID, IsInMemor
+ 
+ NetworkStorageSession::~NetworkStorageSession()
+ {
++    if (m_partitionExpirySource)
++        g_source_remove(m_partitionExpirySource);
+     clearCookiesVersionChangeCallbacks();
+     g_signal_handlers_disconnect_matched(m_cookieStorage.get(), G_SIGNAL_MATCH_DATA, 0, 0, nullptr, nullptr, this);
+ }
+ 
+ void NetworkStorageSession::setPartitionStorage(const String& path)
+ {
+-    if (m_partitions && !m_isInMemoryCookieStore && !m_sessionID.isEphemeral() && !path.isEmpty())
++    if (m_partitions && !m_isInMemoryCookieStore && !m_sessionID.isEphemeral() && !path.isEmpty()) {
+         m_partitions = std::make_unique<PartitionedCookieStore>(makeString(path, ".chips"_s).utf8().data());
++        schedulePartitionExpiry();
++    }
++}
++
++void NetworkStorageSession::schedulePartitionExpiry() const
++{
++    if (m_partitionExpirySource) {
++        g_source_remove(m_partitionExpirySource);
++        m_partitionExpirySource = 0;
++    }
++    auto delay = m_partitions->secondsToExpiry();
++    if (!delay)
++        return;
++    m_partitionExpirySource = g_timeout_add_seconds(delay, [](gpointer data) -> gboolean {
++        auto& session = *static_cast<const NetworkStorageSession*>(data);
++        session.m_partitionExpirySource = 0;
++        session.m_partitions->expire([&](const char* top, const char*, SoupCookie* cookie, bool) {
++            session.notifyCookie(cookie, false, String::fromUTF8(top));
++        });
++        session.schedulePartitionExpiry();
++        return G_SOURCE_REMOVE;
++    }, const_cast<NetworkStorageSession*>(this));
+ }
+ 
+ bool NetworkStorageSession::allowsOrdinaryCookies(const URL& top, const URL& url, std::optional<FrameIdentifier> frame, std::optional<PageIdentifier> page) const
+@@ -131,11 +155,17 @@ bool NetworkStorageSession::storePartitionCookie(const URL& top, const URL& url,
+     if (!cookie)
+         return false;
+     auto attributes = header ? PartitionedCookieStore::Attributes(header) : PartitionedCookieStore::Attributes(cookie);
++    if (m_partitionExpirySource && m_partitions->secondsToExpiry() == 1) {
++        m_partitions->expire([&](const char* top, const char*, SoupCookie* expired, bool) {
++            notifyCookie(expired, false, String::fromUTF8(top));
++        });
++    }
+     auto result = m_partitions->set(key.utf8().data(), RegistrableDomain(url).string().utf8().data(), urlToSoupURI(url).get(), cookie, script, attributes, sameSite);
+     using Result = PartitionedCookieStore::Result;
+     if (result == Result::Rejected)
+         return false;
+     if (result != Result::Unchanged) {
++        schedulePartitionExpiry();
+         if (m_cookieObserverHandler)
+             m_cookieObserverHandler();
+         notifyCookie(cookie, result == Result::Added, key);
+@@ -943,7 +973,8 @@ static std::pair<String, bool> lookupCookiesHeaders(const NetworkStorageSession&
+ 
+     if (includeSecureCookies == IncludeSecureCookies::Yes && session.allowsPartitionedCookies(firstParty, url, isKnownCrossSiteTracker)) {
+         for (auto& cookie : session.partitionCookies(firstParty, sameSiteInfo, url, forHTTPHeader == ForHTTPHeader::Yes)) {
+-            cookies->reset(g_slist_append(cookies->release(), cookie.toSoupCookie()));
++            if (auto* parsed = cookie.toSoupCookie())
++                cookies->reset(g_slist_append(cookies->release(), parsed));
+             didAccessSecureCookies = true;
+         }
+     }
+--- a/Source/WebCore/platform/network/soup/PartitionedCookieStore.h
++++ b/Source/WebCore/platform/network/soup/PartitionedCookieStore.h
+@@ -5,6 +5,7 @@
+ #include <sqlite3.h>
+ #include <cstring>
+ #include <memory>
++#include <string_view>
+ 
+ namespace WebCore {
+ 
+@@ -85,36 +86,56 @@ public:
+         {
+             // Attributes are case insensitive. Never pass a Partitioned cookie
+             // through to Soup's ordinary jar, even if parsing later fails.
+-            g_auto(GStrv) parts = g_strsplit(header, ";", -1);
+-            if (!*parts)
+-                return;
+-            for (auto** part = parts + 1; *part; ++part) {
+-                auto* value = strchr(*part, '=');
+-                if (value)
+-                    *value++ = 0;
+-                const char* key = g_strstrip(*part);
+-                if (!g_ascii_strcasecmp(key, "Partitioned"))
++            auto trim = [](std::string_view part) {
++                size_t first = part.find_first_not_of(" \t");
++                if (first == std::string_view::npos)
++                    return std::string_view { };
++                return part.substr(first, part.find_last_not_of(" \t") - first + 1);
++            };
++            std::string_view remaining(header);
++            for (auto delimiter = remaining.find(';'); delimiter != std::string_view::npos;) {
++                remaining.remove_prefix(delimiter + 1);
++                delimiter = remaining.find(';');
++                auto attribute = remaining.substr(0, delimiter);
++                auto equals = attribute.find('=');
++                auto key = trim(attribute.substr(0, equals));
++                auto matches = [&](std::string_view name) {
++                    return key.size() == name.size() && !g_ascii_strncasecmp(key.data(), name.data(), key.size());
++                };
++                if (matches("Partitioned"))
+                     partitioned = true;
+-                else if (!g_ascii_strcasecmp(key, "Domain"))
++                else if (matches("Domain"))
+                     domain = true;
+-                else if (!g_ascii_strcasecmp(key, "Secure"))
++                else if (matches("Secure"))
+                     secure = true;
+-                else if (!g_ascii_strcasecmp(key, "Path"))
+-                    root = value && !strcmp(g_strstrip(value), "/");
++                else if (matches("Path"))
++                    root = equals != std::string_view::npos && trim(attribute.substr(equals + 1)) == "/";
+             }
+         }
+     };
+ 
++    // SQLite filters reads even while the main loop is suspended. When it
++    // resumes, deliver deletion events for expired records exactly once.
++    unsigned secondsToExpiry()
++    {
++        auto query = prepare("SELECT min(expires)-unixepoch() FROM live WHERE expires>0");
++        if (!query || sqlite3_step(query.get()) != SQLITE_ROW || sqlite3_column_type(query.get(), 0) == SQLITE_NULL)
++            return 0;
++        return static_cast<unsigned>(CLAMP(sqlite3_column_int64(query.get(), 0), 1, 86400));
++    }
++
+     template<typename Visit>
+-    void visit(const char* top, Visit&& callback)
++    void visit(const char* top, Visit&& callback, int64_t expired = 0)
+     {
+-        auto query = prepare(top
++        auto query = prepare(expired ? "SELECT * FROM live WHERE expires>0 AND expires<=?" : top
+             ? "SELECT * FROM live WHERE top=?1 AND (expires=0 OR expires>unixepoch()) ORDER BY length(path) DESC,rowid"
+             : "SELECT * FROM live WHERE expires=0 OR expires>unixepoch()");
+         auto* stmt = query.get();
+         if (!stmt)
+             return;
+-        if (top)
++        if (expired)
++            sqlite3_bind_int64(stmt, 1, expired);
++        else if (top)
+             bind(stmt, 1, top);
+         while (sqlite3_step(stmt) == SQLITE_ROW) {
+             auto text = [stmt](int i) { return reinterpret_cast<const char*>(sqlite3_column_text(stmt, i)); };
+@@ -135,6 +156,22 @@ public:
+         }
+     }
+ 
++    template<typename Visit>
++    void expire(Visit&& callback)
++    {
++        if (!execute("BEGIN IMMEDIATE"))
++            return;
++        // A single time bound covers the query and delete, including cookies
++        // expiring just as the wall clock rolls over to the next second.
++        auto cutoff = g_get_real_time() / G_USEC_PER_SEC;
++        visit(nullptr, callback, cutoff);
++        auto query = prepare("DELETE FROM live WHERE expires>0 AND expires<=?");
++        if (query)
++            sqlite3_bind_int64(query.get(), 1, cutoff);
++        if (!query || sqlite3_step(query.get()) != SQLITE_DONE || !execute("COMMIT"))
++            execute("ROLLBACK");
++    }
++
+     template<typename Visit>
+     void lookup(const char* top, GUri* uri, bool http, bool sameSite, bool safeNavigation, Visit&& callback)
+     {
+@@ -186,9 +223,10 @@ public:
+         const char* value = soup_cookie_get_value(cookie);
+         const char* path = soup_cookie_get_path(cookie);
+         auto httpOnly = soup_cookie_get_http_only(cookie);
+-        if ((script && httpOnly) || strlen(name) + strlen(value) > 4096 || strlen(path) > 1024
++        if (!g_utf8_validate(name, -1, nullptr) || !g_utf8_validate(value, -1, nullptr) || !g_utf8_validate(path, -1, nullptr)
++            || !g_utf8_validate(domain, -1, nullptr) || (script && httpOnly) || strlen(name) + strlen(value) > 4096 || strlen(path) > 1024
+             || strpbrk(name, ";=\r\n") || strpbrk(value, ";\r\n")
+-            || (attributes.domain && soup_tld_domain_is_public_suffix(*domain == '.' ? domain + 1 : domain))
++            || (attributes.domain && soup_tld_domain_is_public_suffix(std::string_view(domain).substr(*domain == '.').data()))
+             || (startsWith(name, "__Host-") && (attributes.domain || !attributes.root || strcmp(path, "/")))
+             || ((startsWith(name, "__Http-") || startsWith(name, "__Host-Http-")) && !httpOnly)
+             || (!*name && (startsWith(value, "__Host-") || startsWith(value, "__Secure-") || startsWith(value, "__Http-"))))
+--- a/Source/WebKit/NetworkProcess/soup/NetworkDataTaskSoup.cpp
++++ b/Source/WebKit/NetworkProcess/soup/NetworkDataTaskSoup.cpp
+@@ -67,6 +67,8 @@ NetworkDataTaskSoup::NetworkDataTaskSoup(NetworkSession& session, NetworkDataTas
+     , m_sourceOrigin(parameters.sourceOrigin)
+     , m_timeoutSource(RunLoop::mainSingleton(), "NetworkDataTaskSoup::TimeoutSource"_s, this, &NetworkDataTaskSoup::timeoutFired)
+ {
++    if (DeprecatedGlobalSettings::ldsPartitionedCookiesEnabled() && parameters.navigationLosesFrameSpecificStorageAccess)
++        m_frameID = { };
+     auto request = parameters.request;
+     if (request.url().protocolIsInHTTPFamily()) {
+         auto url = request.url();
+@@ -185,7 +187,13 @@ void NetworkDataTaskSoup::createRequest(ResourceRequest&& request, WasBlockingCo
+     }
+     if (DeprecatedGlobalSettings::ldsPartitionedCookiesEnabled()) {
+         shouldBlockCookies = wasBlockingCookies == WasBlockingCookies::Yes || m_storedCredentialsPolicy != StoredCredentialsPolicy::Use || !m_currentRequest.allowCookies();
+-        protect(m_session->networkStorageSession())->configureCookieMessage(m_soupMessage.get(), m_currentRequest, m_frameID, m_pageID, isInitiatedByDedicatedWorker(), shouldBlockCookies);
++        if (CheckedPtr storage = m_session->networkStorageSession())
++            storage->configureCookieMessage(m_soupMessage.get(), m_currentRequest, m_frameID, m_pageID, isInitiatedByDedicatedWorker(), shouldBlockCookies);
++        else {
++            shouldBlockCookies = true;
++            soup_message_disable_feature(m_soupMessage.get(), SOUP_TYPE_COOKIE_JAR);
++            soup_message_headers_remove(soup_message_get_request_headers(m_soupMessage.get()), "Cookie");
++        }
+     } else if (shouldBlockCookies)
+         soup_message_disable_feature(m_soupMessage.get(), SOUP_TYPE_COOKIE_JAR);
+     m_isBlockingCookies = shouldBlockCookies;

@@ -792,12 +792,24 @@ async def test_profile_dictionary_breaks(api, container, page, platform):
     p, sock = await start(api, container, env)
     try:
         assert (await control.call(sock, "navigate", {"url": page}))["ok"]
+        if platform == "android":
+            # This synthetic phone has no captured fonts. Check each available first line ending
+            # across widths, including every break used by the phone at 7ch.
+            probe = probe.replace("hs.width = '7ch'", "hs.width = width + 'ch'")
+            result = await run(sock, "(() => {const guard=f=>f(); let width=7;\n" + probe + """
+              const {fi,sk} = hyphenation().breaks
+              const pl = new Set()
+              for (width=4; width<=27; ++width) pl.add(hyphenation().breaks.pl[0])
+              return {fi,sk,pl:[...pl]}
+            })()""")
+            assert result == {"pl": [4, 8, 10, 12, 14, 16, 19, 22, 24, 27], "fi": [], "sk": []}
+            return
         result = await run(sock, "(() => {const guard=f=>f();\n" + probe + "\nreturn hyphenation().breaks})()")
         expected = {
             "es": [5, 10, 16, 22], "cs": [6, 11, 17, 21, 27], "hr": [7, 13, 18, 24, 30],
             "fi": [7, 13, 19, 24, 29, 35], "pl": [4, 10, 16, 22, 27],
             "sk": [6, 11, 17, 22, 28], "ca": [5, 11, 16], "bg": [],
-        } if platform == "macos" else {"pl": [4, 8, 12, 16, 19, 24, 27], "fi": [], "sk": []}
+        }
         assert {k: result[k] for k in expected} == expected
     finally:
         await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})

@@ -1,0 +1,290 @@
+Subject: [PATCH] LDS: safari 27 style properties
+
+--- a/Source/WebCore/css/CSSProperties.json
++++ b/Source/WebCore/css/CSSProperties.json
+@@ -11151,6 +11151,21 @@
+             },
+             "status": "non-standard"
+         },
++        "hyphenate-limit-chars": {
++            "animation-type": "not animatable (legacy)",
++            "inherited": true,
++            "initial": "auto",
++            "values": ["auto"],
++            "codegen-properties": {
++                "settings-flag": "ldsSafari27Enabled",
++                "computed-style-initial-constexpr": true,
++                "computed-style-storage-path": ["m_inheritedRareData"],
++                "computed-style-storage-kind": "value",
++                "computed-style-type": "Style::HyphenateLimitEdge",
++                "parser-grammar": "auto | <integer [1,inf]>"
++            },
++            "status": "experimental"
++        },
+         "-webkit-hyphenate-limit-before": {
+             "animation-type": "not animatable (legacy)",
+             "inherited": true,
+--- a/Source/WebCore/css/scripts/process-css-properties.py
++++ b/Source/WebCore/css/scripts/process-css-properties.py
+@@ -3200,6 +3200,12 @@
+ 
+         self.json_value = json_value
+         self.conditionals = frozenset((defines_string or '').split(' '))
++        # The GTK build has the button CSS without PassKit's payment implementation.
++        if "LDS_APPLE_CSS" in self.conditionals and "ENABLE_APPLE_PAY" not in self.conditionals:
++            for name in ("-apple-pay-button-style", "-apple-pay-button-type"):
++                props = json_value["properties"][name]["codegen-properties"]
++                props.pop("enable-if", None)
++                props["settings-flag"] = "ldsSafari27Enabled"
+         self.parsing_for_codegen = parsing_for_codegen
+         self.check_unused_grammars_values = check_unused_grammars_values
+         self.verbose = verbose
+@@ -3627,6 +3633,11 @@
+         to.write_block("""
+             CSSPropertyID findCSSProperty(const char* characters, unsigned length)
+             {
++                // Safari 27 accepts these standard names alongside the prefixed ones.
++                if (length == 11 && !memcmp(characters, "user-select", 11) && DeprecatedGlobalSettings::ldsSafari27Enabled())
++                    return CSSPropertyWebkitUserSelect;
++                if (length == 21 && !memcmp(characters, "hyphenate-limit-lines", 21) && DeprecatedGlobalSettings::ldsSafari27Enabled())
++                    return CSSPropertyWebkitHyphenateLimitLines;
+                 auto* value = CSSPropertyNamesHash::in_word_set(characters, length);
+                 return value ? static_cast<CSSPropertyID>(value->id) : CSSPropertyID::CSSPropertyInvalid;
+             }
+@@ -4604,6 +4615,8 @@
+                 idl_attribute_name = name_or_alias
+ 
+             extended_attributes_values = [f"DelegateToSharedSyntheticAttribute=propertyValueFor{variant}IDLAttribute", "CallWith=PropertyName"]
++            if name_or_alias in ("user-select", "hyphenate-limit-lines"):
++                extended_attributes_values += ["EnabledBySetting=ldsSafari27Enabled"]
+             if property.codegen_properties.settings_flag:
+                 extended_attributes_values += [f"EnabledBySetting={property.codegen_properties.settings_flag}"]
+ 
+@@ -4623,6 +4636,8 @@
+                 for alias in property.aliases:
+                     name_or_alias_to_property[alias] = property
+ 
++            for name in ("user-select", "hyphenate-limit-lines"):
++                name_or_alias_to_property[name] = name_or_alias_to_property["-webkit-" + name]
+             names_and_aliases_with_properties = sorted(list(name_or_alias_to_property.items()), key=lambda x: x[0])
+ 
+             self._generate_css_style_declaration_property_names_idl_typedefs(
+--- a/Source/WebCore/css/CSSValueKeywords.in
++++ b/Source/WebCore/css/CSSValueKeywords.in
+@@ -1613,16 +1613,16 @@
+ balance
+ 
+ // -apple-pay-button-style
+-white-outline enable-if=ENABLE_APPLE_PAY
++white-outline enable-if=ENABLE_APPLE_PAY|LDS_APPLE_CSS
+ 
+ // -apple-pay-button-type
+-plain enable-if=ENABLE_APPLE_PAY
+-buy enable-if=ENABLE_APPLE_PAY
+-set-up enable-if=ENABLE_APPLE_PAY
+-donate enable-if=ENABLE_APPLE_PAY
+-check-out enable-if=ENABLE_APPLE_PAY
+-book enable-if=ENABLE_APPLE_PAY
+-subscribe enable-if=ENABLE_APPLE_PAY
++plain enable-if=ENABLE_APPLE_PAY|LDS_APPLE_CSS
++buy enable-if=ENABLE_APPLE_PAY|LDS_APPLE_CSS
++set-up enable-if=ENABLE_APPLE_PAY|LDS_APPLE_CSS
++donate enable-if=ENABLE_APPLE_PAY|LDS_APPLE_CSS
++check-out enable-if=ENABLE_APPLE_PAY|LDS_APPLE_CSS
++book enable-if=ENABLE_APPLE_PAY|LDS_APPLE_CSS
++subscribe enable-if=ENABLE_APPLE_PAY|LDS_APPLE_CSS
+ reload enable-if=ENABLE_APPLE_PAY&ENABLE_APPLE_PAY_NEW_BUTTON_TYPES
+ add-money enable-if=ENABLE_APPLE_PAY&ENABLE_APPLE_PAY_NEW_BUTTON_TYPES
+ top-up enable-if=ENABLE_APPLE_PAY&ENABLE_APPLE_PAY_NEW_BUTTON_TYPES
+--- a/Source/WebCore/style/values/primitives/StyleKeyword+Mappings.h
++++ b/Source/WebCore/style/values/primitives/StyleKeyword+Mappings.h
+@@ -75,7 +75,7 @@
+ #include "WritingMode.h"
+ #include <wtf/MathExtras.h>
+ 
+-#if ENABLE(APPLE_PAY)
++#if ENABLE(APPLE_PAY) || PLATFORM(GTK) || PLATFORM(WIN)
+ #include "ApplePayButtonPart.h"
+ #endif
+ 
+@@ -2138,7 +2138,7 @@
+ #undef TYPE
+ #undef FOR_EACH
+ 
+-#if ENABLE(APPLE_PAY)
++#if ENABLE(APPLE_PAY) || PLATFORM(GTK) || PLATFORM(WIN)
+ 
+ #define TYPE ApplePayButtonStyle
+ #define FOR_EACH(CASE) CASE(White) CASE(WhiteOutline) CASE(Black)
+--- a/Source/WebCore/style/computed/StyleComputedStyleProperties+GettersCustomInlines.h
++++ b/Source/WebCore/style/computed/StyleComputedStyleProperties+GettersCustomInlines.h
+@@ -89,7 +89,7 @@
+ #include <WebCore/ViewTimeline.h>
+ #include <WebCore/WebAnimationTypes.h>
+ 
+-#if ENABLE(APPLE_PAY)
++#if ENABLE(APPLE_PAY) || PLATFORM(GTK) || PLATFORM(WIN)
+ #include <WebCore/ApplePayButtonPart.h>
+ #endif
+ 
+--- a/Source/WebCore/style/computed/StyleComputedStyleProperties+InitialCustomInlines.h
++++ b/Source/WebCore/style/computed/StyleComputedStyleProperties+InitialCustomInlines.h
+@@ -84,7 +84,7 @@
+ #include <WebCore/ViewTimeline.h>
+ #include <WebCore/WebAnimationTypes.h>
+ 
+-#if ENABLE(APPLE_PAY)
++#if ENABLE(APPLE_PAY) || PLATFORM(GTK) || PLATFORM(WIN)
+ #include <WebCore/ApplePayButtonPart.h>
+ #endif
+ 
+--- a/Source/WebCore/style/computed/data/StyleNonInheritedRareData.cpp
++++ b/Source/WebCore/style/computed/data/StyleNonInheritedRareData.cpp
+@@ -115,7 +115,7 @@
+     , effectiveBlendMode(static_cast<unsigned>(ComputedStyle::initialBlendMode()))
+     , isolation(static_cast<unsigned>(ComputedStyle::initialIsolation()))
+     , inputSecurity(static_cast<unsigned>(ComputedStyle::initialInputSecurity()))
+-#if ENABLE(APPLE_PAY)
++#if ENABLE(APPLE_PAY) || PLATFORM(GTK) || PLATFORM(WIN)
+     , applePayButtonStyle(static_cast<unsigned>(ComputedStyle::initialApplePayButtonStyle()))
+     , applePayButtonType(static_cast<unsigned>(ComputedStyle::initialApplePayButtonType()))
+ #endif
+@@ -227,7 +227,7 @@
+     , effectiveBlendMode(o.effectiveBlendMode)
+     , isolation(o.isolation)
+     , inputSecurity(o.inputSecurity)
+-#if ENABLE(APPLE_PAY)
++#if ENABLE(APPLE_PAY) || PLATFORM(GTK) || PLATFORM(WIN)
+     , applePayButtonStyle(o.applePayButtonStyle)
+     , applePayButtonType(o.applePayButtonType)
+ #endif
+@@ -343,7 +343,7 @@
+         && effectiveBlendMode == o.effectiveBlendMode
+         && isolation == o.isolation
+         && inputSecurity == o.inputSecurity
+-#if ENABLE(APPLE_PAY)
++#if ENABLE(APPLE_PAY) || PLATFORM(GTK) || PLATFORM(WIN)
+         && applePayButtonStyle == o.applePayButtonStyle
+         && applePayButtonType == o.applePayButtonType
+ #endif
+@@ -508,7 +508,7 @@
+ 
+     LOG_IF_DIFFERENT_WITH_CAST(InputSecurity, inputSecurity);
+ 
+-#if ENABLE(APPLE_PAY)
++#if ENABLE(APPLE_PAY) || PLATFORM(GTK) || PLATFORM(WIN)
+     LOG_IF_DIFFERENT_WITH_CAST(ApplePayButtonStyle, applePayButtonStyle);
+     LOG_IF_DIFFERENT_WITH_CAST(ApplePayButtonType, applePayButtonType);
+ #endif
+--- a/Source/WebCore/style/computed/data/StyleNonInheritedRareData.h
++++ b/Source/WebCore/style/computed/data/StyleNonInheritedRareData.h
+@@ -232,7 +232,7 @@
+     PREFERRED_TYPE(BlendMode) unsigned effectiveBlendMode: 5;
+     PREFERRED_TYPE(Isolation) unsigned isolation : 1;
+     PREFERRED_TYPE(InputSecurity) unsigned inputSecurity : 1;
+-#if ENABLE(APPLE_PAY)
++#if ENABLE(APPLE_PAY) || PLATFORM(GTK) || PLATFORM(WIN)
+     PREFERRED_TYPE(ApplePayButtonStyle) unsigned applePayButtonStyle : 2;
+     PREFERRED_TYPE(ApplePayButtonType) unsigned applePayButtonType : 4;
+ #endif
+--- a/Source/WebCore/platform/graphics/controls/ApplePayButtonPart.h
++++ b/Source/WebCore/platform/graphics/controls/ApplePayButtonPart.h
+@@ -25,7 +25,7 @@
+ 
+ #pragma once
+ 
+-#if ENABLE(APPLE_PAY)
++#if ENABLE(APPLE_PAY) || PLATFORM(GTK) || PLATFORM(WIN)
+ 
+ #include <WebCore/ControlPart.h>
+ 
+@@ -57,6 +57,12 @@
+     Black,
+ };
+ 
++} // namespace WebCore
++#endif
++
++#if ENABLE(APPLE_PAY)
++namespace WebCore {
++
+ class ApplePayButtonPart : public ControlPart {
+ public:
+     static Ref<ApplePayButtonPart> create();
+--- a/Source/WebCore/style/computed/data/StyleInheritedRareData.h
++++ b/Source/WebCore/style/computed/data/StyleInheritedRareData.h
+@@ -171,6 +171,7 @@
+ 
+     Widows widows;
+     Orphans orphans;
++    HyphenateLimitEdge hyphenateLimitChars;
+     HyphenateLimitEdge hyphenateLimitBefore;
+     HyphenateLimitEdge hyphenateLimitAfter;
+     HyphenateLimitLines hyphenateLimitLines;
+--- a/Source/WebCore/style/computed/data/StyleInheritedRareData.cpp
++++ b/Source/WebCore/style/computed/data/StyleInheritedRareData.cpp
+@@ -81,6 +81,7 @@
+     , lineFitEdge(ComputedStyle::initialLineFitEdge())
+     , widows(ComputedStyle::initialWidows())
+     , orphans(ComputedStyle::initialOrphans())
++    , hyphenateLimitChars(ComputedStyle::initialHyphenateLimitChars())
+     , hyphenateLimitBefore(ComputedStyle::initialHyphenateLimitBefore())
+     , hyphenateLimitAfter(ComputedStyle::initialHyphenateLimitAfter())
+     , hyphenateLimitLines(ComputedStyle::initialHyphenateLimitLines())
+@@ -188,6 +189,7 @@
+     , lineFitEdge(o.lineFitEdge)
+     , widows(o.widows)
+     , orphans(o.orphans)
++    , hyphenateLimitChars(o.hyphenateLimitChars)
+     , hyphenateLimitBefore(o.hyphenateLimitBefore)
+     , hyphenateLimitAfter(o.hyphenateLimitAfter)
+     , hyphenateLimitLines(o.hyphenateLimitLines)
+@@ -298,6 +300,7 @@
+         && userSelect == o.userSelect
+         && speakAs == o.speakAs
+         && hyphens == o.hyphens
++        && hyphenateLimitChars == o.hyphenateLimitChars
+         && hyphenateLimitBefore == o.hyphenateLimitBefore
+         && hyphenateLimitAfter == o.hyphenateLimitAfter
+         && hyphenateLimitLines == o.hyphenateLimitLines
+@@ -483,6 +486,7 @@
+     LOG_IF_DIFFERENT(visitedLinkStrokeColor);
+ 
+     LOG_IF_DIFFERENT(hyphenateCharacter);
++    LOG_IF_DIFFERENT(hyphenateLimitChars);
+     LOG_IF_DIFFERENT(hyphenateLimitBefore);
+     LOG_IF_DIFFERENT(hyphenateLimitAfter);
+     LOG_IF_DIFFERENT(hyphenateLimitLines);
+--- a/Source/WebCore/style/StyleDifference.cpp
++++ b/Source/WebCore/style/StyleDifference.cpp
+@@ -358,6 +358,7 @@
+             || a.lineBreak != b.lineBreak
+             || a.textSecurity != b.textSecurity
+             || a.hyphens != b.hyphens
++            || a.hyphenateLimitChars != b.hyphenateLimitChars
+             || a.hyphenateLimitBefore != b.hyphenateLimitBefore
+             || a.hyphenateLimitAfter != b.hyphenateLimitAfter
+             || a.hyphenateCharacter != b.hyphenateCharacter
+--- a/Source/WebCore/layout/formattingContexts/inline/InlineContentBreaker.cpp
++++ b/Source/WebCore/layout/formattingContexts/inline/InlineContentBreaker.cpp
+@@ -460,7 +460,8 @@
+ 
+ static inline bool NODELETE hasEnoughContentForHyphenation(size_t contentLength, const Style::ComputedStyle& style)
+ {
+-    return limitBeforeValue(style) + limitAfterValue(style) <= contentLength;
++    return limitBeforeValue(style) + limitAfterValue(style) <= contentLength
++        && static_cast<size_t>(style.hyphenateLimitChars().tryValue().value_or(0).value) <= contentLength;
+ }
+ 
+ static std::optional<size_t> firstHyphenPosition(StringView content, const Style::ComputedStyle& style)
+--- a/Source/WebCore/rendering/RenderText.cpp
++++ b/Source/WebCore/rendering/RenderText.cpp
+@@ -1274,7 +1274,7 @@
+ float RenderText::maxWordFragmentWidth(const Style::ComputedStyle& style, const FontCascade& font, StringView word, unsigned minimumPrefixLength, unsigned minimumSuffixLength, bool currentCharacterIsSpace, unsigned characterIndex, float xPos, float entireWordWidth, WordTrailingSpace& wordTrailingSpace, SingleThreadWeakHashSet<const Font>& fallbackFonts, GlyphOverflow& glyphOverflow)
+ {
+     unsigned suffixStart = 0;
+-    if (word.length() <= minimumSuffixLength)
++    if (word.length() <= minimumSuffixLength || word.length() < static_cast<unsigned>(style.hyphenateLimitChars().tryValue().value_or(0).value))
+         return entireWordWidth;
+ 
+     Vector<int, 8> hyphenLocations;

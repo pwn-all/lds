@@ -1,0 +1,154 @@
+Subject: [PATCH] LDS: safari 27 runtime limits
+
+--- a/Source/JavaScriptCore/runtime/OptionsList.h
++++ b/Source/JavaScriptCore/runtime/OptionsList.h
+@@ -672,6 +672,9 @@
+     v(Bool, useSharedArrayBuffer, false, Normal, nullptr) \
+     /* Not sourced from UnifiedWebPreferences.yaml: shares its semantics with the WebCore-bound TrustedTypes feature. */ \
+     v(Bool, useTrustedTypes, true, Normal, "Enable trusted types eval protection feature."_s) \
++    v(Bool, ldsSafari27, false, Normal, "LDS Safari 27 JavaScript runtime"_s) \
++    v(Bool, ldsArmRelaxedSIMD, false, Normal, "LDS Arm relaxed SIMD arithmetic"_s) \
++    v(Bool, ldsArmFMA, false, Normal, "LDS Arm fused arithmetic on FMA3 hosts"_s) \
+     v(Bool, ldsCanonicalNaNStores, false, Normal, "LDS device-lab: a NaN stored into a float typed array or a DataView is the positive quiet NaN, ARM's default NaN (x86's has the sign bit set)"_s) \
+     v(OptionString, ldsMathLibrary, nullptr, Normal, "LDS device-lab: Math's functions from lds-math/lib<name> (.so, .dylib, .dll) next to this library (its cr_* functions), e.g. cr for CORE-MATH"_s) \
+ 
+--- a/Source/JavaScriptCore/runtime/VM.cpp
++++ b/Source/JavaScriptCore/runtime/VM.cpp
+@@ -1199,8 +1199,17 @@
+     void* newSoftStackLimit = 0;
+     if (m_stackPointerAtVMEntry) {
+         char* startOfStack = reinterpret_cast<char*>(m_stackPointerAtVMEntry);
+-        newSoftStackLimit = stack.recursionLimit(startOfStack, Options::maxPerThreadStackUsage(), m_currentSoftReservedZoneSize);
+-        m_stackLimit = stack.recursionLimit(startOfStack, Options::maxPerThreadStackUsage(), reservedZoneSize);
++        size_t usage = Options::maxPerThreadStackUsage();
++        if (Options::ldsSafari27()) {
++            // WorkerGlobalScope uses a medium heap. Match Darwin's worker recursion budget on
++            // the JS side only, keeping the port's full native stack and soft exception reserve.
++            if (heap.ldsIsWorkerHeap())
++                usage = std::min<size_t>(usage, 512 * KB + 11 * KB);
++            else if (usage == 5 * MB)
++                usage -= 6 * 96; // difference in the main thread's entry frames
++        }
++        newSoftStackLimit = stack.recursionLimit(startOfStack, usage, m_currentSoftReservedZoneSize);
++        m_stackLimit = stack.recursionLimit(startOfStack, usage, reservedZoneSize);
+     } else {
+         newSoftStackLimit = stack.recursionLimit(m_currentSoftReservedZoneSize);
+         m_stackLimit = stack.recursionLimit(reservedZoneSize);
+--- a/Source/JavaScriptCore/heap/Heap.h
++++ b/Source/JavaScriptCore/heap/Heap.h
+@@ -351,6 +351,7 @@
+     JS_EXPORT_PRIVATE void writeBarrierSlowPath(const JSCell* from);
+ 
+     Heap(VM&, HeapType);
++    bool ldsIsWorkerHeap() const { return m_heapType == HeapType::Medium; }
+     ~Heap();
+     void lastChanceToFinalize();
+     void releaseDelayedReleasedObjects();
+--- a/Source/JavaScriptCore/runtime/ArrayBuffer.cpp
++++ b/Source/JavaScriptCore/runtime/ArrayBuffer.cpp
+@@ -105,6 +105,17 @@
+     return success;
+ }
+ 
++// Safari 27 permits a 16 GiB virtual reservation for a resizable buffer. Keep the
++// port's limits on committed bytes and on WebAssembly's addressable pages.
++static size_t ldsReservationLimit()
++{
++#if USE(LARGE_TYPED_ARRAYS)
++    if (Options::ldsSafari27())
++        return 1ULL << 34;
++#endif
++    return MAX_ARRAY_BUFFER_SIZE;
++}
++
+ static RefPtr<BufferMemoryHandle> tryAllocateResizableMemory(VM* vm, size_t sizeInBytes, size_t maxByteLength)
+ {
+     // Make sure malloc actually allocates something, but not too much. We use null to mean that the buffer is detached.
+@@ -137,7 +148,7 @@
+     constexpr bool readable = false;
+     constexpr bool writable = false;
+     OSAllocator::protect(slowMemory + initialBytes, maximumBytes - initialBytes, readable, writable);
+-    return adoptRef(*new BufferMemoryHandle(slowMemory, initialBytes, maximumBytes, PageCount::fromBytes(initialBytes), PageCount::fromBytes(maximumBytes), MemorySharingMode::Shared, MemoryMode::BoundsChecking));
++    return adoptRef(*new BufferMemoryHandle(slowMemory, initialBytes, maximumBytes, PageCount::fromBytes(initialBytes), PageCount::fromBytesUnchecked(maximumBytes), MemorySharingMode::Shared, MemoryMode::BoundsChecking));
+ }
+ 
+ ArrayBufferContents::ArrayBufferContents(void* data, size_t sizeInBytes, std::optional<size_t> maxByteLength, ArrayBufferDestructorFunction&& destructor)
+@@ -239,7 +250,7 @@
+     memcpy(other.data(), data(), m_sizeInBytes);
+     other.m_sizeInBytes = m_sizeInBytes;
+     RELEASE_ASSERT(other.m_sizeInBytes <= MAX_ARRAY_BUFFER_SIZE);
+-    ASSERT(other.m_maxByteLength <= MAX_ARRAY_BUFFER_SIZE);
++    ASSERT(other.m_maxByteLength <= ldsReservationLimit());
+ }
+ 
+ void ArrayBufferContents::shareWith(ArrayBufferContents& other)
+@@ -254,7 +265,7 @@
+     other.m_maxByteLength = m_maxByteLength;
+     other.m_hasMaxByteLength = m_hasMaxByteLength;
+     RELEASE_ASSERT(other.m_sizeInBytes <= MAX_ARRAY_BUFFER_SIZE);
+-    ASSERT(other.m_maxByteLength <= MAX_ARRAY_BUFFER_SIZE);
++    ASSERT(other.m_maxByteLength <= ldsReservationLimit());
+ }
+ 
+ Ref<ArrayBuffer> ArrayBuffer::create(size_t numElements, unsigned elementByteSize)
+@@ -376,7 +387,7 @@
+     if (sizeInBytes.hasOverflowed() || sizeInBytes.value() > MAX_ARRAY_BUFFER_SIZE)
+         return nullptr;
+ 
+-    if (sizeInBytes.value() > maxByteLength.value() || maxByteLength.value() > MAX_ARRAY_BUFFER_SIZE)
++    if (sizeInBytes.value() > maxByteLength.value() || maxByteLength.value() > ldsReservationLimit())
+         return nullptr;
+ 
+     auto handle = tryAllocateResizableMemory(nullptr, sizeInBytes.value(), maxByteLength.value());
+@@ -561,6 +572,8 @@
+         if (!deltaByteLength)
+             return 0;
+ 
++        if (newByteLength > MAX_ARRAY_BUFFER_SIZE)
++            return makeUnexpected(GrowFailReason::WouldExceedMaximum);
+         auto newPageCount = PageCount::fromBytesWithRoundUp(newByteLength);
+         auto oldPageCount = PageCount::fromBytes(memoryHandle->size()); // MemoryHandle's size is always page-size aligned.
+         if (newPageCount.bytes() > MAX_ARRAY_BUFFER_SIZE)
+--- a/Source/JavaScriptCore/wasm/js/WebAssemblyMemoryConstructor.cpp
++++ b/Source/JavaScriptCore/wasm/js/WebAssemblyMemoryConstructor.cpp
+@@ -108,6 +108,10 @@
+         if (!maxSizeValue.isUndefined()) {
+             uint64_t size = addressValueToUint64(globalObject, maxSizeValue, addressType);
+             RETURN_IF_EXCEPTION(throwScope, { });
++            // A memory64 declaration may specify up to 2^48 pages. Bound growth by
++            // the implementation maximum before converting to this port's PageCount.
++            if (Options::ldsSafari27() && Options::useWasmMemory64() && addressType.is64Bit() && size <= (1ULL << 48))
++                size = std::min(size, PageCount::max().pageCount());
+             if (!PageCount::isValid(size)) {
+                 throwException(globalObject, throwScope, createRangeError(globalObject, "WebAssembly.Memory 'maximum' page count is too large"_s));
+                 return { };
+--- a/Source/JavaScriptCore/wasm/WasmSectionParser.cpp
++++ b/Source/JavaScriptCore/wasm/WasmSectionParser.cpp
+@@ -419,6 +419,8 @@
+         initialPageCount = PageCount(initial);
+ 
+         if (maximum) {
++            if (Options::ldsSafari27() && isMemory64 && *maximum <= (1ULL << 48))
++                *maximum = std::min(*maximum, PageCount::max().pageCount());
+             WASM_PARSER_FAIL_IF(!PageCount::isValid(*maximum), "Memory's maximum page count of "_s, *maximum, " is invalid"_s);
+             maximumPageCount = PageCount(*maximum);
+         }
+--- a/Source/JavaScriptCore/runtime/IntlDateTimeFormat.cpp
++++ b/Source/JavaScriptCore/runtime/IntlDateTimeFormat.cpp
+@@ -986,6 +986,16 @@
+             return;
+         }
+ 
++        // Safari 27 uses the flexible Hindi day period in short times. Let
++        // ICU choose it for the actual time, including formatToParts().
++        if (Options::ldsSafari27() && impl->m_timeStyle == DateTimeStyle::Short
++            && (impl->m_dataLocale == "hi"_s || impl->m_dataLocale.startsWith("hi-"_s))) {
++            for (auto& character : patternBuffer) {
++                if (character == 'a')
++                    character = 'B';
++            }
++        }
++
+         // It is possible that timeStyle includes dayPeriod, which is sensitive to hour-cycle.
+         // If dayPeriod is included, just replacing hour based on hourCycle / hour12 produces strange results.
+         // Let's consider about the example. The formatted result looks like "02:12:47 PM Coordinated Universal Time"

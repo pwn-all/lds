@@ -62,6 +62,14 @@ python3 native/webkit/mac/build-webgpu.py ~/wk ~/wk-deps 6
 python3 native/webkit/mac/manifest.py ~/wk
 ```
 
+## Safari 27 sessions on Linux
+
+Patches 0109–0116 form the `safari27` feature. The runner selects `LDS_SAFARI_27=mac` or `ios` for a matching
+WebKit generation, enables the corresponding WebKitSettings preferences before creating the view and sets
+`JSC_ldsSafari27` for the process. An Arm identity also selects `JSC_ldsArmRelaxedSIMD` on this path. Without
+these settings the build keeps the previous surface. After installing the complete series, run
+`tests/integration/test_webkit_safari27.py` against that prefix.
+
 ## Where LDS looks for builds
 
 | OS | Location |

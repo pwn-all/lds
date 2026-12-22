@@ -1594,6 +1594,29 @@ def session_device(docs: dict[str, DeviceSnapshotDoc], env: dict[str, Any]) -> d
 HOST_CLASS_KEYS = {"audio": "audio_dsp", "nan": "nan", "libm": "math_library"}
 
 
+def _safari27(doc: DeviceSnapshotDoc) -> bool:
+    """Safari's version, or the OS version for browsers such as Chrome on iOS whose own major is unrelated."""
+    os_family = doc.value("platform", "os_family")
+    if os_family not in ("macos", "ios", "ipados") or doc.value("browser", "engine") != "webkit":
+        return False
+    ua = str(doc.value("platform", "user_agent") or "")
+    if doc.value("browser", "family") == "safari":
+        version = doc.value("browser", "version")
+        match = re.match(r"(\d{1,3})(?:\.|$)", str(version)) or re.search(r"\bVersion/(\d+)", ua)
+        if match:
+            return int(match[1]) >= 27
+    if os_family in ("ios", "ipados"):
+        version = doc.value("platform", "os_version")
+        match = re.match(r"(\d{1,3})(?:[._]|$)", str(version)) or re.search(r"\bOS (\d+)[_ ]", ua)
+        if match and int(match[1]) != 18:
+            return int(match[1]) >= 27
+        # A reduced iOS UA may still say 18. Use the captured engine when available.
+        keys = doc.value("capabilities", "global_keys")
+        names = keys.get("window") if isinstance(keys, dict) else None
+        return isinstance(names, list) and "DisposableStack" in names and "SVGPathSeg" not in names
+    return False
+
+
 def webkit_device(docs: dict[str, DeviceSnapshotDoc], env: dict[str, Any] | None = None) -> dict[str, Any]:
     """webkit.run's `device` for the device's snapshot (lds.runtime.webkit.device_env, device_switches): its window
     (inner and outer size), available screen, color gamut, dynamic range, orientation, safe area, a phone's viewport and
@@ -1655,6 +1678,8 @@ def webkit_device(docs: dict[str, DeviceSnapshotDoc], env: dict[str, Any] | None
     plat = "ios" if os_family in ("ios", "ipados") else "mac" if os_family == "macos" else None
     if plat is None:
         return out
+    if doc is not None and _safari27(doc):
+        out["safari27"] = plat
     video = want.get("capabilities.video_codecs") or {}
     audio = want.get("capabilities.audio_codecs") or {}
     mixed = (docs.get("capabilities") or doc).value("capabilities", "media_type_answers") if doc else None
@@ -1704,11 +1729,20 @@ def webkit_device(docs: dict[str, DeviceSnapshotDoc], env: dict[str, Any] | None
         out["speech_voices"] = voices
     if w := want.get("capabilities.webauthn"):  # 0042: LDS Chromium 0048's document; hybrid: an Apple device's radio
         hybrid = w["capabilities"].get("hybridTransport")
+        # The main WebAuthn observation excludes extensions. The separate quirks observation lists supported ones.
+        quirks = (docs.get("capabilities") or doc).value("capabilities", "quirks") if doc else None
+        extensions = quirks.get("webauthn_extensions") if isinstance(quirks, dict) else None
+        if not isinstance(extensions, list):
+            extensions = ["extension:largeBlob", "extension:prf"] if out.get("safari27") else []
+        caps = dict(w["capabilities"])
+        for name in extensions:
+            if len(caps) < 32 and isinstance(name, str) and re.fullmatch(r"extension:[a-zA-Z0-9_.-]{1,54}", name):
+                caps[name] = True
         out["webauthn"] = {
             "uvpaa": w["uvpaa"],
             "conditional": w["conditional"],
             "hybrid": hybrid if isinstance(hybrid, bool) else True,
-            "capabilities": w["capabilities"],
+            "capabilities": caps,
         }
     return {**out, **engine_output(docs)}
 
@@ -1778,6 +1812,11 @@ def engine_output(docs: dict[str, DeviceSnapshotDoc]) -> dict[str, Any]:
     if afp := safari_protection(docs):  # 0087, 0103: Safari's own fingerprinting protection, which the capture shows
         out["fingerprinting_protections"] = True if afp == "mac" else afp
     nan = v("cpu", "nan_sign")
+    instruction_set = v("cpu", "instruction_set")
+    if isinstance(instruction_set, dict) and isinstance(instruction_set.get("nan"), list):
+        bits = instruction_set["nan"]
+        if bits and bits[0] in ("7fc00000", "ffc00000"):
+            nan = int(bits[0][:2], 16)
     if nan == ARM_NAN or nan is None:
         out["nan"] = "arm"
     if lib := _math_library(v("cpu", "math")):

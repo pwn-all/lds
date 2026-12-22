@@ -242,6 +242,7 @@ PRECISIONS = tuple(
 # read by libjavascriptcoregtk; the others' names are compiled into libwebkit2gtk, where every runner looks for those
 # it sets.
 PATCH_FEATURES = {
+    "safari27": "LDS_SAFARI_27",  # 0109: Safari 27 WebKit and JavaScriptCore surface
     "audio_sample_rate": "LDS_AUDIO_SAMPLE_RATE",  # 0025: AudioContext.sampleRate and baseLatency
     "audio_dsp_apple": "LDS_AUDIO_DSP",  # 0026: vDSP's packed FFT layout (=apple)
     "nan_canonical": "JSC_ldsCanonicalNaNStores",  # 0027: ARM's default NaN in float stores
@@ -744,6 +745,11 @@ def device_env(device: dict[str, Any], features: Collection[str] = ()) -> dict[s
         for key, (on, feature, value) in DEVICE_PATCHES.items()
         if device.get(key) == on and feature in features
     }
+    if device.get("safari27") in ("ios", "mac") and "safari27" in features:
+        out["LDS_SAFARI_27"] = str(device["safari27"])
+        out["JSC_ldsSafari27"] = "true"
+        if device.get("nan") == "arm":
+            out["JSC_ldsArmRelaxedSIMD"] = "true"
     if device.get("fingerprinting_protections") == "ios" and "fingerprinting_protections_ios" in features:  # 0103
         out["LDS_FINGERPRINTING_PROTECTIONS"] = "ios"
     if device.get("apple_pay") in APPLE_PAY and "apple_pay" in features:  # 0043: canMakePayments()'s answer
@@ -921,6 +927,16 @@ def swiftshader_env(env: dict[str, Any]) -> dict[str, str]:
     return out
 
 
+# WebKitSettings identifiers (UnifiedWebPreferences.yaml without the trailing "Enabled").
+SAFARI27_PREFERENCES = (
+    "ExplicitResourceManagement", "IteratorChunking", "IteratorIncludes", "IteratorJoin", "IntlEraMonthcode",
+    "WasmMemory64", "CSSCornerShape", "CSSFontFaceMetricOverrideDescriptors", "CSSObjectViewBox", "SupportHDRDisplay",
+    "AltitudeAngle", "CanvasColorSpace", "EnableElementCurrentCSSZoom", "EnterKeyHint", "InputTypeColorEnhancements",
+    "SwitchControl", "PrivateClickMeasurementFraudPrevention", "TrackConfiguration", "MediaSessionCaptureToggleAPI",
+    "CaptionDisplaySettings", "RemotePlayback", "SourceBufferChangeType", "LdsSafari27",
+)  # fmt: skip
+
+
 def device_switches(device: dict[str, Any], have: Collection[str] = ()) -> tuple[set[str], dict[str, bool]]:
     """(build features, stock WebKit preferences) a device's surface switches on: DeviceOrientationEvent where Safari
     has it, with requestPermission on iOS; window.orientation on iOS; screen.orientation where it was captured; and
@@ -962,6 +978,11 @@ def device_switches(device: dict[str, Any], have: Collection[str] = ()) -> tuple
         prefs[AUDIO_GESTURE] = True
     if "capture_speakers" in have and any(d[0] == "speaker" for d in device.get("capture_devices") or []):
         prefs.update(dict.fromkeys(SPEAKERS, True))  # 0059: enumerateDevices lists the device's speakers
+    if device.get("safari27") in ("ios", "mac") and "safari27" in have:
+        prefs.update(dict.fromkeys(SAFARI27_PREFERENCES, True))
+        prefs.update(CSSFontVariantEmoji=False, PrivateClickMeasurement=False)
+        if device["safari27"] == "mac":
+            prefs.update(MediaSessionCoordinator=True, MediaSessionPlaylist=True)
     known = {feature for _obj, _name, feature in KEY_FEATURES}
     prefs.update({f: bool(on) for f, on in (device.get("key_features") or {}).items() if f in known})
     if sys.platform != "darwin":  # GTK's and the Windows port's NetworkTransportSession is a stub: no session

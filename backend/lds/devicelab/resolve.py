@@ -142,6 +142,12 @@ WEBRTC_ICE_OLD = (
     "(default_public_interface_only), so a page gets no host candidate where Chrome gives one mDNS name"
 )
 MDNS_ICE = {"types": ["host"], "protocols": ["udp"], "host": ["mdns"], "raddr_hidden": True}
+# Chrome on Android has no mDNS responder: a page gets the phone's own LAN address, camera or not (patch 0176)
+ANDROID_ICE = {**MDNS_ICE, "host": ["ipv4"]}
+WEBRTC_ICE_ANDROID = (
+    "; on Android Chrome names its LAN address itself (no mDNS there), so patch 0176 gives the placeholder network a "
+    "192.168.0.0/16 address of the profile's own"
+)
 NO_ICE = {"types": [], "protocols": [], "host": [], "raddr_hidden": True}
 WEBRTC_ICE_DIRECT = (
     "the session's network gives WebRTC no placeholder network (a proxy on a build without the UDP relay: no WebRTC "
@@ -2683,7 +2689,12 @@ class _Builder:
         session's proxy relays UDP; the capture page records it in the session too (report.observed)."""
         device = self.val("capabilities", "webrtc_ice")
         # what LDS gives, not the device's own addresses (a capture with the camera permission lists them)
-        differs = "" if device in (None, MDNS_ICE) else f"; the device's page saw {device}"
+        feats = self.host.features
+        android = {"android_ice", "api_platform"} <= set(feats) and emulation.api_platform(
+            self.presented()
+        ) == "android"
+        gives = ANDROID_ICE if android else MDNS_ICE
+        differs = "" if device in (None, gives) else f"; the device's page saw {device}"
         if isinstance(device, dict) and device.get("types") == []:
             # no candidate at all without STUN: the device's policy sends no UDP but through a proxy (Vanadium's
             # default, its patch 0108), Chrome's own pref; a page's STUN server gets nothing either
@@ -2692,15 +2703,14 @@ class _Builder:
             self.rows[-1][0].mechanism = "NATIVE (Chrome's pref webrtc.ip_handling_policy)"
             self.rows[-1][0].accuracy = "bit_exact"  # no candidate, as the device's page got
             return
-        feats = self.host.features
         if "webrtc_mdns_host" not in feats:  # an older build: no host candidate at all (default_public_interface_only)
             why = WEBRTC_ICE_OLD + differs
             self.row("browser", WEBRTC_ICE, device, MDNS_ICE, "UNSUPPORTED", reason=why, alternative=BUILD_ALT)
             self.rows[-1][0].mechanism = UNSUPPORTED
             return
         direct = "webrtc_mdns_direct" in feats
-        why = (WEBRTC_ICE_REASON if direct else WEBRTC_ICE_RELAY_ONLY) + differs
-        self.row("browser", WEBRTC_ICE, device, MDNS_ICE, reason=why)
+        why = (WEBRTC_ICE_REASON if direct else WEBRTC_ICE_RELAY_ONLY) + (WEBRTC_ICE_ANDROID if android else "")
+        self.row("browser", WEBRTC_ICE, device, gives, reason=why + differs)
         self.rows[-1][0].mechanism = WEBRTC_ICE_MECHANISM if direct else WEBRTC_ICE_MECHANISM_RELAY
         self.rows[-1][0].accuracy = "class"  # Chrome's own candidate lines; the address is the device class's
 

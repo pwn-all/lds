@@ -340,6 +340,33 @@ def test_a_chromium_sessions_ice_is_checked_against_the_devices_one_mdns_host():
     assert planned.requested == chrome and "the device's page saw" in planned.reason
 
 
+def test_a_phones_page_is_told_its_lan_address():
+    """Chrome on Android has no mDNS responder, so the one host candidate names the phone's address (patch 0176)."""
+    from lds.devicelab.resolve import ANDROID_ICE, MDNS_ICE, WEBRTC_ICE
+
+    folder = Path(__file__).resolve().parents[1] / "fixtures" / "devicelab"
+    network = ("webrtc_mdns_host", "webrtc_mdns_direct", "api_platform")
+
+    def plan(name, device, *features):
+        raw = json.loads((folder / name).read_text())
+        ice = [o for o in raw["observations"] if o["name"] == "webrtc_ice"]
+        raw["observations"] = [o for o in raw["observations"] if o["name"] != "webrtc_ice"]
+        entry = {**(ice[0] if ice else raw["observations"][0]), "category": "capabilities", "name": "webrtc_ice"}
+        raw["observations"].append({**entry, "status": "available", "value": device})
+        doc, host = DeviceSnapshotDoc.model_validate(raw), patched_host()
+        build = {**host.build, "features": [*host.build["features"], *network, *features]}
+        host = HostInfo("linux", build, True, host.font_families)
+        rows = resolve(LabProfileCreate(name="p", source_snapshot_id="s1"), {"s1": doc}, host).rows
+        return next(x for x in rows if x.parameter == WEBRTC_ICE)
+
+    phone = plan("android_chrome.json", ANDROID_ICE, "android_ice")
+    assert phone.requested == ANDROID_ICE and "no mDNS" in phone.reason and "page saw" not in phone.reason
+    older = plan("android_chrome.json", ANDROID_ICE)  # a build without 0176 gives a phone's page the name too
+    assert older.requested == MDNS_ICE and "page saw" in older.reason
+    desktop = plan("windows_chrome_nvidia.json", MDNS_ICE, "android_ice")
+    assert desktop.requested == MDNS_ICE and "Android" not in desktop.reason
+
+
 def test_fonts_follow_fontconfig_names():
     env = BrowserEnvironmentConfig(fonts={"families": ["DejaVu Sans"]})
     fc = [["DejaVu Sans"], ["DejaVu Sans", "DejaVu Sans Condensed"]]

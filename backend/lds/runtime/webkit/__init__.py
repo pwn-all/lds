@@ -264,6 +264,9 @@ KEY_FEATURES = (
     ("CSSStyleProperties", "object-view-box", "CSSObjectViewBox"),
     ("CSSStyleProperties", "user-select", "NativeUserSelect"),
     ("CSSStyleProperties", "hyphenate-limit-lines", "NativeLines"),
+    ("CSSStyleProperties", "fit-tolerance", "NativeFitTolerance"),
+    ("CSSContainerRule", "conditions", "NativeConditions"),
+    ("HighlightRegistry", "highlightsFromPoint", "NativeHighlights"),
     ("CSSStyleProperties", "hyphenate-limit-chars", "LdsHyphenateChars"),
     ("CSSStyleProperties", "dynamic-range-limit", "SupportHDRDisplay"),
     ("CSSStyleProperties", "-apple-pay-button-style", "LdsPayStyle"),
@@ -1139,7 +1142,7 @@ SAFARI272_MEMBERS = (
 SAFARI273_MEMBERS = (
     "IteratorChunking", "IteratorIncludes", "IteratorJoin", "IntlEraMonthcode", "WasmMemory64",
     "CSSFontFaceMetricOverrideDescriptors", "TrackConfiguration", "NativeGPUError", "NativeGPUView", "NativeSubgroups",
-    "LdsDuplex", "LdsRemoveTrack", "NativeZip",
+    "LdsDuplex", "LdsRemoveTrack", "NativeZip", "LdsHyphenateChars", "NativeConditions", "NativeHighlights",
 )  # fmt: skip
 
 
@@ -1167,7 +1170,9 @@ def _safari_features(device: dict[str, Any]) -> dict[str, bool]:
             NativeCapitalize=platform == "ios",
             EnterKeyHint=True,
             CSSFontVariantEmoji=False,
-            LdsHyphenateChars=False,
+            NativeFitTolerance=True,
+            NativeOldFontTech=not modern,
+            CSSIfFunction=modern,
             PrivateClickMeasurement=not modern,
         )
         selected.update(dict.fromkeys(SAFARI272_MEMBERS, True))

@@ -252,6 +252,8 @@ def test_safari_interfaces_follow_release_until_measured(platform, modern):
     assert selected["AzimuthAngle"] and selected["CanvasColorSpace"]
     assert selected["NotificationEvent"] is (platform == "mac")
     assert selected["NativeBrowserReadonly"] is (not modern)
+    assert selected["NativeFitTolerance"] and selected["NativeOldFontTech"] is (not modern)
+    assert selected["LdsHyphenateChars"] is selected["NativeHighlights"] is selected["CSSIfFunction"] is modern
     for key in ("NativeGPUError", "NativeGPUView", "NativeSubgroups"):
         assert selected[key] is modern
 

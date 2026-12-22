@@ -49,3 +49,33 @@ def test_graphics_and_window(url, modern):  # noqa: F811
         "notifications": modern,
         "browser": True,
     }
+
+
+@pytest.mark.parametrize("modern", [True, False])
+def test_style_and_ranges(url, modern):  # noqa: F811
+    values = page(
+        url,
+        """
+        const style = document.body.style;
+        style.fitTolerance = '3px';
+        const sheet = new CSSStyleSheet();
+        sheet.replaceSync('@container card (width > 5px) {}');
+        const el = document.body.appendChild(document.createElement('p'));
+        el.textContent = 'Sample text';
+        const r = new Range();
+        r.selectNodeContents(el);
+        const h = new Highlight(r);
+        CSS.highlights.set('test', h);
+        const {x,y} = r.getBoundingClientRect();
+        return JSON.stringify([
+            style.getPropertyValue('fit-tolerance'), 'hyphenateLimitChars' in style,
+            CSS.supports('hyphenate-limit-chars','5'),
+            CSS.supports('(width: if(style(--a: 1): 1px; else: 2px))'),
+            ...['color-COLRv1','color-CBDT','incremental','features-graphite'].map(t=>CSS.supports('font-tech('+t+')')),
+            sheet.cssRules[0].conditions?.[0].name ?? null,
+            CSS.highlights.highlightsFromPoint?.(x+1,y+1)[0]?.ranges[0] === r
+        ]);
+        """,
+        device=profile(modern),
+    )
+    assert values == ["3px", *([modern] * 7), "card" if modern else None, modern]

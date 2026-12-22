@@ -1,0 +1,249 @@
+Subject: [PATCH] LDS: expose Safari container conditions, highlight hits and CSS support
+
+--- a/Source/WebCore/Modules/highlight/HighlightRegistry.cpp
++++ b/Source/WebCore/Modules/highlight/HighlightRegistry.cpp
+@@ -26,12 +26,49 @@
+ #include "config.h"
+ #include "HighlightRegistry.h"
+ 
++#include "Document.h"
++#include "DocumentView.h"
++#include "NodeDocument.h"
++#include "RenderObject.h"
++#include "ShadowRoot.h"
+ #include "IDLTypes.h"
+ #include "JSDOMMapLike.h"
+ #include "JSHighlight.h"
+ 
+ namespace WebCore {
+     
++Vector<HighlightHitResult> HighlightRegistry::highlightsFromPoint(Document& document, float x, float y, const HighlightsFromPointOptions& options) const
++{
++    Vector<HighlightHitResult> hits;
++    if (x < 0 || y < 0 || !document.view())
++        return hits;
++    document.updateLayout();
++    for (size_t i = m_highlightNames.size(); i; --i) {
++        auto& name = m_highlightNames[i - 1];
++        RefPtr highlight = m_map.get(name);
++        if (!highlight || hits.containsIf([&](auto& hit) { return hit.highlight == highlight; }))
++            continue;
++        HighlightHitResult hit { highlight, { } };
++        for (auto& item : highlight->highlightRanges()) {
++            auto& range = item->range();
++            auto& start = range.startContainer();
++            if (!start.isConnected() || &start.document() != &document || range.collapsed())
++                continue;
++            if (auto* root = start.containingShadowRoot(); root && !options.shadowRoots.containsIf([&](auto& allowed) { return allowed.ptr() == root; }))
++                continue;
++            if (auto* staticRange = dynamicDowncast<StaticRange>(range); staticRange && !staticRange->computeValidity())
++                continue;
++            auto rects = RenderObject::clientBorderAndTextRects(makeSimpleRange(range));
++            if (rects.containsIf([&](auto& rect) { return rect.contains(x, y); }))
++                hit.ranges.append(range);
++        }
++        if (!hit.ranges.isEmpty())
++            hits.append(WTF::move(hit));
++    }
++    std::stable_sort(hits.begin(), hits.end(), [](auto& a, auto& b) { return a.highlight->priority() > b.highlight->priority(); });
++    return hits;
++}
++
+ void HighlightRegistry::initializeMapLike(DOMMapAdapter& map)
+ {
+     for (auto& keyValue : m_map)
+--- a/Source/WebCore/Modules/highlight/HighlightRegistry.h
++++ b/Source/WebCore/Modules/highlight/HighlightRegistry.h
+@@ -26,6 +26,7 @@
+ #pragma once
+ 
+ #include <WebCore/Highlight.h>
++#include <WebCore/ShadowRoot.h>
+ #include <WebCore/HighlightVisibility.h>
+ #include <wtf/HashMap.h>
+ #include <wtf/RefCounted.h>
+@@ -37,11 +38,25 @@ class DOMMapAdapter;
+ class DOMString;
+ class Highlight;
+ class StaticRange;
++class Document;
++class ShadowRoot;
++
++struct HighlightHitResult {
++    RefPtr<Highlight> highlight;
++    Vector<Ref<AbstractRange>> ranges;
++};
++
++struct HighlightsFromPointOptions {
++    Vector<Ref<ShadowRoot>> shadowRoots;
++};
+ 
+ class HighlightRegistry : public RefCounted<HighlightRegistry> {
+ public:
++    using HitResult = HighlightHitResult;
++    using HighlightsFromPointOptions = WebCore::HighlightsFromPointOptions;
+     static Ref<HighlightRegistry> create() { return adoptRef(*new HighlightRegistry); }
+ 
++    Vector<HighlightHitResult> highlightsFromPoint(Document&, float, float, const HighlightsFromPointOptions&) const;
+     void initializeMapLike(DOMMapAdapter&);
+     void setFromMapLike(AtomString&&, Ref<Highlight>&&);
+     void clear();
+--- a/Source/WebCore/Modules/highlight/HighlightRegistry.idl
++++ b/Source/WebCore/Modules/highlight/HighlightRegistry.idl
+@@ -29,4 +29,14 @@
+     Exposed=Window
+ ] interface HighlightRegistry {
+     maplike<[AtomString] DOMString, Highlight>;
++    [EnabledByDeprecatedGlobalSetting=LdsHighlightsEnabled, CallWith=RelevantDocument] sequence<HighlightHitResult> highlightsFromPoint(float x, float y, optional HighlightsFromPointOptions options = {});
++};
++
++[JSGenerateToJSObject] dictionary HighlightHitResult {
++    Highlight highlight;
++    sequence<AbstractRange> ranges;
++};
++
++dictionary HighlightsFromPointOptions {
++    sequence<ShadowRoot> shadowRoots = [];
+ };
+--- a/Source/WebCore/css/CSSContainerRule.h
++++ b/Source/WebCore/css/CSSContainerRule.h
+@@ -31,14 +31,21 @@ namespace WebCore {
+ 
+ class StyleRuleContainer;
+ 
++struct CSSContainerCondition {
++    String name;
++    String query;
++};
++
+ class CSSContainerRule final : public CSSConditionRule {
+ public:
++    using Condition = CSSContainerCondition;
+     static Ref<CSSContainerRule> create(StyleRuleContainer&, CSSStyleSheet* parent);
+ 
+     String cssText() const final;
+     String conditionText() const final;
+     String containerName() const;
+     String containerQuery() const;
++    Vector<CSSContainerCondition> conditions() const { return { { containerName(), containerQuery() } }; }
+ 
+ private:
+     const StyleRuleContainer& NODELETE styleRuleContainer() const;
+--- a/Source/WebCore/css/CSSContainerRule.idl
++++ b/Source/WebCore/css/CSSContainerRule.idl
+@@ -32,5 +32,11 @@ typedef USVString CSSOMString;
+ ] interface CSSContainerRule : CSSConditionRule {
+     readonly attribute CSSOMString containerName;
+     readonly attribute CSSOMString containerQuery;
++    [EnabledByDeprecatedGlobalSetting=LdsConditionsEnabled] readonly attribute FrozenArray<CSSContainerCondition> conditions;
++};
++
++[JSGenerateToJSObject] dictionary CSSContainerCondition {
++    required CSSOMString name;
++    required CSSOMString query;
+ };
+ 
+--- a/Source/WebCore/css/parser/CSSSupportsParser.cpp
++++ b/Source/WebCore/css/parser/CSSSupportsParser.cpp
+@@ -30,6 +30,9 @@
+ #include "config.h"
+ #include "CSSSupportsParser.h"
+ 
++#include "CSSFontFaceSrcValue.h"
++#include "DeprecatedGlobalSettings.h"
++
+ #include "CSSParser.h"
+ #include "CSSPropertyParserConsumer+Font.h"
+ #include "CSSPropertyParserState.h"
+@@ -198,6 +201,17 @@ CSSSupportsParser::SupportsResult CSSSupportsParser::consumeSupportsFontTechFunc
+     if (technologies.isEmpty())
+         return Unsupported;
+     ASSERT(technologies.size() == 1);
++    if (DeprecatedGlobalSettings::ldsOldFontTechEnabled()) {
++        switch (technologies[0]) {
++        case FontTechnology::ColorColrv1:
++        case FontTechnology::ColorCbdt:
++        case FontTechnology::Incremental:
++        case FontTechnology::FeaturesGraphite:
++            return Unsupported;
++        default:
++            break;
++        }
++    }
+     return FontCustomPlatformData::supportsTechnology(technologies[0]) ? Supported : Unsupported;
+ }
+ 
+--- a/Source/WebCore/css/scripts/process-css-properties.py
++++ b/Source/WebCore/css/scripts/process-css-properties.py
+@@ -3641,6 +3641,8 @@ class GenerateCSSPropertyNames:
+             CSSPropertyID findCSSProperty(const char* characters, unsigned length)
+             {
+                 // Safari 27 accepts these standard names alongside the prefixed ones.
++                if (length == 13 && !memcmp(characters, "fit-tolerance", 13) && DeprecatedGlobalSettings::ldsFitToleranceEnabled())
++                    return CSSPropertyFlowTolerance;
+                 if (length == 11 && !memcmp(characters, "user-select", 11) && DeprecatedGlobalSettings::ldsUserSelectEnabled())
+                     return CSSPropertyWebkitUserSelect;
+                 if (length == 21 && !memcmp(characters, "hyphenate-limit-lines", 21) && DeprecatedGlobalSettings::ldsLinesEnabled())
+@@ -4622,6 +4624,8 @@ class GenerateCSSStylePropertiesPropertyNames:
+                 idl_attribute_name = name_or_alias
+ 
+             extended_attributes_values = [f"DelegateToSharedSyntheticAttribute=propertyValueFor{variant}IDLAttribute", "CallWith=PropertyName"]
++            if name_or_alias == "fit-tolerance":
++                extended_attributes_values += ["EnabledByDeprecatedGlobalSetting=LdsFitToleranceEnabled"]
+             if name_or_alias in ("user-select", "hyphenate-limit-lines"):
+                 flag = "LdsUserSelectEnabled" if name_or_alias == "user-select" else "LdsLinesEnabled"
+                 extended_attributes_values += ["EnabledByDeprecatedGlobalSetting=" + flag]
+@@ -4644,6 +4648,7 @@ class GenerateCSSStylePropertiesPropertyNames:
+                 for alias in property.aliases:
+                     name_or_alias_to_property[alias] = property
+ 
++            name_or_alias_to_property["fit-tolerance"] = name_or_alias_to_property["flow-tolerance"]
+             for name in ("user-select", "hyphenate-limit-lines"):
+                 name_or_alias_to_property[name] = name_or_alias_to_property["-webkit-" + name]
+             names_and_aliases_with_properties = sorted(list(name_or_alias_to_property.items()), key=lambda x: x[0])
+--- a/Source/WebCore/page/DeprecatedGlobalSettings.cpp
++++ b/Source/WebCore/page/DeprecatedGlobalSettings.cpp
+@@ -187,6 +187,30 @@ bool DeprecatedGlobalSettings::ldsBrowserReadonlyEnabled()
+     return enabled;
+ }
+ 
++bool DeprecatedGlobalSettings::ldsConditionsEnabled()
++{
++    static const bool enabled = ldsSafariKey("+NativeConditions,", "-NativeConditions,", false);
++    return enabled;
++}
++
++bool DeprecatedGlobalSettings::ldsHighlightsEnabled()
++{
++    static const bool enabled = ldsSafariKey("+NativeHighlights,", "-NativeHighlights,", false);
++    return enabled;
++}
++
++bool DeprecatedGlobalSettings::ldsFitToleranceEnabled()
++{
++    static const bool enabled = ldsSafariKey("+NativeFitTolerance,", "-NativeFitTolerance,", false);
++    return enabled;
++}
++
++bool DeprecatedGlobalSettings::ldsOldFontTechEnabled()
++{
++    static const bool enabled = ldsSafariKey("+NativeOldFontTech,", "-NativeOldFontTech,", false);
++    return enabled;
++}
++
+ bool DeprecatedGlobalSettings::ldsSVGEnabled()
+ {
+     static const bool enabled = ldsSafariKey("+NativeSVG,", "-NativeSVG,", ldsBeforeSafari27());
+--- a/Source/WebCore/page/DeprecatedGlobalSettings.h
++++ b/Source/WebCore/page/DeprecatedGlobalSettings.h
+@@ -119,6 +119,10 @@ public:
+     static bool ldsGPUViewEnabled();
+     static bool ldsSubgroupsEnabled();
+     static bool ldsBrowserReadonlyEnabled();
++    static bool ldsConditionsEnabled();
++    static bool ldsHighlightsEnabled();
++    static bool ldsFitToleranceEnabled();
++    static bool ldsOldFontTechEnabled();
+     static bool ldsSVGEnabled();
+     static bool ldsQuotaEnabled();
+     static bool ldsPayErrorEnabled();

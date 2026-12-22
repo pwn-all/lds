@@ -179,6 +179,43 @@ if [ "$(cat "$RUNTIME/.done" 2>/dev/null)" != "${RUNTIME_DEBS[*]}" ]; then  # un
   echo "${RUNTIME_DEBS[*]}" > "$RUNTIME/.done"
 fi
 
+# Open-source libhyphen dictionaries for the 21 languages Safari hyphenates (patch 0122: LDS_HYPHENATION_DIR points
+# here inside the bubblewrap sandbox). Converted to UTF-8 so WebKitGTK's UTF-8 HyphenationLibHyphen matches non-ASCII
+# words (Debian's hyphen-{de,pt,nl,sv,no,da,pl,cs,ru,el,hr,sk} ship legacy single-byte encodings). Finnish is not
+# packaged as a Debian hyphen-* deb; its freely-distributable TeX pattern file is pinned by commit and SHA-256.
+HYPHEN_DEBS=(hyphen-en-us hyphen-en-gb hyphen-de hyphen-fr hyphen-es hyphen-it hyphen-pt-pt hyphen-nl
+             hyphen-sv hyphen-no hyphen-da hyphen-pl hyphen-cs hyphen-hu hyphen-ru hyphen-uk hyphen-el
+             hyphen-hr hyphen-sk hyphen-ca)
+HYPHEN_FI_COMMIT=5684c0f51c0b81133db2efbe60a408b4155a3ff5
+HYPHEN_FI_SHA256=ccabb0b3f403eca9999c0cd73b75d16b0220f2052d8f6aad2f98b5f1854dc027
+HYPHEN="$DEPS/hyphen"
+if [ "$(cat "$HYPHEN/.done" 2>/dev/null)" != "${HYPHEN_DEBS[*]} $HYPHEN_FI_SHA256" ]; then
+  rm -rf "$HYPHEN" && mkdir -p "$HYPHEN/debs" "$HYPHEN/root" "$HYPHEN/utf8"
+  (cd "$HYPHEN/debs" && apt-get download "${HYPHEN_DEBS[@]}")
+  for d in "$HYPHEN"/debs/*.deb; do dpkg-deb -x "$d" "$HYPHEN/root"; done
+  curl -fsSL -A lds-build -o "$HYPHEN/hyph-fi.pat.txt" \
+    "https://raw.githubusercontent.com/hyphenation/tex-hyphen/$HYPHEN_FI_COMMIT/hyph-utf8/tex/generic/hyph-utf8/patterns/txt/hyph-fi.pat.txt"
+  echo "$HYPHEN_FI_SHA256  $HYPHEN/hyph-fi.pat.txt" | sha256sum -c --quiet
+  python3 - "$HYPHEN/root/usr/share/hyphen" "$HYPHEN/utf8" "$HYPHEN/hyph-fi.pat.txt" <<'PY'
+import pathlib, sys
+src, dst, fi_pat = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])
+keep = (
+    "hyph_en_US.dic", "hyph_en_GB.dic", "hyph_de_DE.dic", "hyph_fr_FR.dic", "hyph_es_ES.dic",
+    "hyph_it_IT.dic", "hyph_pt_PT.dic", "hyph_nl_NL.dic", "hyph_sv_SE.dic", "hyph_nb_NO.dic",
+    "hyph_da_DK.dic", "hyph_pl_PL.dic", "hyph_cs_CZ.dic", "hyph_hu_HU.dic", "hyph_ru_RU.dic",
+    "hyph_uk_UA.dic", "hyph_el_GR.dic", "hyph_hr_HR.dic", "hyph_sk_SK.dic", "hyph_ca_ES.dic",
+)
+for name in keep:
+    raw = (src / name).read_bytes()
+    nl = raw.index(b"\n")
+    cset = raw[:nl].decode("ascii").strip().lower().replace("iso8859-", "iso-8859-")
+    out = raw if cset == "utf-8" else b"UTF-8\n" + raw[nl + 1:].decode(cset).encode("utf-8")
+    (dst / name).write_bytes(out)
+(dst / "hyph_fi_FI.dic").write_text("UTF-8\nLEFTHYPHENMIN 2\nRIGHTHYPHENMIN 2\n" + fi_pat.read_text("utf-8"), "utf-8")
+PY
+  echo "${HYPHEN_DEBS[*]} $HYPHEN_FI_SHA256" > "$HYPHEN/.done"
+fi
+
 # CORE-MATH (MIT licence; correctly rounded libm functions) is the LDS math library "cr" that JavaScriptCore loads with
 # JSC_ldsMathLibrary=cr (patch 0028) from lib/lds-math/libcr.so: the files it needs, pinned by commit and SHA-256,
 # compiled with the host's C compiler (no -ffast-math: the functions need IEEE arithmetic).
@@ -534,6 +571,8 @@ RT_LIB="$(ls -d "$RUNTIME"/root/usr/lib/*-linux-gnu)"
 mkdir -p "$ROOT/lib/gstreamer-1.0"
 for p in "${RUNTIME_PLUGINS[@]}"; do cp -a "$RT_LIB/gstreamer-1.0/libgst$p.so" "$ROOT/lib/gstreamer-1.0/"; done
 for l in "${RUNTIME_LIBS[@]}"; do cp -a "$RT_LIB/$l.so".[0-9]* "$ROOT/lib/"; done
+mkdir -p "$ROOT/share/hyphen"
+cp -a "$HYPHEN"/utf8/hyph_*.dic "$ROOT/share/hyphen/"
 mkdir -p "$ROOT/lib/lds-math"  # next to libjavascriptcoregtk, where patch 0028 looks (JSC_ldsMathLibrary)
 cp "$CORE_MATH/libcr.so" "$ROOT/lib/lds-math/libcr.so"
 cp "$CORE_MATH/src/LICENSE" "$ROOT/lib/lds-math/LICENSE.core-math"

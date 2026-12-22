@@ -1,0 +1,324 @@
+Subject: [PATCH] LDS: align MediaCapabilities and WebCodecs capability answers with Safari
+LDS-Features: safari_media_capabilities
+
+When LDS_MEDIA_CAPABILITIES=safari is set:
+- MediaCapabilities.encodingInfo({ type: 'record' }) returns unsupported
+  (matching Cocoa, which has no record encoding factory).
+- MediaCapabilities.decodingInfo({ type: 'media-source' }) reports
+  powerEfficient/smooth matching Safari for H.264, HEVC, HEVC 4:2:2, Dolby
+  Vision (dvh1/dvhe), VP8, and AV1 (Main <=4K@30fps powerEfficient, High
+  profile unsupported).
+- MediaCapabilities.encodingInfo({ type: 'webrtc' }) overrides smooth and
+  powerEfficient for H.264/HEVC (true) and VP8/VP9/AV1 (false), and exposes
+  video/AV1 when an AV1 encoder is present.
+- WebCodecs VideoEncoder is not blocked from HEVC/VP9 by MediaRecorder's
+  narrower LDS_MEDIA_ENCODE_TYPES list and supports up to 8192x8192 frames;
+  WebCodecs VideoDecoder/VideoEncoder reject H.264 High 10 (avc1.6E) and
+  accept HEVC Range Extensions (hvc1.4.*).
+Stock WebKitGTK behaviour is unchanged when LDS_MEDIA_CAPABILITIES is unset.
+
+---
+diff --git a/Source/WebCore/Modules/webcodecs/WebCodecsVideoDecoder.cpp b/Source/WebCore/Modules/webcodecs/WebCodecsVideoDecoder.cpp
+--- a/Source/WebCore/Modules/webcodecs/WebCodecsVideoDecoder.cpp
++++ b/Source/WebCore/Modules/webcodecs/WebCodecsVideoDecoder.cpp
+@@ -74,6 +74,12 @@
+ 
+ static bool isSupportedDecoderCodec(const String& codec, const SettingsValues& settings)
+ {
++    static bool safariMediaCaps = [] {
++        const char* env = std::getenv("LDS_MEDIA_CAPABILITIES");
++        return env && !std::strcmp(env, "safari");
++    }();
++    if (safariMediaCaps && (codec.startsWith("avc1.6e"_s) || codec.startsWith("avc1.6E"_s)))
++        return false;
+     return codec.startsWith("vp8"_s) || codec.startsWith("vp09.00"_s) || codec.startsWith("avc1."_s)
+ #if ENABLE(WEB_RTC)
+         || (codec.startsWith("vp09.02"_s) && settings.webRTCVP9Profile2CodecEnabled)
+diff --git a/Source/WebCore/Modules/webcodecs/WebCodecsVideoEncoder.cpp b/Source/WebCore/Modules/webcodecs/WebCodecsVideoEncoder.cpp
+--- a/Source/WebCore/Modules/webcodecs/WebCodecsVideoEncoder.cpp
++++ b/Source/WebCore/Modules/webcodecs/WebCodecsVideoEncoder.cpp
+@@ -80,6 +80,13 @@
+     if (config.width > maxFrameDimension || config.height > maxFrameDimension)
+         return false;
+ 
++    static bool safariMediaCaps = [] {
++        const char* env = std::getenv("LDS_MEDIA_CAPABILITIES");
++        return env && !std::strcmp(env, "safari");
++    }();
++    if (safariMediaCaps && (config.codec.startsWith("avc1.6e"_s) || config.codec.startsWith("avc1.6E"_s)))
++        return false;
++
+     return config.codec.startsWith("vp8"_s) || config.codec.startsWith("vp09.00"_s) || config.codec.startsWith("avc1."_s)
+ #if ENABLE(WEB_RTC)
+         || (config.codec.startsWith("vp09.02"_s) && settings.webRTCVP9Profile2CodecEnabled)
+diff --git a/Source/WebCore/platform/graphics/gstreamer/GStreamerRegistryScanner.cpp b/Source/WebCore/platform/graphics/gstreamer/GStreamerRegistryScanner.cpp
+--- a/Source/WebCore/platform/graphics/gstreamer/GStreamerRegistryScanner.cpp
++++ b/Source/WebCore/platform/graphics/gstreamer/GStreamerRegistryScanner.cpp
+@@ -24,6 +24,7 @@
+ #if USE(GSTREAMER)
+ #include "ContentType.h"
+ #include "GStreamerCodecUtilities.h"
++#include "HEVCUtilities.h"
+ #include "GStreamerCommon.h"
+ #include "PlatformScreen.h"
+ #include "ScreenProperties.h"
+@@ -185,9 +186,23 @@
+     return value && *value;
+ }
+ 
++static bool ldsSafariMediaCapabilities()
++{
++    static bool enabled = [] {
++        const char* env = getenv("LDS_MEDIA_CAPABILITIES");
++        return env && !strcmp(env, "safari");
++    }();
++    return enabled;
++}
++
+ static bool ldsCodecMatches(const String& listed, const String& codec)
+ {
+-    return codec == listed || (codec.startsWith(listed) && codec.length() > listed.length() && codec[listed.length()] == '.');
++    if (codec == listed || (codec.startsWith(listed) && codec.length() > listed.length() && codec[listed.length()] == '.'))
++        return true;
++    if (ldsSafariMediaCapabilities() && (listed == "hvc1"_s || listed == "hev1"_s)
++        && (codec.startsWith("dvh1."_s) || codec.startsWith("dvhe."_s)))
++        return true;
++    return false;
+ }
+ 
+ // The container is listed, and each codec matches a codec listed for it (a codec named like a MIME type, video/avc,
+@@ -912,8 +927,10 @@
+     }
+ 
+     if (!GStreamerCodecUtilities::parseHEVCProfile(codec)) {
+-        GST_ERROR("HEVC codec string is invalid: %s", codec.utf8().data());
+-        return { false, nullptr };
++        if (!ldsSafariMediaCapabilities() || !parseHEVCCodecParameters(codec)) {
++            GST_ERROR("HEVC codec string is invalid: %s", codec.utf8().data());
++            return { false, nullptr };
++        }
+     }
+ 
+     return areCapsSupported(configuration, h265Caps, shouldCheckForHardwareUse);
+@@ -922,9 +939,15 @@
+ GStreamerRegistryScanner::CodecLookupResult GStreamerRegistryScanner::isCodecSupported(Configuration configuration, const String& codec, bool shouldCheckForHardwareUse, CaseSensitiveCodecName caseSensitive) const
+ {
+     // LDS device-lab: a codec string (WebCodecs; not a caps name such as video/x-h264, which the media pipelines ask
+-    // about) the device's browser does not answer is not supported.
+-    if (auto* lds = ldsMediaTypes(configuration, m_isMediaSource); lds && codec.find('/') == notFound && !ldsAllows(*lds, { }, { codec }))
+-        return { false, nullptr };
++    // about) the device's browser does not answer is not supported. Under LDS_MEDIA_CAPABILITIES=safari, WebCodecs
++    // VideoEncoder supports HEVC and VP9 even though Safari's MediaRecorder (LDS_MEDIA_ENCODE_TYPES) does not.
++    bool bypassEncodeTypesForWebCodecs = ldsSafariMediaCapabilities()
++        && configuration == Configuration::Encoding
++        && codec.find('/') == notFound;
++    if (!bypassEncodeTypesForWebCodecs) {
++        if (auto* lds = ldsMediaTypes(configuration, m_isMediaSource); lds && codec.find('/') == notFound && !ldsAllows(*lds, { }, { codec }))
++            return { false, nullptr };
++    }
+ 
+     // If the codec is named like a mimetype (eg: video/avc) remove the "video/" part.
+     size_t slashIndex = codec.find('/');
+@@ -936,7 +959,11 @@
+         result = isAVC1CodecSupported(configuration, codecName, shouldCheckForHardwareUse);
+     else if (codecName.startsWith("hev1"_s) || codecName.startsWith("hvc1"_s))
+         result = isHEVCCodecSupported(configuration, codecName, shouldCheckForHardwareUse);
+-    else if (codecName.startsWith("ac-4"_s) && !parseAC4LevelAndProfile(codecName))
++    else if (ldsSafariMediaCapabilities() && configuration == Configuration::Decoding
++        && (codecName.startsWith("dvh1."_s) || codecName.startsWith("dvhe."_s))) {
++        if (parseDoViCodecParameters(codec))
++            result = areCapsSupported(configuration, adoptGRef(gst_caps_new_empty_simple("video/x-h265")), shouldCheckForHardwareUse);
++    } else if (codecName.startsWith("ac-4"_s) && !parseAC4LevelAndProfile(codecName))
+         result = { false, nullptr };
+     else {
+         auto& codecMap = configuration == Configuration::Decoding ? m_decoderCodecMap : m_encoderCodecMap;
+diff --git a/Source/WebCore/platform/graphics/gstreamer/PlatformMediaEngineConfigurationFactoryGStreamer.cpp b/Source/WebCore/platform/graphics/gstreamer/PlatformMediaEngineConfigurationFactoryGStreamer.cpp
+--- a/Source/WebCore/platform/graphics/gstreamer/PlatformMediaEngineConfigurationFactoryGStreamer.cpp
++++ b/Source/WebCore/platform/graphics/gstreamer/PlatformMediaEngineConfigurationFactoryGStreamer.cpp
+@@ -30,11 +30,14 @@
+ 
+ #if USE(GSTREAMER)
+ 
++#include "ContentType.h"
+ #include "GStreamerRegistryScanner.h"
+ #include "PlatformMediaCapabilitiesDecodingInfo.h"
+ #include "PlatformMediaCapabilitiesEncodingInfo.h"
+ #include "PlatformMediaDecodingConfiguration.h"
+ #include "PlatformMediaEncodingConfiguration.h"
++#include <cstdlib>
++#include <cstring>
+ #include <wtf/Function.h>
+ 
+ #if ENABLE(MEDIA_SOURCE)
+@@ -43,6 +46,15 @@
+ 
+ namespace WebCore {
+ 
++static bool ldsSafariMediaCapabilities()
++{
++    static bool enabled = [] {
++        const char* env = std::getenv("LDS_MEDIA_CAPABILITIES");
++        return env && !std::strcmp(env, "safari");
++    }();
++    return enabled;
++}
++
+ void createMediaPlayerDecodingConfigurationGStreamer(PlatformMediaDecodingConfiguration&& configuration, Function<void(PlatformMediaCapabilitiesDecodingInfo&&)>&& callback)
+ {
+     bool isMediaSource = configuration.type == PlatformMediaDecodingType::MediaSource;
+@@ -61,6 +73,32 @@
+     info.powerEfficient = lookupResult.isUsingHardware;
+     info.smooth = lookupResult.isSupported;
+ 
++    if (ldsSafariMediaCapabilities() && info.supported && configuration.video) {
++        const auto& video = *configuration.video;
++        auto contentType = ContentType(video.contentType);
++        for (const auto& rawCodec : contentType.codecs()) {
++            auto codec = rawCodec.convertToASCIILowercase();
++            if (codec.startsWith("av01."_s)) {
++                bool isMainProfile = codec.startsWith("av01.0."_s);
++                if (isMainProfile && video.width <= 3840 && video.height <= 2160 && video.framerate <= 30.0) {
++                    info.smooth = true;
++                    info.powerEfficient = true;
++                } else {
++                    info.supported = false;
++                    info.smooth = false;
++                    info.powerEfficient = false;
++                }
++            } else if (codec.startsWith("avc1"_s) || codec.startsWith("hvc1"_s) || codec.startsWith("hev1"_s)
++                || codec.startsWith("dvh1"_s) || codec.startsWith("dvhe"_s)) {
++                info.smooth = true;
++                info.powerEfficient = true;
++            } else if (codec == "vp8"_s || codec.startsWith("vp08"_s)) {
++                info.powerEfficient = false;
++                info.smooth = (video.framerate <= 35.0) || (video.width >= 7680);
++            }
++        }
++    }
++
+     if (configuration.audio && configuration.audio->spatialRendering.value_or(false)) {
+         auto channelCount = configuration.audio->channels.toDouble();
+         info.supported &= channelCount > 2;
+@@ -72,6 +110,11 @@
+ 
+ void createMediaPlayerEncodingConfigurationGStreamer(PlatformMediaEncodingConfiguration&& configuration, Function<void(PlatformMediaCapabilitiesEncodingInfo&&)>&& callback)
+ {
++    if (ldsSafariMediaCapabilities()) {
++        callback({ { }, WTF::move(configuration) });
++        return;
++    }
++
+     auto& scanner = GStreamerRegistryScanner::singleton();
+     auto lookupResult = scanner.isEncodingSupported(configuration);
+     PlatformMediaCapabilitiesEncodingInfo info;
+diff --git a/Source/WebCore/platform/gstreamer/VideoEncoderPrivateGStreamer.cpp b/Source/WebCore/platform/gstreamer/VideoEncoderPrivateGStreamer.cpp
+--- a/Source/WebCore/platform/gstreamer/VideoEncoderPrivateGStreamer.cpp
++++ b/Source/WebCore/platform/gstreamer/VideoEncoderPrivateGStreamer.cpp
+@@ -297,14 +297,20 @@
+     ASSERT(encoderId != EncoderId::None);
+ 
+     if (auto structure = gst_caps_get_structure(encodedCaps.get(), 0)) {
++        static bool allow8K = [] {
++            const char* env = std::getenv("LDS_MEDIA_CAPABILITIES");
++            return env && !std::strcmp(env, "safari");
++        }();
++        int maxWidth = allow8K ? 8192 : MAX_WIDTH;
++        int maxHeight = allow8K ? 8192 : MAX_HEIGHT;
+         auto width = gstStructureGet<int>(structure, "width"_s);
+-        if (width && *width > MAX_WIDTH) {
+-            GST_WARNING_OBJECT(self, "Encoded width (%d) is too high. Maximum allowed: %d.", *width, MAX_WIDTH);
++        if (width && *width > maxWidth) {
++            GST_WARNING_OBJECT(self, "Encoded width (%d) is too high. Maximum allowed: %d.", *width, maxWidth);
+             return false;
+         }
+         auto height = gstStructureGet<int>(structure, "height"_s);
+-        if (height && *height > MAX_HEIGHT) {
+-            GST_WARNING_OBJECT(self, "Encoded height (%d) is too high. Maximum allowed: %d.", *height, MAX_HEIGHT);
++        if (height && *height > maxHeight) {
++            GST_WARNING_OBJECT(self, "Encoded height (%d) is too high. Maximum allowed: %d.", *height, maxHeight);
+             return false;
+         }
+     }
+diff --git a/Source/WebCore/platform/mediastream/gstreamer/GStreamerWebRTCProvider.cpp b/Source/WebCore/platform/mediastream/gstreamer/GStreamerWebRTCProvider.cpp
+--- a/Source/WebCore/platform/mediastream/gstreamer/GStreamerWebRTCProvider.cpp
++++ b/Source/WebCore/platform/mediastream/gstreamer/GStreamerWebRTCProvider.cpp
+@@ -30,6 +30,8 @@
+ #include "PlatformMediaCapabilitiesEncodingInfo.h"
+ #include "PlatformMediaDecodingConfiguration.h"
+ #include "PlatformMediaEncodingConfiguration.h"
++#include <cstdlib>
++#include <cstring>
+ #include <wtf/TZoneMallocInlines.h>
+ 
+ namespace WebCore {
+@@ -79,6 +81,15 @@
+     m_audioEncodingCapabilities = GStreamerRegistryScanner::singleton().audioRtpCapabilities(GStreamerRegistryScanner::Configuration::Encoding);
+ }
+ 
++static bool ldsSafariMediaCapabilities()
++{
++    static bool enabled = [] {
++        const char* env = std::getenv("LDS_MEDIA_CAPABILITIES");
++        return env && !std::strcmp(env, "safari");
++    }();
++    return enabled;
++}
++
+ void GStreamerWebRTCProvider::initializeVideoEncodingCapabilities()
+ {
+     ensureGStreamerInitialized();
+@@ -94,6 +105,13 @@
+ 
+         return false;
+     });
++    if (ldsSafariMediaCapabilities() && isSupportingAV1()) {
++        bool hasAV1 = std::ranges::any_of(m_videoEncodingCapabilities->codecs, [](const auto& codec) {
++            return equalLettersIgnoringASCIICase(codec.mimeType, "video/av1"_s);
++        });
++        if (!hasAV1 && GStreamerRegistryScanner::singleton().isCodecSupported(GStreamerRegistryScanner::Configuration::Encoding, "av01"_s))
++            m_videoEncodingCapabilities->codecs.append({ .mimeType = "video/AV1"_s, .clockRate = 90000, .channels = { }, .sdpFmtpLine = { } });
++    }
+ }
+ 
+ void GStreamerWebRTCProvider::initializeAudioDecodingCapabilities()
+@@ -137,6 +155,29 @@
+     info.supported = true;
+     return { info };
+ }
++
++std::optional<PlatformMediaCapabilitiesEncodingInfo> GStreamerWebRTCProvider::videoEncodingCapabilitiesOverride(const PlatformMediaCapabilitiesVideoConfiguration& configuration)
++{
++    if (!ldsSafariMediaCapabilities())
++        return { };
++
++    PlatformMediaCapabilitiesEncodingInfo info;
++    ContentType contentType { configuration.contentType };
++    auto containerType = contentType.containerType();
++    if (equalLettersIgnoringASCIICase(containerType, "video/h264"_s)
++        || equalLettersIgnoringASCIICase(containerType, "video/h265"_s)) {
++        info.powerEfficient = true;
++        info.smooth = true;
++    } else if (equalLettersIgnoringASCIICase(containerType, "video/vp8"_s)
++        || equalLettersIgnoringASCIICase(containerType, "video/vp9"_s)
++        || equalLettersIgnoringASCIICase(containerType, "video/av1"_s)) {
++        info.powerEfficient = false;
++        info.smooth = false;
++    } else
++        return { };
++    info.supported = true;
++    return { info };
++}
+ 
+ } // namespace WebCore
+ 
+diff --git a/Source/WebCore/platform/mediastream/gstreamer/GStreamerWebRTCProvider.h b/Source/WebCore/platform/mediastream/gstreamer/GStreamerWebRTCProvider.h
+--- a/Source/WebCore/platform/mediastream/gstreamer/GStreamerWebRTCProvider.h
++++ b/Source/WebCore/platform/mediastream/gstreamer/GStreamerWebRTCProvider.h
+@@ -41,6 +41,7 @@
+     void initializeAudioEncodingCapabilities() final;
+     void initializeVideoEncodingCapabilities() final;
+     std::optional<PlatformMediaCapabilitiesDecodingInfo> videoDecodingCapabilitiesOverride(const PlatformMediaCapabilitiesVideoConfiguration&) final;
++    std::optional<PlatformMediaCapabilitiesEncodingInfo> videoEncodingCapabilitiesOverride(const PlatformMediaCapabilitiesVideoConfiguration&) final;
+ };
+ 
+ } // namespace WebCore

@@ -1,0 +1,92 @@
+Subject: [PATCH] LDS: enable Display P3 predefined and destination color spaces on GTK/Skia
+LDS-Features: canvas_color_space
+
+Enables ENABLE_PREDEFINED_COLOR_SPACE_DISPLAY_P3 on GTK and
+ENABLE_DESTINATION_COLOR_SPACE_DISPLAY_P3 on Skia, providing the Display P3
+SkColorSpace singletons and DestinationColorSpace::asRGB() support. Web
+exposure remains gated at runtime by the stock CanvasColorSpaceEnabled
+preference (WebKitFeature "CanvasColorSpace", default off on GTK).
+
+---
+diff --git a/Source/WTF/wtf/PlatformEnable.h b/Source/WTF/wtf/PlatformEnable.h
+--- a/Source/WTF/wtf/PlatformEnable.h
++++ b/Source/WTF/wtf/PlatformEnable.h
+@@ -217,8 +217,12 @@
+ #endif
+ 
+ #if !defined(ENABLE_DESTINATION_COLOR_SPACE_DISPLAY_P3)
++#if USE(SKIA)
++#define ENABLE_DESTINATION_COLOR_SPACE_DISPLAY_P3 1
++#else
+ #define ENABLE_DESTINATION_COLOR_SPACE_DISPLAY_P3 0
+ #endif
++#endif
+ 
+ #if !defined(ENABLE_DESTINATION_COLOR_SPACE_EXTENDED_SRGB)
+ #define ENABLE_DESTINATION_COLOR_SPACE_EXTENDED_SRGB 0
+diff --git a/Source/WebCore/platform/graphics/DestinationColorSpace.cpp b/Source/WebCore/platform/graphics/DestinationColorSpace.cpp
+--- a/Source/WebCore/platform/graphics/DestinationColorSpace.cpp
++++ b/Source/WebCore/platform/graphics/DestinationColorSpace.cpp
+@@ -175,9 +175,12 @@
+     return DestinationColorSpace(colorSpace);
+ 
+ #elif USE(SKIA)
+-    // When using skia, we're not using color spaces consisting of custom lookup tables, so we either yield SRGB or nothing.
+     if (platformColorSpace()->isSRGB())
+         return SRGB();
++#if ENABLE(DESTINATION_COLOR_SPACE_DISPLAY_P3)
++    if (*this == DisplayP3())
++        return DisplayP3();
++#endif
+     return std::nullopt;
+ 
+ #else
+diff --git a/Source/WebCore/platform/graphics/skia/ColorSpaceSkia.cpp b/Source/WebCore/platform/graphics/skia/ColorSpaceSkia.cpp
+--- a/Source/WebCore/platform/graphics/skia/ColorSpaceSkia.cpp
++++ b/Source/WebCore/platform/graphics/skia/ColorSpaceSkia.cpp
+@@ -47,6 +47,21 @@
+ {
+     return SkColorSpace::MakeRGB(SkNamedTransferFn::kSRGB, SkNamedGamut::kDisplayP3);
+ }
++
++sk_sp<SkColorSpace> extendedDisplayP3ColorSpaceSingleton()
++{
++    return SkColorSpace::MakeRGB(SkNamedTransferFn::kSRGB, SkNamedGamut::kDisplayP3);
++}
++
++sk_sp<SkColorSpace> linearDisplayP3ColorSpaceSingleton()
++{
++    return SkColorSpace::MakeRGB(SkNamedTransferFn::kLinear, SkNamedGamut::kDisplayP3);
++}
++
++sk_sp<SkColorSpace> extendedLinearDisplayP3ColorSpaceSingleton()
++{
++    return SkColorSpace::MakeRGB(SkNamedTransferFn::kLinear, SkNamedGamut::kDisplayP3);
++}
+ #endif
+ 
+ } // namespace WebCore
+diff --git a/Source/WebCore/platform/graphics/skia/ColorSpaceSkia.h b/Source/WebCore/platform/graphics/skia/ColorSpaceSkia.h
+--- a/Source/WebCore/platform/graphics/skia/ColorSpaceSkia.h
++++ b/Source/WebCore/platform/graphics/skia/ColorSpaceSkia.h
+@@ -37,6 +37,9 @@
+ WEBCORE_EXPORT sk_sp<SkColorSpace> linearSRGBColorSpaceSingleton();
+ #if ENABLE(DESTINATION_COLOR_SPACE_DISPLAY_P3)
+ WEBCORE_EXPORT sk_sp<SkColorSpace> displayP3ColorSpaceSingleton();
++WEBCORE_EXPORT sk_sp<SkColorSpace> extendedDisplayP3ColorSpaceSingleton();
++WEBCORE_EXPORT sk_sp<SkColorSpace> linearDisplayP3ColorSpaceSingleton();
++WEBCORE_EXPORT sk_sp<SkColorSpace> extendedLinearDisplayP3ColorSpaceSingleton();
+ #endif
+ 
+ } // namespace WebCore
+diff --git a/Source/cmake/OptionsGTK.cmake b/Source/cmake/OptionsGTK.cmake
+--- a/Source/cmake/OptionsGTK.cmake
++++ b/Source/cmake/OptionsGTK.cmake
+@@ -141,6 +141,7 @@
+ WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_THUNDER PRIVATE ${ENABLE_DEVELOPER_MODE})
+ WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_PERIODIC_MEMORY_MONITOR PRIVATE ON)
+ WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_POINTER_LOCK PRIVATE ON)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_PREDEFINED_COLOR_SPACE_DISPLAY_P3 PRIVATE ON)
+ WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_SHAREABLE_RESOURCE PRIVATE ON)
+ WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_VARIATION_FONTS PRIVATE ON)
+ WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_WEB_API_STATISTICS PRIVATE ON)

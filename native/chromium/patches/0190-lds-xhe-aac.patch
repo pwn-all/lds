@@ -1,0 +1,60 @@
+LDS-Features: xhe_aac
+--- a/content/app/lds_switches_c.inc
++++ b/content/app/lds_switches_c.inc
+@@ -413,6 +413,8 @@
+      .problem = [](std::string_view v) -> const char* {
+        return v == "high" || v == "linux" ? nullptr : "expected high or linux";
+      }},
++    // patch 0190 (xhe_aac): the device's Chrome plays xHE-AAC (media/base/lds_media.h)
++    {.name = "lds-xhe-aac", .problem = NoValue},
+ };
+ 
+ }  // namespace content::lds
+--- a/media/base/lds_media.h
++++ b/media/base/lds_media.h
+@@ -118,6 +118,14 @@
+   return denied->contains(name);
+ }
+ 
++// Patch 0190 (--lds-xhe-aac). Chrome plays xHE-AAC (mp4a.40.42) with the decoder of macOS, Windows 11
++// or Android 9 and later, on Linux with none. FFmpeg's AAC decoder reads it (USAC), so it stands in.
++inline bool XheAac() {
++  static const bool on = base::CommandLine::InitializedForCurrentProcess() &&
++                         base::CommandLine::ForCurrentProcess()->HasSwitch("lds-xhe-aac");
++  return on;
++}
++
+ struct MediaCap {
+   bool smooth = false;
+   bool power_efficient = false;
+--- a/media/base/supported_types.cc
++++ b/media/base/supported_types.cc
+@@ -331,7 +331,7 @@
+ }
+ 
+ bool IsDecoderAACSupported(const AudioType& type) {
+-  if (type.profile != AudioCodecProfile::kXHE_AAC) {
++  if (type.profile != AudioCodecProfile::kXHE_AAC || lds::XheAac()) {  // patch 0190
+     return true;
+   }
+ #if BUILDFLAG(ENABLE_MOJO_AUDIO_DECODER) && \
+--- a/media/filters/ffmpeg_audio_decoder.cc
++++ b/media/filters/ffmpeg_audio_decoder.cc
+@@ -23,6 +23,7 @@
+ #include "media/base/audio_discard_helper.h"
+ #include "media/base/channel_layout.h"
+ #include "media/base/decoder_buffer.h"
++#include "media/base/lds_media.h"
+ #include "media/base/limits.h"
+ #include "media/base/media_switches.h"
+ #include "media/base/timestamp_constants.h"
+@@ -155,7 +156,8 @@
+   }
+ 
+   // TODO(dalecurtis): Remove this if ffmpeg ever gets xHE-AAC support.
+-  if (config.profile() == AudioCodecProfile::kXHE_AAC) {
++  // Local Device Studio (patch 0190): it has it, and a device with xHE-AAC plays through it here.
++  if (config.profile() == AudioCodecProfile::kXHE_AAC && !lds::XheAac()) {
+     std::move(bound_init_cb)
+         .Run(DecoderStatus(DecoderStatus::Codes::kUnsupportedProfile)
+                  .WithData("decoder", "FFmpegAudioDecoder")

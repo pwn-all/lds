@@ -24,6 +24,7 @@ import pytest
 
 from lds.runtime import control
 from lds.runtime.browser import emulation
+from lds.schemas.environment import BrowserEnvironmentConfig
 from lds.services.consistency import NATIVE, PATCHED
 from tests.conftest import NATIVE_CHROME, lds_build_json
 from tests.integration.test_native_screen_window import x_display
@@ -1055,11 +1056,47 @@ async def test_platform_audio_packets_and_video_errors(api, container, page, pla
         assert result["encoded"] == [android, not android]
         assert result["aac"] == ([False, True, False, True, True, True, False] if windows else [True] * 7)
         assert result["rate"] == (128000 if windows else 110000)
-        assert result["xhe"] == ["", False, False, False]
+        xhe = "xhe_aac" in MANIFEST.get("features", []) and emulation.xhe_aac(BrowserEnvironmentConfig(**env))
+        assert result["xhe"] == (["probably", True, True, True] if xhe else ["", False, False, False])
         assert result["record"] == [False, "NotSupportedError"]
         for (supported, error, message), available in zip(result["hevc"], [platform == "macos", True], strict=True):
             assert not supported and error == "OperationError"
             assert message == ("Encoder initialization error." if available else "Encoder creation error.")
+    finally:
+        await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})
+
+
+PLAY_XHE = r"""(async () => {
+  const bytes = Uint8Array.from(atob(CLIP), c => c.charCodeAt(0)), type = 'audio/mp4; codecs="mp4a.40.42"'
+  const played = async (a, src) => {
+    a.muted = true  // plays without a press; the decoder runs all the same
+    a.src = src
+    await new Promise((ok, no) => { a.oncanplaythrough = ok; a.onerror = () => no(Error(a.error.message)) })
+    await a.play()
+    await new Promise(r => setTimeout(r, 400))
+    a.pause()
+    return [a.currentTime > 0.1, a.webkitAudioDecodedByteCount > 0, Math.round(a.duration * 10) / 10]
+  }
+  const file = await played(new Audio(), URL.createObjectURL(new Blob([bytes], {type: 'audio/mp4'})))
+  const source = new MediaSource(), a = new Audio()
+  source.onsourceopen = async () => {
+    const b = source.addSourceBuffer(type)
+    b.appendBuffer(bytes)
+    await new Promise(r => (b.onupdateend = r))
+    source.endOfStream()
+  }
+  return [file, await played(a, URL.createObjectURL(source))]
+})()"""
+
+
+@pytest.mark.skipif("xhe_aac" not in MANIFEST.get("features", []), reason="needs xHE-AAC")
+async def test_a_mac_plays_xhe_aac_from_a_file_and_a_media_source(api, container, page):
+    clip = Path(__file__).resolve().parents[1] / "fixtures" / "xhe_aac_tone.mp4"  # 0.75 s of two sines, made by exhale
+    p, sock = await start(api, container, identity("macos"))
+    try:
+        assert (await control.call(sock, "navigate", {"url": page}))["ok"]
+        file, source = await run(sock, PLAY_XHE.replace("CLIP", repr(base64.b64encode(clip.read_bytes()).decode())))
+        assert file == source == [True, True, 0.8], (file, source)
     finally:
         await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})
 

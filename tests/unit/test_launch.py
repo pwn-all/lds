@@ -577,6 +577,7 @@ WINDOWS_TWO_SCREENS = {
 USES = {
     "user_agent": lambda r: r.params["user_agent"] == "NATIVE (LDS patch)",
     "client_hints": _has("lds-ua-metadata"),
+    "xhe_aac": _has("lds-xhe-aac"),
     "ch_brand": lambda r: r.ua and r.ua.get("brand") == "Google Chrome",  # its lists as Google Chrome sends them
     "ch_full_version": lambda r: r.ua.get("fullVersion") == "157.0.8103.42",  # the lists' full version (0060)
     "timezone_live": _has("lds-timezone-file"),  # patch 0091: the runtime's zone file, a new exit's zone mid-session

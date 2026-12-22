@@ -33,8 +33,9 @@ SWITCH = re.compile(r'"(lds-[a-z0-9-]+)"')
 CHECKS = "content/app/lds_switches.h"  # the startup check (switch_validation): its literals are the known switches
 # switch_tables (patch 0019): each chain's rows in its own file, `{.name = "lds-..."}`, changed only by its patches
 # 0056 (SB5) widens two of chain P's checks, lds-libm and lds-audio-arch, with the values it adds (cr, arm64-apple)
-TABLES = {"g": (*range(20, 30), 148, 164, 182, 185), "p": (*range(30, 40), 56), "c": (*range(40, 100), 104, 130, 134, 136, 140)}
-# tree c; 0130, 0134: rows at the end of kSwitchesScreens (0041's table of rows added after the chain was written)
+TABLES = {"g": (*range(20, 30), 148, 164, 182, 185), "p": (*range(30, 40), 56),
+          "c": (*range(40, 100), 104, 130, 134, 136, 140, 190)}  # fmt: skip
+# tree c; 0130, 0134, 0190: rows at the end of kSwitchesScreens (0041's table of rows added after the chain was written)
 TABLE = re.compile(r"content/app/lds_switches_([gpc])\.inc")
 ROW = re.compile(r'\.name = "(lds-[a-z0-9-]+)"')
 HOOK = "content/browser/child_process_launcher.cc"  # child_switches: every --lds-* switch to every child

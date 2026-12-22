@@ -572,6 +572,8 @@ def platform_media_flags(env: BrowserEnvironmentConfig, features: frozenset[str]
     flags = []
     if env.codecs_deny and "codecs_deny" in features:
         flags.append(f"--lds-codecs-deny={','.join(env.codecs_deny)}")
+    if "xhe_aac" in features and xhe_aac(env):
+        flags.append("--lds-xhe-aac")
     if env.media_containers and "media_containers" in features:
         flags.append(f"--lds-media-containers={','.join(env.media_containers)}")
     if hevc_software(env) and "hevc_software" in features:
@@ -756,6 +758,7 @@ NATIVE_FEATURES = frozenset(
         "webauthn_answers",  # patch 0048: --lds-webauthn
         # patch 0049
         "codecs_deny",  # --lds-codecs-deny: the codecs the device lacks
+        "xhe_aac",  # patch 0190, --lds-xhe-aac: xHE-AAC on FFmpeg where the presented system has a decoder
         "media_containers",  # patch 0134: --lds-media-containers, extra MimeUtil containers (audio/3gpp)
         "media_caps",  # --lds-media-caps: MediaCapabilities and WebCodecs hardware answers
         "media_grid",  # patch 0140: --lds-media-grid, measured video profiles by size and frame rate
@@ -867,6 +870,15 @@ def reduced_hints(env: BrowserEnvironmentConfig) -> bool:
     sends the phone's model and Android version."""
     ch = env.client_hints
     return bool(ch and ch.platform == "Android" and ch.model == "K")
+
+
+def xhe_aac(env: BrowserEnvironmentConfig) -> bool:
+    """Whether Chrome plays xHE-AAC on the presented system: macOS, Windows 11 22H2 (platformVersion 15) and Android 9
+    up (GetPlatformSupportedAudioDecoderConfigs of each)."""
+    os_name = api_platform(env)
+    major = (env.client_hints.platform_version if env.client_hints else "").split(".")[0]
+    least = {"windows": 15, "android": 9}.get(os_name or "")
+    return os_name == "macos" or (least is not None and major.isdigit() and int(major) >= least)
 
 
 def sends_gpc(env: BrowserEnvironmentConfig) -> bool:

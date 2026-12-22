@@ -128,10 +128,44 @@ def test_an_uncaptured_set_keeps_the_browsers_order_with_safaris_tail_last():
     headers = [("referer", "https://a.test/"), *GTK_FETCH]
     sent = [k for k, v in request_headers("safari270", headers) if v is not None]
     assert sent[:1] == ["referer"] and sent[-3:] == ["accept-language", "priority", "accept-encoding"]
-    # nothing curl would add on its own: the absent Content-Type stays absent (None), no priority for an image
-    image = request_headers("safari270", [("accept", "image/*"), ("sec-fetch-dest", "image")])
-    assert ("content-type", None) in image and not any(k == "priority" for k, _ in image)
-    assert ("accept-encoding", None) in image  # the browser sent none: curl must not add its own
+    # nothing curl would add on its own: the absent Content-Type stays absent (None), no priority for uncaptured dests
+    script = request_headers("safari270", [("accept", "*/*"), ("sec-fetch-dest", "script")])
+    assert ("content-type", None) in script and not any(k == "priority" for k, _ in script)
+    assert ("accept-encoding", None) in script  # the browser sent none: curl must not add its own
+
+
+def test_safari_image_and_media_requests_match_order_and_priority():
+    from lds.runtime.tls_proxy.profiles import SAFARI_MEDIA, SAFARI_NAVIGATION, request_headers
+
+    gtk_image = [
+        ("accept", "image/webp,image/avif,image/jxl,image/heic,image/heic-sequence,video/*;q=0.8,image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5"),
+        ("user-agent", "Mozilla/5.0"),
+        ("accept-encoding", "gzip, deflate, br"),
+        ("accept-language", "ru"),
+        ("sec-fetch-dest", "image"),
+        ("sec-fetch-mode", "no-cors"),
+        ("sec-fetch-site", "same-origin"),
+    ]
+    img_sent = [(k, v) for k, v in request_headers("safari270", gtk_image) if v is not None]
+    assert [k for k, _ in img_sent] == SAFARI_NAVIGATION
+    assert dict(img_sent)["priority"] == "u=5, i"
+    assert dict(img_sent)["accept-encoding"] == "gzip, deflate, br, zstd"
+
+    gtk_video = [
+        ("accept", "*/*"),
+        ("user-agent", "Mozilla/5.0"),
+        ("accept-encoding", "identity"),
+        ("accept-language", "ru"),
+        ("range", "bytes=0-1"),
+        ("x-playback-session-id", "12345678-1234-4123-8123-1234567890AB"),
+        ("sec-fetch-dest", "video"),
+        ("sec-fetch-mode", "no-cors"),
+        ("sec-fetch-site", "same-origin"),
+    ]
+    vid_sent = [(k, v) for k, v in request_headers("safari270", gtk_video) if v is not None]
+    assert [k for k, _ in vid_sent] == SAFARI_MEDIA
+    assert dict(vid_sent)["priority"] == "u=3, i"
+    assert dict(vid_sent)["accept-encoding"] == "identity"
 
 
 def test_other_models_keep_the_browsers_headers_and_order():

@@ -365,6 +365,15 @@ class Http(unittest.TestCase):
         self.assertIn(b'<meta name="lds-capture-server" content="{&quot;echo&quot;: null', body)
         self.assertIn("script-src 'self'", h["Content-Security-Policy"])
         self.assertIn("frame-ancestors 'none'", h["Content-Security-Policy"])
+        self.assertNotIn(str(server.CLOSED_PORT), h["Content-Security-Policy"])
+
+    def test_the_page_may_ask_the_port_nobody_listens_on(self) -> None:
+        rules = dict(r.split(" ", 1) for r in server.csp(None, "a.test").split("; "))
+        closed = f"a.test:{server.CLOSED_PORT}"
+        self.assertEqual(rules["connect-src"], f"'self' https://{closed} wss://{closed}")
+        self.assertTrue(rules["media-src"].endswith(f" https://{closed}"))
+        probe = (Path(server.__file__).parents[1] / "src/core/collect/deep/messages.js").read_text()
+        self.assertIn(f"location.hostname}}:{server.CLOSED_PORT}/`", probe)
 
     def test_favicon_has_no_content(self) -> None:
         code, headers, body = self.get("/favicon.ico")

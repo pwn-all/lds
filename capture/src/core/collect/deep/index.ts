@@ -12,7 +12,9 @@ import { aiAvailability, cryptoRates, engineSurface, icu, interfaces, uiStrings,
 import { computeBits, extraParameters, floatBits, rasterOrder, shaderText } from './gpu.js'
 import { inputEvents, motionSamples, watchInput } from './input.js'
 import { audioEncoder, emePolicy, mediaGrid, rtcCodecs, rtcOffer, rtcPorts, videoEncoder } from './media.js'
-import { colorConversion, encodedImages, imageDecode, nativeControls, pathGeometry, textPixels } from './pixels.js'
+import { drawGeometry, drawText } from '../render'
+import { canvasPixels, colorConversion, encodedImages, imageDecode, nativeControls, pathGeometry, textPixels } from './pixels.js'
+import { errorMessages } from './messages.js'
 import { fontMetrics, hyphenation } from './text.js'
 import { framePacing, timers } from './timing.js'
 import { wasmFeatures } from './wasm.js'
@@ -54,13 +56,14 @@ export function deepProbes(o: DeepOptions, parts?: DeepParts): DeepProbe[] {
     ['gpu', 'shader_text', api('WEBGL_debug_shaders.getTranslatedShaderSource()', shaderText)],
     ['render', 'native_controls', api('SVG foreignObject form controls on a canvas (PNG)', nativeControls)],
     ['render', 'text_pixels', api('fillText() on a transparent and an opaque canvas (PNG)', textPixels)],
+    ['render', 'canvas_pixels', api('20 kinds of drawing on a default and a willReadFrequently canvas (PNG)', () => canvasPixels({ geometry: () => drawGeometry(), text: drawText }))],
     ['render', 'encoded_images', api('canvas.toDataURL(image/jpeg, image/webp, image/avif) at four qualities', encodedImages)],
     ['render', 'color_conversion', api('canvas colorSpace display-p3', colorConversion)],
     ['render', 'image_decoders', api('createImageBitmap(), <source type>, ImageDecoder.isTypeSupported()', imageDecode, 30000)],
     ['render', 'path_geometry', api('SVGGeometryElement lengths, points and boxes', pathGeometry)],
     ['fonts', 'metrics', api('measureText() per family, size, weight and script', fontMetrics)],
     ['fonts', 'languages', api('measureText() per lang', languageFonts)],
-    ['fonts', 'hyphenation', api('hyphens: auto, one word in 30 languages', hyphenation)],
+    ['fonts', 'hyphenation', api('hyphens: auto, one word in 30 languages, lines of 3 to 16 characters', hyphenation)],
     ['audio', 'buffers', measure('AudioContext.baseLatency per latencyHint and sampleRate, currentTime steps', audioBuffers)],
     ['audio', 'render_samples', api('OfflineAudioContext, decodeAudioData()', renderSamples, 25000)],
     ['browser', 'interfaces', api('own members of every global interface', interfaces)],
@@ -74,6 +77,7 @@ export function deepProbes(o: DeepOptions, parts?: DeepParts): DeepProbe[] {
     ['capabilities', 'web_crypto', api('crypto.subtle: algorithms and refusals', webCrypto, 25000)],
     ['capabilities', 'quirks', api('platform answers', quirks, 20000)],
     ['browser', 'behaviour', api('one-line answers an engine picks by its operating system', behaviour, 30000)],
+    ['browser', 'error_messages', api('the texts of calls that fail', errorMessages, 90000)],
     ['capabilities', 'eme_policy', api('requestMediaKeySystemAccess(), getStatusForPolicy()', emePolicy, 60000)],
     ['capabilities', 'media_grid', api('MediaCapabilities and WebCodecs per codec, size and rate', () => mediaGrid(parts), 25000)],
     ['capabilities', 'rtc_offer', api('RTCPeerConnection.createOffer() without its ids, candidates without addresses', rtcOffer)],
@@ -89,7 +93,7 @@ export function deepProbes(o: DeepOptions, parts?: DeepParts): DeepProbe[] {
 
 /** Reads that change nothing and cost little are made twice. */
 // (not: the ones that take long, and the device list, which is the reading made before the camera was asked for)
-const ONCE = new Set(['browser.request_headers', 'capabilities.media_devices_before', 'capabilities.eme_policy', 'capabilities.media_grid', 'capabilities.ai_availability', 'cpu.instruction_set'])
+const ONCE = new Set(['browser.request_headers', 'capabilities.media_devices_before', 'capabilities.eme_policy', 'capabilities.media_grid', 'capabilities.ai_availability', 'cpu.instruction_set', 'browser.error_messages'])
 const failed = (v: Json) => v !== null && typeof v === 'object' && !Array.isArray(v) && typeof v.error === 'string'
 
 /** A measurement of many questions, any of which may end the page: what an earlier page got, and which ones ended it. */

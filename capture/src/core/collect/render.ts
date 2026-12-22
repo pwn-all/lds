@@ -64,7 +64,7 @@ export function drawGeometry(cpu = false): HTMLCanvasElement | null {
 }
 
 /** Latin, emoji, Greek, Cyrillic, CJK and Arabic in the generic families, a rotated line. */
-function drawText(): HTMLCanvasElement | null {
+export function drawText(): HTMLCanvasElement | null {
   const cg = canvas2d(280, 72)
   if (!cg) return null
   const [c, g] = cg

@@ -8,12 +8,16 @@ function shown(html, f) {
   host.style.cssText = 'position:absolute;left:-9999px;top:0'
   host.innerHTML = html
   document.body.append(host)
+  let out
   try {
-    return f(host.firstElementChild)
+    return (out = f(host.firstElementChild))
   } finally {
-    host.remove()
+    if (out instanceof Promise) out.finally(() => host.remove()).catch(() => {})
+    else host.remove()
   }
 }
+// a GIF of two frames of 2 x 1 points, 100 and 200 ms, repeated for ever
+const TWO_FRAMES = 'R0lGODlhAgABAIAAAP8AAAAA/yH/C05FVFNDQVBFMi4wAwEAAAAh+QQACgAAACwAAAAAAgABAAACAkQKACH5BAAUAAAALAAAAAACAAEAAAICDAoAOw=='
 const css = (html, ...props) => shown(html, (e) => props.map((p) => getComputedStyle(e)[p] ?? null))
 const make = (tag, props = {}) => Object.assign(document.createElement(tag), props)
 /** f() or the name of what it throws. */
@@ -173,7 +177,27 @@ const QUESTIONS = {
     p.close()
     return read
   },
+  image_decoder: async () => {
+    const d = new ImageDecoder({ type: 'image/gif', data: Uint8Array.from(atob(TWO_FRAMES), (c) => c.charCodeAt(0)) })
+    await d.tracks.ready
+    await d.completed
+    const t = d.tracks.selectedTrack
+    const out = [d.tracks.length, t.frameCount, t.repetitionCount, t.animated]
+    for (const frameIndex of [0, 1]) {
+      const { image: f, complete } = await d.decode({ frameIndex })
+      out.push([f.format, f.codedWidth, f.displayWidth, f.timestamp, f.duration, complete, f.colorSpace.toJSON()])
+      f.close()
+    }
+    d.close()
+    return out
+  },
   // interfaces whose behaviour, not only name, follows the platform
+  model_element: () =>
+    shown('<model>x</model>', async (m) => {
+      const s = getComputedStyle(m)
+      const ready = m.ready && (await Promise.race([m.ready.then(() => 'ready', (e) => e?.name ?? String(e)), new Promise((ok) => setTimeout(ok, 300, 'pending'))]))
+      return [m.constructor.name, m.offsetWidth, m.offsetHeight, s.display, s.width, s.objectFit, ready ?? null, m.complete ?? null, m.stageMode ?? null, m.currentTime ?? null, m.duration ?? null, m.paused ?? null]
+    }),
   compression: () => ['brotli', 'deflate-raw'].flatMap((f) => [CompressionStream, DecompressionStream].map((S) => { try { return (new S(f), true) } catch { return false } })),
   manifest_link: () => make('link').relList.supports('manifest'),
   geolocation_accuracy: () => {

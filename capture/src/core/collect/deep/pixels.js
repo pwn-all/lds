@@ -75,6 +75,114 @@ export async function textPixels() {
   }
 }
 
+/** One cell of the sheet below, 64 x 64, clipped to it. */
+const CELLS = {
+  circle: (g) => (g.arc(31.3, 32.7, 27, 0, 7), g.fill()),
+  small_arcs: (g) => {
+    for (let i = 0; i < 36; i++) {
+      g.beginPath()
+      g.arc(5.3 + (i % 6) * 10.1, 5.2 + Math.floor(i / 6) * 10.1, 0.4 + i * 0.13, 0, 7)
+      g.fill()
+    }
+  },
+  ellipse: (g) => ((g.lineWidth = 3.5), g.ellipse(32, 32, 27, 11, 0.5, 0.2, 5.9), g.stroke()),
+  fan: (g) => {
+    for (let i = 0; i < 16; i++) {
+      g.lineWidth = 0.25 + i * 0.2
+      g.beginPath()
+      g.moveTo(3, 3)
+      g.lineTo(3 + 58 * Math.cos(i * 0.1047), 3 + 58 * Math.sin(i * 0.1047))
+      g.stroke()
+    }
+  },
+  joins: (g) =>
+    ['miter', 'round', 'bevel'].forEach((j, i) => {
+      g.lineWidth = 5
+      g.lineJoin = j
+      g.lineCap = ['butt', 'round', 'square'][i]
+      g.beginPath()
+      g.moveTo(8, 18 + i * 18)
+      g.lineTo(30, 6 + i * 18)
+      g.lineTo(54, 17.5 + i * 18)
+      g.stroke()
+    }),
+  curve: (g) => ((g.lineWidth = 2.2), g.moveTo(3, 60), g.bezierCurveTo(14, -40, 50, 110, 61, 4), g.stroke()),
+  dashes: (g) => ((g.lineWidth = 3), g.setLineDash([5.5, 2.5, 1, 2.5]), (g.lineDashOffset = 1.7), g.roundRect(6, 6, 52, 52, 14), g.stroke()),
+  star: (g) => {
+    for (let i = 0; i < 5; i++) g.lineTo(32 + 29 * Math.sin(i * 2.5133), 32 - 29 * Math.cos(i * 2.5133))
+    g.fill('evenodd')
+  },
+  offset_rects: (g) => {
+    for (let i = 0; i < 6; i++) g.fillRect(4 + i * 10 + i * 0.17, 4 + i * 0.31, 6.4, 50 + i * 0.37)
+  },
+  linear: (g) => gradient(g, g.createLinearGradient(3, 5, 60, 47)),
+  radial: (g) => gradient(g, g.createRadialGradient(20, 24, 4, 32, 32, 34)),
+  conic: (g) => gradient(g, g.createConicGradient(0.4, 30, 33)),
+  shadow: (g) => ((g.shadowColor = '#a0f'), (g.shadowBlur = 7), (g.shadowOffsetX = 5), (g.shadowOffsetY = 3), g.fillRect(12, 12, 30, 30)),
+  layers: (g) => {
+    ;['multiply', 'screen', 'overlay', 'color-dodge', 'soft-light', 'hue', 'luminosity', 'xor'].forEach((m, i) => {
+      g.globalCompositeOperation = m
+      g.fillStyle = `hsla(${i * 45 + 10} 80% 50% / .7)`
+      g.beginPath()
+      g.arc(14 + (i % 4) * 12, 18 + (i >> 2) * 26, 13, 0, 7)
+      g.fill()
+    })
+  },
+  clip: (g) => (g.arc(32, 32, 25.5, 0, 7), g.clip(), g.rotate(0.3), g.fillRect(14, -4, 40, 50)),
+  image_smaller: (g, img) => (g.drawImage(img, 0, 0, 23, 23), (g.imageSmoothingQuality = 'medium'), g.drawImage(img, 32, 0, 23, 23), (g.imageSmoothingQuality = 'high'), g.drawImage(img, 0, 32, 23, 23)),
+  image_larger: (g, img) => (g.drawImage(img, 40, 40, 9, 9, 0, 0, 64, 64)),
+  image_turned: (g, img) => (g.translate(32, 32), g.rotate(0.7), g.drawImage(img, -26, -26, 52, 52)),
+  text: (g) => {
+    g.font = '13px sans-serif'
+    g.fillText('Hgil&@ae', 2.3, 14.6)
+    g.font = '27px serif'
+    g.fillText('Rag\u0416', 2.3, 40.4)
+    g.rotate(0.2)
+    g.font = '11px sans-serif'
+    g.strokeText('Wm8 iI', 14, 46)
+  },
+  filter: (g) => (((g.filter = 'blur(2.5px) contrast(1.4)'), g.fillRect(16, 16, 30, 24))),
+}
+function gradient(g, paint) {
+  ;['#f60', 'rgba(20,200,90,.6)', '#26f'].forEach((c, i) => paint.addColorStop(i / 2, c))
+  g.fillStyle = paint
+  g.fillRect(2, 2, 60, 60)
+}
+/** Twenty kinds of drawing, one canvas each kind in a cell of the sheet; the context's own raster draws all of them. */
+function sheet(willReadFrequently) {
+  const c = Object.assign(document.createElement('canvas'), { width: 320, height: 256 })
+  const g = c.getContext('2d', willReadFrequently ? { willReadFrequently } : undefined)
+  const img = Object.assign(document.createElement('canvas'), { width: 64, height: 64 })
+  const h = img.getContext('2d', willReadFrequently ? { willReadFrequently } : undefined)
+  for (let i = 0; i < 256; i++) {
+    h.fillStyle = `hsl(${(i * 47) % 360} 70% ${30 + ((i * 29) % 50)}%)`
+    h.fillRect((i % 16) * 4, (i >> 4) * 4, 4, 4)
+  }
+  Object.values(CELLS).forEach((draw, i) => {
+    g.save()
+    g.translate((i % 5) * 64, Math.floor(i / 5) * 64)
+    g.beginPath()
+    g.rect(0, 0, 64, 64)
+    g.clip()
+    g.fillStyle = '#147'
+    g.strokeStyle = '#a31'
+    g.beginPath()
+    draw(g, img)
+    g.restore()
+  })
+  return c
+}
+/** The pixels of a canvas as the GPU draws it (the default) and of the same drawing for a page that reads it often (the
+ *  processor's): a browser without a GPU gives the same twice. `recipes`: the canvases whose hashes render.canvas_* are. */
+export async function canvasPixels(recipes) {
+  const out = { cells: Object.keys(CELLS) }
+  for (const [name, draw] of Object.entries({ ...recipes, sheet, sheet_cpu: () => sheet(true) })) {
+    const url = draw().toDataURL('image/png')
+    out[name] = url.slice(url.indexOf(',') + 1)
+  }
+  return out
+}
+
 /** 2D canvas colour management: 64 sRGB colours read back from a Display-P3 canvas and from drawing one into the other
  *  (skcms, CoreGraphics/ColorSync, qcms). */
 export async function colorConversion() {

@@ -269,8 +269,6 @@ export async function extraParameters() {
       ['RGB10_A2', 'RGBA', 'UNSIGNED_INT_2_10_10_10_REV'],
       ['RGBA8_SNORM', 'RGBA', 'BYTE'],
       ['RGB565', 'RGB', 'UNSIGNED_SHORT_5_6_5'],
-      ['RGBA4', 'RGBA', 'UNSIGNED_SHORT_4_4_4_4'],
-      ['RGB5_A1', 'RGBA', 'UNSIGNED_SHORT_5_5_5_1'],
       ['SRGB8', 'RGB', 'UNSIGNED_BYTE'],
     ]) {
       gl.bindTexture(gl.TEXTURE_2D, gl.createTexture())

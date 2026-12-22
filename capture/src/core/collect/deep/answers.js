@@ -226,7 +226,7 @@ export function languageFonts() {
       c.lang = lang
       if ('lang' in g) g.lang = lang || 'inherit'
       const rows = {}
-      for (const family of ['sans-serif', 'serif', 'system-ui']) {
+      for (const family of ['sans-serif', 'serif', 'system-ui', 'monospace', 'cursive', 'fantasy']) {
         g.font = `100px ${family}`
         rows[family] = [...'骨直令あ한'].concat('گھڑی', 'бгд').map((t) => {
           const m = g.measureText(t)

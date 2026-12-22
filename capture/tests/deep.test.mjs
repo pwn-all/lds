@@ -6,6 +6,7 @@ import { repeatsFor } from '../src/core/bench/runner.ts'
 import { CATALOG } from '../src/core/collect/catalog.ts'
 import { collectDeep, deepProbes } from '../src/core/collect/deep/index.ts'
 import { behaviour } from '../src/core/collect/deep/behaviour.js'
+import { errorMessages } from '../src/core/collect/deep/messages.js'
 import { coreTimes } from '../src/core/collect/deep/cpu.js'
 import { readDevicesEarly, devicesBefore } from '../src/core/collect/deep/answers.js'
 import { rtcCodecs } from '../src/core/collect/deep/media.js'
@@ -86,6 +87,25 @@ test('a platform answer that hangs, throws or is missing costs only itself', asy
   assert.match(out.focus_ring.error, /^ReferenceError/)
   const text = readFileSync(new URL('../docs/DEEP.md', import.meta.url), 'utf8')
   assert.match(text, new RegExp(`\\| ${Object.keys(out).length} one-line answers`))
+})
+
+test('a failure is told by its name and text, without this server\'s name; one that is missing costs only itself', async (t) => {
+  const at = { protocol: 'https:', origin: 'https://a.test:8443', host: 'a.test:8443', hostname: 'a.test', href: 'https://a.test:8443/' }
+  const real = { fetch: globalThis.fetch, setTimeout: globalThis.setTimeout, location: globalThis.location }
+  globalThis.location = at
+  globalThis.fetch = async (url) => { throw new TypeError(`no answer from ${url} (${at.origin}, ${at.hostname})`) }
+  t.after(() => Object.assign(globalThis, real))
+  const clock = t.mock.method(globalThis, 'setTimeout', (f, ms) => real.setTimeout(f, ms / 100))
+  const out = await errorMessages()
+  clock.mock.restore()
+  assert.deepEqual(Object.keys(out), ['network', 'media', 'system', 'graphics'])
+  assert.deepEqual(out.network.fetch_closed, ['TypeError', 'no answer from https://HOST:10099/ (ORIGIN, HOST)'])
+  assert.equal(out.network.body_not_json[0], 'SyntaxError')
+  assert.match(out.network.webtransport.error, /WebTransport/)
+  assert.match(out.graphics.webgpu.error, /Error/)
+  assert.ok(!JSON.stringify(out).includes('a.test'))
+  const text = readFileSync(new URL('../docs/DEEP.md', import.meta.url), 'utf8')
+  assert.match(text, new RegExp(`texts of ${Object.values(out).reduce((n, g) => n + Object.keys(g).length, 0)} failures`))
 })
 
 test('a benchmark sample repeats its work only on a coarse clock', () => {

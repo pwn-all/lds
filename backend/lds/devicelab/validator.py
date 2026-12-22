@@ -202,6 +202,7 @@ DEEP: dict[str, tuple[str, ...]] = {
         "engine_surface",
         "icu",
         "ui_strings",
+        "error_messages",
         "behaviour",
         "load_timing",
         "request_headers",
@@ -224,6 +225,7 @@ DEEP: dict[str, tuple[str, ...]] = {
     ),
     "render": (
         "native_controls",
+        "canvas_pixels",
         "text_pixels",
         "encoded_images",
         "color_conversion",

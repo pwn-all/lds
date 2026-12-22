@@ -202,7 +202,12 @@ STAGES = ("runs", "complete", "fonts")  # the saves of one capture in their orde
 SAVED_CAPTURES = 1000
 
 
-def csp(echo_origin: str | None) -> str:
+# nobody listens there: the page asks what each kind of request says about a refused connection (messages.js)
+CLOSED_PORT = 10099
+
+
+def csp(echo_origin: str | None, host: str | None = None) -> str:
+    closed = f" https://{host}:{CLOSED_PORT}" if host else ""
     return "; ".join(
         [
             "default-src 'none'",
@@ -210,10 +215,11 @@ def csp(echo_origin: str | None) -> str:
             "style-src 'self' 'unsafe-inline'",  # the probes' own style elements; the page has no user content
             "img-src 'self' data: blob:",
             "font-src 'self'",
-            "media-src 'self' blob: mediastream:",
+            "media-src 'self' blob: mediastream:" + closed,
             "worker-src 'self' blob:",
             "frame-src 'self'",
-            "connect-src 'self'" + (f" {echo_origin}" if echo_origin else ""),
+            "connect-src 'self'" + (f" {echo_origin}" if echo_origin else "")
+            + (f"{closed} wss://{host}:{CLOSED_PORT}" if host else ""),
             "base-uri 'none'",
             "form-action 'none'",
             "frame-ancestors 'none'",
@@ -279,7 +285,8 @@ class State:
         stun = f"stun:{a.origin.split('://', 1)[1].split(':')[0]}:{a.stun_port}" if a.stun_port else None
         info = {"echo": echo_url, "stun": stun, "submit": True, "p0f": bool(a.p0f_socket), "autosave": a.autosave}
         self.page = page_with_meta((self.dist / "index.html").read_bytes(), info, echo_url)
-        self.csp = csp(self.echo_origin)
+        https = ORIGIN.match(a.origin) and a.origin.startswith("https://")
+        self.csp = csp(self.echo_origin, a.origin.split("://", 1)[1].split(":")[0] if https else None)
         self.hits: dict[str, deque[float]] = {}  # the client that submitted last is last
         self.workers = threading.BoundedSemaphore(WORKERS)
         self.lock = threading.Lock()

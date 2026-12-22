@@ -42,14 +42,15 @@ snapshot, under names of their own: no earlier observation changes its shape or 
 | Observation | What is recorded | What it tells | |
 |---|---|---|---|
 | `render.text_pixels` | PNG of text in four families and two sizes, on a transparent and an opaque canvas | Text rasteriser, gamma, hinting, subpixel order | stable |
+| `render.canvas_pixels` | PNG of 20 kinds of drawing (curves, strokes, gradients, blending, scaled images, text) on an ordinary canvas and on one that is read often, and of the two drawings whose hashes `render.canvas_geometry` and `render.canvas_text` are | The GPU's rasteriser against the processor's: the same picture twice means a browser without a GPU | stable |
 | `render.native_controls` | PNG of 20 form controls | The system's theme, its release and accent colour | stable |
 | `render.image_decoders` | Which of 15 image types load, decode or are listed; the pixels of one JPEG | The system's image library | stable |
 | `render.encoded_images` | A fixed tile as JPEG, WebP and AVIF at four qualities, whole files | The image encoders and their settings | stable |
 | `render.color_conversion` | 64 colours converted between sRGB and Display P3 | The colour management library | stable |
 | `render.path_geometry` | Lengths, points and boxes of 8 curves and 4 shapes | The graphics library's geometry | stable |
 | `fonts.metrics` | Text boxes per family, 13 sizes, 9 weights and 43 scripts | The font file's release, a substitute under a known name | stable |
-| `fonts.languages` | Ink boxes of the same characters under 8 languages; Apple's text roles | The fonts the system picks per language, its text size | stable |
-| `fonts.hyphenation` | Where `hyphens: auto` breaks a word in 30 languages | The system's or the browser's dictionaries | stable |
+| `fonts.languages` | Ink boxes of the same characters in the six generic families under 8 languages; Apple's text roles | The fonts the system picks per language, its text size | stable |
+| `fonts.hyphenation` | Where `hyphens: auto` breaks a word in 30 languages, in lines of 7 characters (`breaks`) and over lines of 3 to 16 (`points`) | The system's or the browser's dictionaries | stable |
 
 ## Audio and video
 
@@ -70,7 +71,8 @@ snapshot, under names of their own: no earlier observation changes its shape or 
 | `browser.interfaces` | Every global interface with its members | Exact build, channel and system; a patched or rebranded build | stable |
 | `browser.engine_surface` | Members of 48 built-ins, 10 RegExp and 58 CSS tests, entry types, policy features, media constraints | Engine release, whatever the user agent says | stable |
 | `browser.icu` | Time zone rules, Unicode tables, language data, segmentation | In Safari the iOS or macOS release; elsewhere the browser's | stable |
-| `browser.behaviour` | 48 one-line answers that an engine picks by the system it was built for: the native line ending, the Accel key, date texts, focus ring colour, smallest font, switch and list box sizes, encoder limits, refusals of single calls | The operating system, whatever the user agent and the interfaces say | stable |
+| `browser.behaviour` | 50 one-line answers that an engine picks by the system it was built for: the native line ending, the Accel key, date texts, focus ring colour, smallest font, switch and list box sizes, encoder limits, the parts of a decoded GIF, refusals of single calls | The operating system, whatever the user agent and the interfaces say | stable |
+| `browser.error_messages` | The names and texts of 42 failures: requests, media, images, fonts, keys, storage, WebRTC, shaders, WebGPU calls | The libraries under the engine (network, media, GPU), whose sentences differ by system | stable |
 | `browser.ui_strings` | Validation messages, XML error texts, widths of localised controls | The interface language and vendor | stable |
 | `browser.request_headers` | The headers of 13 kinds of request and of the navigation, in order (own server only); 8 of the kinds again with a Referer, with a cookie and with both (`image-both`): in some browsers the order of all names follows. Behind a proxy (`proxied`) without the proxy's own and without the protocol, which ended there | Engine release, Client Hints on the wire against JavaScript | stable |
 | `browser.worker_client_hints` | Every high-entropy Client Hint in the page, a frame, a worker and a shared worker | An emulation that covers the page only | stable |

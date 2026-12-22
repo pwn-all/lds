@@ -126,6 +126,24 @@ const HYPH = {
   und: 'incomprehensibilities',
 }
 
+const WIDTHS = [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16] // characters
+/** Offsets in the element's text at which a new line starts. */
+function lineStarts(d) {
+  const t = d.firstChild,
+    r = document.createRange()
+  const at = []
+  let top = null
+  for (let i = 0; i < t.length; i++) {
+    r.setStart(t, i)
+    r.setEnd(t, i + 1)
+    const b = r.getBoundingClientRect()
+    if (b.width === 0 && b.height === 0) continue // a combining mark
+    if (top !== null && b.top > top + 1) at.push(i)
+    top = b.top
+  }
+  return at
+}
+
 /** Where `hyphens: auto` breaks one long word per language: the system's dictionaries, or the browser's own. */
 export function hyphenation() {
   return guard(() => {
@@ -144,29 +162,28 @@ export function hyphenation() {
     const out = {
       property: CSS.supports('hyphens', 'auto') ? 'hyphens' : CSS.supports('-webkit-hyphens', 'auto') ? '-webkit-hyphens' : null,
       breaks: {},
+      points: {},
     }
     try {
-      for (const [lang, word] of Object.entries(HYPH)) {
-        const d = document.createElement('div')
-        d.lang = lang
-        d.style.setProperty('hyphens', 'auto')
-        d.style.setProperty('-webkit-hyphens', 'auto')
-        d.textContent = word
-        host.append(d)
-        const t = d.firstChild,
-          r = document.createRange()
-        const at = []
-        let top = null
-        for (let i = 0; i < word.length; i++) {
-          r.setStart(t, i)
-          r.setEnd(t, i + 1)
-          const b = r.getBoundingClientRect()
-          if (b.width === 0 && b.height === 0) continue // a combining mark
-          if (top !== null && b.top > top + 1) at.push(i)
-          top = b.top
-        }
-        out.breaks[lang] = at // [] = no dictionary for this language (one overflowing line)
-        d.remove()
+      // a line breaks at the last point that fits: together, lines of many widths show nearly every point. All are laid
+      // out at once.
+      const words = Object.entries(HYPH).map(([lang, word]) => {
+        const lines = WIDTHS.map((ch) => {
+          const d = document.createElement('div')
+          d.lang = lang
+          if (ch !== 7) d.style.width = `${ch}ch` // 7 is the box's own
+          d.style.setProperty('hyphens', 'auto')
+          d.style.setProperty('-webkit-hyphens', 'auto')
+          d.textContent = word
+          return d
+        })
+        host.append(...lines)
+        return [lang, lines]
+      })
+      for (const [lang, lines] of words) {
+        const at = lines.map(lineStarts)
+        out.breaks[lang] = at[WIDTHS.indexOf(7)] // [] = no dictionary for this language (one overflowing line)
+        out.points[lang] = [...new Set(at.flat())].sort((a, b) => a - b)
       }
       // the limits and the hyphen the engine draws
       const d = document.createElement('div')
@@ -181,5 +198,5 @@ export function hyphenation() {
       host.remove()
     }
     return out
-  }, 4000)
+  }, 12000)
 }

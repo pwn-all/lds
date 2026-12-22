@@ -5013,6 +5013,15 @@ class _Builder:
                 reason += f"; the {self.cls} class (profile setting)"
             if own and p == "cpu.nan_sign" and source in (127, 255):  # the device CPU's default NaN: ARM's or x86's
                 self.env["default_nan"] = "arm" if source == 127 else "x86"
+            elif own and p == "cpu.nan_sign" and doc and "arm_wasm" in self.host.features:
+                # The deep worker stores the four arithmetic NaNs directly into Wasm memory.
+                # Do not infer a class from a partial or mixed result.
+                instruction_set = doc.value("cpu", "instruction_set")
+                nan = instruction_set.get("nan") if isinstance(instruction_set, dict) else None
+                if nan == ["7fc00000"] * 4:
+                    self.env["default_nan"] = "arm"
+                elif nan == ["ffc00000"] * 4:
+                    self.env["default_nan"] = "x86"
             unmatched = self._raster_unmatched(source) if key == "raster_arch" and not why and source else None
             if source is None:
                 self.row(a, p, None, plan="NOT_REQUESTED", reason=NOT_CAPTURED)

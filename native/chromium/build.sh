@@ -168,6 +168,9 @@ for f in chrome chrome_crashpad_handler chrome_sandbox icudtl.dat v8_context_sna
   [ -e "$OUT/$f" ] && install -m "$( [ -x "$OUT/$f" ] && echo 755 || echo 644 )" "$OUT/$f" "$DEST/$f"
 done
 install -m 644 "$OUT"/locales/*.pak "$DEST/locales/"
+# Patch 0144. Chromium’s Minikin dictionaries for offline Mac profiles.
+install -d "$DEST/hyphen-data"
+install -m 644 third_party/hyphenation-patterns/{hyb/*.hyb,LICENSE} "$DEST/hyphen-data/"
 [ -d "$OUT/MEIPreload" ] && cp -r "$OUT/MEIPreload" "$DEST/"
 # Chrome on Android's ICU data (its locales, collation and break dictionaries) for --lds-icu-data=android (patch 0049)
 [ -e third_party/icu/android/icudtl.dat ] && install -m 644 third_party/icu/android/icudtl.dat "$DEST/icudtl-android.dat"

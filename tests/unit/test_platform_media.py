@@ -435,3 +435,16 @@ def test_measured_media_grid_is_sparse_and_keeps_the_older_codec_fallback():
     for invalid in ({"hw_encode/h264": "SSSSSSSS"}, {"decode/h264": "01"}, {"other": "xxxxxxxx"}):
         with pytest.raises(ValidationError):
             env(media_grid=invalid)
+
+
+def test_wasm_nan_is_an_architecture_fallback_for_the_device_class():
+    doc = fixture("windows_chrome_nvidia")
+    doc["observations"] = [o for o in doc["observations"] if o["name"] != "nan_sign"]
+    doc["observations"].append({"category": "cpu", "name": "instruction_set", "status": "available",
+                                "method": "api", "source": "", "value": {"nan": ["7fc00000"] * 4}, "note": ""})
+    current, _ = plan(doc)
+    assert current.env.default_nan == "arm"
+    doc["observations"].append({"category": "cpu", "name": "nan_sign", "status": "available",
+                                "method": "api", "source": "", "value": 255, "note": ""})
+    explicit, _ = plan(doc)
+    assert explicit.env.default_nan == "x86"

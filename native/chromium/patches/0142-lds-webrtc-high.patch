@@ -1,0 +1,93 @@
+LDS-Features: webrtc_high
+--- a/third_party/webrtc/modules/video_coding/codecs/h264/h264.cc
++++ b/third_party/webrtc/modules/video_coding/codecs/h264/h264.cc
+@@ -17,6 +17,7 @@
+ #include <vector>
+ 
+ #include "absl/base/nullability.h"
++#include "base/command_line.h"
+ #include "absl/container/inlined_vector.h"
+ #include "api/environment/environment.h"
+ #include "api/video_codecs/h264_profile_level_id.h"
+@@ -95,7 +96,8 @@
+   //
+   // We support both packetization modes 0 (mandatory) and 1 (optional,
+   // preferred).
+-  return {CreateH264Format(H264Profile::kProfileBaseline, H264Level::kLevel3_1,
++  std::vector<SdpVideoFormat> formats = {
++          CreateH264Format(H264Profile::kProfileBaseline, H264Level::kLevel3_1,
+                            "1", add_scalability_modes),
+           CreateH264Format(H264Profile::kProfileBaseline, H264Level::kLevel3_1,
+                            "0", add_scalability_modes),
+@@ -107,6 +109,17 @@
+                            add_scalability_modes),
+           CreateH264Format(H264Profile::kProfileMain, H264Level::kLevel3_1, "0",
+                            add_scalability_modes)};
++  // Local Device Studio, patch 0142. High decoders also accept our CBP
++  // bitstream. FFmpeg receives High. The Blink factory intersects each
++  // direction with the captured profiles before offering these formats.
++  if (base::CommandLine::InitializedForCurrentProcess() &&
++      base::CommandLine::ForCurrentProcess()->HasSwitch("lds-webrtc-codecs")) {
++    formats.push_back(CreateH264Format(H264Profile::kProfileHigh,
++        H264Level::kLevel3_1, "1", add_scalability_modes));
++    formats.push_back(CreateH264Format(H264Profile::kProfileConstrainedHigh,
++        H264Level::kLevel3_1, "1", add_scalability_modes));
++  }
++  return formats;
+ }
+ 
+ std::vector<SdpVideoFormat> SupportedH264DecoderCodecs() {
+--- a/third_party/blink/renderer/platform/peerconnection/video_codec_factory.cc
++++ b/third_party/blink/renderer/platform/peerconnection/video_codec_factory.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "third_party/blink/renderer/platform/peerconnection/video_codec_factory.h"
+ 
++#include <algorithm>
+ #include <memory>
+ #include <optional>
+ #include <string>
+@@ -74,6 +75,23 @@
+   std::erase_if(formats, [&](const webrtc::SdpVideoFormat& format) {
+     return !LdsDeviceHas(format, send);
+   });
++  // Patch 0142. Chrome appends the platform codecs after the software
++  // list. Keep the existing order within each group. WebRTC allocates
++  // the payloads and their RTX partners.
++  if (media::LdsWebRtcCodecsFromSwitch()) {
++    auto rank = [](const webrtc::SdpVideoFormat& format) {
++      if (base::EqualsCaseInsensitiveASCII(format.name, "H265")) return 2;
++      if (base::EqualsCaseInsensitiveASCII(format.name, webrtc::kH264CodecName)) {
++        auto id = webrtc::ParseSdpForH264ProfileLevelId(format.parameters);
++        if (id && (id->profile == webrtc::H264Profile::kProfileHigh ||
++                   id->profile == webrtc::H264Profile::kProfileConstrainedHigh)) {
++          return 1;
++        }
++      }
++      return 0;
++    };
++    std::ranges::stable_sort(formats, {}, rank);
++  }
+   return formats;
+ }
+ 
+@@ -193,6 +211,19 @@
+       const webrtc::SdpVideoFormat& format,
+       std::optional<std::string> scalability_mode,
+       std::optional<webrtc::Resolution> resolution) const override {
++    // MediaCapabilities can ask for Constrained High (640c) when the
++    // sender lists High (6400). Both accept the same software CBP stream.
++    if (media::LdsWebRtcCodecsFromSwitch() &&
++        base::EqualsCaseInsensitiveASCII(format.name, webrtc::kH264CodecName) &&
++        !LdsDeviceHas(format, /*send=*/true)) {
++      auto high = webrtc::CreateH264Format(webrtc::H264Profile::kProfileHigh,
++                                          webrtc::H264Level::kLevel3_1, "1");
++      auto constrained = webrtc::CreateH264Format(
++          webrtc::H264Profile::kProfileConstrainedHigh, webrtc::H264Level::kLevel3_1, "1");
++      if (constrained.IsSameCodec(format) && LdsDeviceHas(high, /*send=*/true)) {
++        return software_encoder_factory_.QueryCodecSupport(format, scalability_mode, resolution);
++      }
++    }
+     if (!LdsDeviceHas(format, /*send=*/true)) {  // patch 0087: MediaCapabilities' webrtc answers
+       return webrtc::VideoEncoderFactory::CodecSupport();
+     }

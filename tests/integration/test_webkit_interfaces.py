@@ -79,3 +79,35 @@ def test_style_and_ranges(url, modern):  # noqa: F811
         device=profile(modern),
     )
     assert values == ["3px", *([modern] * 7), "card" if modern else None, modern]
+
+
+@pytest.mark.parametrize("modern", [True, False])
+def test_navigation_transition(url, modern):  # noqa: F811
+    values = page(
+        url,
+        """
+        const order = [];
+        navigation.addEventListener('navigate', e => {
+            e.intercept({
+                async precommitHandler(c) {
+                    order.push('before');
+                    await Promise.resolve();
+                    c.redirect('#second');
+                    c.addHandler(() => order.push('added'));
+                },
+                async handler() {
+                    order.push(location.hash);
+                    const t = navigation.transition;
+                    if (t.committed) {
+                        await t.committed;
+                        order.push(new URL(t.to.url).hash);
+                    }
+                }
+            });
+        }, {once:true});
+        await navigation.navigate('#first').finished;
+        return JSON.stringify([typeof NavigationPrecommitController, ...order]);
+        """,
+        device=profile(modern),
+    )
+    assert values == (["function", "before", "#second", "added", "#second"] if modern else ["undefined", "#first"])

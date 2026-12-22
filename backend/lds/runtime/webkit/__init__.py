@@ -279,6 +279,8 @@ KEY_FEATURES = (
     ("PointerEvent", "altitudeAngle", "AltitudeAngle"),
     ("PointerEvent", "azimuthAngle", "AzimuthAngle"),
     ("window", "GPUError", "NativeGPUError"),
+    ("window", "NavigationPrecommitController", "NativePrecommit"),
+    ("NavigationTransition", "committed", "NativeTransition"),
     ("GPUAdapterInfo", "subgroupMinSize", "NativeSubgroups"),
     ("GPUAdapterInfo", "subgroupMaxSize", "NativeSubgroups"),
     ("GPUTexture", "textureBindingViewDimension", "NativeGPUView"),
@@ -1143,6 +1145,7 @@ SAFARI273_MEMBERS = (
     "IteratorChunking", "IteratorIncludes", "IteratorJoin", "IntlEraMonthcode", "WasmMemory64",
     "CSSFontFaceMetricOverrideDescriptors", "TrackConfiguration", "NativeGPUError", "NativeGPUView", "NativeSubgroups",
     "LdsDuplex", "LdsRemoveTrack", "NativeZip", "LdsHyphenateChars", "NativeConditions", "NativeHighlights",
+    "NativeTransition", "NativePrecommit",
 )  # fmt: skip
 
 

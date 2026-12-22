@@ -1,0 +1,549 @@
+Subject: [PATCH] LDS: support navigation precommit callbacks and transition promises
+
+--- a/Source/WebCore/CMakeLists.txt
++++ b/Source/WebCore/CMakeLists.txt
+@@ -1437,6 +1437,8 @@ set(WebCore_NON_SVG_IDL_FILES
+     page/NavigationCurrentEntryChangeEvent.idl
+     page/NavigationDestination.idl
+     page/NavigationHistoryEntry.idl
++    page/NavigationPrecommitHandler.idl
++    page/NavigationPrecommitController.idl
+     page/NavigationInterceptHandler.idl
+     page/NavigationNavigationType.idl
+     page/NavigationTransition.idl
+--- a/Source/WebCore/Sources.txt
++++ b/Source/WebCore/Sources.txt
+@@ -4665,6 +4665,8 @@ JSNavigationCurrentEntryChangeEvent.cpp
+ JSNavigationDestination.cpp
+ JSNavigationHistoryEntry.cpp
+ JSNavigationInterceptHandler.cpp
++JSNavigationPrecommitController.cpp
++JSNavigationPrecommitHandler.cpp
+ JSNavigationNavigationType.cpp
+ JSNavigationPreloadManager.cpp
+ JSNavigationPreloadState.cpp
+--- a/Source/WebCore/bindings/scripts/IDLAttributes.json
++++ b/Source/WebCore/bindings/scripts/IDLAttributes.json
+@@ -188,7 +188,7 @@
+             "supportsConjunction": true
+         },
+         "EnabledByDeprecatedGlobalSetting": {
+-            "contextsAllowed": ["interface", "namespace", "dictionary", "enum", "attribute", "operation", "constant", "iterable", "includes"],
++            "contextsAllowed": ["dictionary-member", "interface", "namespace", "dictionary", "enum", "attribute", "operation", "constant", "iterable", "includes"],
+             "values": ["*"],
+             "supportsConjunction": true
+         },
+--- a/Source/WebCore/page/DeprecatedGlobalSettings.cpp
++++ b/Source/WebCore/page/DeprecatedGlobalSettings.cpp
+@@ -211,6 +211,18 @@ bool DeprecatedGlobalSettings::ldsOldFontTechEnabled()
+     return enabled;
+ }
+ 
++bool DeprecatedGlobalSettings::ldsPrecommitEnabled()
++{
++    static const bool enabled = ldsSafariKey("+NativePrecommit,", "-NativePrecommit,", false);
++    return enabled;
++}
++
++bool DeprecatedGlobalSettings::ldsTransitionEnabled()
++{
++    static const bool enabled = ldsSafariKey("+NativeTransition,", "-NativeTransition,", false);
++    return enabled;
++}
++
+ bool DeprecatedGlobalSettings::ldsSVGEnabled()
+ {
+     static const bool enabled = ldsSafariKey("+NativeSVG,", "-NativeSVG,", ldsBeforeSafari27());
+--- a/Source/WebCore/page/DeprecatedGlobalSettings.h
++++ b/Source/WebCore/page/DeprecatedGlobalSettings.h
+@@ -123,6 +123,8 @@ public:
+     static bool ldsHighlightsEnabled();
+     static bool ldsFitToleranceEnabled();
+     static bool ldsOldFontTechEnabled();
++    static bool ldsPrecommitEnabled();
++    static bool ldsTransitionEnabled();
+     static bool ldsSVGEnabled();
+     static bool ldsQuotaEnabled();
+     static bool ldsPayErrorEnabled();
+--- a/Source/WebCore/page/NavigateEvent.cpp
++++ b/Source/WebCore/page/NavigateEvent.cpp
+@@ -128,6 +128,11 @@ ExceptionOr<void> NavigateEvent::intercept(Document& document, NavigationInterce
+ 
+     ASSERT(!m_interceptionState || m_interceptionState == InterceptionState::Intercepted);
+ 
++    if (options.precommitHandler) {
++        if (!cancelable())
++            return Exception { ExceptionCode::InvalidStateError };
++        m_precommitHandlers.append(options.precommitHandler.releaseNonNull());
++    }
+     m_interceptionState = InterceptionState::Intercepted;
+ 
+     if (options.handler)
+--- a/Source/WebCore/page/NavigateEvent.h
++++ b/Source/WebCore/page/NavigateEvent.h
+@@ -35,6 +35,7 @@
+ #include "LocalDOMWindowProperty.h"
+ #include "NavigationDestination.h"
+ #include "NavigationInterceptHandler.h"
++#include "NavigationPrecommitHandler.h"
+ #include "NavigationNavigationType.h"
+ 
+ namespace WebCore {
+@@ -85,6 +86,7 @@ public:
+ 
+     struct NavigationInterceptOptions {
+         RefPtr<NavigationInterceptHandler> handler;
++        RefPtr<NavigationPrecommitHandler> precommitHandler;
+         std::optional<NavigationFocusReset> focusReset;
+         std::optional<NavigationScrollBehavior> scroll;
+     };
+@@ -93,6 +95,7 @@ public:
+     static Ref<NavigateEvent> create(RefPtr<DOMWrapperWorld>&&, const AtomString& type, Init&&, AbortController*);
+ 
+     NavigationNavigationType navigationType() const { return m_navigationType; }
++    void setNavigationType(NavigationNavigationType type) { m_navigationType = type; }
+     bool canIntercept() const { return m_canIntercept; }
+     bool userInitiated() const { return m_userInitiated; }
+     bool hashChange() const { return m_hashChange; }
+@@ -113,6 +116,7 @@ public:
+ 
+     void finish(Document&, InterceptionHandlersDidFulfill, FocusDidChange);
+ 
++    auto& precommitHandlers() LIFETIME_BOUND { return m_precommitHandlers; }
+     Vector<Ref<NavigationInterceptHandler>>& handlers() LIFETIME_BOUND { return m_handlers; }
+ 
+ private:
+@@ -128,6 +132,7 @@ private:
+     const Ref<AbortSignal> m_signal;
+     const RefPtr<DOMFormData> m_formData;
+     String m_downloadRequest;
++    Vector<Ref<NavigationPrecommitHandler>> m_precommitHandlers;
+     Vector<Ref<NavigationInterceptHandler>> m_handlers;
+     JSValueInWrappedObject m_info;
+     const RefPtr<Element> m_sourceElement;
+--- a/Source/WebCore/page/NavigateEvent.idl
++++ b/Source/WebCore/page/NavigateEvent.idl
+@@ -65,6 +65,7 @@ dictionary NavigateEventInit : EventInit {
+ 
+ dictionary NavigationInterceptOptions {
+   NavigationInterceptHandler handler;
++  [EnabledByDeprecatedGlobalSetting=LdsPrecommitEnabled] NavigationPrecommitHandler precommitHandler;
+   NavigationFocusReset focusReset;
+   NavigationScrollBehavior scroll;
+ };
+--- a/Source/WebCore/page/Navigation.cpp
++++ b/Source/WebCore/page/Navigation.cpp
+@@ -54,6 +54,7 @@
+ #include "JSDOMPromiseDeferred.h"
+ #include "JSNavigationHistoryEntry.h"
+ #include "JSValueInWrappedObjectInlines.h"
++#include "ScriptWrappableInlines.h"
+ #include "LocalFrameInlines.h"
+ #include "Logging.h"
+ #include "MessagePort.h"
+@@ -61,6 +62,7 @@
+ #include "NavigationActivation.h"
+ #include "NavigationCurrentEntryChangeEvent.h"
+ #include "NavigationDestination.h"
++#include "NavigationPrecommitController.h"
+ #include "NavigationHistoryEntry.h"
+ #include "NavigationNavigationType.h"
+ #include "NavigationScheduler.h"
+@@ -1059,6 +1061,45 @@ void Navigation::abortOngoingNavigation(NavigateEvent& event)
+     }
+ }
+ 
++ExceptionOr<void> NavigationPrecommitController::addHandler(Ref<NavigationInterceptHandler>&& handler)
++{
++    if (!m_event || m_event->signal().aborted())
++        return Exception { ExceptionCode::InvalidStateError };
++    m_event->handlers().append(WTF::move(handler));
++    return { };
++}
++
++ExceptionOr<void> NavigationPrecommitController::redirect(Document& document, const String& url, Options&& options)
++{
++    if (!m_event || m_event->signal().aborted() || (m_event->navigationType() != NavigationNavigationType::Push && m_event->navigationType() != NavigationNavigationType::Replace))
++        return Exception { ExceptionCode::InvalidStateError };
++    auto target = document.parseURL(url);
++    if (!target.isValid())
++        return Exception { ExceptionCode::SyntaxError };
++    if (!documentCanHaveURLRewritten(document, target))
++        return Exception { ExceptionCode::SecurityError };
++    if (options.history != "auto"_s && options.history != "push"_s && options.history != "replace"_s)
++        return Exception { ExceptionCode::TypeError };
++    if (!options.state.isUndefined()) {
++        Vector<Ref<MessagePort>> ports;
++        auto result = SerializedScriptValue::create(*document.globalObject(), options.state, { }, ports, SerializationForStorage::Yes);
++        if (result.hasException())
++            return result.releaseException();
++        if (!m_event || m_event->signal().aborted())
++            return Exception { ExceptionCode::InvalidStateError };
++        Ref state = result.releaseReturnValue();
++        m_event->destination().setStateObject(state.ptr());
++        if (m_tracker)
++            m_tracker->setSerializedState(state.ptr());
++    }
++    if (!options.info.isUndefined())
++        m_event->infoWrapper().set(*document.globalObject(), m_event->wrapper(), options.info);
++    if (options.history != "auto"_s)
++        m_event->setNavigationType(options.history == "replace"_s ? NavigationNavigationType::Replace : NavigationNavigationType::Push);
++    m_event->destination().setURL(WTF::move(target));
++    return { };
++}
++
+ class PromiseSettlementObserver : public RefCounted<PromiseSettlementObserver> {
+ public:
+     using SuccessSteps = Function<void()>;
+@@ -1161,12 +1202,10 @@ private:
+ };
+ 
+ // https://html.spec.whatwg.org/multipage/nav-history-apis.html#inner-navigate-event-firing-algorithm Step 32
+-void Navigation::setupInterceptionState(NavigateEvent& event, NavigationNavigationType navigationType, NavigationDestination& destination, Document& document, SerializedScriptValue* classicHistoryAPIState)
++void Navigation::setupInterceptionState(NavigateEvent& event, NavigationNavigationType navigationType, NavigationDestination& destination, Document& document, SerializedScriptValue*)
+ {
+     ASSERT(event.wasIntercepted());
+ 
+-    event.setInterceptionState(InterceptionState::Committed);
+-
+     RefPtr fromNavigationHistoryEntry = currentEntry();
+     ASSERT(fromNavigationHistoryEntry);
+     if (!fromNavigationHistoryEntry) {
+@@ -1177,9 +1216,17 @@ void Navigation::setupInterceptionState(NavigateEvent& event, NavigationNavigati
+     {
+         auto& domGlobalObject = *downcast<JSDOMGlobalObject>(document.globalObject());
+         JSC::JSLockHolder locker(domGlobalObject.vm());
+-        m_transition = NavigationTransition::create(navigationType, *fromNavigationHistoryEntry, DeferredPromise::create(domGlobalObject, DeferredPromise::Mode::RetainPromiseOnResolve).releaseNonNull());
++        m_transition = NavigationTransition::create(navigationType, *fromNavigationHistoryEntry, destination, DeferredPromise::create(domGlobalObject, DeferredPromise::Mode::RetainPromiseOnResolve).releaseNonNull());
+     }
+ 
++}
++
++void Navigation::commitInterception(NavigateEvent& event, NavigationNavigationType navigationType, NavigationDestination& destination, Document& document, SerializedScriptValue* classicHistoryAPIState)
++{
++    event.setInterceptionState(InterceptionState::Committed);
++    if (RefPtr transition = m_transition)
++        transition->didCommit();
++
+     if (navigationType == NavigationNavigationType::Traverse) {
+         m_suppressNormalScrollRestorationDuringOngoingNavigation = true;
+         // For intercepted traverse navigations, update the Navigation API state and fire currententrychange.
+@@ -1445,8 +1492,51 @@ Navigation::DispatchResult Navigation::innerDispatchNavigateEvent(NavigationNavi
+     // FIXME: Prepare to run script given navigation's relevant settings object.
+ 
+     // Step 32:
+-    if (event->wasIntercepted())
++    if (event->wasIntercepted()) {
+         setupInterceptionState(event.get(), navigationType, destination.get(), *document, classicHistoryAPIState);
++        if (m_ongoingNavigateEvent != event.ptr())
++            return DispatchResult::Aborted;
++        if (!event->precommitHandlers().isEmpty()) {
++            Ref controller = NavigationPrecommitController::create(event, apiMethodTracker.get());
++            Vector<Ref<DOMPromise>> promises;
++            for (auto& handler : event->precommitHandlers()) {
++                auto result = handler->invoke(controller);
++                if (result.type() != CallbackResultType::UnableToExecute)
++                    promises.append(result.releaseReturnValue());
++            }
++            if (m_ongoingNavigateEvent != event.ptr() || !document->isFullyActive())
++                return DispatchResult::Aborted;
++            auto success = [weakThis = WeakPtr { this }, event, controller, document, apiMethodTracker, abortController, state = RefPtr { classicHistoryAPIState }] {
++                controller->finish();
++                RefPtr navigation = weakThis.get();
++                if (!navigation || navigation->m_ongoingNavigateEvent != event.ptr() || !document->isFullyActive())
++                    return;
++                auto navigationType = event->navigationType();
++                navigation->commitInterception(event, navigationType, event->destination(), *document, state.get());
++                if (navigation->m_ongoingNavigateEvent == event.ptr())
++                    navigation->handleSameDocumentNavigation(event, navigationType, apiMethodTracker.get(), *abortController, *document);
++            };
++            auto failure = [weakThis = WeakPtr { this }, event, controller, document, apiMethodTracker](JSC::JSValue reason) {
++                controller->finish();
++                RefPtr navigation = weakThis.get();
++                if (!navigation || navigation->m_ongoingNavigateEvent != event.ptr() || !document->isFullyActive())
++                    return;
++                navigation->m_ongoingNavigateEvent = nullptr;
++                if (RefPtr transition = std::exchange(navigation->m_transition, nullptr))
++                    transition->rejectPromise(reason);
++                if (apiMethodTracker) {
++                    apiMethodTracker->rejectFinished(reason);
++                    navigation->m_methodTrackers.unregister(*apiMethodTracker);
++                }
++                event->signal().signalAbort(reason);
++                auto& global = *document->globalObject();
++                navigation->dispatchEvent(ErrorEvent::create(global, eventNames().navigateerrorEvent, { }, { }, 0, 0, { global.vm(), reason }));
++            };
++            PromiseSettlementObserver::waitForAll(*document, promises, WTF::move(success), WTF::move(failure));
++            return DispatchResult::Intercepted;
++        }
++        commitInterception(event, navigationType, destination, *document, classicHistoryAPIState);
++    }
+ 
+     if (endResultIsSameDocument) {
+         if (auto result = handleSameDocumentNavigation(event.get(), navigationType, apiMethodTracker.get(), *abortController, *document))
+--- a/Source/WebCore/page/Navigation.h
++++ b/Source/WebCore/page/Navigation.h
+@@ -65,6 +65,7 @@ public:
+     const String& key() const { return m_key; }
+     void setKey(const String& key) { m_key = key; }
+     JSValueInWrappedObject& info() { return m_info; }
++    void setSerializedState(RefPtr<SerializedScriptValue>&& state) { m_serializedState = WTF::move(state); }
+     SerializedScriptValue* serializedState() const { return m_serializedState.get(); }
+     DeferredPromise& committedPromise() { return m_committedPromise; }
+     const DeferredPromise& committedPromise() const { return m_committedPromise; }
+@@ -270,6 +271,7 @@ private:
+     Result performTraversal(JSC::JSGlobalObject&, const String& key, Navigation::Options, Ref<DeferredPromise>&& committed, Ref<DeferredPromise>&& finished);
+     ExceptionOr<RefPtr<SerializedScriptValue>> serializeState(JSC::JSValue state);
+     DispatchResult innerDispatchNavigateEvent(NavigationNavigationType, Ref<NavigationDestination>&&, const String& downloadRequestFilename, FormState* = nullptr, SerializedScriptValue* classicHistoryAPIState = nullptr, Element* sourceElement = nullptr);
++    void commitInterception(NavigateEvent&, NavigationNavigationType, NavigationDestination&, Document&, SerializedScriptValue*);
+     void setupInterceptionState(NavigateEvent&, NavigationNavigationType, NavigationDestination&, Document&, SerializedScriptValue* classicHistoryAPIState);
+     std::optional<DispatchResult> handleSameDocumentNavigation(NavigateEvent&, NavigationNavigationType, NavigationAPIMethodTracker*, AbortController&, Document&);
+ 
+--- a/Source/WebCore/page/NavigationDestination.h
++++ b/Source/WebCore/page/NavigationDestination.h
+@@ -50,6 +50,7 @@ public:
+     int64_t index() const { return m_entry ? m_entry->index() : -1; };
+     bool sameDocument() const { return m_isSameDocument; };
+     JSC::JSValue getState(JSDOMGlobalObject&) const;
++    void setURL(URL&& url) { m_url = WTF::move(url); }
+     void setStateObject(SerializedScriptValue* stateObject) { m_stateObject = stateObject; }
+ 
+ private:
+--- /dev/null
++++ b/Source/WebCore/page/NavigationPrecommitController.h
+@@ -0,0 +1,24 @@
++#pragma once
++
++#include "NavigateEvent.h"
++#include "Navigation.h"
++
++namespace WebCore {
++
++class NavigationPrecommitController final : public RefCounted<NavigationPrecommitController> {
++public:
++    struct Options { JSC::JSValue info; JSC::JSValue state; String history; };
++    static Ref<NavigationPrecommitController> create(NavigateEvent& event, NavigationAPIMethodTracker* tracker) { return adoptRef(*new NavigationPrecommitController(event, tracker)); }
++    ExceptionOr<void> redirect(Document&, const String&, Options&&);
++    ExceptionOr<void> addHandler(Ref<NavigationInterceptHandler>&&);
++    void finish() { m_event = nullptr; m_tracker = nullptr; }
++
++private:
++    NavigationPrecommitController(NavigateEvent& event, NavigationAPIMethodTracker* tracker)
++        : m_event(&event)
++        , m_tracker(tracker) { }
++    RefPtr<NavigateEvent> m_event;
++    RefPtr<NavigationAPIMethodTracker> m_tracker;
++};
++
++}
+--- /dev/null
++++ b/Source/WebCore/page/NavigationPrecommitController.idl
+@@ -0,0 +1,14 @@
++[
++    EnabledBySetting=NavigationAPIEnabled,
++    EnabledByDeprecatedGlobalSetting=LdsPrecommitEnabled,
++    Exposed=Window
++] interface NavigationPrecommitController {
++    [CallWith=RelevantDocument] undefined redirect(USVString url, optional NavigationPrecommitControllerOptions options = {});
++    undefined addHandler(NavigationInterceptHandler handler);
++};
++
++dictionary NavigationPrecommitControllerOptions {
++    any info;
++    any state;
++    DOMString history = "auto";
++};
+--- /dev/null
++++ b/Source/WebCore/page/NavigationPrecommitHandler.h
+@@ -0,0 +1,51 @@
++/*
++ * Copyright (C) 2023 Igalia S.L. All rights reserved.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY APPLE INC. AND ITS CONTRIBUTORS ``AS IS''
++ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
++ * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL APPLE INC. OR ITS CONTRIBUTORS
++ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
++ * THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#pragma once
++
++#include "ActiveDOMCallback.h"
++#include "CallbackResult.h"
++#include <wtf/ThreadSafeRefCounted.h>
++
++namespace WebCore {
++
++class NavigationPrecommitController;
++
++class NavigationPrecommitHandler : public ThreadSafeRefCounted<NavigationPrecommitHandler>, public ActiveDOMCallback {
++public:
++    using ActiveDOMCallback::ActiveDOMCallback;
++
++    // ContextDestructionObserver.
++    void ref() const final { ThreadSafeRefCounted::ref(); }
++    void deref() const final { ThreadSafeRefCounted::deref(); }
++
++    virtual bool isJSNavigationPrecommitHandler() const { return false; }
++    virtual CallbackResult<Ref<DOMPromise>> invoke(NavigationPrecommitController&) = 0;
++
++private:
++    virtual bool hasCallback() const = 0;
++};
++
++} // namespace WebCore
+--- /dev/null
++++ b/Source/WebCore/page/NavigationPrecommitHandler.idl
+@@ -0,0 +1,30 @@
++/*
++ * Copyright (C) 2023 Igalia S.L. All rights reserved.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY APPLE INC. AND ITS CONTRIBUTORS ``AS IS''
++ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
++ * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL APPLE INC. OR ITS CONTRIBUTORS
++ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
++ * THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++[
++    EnabledBySetting=NavigationAPIEnabled,
++    GenerateIsReachable=ImplScriptExecutionContext,
++    SkipCallbackInvokeCheck
++] callback NavigationPrecommitHandler = Promise<undefined> (NavigationPrecommitController controller);
+--- a/Source/WebCore/page/NavigationTransition.cpp
++++ b/Source/WebCore/page/NavigationTransition.cpp
+@@ -34,18 +34,33 @@ namespace WebCore {
+ 
+ WTF_MAKE_TZONE_ALLOCATED_IMPL(NavigationTransition);
+ 
+-Ref<NavigationTransition> NavigationTransition::create(NavigationNavigationType type, Ref<NavigationHistoryEntry>&& fromEntry, Ref<DeferredPromise>&& finished)
++Ref<NavigationTransition> NavigationTransition::create(NavigationNavigationType type, Ref<NavigationHistoryEntry>&& fromEntry, NavigationDestination& destination, Ref<DeferredPromise>&& finished)
+ {
+-    return adoptRef(*new NavigationTransition(type, WTF::move(fromEntry), WTF::move(finished)));
++    return adoptRef(*new NavigationTransition(type, WTF::move(fromEntry), destination, WTF::move(finished)));
+ }
+ 
+-NavigationTransition::NavigationTransition(NavigationNavigationType type, Ref<NavigationHistoryEntry>&& fromEntry, Ref<DeferredPromise>&& finished)
++NavigationTransition::NavigationTransition(NavigationNavigationType type, Ref<NavigationHistoryEntry>&& fromEntry, NavigationDestination& destination, Ref<DeferredPromise>&& finished)
+     : m_navigationType(type)
+     , m_from(WTF::move(fromEntry))
++    , m_to(destination)
++    , m_committed(DeferredPromise::create(*finished->globalObject(), DeferredPromise::Mode::RetainPromiseOnResolve).releaseNonNull())
+     , m_finished(WTF::move(finished))
+ {
+ }
+ 
++DOMPromise& NavigationTransition::committed()
++{
++    if (!m_committedDOMPromise)
++        m_committedDOMPromise = DOMPromise::create(*m_committed->globalObject(), *downcast<JSC::JSPromise>(m_committed->promise()));
++    return *m_committedDOMPromise;
++}
++
++void NavigationTransition::didCommit()
++{
++    m_didCommit = true;
++    m_committed->resolve();
++}
++
+ void NavigationTransition::resolvePromise()
+ {
+     m_finished->resolve();
+@@ -53,11 +68,15 @@ void NavigationTransition::resolvePromise()
+ 
+ void NavigationTransition::rejectPromise(Exception& exception, JSC::JSValue exceptionObject)
+ {
++    if (!m_didCommit)
++        m_committed->reject(exception, RejectAsHandled::Yes, exceptionObject);
+     m_finished->reject(exception, RejectAsHandled::Yes, exceptionObject);
+ }
+ 
+ void NavigationTransition::rejectPromise(JSC::JSValue exceptionObject)
+ {
++    if (!m_didCommit)
++        m_committed->reject<IDLAny>(exceptionObject, RejectAsHandled::Yes);
+     m_finished->reject<IDLAny>(exceptionObject, RejectAsHandled::Yes);
+ }
+ 
+--- a/Source/WebCore/page/NavigationTransition.h
++++ b/Source/WebCore/page/NavigationTransition.h
+@@ -26,7 +26,7 @@
+ #pragma once
+ 
+ #include "JSDOMPromise.h"
+-#include "NavigationHistoryEntry.h"
++#include "NavigationDestination.h"
+ #include "NavigationNavigationType.h"
+ 
+ namespace WebCore {
+@@ -38,10 +38,13 @@ class Exception;
+ class NavigationTransition final : public RefCounted<NavigationTransition> {
+     WTF_MAKE_TZONE_ALLOCATED(NavigationTransition);
+ public:
+-    static Ref<NavigationTransition> create(NavigationNavigationType, Ref<NavigationHistoryEntry>&& fromEntry, Ref<DeferredPromise>&&);
++    static Ref<NavigationTransition> create(NavigationNavigationType, Ref<NavigationHistoryEntry>&& fromEntry, NavigationDestination&, Ref<DeferredPromise>&&);
+ 
+     NavigationNavigationType navigationType() { return m_navigationType; };
+     NavigationHistoryEntry& from() { return m_from; };
++    NavigationDestination& to() { return m_to; }
++    DOMPromise& committed();
++    void didCommit();
+     DOMPromise& finished();
+ 
+     void resolvePromise();
+@@ -49,10 +52,14 @@ public:
+     void rejectPromise(JSC::JSValue exceptionObject);
+ 
+ private:
+-    explicit NavigationTransition(NavigationNavigationType, Ref<NavigationHistoryEntry>&& fromEntry, Ref<DeferredPromise>&& finished);
++    explicit NavigationTransition(NavigationNavigationType, Ref<NavigationHistoryEntry>&& fromEntry, NavigationDestination&, Ref<DeferredPromise>&& finished);
+ 
+     NavigationNavigationType m_navigationType;
+     const Ref<NavigationHistoryEntry> m_from;
++    const Ref<NavigationDestination> m_to;
++    const Ref<DeferredPromise> m_committed;
++    RefPtr<DOMPromise> m_committedDOMPromise;
++    bool m_didCommit { false };
+     const Ref<DeferredPromise> m_finished;
+     RefPtr<DOMPromise> m_finishedDOMPromise;
+ };
+--- a/Source/WebCore/page/NavigationTransition.idl
++++ b/Source/WebCore/page/NavigationTransition.idl
+@@ -4,5 +4,7 @@
+ ] interface NavigationTransition {
+   readonly attribute NavigationNavigationType navigationType;
+   readonly attribute NavigationHistoryEntry from;
++  [EnabledByDeprecatedGlobalSetting=LdsTransitionEnabled] readonly attribute NavigationDestination to;
++  [EnabledByDeprecatedGlobalSetting=LdsTransitionEnabled] readonly attribute Promise<undefined> committed;
+   readonly attribute Promise<undefined> finished;
+ };

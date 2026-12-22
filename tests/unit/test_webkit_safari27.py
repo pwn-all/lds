@@ -254,7 +254,7 @@ def test_safari_interfaces_follow_release_until_measured(platform, modern):
     assert selected["NativeBrowserReadonly"] is (not modern)
     assert selected["NativeFitTolerance"] and selected["NativeOldFontTech"] is (not modern)
     assert selected["LdsHyphenateChars"] is selected["NativeHighlights"] is selected["CSSIfFunction"] is modern
-    for key in ("NativeGPUError", "NativeGPUView", "NativeSubgroups"):
+    for key in ("NativeGPUError", "NativeGPUView", "NativeSubgroups", "NativePrecommit", "NativeTransition"):
         assert selected[key] is modern
 
     d = device(

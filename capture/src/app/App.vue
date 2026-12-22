@@ -91,14 +91,12 @@ let lateFonts: Promise<unknown[]> | null = null
 async function addLateFonts(r: CaptureResult | null, of: Kept | null): Promise<void> {
   const fonts = lateFonts
   if (!fonts || !r || !of) return
+  lateFonts = null // this capture's: another one started meanwhile has its own
+  const before = saved.value
+  say(of)('Adding the list of fonts, if you allow it: please keep this page open.')
   const list = await fonts.catch(() => null)
-  lateFonts = null
   const had = r.docs[0]?.observations.find((o) => o.category === 'fonts' && o.name === 'method')?.value === 'local_font_access'
-  if (!list?.length || had) { // no list, or it was there already
-    if (of.complete) say(of)(SAVED.complete)
-    return
-  }
-  say(of)('Adding the list of fonts: please keep this page open.')
+  if (!list?.length || had) return say(of)(of.complete ? SAVED.complete : before) // no list, or it was there already
   const more = await withLocalFonts(r, Promise.resolve(list))
   if (result.value === r) result.value = more // a capture started since is not overwritten
   await keep(more, 'fonts', of, say(of))
@@ -144,6 +142,7 @@ onMounted(() => {
   whenVisible(() => {
     const stop = (m: MediaStream | undefined) => m?.getTracks().forEach((t) => t.stop())
     void Promise.all([readIceEarly(RUNS), readDevicesEarly()])
+      .then(() => new Promise<void>((seen) => whenVisible(seen))) // the person can have left meanwhile
       .then(() => navigator.mediaDevices?.getUserMedia({ video: true, audio: true })).then(stop, () => {})
     setTimeout(() => whenVisible(autoStart), 8000)
   })

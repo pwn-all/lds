@@ -54,6 +54,13 @@ test('timings inside an API value vary without counting as noise; status changes
   assert.ok(s.rows.find((r) => r.path === 'browser.worker_scopes.dedicated.ms').expected)
 })
 
+test('the list of screens, allowed between two runs, is no noise; another list is', () => {
+  const none = doc([{ ...obs('display', 'screens', null), status: 'unavailable' }])
+  const list = (n) => doc([obs('display', 'screens', [{ label: n }])])
+  assert.deepEqual(summarize([none, list('a'), list('a')]).noise, [])
+  assert.deepEqual(summarize([list('a'), list('b'), list('b')]).noise, ['display.screens'])
+})
+
 test('benchmark medians get AVG ± threshold', () => {
   const b = (m) => [{ name: 'cpu.int_arith', stats: { median: m } }]
   const s = summarize([doc([], b(10)), doc([], b(11)), doc([], b(12))])

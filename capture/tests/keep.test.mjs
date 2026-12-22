@@ -70,6 +70,7 @@ test('a slow first save holds the hardware detail only for a while, and says not
   await new Promise(setImmediate)
   assert.equal(said.length, 1)
   assert.match(said[0], /You can close/)
+  assert.equal(kept.last, 'b') // not the earlier stage's, which answered last
 })
 
 test('the same installed fonts are sent once, and a body over the limit goes without the later runs', () => {
@@ -82,5 +83,8 @@ test('the same installed fonts are sent once, and a body over the limit goes wit
   const small = JSON.parse(submissionBody(r, { stage: 'complete' }, 100))
   assert.deepEqual(small.report.runs.docs, [null])
   assert.ok(small.report.runs.left_out && small.stage === 'complete')
+  assert.match(small.snapshot.observations[1].note, /too large to send: 2 fonts/)
+  const one = submissionBody(r, {}, whole && JSON.stringify(whole).length - 1)
+  assert.deepEqual([JSON.parse(one).report.runs.docs, JSON.parse(one).snapshot.observations[1].value], [[null], list])
   assert.deepEqual(r.docs[1].observations[1].value, list) // the page's own copy is whole
 })

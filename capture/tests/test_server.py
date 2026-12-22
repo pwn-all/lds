@@ -574,17 +574,21 @@ class Requests(unittest.TestCase):
         capture = "ab" * 16
         for stage in ("runs", "runs", "complete", "complete", "fonts", "runs"):  # the last: late, after what replaced it
             self.send(capture=capture, stage=stage, replaces="what the page knew")
+        self.send(capture="ef" * 16, stage="complete")
+        self.send(capture="ef" * 16, stage="runs")  # overtaken on the way
         self.send(capture="cd" * 16, stage="complete")
         runs = {f.stem: json.loads(f.read_bytes()) for f in self.st.inbox.glob("*.json")}
         stage = {(d["capture"][:2], d["stage"]): (rid, d.get("replaces")) for rid, d in runs.items()}
-        self.assertEqual(len(runs), 4)
+        self.assertEqual(len(runs), 6)
+        late = next(d for d in runs.values() if d["capture"][:2] == "ef" and d["stage"] == "runs")
+        self.assertEqual(late["replaced_by"], stage["ef", "complete"][0])
         self.assertEqual(stage["ab", "runs"][1], "what the page knew")  # this server knows of none before it
         self.assertEqual(stage["ab", "complete"][1], stage["ab", "runs"][0])
         self.assertEqual(stage["ab", "fonts"][1], stage["ab", "complete"][0])
         self.assertIsNone(stage["cd", "complete"][1])
         for odd in ({"capture": "x", "stage": "runs"}, {"capture": capture, "stage": ["runs"]}, {"capture": 5}):
             self.send(**odd)  # stored as they are: nothing is matched by them
-        self.assertEqual(self.stored(), 7)
+        self.assertEqual(self.stored(), 9)
 
     def test_a_save_that_fails_leaves_nothing_behind(self) -> None:
         body = b'{"capture": "%s", "stage": "runs", "snapshot": {"format": "lds.device-snapshot", "observations": [NaN]}}'
@@ -602,10 +606,10 @@ class Requests(unittest.TestCase):
 
     def test_behind_a_proxy_its_own_headers_are_left_out(self) -> None:
         rid = "ef" * 16
-        rows = "X-Forwarded-Port: 443\r\nX-Request-ID: 7\r\nCF-Ray: 1\r\nConnection: close\r\nAccept: */*\r\n"
+        rows = "X-Edge-Client: 192.0.2.7\r\nX-Forwarded-Port: 443\r\nX-Request-ID: 7\r\nCF-Ray: 1\r\nConnection: close\r\nAccept: */*\r\n"
         ask = f"GET /api/headers?id={rid}&d=image HTTP/1.1\r\nHost: x\r\n{rows}\r\n"
         self.assertEqual(self.talk(ask.encode()), [204])
-        self.assertEqual(self.st.noted[rid]["image"], [["GET", ""], ["Accept", "*/*"]])
+        self.assertEqual(self.st.noted[rid]["image"], [["GET", ""], ["X-Edge-Client", ""], ["Accept", "*/*"]])
 
     def test_only_json_numbers_are_stored(self) -> None:
         for value in (b"NaN", b"-Infinity", b"1e999"):

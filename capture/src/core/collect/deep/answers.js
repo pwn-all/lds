@@ -114,7 +114,7 @@ export async function requestHeaders(base) {
         ok()
       }
     })
-  await Promise.all([
+  const all = Promise.all([
     load('img', (e) => (hidden(e), (e.src = u('image')))),
     load('link', (e) => ((e.rel = 'stylesheet'), (e.href = u('style'))), document.head),
     load('script', (e) => (e.src = u('script')), document.head),
@@ -147,6 +147,7 @@ export async function requestHeaders(base) {
       (s) => s.close(),
     ),
   ])
+  await Promise.race([all, sleep(9000)]) // a request that never ends is missing from the report, not the report itself
   const beacon = !!navigator.sendBeacon && navigator.sendBeacon(u('beacon'), 'x')
   const report = (more) =>
     limit(

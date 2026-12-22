@@ -289,7 +289,8 @@ export async function audioEncoder() {
  *  Skipped on Android, where Widevine may show a permission prompt: also with "Desktop site" on, which says Linux. */
 export async function emePolicy() {
   const android =
-    /Android/.test(navigator.userAgent + navigator.userAgentData?.platform) || (/Linux/.test(navigator.platform) && navigator.maxTouchPoints > 0)
+    /Android/.test(navigator.userAgent + navigator.userAgentData?.platform) ||
+    (/Linux/.test(navigator.platform) && navigator.maxTouchPoints > 0 && !/CrOS/.test(navigator.userAgent))
   if (!navigator.requestMediaKeySystemAccess || android) return null
   const orTimeout = (p, ms) => Promise.race([p, new Promise((r) => setTimeout(() => r('timeout'), ms))])
   const V = {

@@ -87,7 +87,7 @@ async function relist(): Promise<Obj[]> {
 export async function mediaModes(scan: Observation[] = []): Promise<Observation[]> {
   // the runtime grants capture now, after the scan: its ICE candidates are those of a page without it, as the device's
   const nonce = new URLSearchParams(location.search).get('nonce') ?? ''
-  if (nonce) await fetch(`/capture?nonce=${encodeURIComponent(nonce)}`, { method: 'POST' }).catch(() => undefined) // LDS's verify page only
+  if (nonce) await withTimeout(fetch(`/capture?nonce=${encodeURIComponent(nonce)}`, { method: 'POST' }), 15000).catch(() => undefined) // LDS's verify page only
   // the camera names and facing in capabilities.media_devices' row: written only by a list that came in time
   const listed = scan.find((o) => o.category === 'capabilities' && o.name === 'media_devices')
   const list = listed ? await withTimeout(relist(), 10000).catch(() => []) : []

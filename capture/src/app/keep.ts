@@ -26,16 +26,17 @@ export const SAVED: Record<Stage, string> = {
   complete: 'Saved on the server. You can close this page.',
   fonts: 'Saved on the server, with the fonts. You can close this page.',
 }
-const UPLOAD_MS = 240000 // 4 MiB at 20 KiB/s: a slow phone link gets there
+const UPLOAD_MS = 300000 // 4 MiB at 14 KiB/s, what the server waits for too: a slow phone link gets there
 const HOLD_MS = 30000 // how long the hardware detail waits for the save before it, which goes on by itself
 
 /** One POST with a deadline over the whole exchange: the HTTP status, or 0 without an answer. */
-async function post(body: string, kept: Kept): Promise<[number, string]> {
+async function post(body: string, kept: Kept, stage: Stage): Promise<[number, string]> {
   const stop = new AbortController()
   const timer = setTimeout(() => stop.abort(), UPLOAD_MS)
   try {
     const res = await fetch('./api/autosave', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body, credentials: 'omit', signal: stop.signal })
-    if (res.status === 201) kept.last = String(((await res.json()) as { id?: string }).id ?? '')
+    const id = res.status === 201 ? String(((await res.json()) as { id?: string }).id ?? '') : ''
+    if (id && kept.stage === stage) kept.last = id // an earlier stage that answers late is not the last
     return [res.status, `HTTP ${res.status}`]
   } catch (e) {
     return [0, stop.signal.aborted ? 'no answer from the server' : e instanceof Error ? e.message : String(e)]
@@ -53,7 +54,7 @@ export async function keep(r: CaptureResult, stage: Stage, kept: Kept, say: (tex
     try {
       const body = submissionBody(r, { capture: kept.capture, stage, ...(kept.last ? { replaces: kept.last } : {}) })
       for (let left = stage === 'runs' ? 1 : 4; left > 0; left--) {
-        const [status, why] = await post(body, kept)
+        const [status, why] = await post(body, kept, stage)
         if (status === 201 && stage !== 'runs') kept.complete = true
         if (status === 201) return tell(stage === 'complete' && more() ? `Saved on the server. The list of fonts is being added: ${KEEP_OPEN}.` : SAVED[stage])
         const again = left > 1 && (status === 0 || status === 408 || status >= 500) // another refusal would be the same

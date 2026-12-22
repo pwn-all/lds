@@ -87,8 +87,11 @@ const VOLATILE = new Set([
 ])
 const TIMING_LEAF = /(^|[._])(ms|seconds|elapsed|latency|duration|timestamp)$|_ms$/
 
-const isExpected = (o: Observation | undefined, key: string, path: string) =>
-  o?.method === 'measurement' || VOLATILE.has(key) || TIMING_LEAF.test(path.replace(/\[\d+\]$/, '').split('.').pop() ?? '')
+// the list of screens, which the person can allow between two runs: then its status differs, not the browser's answer
+const PERMITTED = new Set(['display.screens', 'display.screen_label', 'display.screen_internal'])
+
+const isExpected = (o: Observation | undefined, key: string, path: string, statusDiffers: boolean) =>
+  (statusDiffers && PERMITTED.has(key)) || o?.method === 'measurement' || VOLATILE.has(key) || TIMING_LEAF.test(path.replace(/\[\d+\]$/, '').split('.').pop() ?? '')
 
 // readings that need the person: a press, a wheel notch, running audio, iOS's motion sensors
 const GESTURES = ['browser.tap', 'capabilities.wheel', 'audio.output_latency', 'capabilities.sensors', 'capabilities.sensor_noise',
@@ -124,10 +127,11 @@ export function summarize(docs: DeviceSnapshotDoc[]): RunsSummary {
     }
   })
   for (const [key, obs] of keys) {
-    if (new Set(Array.from({ length: n }, (_, i) => obs[i]?.status ?? 'missing')).size > 1) statusChanged.push(key)
+    const statusDiffers = new Set(Array.from({ length: n }, (_, i) => obs[i]?.status ?? 'missing')).size > 1
+    if (statusDiffers) statusChanged.push(key)
     const flat = Array.from({ length: n }, (_, i) => flatten(obs[i]?.value ?? null, key, new Map()))
     const paths = [...new Set(flat.flatMap((m) => [...m.keys()]))]
-    for (const path of paths) rows.push(row(key, path, flat.map((m) => (m.has(path) ? m.get(path)! : null)), isExpected(obs[0], key, path)))
+    for (const path of paths) rows.push(row(key, path, flat.map((m) => (m.has(path) ? m.get(path)! : null)), isExpected(obs[0], key, path, statusDiffers)))
   }
   const benches = [...new Set(docs.flatMap((d) => d.benchmarks.map((b) => b.name)))]
   for (const name of benches) {

@@ -53,12 +53,18 @@ export function submission(r: CaptureResult): Record<string, unknown> {
 const MAX_BYTES = 4 * 1024 * 1024 - 4096
 
 /** submission() as the body of a request. One the server would refuse for its size goes without the later runs'
- *  documents; the comparison of the runs stays in it. */
+ *  documents, and if that is not enough without the list of installed fonts; the comparison of the runs stays in it. */
 export function submissionBody(r: CaptureResult, more: Record<string, unknown> = {}, max = MAX_BYTES): string {
-  const all = { ...submission(r), ...more } as { report: { runs: Record<string, unknown> } }
-  const text = JSON.stringify(all)
-  if (new Blob([text]).size <= max) return text
-  return JSON.stringify({ ...all, report: { ...all.report, runs: { ...all.report.runs, docs: [null], left_out: 'the later runs\' documents: the capture was too large' } } })
+  const all = { ...submission(r), ...more } as { snapshot: DeviceSnapshotDoc; report: { runs: Record<string, unknown> } }
+  const fits = (text: string) => new Blob([text]).size <= max
+  const whole = JSON.stringify(all)
+  if (fits(whole)) return whole
+  const report = (left_out: string) => ({ ...all.report, runs: { ...all.report.runs, docs: [null], left_out } })
+  const first = JSON.stringify({ ...all, report: report('the later runs\' documents: the capture was too large') })
+  if (fits(first)) return first
+  const observations = all.snapshot.observations.map((o) => (o.category === 'fonts' && o.name === 'faces' && Array.isArray(o.value)
+    ? { ...o, value: null, status: 'unavailable', note: `too large to send: ${o.value.length} fonts` } : o))
+  return JSON.stringify({ ...all, snapshot: { ...all.snapshot, observations }, report: report('the later runs\' documents and the installed fonts: the capture was too large') })
 }
 
 export function download(name: string, data: unknown): void {

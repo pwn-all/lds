@@ -64,7 +64,7 @@ RATE = (30, 3600)  # submissions per client (IPv6: per /64) per window, s
 MAX_CLIENTS = 10000  # clients whose submissions are counted: the one longest without any goes first
 MAX_CONNECTIONS = 256  # a thread each
 WORKERS = 8  # runs read, parsed and stored at a time (a 4 MiB run can take 100 MiB as objects)
-BODY_TIME = 60  # s for a whole body
+BODY_TIME, BODY_RATE = 30, 14 * 1024  # s for a whole body, and one more per this many bytes
 WAIT = 10  # s a run waits for one of the WORKERS
 TYPES = {
     ".html": "text/html; charset=utf-8",
@@ -191,6 +191,12 @@ PROXY = re.compile(
     r"|cf-.*|cdn-loop|forwarded|via|traceparent|tracestate|x-b3-.*"
 )
 REWRITTEN = {"host", "connection", "content-length"}  # behind a proxy also these are its own
+# what browsers send: behind a proxy a header of another name can be the proxy's, and only its name is noted
+BROWSERS = re.compile(
+    r"accept(-.*)?|user-agent|sec-.*|referer|origin|cookie|authorization|dnt|priority|upgrade-insecure-requests"
+    r"|range|te|cache-control|pragma|content-type|if-.*|downlink|ect|rtt|save-data|dpr|device-memory|width"
+    r"|viewport-width|last-event-id|purpose|available-dictionary|dictionary-id|access-control-.*"
+)
 STAGES = ("runs", "complete", "fonts")  # the saves of one capture in their order, each stored once
 SAVED_CAPTURES = 1000
 
@@ -305,15 +311,17 @@ class State:
     def save_stage(self, inbox: Path, doc: dict[str, Any]) -> str | None:
         """save(), once per stage of a capture: a page that lost the answer sends the same again and gets the same id. A
         stage names the one before it, as this server stored them, whatever the page knows. One that arrives after a
-        later stage adds nothing to it and gets its id."""
+        later stage is stored too (the later one can have left documents out for its size) and names it."""
         capture, stage = doc.get("capture"), doc.get("stage")
         if not (isinstance(capture, str) and HEADERS_ID.fullmatch(capture) and stage in STAGES):
             return self.save(inbox, doc)
         key, at = f"{inbox.name}/{capture}", STAGES.index(stage)
         with self.stage_lock:
             done = self.saved.get(key, {})
-            if later := [done[s] for s in STAGES[at:] if s in done]:
-                return later[-1]
+            if stage in done:
+                return done[stage]
+            if later := [done[s] for s in STAGES[at + 1 :] if s in done]:
+                doc["replaced_by"] = later[-1]
             if before := [done[s] for s in STAGES[:at] if s in done]:
                 doc["replaces"] = before[-1]
             rid = self.save(inbox, doc)
@@ -429,8 +437,8 @@ def handler(st: State) -> type[BaseHTTPRequestHandler]:
             return int(v[0])
 
         def body(self, length: int, keep: bool = True) -> bytes:
-            """The body, read within BODY_TIME (not `keep`: read past)."""
-            end, parts = time.monotonic() + BODY_TIME, []
+            """The body, read within BODY_TIME and its share of BODY_RATE (not `keep`: read past)."""
+            end, parts = time.monotonic() + BODY_TIME + length / BODY_RATE, []
             while length:
                 if (left := end - time.monotonic()) <= 0:
                     raise TimeoutError
@@ -512,8 +520,12 @@ def handler(st: State) -> type[BaseHTTPRequestHandler]:
         def own_headers(self) -> list[list[str]]:
             """The method and protocol, then the browser's headers in its order, without a proxy's and without what a
             private one holds. Behind a proxy the protocol is empty: the browser's own ended there."""
+
+            def shown(name: str) -> bool:
+                return name not in PRIVATE and (not st.behind_proxy or BROWSERS.fullmatch(name) is not None)
+
             rows = [
-                [k, "" if k.lower() in PRIVATE else v]
+                [k, v if shown(k.lower()) else ""]
                 for k, v in self.headers.items()
                 if not PROXY.fullmatch(k.lower()) and not (st.behind_proxy and k.lower() in REWRITTEN)
             ]
@@ -528,8 +540,10 @@ def handler(st: State) -> type[BaseHTTPRequestHandler]:
             if HEADERS_ID.fullmatch(rid := q.get("report", [""])[0]):
                 with st.lock:
                     seen = dict(st.noted.get(rid) or {})
-                    if "done" in q and rid in st.noted:
+                    if "done" in q:
                         st.noted[rid] = None  # a request that arrives after this is not noted
+                        while len(st.noted) > NOTED_CAPTURES:
+                            st.noted.popitem(last=False)
                 self.json(200, {"requests": seen, "proxied": st.behind_proxy})
                 return
             rid, dest = q.get("id", [""])[0], q.get("d", [""])[0]

@@ -480,3 +480,29 @@ def test_picture_in_picture_is_available_and_this_host_refuses_each_request(url)
     stock = page(url, PIP)  # pictureInPictureEnabled and pictureInPictureElement undefined: not in the JSON
     assert stock == {"globals": ["undefined", "undefined"], "pseudo": False, "members": [False] * 5}, stock
 
+
+
+PATHS = """const svg = document.body.appendChild(document.createElementNS('http://www.w3.org/2000/svg', 'svg'))
+const shape = (tag, attributes) => {
+  const e = svg.appendChild(document.createElementNS('http://www.w3.org/2000/svg', tag))
+  for (const [k, v] of Object.entries(attributes)) e.setAttribute(k, v)
+  const length = e.getTotalLength(), p = e.getPointAtLength(length * 0.37)
+  return [length, p.x, p.y]
+}
+const c = document.createElement('canvas').getContext('2d'), path = new Path2D('M10,80 C40,10 65,10 95,80 S150,150 180,80')
+c.lineWidth = 3
+let hits = 0
+for (let y = 20; y < 140; y += 6) for (let x = 5; x < 185; x += 6) hits += c.isPointInStroke(path, x + 0.37, y + 0.11)
+return JSON.stringify([shape('circle', {cx: 50, cy: 50, r: 33.3}), shape('ellipse', {cx: 50, cy: 50, rx: 40.5, ry: 17.25}), hits])"""
+
+
+@needs_webkit
+def test_ellipses_and_strokes_follow_coregraphics(url):
+    """0182: a circle's and an ellipse's length and points are those of four cubic curves, as a Mac and an iPhone
+    answer; 25 of the grid's points lie within 1.5 of the curve."""
+    needs("safari_paths", "0182")
+    assert page(url, PATHS, device={"safari_platform": "mac"}) == [
+        [209.2607421875, 27.205007553100586, 74.2744140625],
+        [188.8837890625, 27.588191986083984, 64.36990356445312],
+        25,
+    ]

@@ -1,0 +1,48 @@
+Subject: [PATCH] LDS: Follow CoreGraphics in ellipses and stroke hit tests
+
+LDS-Features: safari_paths
+--- a/Source/WebCore/platform/graphics/skia/PathSkia.cpp
++++ b/Source/WebCore/platform/graphics/skia/PathSkia.cpp
+@@ -28,6 +28,7 @@
+ 
+ #if USE(SKIA)
+ #include "GraphicsContextSkia.h"
++#include "LDSSafari.h"
+ #include "NotImplemented.h"
+ #include "PathStream.h"
+ #include <mutex>
+@@ -201,7 +202,22 @@ void PathSkia::add(PathEllipse ellipse)
+ 
+ void PathSkia::add(PathEllipseInRect ellipseInRect)
+ {
+-    m_builder.addOval(ellipseInRect.rect);
++    if (ldsSafari()) {
++        // CGPathAddEllipseInRect's four cubic curves, from the middle of the right side; Skia's conics are longer or
++        // shorter by a few hundredths of a pixel, which SVGGeometryElement.getTotalLength() shows.
++        constexpr double kappa = 0.5522847498307935;
++        const auto& rect = ellipseInRect.rect;
++        double x = rect.x(), y = rect.y(), width = rect.width(), height = rect.height();
++        double midX = x + width / 2, midY = y + height / 2;
++        double offsetX = width / 2 * kappa, offsetY = height / 2 * kappa;
++        m_builder.moveTo(x + width, midY);
++        m_builder.cubicTo(x + width, midY + offsetY, midX + offsetX, y + height, midX, y + height);
++        m_builder.cubicTo(midX - offsetX, y + height, x, midY + offsetY, x, midY);
++        m_builder.cubicTo(x, midY - offsetY, midX - offsetX, y, midX, y);
++        m_builder.cubicTo(midX + offsetX, y, x + width, midY - offsetY, x + width, midY);
++        m_builder.close();
++    } else
++        m_builder.addOval(ellipseInRect.rect);
+     resetPlatformPath();
+ }
+ 
+@@ -354,7 +370,9 @@ bool PathSkia::strokeContains(const FloatPoint& point, NOESCAPE const Function<v
+     // FIXME: Compute stroke precision.
+     SkPaint paint = graphicsContext.createStrokePaint();
+     SkPathBuilder strokePath;
+-    skpathutils::FillPathWithPaint(*m_platformPath, paint, &strokePath);
++    // Skia's outline is within a quarter of a pixel at the scale 1; Safari's hit test follows the exact stroke.
++    const float precision = ldsSafari() ? 256 : 1;
++    skpathutils::FillPathWithPaint(*m_platformPath, paint, &strokePath, nullptr, SkMatrix::Scale(precision, precision));
+     return strokePath.contains(SkPoint::Make(SkScalar(point.x()), SkScalar(point.y())));
+ }
+ 

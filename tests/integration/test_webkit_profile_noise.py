@@ -118,7 +118,7 @@ function glReads(gl) {  // default-framebuffer reads of a 64x64 WebGL canvas
   for (let y = 0; y < 30; y++) unpacked.set(packed.subarray((skipRows + y) * stride + skipPx * 4, (skipRows + y) * stride + (skipPx + 39) * 4), y * 156);
   r.unpacked = b64(unpacked);
   r.gaps = packed.reduce((n, v) => n + (v === 0x77), 0) - unpacked.reduce((n, v) => n + (v === 0x77), 0);
-  if (webgl2) {  // a read buffer of NONE (antialiased: WebKit reads the resolve target), skip pixels without a row length
+  if (webgl2) {  // a read buffer of NONE (antialiased: WebKit still reads the resolve target), skip pixels without a row length
     const sub = () => { const p = new Uint8Array(39 * 30 * 4 + 8).fill(0x77); gl.readPixels(10, 20, 39, 30, gl.RGBA, gl.UNSIGNED_BYTE, p); return [b64(p), gl.getError()]; };
     gl.readBuffer(gl.NONE); r.none = sub(); gl.readBuffer(gl.BACK);
     gl.pixelStorei(gl.PACK_SKIP_PIXELS, 1); r.failed = sub(); gl.pixelStorei(gl.PACK_SKIP_PIXELS, 0);
@@ -299,8 +299,9 @@ def check_reads(r: dict, name: str) -> None:
     assert unb64(r["one"]) == area(33, 17, 1, 1), name
     assert r["gaps"] > 0 and r["pack"][0] == 8 and r["pack"][2] == 0, (name, r["pack"])
     if "failed" in r:
-        # an antialiased context reads the resolved drawing buffer for a read buffer of NONE too: the same pixels
-        assert r["none"][1] == 0 and unb64(r["none"][0]) == area(10, 20, 39, 30) + b"\x77" * 8, name
+        # a read buffer of NONE is an error, but an antialiased context still writes the drawing buffer it resolved
+        # last: the same pixels
+        assert r["none"][1] == 0x0502 and unb64(r["none"][0]) == area(10, 20, 39, 30) + b"\x77" * 8, name
         # skip pixels without a row length: INVALID_OPERATION, the destination untouched
         assert r["failed"][1] == 0x0502 and unb64(r["failed"][0]) == b"\x77" * (39 * 30 * 4 + 8), name
     oob, ow = unb64(r["oob"]), w + 6

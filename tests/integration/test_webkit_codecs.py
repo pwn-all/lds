@@ -174,6 +174,31 @@ def test_video_round_trip(url, device, codec):
         for i, chunk in enumerate(chunks):
             assert int.from_bytes(chunk[:4], "big") == len(chunk) - 4
             assert chunk[4] == (0x25 if not i else 0x21)
+    if codec.startswith("hvc"):
+        mac = device["safari_platform"] == "mac"
+        desc = bytes(result["desc"])
+        assert desc[:23].hex() == (
+            "012160000000b000000000003ff000fcfdf8f800000f03"
+            if mac else "010160000000b000000000003ff000fcfdf8f800000b03"
+        )
+        offset = 23
+        for tag in (0xA0, 0xA1, 0xA2):
+            assert desc[offset:offset+3] == bytes([tag, 0, 1])
+            offset += 5 + int.from_bytes(desc[offset+3:offset+5], "big")
+        assert offset == len(desc)
+        assert result["types"] == ["key"] + ["delta"] * 17
+        for i, chunk in enumerate(chunks):
+            assert b"x265" not in chunk
+            types = []
+            while chunk:
+                length = int.from_bytes(chunk[:4], "big")
+                assert 2 <= length <= len(chunk) - 4
+                types.append((chunk[4] >> 1) & 63)
+                chunk = chunk[length+4:]
+            if i:
+                assert len(types) == 1 and types[0] < 16
+            else:
+                assert types == ([19] if mac else [39, 20])
 
 
 def test_annex_b_parameter_sets(url, device):

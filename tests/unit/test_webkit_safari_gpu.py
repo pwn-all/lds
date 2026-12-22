@@ -63,3 +63,31 @@ def test_webkit_buffer_tiers_are_mac_only():
         key = "LDS_SWIFTSHADER_BUFFERS"
         assert webkit.engine_env({}, device=device, features=features).get(key) == ("mac" if enabled else None)
         assert key not in webkit.engine_env({}, device=device, features=FEATURES)
+
+
+def test_webkit_compares_only_captured_subgroup_sizes():
+    from tests.unit.test_devicelab_engines import LabProfileCreate, by_parameter, env_of, host, resolve
+
+    features = frozenset(FEATURES | {"swiftshader_subgroups"})
+    key = "gpu.webgpu.subgroup_sizes"
+    for version, widths in [("27.2", {}), ("27.3", {"subgroup_min_size": 32, "subgroup_max_size": 32})]:
+        doc = iphone_doc(
+            **{
+                "platform.os_version": version,
+                "browser.version": version,
+                "gpu.webgpu.available": True,
+                "gpu.webgpu.adapter": {"vendor": "apple", **widths},
+            }
+        )
+        profile = LabProfileCreate(name="p", source_snapshot_id="s1")
+        result = resolve(profile, {"s1": doc}, host(webkit_features=features))
+        env = env_of(result)
+        assert env["webgpu_caps"]["subgroup_sizes"] == [32, 32]
+        expect = engines.webkit_expectations(docs_of(doc))
+        assert expect[key] == ([32, 32] if widths else None)
+        for seen in ([32, 32], [4, 4]) if widths else (None,):
+            rows = by_parameter(engines._report(result.rows, env, expect, {key: seen}, {}, features=features))
+            if widths:
+                assert rows[key]["result"] == ("APPLIED" if seen == [32, 32] else "MISMATCH")
+            else:
+                assert key not in rows

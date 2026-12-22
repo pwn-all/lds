@@ -77,6 +77,7 @@ from lds.diagnostics.service import _fonts_match
 from lds.platform import cpu_quota
 from lds.platform.linux import cgroup
 from lds.runtime import webkit
+from lds.runtime.browser import gpu
 from lds.schemas.environment import (
     WEBGL_CLAMPABLE_LIMITS,
     WEBGPU_LIMITS,
@@ -2214,9 +2215,7 @@ def webkit_expectations(docs: dict[str, DeviceSnapshotDoc]) -> dict[str, Any]:
     limits = merge_limits(v("gpu", "webgl.limits"), v("gpu", "webgl2.limits"))  # as the resolver plans them
     out.update({f"gpu.webgl.limits.{n}": limits.get(n) for n in LIMIT_NAMES})
     out["gpu.webgpu"] = v("gpu", "webgpu.available")
-    adapter = v("gpu", "webgpu.adapter")
-    if isinstance(adapter, dict):
-        out["gpu.webgpu.subgroup_sizes"] = [adapter.get(k) for k in ("subgroup_min_size", "subgroup_max_size")]
+    out["gpu.webgpu.subgroup_sizes"] = gpu.subgroup_sizes(v("gpu", "webgpu.adapter"))
     gpu_limits = v("gpu", "webgpu.limits") if isinstance(v("gpu", "webgpu.limits"), dict) else {}
     out.update({f"gpu.webgpu.limits.{n}": gpu_limits.get(n) for n in WEBGPU_LIMITS})
     apis = v("capabilities", "apis") or {}

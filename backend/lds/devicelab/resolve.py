@@ -4028,6 +4028,12 @@ class _Builder:
                 self.row("webgl", p, sizes, plan="UNSUPPORTED", reason="unsupported SwiftShader subgroup size range")
                 return
             caps["subgroup_sizes"] = pair
+            if self.webkit_session and not sizes:
+                # Older Safari versions hide both GPUAdapterInfo members. The
+                # execution width still applies to shaders that use subgroups.
+                why = "SwiftShader uses the GPU default width. The capture has no subgroup sizes to compare."
+                self.row("webgl", p, None, pair, plan="INFO", reason=why)
+                return
             reason = "captured widths" if sizes else "default widths for this GPU architecture"
             self.row("webgl", p, sizes, pair, key="webgpu_caps", reason=f"SwiftShader executes the {reason} (0182)")
         elif not sizes:

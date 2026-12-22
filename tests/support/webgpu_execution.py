@@ -10,13 +10,24 @@ async function run() {
         diagnostic(off, subgroup_uniformity);
         @group(0) @binding(0) var<storage, read_write> out:array<u32>;
         var<workgroup> data:array<u32,135>;
+        var<workgroup> ready:atomic<u32>;
         @compute @workgroup_size(135)
         fn main(@builtin(local_invocation_index) j:u32, @builtin(global_invocation_id) g:vec3u,
                 @builtin(subgroup_size) n:u32, @builtin(subgroup_invocation_id) lane:u32,
                 @builtin(subgroup_id) id:u32, @builtin(num_subgroups) count:u32) {
-            let base=g.x*12;
+            let base=g.x*13;
             data[j]=g.x;
             workgroupBarrier();
+            // Bound the wait so a failure to schedule the second subgroup
+            // returns a wrong value even without a test timeout.
+            if (id==1) {
+                atomicStore(&ready,subgroupAdd(1u));
+            } else if (id==0) {
+                for (var spin=0u;spin<16u;spin++) {
+                    if (atomicLoad(&ready)>0) { break; }
+                }
+                out[base+12]=atomicLoad(&ready);
+            }
             out[base]=n;
             out[base+1]=lane;
             out[base+2]=id;
@@ -36,7 +47,7 @@ async function run() {
             out[base+11]=subgroupAdd(1u);
         }`});
     const p = await d.createComputePipelineAsync({layout:'auto',compute:{module,entryPoint:'main'}});
-    const size = 135*3*12*4;
+    const size = 135*3*13*4;
     const b = d.createBuffer({size,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC});
     const read = d.createBuffer({size,usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST});
     const enc = d.createCommandEncoder(), pass = enc.beginComputePass();
@@ -68,6 +79,7 @@ def expected_subgroups(lo, hi):
         else:
             words.extend([0] * 4)
         words.extend([sum(min(i % 7, lane % 7) for i in range(size)), size])
+        words.append(min(n, 135 - n) if j < n else 0)
     return [[lo, hi], words]
 
 BUFFERS = """

@@ -150,7 +150,7 @@ LDS-Features: swiftshader_subgroups
  			for(uint32_t groupIndex = batchID; groupIndex < groupCount; groupIndex += batchCount)
  			{
  				auto modulo = groupIndex;
-@@ -247,7 +265,46 @@
+@@ -247,7 +265,52 @@
  				auto groupX = baseGroupX + groupOffsetX;
  				MARL_SCOPED_EVENT("groupX: %d, groupY: %d, groupZ: %d", groupX, groupY, groupZ);
  
@@ -175,16 +175,22 @@ LDS-Features: swiftshader_subgroups
 +					bool pending;
 +					do
 +					{
-+						for(uint32_t i = 0; i < slots.size(); i += vectors)
++						// Advance one collective per runnable subgroup. A loop
++						// may be waiting on another subgroup's atomic store.
++						bool advanced;
++						do
 +						{
-+							uint32_t count = std::min(vectors, uint32_t(slots.size() - i));
-+							while(slots[i].opcode)
++							advanced = false;
++							for(uint32_t i = 0; i < slots.size(); i += vectors)
 +							{
++								if(!slots[i].opcode) continue;
++								advanced = true;
++								uint32_t count = std::min(vectors, uint32_t(slots.size() - i));
 +								SubgroupSlot::evaluate(&slots[i], count, data.invocationsPerSubgroup);
 +								for(uint32_t j = i; j < i + count; ++j)
 +									resume(j);
 +							}
-+						}
++						} while(advanced);
 +						// All subgroups have finished this barrier phase.
 +						pending = false;
 +						for(uint32_t i = 0; i < streams.size(); ++i)
@@ -423,7 +429,7 @@ LDS-Features: swiftshader_subgroups
 +			if(op == OpGroupNonUniformBroadcastFirst) j = first;
 +			if(op == OpGroupNonUniformShuffleXor) j ^= i;
 +			if(op == OpGroupNonUniformShuffleUp) j = i - j;
-+			if(op == OpGroupNonUniformShuffleDown) j += i;
++			if(op == OpGroupNonUniformShuffleDown) j = j < width ? j + i : width;
 +			for(uint32_t c = 0; c < components; ++c)
 +				write(i, c, active(j) ? read(j, c) : 0);
 +		});

@@ -130,3 +130,7 @@ unless disabled by the device. The input deltas already describe the requested m
 Patch 0145 converts the required Apple Pay request fields and reports the error of a dismissed session.
 Patch 0146 links the GTK build to libbrotlienc and libbrotlidec for Safari 27 compression streams.
 Run `tests/integration/test_webkit_safari_platform.py` against the new installation.
+
+Patches 0200–0208 use the same platform switch for WebCodecs audio packets, AVC and HEVC access
+units, color conversion, VP9 frame flags and decoded NV12 frames. The encoder settings apply only
+to WebCodecs. Run `tests/integration/test_webkit_codecs.py` with the `safari_webcodecs` build feature.

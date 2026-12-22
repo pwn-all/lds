@@ -839,3 +839,13 @@ def test_rice_bases_match_both_address_families():
     assert "rice_address_get_family(address.get()) != rice_address_get_family(server.get())" in code
     for peer in ("from", "data->to"):
         assert f"ldsWithHost({peer}.startsWith('[') ? ldsPlaceholderHost6 : ldsPlaceholderHost," in code
+
+
+def test_webcodecs_uses_the_safari_platform_switch():
+    features = {"safari_platform", "safari_webcodecs"}
+    assert "safari_webcodecs" in webkit.MANIFEST_FEATURES
+    for platform in ("mac", "iphone", "ipad"):
+        device = {"safari_platform": platform}
+        assert webkit.device_env(device, features)["LDS_SAFARI_PLATFORM"] == platform
+        assert "LDS_SAFARI_PLATFORM" not in webkit.device_env(device, {"safari_webcodecs"})
+    assert "LDS_SAFARI_PLATFORM" not in webkit.device_env({}, features)

@@ -5,10 +5,11 @@ import subprocess
 
 import pytest
 
+from lds.devicelab import engines
 from lds.runtime import webkit
 from tests.integration import test_webkit_safari_apis
 from tests.integration.test_webkit_safari_apis import needs, needs_webkit, page
-from tests.integration.test_webkit_safari_platform import identity
+from tests.unit.test_devicelab_engines import docs_of, iphone_doc, safari_doc, with_values
 
 url = test_webkit_safari_apis.url
 pytestmark = [needs_webkit, pytest.mark.skipif(webkit.MAC, reason="GStreamer port")]
@@ -17,7 +18,9 @@ pytestmark = [needs_webkit, pytest.mark.skipif(webkit.MAC, reason="GStreamer por
 @pytest.fixture(params=["mac", "iphone"])
 def device(request):
     needs("safari_webcodecs", "0200")
-    return identity(request.param)
+    needs("safari_platform", "0131")
+    doc, version = (safari_doc(), "27.3") if request.param == "mac" else (iphone_doc(), "27.2")
+    return engines.webkit_device(docs_of(with_values(doc, **{"browser.version": version})))
 
 
 def test_audio_support_and_configure(url, device):
@@ -34,9 +37,17 @@ def test_audio_support_and_configure(url, device):
         });
         out[codec] = [supported, decode, failure];
     }
+    // Minimal FLAC stream marker and last STREAMINFO block, mono 48 kHz 16-bit.
+    const description = new Uint8Array(42);
+    description.set([102,76,97,67,128,0,0,34,16,0,16,0]);
+    description.set([11,184,0,240],18);
+    out.withHeader = (await AudioDecoder.isConfigSupported({
+        codec:"flac",sampleRate:48000,numberOfChannels:1,description
+    })).supported;
     return JSON.stringify(out);
     """
     result = page(url, script, device=device)
+    assert result["withHeader"]
     for codec, label in (("flac", "FLAC"), ("mp3", "MP3"), ("vorbis", "Vorbis")):
         message = f"AudioEncoder initialization failed with error: {label} encoding is not supported"
         assert result[codec] == [False, codec == "mp3", ["NotSupportedError", message, "closed"]]
@@ -358,3 +369,30 @@ def test_audio_packet_clock_and_channel_configuration(url, device):
     assert bytes(aac[1])[31:33] == bytes.fromhex("1210")
     assert aac[0] == [[123000 + i * 1024000000 // 44100, 1024000000 // 44100] for i in range(3)]
     assert opus[0] == [[123000 + i * 2500, 2500] for i in range(3)]
+
+
+def test_yuv_input_color_and_key_frame_interval(url, device):
+    script = """
+    const width=640, height=368;
+    const colorSpace={primaries:"bt709",transfer:"bt709",matrix:"bt709",fullRange:false};
+    const data = new Uint8Array(width*height*3/2).fill(128);
+    const errors=[], packets=[];
+    let meta;
+    const enc = new VideoEncoder({
+        output(c,m){packets.push([c.timestamp,c.type]); meta ??= m.decoderConfig},
+        error(e){errors.push(String(e))}
+    });
+    enc.configure({codec:"avc1.640028",width,height,framerate:30,bitrate:1000000,latencyMode:"realtime"});
+    for (const timestamp of [0,1000000,239000000,240000000,241000000]) {
+        const frame = new VideoFrame(data,{format:"I420",codedWidth:width,codedHeight:height,timestamp,colorSpace});
+        enc.encode(frame);
+        frame.close();
+    }
+    await enc.flush();
+    enc.close();
+    return JSON.stringify([meta.colorSpace,packets,errors]);
+    """
+    space, packets, errors = page(url, script, device=device)
+    assert not errors
+    assert space == {"primaries": "bt709", "transfer": "bt709", "matrix": "bt709", "fullRange": False}
+    assert packets == [[0, "key"], [1000000, "delta"], [239000000, "delta"], [240000000, "key"], [241000000, "delta"]]

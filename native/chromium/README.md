@@ -75,3 +75,17 @@ Patch 0136 sets `--lds-ice-ports=high` for Apple and Windows devices and `--lds-
 and Linux. It applies to ephemeral P2P UDP binds, including sockets behind the relay. Explicit port policies
 take precedence. For Google Chrome identities `--lds-href-translate` exposes the anchor attribute in Blink.
 It leaves the browser's translation service and API key checks unchanged.
+
+## Software WebGPU
+
+| Build feature | SwiftShader mode | Execution |
+|---|---|---|
+| `swiftshader_subgroups` (0182) | `sg<min>-<max>` in `--lds-swiftshader` | Compute subgroups of 4 to 128 lanes. Dawn requests twice the minimum if it fits, otherwise the minimum. An explicit shader width requires full subgroups. |
+| `swiftshader_buffers` (0183) | `limits` | Device buffer tiers up to 4 GiB minus four bytes. Allocations over 1 GiB produce an out-of-memory error, or RangeError for initial mappings. |
+| `swiftshader_atomic_vec2u` (0184) | `ext` | `atomic-vec2u-min-max` compares both storage words atomically, with the second word most significant. |
+
+With no width selected the driver retains four lanes. The final subgroup can be partial. Votes,
+reductions and shuffles use the active lanes of the current loop iteration. Wide compute groups
+elect the lowest active lane, fold in ascending lane order and return zero for a shuffle from
+a missing or inactive source. Fragment shaders report the selected width with one active quad,
+including helpers. Quad operations use the original four-lane vector.

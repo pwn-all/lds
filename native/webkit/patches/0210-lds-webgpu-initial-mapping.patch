@@ -1,0 +1,17 @@
+Subject: [PATCH] LDS: reject oversized WebGPU initial mappings
+
+LDS-Features: swiftshader_buffers
+--- a/Source/WebCore/Modules/WebGPU/GPUDevice.cpp
++++ b/Source/WebCore/Modules/WebGPU/GPUDevice.cpp
+@@ -169,6 +169,11 @@
+ {
+     auto bufferSize = bufferDescriptor.size;
+     if (bufferDescriptor.mappedAtCreation) {
++        // Reject a mapping that cannot fit before sending the IPC request.
++        // Dawn pads vertex and index buffers even for zero-length end ranges.
++        bool needsPadding = bufferDescriptor.usage & (GPUBufferUsage::VERTEX | GPUBufferUsage::INDEX);
++        if (getenv("LDS_SWIFTSHADER_BUFFERS") && bufferSize > 0x40000000u - needsPadding)
++            return Exception { ExceptionCode::RangeError, "GPUDevice.createBuffer: unable to allocate initial mapping"_s };
+         if (bufferSize > limits()->maxBufferSize())
+             return Exception { ExceptionCode::RangeError, makeString("GPUDevice.createBuffer: mappedAtCreation = true and bufferSize("_s, bufferSize, ") exceeds max buffer size"_s) };
+         if (bufferSize % 4)

@@ -159,7 +159,11 @@ def gained_extensions(caps: WebGLCaps | None, mode: str) -> list[str]:
 # WebGPU features SwiftShader's ext mode adds in a build with their LDS feature: patch 0054's 16-bit
 # float and integer arithmetic and buffer access (Vulkan shaderFloat16, shaderInt16, storageBuffer16BitAccess), patch
 # 0055's PrimitiveId in fragment shaders without geometry shaders.
-EXT_WEBGPU_BUILD = {"shader-f16": "swiftshader_shader_f16", "primitive-index": "swiftshader_primitive_index"}
+EXT_WEBGPU_BUILD = {
+    "shader-f16": "swiftshader_shader_f16",
+    "primitive-index": "swiftshader_primitive_index",
+    "atomic-vec2u-min-max": "swiftshader_atomic_vec2u",
+}
 
 
 def ext_webgpu_features(features: Iterable[str] = ()) -> list[str]:
@@ -168,6 +172,19 @@ def ext_webgpu_features(features: Iterable[str] = ()) -> list[str]:
     features = set(features)
     own = table()["swiftshader_webgpu_ext"]["webgpu.features"]
     return sorted({*own, *(name for name, feature in EXT_WEBGPU_BUILD.items() if feature in features)})
+
+
+def subgroup_sizes(adapter: Any, *, defaults: bool = False) -> list[int] | None:
+    """Only use architecture defaults for device profiles. A host probe must measure both sizes."""
+    if not isinstance(adapter, dict):
+        return None
+    lo, hi = adapter.get("subgroup_min_size"), adapter.get("subgroup_max_size")
+    if type(lo) is int and type(hi) is int:
+        return [lo, hi]
+    if defaults and lo is None and hi is None:
+        vendor: dict[str, list[int]] = table()["subgroup_sizes"].get(str(adapter.get("vendor")).lower(), {})
+        return vendor.get(str(adapter.get("architecture")).lower(), vendor.get("*"))
+    return None
 
 
 def swiftshader_webgpu(features: Iterable[str] = ()) -> dict[str, Any]:
@@ -180,6 +197,8 @@ def swiftshader_webgpu(features: Iterable[str] = ()) -> dict[str, Any]:
     ref = dict(t["swiftshader_webgpu"])
     if {"swiftshader_limits", "swiftshader_webgpu_limits"} <= features:
         ref["webgpu.limits"] = {**ref["webgpu.limits"], **t["swiftshader_webgpu_limits"]["webgpu.limits"]}
+        if "swiftshader_buffers" in features:
+            ref["webgpu.limits"].update(t["swiftshader_buffers"])
     if "swiftshader_ext" in features:
         ref["webgpu.features"] = sorted({*ref["webgpu.features"], *ext_webgpu_features(features)})
     return ref
@@ -515,8 +534,7 @@ async def probe(
         seen |= {"gpu.hardware": False, "gpu.unusable": why}
     if CAPS_PAGE.is_file() and (caps := await _run_page(chrome, CAPS_PAGE.as_uri(), [], how, _CAPS_LINE, timeout, env)):
         seen |= {k: caps[k] for k in CAPS_KEYS if k in caps}
-        sizes = [(caps.get("webgpu.adapter") or {}).get(k) for k in ("subgroup_min_size", "subgroup_max_size")]
-        if all(isinstance(x, int) for x in sizes):  # what gpu.webgpu.subgroup_sizes compares on a GPU
+        if sizes := subgroup_sizes(caps.get("webgpu.adapter")):
             seen["webgpu.subgroup_sizes"] = sizes
     return seen
 

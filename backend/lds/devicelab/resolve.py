@@ -2148,11 +2148,11 @@ WEBGPU_SOFTWARE_LACKS = {
     "shader-f16",
     "primitive-index": "stock SwiftShader has no geometry shaders, through which Dawn's Vulkan backend gives "
     "primitive_index",
-    "atomic-vec2u-min-max": "SwiftShader has no 64-bit buffer atomics (shaderBufferInt64Atomics)",
+    "atomic-vec2u-min-max": "stock SwiftShader lacks 64-bit atomic min and max on storage buffers",
 }
 # The patch of each WebGPU feature SwiftShader's ext mode adds with a build feature (gpu.EXT_WEBGPU_BUILD); the rest of
 # that mode's are patch 0025's
-EXT_WEBGPU_PATCH = {"shader-f16": "0054", "primitive-index": "0055"}
+EXT_WEBGPU_PATCH = {"shader-f16": "0054", "primitive-index": "0055", "atomic-vec2u-min-max": "0184"}
 F16_ROUNDED = (
     "shader-f16 computes each binary16 result in fp32 and rounds it to the nearest binary16 (exact for +, -, *, / and "
     "sqrt, one rounding for built-ins and dot products)"
@@ -2179,11 +2179,9 @@ WEBGPU_CHROME_TOP = {
     "minStorageBufferOffsetAlignment": 256, "maxVertexBuffers": 8, "maxVertexAttributes": 30,
     "maxVertexBufferArrayStride": 2048, "maxColorAttachments": 8,
 }  # fmt: skip
-# SwiftShader's own reason, with why LDS does not raise it: Dawn's next tiers need a 2 GiB buffer
+# Before 0183 the WebGPU validation ceiling followed the allocation ceiling.
 WEBGPU_ABOVE_SOFTWARE = {
-    name: "SwiftShader allocates at most 1 GiB (its MAX_MEMORY_ALLOCATION_SIZE; its signed 32-bit offsets would allow "
-    "2 GiB); not raised: Dawn's next tier needs a 2 GiB buffer, the whole of SwiftShader's heap, whose remaining size "
-    "SwiftShader keeps in a signed int (robustnessSize), negative at 2 GiB"
+    name: "this build limits WebGPU to SwiftShader's 1 GiB allocation size (needs swiftshader_buffers and limits mode)"
     for name in ("maxBufferSize", "maxStorageBufferBindingSize")
 }
 NO_WEBGPU_CAPS = "this Chromium build lacks LDS patch 0028 (feature webgpu_caps)"
@@ -2240,14 +2238,9 @@ WEBKIT_WEBGPU_ALT = "build the LDS WebKitGTK prefix with patch 0068 (native/webk
 WEBKIT_WEBGPU_FOLLOW = {f"maxStorage{k}In{s}Stage": f"maxStorage{k}PerShaderStage"
                         for k in ("Buffers", "Textures") for s in ("Vertex", "Fragment")}  # fmt: skip
 WEBKIT_SUBGROUPS = (
-    "GPUAdapterInfo's subgroup sizes stay the software adapter's own (Dawn's Vulkan CPU adapter on the prefix's "
-    "SwiftShader: 4 lanes, an Apple GPU 32): "
-    "LDS WebKit patch 0068 does not change them"
+    "this prefix lacks swiftshader_subgroups, so GPUAdapterInfo retains the software adapter's subgroup sizes"
 )
-SUBGROUPS_SOFTWARE = (
-    "SwiftShader runs WebGPU subgroups on its 4-lane SIMD (subgroupMinSize = subgroupMaxSize = 4): other sizes would "
-    "contradict every shader's subgroup_size builtin, so GPUAdapterInfo keeps SwiftShader's"
-)
+SUBGROUPS_SOFTWARE = "this build lacks swiftshader_subgroups, so SwiftShader runs 4-lane subgroups"
 
 
 def webgpu_missing_why(missing: list[str], where: str, features: set[str]) -> str:
@@ -3892,7 +3885,7 @@ class _Builder:
         self._webgpu_features(caps, seen, where)
         self._webgpu_limits(caps, seen, where)
         self._webgpu_canvas_format(caps)
-        self._webgpu_subgroups(seen, where)
+        self._webgpu_subgroups(caps, seen, where)
         if caps:
             try:
                 self.env["webgpu_caps"] = WebGPUCaps.model_validate(caps).model_dump(mode="json", exclude_none=True)
@@ -3988,7 +3981,10 @@ class _Builder:
                 why = "lowered in Dawn (patch 0028): reported and enforced (requestDevice refuses more)"
                 s = stock.get(name)
                 if where == "software" and isinstance(s, int) and better(target, s):
-                    why += f"; better than SwiftShader's stock {s}: its raised limits (patches 0023, 0029)"
+                    if name in WEBGPU_ABOVE_SOFTWARE:
+                        why += ". Allocations above 1 GiB fail with an out-of-memory error (0183)"
+                    else:
+                        why += f"; better than SwiftShader's stock {s}: its raised limits (patches 0023, 0029)"
                 self.row("webgl", p, target, target, key="webgpu_caps", reason=why)
         caps["limits"] = out
 
@@ -4019,14 +4015,28 @@ class _Builder:
             why += NOT_CAPTURED_WEBGPU
         self.row("webgl", p, got, fmt, key="webgpu_caps", reason=why)
 
-    def _webgpu_subgroups(self, seen: dict[str, Any], where: str) -> None:
-        """GPUAdapterInfo.subgroupMinSize/subgroupMaxSize (collector 1.6.0): SwiftShader's 4 lanes stay."""
+    def _webgpu_subgroups(self, caps: dict[str, Any], seen: dict[str, Any], where: str) -> None:
+        """Use measured sizes on hardware, select an execution width on software."""
         adapter = self.val("gpu", "webgpu.adapter")
-        keys = ("subgroup_min_size", "subgroup_max_size")
-        sizes = [adapter.get(k) for k in keys] if isinstance(adapter, dict) else []
+        sizes = gpu.subgroup_sizes(adapter)
+        features = self.host.webkit_features if self.webkit_session else self.host.features
+        configurable = where == "software" and "swiftshader_subgroups" in features
         p = "gpu.webgpu.subgroup_sizes"
         own = seen.get("webgpu.subgroup_sizes")  # SwiftShader's, or the host adapter's from the registration probe
-        if not sizes or not all(isinstance(x, int) for x in sizes):
+        if configurable and (pair := gpu.subgroup_sizes(adapter, defaults=True)):
+            if pair[0] > pair[1] or any(n not in (4, 8, 16, 32, 64, 128) for n in pair):
+                self.row("webgl", p, sizes, plan="UNSUPPORTED", reason="unsupported SwiftShader subgroup size range")
+                return
+            caps["subgroup_sizes"] = pair
+            if self.webkit_session and not sizes:
+                # Older Safari versions hide both GPUAdapterInfo members. The
+                # execution width still applies to shaders that use subgroups.
+                why = "SwiftShader uses the GPU default width. The capture has no subgroup sizes to compare."
+                self.row("webgl", p, None, pair, plan="INFO", reason=why)
+                return
+            reason = "captured widths" if sizes else "default widths for this GPU architecture"
+            self.row("webgl", p, sizes, pair, key="webgpu_caps", reason=f"SwiftShader executes the {reason} (0182)")
+        elif not sizes:
             self.row("webgl", p, None, plan="NOT_REQUESTED", reason=NOT_CAPTURED_WEBGPU)
         elif sizes == own:
             who = "SwiftShader's" if where == "software" else "this host's adapter's"

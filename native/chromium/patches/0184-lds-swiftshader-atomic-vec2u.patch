@@ -1,0 +1,234 @@
+LDS-Features: swiftshader_atomic_vec2u
+--- a/third_party/dawn/src/dawn/native/vulkan/PhysicalDeviceVk.cpp
++++ b/third_party/dawn/src/dawn/native/vulkan/PhysicalDeviceVk.cpp
+@@ -562,7 +562,11 @@
+         mDeviceInfo.shaderAtomicInt64Features.shaderBufferInt64Atomics &&
+         mDeviceInfo.features.shaderInt64 == VK_TRUE;
+ 
+-    if (hasAtomic64Support) {
++    // Patch 0184. SwiftShader accepts Tint's limited use of Int64 and
++    // Int64Atomics for atomic<vec2u> via a private device extension. Do
++    // not request or expose general 64-bit arithmetic on this path.
++    if (hasAtomic64Support ||
++        (IsSwiftshader() && mDeviceInfo.HasExt(DeviceExt::LdsAtomicVec2uMinMax))) {
+         EnableFeature(Feature::AtomicVec2uMinMax);
+     }
+     // Some devices (PowerVR GE8320) can apparently report subgroup size of 1.
+--- a/third_party/dawn/src/dawn/native/vulkan/VulkanExtensions.cpp
++++ b/third_party/dawn/src/dawn/native/vulkan/VulkanExtensions.cpp
+@@ -172,6 +172,7 @@
+     {DeviceExt::ExternalMemoryHost, "VK_EXT_external_memory_host"},
+     {DeviceExt::ExternalSemaphoreFD, "VK_KHR_external_semaphore_fd"},
+     {DeviceExt::ExternalSemaphoreZirconHandle, "VK_FUCHSIA_external_semaphore"},
++    {DeviceExt::LdsAtomicVec2uMinMax, "VK_LDS_atomic_vec2u_min_max"},
+     //
+ }};
+ 
+@@ -230,6 +231,7 @@
+             case DeviceExt::Robustness2:
+             case DeviceExt::SubgroupSizeControl:
+             case DeviceExt::ShaderSubgroupExtendedTypes:
++            case DeviceExt::LdsAtomicVec2uMinMax:
+             case DeviceExt::ShaderBufferInt64Atomics:
+             case DeviceExt::VulkanMemoryModel:
+             case DeviceExt::CooperativeMatrix:
+--- a/third_party/dawn/src/dawn/native/vulkan/VulkanExtensions.h
++++ b/third_party/dawn/src/dawn/native/vulkan/VulkanExtensions.h
+@@ -131,6 +131,7 @@
+     ExternalMemoryHost,
+     ExternalSemaphoreFD,
+     ExternalSemaphoreZirconHandle,
++    LdsAtomicVec2uMinMax,
+ 
+     EnumCount,
+ };
+--- a/third_party/swiftshader/src/Pipeline/SpirvShader.cpp
++++ b/third_party/swiftshader/src/Pipeline/SpirvShader.cpp
+@@ -349,7 +349,11 @@
+ 
+ 		case spv::OpConstant:
+ 		case spv::OpSpecConstant:
+-			CreateConstant(insn).constantValue[0] = LdsConstantWord(getType(insn.word(1)), insn.word(3));
++			{
++				auto &words = CreateConstant(insn).constantValue;
++				words[0] = LdsConstantWord(getType(insn.word(1)), insn.word(3));
++				if(words.size() == 2) words[1] = insn.word(4);
++			}
+ 			break;
+ 		case spv::OpConstantFalse:
+ 		case spv::OpSpecConstantFalse:
+@@ -466,6 +470,8 @@
+ 				case spv::CapabilityStorageImageArrayNonUniformIndexing: capabilities.StorageImageArrayNonUniformIndexing = true; break;
+ 				case spv::CapabilityPhysicalStorageBufferAddresses: capabilities.PhysicalStorageBufferAddresses = true; break;
+ 				// Local Device Studio (patch 0054): 16-bit types, with LDS_SWIFTSHADER_EXT=1 (VkPhysicalDevice.cpp)
++				case spv::CapabilityInt64:         // VK_LDS_atomic_vec2u_min_max
++				case spv::CapabilityInt64Atomics:
+ 				case spv::CapabilityFloat16:
+ 				case spv::CapabilityInt16:
+ 				case spv::CapabilityStorageBuffer16BitAccess:
+@@ -1120,9 +1126,9 @@
+ 	case spv::OpTypeBool:
+ 	case spv::OpTypeFloat:
+ 	case spv::OpTypeInt:
+-		// All the fundamental types are 1 component. If we ever add support for 8/16/64-bit components,
+-		// we might need to change this, but only 32 bit components are required for Vulkan 1.1.
+-		return 1;
++		// Tint bitcasts vec2u to u64 for atomicStoreMin/Max. Keep the two
++		// registers in little-endian word order so OpBitcast is a copy.
++		return insn.opcode() == spv::OpTypeInt && insn.word(2) == 64 ? 2 : 1;
+ 
+ 	case spv::OpTypeVector:
+ 	case spv::OpTypeMatrix:
+@@ -2929,6 +2935,14 @@
+ 	Object::ID semanticsId = insn.word(5);
+ 	auto memorySemantics = static_cast<spv::MemorySemanticsMask>(shader.getObject(semanticsId).constantValue[0]);
+ 	auto memoryOrder = shader.MemoryOrder(memorySemantics);
++	if(resultType.componentCount == 2)
++	{
++		ASSERT(insn.opcode() == spv::OpAtomicUMin || insn.opcode() == spv::OpAtomicUMax);
++		Operand pair(shader, *this, insn.word(6));
++		auto &result = createIntermediate(resultId, 2);
++		AtomicPair(insn.opcode(), GetPointerToData(pointerId, 0, false), &pair, &result);
++		return;
++	}
+ 	// Where no value is provided (increment/decrement) use an implicit value of 1.
+ 	auto value = (insn.wordCount() == 7) ? Operand(shader, *this, insn.word(6)).UInt(0) : RValue<SIMD::UInt>(1);
+ 	auto &dst = createIntermediate(resultId, resultType.componentCount);
+--- a/third_party/swiftshader/src/Pipeline/SpirvShader.hpp
++++ b/third_party/swiftshader/src/Pipeline/SpirvShader.hpp
+@@ -1429,6 +1429,7 @@
+ 	void EmitImageWrite(const ImageInstruction &instruction);
+ 	void EmitImageTexelPointer(const ImageInstruction &instruction);
+ 	void EmitAtomicOp(InsnIterator insn);
++	void AtomicPair(spv::Op op, const SIMD::Pointer &ptr, const Operand *value, Intermediate *dst) const;
+ 	void EmitAtomicCompareExchange(InsnIterator insn);
+ 	void EmitSampledImage(InsnIterator insn);
+ 	void EmitImage(InsnIterator insn);
+--- a/third_party/swiftshader/src/Pipeline/SpirvShaderMemory.cpp
++++ b/third_party/swiftshader/src/Pipeline/SpirvShaderMemory.cpp
+@@ -21,8 +21,73 @@
+ 
+ #include <spirv/unified1/spirv.hpp>
+ 
++#if defined(_MSC_VER) && !defined(__clang__)
++#	include <intrin.h>
++#endif
++
+ namespace sw {
+ 
++// VK_LDS_atomic_vec2u_min_max. The pair has one modification order,
++// including concurrent min and max. Even an unchanged extremum is an
++// atomic RMW. Use sequential consistency for all SPIR-V memory orders.
++static uint32_t AtomicWordPair(uint8_t *address, uint32_t op, uint32_t lo, uint32_t hi, uint32_t *oldHi)
++{
++	const uint64_t value = (uint64_t(hi) << 32) | lo;
++	auto *word = reinterpret_cast<uint64_t *>(address);
++	ASSERT((uintptr_t(word) & 7) == 0);
++#if defined(_MSC_VER) && !defined(__clang__)
++	auto *p = reinterpret_cast<volatile __int64 *>(word);
++	uint64_t old = _InterlockedCompareExchange64(p, 0, 0);
++#else
++	uint64_t old = __atomic_load_n(word, __ATOMIC_SEQ_CST);
++#endif
++	while(op != spv::OpAtomicLoad)
++	{
++		uint64_t next = op == spv::OpAtomicUMin ? std::min(old, value) :
++		                op == spv::OpAtomicUMax ? std::max(old, value) : value;
++#if defined(_MSC_VER) && !defined(__clang__)
++		uint64_t seen = _InterlockedCompareExchange64(p, next, old);
++		if(seen == old) break;
++		old = seen;
++#else
++		if(__atomic_compare_exchange_n(word, &old, next, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
++			break;
++#endif
++	}
++	*oldHi = uint32_t(old >> 32);
++	return uint32_t(old);
++}
++
++void SpirvEmitter::AtomicPair(spv::Op op, const SIMD::Pointer &ptr, const Operand *value, Intermediate *dst) const
++{
++	SIMD::Int mask = activeLaneMask();
++	if(op != spv::OpAtomicLoad) mask &= storesAndAtomicsMask();
++	if(ptr.isBasePlusOffset)
++	{
++		// Check before adding the width so even a large offset cannot wrap.
++		mask &= CmpGE(ptr.offsets(), 0) & CmpLE(ptr.offsets(), SIMD::Int(ptr.limit() - 8));
++	}
++	SIMD::UInt low(0), high(0);
++	for(int j = 0; j < SIMD::Width; ++j)
++	{
++		If(Extract(mask, j) != 0)
++		{
++			UInt lo = value ? Extract(value->UInt(0), j) : RValue<UInt>(0u);
++			UInt hi = value ? Extract(value->UInt(1), j) : RValue<UInt>(0u);
++			UInt oldHi;
++			UInt oldLo = rr::Call(AtomicWordPair, ptr.getPointerForLane(j), UInt(uint32_t(op)), lo, hi, &oldHi);
++			low = Insert(low, oldLo, j);
++			high = Insert(high, oldHi, j);
++		}
++	}
++	if(dst)
++	{
++		dst->move(0, low);
++		dst->move(1, high);
++	}
++}
++
++
+ void SpirvEmitter::EmitLoad(InsnIterator insn)
+ {
+ 	bool atomic = (insn.opcode() == spv::OpAtomicLoad);
+@@ -55,6 +120,13 @@
+ 	auto ptr = GetPointerToData(pointerId, 0, false);
+ 	auto robustness = shader.getOutOfBoundsBehavior(pointerId, routine->pipelineLayout);
+ 
++	if(atomic && resultTy.componentCount == 2)
++	{
++		auto &dst = createIntermediate(resultId, 2);
++		AtomicPair(spv::OpAtomicLoad, ptr, nullptr, &dst);
++		return;
++	}
++
+ 	if(result.kind == Object::Kind::Pointer)
+ 	{
+ 		shader.VisitMemoryObject(pointerId, true, [&](const Spirv::MemoryElement &el) {
+@@ -122,6 +194,12 @@
+ 
+ 	SPIRV_SHADER_DBG("Store(atomic: {0}, order: {1}, ptr: {2}, val: {3}, mask: {4}", atomic, int(memoryOrder), ptr, value, mask);
+ 
++	if(atomic && elementTy.componentCount == 2)
++	{
++		AtomicPair(spv::OpAtomicStore, ptr, &value, nullptr);
++		return;
++	}
++
+ 	if(value.isPointer())
+ 	{
+ 		shader.VisitMemoryObject(pointerId, true, [&](const Spirv::MemoryElement &el) {
+@@ -340,6 +418,13 @@
+ 		}
+ 		break;
+ 	case spv::OpTypeInt:
++		if(type.definition.word(2) == 64)
++		{
++			f(MemoryElement{ index++, offset, type });
++			f(MemoryElement{ index++, offset + 4, type });
++			break;
++		}
++		// Fall through
+ 	case spv::OpTypeFloat:
+ 	case spv::OpTypeRuntimeArray:
+ 		f(MemoryElement{ index++, offset, type });
+--- a/third_party/swiftshader/src/Vulkan/libVulkan.cpp
++++ b/third_party/swiftshader/src/Vulkan/libVulkan.cpp
+@@ -421,6 +421,8 @@
+ 	{ { VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME, VK_KHR_SHADER_FLOAT_CONTROLS_SPEC_VERSION } },
+ 	// Local Device Studio (patch 0054): shaderFloat16 with LDS_SWIFTSHADER_EXT=1 (VkPhysicalDevice.cpp)
+ 	{ { VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME, VK_KHR_SHADER_FLOAT16_INT8_SPEC_VERSION }, [] { return vk::LdsExt(); } },
++	// Patch 0184. Only the unsigned pair operations in Dawn's WGSL lowering.
++	{ { "VK_LDS_atomic_vec2u_min_max", 1 }, [] { return vk::LdsExt(); } },
+ 	{ { VK_KHR_SHADER_SUBGROUP_EXTENDED_TYPES_EXTENSION_NAME, VK_KHR_SHADER_SUBGROUP_EXTENDED_TYPES_SPEC_VERSION } },
+ 	{ { VK_KHR_SPIRV_1_4_EXTENSION_NAME, VK_KHR_SPIRV_1_4_SPEC_VERSION } },
+ 	{ { VK_KHR_UNIFORM_BUFFER_STANDARD_LAYOUT_EXTENSION_NAME, VK_KHR_UNIFORM_BUFFER_STANDARD_LAYOUT_SPEC_VERSION } },

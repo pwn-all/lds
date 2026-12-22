@@ -22,6 +22,7 @@ never sends. Only processes of this user may use the proxy (it may front a profi
 from __future__ import annotations
 
 import contextlib
+import io
 import json
 import os
 import re
@@ -115,6 +116,7 @@ class TlsProxy:
     ) -> None:
         self.ca = LocalCA(ca_dir)
         self.impersonate = impersonate
+        self.partitioned_cookies = False
         self.upstream = upstream
         self.timeout = connect_timeout
         # HTTP/3 to origins that advertise it, on the session's UDP path: False where the network carries no UDP.
@@ -722,22 +724,38 @@ def _bad_gateway(conn: Any, proxy: TlsProxy, exc: Exception) -> None:
 def _serve_websocket(
     conn: Any, fp: Any, proxy: TlsProxy, session: Any, url: str, headers: list[tuple[str, str]]
 ) -> None:
-    from curl_cffi import CurlWsFlag
+    from curl_cffi import CurlOpt, CurlWsFlag
 
     from lds.runtime.tls_proxy import websocket
 
     ws_url = url.replace("https://", "wss://", 1).replace("http://", "ws://", 1)
     skip = _HOP_BY_HOP | {"host", "upgrade"}
     extra = {k: v for k, v in headers if k.lower() not in skip and not k.lower().startswith("sec-websocket")}
+    response = io.BytesIO()
+    options: dict[str, Any] = {}
+    if proxy.partitioned_cookies:
+        # Only WebKit can select the cookies and top site for each hop.
+        options.update(allow_redirects=False, curl_options={CurlOpt.HEADERDATA: response})
     try:
-        upstream = session.ws_connect(ws_url, headers=extra, autoclose=False)  # relay() closes it
+        upstream = session.ws_connect(ws_url, headers=extra, autoclose=False, **options)  # relay() closes it
     except Exception as exc:  # noqa: BLE001 - upstream WS refused
         _bad_gateway(conn, proxy, exc)
         return
+    # Ignore proxy CONNECT headers and early hints. Preserve separate fields,
+    # including Expires dates with a comma, from the final 101 only.
+    cookies = b""
+    if proxy.partitioned_cookies:
+        final = response.getvalue().rstrip(b"\r\n").rsplit(b"\r\n\r\n", 1)[-1].split(b"\r\n")
+        if final[0].split()[1:2] == [b"101"]:
+            cookies = b"".join(
+                line + b"\r\n"
+                for line in final[1:]
+                if line.lower().startswith(b"set-cookie:") and not re.search(rb"[\r\n\x00]", line)
+            )
     accept = websocket.accept_key(_get(headers, "sec-websocket-key") or "")
     conn.sendall(
         b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-        b"Sec-WebSocket-Accept: " + accept.encode("latin1") + b"\r\n\r\n"
+        b"Sec-WebSocket-Accept: " + accept.encode("latin1") + b"\r\n" + cookies + b"\r\n"
     )
     try:
         websocket.relay(conn, fp, upstream, CurlWsFlag)

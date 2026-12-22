@@ -246,6 +246,7 @@ async def _netns_route(
     env: dict[str, Any] | None = None,
     start_check: dict[str, Any] | None = None,
     header_order: str | None = None,
+    partitioned_cookies: bool = False,
 ) -> Route | str:
     """The route of a profile with OS isolation: its proxy in a network namespace of the session (`session_id`, a
     UUID, names it) on the profile's network, or why there is none. `env`: the session's environment (its presented
@@ -266,6 +267,7 @@ async def _netns_route(
         kind, udp = info.get("kind"), net is not None and (net.kind in TUNNEL_KINDS or bool(info.get("udp_tun")))
         body: dict[str, Any] = {"ca_dir": str(root / "ca"), "impersonate": target, "header_order": header_order,
                                 "socket": str(sock), "udp_socket": str(udp_sock), "h3": udp}  # fmt: skip
+        body["partitioned_cookies"] = partitioned_cookies
         if kind == "proxy" and net is not None:  # the proxy's way out: a gateway there on lds-helper's sockets
             nets = await net_settings.load(c.db)
             blocked = (browser.get("environment") or {}).get("block_trackers") and net.kind in PROXY_MODE_KINDS
@@ -323,6 +325,7 @@ async def open_route(
     env: dict[str, Any] | None = None,
     start_check: dict[str, Any] | None = None,
     header_order: str | None = None,
+    partitioned_cookies: bool = False,
 ) -> Route | str:
     """The session's route on the base profile's network (`browser`: the session's browser profile fields), or why
     there is none. `session_id` names the network namespace of a profile with OS isolation; `env`: the session's
@@ -333,7 +336,7 @@ async def open_route(
     if not tls_proxy.supports(target):  # every request would fail with a 502 ImpersonateError
         return NO_TARGET.format(target=target)
     if (browser.get("isolation") or "process") != "process":
-        return await _netns_route(c, browser, target, session_id, env, start_check, header_order)
+        return await _netns_route(c, browser, target, session_id, env, start_check, header_order, partitioned_cookies)
     spec: dict[str, Any] = {"kind": "direct"}
     blocked: frozenset[str] = frozenset()
     resolvers: list[str] = []  # the network's DNS servers: page names resolve with them through it (tcp_ip-4)
@@ -357,6 +360,7 @@ async def open_route(
         route = Route(gateway, tls_proxy.TlsProxy(ca_dir=ca.name, impersonate=target), ca)
         route.proxy.upstream = route.upstream
         route.proxy.header_order = header_order
+        route.proxy.partitioned_cookies = partitioned_cookies
         route.proxy.refuse = gateway.refuses  # fail fast in the proxy, before any upstream request
         await _udp(c, route, spec, browser, blocked, block_local, start_check)
         route.proxy.start()

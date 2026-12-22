@@ -726,6 +726,10 @@ class Sessions:
                 env=env,
                 start_check=start_check,
                 header_order=order if isinstance(order, str) else None,
+                partitioned_cookies=bool(
+                    engines.webkit_device(docs).get("partitioned_cookies")
+                    and "partitioned_cookies" in webkit.features()
+                ),
             )
         live = route if isinstance(route, tls.Route) else None
         browser = ctx.params.get("browser") or {}

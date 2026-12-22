@@ -1,0 +1,19 @@
+Subject: [PATCH] LDS: accept Set-Cookie on the Soup WebSocket upgrade signal
+
+--- a/Source/WebCore/platform/network/soup/NetworkStorageSessionSoup.cpp
++++ b/Source/WebCore/platform/network/soup/NetworkStorageSessionSoup.cpp
+@@ -197,7 +197,13 @@ void NetworkStorageSession::configureCookieMessage(SoupMessage* message, const R
+         bool sameSite;
+     };
+     auto* context = new Context { *this, top, url, allowsOrdinaryCookies(top, url, frame, page), info.isSameSite || info.isTopSite };
+-    g_signal_connect_data(message, "got-headers", G_CALLBACK(+[](SoupMessage* message, Context* context) {
++    // Soup delivers the WebSocket upgrade on got-informational. Other
++    // informational responses (e.g. 103 Early Hints) cannot set cookies.
++    bool upgrade = request.url().protocolIs("wss"_s) || request.url().protocolIs("ws"_s);
++    g_signal_connect_data(message, upgrade ? "got-informational" : "got-headers", G_CALLBACK(+[](SoupMessage* message, Context* context) {
++        auto status = soup_message_get_status(message);
++        if (status < 200 && status != SOUP_STATUS_SWITCHING_PROTOCOLS)
++            return;
+         auto* session = context->session.get();
+         if (!session)
+             return;

@@ -88,3 +88,42 @@ async def test_chromium_mali_arithmetic():
     compute = out["compute"]
     assert compute["u.z * 0.01"] == sp["d * o"] == "000116c2"
     assert compute["u.x * u.x + u.y"] == compute["fma(u.x, u.x, u.y)"] == "28800000"
+
+
+@pytest.mark.chromium
+@pytest.mark.skipif("mali_vulkan_shaders" not in _features(), reason="needs Mali shader translation")
+async def test_mali_vulkan_translations():
+    script = r"""async () => {
+      const gl = document.createElement('canvas').getContext('webgl2');
+      const ext = gl.getExtension('WEBGL_debug_shaders');
+      async function translate(type, src) {
+        const s = gl.createShader(type);
+        gl.shaderSource(s, src);
+        gl.compileShader(s);
+        if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw Error(gl.getShaderInfoLog(s));
+        const text = ext.getTranslatedShaderSource(s);
+        const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+        return Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, '0')).join('');
+      }
+      return await Promise.all([
+        translate(gl.VERTEX_SHADER, '#version 300 es\nin vec4 p; uniform mat4 m; out vec2 v; ' +
+          'void main() { v = p.xy * 0.5 + 0.5; gl_Position = m * p; }'),
+        translate(gl.FRAGMENT_SHADER, '#version 300 es\nprecision mediump float; in vec2 v; ' +
+          'uniform sampler2D t; out vec4 o;\nvoid main() { o = texture(t, v) * vec4(v, sin(v.x * 3.0), 1.0); }'),
+        translate(gl.FRAGMENT_SHADER, '#version 300 es\nprecision mediump float; in vec2 v; ' +
+          'uniform sampler2D t; uniform int n; out vec4 o;\nvoid main() { vec4 c = texture(t, v); ' +
+          'for (int i = 0; i < n; i++) c = c * 0.5 + vec4(v, sin(v.x * 3.0), 1.0) / float(i % 3 + 1); ' +
+          'if (c.x < 0.0) discard; o = pow(abs(c), vec4(2.2)); }')
+      ]);
+    }"""
+    result = await run(
+        script,
+        "--lds-swiftshader=mali,fp16,ext",
+        "--enable-angle-features=emulateDithering",
+        "--unsafely-treat-insecure-origin-as-secure=http://lds.test",
+    )
+    assert result == [
+        "8cd77912eeaf912fd6fc9e443968c690b47cd47304117e03d86db90d28e91785",
+        "9b98591bbd20173f2f9903ee8314434b2f8c5eabb68ea7dc2f2e46a317a797e7",
+        "cd0dca9e5031b6752595b978a7962c3ea2756e21ac7f3bfc3e3649016d3fc6ca",
+    ]

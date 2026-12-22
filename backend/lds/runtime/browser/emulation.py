@@ -1221,6 +1221,7 @@ BUILD_ONLY_FEATURES = frozenset(
         "bionic_path_length",  # patch 0152: --lds-libm=bionic for Blink path traversal
         "mac_hyphenation",  # patch 0144, --lds-api-platform=mac limits Minikin dictionaries
         "mali_shader_arithmetic",  # patch 0186, the Mali mode of shader_arithmetic
+        "mali_vulkan_shaders",  # patch 0187, Vulkan shader options for the Mali class
         "apple_shader_round",  # patch 0145, Metal rounding of exact halves with math_precise
         "native_endings",  # patch 0156, native Blob and File text
         "platform_modifiers",  # patch 0157, keyboard, selection and navigation
@@ -1802,7 +1803,8 @@ def swiftshader_flags(env: BrowserEnvironmentConfig, features: frozenset[str]) -
     if precision == "fp16" and "swiftshader_fp16" in features:
         modes.append("fp16")
     gained = gpu.gained_extensions(env.webgl_caps, "swiftshader_ext") or gpu.gained_webgpu_features(webgpu, features)
-    if gained and "swiftshader_ext" in features:
+    mali_uniforms = "mali" in modes and "mali_vulkan_shaders" in features
+    if (gained or mali_uniforms) and "swiftshader_ext" in features:
         modes.append("ext")
     flags = [f"--lds-swiftshader={','.join(modes)}"] if modes else []
     render = WebGLRender(dither=False, math=False) if native else webgl_render(env)

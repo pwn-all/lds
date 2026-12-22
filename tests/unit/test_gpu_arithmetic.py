@@ -49,3 +49,5 @@ def test_mali_uses_half_precision_with_no_platform_override():
         webgl="swiftshader", webgl_identity={"mode": "device", "webgpu": {"vendor": "arm", "architecture": "valhall"}}
     )
     assert "--lds-swiftshader=mali,fp16" in emulation.swiftshader_flags(env, FEATURES | {"swiftshader_fp16"})
+    features = FEATURES | {"swiftshader_fp16", "swiftshader_ext", "mali_vulkan_shaders"}
+    assert "--lds-swiftshader=mali,fp16,ext" in emulation.swiftshader_flags(env, features)

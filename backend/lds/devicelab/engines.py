@@ -1818,6 +1818,15 @@ def webkit_device(docs: dict[str, DeviceSnapshotDoc], env: dict[str, Any] | None
             modern = True
         if modern:
             out["safari27"] = plat
+        if wasm := wasm_preferences((docs.get("cpu") or doc).value("cpu", "wasm_features")):
+            out["wasm_features"] = wasm
+        offer = (docs.get("capabilities") or doc).value("capabilities", "rtc_offer")
+        lines = offer.get("sdp") if isinstance(offer, dict) else None
+        out["rtc_reference_time"] = (
+            any(str(line).endswith(" rrtr") for line in lines)
+            if isinstance(lines, list) and lines
+            else version >= (27, 0) and not modern
+        )
         if version >= (27, 0) or modern:
             surface_doc = docs.get("capabilities") or doc
             wheel = surface_doc.value("capabilities", "wheel")
@@ -1925,14 +1934,33 @@ MATH_CR_ALL = {
 ARM_NAN = 127  # cpu.nan_sign of ARM's default NaN (x86: 255)
 
 
-def _math_library(math: Any) -> str | None:
-    """The LDS math library for a device's captured cpu.math: "cr" unless glibc's own values match it better; None
-    for glibc (stock)."""
-    if not isinstance(math, dict):
-        return webkit.MATH_LIBRARY  # not captured: the correctly rounded class
-    cr = sum(math.get(k) == v for k, v in MATH_CR.items())
-    glibc = sum(math.get(k) == v for k, v in MATH_GLIBC.items())
-    return None if glibc > cr else webkit.MATH_LIBRARY
+def _math_library(math: Any, arm: bool) -> str | None:
+    """The LDS math library for a device's captured cpu.math: Apple's own on Apple silicon (`arm`), else "cr", unless
+    glibc's own values match it better; None for glibc (stock)."""
+    if isinstance(math, dict):
+        cr = sum(math.get(k) == v for k, v in MATH_CR.items())
+        if sum(math.get(k) == v for k, v in MATH_GLIBC.items()) > cr:
+            return None
+    return webkit.APPLE_MATH if arm else webkit.MATH_LIBRARY  # not captured: the class of its processor
+
+
+def wasm_preferences(captured: Any) -> dict[str, bool]:
+    """WebKit's WebAssembly preferences (webkit.WASM_PREFERENCES) as the device's cpu.wasm_features answers them."""
+    if not isinstance(captured, dict):
+        return {}
+    features, names = captured.get("features") or {}, captured.get("names") or {}
+    out = {
+        preference: features[name]
+        for name, preference in (
+            ("memory64", "WasmMemory64"),
+            ("multi_memory", "WasmMultiMemory"),
+            ("relaxed_simd", "WasmRelaxedSIMD"),
+        )
+        if isinstance(features.get(name), bool)
+    }
+    if isinstance(memory := names.get("WebAssembly.Memory.prototype"), list) and memory:
+        out["WasmJSTypes"] = "type" in memory
+    return out
 
 
 # the prefix feature each Safari's fingerprinting protection needs: a Mac's (0087, the screen as the viewport) and an
@@ -2035,7 +2063,7 @@ def engine_output(docs: dict[str, DeviceSnapshotDoc]) -> dict[str, Any]:
             nan = int(bits[0][:2], 16)
     if nan == ARM_NAN or nan is None:
         out["nan"] = "arm"
-    if lib := _math_library(v("cpu", "math")):
+    if lib := _math_library(v("cpu", "math"), out.get("nan") == "arm"):
         out["math_library"] = lib
     depth = (v("cpu", "js_engine") or {}).get("recursion_depth") if isinstance(v("cpu", "js_engine"), dict) else None
     if isinstance(depth, int) and depth > 0:  # an iPhone's JS stack is a fifth of a Mac's (9271 frames, not 53232)
@@ -2059,6 +2087,11 @@ NAN_NOTE = (
 MATH_NOTE = (
     "JSC_ldsMathLibrary=cr of the LDS WebKitGTK (native/webkit 0028): Math from CORE-MATH's correctly rounded "
     "functions ({}); Math.hypot stays the C library's"
+)
+APPLE_MATH_NOTE = (
+    "JSC_ldsMathLibrary=apple of the LDS WebKitGTK (native/webkit 0028, 0180): Math.hypot, acosh, asinh and atanh as "
+    "Apple silicon computes them, the others from CORE-MATH's correctly rounded functions ({}); sin, cos, tan, asin, "
+    "acos, atan, atan2 and cbrt differ from Apple's in the last bit on some inputs"
 )
 CORETEXT_NOTE = (
     "LDS_CORETEXT=mac of the LDS WebKitGTK (native/webkit 0084): CoreText's text rules over the profile's font set "
@@ -2111,7 +2144,9 @@ def engine_output_patches(
         how = ("the device's captured values on the capture's inputs" if exact
                else "other values than the device's captured ones on some inputs" if isinstance(math, dict)
                else "the device's values were not captured: collector 1.1.0")  # fmt: skip
-        out["cpu.math"] = (PATCHED, "class" if exact else "plausible", MATH_NOTE.format(how))
+        apple = device["math_library"] == webkit.APPLE_MATH and "math_library_apple" in features
+        note = (APPLE_MATH_NOTE if apple else MATH_NOTE).format(how)
+        out["cpu.math"] = (PATCHED, "class" if exact else "plausible", note)
     if device.get("audio_dsp") == "apple" and "audio_dsp_apple" in features:
         note = VDSP_NOTE if "audio_vdsp_apple" in features else DSP_NOTE  # 0108: Accelerate's FFT and vdbcon
         out["audio.offline_render_hash"] = (PATCHED, "plausible", note)

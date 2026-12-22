@@ -2,7 +2,8 @@
 # JavaScriptCore loads with JSC_ldsMathLibrary=cr (patch 0028) from bin\lds-math\libcr.dll. The files and the commit
 # are build.sh's (CORE_MATH_COMMIT, CORE_MATH_FILES: read from it, each SHA-256 checked), compiled with clang as on
 # Linux (-O2, no fast math: the functions need IEEE arithmetic) into -Prefix (default C:\wk\deps\core-math), which
-# manifest.py copies. Run from a shell with Visual Studio's vcvars64.
+# manifest.py copies; libapple.dll beside it is the library "apple" (patch 0180), with math\apple.c's inverse
+# hyperbolic functions in place of CORE-MATH's. Run from a shell with Visual Studio's vcvars64.
 param([string]$Prefix = "C:\wk\deps\core-math")
 $ErrorActionPreference = "Stop"
 $buildSh = Get-Content (Join-Path (Split-Path -Parent $PSScriptRoot) "build.sh")
@@ -30,4 +31,13 @@ $def = Join-Path $Prefix "libcr.def"
 Set-Content -Encoding ascii -Path $def -Value (@("LIBRARY libcr", "EXPORTS") + $exports)
 clang -shared -o (Join-Path $Prefix "libcr.dll") (Get-ChildItem (Join-Path $obj "*.o")).FullName "-Wl,/DEF:$def"
 if ($LASTEXITCODE) { throw "linking libcr.dll failed" }
-"CORE-MATH $commit in $Prefix\libcr.dll ($($exports.Count) functions)"
+$apple = Join-Path $Prefix "apple.o"
+clang -O2 -std=gnu11 -ffp-contract=off -Wall -c (Join-Path (Split-Path -Parent $PSScriptRoot) "math\apple.c") -o $apple
+if ($LASTEXITCODE) { throw "clang apple.c failed" }
+$own = "acosh", "asinh", "atanh"
+$objects = @(Get-ChildItem (Join-Path $obj "*.o") | Where-Object { $own -notcontains $_.BaseName } | ForEach-Object { $_.FullName })
+$def = Join-Path $Prefix "libapple.def"
+Set-Content -Encoding ascii -Path $def -Value (@("LIBRARY libapple", "EXPORTS") + $exports)
+clang -shared -o (Join-Path $Prefix "libapple.dll") $apple $objects "-Wl,/DEF:$def"
+if ($LASTEXITCODE) { throw "linking libapple.dll failed" }
+"CORE-MATH $commit in $Prefix\libcr.dll and libapple.dll ($($exports.Count) functions)"

@@ -286,6 +286,11 @@ if [ ! -e "$CORE_MATH/.done-$CORE_MATH_COMMIT" ]; then
   "${CC:-cc}" -shared -Wl,-soname,libcr.so -o "$CORE_MATH/libcr.so" "$CORE_MATH"/obj/*.o -lm
   touch "$CORE_MATH/.done-$CORE_MATH_COMMIT"
 fi
+# The library "apple" (JSC_ldsMathLibrary=apple, patch 0180): the same functions, with Apple's own inverse hyperbolic
+# ones (math/apple.c; without contraction: each fused multiply-add is written out there).
+nice -n 10 "${CC:-cc}" -O2 -fPIC -std=gnu11 -ffp-contract=off -Wall -c "$HERE/math/apple.c" -o "$CORE_MATH/apple.o"
+"${CC:-cc}" -shared -Wl,-soname,libapple.so -Wl,-z,defs -o "$CORE_MATH/libapple.so" "$CORE_MATH/apple.o" \
+  $(find "$CORE_MATH/obj" -name '*.o' ! -name acosh.o ! -name asinh.o ! -name atanh.o | sort) -lm
 
 # GitHub's archive of a commit (its SHA-256 pinned) unpacked into a directory: archive URL DIR SHA256
 github_archive() {
@@ -596,7 +601,7 @@ for l in "${RUNTIME_LIBS[@]}"; do cp -a "$RT_LIB/$l.so".[0-9]* "$ROOT/lib/"; don
 mkdir -p "$ROOT/share/hyphen"
 cp -a "$HYPHEN"/utf8/hyph_*.dic "$ROOT/share/hyphen/"
 mkdir -p "$ROOT/lib/lds-math"  # next to libjavascriptcoregtk, where patch 0028 looks (JSC_ldsMathLibrary)
-cp "$CORE_MATH/libcr.so" "$ROOT/lib/lds-math/libcr.so"
+cp "$CORE_MATH/libcr.so" "$CORE_MATH/libapple.so" "$ROOT/lib/lds-math/"
 cp "$CORE_MATH/src/LICENSE" "$ROOT/lib/lds-math/LICENSE.core-math"
 cp -a "$ZLIB"/root/lib/libz.so.1* "$ROOT/lib/"  # ahead of the host's (RUNPATH, the runner's LD_LIBRARY_PATH)
 mkdir -p "$ROOT/share/zlib" && cp "$ZLIB/src/LICENSE" "$ROOT/share/zlib/LICENSE"
@@ -643,7 +648,7 @@ NAMES+=(coretext_marks)  # lib/libharfbuzz.so.0 with native/webkit/harfbuzz (Cor
 NAMES+=(webgpu_swiftshader)  # lib/swiftshader, the adapter of 0068 (swiftshader_install)
 PATCHES=""
 while read -r sum name; do PATCHES+="{\"name\": \"$name\", \"sha256\": \"$sum\"}, "; done < "$SRC/.lds-patches"
-BUNDLED=("librice $RICE_VERSION (rice-proto, rice-io)" "CORE-MATH $CORE_MATH_COMMIT (lib/lds-math/libcr.so)")
+BUNDLED=("librice $RICE_VERSION (rice-proto, rice-io)" "CORE-MATH $CORE_MATH_COMMIT (lib/lds-math/libcr.so, libapple.so)")
 for d in "$RUNTIME"/debs/*.deb; do BUNDLED+=("$(dpkg-deb -f "$d" Package) $(dpkg-deb -f "$d" Version)"); done
 BUNDLED+=("zlib $ZLIB_VERSION (madler's; lib/libz.so.1, share/zlib/LICENSE: every host's canvas PNG bytes the same)")
 BUNDLED+=("gst-plugin-rtp $RSRTP_VERSION (MPL-2.0, AV1 elements only; lib/gstreamer-1.0/libgstrsrtp.so, share/gst-plugin-rtp/LICENSE)")

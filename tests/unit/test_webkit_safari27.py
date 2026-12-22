@@ -67,7 +67,8 @@ def test_device_names_select_independent_switches(family, version, crios):
     env = webkit.device_env(d, have)
     _, prefs = webkit.device_switches(d, have)
     assert env.get("LDS_SAFARI_27") == ("mac" if modern else None)
-    assert env.get("JSC_ldsSafari27") == env.get("JSC_ldsArmRelaxedSIMD") == ("true" if modern else None)
+    assert env.get("JSC_ldsSafari27") == ("true" if modern else None)
+    assert env["JSC_ldsArmRelaxedSIMD"] == "true"  # ARM's NaN in WebAssembly, whatever the release
     assert env.get("LDS_MEDIA_SOURCE") == ("managed" if family == "ios" else None)
     signed = env["LDS_SAFARI_KEYS"].split(",")
     for key, enabled in {
@@ -184,7 +185,7 @@ def test_interface_only_switches_do_not_shift_the_release():
     assert prefs["RemotePlayback"] and prefs["MediaSessionPlaylist"] and not prefs["LdsGPC"]
     env = webkit.device_env(d, {"safari27"})
     assert env["JSC_ldsIteratorZip"] == "true" and "+NativeSVG," in env["LDS_SAFARI_KEYS"]
-    assert "LDS_SAFARI_27" not in env and "JSC_ldsArmRelaxedSIMD" not in env
+    assert "LDS_SAFARI_27" not in env
     _, legacy = webkit.device_switches(d, set())
     assert "LdsDuplex" not in legacy and "ExplicitResourceManagement" not in legacy
 
@@ -243,3 +244,39 @@ def test_webauthn_extensions_are_a_separate_observation_including_an_explicit_em
         assert answers["capabilities"] == {"hybridTransport": False, **{f"extension:{key}": True for key in expected}}
         assert answers["hybrid"] is answers["conditional"] is False
     assert device(doc, **{"browser.version": "26.0"})["webauthn"]["capabilities"] == {"hybridTransport": False}
+
+
+def wasm(memory64, multi, relaxed, types):
+    memory = ["buffer", "constructor", "grow", *(["type"] if types else [])]
+    return {
+        "features": {"memory64": memory64, "multi_memory": multi, "relaxed_simd": relaxed, "simd": True},
+        "names": {"WebAssembly.Memory.prototype": memory},
+    }
+
+
+@pytest.mark.parametrize("version,modern", [("27.2", False), ("27.3", True)])
+def test_webassembly_follows_the_release_and_then_the_capture(version, modern):
+    want = {"WasmMemory64": modern, "WasmMultiMemory": modern, "WasmRelaxedSIMD": modern, "WasmJSTypes": not modern}
+    _, prefs = webkit.device_switches(device(safari_doc(), **{"browser.version": version}), {"safari27"})
+    assert {k: prefs[k] for k in want} == want
+    captured = {"browser.version": version, "cpu.wasm_features": wasm(not modern, modern, not modern, modern)}
+    _, prefs = webkit.device_switches(device(safari_doc(), **captured), {"safari27"})
+    assert prefs["WasmMemory64"] is prefs["WasmRelaxedSIMD"] is (not modern)
+    assert prefs["WasmMultiMemory"] is prefs["WasmJSTypes"] is modern
+    assert engines.wasm_preferences({"features": {"memory64": None}, "names": {}}) == {}
+
+
+@pytest.mark.parametrize("version,release", [("26.3", None), ("27.2", "27.2"), ("27.3", "27")])
+def test_safari_272_runtime_and_reference_time(version, release):
+    have = {"safari27", "safari272", "safari_platform", "safari_rtc", "math_library", "math_library_apple"}
+    doc = safari_doc(**{"browser.version": version, "cpu.nan_sign": 127})
+    env = webkit.device_env(device(doc), have)
+    assert env.get("JSC_ldsSafari") == ("true" if release else None)
+    assert env["LDS_SAFARI_RTC"] == (release or "27")
+    assert env["JSC_ldsMathLibrary"] == "apple"
+    # the captured offer decides before the release does; a prefix without the patches keeps what it has
+    for lines, answer in ((["a=rtcp-fb:111 rrtr"], "27.2"), (["a=rtpmap:111 opus/48000/2"], "27")):
+        d = device(doc, **{"capabilities.rtc_offer": {"sdp": lines}})
+        assert webkit.device_env(d, have)["LDS_SAFARI_RTC"] == (answer if release else "27.2" if answer == "27.2" else "27")
+    old = webkit.device_env(device(doc), {"safari27", "safari_platform", "safari_rtc", "math_library"})
+    assert "JSC_ldsSafari" not in old and old["LDS_SAFARI_RTC"] == "27" and old["JSC_ldsMathLibrary"] == "cr"

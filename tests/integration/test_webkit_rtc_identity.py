@@ -155,6 +155,22 @@ return JSON.stringify({offer: offer.sdp, host, local, mids, caps});
 """
 
 
+@pytest.mark.parametrize("reference_time", [False, True])
+def test_reference_time_feedback_by_release(url, reference_time):
+    """0181: Safari 27.2 lists "rrtr" for every payload ahead of the first a=rtpmap; Safari 27.3 does not."""
+    safari.needs("safari272", "0181")
+    got = run(url, OFFER, {"safari_rtc": True, "safari_platform": "iphone", "rtc_reference_time": reference_time})
+    for section in got["offer"].split("\r\nm=")[1:3]:
+        first, *lines = section.split("\r\n")
+        payloads = first.split()[3:]
+        feedback = [line for line in lines if line.endswith(" rrtr")]
+        assert feedback == ([f"a=rtcp-fb:{pt} rrtr" for pt in payloads] if reference_time else []), section
+        if reference_time:
+            at = lines.index(feedback[0])
+            assert lines[at - 1] == "a=rtcp-xr:rcvr-rtt=all"
+            assert lines[at + len(payloads)].startswith(f"a=rtpmap:{payloads[0]} ")
+
+
 def test_safari_offer_and_candidates(url):
     got = run(url, OFFER)
     for audio, video in got["caps"]:

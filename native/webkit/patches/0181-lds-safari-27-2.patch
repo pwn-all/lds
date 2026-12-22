@@ -1,0 +1,175 @@
+Subject: [PATCH] LDS: Select Safari 27.2's runtime, crypto, clipboard and SDP answers
+
+JSC_ldsSafari selects the worker stack budget and the Hindi day period every Safari 27 release has. AES-CFB and
+RSASSA with the exponent 3 are refused by every Safari 27, image/svg+xml in ClipboardItem.supports() is Safari 27.3's,
+and LDS_SAFARI_RTC=27.2 adds the receiver reference time feedback Safari 27.2 lists for each payload.
+
+LDS-Features: safari272
+--- a/Source/JavaScriptCore/runtime/IntlDateTimeFormat.cpp
++++ b/Source/JavaScriptCore/runtime/IntlDateTimeFormat.cpp
+@@ -988,7 +988,7 @@ void IntlDateTimeFormat::initializeDateTimeFormat(JSGlobalObject* globalObject,
+ 
+         // Safari 27 uses the flexible Hindi day period in short times. Let
+         // ICU choose it for the actual time, including formatToParts().
+-        if (Options::ldsSafari27() && impl->m_timeStyle == DateTimeStyle::Short
++        if ((Options::ldsSafari() || Options::ldsSafari27()) && impl->m_timeStyle == DateTimeStyle::Short
+             && (impl->m_dataLocale == "hi"_s || impl->m_dataLocale.startsWith("hi-"_s))) {
+             for (auto& character : patternBuffer) {
+                 if (character == 'a')
+--- a/Source/JavaScriptCore/runtime/OptionsList.h
++++ b/Source/JavaScriptCore/runtime/OptionsList.h
+@@ -672,7 +672,8 @@ bool hasCapacityToUseLargeGigacage();
+     v(Bool, useSharedArrayBuffer, false, Normal, nullptr) \
+     /* Not sourced from UnifiedWebPreferences.yaml: shares its semantics with the WebCore-bound TrustedTypes feature. */ \
+     v(Bool, useTrustedTypes, true, Normal, "Enable trusted types eval protection feature."_s) \
+-    v(Bool, ldsSafari27, false, Normal, "LDS Safari 27 JavaScript runtime"_s) \
++    v(Bool, ldsSafari, false, Normal, "LDS Safari JavaScript runtime, every Safari 27 release"_s) \
++    v(Bool, ldsSafari27, false, Normal, "LDS Safari 27.3 JavaScript runtime"_s) \
+     v(Bool, ldsIteratorZip, false, Normal, "LDS Iterator.zip and zipKeyed"_s) \
+     v(Bool, ldsArmRelaxedSIMD, false, Normal, "LDS Arm relaxed SIMD arithmetic"_s) \
+     v(Bool, ldsArmFMA, false, Normal, "LDS Arm fused arithmetic on FMA3 hosts"_s) \
+--- a/Source/JavaScriptCore/runtime/VM.cpp
++++ b/Source/JavaScriptCore/runtime/VM.cpp
+@@ -1200,7 +1200,7 @@ void VM::updateStackLimits()
+     if (m_stackPointerAtVMEntry) {
+         char* startOfStack = reinterpret_cast<char*>(m_stackPointerAtVMEntry);
+         size_t usage = Options::maxPerThreadStackUsage();
+-        if (Options::ldsSafari27()) {
++        if (Options::ldsSafari() || Options::ldsSafari27()) {
+             // WorkerGlobalScope uses a medium heap. Match Darwin's worker recursion budget on
+             // the JS side only, keeping the port's full native stack and soft exception reserve.
+             if (heap.ldsIsWorkerHeap())
+--- a/Source/WebCore/Modules/async-clipboard/ClipboardItem.cpp
++++ b/Source/WebCore/Modules/async-clipboard/ClipboardItem.cpp
+@@ -32,7 +32,9 @@
+ #include "ClipboardItemPasteboardDataSource.h"
+ #include "CommonAtomStrings.h"
+ #include "ContextDestructionObserverInlines.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "ExceptionOr.h"
++#include "LDSSafari.h"
+ #include "Navigator.h"
+ #include "PasteboardCustomData.h"
+ #include "PasteboardItemInfo.h"
+@@ -110,7 +112,7 @@ bool ClipboardItem::supports(const String& type)
+         || type == textHTMLContentTypeAtom()
+         || type == "image/png"_s
+         || type == "text/uri-list"_s
+-        || type == "image/svg+xml"_s;
++        || (type == "image/svg+xml"_s && (!ldsSafari() || DeprecatedGlobalSettings::ldsSafari27Enabled())); // Safari 27.3's
+ }
+ 
+ void ClipboardItem::collectDataForWriting(Clipboard& destination, CompletionHandler<void(std::optional<PasteboardCustomData>)>&& completion)
+--- a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerIceAgent.cpp
++++ b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerIceAgent.cpp
+@@ -93,7 +93,8 @@ static Vector<LDSLocalIcePeer>& ldsIcePeers() WTF_REQUIRES_LOCK(ldsPeerLock)
+ 
+ static bool ldsSafariIce()
+ {
+-    return !g_strcmp0(g_getenv("LDS_SAFARI_RTC"), "27");
++    auto* version = g_getenv("LDS_SAFARI_RTC");
++    return version && g_str_has_prefix(version, "27");
+ }
+ 
+ typedef struct _WebKitGstIceAgentPrivate {
+--- a/Source/WebCore/Modules/mediastream/gstreamer/LDSSafariRTC.h
++++ b/Source/WebCore/Modules/mediastream/gstreamer/LDSSafariRTC.h
+@@ -13,7 +13,14 @@ namespace LDSSafariRTC {
+ 
+ inline bool enabled()
+ {
+-    return !g_strcmp0(g_getenv("LDS_SAFARI_RTC"), "27");
++    auto* version = g_getenv("LDS_SAFARI_RTC");
++    return version && g_str_has_prefix(version, "27");
++}
++
++// Safari 27.0-27.2 signals receiver reference time reports per payload too; Safari 27.3 by a=rtcp-xr alone.
++inline bool signalsReferenceTime()
++{
++    return !g_strcmp0(g_getenv("LDS_SAFARI_RTC"), "27.2");
+ }
+ 
+ struct Codec {
+@@ -217,6 +224,19 @@ inline void addCodec(GstSDPMedia* media, const Codec& codec, const Policy& polic
+         addFormat(media, codec.rtx, "rtx/90000", "apt=" + std::to_string(codec.pt), false);
+ }
+ 
++// One "rrtr" feedback line per format, in the m-line's order, ahead of the first rtpmap.
++inline void addReferenceTime(GstSDPMedia* media)
++{
++    unsigned at = 0;
++    while (at < gst_sdp_media_attributes_len(media) && g_strcmp0(gst_sdp_media_get_attribute(media, at)->key, "rtpmap"))
++        ++at;
++    for (unsigned n = 0; n < gst_sdp_media_formats_len(media); ++n) {
++        GstSDPAttribute attribute;
++        gst_sdp_attribute_set(&attribute, "rtcp-fb", (std::string(gst_sdp_media_get_format(media, n)) + " rrtr").c_str());
++        gst_sdp_media_insert_attribute(media, at + n, &attribute);
++    }
++}
++
+ // Only transform locally generated SDP, before setLocalDescription. Leave
+ // ICE, DTLS, SSRC, msid, direction and the remote payload map intact.
+ inline void prepare(GstSDPMessage* message, bool offer)
+@@ -381,6 +401,8 @@ inline void prepare(GstSDPMessage* message, bool offer)
+             if (!a.first.empty())
+                 gst_sdp_media_add_attribute(media, a.first.c_str(), a.second.c_str());
+         }
++        if (!data && signalsReferenceTime())
++            addReferenceTime(media);
+     }
+     if (offer && gst_sdp_message_get_attribute_val(message, "group")) {
+         for (unsigned n = 0; n < gst_sdp_message_attributes_len(message); ++n) {
+--- a/Source/WebCore/crypto/SubtleCrypto.cpp
++++ b/Source/WebCore/crypto/SubtleCrypto.cpp
+@@ -24,7 +24,6 @@
+  */
+ 
+ #include "config.h"
+-#include "DeprecatedGlobalSettings.h"
+ #include "SubtleCrypto.h"
+ 
+ #include "ContextDestructionObserverInlines.h"
+@@ -71,6 +70,7 @@
+ #include "JSRsaOaepParams.h"
+ #include "JSRsaPssParams.h"
+ #include "JSX25519Params.h"
++#include "LDSSafari.h"
+ #include "Settings.h"
+ #include <JavaScriptCore/ConsoleTypes.h>
+ #include <JavaScriptCore/JSONObject.h>
+@@ -143,7 +143,7 @@ static ExceptionOr<std::unique_ptr<CryptoAlgorithmParameters>> normalizeCryptoAl
+     if (equalIgnoringASCIICase(params.returnValue().name, "RSAES-PKCS1-v1_5"_s))
+         return Exception { ExceptionCode::NotSupportedError, RSAESPKCS1Deprecation };
+ 
+-    if (DeprecatedGlobalSettings::ldsSafari27Enabled() && equalIgnoringASCIICase(params.returnValue().name, "AES-CFB-8"_s))
++    if (ldsSafari() && equalIgnoringASCIICase(params.returnValue().name, "AES-CFB-8"_s))
+         return Exception { ExceptionCode::NotSupportedError, AESCFBDeprecation };
+ 
+     auto identifier = CryptoAlgorithmRegistry::singleton().identifier(params.returnValue().name);
+--- a/Source/WebCore/crypto/algorithms/CryptoAlgorithmRSASSA_PKCS1_v1_5.cpp
++++ b/Source/WebCore/crypto/algorithms/CryptoAlgorithmRSASSA_PKCS1_v1_5.cpp
+@@ -24,7 +24,6 @@
+  */
+ 
+ #include "config.h"
+-#include "DeprecatedGlobalSettings.h"
+ #include "CryptoAlgorithmRSASSA_PKCS1_v1_5.h"
+ 
+ #include "CryptoAlgorithmRsaHashedImportParams.h"
+@@ -32,6 +31,7 @@
+ #include "CryptoKeyPair.h"
+ #include "CryptoKeyRSA.h"
+ #include "ExceptionOr.h"
++#include "LDSSafari.h"
+ 
+ namespace WebCore {
+ 
+@@ -88,7 +88,7 @@ void CryptoAlgorithmRSASSA_PKCS1_v1_5::generateKey(const CryptoAlgorithmParamete
+     }
+ 
+     // The Safari provider rejects generation with the small public exponent 3.
+-    if (DeprecatedGlobalSettings::ldsSafari27Enabled()) {
++    if (ldsSafari()) {
+         auto exponent = rsaParameters.publicExponentVector().span();
+         while (exponent.size() > 1 && !exponent.front())
+             exponent = exponent.subspan(1);

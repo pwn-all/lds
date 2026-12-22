@@ -1,0 +1,109 @@
+Subject: [PATCH] LDS: Compute Math.hypot and CSS hypot() as Apple silicon does
+
+libsystem_m's two-argument hypot and libc++'s three-argument one use fused multiply-add on arm64, as does the sum of
+squares in CSS hypot(). With JSC_ldsMathLibrary=apple both follow them; build.sh's libapple.so has acosh, asinh and atanh.
+
+LDS-Features: math_library_apple
+--- a/Source/JavaScriptCore/runtime/MathCommon.cpp
++++ b/Source/JavaScriptCore/runtime/MathCommon.cpp
+@@ -29,6 +29,7 @@
+ #include "LDSMathLibrary.h"
+ #include "Options.h"
+ #include "PureNaN.h"
++#include <algorithm>
+ #include <wtf/ASCIICType.h>
+ #include <wtf/DataLog.h>
+ 
+@@ -551,6 +552,38 @@ double atan2(double y, double x)
+     return ::atan2(y, x); // not std::: WTF defines atan2(x, y) as wtf_atan2 on Windows (MathExtras.h)
+ }
+ 
++bool ldsAppleMath()
++{
++    static const bool enabled = [] {
++        const char* name = Options::ldsMathLibrary();
++        return name && !strcmp(name, "apple");
++    }();
++    return enabled;
++}
++
++double ldsAppleHypot(double x, double y)
++{
++    x = std::abs(x);
++    y = std::abs(y);
++    double big = std::max(x, y);
++    double small = std::min(x, y);
++    double scale = big > 0x1p+500 ? 0x1p-600 : big < 0x1p-450 ? 0x1p+600 : 1;
++    big *= scale;
++    small *= scale;
++    return std::sqrt(std::fma(small, small, big * big)) / scale;
++}
++
++double ldsAppleHypot(double x, double y, double z)
++{
++    // libc++'s __hypot(x, y, z)
++    double big = std::max({ std::abs(x), std::abs(y), std::abs(z) });
++    double scale = big > 0x1p+512 ? 0x1p-532 : big < 0x1p-512 ? 0x1p+532 : 1;
++    x *= scale;
++    y *= scale;
++    z *= scale;
++    return std::sqrt(std::fma(z, z, std::fma(x, x, y * y))) / scale;
++}
++
+ JSC_DEFINE_NOEXCEPT_JIT_OPERATION(truncDouble, double, (double value))
+ {
+     return std::trunc(value);
+--- a/Source/JavaScriptCore/runtime/MathCommon.h
++++ b/Source/JavaScriptCore/runtime/MathCommon.h
+@@ -283,6 +283,12 @@ FOR_EACH_ARITH_UNARY_OP_STD(JSC_DEFINE_VIA_STD)
+ // Math.atan2: the LDS math library's when ldsMathLibrary names one, else the C library's.
+ double atan2(double, double);
+ 
++// Math.hypot on Apple silicon (patch 0180, the "apple" math library): libsystem_m's two-argument form and libc++'s
++// three-argument one, compiled with fused multiply-add. Both differ from the correctly rounded value in the last bit.
++JS_EXPORT_PRIVATE bool ldsAppleMath();
++double ldsAppleHypot(double, double);
++double ldsAppleHypot(double, double, double);
++
+ template<typename FloatType>
+ ALWAYS_INLINE FloatType fMax(FloatType a, FloatType b)
+ {
+--- a/Source/JavaScriptCore/runtime/MathObject.cpp
++++ b/Source/JavaScriptCore/runtime/MathObject.cpp
+@@ -212,6 +212,8 @@ JSC_DEFINE_HOST_FUNCTION(mathProtoFuncHypot, (JSGlobalObject* globalObject, Call
+         RETURN_IF_EXCEPTION(scope, { });
+         if (std::isinf(arg0) || std::isinf(arg1))
+             return JSValue::encode(jsDoubleNumber(+std::numeric_limits<double>::infinity()));
++        if (Math::ldsAppleMath() && !std::isnan(arg0) && !std::isnan(arg1))
++            return JSValue::encode(jsDoubleNumber(Math::ldsAppleHypot(arg0, arg1)));
+         return JSValue::encode(jsDoubleNumber(std::hypot(arg0, arg1)));
+     }
+     if (argsCount == 3) [[likely]] {
+@@ -223,6 +225,8 @@ JSC_DEFINE_HOST_FUNCTION(mathProtoFuncHypot, (JSGlobalObject* globalObject, Call
+         RETURN_IF_EXCEPTION(scope, { });
+         if (std::isinf(arg0) || std::isinf(arg1) || std::isinf(arg2))
+             return JSValue::encode(jsDoubleNumber(+std::numeric_limits<double>::infinity()));
++        if (Math::ldsAppleMath() && !std::isnan(arg0) && !std::isnan(arg1) && !std::isnan(arg2))
++            return JSValue::encode(jsDoubleNumber(Math::ldsAppleHypot(arg0, arg1, arg2)));
+ #if defined(_LIBCPP_VERSION) && _LIBCPP_VERSION < 200100
+         // For libc++ versions before 20.1 (commit 72825fd, "Fix undue
+         // overflowing of std::hypot(x,y,z)"), use hypot2. Unfortunately, that
+--- a/Source/WebCore/css/calc/CSSCalcExecutor.h
++++ b/Source/WebCore/css/calc/CSSCalcExecutor.h
+@@ -30,6 +30,7 @@
+ #include <numbers>
+ #include <numeric>
+ #include <ranges>
++#include <JavaScriptCore/MathCommon.h>
+ #include <wtf/Forward.h>
+ #include <wtf/MathExtras.h>
+ 
+@@ -410,7 +411,7 @@ template<> struct OperatorExecutor<Operator::Hypot> {
+             return std::abs(*range.begin());
+         double sum = 0;
+         for (double value : range) {
+-            sum += (value * value);
++            sum = JSC::Math::ldsAppleMath() ? std::fma(value, value, sum) : sum + value * value;
+         }
+         return std::sqrt(sum);
+     }

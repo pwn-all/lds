@@ -74,6 +74,7 @@ def test_each_patch_feature_is_declared_by_the_patch_that_reads_its_parameter():
         assert any(f'"{name}"' in ln or f", {name}," in ln for ln in code), (feature, parameter)
     assert "LDS-Features: " in BUILD and ".lds-patches.d/" in BUILD  # the manifest's features include them
     assert webkit.MATH_LIBRARY == "cr" and "lds-math/libcr.so" in BUILD and "CORE_MATH_COMMIT=" in BUILD
+    assert webkit.APPLE_MATH == "apple" and '"$CORE_MATH/libapple.so"' in BUILD
 
 
 def test_every_declared_feature_is_one_the_backend_reads():

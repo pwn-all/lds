@@ -367,3 +367,29 @@ def test_scalar_wasm_default_nan_and_payloads(url, runs):
         result, ("7fc00000", "7ff8000000000000"), ("ffc00000", "fff8000000000000"), strict=True
     ):
         assert row == [[[positive, positive, negative[:-3] + "321", positive]] * 5, negative, negative, negative]
+
+
+def test_safari_272_runtime(url):
+    """0181: what every Safari 27 release shares (the worker's stack, the Hindi day period, ARM's NaN in WebAssembly)
+    and what only 27.3 has (relaxed SIMD, several memories, SVG in ClipboardItem) or only 27.2 (the type() methods)."""
+    needs("safari272", "0181")
+    cpu = (CAPTURE / "src/core/collect/deep/cpu.js").read_text()
+    depths = cpu[cpu.index("function depths()") :].split("\n}", 1)[0] + "\n}\n"
+    source = (CAPTURE / "public/instruction-set.js").read_text().split("self.onmessage", 1)[0]
+    script = """
+    const code = depths.toString() + ";postMessage(depths())";
+    const worker = new Worker(URL.createObjectURL(new Blob([code],{type:"text/javascript"})));
+    const stack = await new Promise((resolve,reject) => { worker.onmessage = e => resolve(e.data); worker.onerror = reject; });
+    const time = new Intl.DateTimeFormat("hi-IN",{timeStyle:"short",timeZone:"UTC"}).format(new Date(Date.UTC(2024,8,9,17,5)));
+    const module = (...sections) => WebAssembly.validate(new Uint8Array([0,97,115,109,1,0,0,0,...sections]));
+    return JSON.stringify({stack, time, nan: (await read()).nan, relaxed: !!(await read()).relaxed,
+        memories: [module(5,3,1,0,1), module(5,5,2,0,1,0,1), module(5,3,1,4,1)],
+        type: ["Memory","Table","Global"].map(k => "type" in WebAssembly[k].prototype),
+        svg: ClipboardItem.supports("image/svg+xml"), png: ClipboardItem.supports("image/png")});"""
+    old, new = (page(url, depths + source + script, device=identity(v, phone=True)) for v in ("27.2", "27.3"))
+    for got in (old, new):
+        for name, target in (("plain", 4197), ("closure", 4197), ("args8", 1936)):
+            assert got["stack"][name] == pytest.approx([target] * 3, abs=16)
+        assert got["time"] == "शाम 5:05" and got["nan"] == ["7fc00000"] * 4 and got["png"] is True
+    assert [old[k] for k in ("relaxed", "memories", "type", "svg")] == [False, [True, False, False], [True] * 3, False]
+    assert [new[k] for k in ("relaxed", "memories", "type", "svg")] == [True, [True] * 3, [False] * 3, True]

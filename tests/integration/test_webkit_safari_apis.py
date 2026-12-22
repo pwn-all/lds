@@ -9,7 +9,9 @@ current prefix."""
 import json
 import math
 import platform
+import struct
 import threading
+from fractions import Fraction
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -312,6 +314,50 @@ def test_math_is_core_maths_correctly_rounded_functions(url):
     assert (stock["pow17"], stock["pow1001"]) == (stock["pow17Jit"], stock["pow1001Jit"]) == host, stock
     # the control: this host's libm and CORE-MATH differ (glibc on both; Windows' UCRT has CORE-MATH's x17 ** 1.7)
     assert host[0] != POW["cr17"] or host[1] != POW["cr1001"]
+
+
+# The capture page's inputs (cpu.math_bits) on which Apple silicon's last bits are not the correctly rounded ones: the
+# low 32 bits of the result, the same on a Mac (Safari 27.3) and an iPhone (Safari 27.2)
+APPLE_BITS = """const low = (x) => new Uint32Array(new Float64Array([x]).buffer)[0]
+const rows = (n, f) => Array.from({length: n}, (_, i) => low(f(i)))
+const loop = (f) => { let r; for (let i = 0; i < 100000; i++) r = f(i); return r }
+const css = document.createElement('div'); document.body.append(css)
+const length = (x, y) => { css.style.width = `calc(1px * hypot(${x}, ${y}))`; return css.style.width && getComputedStyle(css).width }
+return JSON.stringify({ acosh: rows(64, (i) => Math.acosh(1.01 + i * 0.77)), asinh: rows(64, (i) => Math.asinh(i * 0.83 - 20)),
+  atanh: rows(64, (i) => Math.atanh(i / 32 - 0.99)), hypot: rows(64, (i) => Math.hypot(i * 1.1, 4.2, 5.3)),
+  jit: low(loop((i) => Math.hypot(1.1 + i * 0, 4.2, 5.3))), pair: rows(16, (i) => Math.hypot(1.7, i * 1.3)),
+  edges: [Math.hypot(1e300, 1e300), Math.hypot(3e-320, 4e-320), Math.hypot(1e-200, 1e-200, 1e-200), Math.hypot(NaN, Infinity),
+    Math.hypot(-3, 4), Math.hypot(), Math.acosh(0.5), Math.atanh(1), Math.asinh(-0)].map((x) => Object.is(x, -0) ? '-0' : String(x)),
+  css: length(3, 4) })"""
+
+
+def _low(x: float) -> int:
+    return struct.unpack("<Q", struct.pack("<d", x))[0] & 0xFFFFFFFF
+
+
+def _fma(a: float, b: float, c: float) -> float:
+    return float(Fraction(a) * Fraction(b) + Fraction(c))
+
+
+@needs_webkit
+def test_apple_math_follows_apple_silicon(url):
+    """0180 (JSC_ldsMathLibrary=apple): Math.hypot rounds as fused multiply-adds do, and acosh, asinh and atanh are
+    log and log1p compositions; extremes scale without overflow, and the JIT gives the interpreter's value."""
+    if webkit.MAC:
+        pytest.skip("Cocoa's Math is this Mac's own")
+    needs("math_library_apple", "0180")
+    out = page(url, APPLE_BITS, device={"math_library": "apple"})
+    correct = page(url, APPLE_BITS, device={"math_library": "cr"})
+    three = [math.sqrt(_fma(5.3, 5.3, _fma(i * 1.1, i * 1.1, 4.2 * 4.2))) for i in range(64)]
+    assert out["hypot"] == [_low(x) for x in three]
+    pairs = [(max(1.7, i * 1.3), min(1.7, i * 1.3)) for i in range(16)]
+    assert out["pair"] == [_low(math.sqrt(_fma(b, b, a * a))) for a, b in pairs]
+    assert out["jit"] == out["hypot"][1]
+    # as many inputs as the devices' own values leave the correctly rounded ones
+    assert [sum(a != b for a, b in zip(out[k], correct[k], strict=True)) for k in ("acosh", "asinh", "atanh")] == [8, 4, 6]
+    assert out["edges"][3:] == ["Infinity", "5", "0", "NaN", "Infinity", "-0"]
+    assert [float(x) for x in out["edges"][:3]] == pytest.approx([1.4142135623730951e300, 5e-320, 1.7320508075688772e-200])
+    assert out["css"] == "5px"
 
 
 def apple_math_is_this_macs_libm(url: str) -> None:

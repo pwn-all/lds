@@ -1249,11 +1249,11 @@ IPHONE_SAFARI = {
     "notifications": False, "push": False, "speech_recognition": True, "managed_media_source": True,
     "media_source": "managed", "web_page_namespace": True, "airplay": True, "video_presentation_mode": True,
     "gamepad": True, "speech_synthesis": True, "ios_css": True, "picture_in_picture": True, "apple_pay": "can-pay",
-    "audio_dsp": "apple", "nan": "arm", "math_library": "cr", "path_coverage": "apple",
+    "audio_dsp": "apple", "nan": "arm", "math_library": "apple", "path_coverage": "apple",
 }  # fmt: skip
 # Safari's on every Apple device since 17: the fixture is Safari 17.1's
 SAFARI_17 = {
-    "apple_ice": True, "safari_rtc": True, "canvas_color_space": True, "hyphenation": "safari",
+    "apple_ice": True, "safari_rtc": True, "rtc_reference_time": False, "canvas_color_space": True, "hyphenation": "safari",
     "image_decoders": "heif,tiff", "image_encoder": "safari", "media_capabilities": "safari",
     "media_requests": "safari", "webrtc_h265": True, "webrtc_vp9_profile2": True,
 }  # fmt: skip
@@ -1427,7 +1427,7 @@ def test_safari_api_set_and_engine_output_reach_the_engine_only_with_the_prefixs
               # the prefix's dictionaries, the locale, the ports, the captured codecs and the release's names
               # (test_webkit_safari_b, test_rtc_identity, test_webkit_safari27)
               "LDS_HYPHENATION_DIR", "LDS_UI_LOCALE", "LDS_ICE_PORTS", "LDS_WEBRTC_CODECS",
-              "LDS_SAFARI_KEYS"}  # fmt: skip
+              "LDS_SAFARI_KEYS", "LDS_SAFARI_PLATFORM", "JSC_ldsSafari"}  # fmt: skip
     assert set(patched) | others == set(webkit.PATCH_FEATURES.values())
     built, prefs = webkit.device_switches(device, EVERYTHING)
     assert {"gamepad", "speech_synthesis", *webkit.IOS_CSS} <= built and prefs[webkit.NOTIFICATIONS] is False
@@ -1585,6 +1585,8 @@ def test_an_apple_devices_engine_output_is_arms_nan_correctly_rounded_math_and_v
     glibc = with_values(iphone_doc(), **{"cpu.math": engines.MATH_GLIBC, "cpu.nan_sign": 255})  # an x86 device
     device = engines.webkit_device(docs_of(glibc))
     assert "math_library" not in device and "nan" not in device
+    intel = with_values(older(safari_doc()), **{"cpu.math": engines.MATH_CR_ALL, "cpu.nan_sign": 255})
+    assert engines.webkit_device(docs_of(intel))["math_library"] == "cr"  # Apple's own fused rounding is arm64's
     rows = iphone_plan()
     assert (rows["cpu.nan_sign"].plan, rows["cpu.nan_sign"].mechanism) == ("INFO", PATCHED)
     # the report: the session's capture shows ARM's NaN, the device's own value

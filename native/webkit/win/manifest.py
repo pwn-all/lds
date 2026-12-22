@@ -165,9 +165,10 @@ def main(src: Path, prefix: Path) -> dict:
     # 0028's math library: CORE-MATH's libcr.dll in bin\lds-math, beside JavaScriptCore.dll, as build.sh's lib/lds-math
     commit = re.search(r"^CORE_MATH_COMMIT=(\w+)$", (HERE.parent / "build.sh").read_text(encoding="utf-8"), re.M)[1]
     (prefix / "bin" / "lds-math").mkdir(exist_ok=True)
-    shutil.copy2(CORE_MATH_ROOT / "libcr.dll", prefix / "bin" / "lds-math" / "libcr.dll")
+    for dll in ("libcr.dll", "libapple.dll"):
+        shutil.copy2(CORE_MATH_ROOT / dll, prefix / "bin" / "lds-math" / dll)
     shutil.copy2(CORE_MATH_ROOT / "src" / "LICENSE", prefix / "bin" / "lds-math" / "LICENSE.core-math")
-    data["bundled"].append(f"CORE-MATH {commit} (bin/lds-math/libcr.dll)")
+    data["bundled"].append(f"CORE-MATH {commit} (bin/lds-math/libcr.dll, libapple.dll)")
     if "USE_FLITE" in on:  # win/0020: speech synthesis's voices, loaded from beside WebKit2.dll at first use
         shutil.copy2(FLITE_ROOT / "bin" / "flite.dll", prefix / "bin" / "flite.dll")
         data["bundled"].append(f"flite {FLITE_VERSION} (US English, CMU lexicon, kal, slt, rms, awb)")

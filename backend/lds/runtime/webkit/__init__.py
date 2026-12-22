@@ -365,10 +365,11 @@ PRECISIONS = tuple(
 PATCH_FEATURES = {
     "safari_platform": "LDS_SAFARI_PLATFORM",  # 0131: Mac, iPhone or iPad page defaults
     "safari27": "LDS_SAFARI_KEYS",  # 0109: Safari 27 WebKit and JavaScriptCore surface
+    "safari272": "JSC_ldsSafari",  # 0181: the runtime rules of every Safari 27 release, and 27.2's own answers
     "audio_sample_rate": "LDS_AUDIO_SAMPLE_RATE",  # 0025: AudioContext.sampleRate and baseLatency
     "audio_dsp_apple": "LDS_AUDIO_DSP",  # 0026: vDSP's packed FFT layout (=apple)
     "nan_canonical": "JSC_ldsCanonicalNaNStores",  # 0027: ARM's default NaN in float stores
-    "math_library": "JSC_ldsMathLibrary",  # 0028: Math from lds-math/lib<name>.so (cr: CORE-MATH)
+    "math_library": "JSC_ldsMathLibrary",  # 0028: Math from lds-math/lib<name>.so (cr: CORE-MATH; apple: 0180)
     "media_source_managed": "LDS_MEDIA_SOURCE",  # 0029: an iPhone's ManagedMediaSource without MediaSource (=managed)
     "web_page_namespace": "LDS_WEB_PAGE_NAMESPACE",  # 0030: window.browser
     "airplay": "LDS_AIRPLAY",  # 0031: AirPlay's media element surface, no receiver
@@ -400,6 +401,7 @@ PATCH_FEATURES = {
 CRIOS_HANDLERS = ("FrameBecameAvailable", "WindowErrorResultHandler")
 APPLE_PAY = ("can-pay", "cannot-pay")  # LDS_APPLE_PAY's values: the device's ApplePaySession.canMakePayments()
 MATH_LIBRARY = "cr"  # lds-math/libcr.so in the prefix: CORE-MATH's correctly rounded functions (build.sh)
+APPLE_MATH = "apple"  # lds-math/libapple.so: with Apple silicon's acosh, asinh and atanh; 0180 adds its hypot
 # Features of the manifest that are neither WebKit feature switches nor a parameter of their own: Apple's ICU in the
 # prefix (build.sh) and 0045's Safari control metrics, which 0037's LDS_RENDER_THEME switches on (its LDS-Features).
 # 0059's speakers in LDS_CAPTURE_LIST (0056's parameter), which also needs WebKit's speaker preferences (SPEAKERS).
@@ -440,7 +442,9 @@ MATH_LIBRARY = "cr"  # lds-math/libcr.so in the prefix: CORE-MATH's correctly ro
 # coretext_marks: the prefix's HarfBuzz (native/webkit/harfbuzz, build.sh; win/ports/harfbuzz) shapes Arabic marks as
 # CoreText with LDS_CORETEXT=mac (UAX #53 under morx, no optional ligature through a reordered cluster, morx machines
 # that skip deleted glyphs, an Arabic morx font's own mark advances, no AAT pair kerning across a mark).
-MANIFEST_FEATURES = frozenset({"apple_icu", "form_control_metrics", "capture_speakers", "webgpu_swiftshader",
+# 0180's math_library_apple: 0028's ldsMathLibrary=apple, Math.hypot and CSS hypot() as Apple silicon computes them.
+MANIFEST_FEATURES = frozenset({"apple_icu", "math_library_apple", "form_control_metrics", "capture_speakers",
+                               "webgpu_swiftshader",
                                "safari_push", "webgpu_gpu_process", "webgl_gpu_process", "capture_groups",
                                "noise_audio_realtime", "profile_noise_v3", "profile_noise_v4", "noise_webgl_export",
                                "webgpu_external_video", "camera_controls", "noise_readback_webgl",
@@ -863,7 +867,6 @@ def engine_env(
 DEVICE_PATCHES = {
     "audio_dsp": ("apple", "audio_dsp_apple", "apple"),
     "nan": ("arm", "nan_canonical", "1"),
-    "math_library": (MATH_LIBRARY, "math_library", MATH_LIBRARY),
     "media_source": ("managed", "media_source_managed", "managed"),
     "web_page_namespace": (True, "web_page_namespace", "1"),
     "airplay": (True, "airplay", "1"),
@@ -905,6 +908,13 @@ def device_env(device: dict[str, Any], features: Collection[str] = ()) -> dict[s
         for key, (on, feature, value) in DEVICE_PATCHES.items()
         if device.get(key) == on and feature in features
     }
+    if (library := device.get("math_library")) in (MATH_LIBRARY, APPLE_MATH) and "math_library" in features:
+        out["JSC_ldsMathLibrary"] = library if "math_library_apple" in features else MATH_LIBRARY
+    if "safari272" in features:
+        if device.get("safari_platform"):
+            out["JSC_ldsSafari"] = "true"
+        if "LDS_SAFARI_RTC" in out and device.get("rtc_reference_time"):
+            out["LDS_SAFARI_RTC"] = "27.2"
     if "LDS_SAFARI_RTC" in out and "safari_rtc_codecs" in features and (lists := device.get("webrtc_codecs")):
         out["LDS_WEBRTC_CODECS"] = "\n".join(f"{key}={','.join(values)}" for key, values in lists.items())
     if "safari_platform" in features and device.get("safari_platform") in ("mac", "iphone", "ipad"):
@@ -928,7 +938,7 @@ def device_env(device: dict[str, Any], features: Collection[str] = ()) -> dict[s
             out["JSC_ldsSafari27"] = "true"
         if "NativeZip" in selected:
             out["JSC_ldsIteratorZip"] = str(selected["NativeZip"]).lower()
-        if device.get("nan") == "arm" and device.get("safari27") in ("mac", "ios"):
+        if device.get("nan") == "arm":
             out["JSC_ldsArmRelaxedSIMD"] = "true"
     if device.get("fingerprinting_protections") == "ios" and "fingerprinting_protections_ios" in features:  # 0103
         out["LDS_FINGERPRINTING_PROTECTIONS"] = "ios"
@@ -1136,6 +1146,10 @@ SAFARI273_MEMBERS = (
 )  # fmt: skip
 
 
+# WebAssembly's stock preferences a capture's cpu.wasm_features answers (engines.wasm_preferences)
+WASM_PREFERENCES = ("WasmMemory64", "WasmMultiMemory", "WasmRelaxedSIMD", "WasmJSTypes")
+
+
 def _safari_features(device: dict[str, Any]) -> dict[str, bool]:
     modern = device.get("safari27") in ("ios", "mac")
     platform = device.get("safari272") or device.get("safari27")
@@ -1143,6 +1157,7 @@ def _safari_features(device: dict[str, Any]) -> dict[str, bool]:
     if platform or device.get("render_theme") in ("ios", "mac"):
         selected.update(dict.fromkeys((*SAFARI273_KEYS, *SAFARI273_MEMBERS), modern))
         selected["NativeSVG"] = not modern
+        selected.update(WasmMultiMemory=modern, WasmRelaxedSIMD=modern, WasmJSTypes=not modern)
         selected["LdsTapHighlight"] = modern or (platform or device.get("render_theme")) == "ios"
     if platform in ("ios", "mac"):
         selected.update(
@@ -1168,6 +1183,7 @@ def _safari_features(device: dict[str, Any]) -> dict[str, bool]:
         selected["SourceBufferChangeType"] = True
     known = {feature for _obj, _name, feature in KEY_FEATURES}
     selected.update({k: bool(on) for k, on in (device.get("key_features") or {}).items() if k in known})
+    selected.update({k: bool(on) for k, on in (device.get("wasm_features") or {}).items() if k in WASM_PREFERENCES})
     return selected
 
 

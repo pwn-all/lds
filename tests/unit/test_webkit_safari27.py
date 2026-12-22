@@ -250,6 +250,7 @@ def test_safari_interfaces_follow_release_until_measured(platform, modern):
     d = {"safari27" if modern else "safari272": platform}
     selected = webkit._safari_features(d)
     assert selected["AzimuthAngle"] and selected["CanvasColorSpace"]
+    assert selected["NativePaySetup"] and selected["NativeDigital"]
     assert selected["NotificationEvent"] is (platform == "mac")
     assert selected["NativeBrowserReadonly"] is (not modern)
     assert selected["NativeTouchGeometry"] is selected["NativeTouchGesture"] is (platform == "ios")

@@ -1,0 +1,137 @@
+Subject: [PATCH] LDS: answer Apple Pay setup calls with no wallet features
+
+--- a/Source/WebCore/CMakeLists.txt
++++ b/Source/WebCore/CMakeLists.txt
+@@ -354,6 +354,8 @@ set(WebCore_IDL_INCLUDES
+ set(WebCore_NON_SVG_IDL_FILES
+     Modules/airplay/WebKitPlaybackTargetAvailabilityEvent.idl
+ 
++    Modules/applepay/LdsApplePaySetup.idl
++    Modules/applepay/LdsApplePaySetupFeature.idl
+     Modules/applepay/lds/ApplePaySession.idl
+     Modules/applepay/lds/ApplePayCancelEvent.idl
+     dom/QuotaExceededError.idl
+--- /dev/null
++++ b/Source/WebCore/Modules/applepay/LdsApplePaySetup.h
+@@ -0,0 +1,42 @@
++#pragma once
++
++#include "LdsApplePaySetupFeature.h"
++#include "lds/LDSApplePay.h"
++#include "JSDOMPromiseDeferred.h"
++#include "UserGestureIndicator.h"
++
++namespace WebCore {
++
++class LdsApplePaySetup final : public RefCounted<LdsApplePaySetup> {
++public:
++    struct Configuration {
++        String merchantIdentifier;
++        String referrerIdentifier;
++        String signature;
++        Vector<String> signedFields;
++    };
++
++    static Ref<LdsApplePaySetup> create(Configuration&&) { return adoptRef(*new LdsApplePaySetup); }
++
++    void getSetupFeatures(Document& document, DOMPromiseDeferred<IDLSequence<IDLInterface<LdsApplePaySetupFeature>>>&& promise)
++    {
++        auto check = ldsApplePayCanCreateSession(document);
++        if (check.hasException())
++            promise.reject(check.releaseException());
++        else
++            promise.resolve({ });
++    }
++
++    void begin(Document& document, Vector<Ref<LdsApplePaySetupFeature>>&&, DOMPromiseDeferred<IDLBoolean>&& promise)
++    {
++        auto check = ldsApplePayCanCreateSession(document);
++        if (check.hasException())
++            promise.reject(check.releaseException());
++        else if (!UserGestureIndicator::processingUserGesture())
++            promise.reject(ExceptionCode::InvalidAccessError, "Must call ApplePaySetup.begin from a user gesture handler."_s);
++        else
++            promise.resolve(false);
++    }
++};
++
++}
+--- /dev/null
++++ b/Source/WebCore/Modules/applepay/LdsApplePaySetup.idl
+@@ -0,0 +1,17 @@
++[
++    InterfaceName=ApplePaySetup,
++    EnabledByDeprecatedGlobalSetting=LdsApplePayEnabled&LdsPaySetupEnabled,
++    SecureContext,
++    Exposed=Window
++] interface LdsApplePaySetup {
++    constructor(LdsApplePaySetupConfiguration configuration);
++    [CallWith=CurrentDocument] Promise<sequence<LdsApplePaySetupFeature>> getSetupFeatures();
++    [CallWith=CurrentDocument] Promise<boolean> begin(sequence<LdsApplePaySetupFeature> setupFeatures);
++};
++
++dictionary LdsApplePaySetupConfiguration {
++    DOMString merchantIdentifier;
++    DOMString referrerIdentifier;
++    DOMString signature;
++    sequence<DOMString> signedFields = [];
++};
+--- /dev/null
++++ b/Source/WebCore/Modules/applepay/LdsApplePaySetupFeature.h
+@@ -0,0 +1,18 @@
++#pragma once
++
++#include <wtf/RefCounted.h>
++#include <wtf/text/WTFString.h>
++
++namespace WebCore {
++
++// Feature objects are issued only by a wallet.
++class LdsApplePaySetupFeature final : public RefCounted<LdsApplePaySetupFeature> {
++public:
++    String type() const { return { }; }
++    String state() const { return { }; }
++    bool supportsInstallments() const { return false; }
++private:
++    LdsApplePaySetupFeature() = delete;
++};
++
++}
+--- /dev/null
++++ b/Source/WebCore/Modules/applepay/LdsApplePaySetupFeature.idl
+@@ -0,0 +1,10 @@
++[
++    InterfaceName=ApplePaySetupFeature,
++    EnabledByDeprecatedGlobalSetting=LdsApplePayEnabled&LdsPaySetupEnabled,
++    SecureContext,
++    Exposed=Window
++] interface LdsApplePaySetupFeature {
++    readonly attribute DOMString type;
++    readonly attribute DOMString state;
++    readonly attribute boolean supportsInstallments;
++};
+--- a/Source/WebCore/page/DeprecatedGlobalSettings.cpp
++++ b/Source/WebCore/page/DeprecatedGlobalSettings.cpp
+@@ -241,6 +241,12 @@ bool DeprecatedGlobalSettings::ldsDigitalEnabled()
+     return enabled;
+ }
+ 
++bool DeprecatedGlobalSettings::ldsPaySetupEnabled()
++{
++    static const bool enabled = ldsSafariKey("+NativePaySetup,", "-NativePaySetup,", false);
++    return enabled;
++}
++
+ bool DeprecatedGlobalSettings::ldsSVGEnabled()
+ {
+     static const bool enabled = ldsSafariKey("+NativeSVG,", "-NativeSVG,", ldsBeforeSafari27());
+--- a/Source/WebCore/page/DeprecatedGlobalSettings.h
++++ b/Source/WebCore/page/DeprecatedGlobalSettings.h
+@@ -129,6 +129,7 @@ public:
+     static bool ldsNoTouchGeometryEnabled() { return !ldsTouchGeometryEnabled(); }
+     static bool ldsTouchGestureEnabled();
+     static bool ldsDigitalEnabled();
++    static bool ldsPaySetupEnabled();
+     static bool ldsSVGEnabled();
+     static bool ldsQuotaEnabled();
+     static bool ldsPayErrorEnabled();

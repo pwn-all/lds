@@ -181,3 +181,28 @@ def test_legacy_media_keys(url):  # noqa: F811
         True, True, 5, 5, [False, True, True, True, True, False],
         ["InvalidAccessError", True, True, True, True, "NotSupportedError"],
     ]
+
+
+def test_setup_and_credentials(url):  # noqa: F811
+    device = profile(True) | {
+        "apple_pay": "can-pay",
+        "webauthn": {"uvpaa": True, "conditional": True, "hybrid": True, "capabilities": {}},
+    }
+    values = page(
+        url,
+        """
+        const setup = new ApplePaySetup({});
+        const failure = async p => p.then(() => 'resolved', e => e.name);
+        return JSON.stringify([
+            typeof ApplePaySetupFeature, await failure(setup.getSetupFeatures()), await failure(setup.begin([])),
+            Object.getPrototypeOf(DigitalCredential) === Credential,
+            DigitalCredential.userAgentAllowsProtocol('org-iso-mdoc'),
+            DigitalCredential.userAgentAllowsProtocol('invalid'),
+            await failure(navigator.credentials.get({digital:{requests:[]}})),
+            await failure(navigator.credentials.get({digital:{requests:[{protocol:'unsupported',data:{}}]}}))
+        ]);
+        """,
+        device=device,
+    )
+    # The loopback page is a secure context. Payment sessions also check for HTTPS.
+    assert values == ["function", "InvalidAccessError", "InvalidAccessError", True, True, False, "TypeError", "TypeError"]

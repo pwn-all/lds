@@ -117,6 +117,13 @@ Installed or supplied separately, under their own licenses:
   V3), zlib (zlib license), libpng (libpng license), zxing-cpp (Apache-2.0), Flite (BSD-style), the librice crates
   (MIT OR Apache-2.0), gst-plugin-rtp (MPL-2.0), VulkanMemoryAllocator (MIT) and ICU's time-zone data (Unicode License V3). Each keeps its
   licence; whoever distributes a build owes their notices.
+- Hyphenation dictionaries in the installed engines. WebKitGTK's `share/hyphen` has 20 of Debian's `hyphen-*` packages
+  (LibreOffice's dictionaries, converted to UTF-8; each language has its own terms, named in its package's
+  `copyright` file: LGPL, GPL, MPL or LPPL) and the Finnish patterns of tex-hyphen
+  (<https://github.com/hyphenation/tex-hyphen>, `hyph-fi`, free to distribute with its notice). Chromium's
+  `hyphen-data` has the files of its own `third_party/hyphenation-patterns` with their `LICENSE`.
+- Libraries of the host the WebKitGTK build links for a Mac's and an iPhone's image formats: libheif and libde265 (LGPL-3.0-or-later)
+  and libtiff (libtiff license).
 - Fonts (the font library holds files the user uploads), GeoIP databases (`.mmdb`), tracker block lists, Android SDK
   and system images: chosen and installed by the user. The repository contains no font files.
 

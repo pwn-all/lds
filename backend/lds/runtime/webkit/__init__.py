@@ -151,6 +151,8 @@ BUILD_SWITCHES = {
     "gamepad": ("Gamepads",),
     "speech_synthesis": ("SpeechSynthesisAPI",),
     "encrypted_media": ("EncryptedMediaAPI",),
+    "legacy_encrypted_media": ("LegacyEncryptedMediaAPI",),
+    "media_source_workers": ("MediaSourceInWorker",),
     "device_orientation": ("DeviceOrientationEvent",),  # 0008: also DeviceMotionEvent and the window handlers
     "orientation_events": ("LdsOrientationEvents",),  # 0008: window.orientation, onorientationchange
     "text_autosizing": ("TextAutosizing",),  # -webkit-text-size-adjust
@@ -203,16 +205,32 @@ KEY_FEATURES = (
     ("window", "RemotePlayback", "RemotePlayback"),
     ("window", "MediaSessionCoordinator", "MediaSessionCoordinator"),
     ("window", "ApplePayError", "NativePayError"),
+    ("window", "ApplePaySetup", "NativePaySetup"),
+    ("window", "DigitalCredential", "NativeDigital"),
     ("window", "AuthenticatorResponse", "NativeAuth"),
     ("window", "AuthenticatorAssertionResponse", "NativeAssertion"),
     ("window", "AuthenticatorAttestationResponse", "NativeAttestation"),
     ("window", "HTMLModelElement", "ModelElement"),
+    ("window", "ImageDecoder", "NativeImageDecoder"),
+    ("window", "WebTransportWriter", "NativeTransportWriter"),
+    ("WebTransport", "exportKeyingMaterial", "NativeTransportExport"),
+    ("WebTransport", "responseHeaders", "NativeResponseHeaders"),
+    ("WebTransportSendStream", "getWriter", "NativeTransportOverride"),
+    ("WebTransportDatagramDuplexStream", "incomingMaxBufferedDatagrams", "NativeBufferedDatagrams"),
     ("window", "browser", "EnvironmentNamespace"),
+    ("window.readonly", "browser", "NativeBrowserReadonly"),
+    ("window.getters", "browser", "NativeBrowserGetter"),
     ("window", "ApplePaySession", "EnvironmentApplePay"),
     ("window", "TouchEvent", "EnvironmentTouch"),
+    ("Touch", "radiusX", "NativeTouchGeometry"),
+    ("TouchEvent", "initTouchEvent", "NativeTouchGesture"),
     ("window", "ongesturestart", "EnvironmentGestureHandlers"),
     ("window", "Notification", "Notifications"),
     ("window", "PushManager", "PushAPI"),
+    ("window", "MediaSourceHandle", "EnvironmentMediaWorker"),
+    ("MediaSource.static", "canConstructInDedicatedWorker", "EnvironmentMediaWorker"),
+    ("window", "WebKitMediaKeys", "EnvironmentLegacyKeys"),
+    ("HTMLMediaElement", "webkitKeys", "EnvironmentLegacyKeys"),
     ("window", "ManagedMediaSource", "ManagedMediaSource"),
     ("window", "webkitSpeechRecognition", "SpeechRecognition"),
     ("window", "MediaSource", "MediaSource"),
@@ -264,6 +282,9 @@ KEY_FEATURES = (
     ("CSSStyleProperties", "object-view-box", "CSSObjectViewBox"),
     ("CSSStyleProperties", "user-select", "NativeUserSelect"),
     ("CSSStyleProperties", "hyphenate-limit-lines", "NativeLines"),
+    ("CSSStyleProperties", "fit-tolerance", "NativeFitTolerance"),
+    ("CSSContainerRule", "conditions", "NativeConditions"),
+    ("HighlightRegistry", "highlightsFromPoint", "NativeHighlights"),
     ("CSSStyleProperties", "hyphenate-limit-chars", "LdsHyphenateChars"),
     ("CSSStyleProperties", "dynamic-range-limit", "SupportHDRDisplay"),
     ("CSSStyleProperties", "-apple-pay-button-style", "LdsPayStyle"),
@@ -274,7 +295,15 @@ KEY_FEATURES = (
     ("HTMLAnchorElement", "attributionSourceId", "PrivateClickMeasurement"),
     ("HTMLAnchorElement", "attributionSourceNonce", "PrivateClickMeasurementFraudPrevention"),
     ("PointerEvent", "altitudeAngle", "AltitudeAngle"),
-    ("PointerEvent", "azimuthAngle", "AltitudeAngle"),
+    ("PointerEvent", "azimuthAngle", "AzimuthAngle"),
+    ("window", "GPUError", "NativeGPUError"),
+    ("window", "NavigationPrecommitController", "NativePrecommit"),
+    ("NavigationTransition", "committed", "NativeTransition"),
+    ("GPUAdapterInfo", "subgroupMinSize", "NativeSubgroups"),
+    ("GPUAdapterInfo", "subgroupMaxSize", "NativeSubgroups"),
+    ("GPUTexture", "textureBindingViewDimension", "NativeGPUView"),
+    ("ServiceWorkerRegistration", "getNotifications", "NotificationEvent"),
+    ("ServiceWorkerRegistration", "showNotification", "NotificationEvent"),
     ("Element", "currentCSSZoom", "EnableElementCurrentCSSZoom"),
     ("FontFace", "ascentOverride", "CSSFontFaceMetricOverrideDescriptors"),
     ("CSSFontFaceDescriptors", "ascentOverride", "CSSFontFaceMetricOverrideDescriptors"),
@@ -449,7 +478,8 @@ APPLE_MATH = "apple"  # lds-math/libapple.so: with Apple silicon's acosh, asinh 
 # 0180's math_library_apple: 0028's ldsMathLibrary=apple, Math.hypot and CSS hypot() as Apple silicon computes them.
 MANIFEST_FEATURES = frozenset({"apple_icu", "math_library_apple", "form_control_metrics", "capture_speakers",
                                "webgpu_swiftshader",
-                               "safari_push", "webgpu_gpu_process", "webgl_gpu_process", "capture_groups",
+                               "safari_push", "safari_transport", "safari_image_decoder",
+                               "webgpu_gpu_process", "webgl_gpu_process", "capture_groups",
                                "noise_audio_realtime", "profile_noise_v3", "profile_noise_v4", "noise_webgl_export",
                                "webgpu_external_video", "camera_controls", "noise_readback_webgl",
                                "noise_parallel_rows", "webrtc_tcp_relay", "webrtc_turn_tls",
@@ -966,9 +996,12 @@ def device_env(device: dict[str, Any], features: Collection[str] = ()) -> dict[s
         out["LDS_FINGERPRINTING_PROTECTIONS"] = "ios"
     if device.get("apple_pay") in APPLE_PAY and "apple_pay" in features:  # 0043: canMakePayments()'s answer
         out["LDS_APPLE_PAY"] = str(device["apple_pay"])
-    if device.get("touch_events") is False:  # 0011: Safari on macOS has no Touch Events API
+    touch_events = device.get("touch_events")
+    if touch_events is None and (platform := device.get("safari272") or device.get("safari27")) in ("ios", "mac"):
+        touch_events = platform == "ios"
+    if touch_events is False:  # 0011: Safari on macOS has no Touch Events API
         out["LDS_TOUCH_EVENTS"] = "none"
-    elif device.get("touch_events") is True:  # mac 0022: the Cocoa port's are off unless asked (GTK: stock, present)
+    elif touch_events is True:  # mac 0022: the Cocoa port's are off unless asked (GTK: stock, present)
         out["LDS_TOUCH_EVENTS"] = "touch"
     if avail := device.get("avail"):  # 0012
         out["LDS_SCREEN_AVAIL"] = ",".join(str(int(avail[k])) for k in ("left", "top", "width", "height"))
@@ -1158,13 +1191,16 @@ SAFARI273_KEYS = (
 )  # fmt: skip
 # Safari 27.2 (an iPhone) had these and none of the next; Safari 27.3 (a Mac) has both.
 SAFARI272_MEMBERS = (
-    "AltitudeAngle", "CanvasColorSpace", "CaptionDisplaySettings", "EnableElementCurrentCSSZoom",
+    "AltitudeAngle", "AzimuthAngle", "CanvasColorSpace", "CaptionDisplaySettings", "EnableElementCurrentCSSZoom",
     "InputTypeColorEnhancements", "LdsPayStyle", "MediaSessionCaptureToggleAPI",
     "PrivateClickMeasurementFraudPrevention", "SupportHDRDisplay", "SwitchControl",
 )  # fmt: skip
 SAFARI273_MEMBERS = (
     "IteratorChunking", "IteratorIncludes", "IteratorJoin", "IntlEraMonthcode", "WasmMemory64",
-    "CSSFontFaceMetricOverrideDescriptors", "TrackConfiguration", "LdsDuplex", "LdsRemoveTrack", "NativeZip",
+    "CSSFontFaceMetricOverrideDescriptors", "TrackConfiguration", "NativeGPUError", "NativeGPUView", "NativeSubgroups",
+    "LdsDuplex", "LdsRemoveTrack", "NativeZip", "LdsHyphenateChars", "NativeConditions", "NativeHighlights",
+    "NativeTransition", "NativePrecommit", "NativeTransportWriter", "NativeTransportExport",
+    "NativeResponseHeaders", "NativeTransportOverride", "NativeBufferedDatagrams", "NativeImageDecoder",
 )  # fmt: skip
 
 
@@ -1186,7 +1222,17 @@ def _safari_features(device: dict[str, Any]) -> dict[str, bool]:
             RemotePlayback=True,
             MediaSessionCoordinator=platform == "mac",
             MediaSessionPlaylist=modern and platform == "mac",
+            EnvironmentMediaWorker=True,
+            EnvironmentLegacyKeys=True,
+            NativeBrowserReadonly=not modern,
+            WebTransport=True,
+            ModelElement=modern or platform == "ios",
+            NativeTouchGeometry=platform == "ios",
+            NativeTouchGesture=platform == "ios",
+            NotificationEvent=platform == "mac",
             NativePayError=True,
+            NativePaySetup=True,
+            NativeDigital=True,
             NativeAuth=True,
             NativeAssertion=True,
             NativeAttestation=True,
@@ -1195,7 +1241,9 @@ def _safari_features(device: dict[str, Any]) -> dict[str, bool]:
             NativeCapitalize=platform == "ios",
             EnterKeyHint=True,
             CSSFontVariantEmoji=False,
-            LdsHyphenateChars=False,
+            NativeFitTolerance=True,
+            NativeOldFontTech=not modern,
+            CSSIfFunction=modern,
             PrivateClickMeasurement=not modern,
         )
         selected.update(dict.fromkeys(SAFARI272_MEMBERS, True))
@@ -1206,6 +1254,8 @@ def _safari_features(device: dict[str, Any]) -> dict[str, bool]:
     known = {feature for _obj, _name, feature in KEY_FEATURES}
     selected.update({k: bool(on) for k, on in (device.get("key_features") or {}).items() if k in known})
     selected.update({k: bool(on) for k, on in (device.get("wasm_features") or {}).items() if k in WASM_PREFERENCES})
+    if selected.get(WEBTRANSPORT) and sys.platform.startswith("linux"):
+        selected["NativeTransportTimeout"] = True
     return selected
 
 
@@ -1274,6 +1324,10 @@ def device_switches(device: dict[str, Any], have: Collection[str] = ()) -> tuple
     else:
         known = {f for _, _, f in STOCK_KEY_FEATURES}
         selected = {k: bool(on) for k, on in (device.get("key_features") or {}).items() if k in known}
+    if "media_source_workers" in have and selected.get("EnvironmentMediaWorker"):
+        features.add("media_source_workers")
+    if "legacy_encrypted_media" in have and selected.get("EnvironmentLegacyKeys"):
+        features.add("legacy_encrypted_media")
     for name, enabled in selected.items():
         if not name.startswith(("Native", "Environment")):
             prefs[name] = enabled
@@ -1283,8 +1337,8 @@ def device_switches(device: dict[str, Any], have: Collection[str] = ()) -> tuple
         prefs["WebRTCH265Codec"] = True
     if device.get("webrtc_vp9_profile2"):
         prefs["WebRTCVP9Profile2Codec"] = True
-    if sys.platform != "darwin":  # GTK's and the Windows port's NetworkTransportSession is a stub: no session
-        prefs[WEBTRANSPORT] = False  # no window.WebTransport until a port has a backend (Cocoa's is Network.framework)
+    if sys.platform != "darwin" and not ("safari_transport" in have and selected.get("NativeTransportTimeout")):
+        prefs[WEBTRANSPORT] = False
     return features, prefs
 
 

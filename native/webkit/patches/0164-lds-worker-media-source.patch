@@ -1,0 +1,130 @@
+Subject: [PATCH] LDS: build worker MediaSource handles and dispatch GStreamer pipeline changes
+
+--- a/Source/WebCore/Modules/mediasource/MediaSource.cpp
++++ b/Source/WebCore/Modules/mediasource/MediaSource.cpp
+@@ -1529,7 +1529,7 @@ bool MediaSource::enabledForContext(ScriptExecutionContext& context)
+     UNUSED_PARAM(context);
+ #if ENABLE(MEDIA_SOURCE_IN_WORKERS)
+     if (context.isWorkerGlobalScope())
+-        return context.settingsValues().mediaSourceInWorkerEnabled && platformStrategies()->mediaStrategy()->hasThreadSafeMediaSourceSupport();
++        return canConstructInDedicatedWorker(context);
+ #endif
+ 
+     ASSERT(context.isDocument());
+@@ -1561,7 +1561,15 @@ Ref<MediaSourceHandle> MediaSource::handle()
+ 
+ bool MediaSource::canConstructInDedicatedWorker(ScriptExecutionContext& context)
+ {
+-    return context.settingsValues().mediaSourceInWorkerEnabled && platformStrategies()->mediaStrategy()->hasThreadSafeMediaSourceSupport();
++    if (!context.settingsValues().mediaSourceInWorkerEnabled)
++        return false;
++#if PLATFORM(GTK) && USE(GSTREAMER)
++    // The handle dispatches DOM work to the worker. The GStreamer backend
++    // performs pipeline changes on the main thread.
++    return true;
++#else
++    return platformStrategies()->mediaStrategy()->hasThreadSafeMediaSourceSupport();
++#endif
+ }
+ 
+ #endif
+--- a/Source/WebCore/Modules/mediasource/MediaSource.idl
++++ b/Source/WebCore/Modules/mediasource/MediaSource.idl
+@@ -67,7 +67,7 @@ enum ReadyState {
+     attribute EventHandler onsourceended;
+     attribute EventHandler onsourceclose;
+ 
+-    [Conditional=MEDIA_SOURCE_IN_WORKERS, CallWith=CurrentScriptExecutionContext]
++    [Conditional=MEDIA_SOURCE_IN_WORKERS, EnabledBySetting=MediaSourceInWorkerEnabled, CallWith=CurrentScriptExecutionContext]
+     static readonly attribute boolean canConstructInDedicatedWorker;
+ 
+     [NewObject] SourceBuffer addSourceBuffer(DOMString type);
+--- a/Source/WebCore/Modules/mediasource/MediaSourceHandle.h
++++ b/Source/WebCore/Modules/mediasource/MediaSourceHandle.h
+@@ -29,6 +29,7 @@
+ #include <wtf/Forward.h>
+ #include <wtf/Function.h>
+ #include <wtf/Lock.h>
++#include <wtf/Ref.h>
+ #include <wtf/RefCounted.h>
+ #include <wtf/TZoneMalloc.h>
+ 
+--- a/Source/WebCore/platform/graphics/gstreamer/mse/MediaSourcePrivateGStreamer.cpp
++++ b/Source/WebCore/platform/graphics/gstreamer/mse/MediaSourcePrivateGStreamer.cpp
+@@ -34,6 +34,7 @@
+ 
+ #include "config.h"
+ #include "MediaSourcePrivateGStreamer.h"
++#include <wtf/MainThread.h>
+ 
+ #if ENABLE(MEDIA_SOURCE) && USE(GSTREAMER)
+ 
+@@ -148,8 +149,13 @@ void MediaSourcePrivateGStreamer::handleLogMessage(const WTFLogChannel& channel,
+ }
+ #endif // !RELEASE_LOG_DISABLED && !defined(GST_DISABLE_GST_DEBUG)
+ 
+-MediaSourcePrivateGStreamer::AddStatus MediaSourcePrivateGStreamer::addSourceBuffer(const ContentType& contentType, const MediaSourceConfiguration&, RefPtr<SourceBufferPrivate>& sourceBufferPrivate)
++MediaSourcePrivateGStreamer::AddStatus MediaSourcePrivateGStreamer::addSourceBuffer(const ContentType& contentType, const MediaSourceConfiguration& configuration, RefPtr<SourceBufferPrivate>& sourceBufferPrivate)
+ {
++    if (!isMainThread()) {
++        AddStatus status { AddStatus::NotSupported };
++        callOnMainThreadAndWait([&] { status = addSourceBuffer(contentType, configuration, sourceBufferPrivate); });
++        return status;
++    }
+     DEBUG_LOG(LOGIDENTIFIER, contentType);
+ 
+     // Once every SourceBuffer has had an initialization segment appended playback starts and it's too late to add new SourceBuffers.
+@@ -185,6 +191,10 @@ RefPtr<MediaPlayerPrivateGStreamerMSE> MediaSourcePrivateGStreamer::platformPlay
+ 
+ void MediaSourcePrivateGStreamer::durationChanged(const MediaTime& duration)
+ {
++    if (!isMainThread()) {
++        callOnMainThreadAndWait([&] { durationChanged(duration); });
++        return;
++    }
+     ASSERT(isMainThread());
+ 
+     RefPtr player = platformPlayer();
+@@ -200,6 +210,10 @@ void MediaSourcePrivateGStreamer::durationChanged(const MediaTime& duration)
+ 
+ void MediaSourcePrivateGStreamer::markEndOfStream(EndOfStreamStatus endOfStreamStatus)
+ {
++    if (!isMainThread()) {
++        callOnMainThreadAndWait([&] { markEndOfStream(endOfStreamStatus); });
++        return;
++    }
+     ASSERT(isMainThread());
+ 
+     MediaSourcePrivate::markEndOfStream(endOfStreamStatus);
+@@ -227,6 +241,10 @@ void MediaSourcePrivateGStreamer::markEndOfStream(EndOfStreamStatus endOfStreamS
+ 
+ void MediaSourcePrivateGStreamer::unmarkEndOfStream()
+ {
++    if (!isMainThread()) {
++        callOnMainThreadAndWait([&] { unmarkEndOfStream(); });
++        return;
++    }
+     ASSERT(isMainThread());
+     RefPtr player = platformPlayer();
+     if (!player)
+@@ -313,12 +331,20 @@ void MediaSourcePrivateGStreamer::unregisterTrack(TrackID trackId)
+ 
+ void MediaSourcePrivateGStreamer::notifyActiveSourceBuffersChanged()
+ {
++    if (!isMainThread()) {
++        callOnMainThreadAndWait([&] { notifyActiveSourceBuffersChanged(); });
++        return;
++    }
+     if (RefPtr player = platformPlayer())
+         player->notifyActiveSourceBuffersChanged();
+ }
+ 
+ void MediaSourcePrivateGStreamer::detach()
+ {
++    if (!isMainThread()) {
++        callOnMainThreadAndWait([&] { detach(); });
++        return;
++    }
+     m_hasAllTracks = false;
+ }
+ 

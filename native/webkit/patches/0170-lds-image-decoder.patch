@@ -1,0 +1,660 @@
+Subject: [PATCH] LDS: decode image buffers and streams as WebCodecs frames
+
+LDS-Features: safari_image_decoder
+--- a/Source/WebCore/CMakeLists.txt
++++ b/Source/WebCore/CMakeLists.txt
+@@ -894,6 +894,9 @@ set(WebCore_NON_SVG_IDL_FILES
+     Modules/webcodecs/WebCodecsEncodedVideoChunkType.idl
+     Modules/webcodecs/WebCodecsErrorCallback.idl
+     Modules/webcodecs/WebCodecsSvcOutputMetadata.idl
++    Modules/webcodecs/WebCodecsImageDecoder.idl
++    Modules/webcodecs/WebCodecsImageTrack.idl
++    Modules/webcodecs/WebCodecsImageTrackList.idl
+     Modules/webcodecs/WebCodecsVideoDecoder.idl
+     Modules/webcodecs/WebCodecsVideoDecoderConfig.idl
+     Modules/webcodecs/WebCodecsVideoDecoderSupport.idl
+--- /dev/null
++++ b/Source/WebCore/Modules/webcodecs/WebCodecsImageDecoder.cpp
+@@ -0,0 +1,291 @@
++#include "config.h"
++#include "WebCodecsImageDecoder.h"
++
++#if ENABLE(WEB_CODECS)
++
++#include "ContextDestructionObserverInlines.h"
++#include "GraphicsContext.h"
++#include "HTTPParsers.h"
++#include "ImageBitmap.h"
++#include "ImageBuffer.h"
++#include "JSDOMConvertBoolean.h"
++#include "JSDOMPromiseDeferred.h"
++#include "JSWebCodecsImageDecoder.h"
++#include "MIMETypeRegistry.h"
++#include "NativeImage.h"
++#include "ScriptExecutionContextInlines.h"
++#include "TaskSource.h"
++
++namespace WebCore {
++
++WebCodecsImageTrack::WebCodecsImageTrack(WebCodecsImageDecoder& decoder)
++    : m_decoder(decoder)
++{
++}
++
++void WebCodecsImageTrack::setSelected(bool selected)
++{
++    if (std::exchange(m_selected, selected) != selected) {
++        if (RefPtr decoder = m_decoder.get())
++            decoder->reset();
++    }
++}
++
++void WebCodecsImageTrack::update(unsigned count, int repetitions)
++{
++    m_count = count;
++    m_animated = count > 1 && repetitions != RepetitionCountNone;
++    m_repetitions = repetitions == RepetitionCountInfinite ? std::numeric_limits<float>::infinity() : std::max(0, repetitions - 1);
++}
++
++void WebCodecsImageTrackList::update(WebCodecsImageDecoder& decoder, unsigned count, int repetitions)
++{
++    if (!m_track)
++        m_track = adoptRef(*new WebCodecsImageTrack(decoder));
++    m_track->update(count, repetitions);
++    if (!m_ready.isFulfilled())
++        m_ready.resolve();
++}
++
++static bool isImageDecoderType(const String& type)
++{
++    return type.startsWithIgnoringASCIICase("image/"_s) && isValidHTTPToken(StringView(type).substring(6));
++}
++
++void WebCodecsImageDecoder::isTypeSupported(const String& type, Ref<DeferredPromise>&& promise)
++{
++    if (!isImageDecoderType(type))
++        return promise->reject(ExceptionCode::TypeError);
++    promise->resolve<IDLBoolean>(MIMETypeRegistry::isSupportedImageMIMEType(type));
++}
++
++ExceptionOr<Ref<WebCodecsImageDecoder>> WebCodecsImageDecoder::create(ScriptExecutionContext& context, Init&& init)
++{
++    if (!isImageDecoderType(init.type) || init.desiredWidth.has_value() != init.desiredHeight.has_value())
++        return Exception { ExceptionCode::TypeError };
++    if (init.desiredWidth && (!*init.desiredWidth || !*init.desiredHeight || *init.desiredWidth > INT_MAX || *init.desiredHeight > INT_MAX))
++        return Exception { ExceptionCode::TypeError };
++
++    HashSet<JSC::ArrayBuffer*> buffers;
++    for (auto& buffer : init.transfer) {
++        if (buffer->isDetached() || !buffer->isDetachable() || !buffers.add(buffer.ptr()).isNewEntry)
++            return Exception { ExceptionCode::DataCloneError };
++    }
++    Ref decoder = adoptRef(*new WebCodecsImageDecoder(context, init));
++    decoder->suspendIfNeeded();
++    if (auto* stream = std::get_if<Ref<ReadableStream>>(&init.data)) {
++        if (stream->get().isDisturbed() || stream->get().isLocked())
++            return Exception { ExceptionCode::TypeError };
++        decoder->m_stream = stream->get();
++        decoder->m_sink = ReadableStreamToSharedBufferSink::create([weakDecoder = WeakPtr { decoder.get() }](auto&& result) {
++            if (RefPtr decoder = weakDecoder.get())
++                decoder->consume(WTF::move(result));
++        });
++        protect(decoder->m_sink)->pipeFrom(stream->get());
++    } else {
++        auto bytes = WTF::switchOn(init.data,
++            [](Ref<ReadableStream>&) -> std::span<const uint8_t> { return { }; },
++            [](auto& buffer) -> std::span<const uint8_t> { return buffer->span(); });
++        if (bytes.empty())
++            return Exception { ExceptionCode::TypeError };
++        decoder->m_input.append(bytes);
++        decoder->m_complete = true;
++        decoder->m_completed.resolve();
++    }
++    for (auto& buffer : init.transfer) {
++        JSC::ArrayBufferContents contents;
++        if (!buffer->transferTo(context.vm(), contents))
++            return Exception { ExceptionCode::DataCloneError };
++    }
++    decoder->schedule();
++    return decoder;
++}
++
++WebCodecsImageDecoder::WebCodecsImageDecoder(ScriptExecutionContext& context, Init& init)
++    : ActiveDOMObject(&context)
++    , m_type(init.type.convertToASCIILowercase())
++    , m_alpha(init.premultiplyAlpha)
++    , m_conversion(init.colorSpaceConversion)
++    , m_preferAnimation(init.preferAnimation.value_or(true))
++    , m_tracks(adoptRef(*new WebCodecsImageTrackList))
++{
++    if (init.desiredWidth)
++        m_size = IntSize { static_cast<int>(*init.desiredWidth), static_cast<int>(*init.desiredHeight) };
++}
++
++void WebCodecsImageDecoder::consume(ReadableStreamToSharedBufferSink::Result&& result)
++{
++    if (m_closed)
++        return;
++    if (auto* data = std::get_if<std::span<const uint8_t>>(&result))
++        m_input.append(*data);
++    else if (std::holds_alternative<std::nullptr_t>(result)) {
++        m_complete = true;
++        m_completed.resolve();
++    } else
++        return fail(ExceptionCode::EncodingError);
++    schedule();
++}
++
++void WebCodecsImageDecoder::decode(Options&& options, Ref<DeferredPromise>&& promise)
++{
++    if (m_closed || (m_tracks->length() && !m_tracks->selectedTrack()))
++        return promise->reject(ExceptionCode::InvalidStateError);
++    m_requests.append(Request { options, WTF::move(promise) });
++    schedule();
++}
++
++void WebCodecsImageDecoder::schedule()
++{
++    if (m_closed || std::exchange(m_scheduled, true))
++        return;
++    queueTaskKeepingObjectAlive(*this, TaskSource::MediaElement, [](auto& decoder) {
++        decoder.m_scheduled = false;
++        if (!decoder.m_closed)
++            decoder.process();
++    });
++}
++
++void WebCodecsImageDecoder::process()
++{
++    if (!MIMETypeRegistry::isSupportedImageMIMEType(m_type))
++        return fail(ExceptionCode::NotSupportedError);
++    if (!m_decoder && !m_input.isEmpty()) {
++        m_decoder = ImageDecoder::create(*m_input.buffer(), m_type,
++            m_alpha == Alpha::Premultiply ? AlphaOption::Premultiplied : AlphaOption::NotPremultiplied,
++            m_conversion == Conversion::None ? GammaAndColorProfileOption::Ignored : GammaAndColorProfileOption::Applied);
++        if (m_decoder) {
++            auto extension = m_decoder->filenameExtension();
++            auto subtype = StringView(m_type).substring(6);
++            if (extension != subtype && !(extension == "png"_s && subtype == "apng"_s)
++                && !(extension == "jpg"_s && subtype == "jpeg"_s)
++                && !(extension == "ico"_s && (subtype == "x-icon"_s || subtype == "vnd.microsoft.icon"_s))
++                && !(extension == "heic"_s && (subtype == "heif"_s || subtype == "heic-sequence"_s || subtype == "heif-sequence"_s))
++                && !(extension == "tiff"_s && subtype == "tif"_s))
++                return fail(ExceptionCode::EncodingError);
++            m_decoder->setPreferAnimation(m_preferAnimation);
++        }
++    }
++    if (!m_decoder) {
++        if (m_complete)
++            fail(ExceptionCode::EncodingError);
++        return;
++    }
++
++    Ref decoder = *m_decoder;
++    if (!decoder->isAllDataReceived())
++        decoder->setData(*m_input.buffer(), m_complete);
++    if (decoder->encodedDataStatus() == EncodedDataStatus::Error)
++        return fail(ExceptionCode::EncodingError);
++    auto count = decoder->isSizeAvailable() ? decoder->frameCount() : 0;
++    if (!count || decoder->size().isEmpty()) {
++        if (m_complete)
++            fail(ExceptionCode::EncodingError);
++        return;
++    }
++    // WebCore exposes one sequence. Multi-resolution icons use a single still.
++    bool icon = m_type == "image/x-icon"_s || m_type == "image/vnd.microsoft.icon"_s;
++    if (icon)
++        count = 1;
++    if (m_complete && decoder->filenameExtension() == "heic"_s && !m_tracks->length()) {
++        // The HEIF decoder discovers sequence length while reading the first frame.
++        decoder->createNativeImageAtIndex(0, SubsamplingLevel::Default, DecodingOptions(DecodingMode::Synchronous));
++        count = decoder->frameCount();
++    }
++    m_tracks->update(*this, count, decoder->repetitionCount());
++    for (size_t remaining = m_requests.size(); remaining; --remaining) {
++        auto request = m_requests.takeFirst();
++        auto index = request.options.frameIndex;
++        if (index >= count) {
++            if (m_complete)
++                request.promise->reject(ExceptionCode::RangeError);
++            else
++                m_requests.append(WTF::move(request));
++            continue;
++        }
++        if (icon)
++            index = decoder->primaryFrameIndex();
++        auto decoded = decoder->createNativeImageAtIndex(index, SubsamplingLevel::Default, DecodingOptions(DecodingMode::Synchronous));
++        bool complete = decoder->frameIsCompleteAtIndex(index);
++        if (!decoded || (!complete && request.options.completeFramesOnly)) {
++            if (!m_complete && decoder->encodedDataStatus() != EncodedDataStatus::Error) {
++                m_requests.append(WTF::move(request));
++                continue;
++            }
++            request.promise->reject(ExceptionCode::EncodingError);
++            return fail(ExceptionCode::EncodingError);
++        }
++        auto frame = makeFrame(WTF::move(std::get<0>(*decoded)), index);
++        if (frame.hasException())
++            request.promise->reject(frame.releaseException());
++        else
++            request.promise->resolve<IDLDictionary<Result>>(Result { frame.releaseReturnValue(), complete });
++    }
++}
++
++ExceptionOr<Ref<WebCodecsVideoFrame>> WebCodecsImageDecoder::makeFrame(Ref<NativeImage>&& image, unsigned index)
++{
++    RefPtr context = scriptExecutionContext();
++    if (!context)
++        return Exception { ExceptionCode::InvalidStateError };
++    WebCodecsVideoFrame::Init init;
++    init.timestamp = 0;
++    if (m_tracks->selectedTrack()->animated()) {
++        for (unsigned i = 0; i < index; ++i)
++            *init.timestamp += m_decoder->frameDurationAtIndex(i).microsecondsAs<int64_t>();
++        init.duration = m_decoder->frameDurationAtIndex(index).microsecondsAs<uint64_t>();
++    }
++    if (m_size && *m_size != image->size()) {
++        auto buffer = ImageBitmap::createImageBuffer(*context, *m_size, image->colorSpace());
++        if (!buffer)
++            return Exception { ExceptionCode::EncodingError };
++        buffer->context().drawNativeImage(image, FloatRect { { }, *m_size }, FloatRect { { }, image->size() });
++        return WebCodecsVideoFrame::create(*context, *buffer, *m_size, WTF::move(init));
++    }
++    return WebCodecsVideoFrame::initializeFrameWithResourceAndSize(*context, WTF::move(image), WTF::move(init));
++}
++
++void WebCodecsImageDecoder::reset()
++{
++    while (!m_requests.isEmpty())
++        m_requests.takeFirst().promise->reject(ExceptionCode::AbortError);
++}
++
++void WebCodecsImageDecoder::close()
++{
++    fail(ExceptionCode::AbortError);
++}
++
++void WebCodecsImageDecoder::fail(ExceptionCode code)
++{
++    if (m_closed)
++        return;
++    m_closed = true;
++    while (!m_requests.isEmpty())
++        m_requests.takeFirst().promise->reject(code);
++    if (!m_tracks->ready().isFulfilled())
++        m_tracks->ready().reject(Exception { code });
++    if (!m_completed.isFulfilled())
++        m_completed.reject(Exception { code });
++    RefPtr stream = m_stream;
++    stop();
++    if (stream && !m_complete)
++        stream->cancel(Exception { code });
++}
++
++void WebCodecsImageDecoder::stop()
++{
++    m_closed = true;
++    if (m_sink)
++        m_sink->clearCallback();
++    m_sink = nullptr;
++    m_stream = nullptr;
++    m_decoder = nullptr;
++    m_input.reset();
++    m_tracks->clear();
++    m_requests.clear();
++    m_type = { };
++}
++
++}
++#endif
+--- /dev/null
++++ b/Source/WebCore/Modules/webcodecs/WebCodecsImageDecoder.h
+@@ -0,0 +1,83 @@
++#pragma once
++
++#if ENABLE(WEB_CODECS)
++#include "ActiveDOMObject.h"
++#include "ImageDecoder.h"
++#include "ReadableStream.h"
++#include "ReadableStreamToSharedBufferSink.h"
++#include "SharedBuffer.h"
++#include "WebCodecsImageTrackList.h"
++#include "WebCodecsVideoFrame.h"
++#include <JavaScriptCore/ArrayBufferView.h>
++#include <wtf/Deque.h>
++
++namespace WebCore {
++
++class WebCodecsImageDecoder final : public RefCounted<WebCodecsImageDecoder>, public ActiveDOMObject {
++public:
++    enum class Alpha { None, Premultiply, Default };
++    enum class Conversion { None, Default };
++    struct Init {
++        String type;
++        Variant<Ref<JSC::ArrayBufferView>, Ref<JSC::ArrayBuffer>, Ref<ReadableStream>> data;
++        Alpha premultiplyAlpha;
++        Conversion colorSpaceConversion;
++        std::optional<unsigned> desiredWidth;
++        std::optional<unsigned> desiredHeight;
++        std::optional<bool> preferAnimation;
++        Vector<Ref<JSC::ArrayBuffer>> transfer;
++    };
++    struct Options {
++        unsigned frameIndex { 0 };
++        bool completeFramesOnly { true };
++    };
++    struct Result {
++        Ref<WebCodecsVideoFrame> image;
++        bool complete;
++    };
++
++    static ExceptionOr<Ref<WebCodecsImageDecoder>> create(ScriptExecutionContext&, Init&&);
++    static void isTypeSupported(const String&, Ref<DeferredPromise>&&);
++    void ref() const final { RefCounted::ref(); }
++    void deref() const final { RefCounted::deref(); }
++    const String& type() const { return m_type; }
++    bool complete() const { return m_complete; }
++    DOMPromiseProxy<IDLUndefined>& completed() { return m_completed; }
++    WebCodecsImageTrackList& tracks() { return m_tracks; }
++    void decode(Options&&, Ref<DeferredPromise>&&);
++    void reset();
++    void close();
++
++private:
++    WebCodecsImageDecoder(ScriptExecutionContext&, Init&);
++    bool virtualHasPendingActivity() const final { return !m_closed && (!m_complete || m_scheduled || !m_requests.isEmpty()); }
++    void stop() final;
++    void fail(ExceptionCode);
++    void schedule();
++    void process();
++    void consume(ReadableStreamToSharedBufferSink::Result&&);
++    ExceptionOr<Ref<WebCodecsVideoFrame>> makeFrame(Ref<NativeImage>&&, unsigned);
++
++    String m_type;
++    Alpha m_alpha;
++    Conversion m_conversion;
++    std::optional<IntSize> m_size;
++    bool m_preferAnimation;
++    bool m_complete { false };
++    bool m_closed { false };
++    bool m_scheduled { false };
++    Ref<WebCodecsImageTrackList> m_tracks;
++    DOMPromiseProxy<IDLUndefined> m_completed;
++    RefPtr<ReadableStream> m_stream;
++    RefPtr<ReadableStreamToSharedBufferSink> m_sink;
++    SharedBufferBuilder m_input;
++    RefPtr<ImageDecoder> m_decoder;
++    struct Request {
++        Options options;
++        Ref<DeferredPromise> promise;
++    };
++    Deque<Request> m_requests;
++};
++
++}
++#endif
+--- /dev/null
++++ b/Source/WebCore/Modules/webcodecs/WebCodecsImageDecoder.idl
+@@ -0,0 +1,43 @@
++[
++    Conditional=WEB_CODECS,
++    EnabledBySetting=WebCodecsVideoEnabled,
++    EnabledByDeprecatedGlobalSetting=LdsImageDecoderEnabled,
++    Exposed=(Window,DedicatedWorker),
++    InterfaceName=ImageDecoder,
++    ActiveDOMObject,
++    SecureContext
++] interface WebCodecsImageDecoder {
++    [CallWith=CurrentScriptExecutionContext] constructor(WebCodecsImageDecoderInit init);
++    readonly attribute DOMString type;
++    readonly attribute boolean complete;
++    readonly attribute Promise<undefined> completed;
++    readonly attribute WebCodecsImageTrackList tracks;
++    Promise<WebCodecsImageDecoderResult> decode(optional WebCodecsImageDecoderOptions options = {});
++    undefined reset();
++    undefined close();
++    static Promise<boolean> isTypeSupported(DOMString type);
++};
++
++[Conditional=WEB_CODECS] dictionary WebCodecsImageDecoderInit {
++    required DOMString type;
++    required ([AllowShared] ArrayBufferView or [AllowShared] ArrayBuffer or ReadableStream) data;
++    WebCodecsImageDecoderAlpha premultiplyAlpha = "default";
++    WebCodecsImageDecoderConversion colorSpaceConversion = "default";
++    [EnforceRange] unsigned long desiredWidth;
++    [EnforceRange] unsigned long desiredHeight;
++    boolean preferAnimation;
++    sequence<ArrayBuffer> transfer = [];
++};
++
++[Conditional=WEB_CODECS] dictionary WebCodecsImageDecoderOptions {
++    [EnforceRange] unsigned long frameIndex = 0;
++    boolean completeFramesOnly = true;
++};
++
++[Conditional=WEB_CODECS, JSGenerateToJSObject] dictionary WebCodecsImageDecoderResult {
++    required WebCodecsVideoFrame image;
++    required boolean complete;
++};
++
++[Conditional=WEB_CODECS] enum WebCodecsImageDecoderAlpha { "none", "premultiply", "default" };
++[Conditional=WEB_CODECS] enum WebCodecsImageDecoderConversion { "none", "default" };
+--- /dev/null
++++ b/Source/WebCore/Modules/webcodecs/WebCodecsImageTrack.h
+@@ -0,0 +1,30 @@
++#pragma once
++
++#if ENABLE(WEB_CODECS)
++#include <wtf/RefCounted.h>
++#include <wtf/WeakPtr.h>
++
++namespace WebCore {
++
++class WebCodecsImageDecoder;
++
++class WebCodecsImageTrack final : public RefCounted<WebCodecsImageTrack> {
++public:
++    explicit WebCodecsImageTrack(WebCodecsImageDecoder&);
++    bool animated() const { return m_animated; }
++    unsigned frameCount() const { return m_count; }
++    float repetitionCount() const { return m_repetitions; }
++    bool selected() const { return m_selected; }
++    void setSelected(bool);
++    void update(unsigned, int);
++
++private:
++    WeakPtr<WebCodecsImageDecoder> m_decoder;
++    bool m_selected { true };
++    bool m_animated { false };
++    unsigned m_count { 0 };
++    float m_repetitions { 0 };
++};
++
++}
++#endif
+--- /dev/null
++++ b/Source/WebCore/Modules/webcodecs/WebCodecsImageTrack.idl
+@@ -0,0 +1,13 @@
++[
++    Conditional=WEB_CODECS,
++    EnabledBySetting=WebCodecsVideoEnabled,
++    EnabledByDeprecatedGlobalSetting=LdsImageDecoderEnabled,
++    Exposed=(Window,DedicatedWorker),
++    InterfaceName=ImageTrack,
++    SecureContext
++] interface WebCodecsImageTrack {
++    readonly attribute boolean animated;
++    readonly attribute unsigned long frameCount;
++    readonly attribute unrestricted float repetitionCount;
++    attribute boolean selected;
++};
+--- /dev/null
++++ b/Source/WebCore/Modules/webcodecs/WebCodecsImageTrackList.h
+@@ -0,0 +1,26 @@
++#pragma once
++
++#if ENABLE(WEB_CODECS)
++#include "DOMPromiseProxy.h"
++#include "WebCodecsImageTrack.h"
++
++namespace WebCore {
++
++class WebCodecsImageTrackList final : public RefCounted<WebCodecsImageTrackList> {
++public:
++    DOMPromiseProxy<IDLUndefined>& ready() { return m_ready; }
++    unsigned length() const { return m_track ? 1 : 0; }
++    bool isSupportedPropertyIndex(unsigned index) const { return index < length(); }
++    int selectedIndex() const { return selectedTrack() ? 0 : -1; }
++    WebCodecsImageTrack* item(unsigned i) const { return i ? nullptr : m_track.get(); }
++    WebCodecsImageTrack* selectedTrack() const { return m_track && m_track->selected() ? m_track.get() : nullptr; }
++    void update(WebCodecsImageDecoder&, unsigned, int);
++    void clear() { m_track = nullptr; }
++
++private:
++    DOMPromiseProxy<IDLUndefined> m_ready;
++    RefPtr<WebCodecsImageTrack> m_track;
++};
++
++}
++#endif
+--- /dev/null
++++ b/Source/WebCore/Modules/webcodecs/WebCodecsImageTrackList.idl
+@@ -0,0 +1,14 @@
++[
++    Conditional=WEB_CODECS,
++    EnabledBySetting=WebCodecsVideoEnabled,
++    EnabledByDeprecatedGlobalSetting=LdsImageDecoderEnabled,
++    Exposed=(Window,DedicatedWorker),
++    InterfaceName=ImageTrackList,
++    SecureContext
++] interface WebCodecsImageTrackList {
++    getter WebCodecsImageTrack (unsigned long index);
++    readonly attribute Promise<undefined> ready;
++    readonly attribute unsigned long length;
++    readonly attribute long selectedIndex;
++    readonly attribute WebCodecsImageTrack? selectedTrack;
++};
+--- a/Source/WebCore/Modules/webcodecs/WebCodecsVideoFrame.h
++++ b/Source/WebCore/Modules/webcodecs/WebCodecsVideoFrame.h
+@@ -53,6 +53,7 @@ class VideoColorSpace;
+ template<typename> class ExceptionOr;
+ 
+ class WebCodecsVideoFrame : public RefCounted<WebCodecsVideoFrame>, public ContextDestructionObserver {
++    friend class WebCodecsImageDecoder;
+ public:
+     ~WebCodecsVideoFrame();
+ 
+--- a/Source/WebCore/Sources.txt
++++ b/Source/WebCore/Sources.txt
+@@ -492,6 +492,7 @@ Modules/webcodecs/WebCodecsAudioEncoder.cpp
+ Modules/webcodecs/WebCodecsBase.cpp
+ Modules/webcodecs/WebCodecsEncodedAudioChunk.cpp
+ Modules/webcodecs/WebCodecsEncodedVideoChunk.cpp
++Modules/webcodecs/WebCodecsImageDecoder.cpp @no-unify
+ Modules/webcodecs/WebCodecsVideoDecoder.cpp
+ Modules/webcodecs/WebCodecsVideoEncoder.cpp
+ Modules/webcodecs/WebCodecsVideoFrame.cpp
+@@ -5227,6 +5228,9 @@ JSWebCodecsEncodedVideoChunkOutputCallback.cpp
+ JSWebCodecsEncodedVideoChunkType.cpp
+ JSWebCodecsErrorCallback.cpp
+ JSWebCodecsSvcOutputMetadata.cpp
++JSWebCodecsImageDecoder.cpp
++JSWebCodecsImageTrack.cpp
++JSWebCodecsImageTrackList.cpp
+ JSWebCodecsVideoDecoder.cpp
+ JSWebCodecsVideoDecoderConfig.cpp
+ JSWebCodecsVideoDecoderSupport.cpp
+--- a/Source/WebCore/page/DeprecatedGlobalSettings.cpp
++++ b/Source/WebCore/page/DeprecatedGlobalSettings.cpp
+@@ -283,6 +283,12 @@ bool DeprecatedGlobalSettings::ldsTransportTimeoutEnabled()
+     return enabled;
+ }
+ 
++bool DeprecatedGlobalSettings::ldsImageDecoderEnabled()
++{
++    static const bool enabled = ldsSafariKey("+NativeImageDecoder,", "-NativeImageDecoder,", false);
++    return enabled;
++}
++
+ bool DeprecatedGlobalSettings::ldsSVGEnabled()
+ {
+     static const bool enabled = ldsSafariKey("+NativeSVG,", "-NativeSVG,", ldsBeforeSafari27());
+--- a/Source/WebCore/page/DeprecatedGlobalSettings.h
++++ b/Source/WebCore/page/DeprecatedGlobalSettings.h
+@@ -137,6 +137,7 @@ public:
+     static bool ldsNoBufferedDatagramsEnabled() { return !ldsBufferedDatagramsEnabled(); }
+     static bool ldsTransportOverrideEnabled();
+     static bool ldsTransportTimeoutEnabled();
++    static bool ldsImageDecoderEnabled();
+     static bool ldsSVGEnabled();
+     static bool ldsQuotaEnabled();
+     static bool ldsPayErrorEnabled();
+--- a/Source/WebCore/platform/graphics/ImageDecoder.h
++++ b/Source/WebCore/platform/graphics/ImageDecoder.h
+@@ -84,6 +84,8 @@ public:
+     WEBCORE_EXPORT static void clearFactories();
+ #endif
+ 
++    void setPreferAnimation(bool prefer) { m_preferAnimation = prefer; }
++    bool preferAnimation() const { return m_preferAnimation; }
+     virtual size_t bytesDecodedToDetermineProperties() const = 0;
+ 
+     virtual EncodedDataStatus encodedDataStatus() const = 0;
+@@ -137,6 +139,9 @@ public:
+ 
+ protected:
+     WEBCORE_EXPORT ImageDecoder();
++
++private:
++    bool m_preferAnimation { true };
+ };
+ 
+ } // namespace WebCore
+--- a/Source/WebCore/platform/image-decoders/LDSExtraImageDecoders.h
++++ b/Source/WebCore/platform/image-decoders/LDSExtraImageDecoders.h
+@@ -423,7 +423,10 @@ private:
+             return;
+         }
+ 
+-        if (api.sequenceAvailable && api.contextHasSequence(ctx)) {
++        HeifImageHandle* imgHandle = nullptr;
++        if (!preferAnimation() && api.getPrimaryImageHandle(ctx, &imgHandle).code != HeifErrorOk)
++            imgHandle = nullptr;
++        if (!imgHandle && api.sequenceAvailable && api.contextHasSequence(ctx)) {
+             if (HeifTrack* track = api.contextGetTrack(ctx, 0)) {
+                 uint16_t tw = 0, th = 0;
+                 if (api.trackGetImageResolution(track, &tw, &th).code == HeifErrorOk && tw > 0 && th > 0) {
+@@ -438,8 +441,8 @@ private:
+             }
+         }
+ 
+-        HeifImageHandle* imgHandle = nullptr;
+-        err = api.getPrimaryImageHandle(ctx, &imgHandle);
++        if (!imgHandle)
++            err = api.getPrimaryImageHandle(ctx, &imgHandle);
+         if (err.code != HeifErrorOk || !imgHandle) {
+             api.contextFree(ctx);
+             setFailed();
+--- a/Source/WebCore/platform/image-decoders/avif/AVIFImageReader.cpp
++++ b/Source/WebCore/platform/image-decoders/avif/AVIFImageReader.cpp
+@@ -55,8 +55,18 @@ bool AVIFImageReader::parseHeader(const SharedBuffer& data, bool allDataReceived
+     if (avifDecoderSetIOMemory(m_avifDecoder.get(), dataSpan.data(), dataSpan.size()) != AVIF_RESULT_OK)
+         return allDataReceived ? m_decoder->setFailed() : false;
+ 
+-    if (avifDecoderParse(m_avifDecoder.get()) != AVIF_RESULT_OK
+-        || avifDecoderNextImage(m_avifDecoder.get()) != AVIF_RESULT_OK)
++    auto status = avifDecoderParse(m_avifDecoder.get());
++    if (status == AVIF_RESULT_OK && !m_decoder->preferAnimation() && m_avifDecoder->imageCount > 1) {
++        status = avifDecoderSetSource(m_avifDecoder.get(), AVIF_DECODER_SOURCE_PRIMARY_ITEM);
++        if (status == AVIF_RESULT_OK)
++            status = avifDecoderParse(m_avifDecoder.get());
++        if (status != AVIF_RESULT_OK) {
++            status = avifDecoderSetSource(m_avifDecoder.get(), AVIF_DECODER_SOURCE_AUTO);
++            if (status == AVIF_RESULT_OK)
++                status = avifDecoderParse(m_avifDecoder.get());
++        }
++    }
++    if (status != AVIF_RESULT_OK || avifDecoderNextImage(m_avifDecoder.get()) != AVIF_RESULT_OK)
+         return allDataReceived ? m_decoder->setFailed() : false;
+ 
+     if (!m_dataParsed && allDataReceived)

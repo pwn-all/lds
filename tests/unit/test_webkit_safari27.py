@@ -132,7 +132,8 @@ def test_user_agent_fallback_without_key_lists(version, modern, crios):
             assert prefs.get(name) is (True if have and (modern or version == "27.2") else None)
         assert prefs.get("ExplicitResourceManagement") is (modern if have else None)
         assert prefs.get("RemotePlayback") is (True if have and (modern or version == "27.2") else None)
-        assert "IsARIANotify" not in prefs and "ModelElement" not in prefs
+        assert "IsARIANotify" not in prefs
+        assert bool(prefs.get("ModelElement")) is bool(have and (modern or (crios and version == "27.2")))
 
 
 @pytest.mark.parametrize("gzip_packed", [False, True])
@@ -280,3 +281,102 @@ def test_safari_272_runtime_and_reference_time(version, release):
         assert webkit.device_env(d, have)["LDS_SAFARI_RTC"] == (answer if release else "27.2" if answer == "27.2" else "27")
     old = webkit.device_env(device(doc), {"safari27", "safari_platform", "safari_rtc", "math_library"})
     assert "JSC_ldsSafari" not in old and old["LDS_SAFARI_RTC"] == "27" and old["JSC_ldsMathLibrary"] == "cr"
+
+
+@pytest.mark.parametrize("platform,modern", [("mac", True), ("ios", False)])
+def test_safari_interfaces_follow_release_until_measured(platform, modern):
+    d = {"safari27" if modern else "safari272": platform}
+    selected = webkit._safari_features(d)
+    assert selected["AzimuthAngle"] and selected["CanvasColorSpace"]
+    assert selected["NativePaySetup"] and selected["NativeDigital"]
+    assert selected["NotificationEvent"] is (platform == "mac")
+    assert selected["NativeBrowserReadonly"] is (not modern)
+    assert selected["NativeTouchGeometry"] is selected["NativeTouchGesture"] is (platform == "ios")
+    assert selected["NativeFitTolerance"] and selected["NativeOldFontTech"] is (not modern)
+    assert selected["LdsHyphenateChars"] is selected["NativeHighlights"] is selected["CSSIfFunction"] is modern
+    for key in ("NativeGPUError", "NativeGPUView", "NativeSubgroups", "NativePrecommit", "NativeTransition"):
+        assert selected[key] is modern
+
+    d = device(
+        safari_doc(),
+        **{
+            "browser.version": "27.3",
+            "browser.interfaces": {
+                "GPUTexture": ["", "", "format:"],
+                "GPUAdapterInfo": ["", "", "vendor:"],
+                "PointerEvent": ["", "", "altitudeAngle:"],
+                "ServiceWorkerRegistration": ["", "", "scope:"],
+            },
+        },
+    )
+    selected = webkit._safari_features(d)
+    assert not selected["NativeGPUView"] and not selected["NativeSubgroups"]
+    assert selected["AltitudeAngle"] and not selected["AzimuthAngle"] and not selected["NotificationEvent"]
+
+
+def test_media_workers_need_build_support_and_follow_capture():
+    d = {"safari272": "ios"}
+    have = {"safari27", "media_source_workers"}
+    assert "media_source_workers" in webkit.device_switches(d, have)[0]
+    assert "media_source_workers" not in webkit.device_switches(d, {"safari27"})[0]
+    d["key_features"] = {"EnvironmentMediaWorker": False}
+    assert "media_source_workers" not in webkit.device_switches(d, have)[0]
+
+
+def test_legacy_media_follows_measured_window():
+    have = {"safari27", "legacy_encrypted_media"}
+    for names in [["Array"], ["Array", "WebKitMediaKeys"]]:
+        d = device(safari_doc(), **{"browser.version": "27.2", "capabilities.global_keys": {"window": names}})
+        assert ("legacy_encrypted_media" in webkit.device_switches(d, have)[0]) is ("WebKitMediaKeys" in names)
+
+
+@pytest.mark.skipif(webkit.sys.platform != "linux", reason="GTK transport")
+def test_webtransport_versions_and_inventory():
+    have = {"safari27", "safari_transport"}
+    for key in ("safari272", "safari27"):
+        d = {key: "ios"}
+        assert webkit.device_switches(d, have)[1]["WebTransport"]
+        assert not webkit.device_switches(d, {"safari27"})[1]["WebTransport"]
+        env = webkit.device_env(d, have)["LDS_SAFARI_KEYS"].split(",")
+        assert "+NativeTransportTimeout" in env
+        for member in ("TransportWriter", "ResponseHeaders", "TransportExport", "BufferedDatagrams", "TransportOverride"):
+            assert ("+" if key == "safari27" else "-") + "Native" + member in env
+        d["key_features"] = {"WebTransport": False, "NativeTransportWriter": False}
+        assert not webkit.device_switches(d, have)[1]["WebTransport"]
+        assert "-NativeTransportWriter," in webkit.device_env(d, have)["LDS_SAFARI_KEYS"]
+
+
+def test_image_decoder_follows_version_and_window_inventory():
+    for version, names, expected in [
+        ("26.0", None, False),
+        ("27.2", None, False),
+        ("27.3", None, True),
+        ("27.2", ["Array", "ImageDecoder"], True),
+        ("27.3", ["Array", "ImageBitmap"], False),
+    ]:
+        d = device(
+            safari_doc(),
+            **{"browser.version": version, "capabilities.global_keys": {"window": names} if names else {}},
+        )
+        env = webkit.device_env(d, {"safari27"})
+        assert ("+NativeImageDecoder," in env.get("LDS_SAFARI_KEYS", "")) is expected
+
+
+def test_browser_descriptor_and_worker_static_override_release():
+    for token, readonly in [("browser", True), ("browser:", True), ("browser=", False)]:
+        d = device(
+            iphone_doc(),
+            **{
+                "browser.version": "27.2",
+                "browser.interfaces": {"globalThis": ["", "Array() " + token, ""]},
+            },
+        )
+        assert webkit._safari_features(d)["NativeBrowserReadonly"] is readonly
+        assert webkit._safari_features(d)["NativeBrowserGetter"] is (token == "browser:")
+    d = device(
+        safari_doc(),
+        **{"browser.version": "27.3", "browser.interfaces": {"MediaSource": ["EventTarget", "isTypeSupported()", ""]}},
+    )
+    assert not webkit._safari_features(d)["EnvironmentMediaWorker"]
+    assert webkit.device_env({"safari27": "mac"}, {"safari27"})["LDS_TOUCH_EVENTS"] == "none"
+    assert webkit.device_env({"safari272": "ios"}, {"safari27"})["LDS_TOUCH_EVENTS"] == "touch"

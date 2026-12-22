@@ -1,0 +1,273 @@
+Subject: [PATCH] LDS: use WebKit model bindings and replaced layout without a model player
+
+--- a/Source/WTF/Scripts/Preferences/UnifiedWebPreferences.yaml
++++ b/Source/WTF/Scripts/Preferences/UnifiedWebPreferences.yaml
+@@ -6116,7 +6116,7 @@ ModelElementEnabled:
+   category: html
+   humanReadableName: "HTML <model> element"
+   humanReadableDescription: "Enable HTML <model> element"
+-  condition: ENABLE(MODEL_ELEMENT)
++  condition: ENABLE(MODEL_ELEMENT_BINDINGS)
+   defaultValue:
+     WebKitLegacy:
+       "(PLATFORM(VISION) || ENABLE(GPU_PROCESS_MODEL)) && ENABLE(MODEL_ELEMENT)": true
+--- a/Source/WTF/wtf/PlatformEnable.h
++++ b/Source/WTF/wtf/PlatformEnable.h
+@@ -385,6 +385,15 @@
+ #define ENABLE_MODEL_ELEMENT 0
+ #endif
+ 
++// GTK can lay out a model element without the Cocoa model player.
++#if PLATFORM(GTK) && !ENABLE(MODEL_ELEMENT)
++#define ENABLE_MODEL_ELEMENT_BINDINGS 1
++#define ENABLE_MODEL_ELEMENT_PLACEHOLDER 1
++#else
++#define ENABLE_MODEL_ELEMENT_BINDINGS ENABLE_MODEL_ELEMENT
++#define ENABLE_MODEL_ELEMENT_PLACEHOLDER 0
++#endif
++
+ #if !defined(ENABLE_MODEL_ELEMENT_ACCESSIBILITY)
+ #define ENABLE_MODEL_ELEMENT_ACCESSIBILITY 0
+ #endif
+--- a/Source/WebCore/Modules/model-element/HTMLModelElement.cpp
++++ b/Source/WebCore/Modules/model-element/HTMLModelElement.cpp
+@@ -87,6 +87,8 @@
+ #include "RenderLayerModelObject.h"
+ #include "RenderModel.h"
+ #include "RenderReplaced.h"
++#include "RenderBoxModelObjectInlines.h"
++#include "RenderObjectNode.h"
+ #include "ScreenProperties.h"
+ #include "ScriptController.h"
+ #include "Settings.h"
+@@ -2126,4 +2128,97 @@ std::optional<double> HTMLModelElement::getEffectiveDynamicRangeLimitValue() con
+ 
+ } // namespace WebCore
+ 
++#elif ENABLE(MODEL_ELEMENT_PLACEHOLDER)
++
++#include "DOMMatrixReadOnly.h"
++#include "DOMPointReadOnly.h"
++#include "DOMPromiseProxy.h"
++#include "ElementInlines.h"
++#include "HTMLNames.h"
++#include "JSDOMPromiseDeferred.h"
++#include "RenderReplaced.h"
++#include "RenderBoxModelObjectInlines.h"
++#include "RenderObjectNode.h"
++#include "StyleComputedStyle+GettersInlines.h"
++#include <wtf/TZoneMallocInlines.h>
++
++namespace WebCore {
++
++WTF_MAKE_TZONE_ALLOCATED_IMPL(HTMLModelElement);
++
++class RenderEmptyModel final : public RenderReplaced {
++    WTF_MAKE_TZONE_ALLOCATED(RenderEmptyModel);
++    WTF_OVERRIDE_DELETE_FOR_CHECKED_PTR(RenderEmptyModel);
++public:
++    RenderEmptyModel(HTMLModelElement& element, Style::ComputedStyle&& style)
++        : RenderReplaced(Type::Model, element, WTF::move(style)) { }
++};
++
++WTF_MAKE_TZONE_ALLOCATED_IMPL(RenderEmptyModel);
++
++RenderPtr<RenderElement> HTMLModelElement::createElementRenderer(Style::ComputedStyle&& style, const RenderTreePosition&)
++{
++    return createRenderer<RenderEmptyModel>(*this, WTF::move(style));
++}
++
++Ref<HTMLModelElement> HTMLModelElement::create(const QualifiedName& name, Document& document)
++{
++    return adoptRef(*new HTMLModelElement(name, document));
++}
++
++HTMLModelElement::HTMLModelElement(const QualifiedName& name, Document& document)
++    : HTMLElement(name, document)
++    , m_ready(makeUniqueRef<ReadyPromise>())
++    , m_environment(makeUniqueRef<DOMPromiseProxy<IDLUndefined>>())
++    , m_center(DOMPointReadOnly::create({ }))
++    , m_extents(DOMPointReadOnly::create({ }))
++    , m_transform(DOMMatrixReadOnly::create(TransformationMatrix::identity, DOMMatrixReadOnly::Is2D::No))
++{
++}
++
++HTMLModelElement::~HTMLModelElement() = default;
++
++String HTMLModelElement::currentSrc() const
++{
++    if (attributeWithoutSynchronization(HTMLNames::srcAttr).isEmpty())
++        return emptyString();
++    return getURLAttribute(HTMLNames::srcAttr).string();
++}
++
++void HTMLModelElement::attributeChanged(const QualifiedName& name, const AtomString& oldValue, const AtomString& newValue, AttributeModificationReason reason)
++{
++    HTMLElement::attributeChanged(name, oldValue, newValue, reason);
++    if (oldValue == newValue)
++        return;
++    if (name == HTMLNames::srcAttr) {
++        if (!m_ready->isFulfilled())
++            m_ready->reject(Exception { ExceptionCode::AbortError });
++        m_ready = makeUniqueRef<ReadyPromise>();
++        if (!newValue.isEmpty())
++            m_ready->reject(Exception { ExceptionCode::NetworkError });
++    } else if (name == HTMLNames::environmentmapAttr) {
++        if (!m_environment->isFulfilled())
++            m_environment->reject(Exception { ExceptionCode::AbortError });
++        m_environment = makeUniqueRef<DOMPromiseProxy<IDLUndefined>>();
++        if (!newValue.isEmpty())
++            m_environment->reject(Exception { ExceptionCode::NetworkError });
++    }
++}
++
++ExceptionOr<void> HTMLModelElement::setEntityTransform(const DOMMatrixReadOnly&)
++{
++    return Exception { ExceptionCode::UnknownError };
++}
++
++void HTMLModelElement::play(DOMPromiseDeferred<void>&& promise)
++{
++    promise.reject();
++}
++
++void HTMLModelElement::pause(DOMPromiseDeferred<void>&& promise)
++{
++    promise.reject();
++}
++
++}
+ #endif // ENABLE(MODEL_ELEMENT)
+--- a/Source/WebCore/Modules/model-element/HTMLModelElement.h
++++ b/Source/WebCore/Modules/model-element/HTMLModelElement.h
+@@ -399,4 +399,58 @@ private:
+ 
+ } // namespace WebCore
+ 
++#elif ENABLE(MODEL_ELEMENT_PLACEHOLDER)
++
++#include "HTMLElement.h"
++#include "IDLTypes.h"
++#include "JSDOMPromiseDeferredForward.h"
++
++namespace WebCore {
++
++class DOMMatrixReadOnly;
++class DOMPointReadOnly;
++template<typename> class DOMPromiseProxy;
++
++class HTMLModelElement final : public HTMLElement {
++    WTF_MAKE_TZONE_ALLOCATED(HTMLModelElement);
++    WTF_OVERRIDE_DELETE_FOR_CHECKED_PTR(HTMLModelElement);
++public:
++    static Ref<HTMLModelElement> create(const QualifiedName&, Document&);
++    ~HTMLModelElement();
++
++    String currentSrc() const;
++    bool complete() const { return false; }
++    using ReadyPromise = DOMPromiseProxy<IDLInterface<HTMLModelElement>>;
++    ReadyPromise& ready() { return m_ready.get(); }
++    DOMPromiseProxy<IDLUndefined>& environmentMapReady() { return m_environment.get(); }
++    DOMPointReadOnly& boundingBoxCenter() const { return m_center.get(); }
++    DOMPointReadOnly& boundingBoxExtents() const { return m_extents.get(); }
++    DOMMatrixReadOnly& entityTransform() const { return m_transform.get(); }
++    ExceptionOr<void> setEntityTransform(const DOMMatrixReadOnly&);
++    double playbackRate() const { return m_playbackRate; }
++    void setPlaybackRate(double value) { m_playbackRate = value; }
++    double duration() const { return 0; }
++    double currentTime() const { return 0; }
++    void setCurrentTime(double) { }
++    bool paused() const { return true; }
++    void play(DOMPromiseDeferred<void>&&);
++    void pause(DOMPromiseDeferred<void>&&);
++    void enterFullscreen() { }
++    size_t memoryCost() const { return 0; }
++    size_t externalMemoryCost() const { return 0; }
++
++private:
++    HTMLModelElement(const QualifiedName&, Document&);
++    RenderPtr<RenderElement> createElementRenderer(Style::ComputedStyle&&, const RenderTreePosition&) final;
++    void attributeChanged(const QualifiedName&, const AtomString&, const AtomString&, AttributeModificationReason) final;
++
++    UniqueRef<ReadyPromise> m_ready;
++    UniqueRef<DOMPromiseProxy<IDLUndefined>> m_environment;
++    Ref<DOMPointReadOnly> m_center;
++    Ref<DOMPointReadOnly> m_extents;
++    Ref<DOMMatrixReadOnly> m_transform;
++    double m_playbackRate { 1 };
++};
++
++}
+ #endif // ENABLE(MODEL_ELEMENT)
+--- a/Source/WebCore/Modules/model-element/HTMLModelElement.idl
++++ b/Source/WebCore/Modules/model-element/HTMLModelElement.idl
+@@ -24,7 +24,7 @@
+  */
+ 
+ [
+-    Conditional=MODEL_ELEMENT,
++    Conditional=MODEL_ELEMENT_BINDINGS,
+     EnabledBySetting=ModelElementEnabled,
+     ExportToWrappedFunction,
+     Exposed=Window,
+@@ -42,24 +42,24 @@
+ 
+     [Reflect] attribute boolean interactive;
+ 
+-    [Conditional=MODEL_ELEMENT_BOUNDING_BOX, CEReactions=NotNeeded] readonly attribute DOMPointReadOnly boundingBoxCenter;
+-    [Conditional=MODEL_ELEMENT_BOUNDING_BOX, CEReactions=NotNeeded] readonly attribute DOMPointReadOnly boundingBoxExtents;
++    [Conditional="MODEL_ELEMENT_BOUNDING_BOX|MODEL_ELEMENT_PLACEHOLDER", CEReactions=NotNeeded] readonly attribute DOMPointReadOnly boundingBoxCenter;
++    [Conditional="MODEL_ELEMENT_BOUNDING_BOX|MODEL_ELEMENT_PLACEHOLDER", CEReactions=NotNeeded] readonly attribute DOMPointReadOnly boundingBoxExtents;
+ 
+-    [Conditional=MODEL_ELEMENT_ENTITY_TRANSFORM, CEReactions=NotNeeded] attribute DOMMatrixReadOnly entityTransform;
++    [Conditional="MODEL_ELEMENT_ENTITY_TRANSFORM|MODEL_ELEMENT_PLACEHOLDER", CEReactions=NotNeeded] attribute DOMMatrixReadOnly entityTransform;
+ 
+-    [Conditional=MODEL_ELEMENT_ANIMATIONS_CONTROL, Reflect] attribute boolean autoplay;
+-    [Conditional=MODEL_ELEMENT_ANIMATIONS_CONTROL, Reflect] attribute boolean loop;
+-    [Conditional=MODEL_ELEMENT_ANIMATIONS_CONTROL] attribute double playbackRate;
+-    [Conditional=MODEL_ELEMENT_ANIMATIONS_CONTROL] readonly attribute double duration;
+-    [Conditional=MODEL_ELEMENT_ANIMATIONS_CONTROL] readonly attribute boolean paused;
+-    [Conditional=MODEL_ELEMENT_ANIMATIONS_CONTROL] Promise<undefined> play();
+-    [Conditional=MODEL_ELEMENT_ANIMATIONS_CONTROL] Promise<undefined> pause();
+-    [Conditional=MODEL_ELEMENT_ANIMATIONS_CONTROL] attribute double currentTime;
++    [Conditional="MODEL_ELEMENT_ANIMATIONS_CONTROL|MODEL_ELEMENT_PLACEHOLDER", Reflect] attribute boolean autoplay;
++    [Conditional="MODEL_ELEMENT_ANIMATIONS_CONTROL|MODEL_ELEMENT_PLACEHOLDER", Reflect] attribute boolean loop;
++    [Conditional="MODEL_ELEMENT_ANIMATIONS_CONTROL|MODEL_ELEMENT_PLACEHOLDER"] attribute double playbackRate;
++    [Conditional="MODEL_ELEMENT_ANIMATIONS_CONTROL|MODEL_ELEMENT_PLACEHOLDER"] readonly attribute double duration;
++    [Conditional="MODEL_ELEMENT_ANIMATIONS_CONTROL|MODEL_ELEMENT_PLACEHOLDER"] readonly attribute boolean paused;
++    [Conditional="MODEL_ELEMENT_ANIMATIONS_CONTROL|MODEL_ELEMENT_PLACEHOLDER"] Promise<undefined> play();
++    [Conditional="MODEL_ELEMENT_ANIMATIONS_CONTROL|MODEL_ELEMENT_PLACEHOLDER"] Promise<undefined> pause();
++    [Conditional="MODEL_ELEMENT_ANIMATIONS_CONTROL|MODEL_ELEMENT_PLACEHOLDER"] attribute double currentTime;
+ 
+-    [Conditional=MODEL_ELEMENT_STAGE_MODE, Reflect] attribute DOMString stageMode;
++    [Conditional="MODEL_ELEMENT_STAGE_MODE|MODEL_ELEMENT_PLACEHOLDER", Reflect] attribute DOMString stageMode;
+ 
+-    [Conditional=MODEL_ELEMENT_ENVIRONMENT_MAP, CEReactions=NotNeeded, ReflectURL] attribute USVString environmentMap;
+-    [Conditional=MODEL_ELEMENT_ENVIRONMENT_MAP] readonly attribute Promise<undefined> environmentMapReady;
++    [Conditional="MODEL_ELEMENT_ENVIRONMENT_MAP|MODEL_ELEMENT_PLACEHOLDER", CEReactions=NotNeeded, ReflectURL] attribute USVString environmentMap;
++    [Conditional="MODEL_ELEMENT_ENVIRONMENT_MAP|MODEL_ELEMENT_PLACEHOLDER"] readonly attribute Promise<undefined> environmentMapReady;
+ 
+     [Conditional=MODEL_ELEMENT_PORTAL, EnabledBySetting=ModelProcessEnabled&ModelNoPortalAttributeEnabled, Reflect] attribute boolean noportal;
+ 
+--- a/Source/WebCore/html/HTMLTagNames.in
++++ b/Source/WebCore/html/HTMLTagNames.in
+@@ -84,7 +84,7 @@ marquee
+ menu
+ meta
+ meter interfaceName=HTMLMeterElement
+-model interfaceName=HTMLModelElement, conditional=MODEL_ELEMENT, settingsConditional=modelElementEnabled
++model interfaceName=HTMLModelElement, conditional=MODEL_ELEMENT_BINDINGS, settingsConditional=modelElementEnabled
+ nav interfaceName=HTMLElement
+ nobr interfaceName=HTMLElement
+ noembed interfaceName=HTMLElement
+--- a/Source/WebCore/rendering/RenderObject.h
++++ b/Source/WebCore/rendering/RenderObject.h
+@@ -149,7 +149,7 @@ public:
+         Media,
+         MenuList,
+         Meter,
+-#if ENABLE(MODEL_ELEMENT)
++#if ENABLE(MODEL_ELEMENT_BINDINGS)
+         Model,
+ #endif
+         MultiColumnFlow,

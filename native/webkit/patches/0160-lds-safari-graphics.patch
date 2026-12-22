@@ -1,0 +1,541 @@
+Subject: [PATCH] LDS: select Safari GPU error inheritance, WebGL colors and browser attributes
+
+--- a/Source/WebCore/CMakeLists.txt
++++ b/Source/WebCore/CMakeLists.txt
+@@ -1929,6 +1929,7 @@ list(APPEND WebCore_NON_SVG_IDL_FILES
+     Modules/WebGPU/GPUTextureViewDimension.idl
+     Modules/WebGPU/GPUUncapturedErrorEvent.idl
+     Modules/WebGPU/GPUUncapturedErrorEventInit.idl
++    Modules/WebGPU/GPUError.idl
+     Modules/WebGPU/GPUValidationError.idl
+     Modules/WebGPU/GPUVertexAttribute.idl
+     Modules/WebGPU/GPUVertexBufferLayout.idl
+--- a/Source/WebCore/Headers.cmake
++++ b/Source/WebCore/Headers.cmake
+@@ -60,6 +60,7 @@ set(WebCore_PRIVATE_FRAMEWORK_HEADERS
+     Modules/WebGPU/GPUDeviceLostInfo.h
+     Modules/WebGPU/GPUDeviceLostReason.h
+     Modules/WebGPU/GPUError.h
++    Modules/WebGPU/GPUErrorVariant.h
+     Modules/WebGPU/GPUErrorFilter.h
+     Modules/WebGPU/GPUExtent3DDict.h
+     Modules/WebGPU/GPUExternalTexture.h
+--- a/Source/WebCore/Modules/WebGPU/GPUAdapterInfo.idl
++++ b/Source/WebCore/Modules/WebGPU/GPUAdapterInfo.idl
+@@ -36,6 +36,6 @@ interface GPUAdapterInfo {
+     readonly attribute DOMString device;
+     readonly attribute DOMString description;
+     readonly attribute boolean isFallbackAdapter;
+-    readonly attribute unsigned long subgroupMinSize;
+-    readonly attribute unsigned long subgroupMaxSize;
++    [EnabledByDeprecatedGlobalSetting=LdsSubgroupsEnabled] readonly attribute unsigned long subgroupMinSize;
++    [EnabledByDeprecatedGlobalSetting=LdsSubgroupsEnabled] readonly attribute unsigned long subgroupMaxSize;
+ };
+--- a/Source/WebCore/Modules/WebGPU/GPUDevice.cpp
++++ b/Source/WebCore/Modules/WebGPU/GPUDevice.cpp
+@@ -670,16 +670,16 @@ void GPUDevice::pushErrorScope(GPUErrorFilter errorFilter)
+     m_backing->pushErrorScope(convertToBacking(errorFilter));
+ }
+ 
+-static GPUError createGPUErrorFromWebGPUError(auto& webGPUError)
++static GPUErrorVariant createGPUErrorFromWebGPUError(auto& webGPUError)
+ {
+     return WTF::switchOn(WTF::move(*webGPUError),
+-        [](Ref<WebGPU::OutOfMemoryError>&& outOfMemoryError) -> GPUError {
++        [](Ref<WebGPU::OutOfMemoryError>&& outOfMemoryError) -> GPUErrorVariant {
+             return GPUOutOfMemoryError::create(WTF::move(outOfMemoryError));
+         },
+-        [](Ref<WebGPU::ValidationError>&& validationError) -> GPUError {
++        [](Ref<WebGPU::ValidationError>&& validationError) -> GPUErrorVariant {
+             return GPUValidationError::create(WTF::move(validationError));
+         },
+-        [](Ref<WebGPU::InternalError>&& internalError) -> GPUError {
++        [](Ref<WebGPU::InternalError>&& internalError) -> GPUErrorVariant {
+             return GPUInternalError::create(WTF::move(internalError));
+         }
+     );
+--- a/Source/WebCore/Modules/WebGPU/GPUDevice.h
++++ b/Source/WebCore/Modules/WebGPU/GPUDevice.h
+@@ -31,7 +31,7 @@
+ #include "GPUBindGroupEntry.h"
+ #include "GPUComputePipeline.h"
+ #include "GPUDeviceLostInfo.h"
+-#include "GPUError.h"
++#include "GPUErrorVariant.h"
+ #include "GPUErrorFilter.h"
+ #include "GPURenderPipeline.h"
+ #include "GPUQueue.h"
+--- a/Source/WebCore/Modules/WebGPU/GPUDeviceError.idl
++++ b/Source/WebCore/Modules/WebGPU/GPUDeviceError.idl
+@@ -26,10 +26,9 @@
+ // https://gpuweb.github.io/gpuweb/#ref-for-gpudevice⑤⓪
+ 
+ // https://bugs.webkit.org/show_bug.cgi?id=232548 This shouldn't need to be here.
+-// FIXME:  https://bugs.webkit.org/show_bug.cgi?id=253744 - GPUError should be its own type
+-typedef (GPUOutOfMemoryError or GPUValidationError or GPUInternalError) GPUError;
++typedef (GPUOutOfMemoryError or GPUValidationError or GPUInternalError) GPUErrorVariant;
+ 
+ partial interface GPUDevice {
+     undefined pushErrorScope(GPUErrorFilter filter);
+-    Promise<GPUError?> popErrorScope();
++    Promise<GPUErrorVariant?> popErrorScope();
+ };
+--- a/Source/WebCore/Modules/WebGPU/GPUError.h
++++ b/Source/WebCore/Modules/WebGPU/GPUError.h
+@@ -25,13 +25,17 @@
+ 
+ #pragma once
+ 
+-#include "GPUInternalError.h"
+-#include "GPUOutOfMemoryError.h"
+-#include "GPUValidationError.h"
+-#include <wtf/RefPtr.h>
++#include <wtf/RefCounted.h>
++#include <wtf/text/WTFString.h>
+ 
+ namespace WebCore {
+ 
+-using GPUError = Variant<Ref<GPUOutOfMemoryError>, Ref<GPUValidationError>, Ref<GPUInternalError>>;
++class GPUError : public RefCounted<GPUError> {
++public:
++    enum class Kind : uint8_t { Internal, OutOfMemory, Validation };
++    virtual Kind kind() const = 0;
++    virtual ~GPUError() = default;
++    virtual const String& message() const LIFETIME_BOUND = 0;
++};
+ 
+ }
+--- /dev/null
++++ b/Source/WebCore/Modules/WebGPU/GPUError.idl
+@@ -0,0 +1,8 @@
++[
++    EnabledBySetting=WebGPUEnabled,
++    EnabledByDeprecatedGlobalSetting=LdsGPUErrorEnabled,
++    Exposed=(Window,Worker),
++    SecureContext
++] interface GPUError {
++    readonly attribute DOMString message;
++};
+--- /dev/null
++++ b/Source/WebCore/Modules/WebGPU/GPUErrorVariant.h
+@@ -0,0 +1,37 @@
++/*
++ * Copyright (C) 2021-2023 Apple Inc. All rights reserved.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY APPLE INC. AND ITS CONTRIBUTORS ``AS IS''
++ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
++ * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL APPLE INC. OR ITS CONTRIBUTORS
++ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
++ * THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#pragma once
++
++#include "GPUInternalError.h"
++#include "GPUOutOfMemoryError.h"
++#include "GPUValidationError.h"
++#include <wtf/RefPtr.h>
++
++namespace WebCore {
++
++using GPUErrorVariant = Variant<Ref<GPUOutOfMemoryError>, Ref<GPUValidationError>, Ref<GPUInternalError>>;
++
++}
+--- a/Source/WebCore/Modules/WebGPU/GPUInternalError.h
++++ b/Source/WebCore/Modules/WebGPU/GPUInternalError.h
+@@ -25,6 +25,8 @@
+ 
+ #pragma once
+ 
++#include "GPUError.h"
++
+ #include "WebGPUInternalError.h"
+ #include <wtf/Ref.h>
+ #include <wtf/RefCounted.h>
+@@ -32,8 +34,10 @@
+ 
+ namespace WebCore {
+ 
+-class GPUInternalError : public RefCounted<GPUInternalError> {
++class GPUInternalError final : public GPUError {
+ public:
++    Kind kind() const final { return Kind::Internal; }
++
+     static Ref<GPUInternalError> create(String&& message)
+     {
+         return adoptRef(*new GPUInternalError(WTF::move(message)));
+@@ -44,9 +48,9 @@ public:
+         return adoptRef(*new GPUInternalError(WTF::move(backing)));
+     }
+ 
+-    ~GPUInternalError();
++    ~GPUInternalError() final;
+ 
+-    const String& NODELETE message() const LIFETIME_BOUND;
++    const String& NODELETE message() const LIFETIME_BOUND final;
+ 
+     WebGPU::InternalError* backing() { return m_backing.get(); }
+     const WebGPU::InternalError* backing() const { return m_backing.get(); }
+@@ -61,3 +65,7 @@ private:
+ };
+ 
+ }
++
++SPECIALIZE_TYPE_TRAITS_BEGIN(WebCore::GPUInternalError)
++    static bool isType(const WebCore::GPUError& error) { return error.kind() == WebCore::GPUError::Kind::Internal; }
++SPECIALIZE_TYPE_TRAITS_END()
+--- a/Source/WebCore/Modules/WebGPU/GPUInternalError.idl
++++ b/Source/WebCore/Modules/WebGPU/GPUInternalError.idl
+@@ -28,8 +28,8 @@
+     Exposed=(Window,Worker),
+     SecureContext
+ ]
+-interface GPUInternalError {
++interface GPUInternalError : GPUError {
+     constructor(DOMString message);
+-    readonly attribute DOMString message;
++    [EnabledByDeprecatedGlobalSetting=LdsNoGPUErrorEnabled] readonly attribute DOMString message;
+     readonly attribute DOMString stack;
+ };
+--- a/Source/WebCore/Modules/WebGPU/GPUOutOfMemoryError.h
++++ b/Source/WebCore/Modules/WebGPU/GPUOutOfMemoryError.h
+@@ -25,6 +25,8 @@
+ 
+ #pragma once
+ 
++#include "GPUError.h"
++
+ #include "WebGPUOutOfMemoryError.h"
+ #include <wtf/RefCounted.h>
+ #include <wtf/RefPtr.h>
+@@ -32,8 +34,10 @@
+ 
+ namespace WebCore {
+ 
+-class GPUOutOfMemoryError : public RefCounted<GPUOutOfMemoryError> {
++class GPUOutOfMemoryError final : public GPUError {
+ public:
++    Kind kind() const final { return Kind::OutOfMemory; }
++
+     static Ref<GPUOutOfMemoryError> create(String&& message)
+     {
+         return adoptRef(*new GPUOutOfMemoryError(WTF::move(message)));
+@@ -44,7 +48,7 @@ public:
+         return adoptRef(*new GPUOutOfMemoryError(WTF::move(backing)));
+     }
+ 
+-    const String& message() const LIFETIME_BOUND { return m_message; }
++    const String& message() const LIFETIME_BOUND final { return m_message; }
+ 
+     WebGPU::OutOfMemoryError* backing() { return m_backing.get(); }
+     const WebGPU::OutOfMemoryError* backing() const { return m_backing.get(); }
+@@ -65,3 +69,7 @@ private:
+ };
+ 
+ }
++
++SPECIALIZE_TYPE_TRAITS_BEGIN(WebCore::GPUOutOfMemoryError)
++    static bool isType(const WebCore::GPUError& error) { return error.kind() == WebCore::GPUError::Kind::OutOfMemory; }
++SPECIALIZE_TYPE_TRAITS_END()
+--- a/Source/WebCore/Modules/WebGPU/GPUOutOfMemoryError.idl
++++ b/Source/WebCore/Modules/WebGPU/GPUOutOfMemoryError.idl
+@@ -30,7 +30,7 @@
+     Exposed=(Window,Worker),
+     SecureContext
+ ]
+-interface GPUOutOfMemoryError {
++interface GPUOutOfMemoryError : GPUError {
+     constructor(DOMString message);
+-    readonly attribute DOMString message;
++    [EnabledByDeprecatedGlobalSetting=LdsNoGPUErrorEnabled] readonly attribute DOMString message;
+ };
+--- a/Source/WebCore/Modules/WebGPU/GPUTexture.h
++++ b/Source/WebCore/Modules/WebGPU/GPUTexture.h
+@@ -25,6 +25,8 @@
+ 
+ #pragma once
+ 
++#include "GPUTextureViewDimension.h"
++
+ #include "GPUIntegralTypes.h"
+ #include "GPUTextureAspect.h"
+ #include "GPUTextureDimension.h"
+@@ -63,6 +65,8 @@ public:
+ 
+     WebGPU::Texture& backing() { return m_backing; }
+     const WebGPU::Texture& backing() const { return m_backing; }
++    // The core WebGPU profile has no compatibility-mode view restriction.
++    std::optional<GPUTextureViewDimension> textureBindingViewDimension() const { return std::nullopt; }
+     GPUTextureFormat format() const { return m_format; }
+ 
+     GPUIntegerCoordinateOut NODELETE width() const;
+--- a/Source/WebCore/Modules/WebGPU/GPUTexture.idl
++++ b/Source/WebCore/Modules/WebGPU/GPUTexture.idl
+@@ -41,6 +41,7 @@ interface GPUTexture {
+     readonly attribute GPUIntegerCoordinateOut mipLevelCount;
+     readonly attribute GPUSize32Out sampleCount;
+     readonly attribute GPUTextureDimension dimension;
++    [EnabledByDeprecatedGlobalSetting=LdsGPUViewEnabled] readonly attribute GPUTextureViewDimension? textureBindingViewDimension;
+     readonly attribute GPUTextureFormat format;
+     readonly attribute GPUFlagsConstant usage;
+ };
+--- a/Source/WebCore/Modules/WebGPU/GPUUncapturedErrorEvent.cpp
++++ b/Source/WebCore/Modules/WebGPU/GPUUncapturedErrorEvent.cpp
+@@ -38,7 +38,7 @@ GPUUncapturedErrorEvent::GPUUncapturedErrorEvent(const AtomString& type, GPUUnca
+ {
+ }
+ 
+-GPUError GPUUncapturedErrorEvent::error() const
++GPUErrorVariant GPUUncapturedErrorEvent::error() const
+ {
+     return m_uncapturedErrorEventInit.error;
+ }
+--- a/Source/WebCore/Modules/WebGPU/GPUUncapturedErrorEvent.h
++++ b/Source/WebCore/Modules/WebGPU/GPUUncapturedErrorEvent.h
+@@ -26,7 +26,7 @@
+ #pragma once
+ 
+ #include "Event.h"
+-#include "GPUError.h"
++#include "GPUErrorVariant.h"
+ #include "GPUUncapturedErrorEventInit.h"
+ #include "WebGPUUncapturedErrorEvent.h"
+ #include <wtf/Ref.h>
+@@ -45,7 +45,7 @@ public:
+         return adoptRef(*new GPUUncapturedErrorEvent(type, WTF::move(gpuUncapturedErrorEventInitDict)));
+     }
+ 
+-    GPUError error() const;
++    GPUErrorVariant error() const;
+ 
+ private:
+     GPUUncapturedErrorEvent(const AtomString&, GPUUncapturedErrorEventInit&&);
+--- a/Source/WebCore/Modules/WebGPU/GPUUncapturedErrorEvent.idl
++++ b/Source/WebCore/Modules/WebGPU/GPUUncapturedErrorEvent.idl
+@@ -26,8 +26,7 @@
+ // https://gpuweb.github.io/gpuweb/#gpuuncapturederrorevent
+ 
+ // https://bugs.webkit.org/show_bug.cgi?id=232548 This shouldn't need to be here.
+-// FIXME:  https://bugs.webkit.org/show_bug.cgi?id=253744 - GPUError should be its own type
+-typedef (GPUOutOfMemoryError or GPUValidationError or GPUInternalError) GPUError;
++typedef (GPUOutOfMemoryError or GPUValidationError or GPUInternalError) GPUErrorVariant;
+ 
+ [
+     EnabledBySetting=WebGPUEnabled,
+@@ -39,5 +38,5 @@ interface GPUUncapturedErrorEvent : Event {
+         [AtomString] DOMString type,
+         GPUUncapturedErrorEventInit gpuUncapturedErrorEventInitDict
+     );
+-    readonly attribute GPUError error;
++    readonly attribute GPUErrorVariant error;
+ };
+--- a/Source/WebCore/Modules/WebGPU/GPUUncapturedErrorEventInit.h
++++ b/Source/WebCore/Modules/WebGPU/GPUUncapturedErrorEventInit.h
+@@ -26,13 +26,13 @@
+ #pragma once
+ 
+ #include "EventInit.h"
+-#include "GPUError.h"
++#include "GPUErrorVariant.h"
+ #include "WebGPUUncapturedErrorEventInit.h"
+ 
+ namespace WebCore {
+ 
+ struct GPUUncapturedErrorEventInit : public EventInit {
+-    GPUError error;
++    GPUErrorVariant error;
+ };
+ 
+ }
+--- a/Source/WebCore/Modules/WebGPU/GPUUncapturedErrorEventInit.idl
++++ b/Source/WebCore/Modules/WebGPU/GPUUncapturedErrorEventInit.idl
+@@ -26,11 +26,10 @@
+ // https://gpuweb.github.io/gpuweb/#dictdef-gpuuncapturederroreventinit
+ 
+ // https://bugs.webkit.org/show_bug.cgi?id=232548 This shouldn't need to be here.
+-// FIXME:  https://bugs.webkit.org/show_bug.cgi?id=253744 - GPUError should be its own type
+-typedef (GPUOutOfMemoryError or GPUValidationError or GPUInternalError) GPUError;
++typedef (GPUOutOfMemoryError or GPUValidationError or GPUInternalError) GPUErrorVariant;
+ 
+ [
+     EnabledBySetting=WebGPUEnabled,
+ ] dictionary GPUUncapturedErrorEventInit : EventInit {
+-    required GPUError error;
++    required GPUErrorVariant error;
+ };
+--- a/Source/WebCore/Modules/WebGPU/GPUValidationError.h
++++ b/Source/WebCore/Modules/WebGPU/GPUValidationError.h
+@@ -25,6 +25,8 @@
+ 
+ #pragma once
+ 
++#include "GPUError.h"
++
+ #include "WebGPUValidationError.h"
+ #include <wtf/Ref.h>
+ #include <wtf/RefCounted.h>
+@@ -32,8 +34,10 @@
+ 
+ namespace WebCore {
+ 
+-class GPUValidationError : public RefCounted<GPUValidationError> {
++class GPUValidationError final : public GPUError {
+ public:
++    Kind kind() const final { return Kind::Validation; }
++
+     static Ref<GPUValidationError> create(String&& message)
+     {
+         return adoptRef(*new GPUValidationError(WTF::move(message)));
+@@ -44,9 +48,9 @@ public:
+         return adoptRef(*new GPUValidationError(WTF::move(backing)));
+     }
+ 
+-    ~GPUValidationError();
++    ~GPUValidationError() final;
+ 
+-    const String& NODELETE message() const LIFETIME_BOUND;
++    const String& NODELETE message() const LIFETIME_BOUND final;
+ 
+     WebGPU::ValidationError* backing() { return m_backing.get(); }
+     const WebGPU::ValidationError* backing() const { return m_backing.get(); }
+@@ -61,3 +65,7 @@ private:
+ };
+ 
+ }
++
++SPECIALIZE_TYPE_TRAITS_BEGIN(WebCore::GPUValidationError)
++    static bool isType(const WebCore::GPUError& error) { return error.kind() == WebCore::GPUError::Kind::Validation; }
++SPECIALIZE_TYPE_TRAITS_END()
+--- a/Source/WebCore/Modules/WebGPU/GPUValidationError.idl
++++ b/Source/WebCore/Modules/WebGPU/GPUValidationError.idl
+@@ -28,8 +28,8 @@
+     Exposed=(Window,Worker),
+     SecureContext
+ ]
+-interface GPUValidationError {
++interface GPUValidationError : GPUError {
+     constructor(DOMString message);
+-    readonly attribute DOMString message;
++    [EnabledByDeprecatedGlobalSetting=LdsNoGPUErrorEnabled] readonly attribute DOMString message;
+     readonly attribute DOMString stack;
+ };
+--- a/Source/WebCore/bindings/scripts/CodeGeneratorJS.pm
++++ b/Source/WebCore/bindings/scripts/CodeGeneratorJS.pm
+@@ -5211,6 +5211,7 @@ sub GenerateImplementation
+         my $runtimeEnableConditionalString = GenerateRuntimeEnableConditionalString($interface, $attribute, "realm()", 1);        my $attributeName = $attribute->name;
+         my $getter = GetAttributeGetterName($interface, $className, $attribute);
+         my $setter = IsReadonly($attribute) || $codeGenerator->IsConstructorType($attribute->type) ? "nullptr" : GetAttributeSetterName($interface, $className, $attribute);
++        $setter = "DeprecatedGlobalSettings::ldsBrowserReadonlyEnabled() ? nullptr : $setter" if $className eq "JSDOMWindow" && $attributeName eq "browser";
+         my $jscAttributes = StringifyJSCAttributes(GetJSCAttributesForAttribute($interface, $attribute));
+         my $isPrivateAndPublic = $attribute->extendedAttributes->{PublicIdentifier} && $attribute->extendedAttributes->{PrivateIdentifier};
+ 
+@@ -5354,7 +5355,12 @@ sub GenerateImplementation
+         push(@implContent, "{\n");
+         if ($interface->parentType) {
+             my $parentClassNameForPrototype = "JS" . $interface->parentType->name;
+-            push(@implContent, "    auto* structure = ${className}Prototype::createStructure(vm, &globalObject, ${parentClassNameForPrototype}::prototype(vm, globalObject));\n");
++            my $parentPrototype = "${parentClassNameForPrototype}::prototype(vm, globalObject)";
++            if ($parentClassNameForPrototype eq "JSGPUError") {
++                AddToImplIncludes("<JavaScriptCore/ObjectPrototype.h>");
++                $parentPrototype = "DeprecatedGlobalSettings::ldsGPUErrorEnabled() ? $parentPrototype : static_cast<JSObject*>(globalObject.objectPrototype())";
++            }
++            push(@implContent, "    auto* structure = ${className}Prototype::createStructure(vm, &globalObject, $parentPrototype);\n");
+             push(@implContent, "    structure->setMayBePrototype(true);\n");
+             push(@implContent, "    return ${className}Prototype::create(vm, &globalObject, structure);\n");
+         } else {
+@@ -8956,6 +8962,10 @@ sub GenerateConstructorHelperMethods
+ 
+     if (!$generatingLegacyFactoryFunction and $interface->parentType) {
+         my $parentClassName = "JS" . $interface->parentType->name;
++        if ($parentClassName eq "JSGPUError") {
++            AddToImplIncludes("<JavaScriptCore/FunctionPrototype.h>");
++            push(@$outputArray, "    if (!DeprecatedGlobalSettings::ldsGPUErrorEnabled())\n        return globalObject.functionPrototype();\n");
++        }
+         push(@$outputArray, "    return ${parentClassName}::getConstructor(vm, &globalObject);\n");
+     } elsif (ShouldUseOrdinaryObjectPrototype($interface)) {
+         AddToImplIncludes("<JavaScriptCore/ObjectPrototype.h>");
+--- a/Source/WebCore/html/canvas/WebGLRenderingContextBase.idl
++++ b/Source/WebCore/html/canvas/WebGLRenderingContextBase.idl
+@@ -480,9 +480,7 @@ typedef (HTMLCanvasElement) WebGLCanvas;
+     readonly attribute GLsizei drawingBufferWidth;
+     readonly attribute GLsizei drawingBufferHeight;
+ 
+-#if defined(ENABLE_PREDEFINED_COLOR_SPACE_DISPLAY_P3) && ENABLE_PREDEFINED_COLOR_SPACE_DISPLAY_P3
+-    [EnabledBySetting=CanvasColorSpaceEnabled] attribute PredefinedColorSpace drawingBufferColorSpace;
+-#endif
++    [Conditional=PREDEFINED_COLOR_SPACE_DISPLAY_P3, EnabledBySetting=CanvasColorSpaceEnabled] attribute PredefinedColorSpace drawingBufferColorSpace;
+ 
+     undefined activeTexture(GLenum texture);
+     undefined attachShader(WebGLProgram program, WebGLShader shader);
+--- a/Source/WebCore/page/DeprecatedGlobalSettings.cpp
++++ b/Source/WebCore/page/DeprecatedGlobalSettings.cpp
+@@ -163,6 +163,30 @@ static bool ldsSafariKey(const char* enabled, const char* disabled, bool fallbac
+     return fallback;
+ }
+ 
++bool DeprecatedGlobalSettings::ldsGPUErrorEnabled()
++{
++    static const bool enabled = ldsSafariKey("+NativeGPUError,", "-NativeGPUError,", false);
++    return enabled;
++}
++
++bool DeprecatedGlobalSettings::ldsGPUViewEnabled()
++{
++    static const bool enabled = ldsSafariKey("+NativeGPUView,", "-NativeGPUView,", false);
++    return enabled;
++}
++
++bool DeprecatedGlobalSettings::ldsSubgroupsEnabled()
++{
++    static const bool enabled = ldsSafariKey("+NativeSubgroups,", "-NativeSubgroups,", true);
++    return enabled;
++}
++
++bool DeprecatedGlobalSettings::ldsBrowserReadonlyEnabled()
++{
++    static const bool enabled = ldsSafariKey("+NativeBrowserReadonly,", "-NativeBrowserReadonly,", false);
++    return enabled;
++}
++
+ bool DeprecatedGlobalSettings::ldsSVGEnabled()
+ {
+     static const bool enabled = ldsSafariKey("+NativeSVG,", "-NativeSVG,", ldsBeforeSafari27());
+--- a/Source/WebCore/page/DeprecatedGlobalSettings.h
++++ b/Source/WebCore/page/DeprecatedGlobalSettings.h
+@@ -114,6 +114,11 @@ public:
+ 
+     // LDS device-lab: Safari's API set (native/webkit 0030-0032), from the web process environment; unset: absent.
+     static bool ldsSafari27Enabled();
++    static bool ldsGPUErrorEnabled();
++    static bool ldsNoGPUErrorEnabled() { return !ldsGPUErrorEnabled(); }
++    static bool ldsGPUViewEnabled();
++    static bool ldsSubgroupsEnabled();
++    static bool ldsBrowserReadonlyEnabled();
+     static bool ldsSVGEnabled();
+     static bool ldsQuotaEnabled();
+     static bool ldsPayErrorEnabled();
+--- a/Source/WebCore/Sources.txt
++++ b/Source/WebCore/Sources.txt
+@@ -4319,6 +4319,7 @@ JSGPUDeviceLost.cpp
+ JSGPUDeviceLostInfo.cpp
+ JSGPUDeviceLostReason.cpp
+ JSGPUDeviceUncapturedError.cpp
++JSGPUError.cpp
+ JSGPUErrorFilter.cpp
+ JSGPUExtent3DDict.cpp
+ JSGPUExternalTexture.cpp

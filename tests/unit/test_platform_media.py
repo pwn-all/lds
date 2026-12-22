@@ -8,7 +8,7 @@ import json
 import pytest
 from pydantic import ValidationError
 
-from lds.devicelab.report import _same, observed
+from lds.devicelab.report import UNOBSERVED_DEEP, _same, build_report, observed
 from lds.devicelab.resolve import EDITING_PROBE, codec_of, predicted_media_caps
 from lds.devicelab.schemas import DeviceSnapshotDoc, ExpectedRow
 from lds.runtime.browser import emulation
@@ -606,6 +606,11 @@ def test_packed_color_storage_follows_each_captured_format():
     r, rows = gpu_plan(doc, host(no_gpu(), ALL))
     row = rows["gpu.extra_parameters"]
     assert _same(row, observed(doc, row), doc, r.env, "", None)
+    # a session's own page does not read it: information, never another value
+    for seen, result in ((doc, "APPLIED"), (pixel(), "INFO")):
+        rep = {x["parameter"]: x for x in build_report([row], seen, r.env, "", None, None)["rows"]}
+        assert rep["gpu.extra_parameters"]["result"] == result
+    assert rep["gpu.extra_parameters"]["reason"].endswith(UNOBSERVED_DEEP)
     e = r.env.model_copy(update={"webgl": "swiftshader"})
     modes = switches(e)["lds-swiftshader"].split(",")
     assert [m for m in modes if m.startswith("rgba8_")] == ["rgba8_4444"]

@@ -41,6 +41,7 @@ from lds.devicelab.resolve import (
     webauthn_view,
 )
 from lds.devicelab.schemas import CATEGORIES, DeviceSnapshotDoc, ExpectedRow, ReportResult, ReportRow
+from lds.devicelab.validator import DEEP
 from lds.diagnostics.service import ICU_LEGACY, _fonts_match
 from lds.runtime.browser import emulation
 from lds.schemas.environment import BrowserEnvironmentConfig, expand_version
@@ -532,6 +533,8 @@ def build_report(
         if row.plan == "APPLY" and row.parameter == "fonts.platform":
             result = "INFO"  # passed by its switch; its effect is what render.text_metrics and canvas_text compare
             reason += "; its effect is checked by render.text_metrics and render.canvas_text"
+        if row.plan == "APPLY" and seen is None and row.parameter in DEEP_PARAMETERS:
+            result, reason = "INFO", f"{reason}; {UNOBSERVED_DEEP}"
         if row.plan == "APPLY" and row.parameter == TLS_TAI and seen is None:  # no echo is no other value
             result, reason = "INFO", f"{reason}; {UNOBSERVED_HELLO}"
         if result == "APPLIED" and row.parameter == "client_hints":
@@ -664,6 +667,8 @@ TZ_ENGINE = "browser.timezone_engine"
 IFRAME_PARITY = "browser.iframe_parity"
 OWN_EQUAL = "the engine's own value equals the device's; LDS changes nothing"
 TLS_HELLO_EQUAL = "the session's ClientHello, Trust Anchor IDs off, equals the device's; LDS changes nothing else"
+DEEP_PARAMETERS = frozenset(f"{category}.{name}" for category, names in DEEP.items() for name in names)
+UNOBSERVED_DEEP = "applied, not measured: only the public capture page reads it, once, after its runs"
 UNOBSERVED_HELLO = (
     "the session's capture did not observe its ClientHello (no network echo: Settings → Diagnostics tls_echo_url)"
 )

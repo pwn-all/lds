@@ -1,0 +1,282 @@
+LDS-Features: webrtc_hevc
+--- a/third_party/webrtc/modules/video_coding/codecs/h264/include/h264.h
++++ b/third_party/webrtc/modules/video_coding/codecs/h264/include/h264.h
+@@ -70,6 +70,10 @@
+     const Environment& env,
+     H264EncoderSettings settings = {});
+ 
++// Patch 0150. Optional HEVC decoder in the same FFmpeg build.
++RTC_EXPORT bool LdsHasHevcDecoder();
++RTC_EXPORT std::unique_ptr<VideoDecoder> CreateLdsHevcDecoder();
++
+ class RTC_EXPORT H264Decoder : public VideoDecoder {
+  public:
+   static std::unique_ptr<H264Decoder> Create();
+--- a/third_party/webrtc/modules/video_coding/codecs/h264/h264.cc
++++ b/third_party/webrtc/modules/video_coding/codecs/h264/h264.cc
+@@ -129,6 +129,13 @@
+ 
+   std::vector<SdpVideoFormat> supportedCodecs = SupportedH264Codecs();
+ 
++  // Patch 0150. Receive-only High in single-NAL mode.
++  if (base::CommandLine::InitializedForCurrentProcess() &&
++      base::CommandLine::ForCurrentProcess()->HasSwitch("lds-webrtc-codecs")) {
++    supportedCodecs.push_back(CreateH264Format(
++        H264Profile::kProfileHigh, H264Level::kLevel3_1, "0"));
++  }
++
+   // OpenH264 doesn't yet support High Predictive 4:4:4 encoding but it does
+   // support decoding.
+   supportedCodecs.push_back(CreateH264Format(
+@@ -188,6 +195,11 @@
+ #endif
+ }
+ 
++#if !defined(WEBRTC_USE_H264)
++bool LdsHasHevcDecoder() { return false; }
++std::unique_ptr<VideoDecoder> CreateLdsHevcDecoder() { return nullptr; }
++#endif
++
+ bool H264Decoder::IsSupported() {
+   return IsH264CodecSupported();
+ }
+--- a/third_party/webrtc/modules/video_coding/codecs/h264/h264_decoder_impl.cc
++++ b/third_party/webrtc/modules/video_coding/codecs/h264/h264_decoder_impl.cc
+@@ -26,6 +26,7 @@
+ #include <array>
+ #include <cstddef>
+ #include <cstdint>
++#include <cstring>
+ #include <limits>
+ #include <memory>
+ #include <optional>
+@@ -82,8 +83,109 @@
+   return packet;
+ }
+ 
++// Patch 0150. RTP depacketization supplies Annex B access units. FFmpeg
++// owns the reference pictures, including their alignment and padding.
++class LdsHevcDecoder final : public VideoDecoder {
++ public:
++  bool Configure(const Settings& settings) override {
++    Release();
++    if (settings.codec_type() != kVideoCodecH265)
++      return false;
++    const AVCodec* codec = avcodec_find_decoder(AV_CODEC_ID_HEVC);
++    if (!codec)
++      return false;
++    context_.reset(avcodec_alloc_context3(codec));
++    if (!context_)
++      return false;
++    context_->thread_count = 1;
++    context_->max_pixels = 8192 * 4320;
++    if (avcodec_open2(context_.get(), codec, nullptr) < 0) {
++      Release();
++      return false;
++    }
++    return true;
++  }
++
++  int32_t RegisterDecodeCompleteCallback(DecodedImageCallback* callback) override {
++    callback_ = callback;
++    return WEBRTC_VIDEO_CODEC_OK;
++  }
++
++  int32_t Release() override {
++    context_.reset();
++    return WEBRTC_VIDEO_CODEC_OK;
++  }
++
++  const char* ImplementationName() const override { return "FFmpeg"; }
++
++  int32_t Decode(const EncodedImage& image, int64_t) override {
++    if (!context_ || !callback_)
++      return WEBRTC_VIDEO_CODEC_UNINITIALIZED;
++    if (!image.data() || !image.size() ||
++        image.size() > std::numeric_limits<int>::max() - AV_INPUT_BUFFER_PADDING_SIZE)
++      return WEBRTC_VIDEO_CODEC_ERR_PARAMETER;
++
++    // EncodedImage does not guarantee AV_INPUT_BUFFER_PADDING_SIZE bytes.
++    ScopedAVPacket packet = MakeScopedAVPacket();
++    if (!packet || av_new_packet(packet.get(), static_cast<int>(image.size())) < 0)
++      return WEBRTC_VIDEO_CODEC_ERROR;
++    std::memcpy(packet->data, image.data(), image.size());
++    packet->pts = image.RtpTimestamp();
++    if (avcodec_send_packet(context_.get(), packet.get()) < 0)
++      return WEBRTC_VIDEO_CODEC_ERROR;
++
++    int32_t status = WEBRTC_VIDEO_CODEC_NO_OUTPUT;
++    for (;;) {
++      std::shared_ptr<AVFrame> f(av_frame_alloc(), AVFrameDeleter{});
++      if (!f)
++        return WEBRTC_VIDEO_CODEC_ERROR;
++      int result = avcodec_receive_frame(context_.get(), f.get());
++      if (result == AVERROR(EAGAIN))
++        return status;
++      if (result < 0)
++        return WEBRTC_VIDEO_CODEC_ERROR;
++
++      // Hold the AVFrame until the last consumer releases the planes.
++      scoped_refptr<VideoFrameBuffer> buffer;
++      if (f->format == AV_PIX_FMT_YUV420P || f->format == AV_PIX_FMT_YUVJ420P) {
++        buffer = WrapI420Buffer(f->width, f->height, f->data[0], f->linesize[0],
++                               f->data[1], f->linesize[1], f->data[2],
++                               f->linesize[2], [f] {});
++      } else if (f->format == AV_PIX_FMT_YUV420P10LE) {
++        buffer = WrapI010Buffer(
++            f->width, f->height,
++            reinterpret_cast<const uint16_t*>(f->data[0]), f->linesize[0] / 2,
++            reinterpret_cast<const uint16_t*>(f->data[1]), f->linesize[1] / 2,
++            reinterpret_cast<const uint16_t*>(f->data[2]), f->linesize[2] / 2,
++            [f] {});
++      } else {
++        return WEBRTC_VIDEO_CODEC_ERROR;
++      }
++      VideoFrame frame = VideoFrame::Builder()
++                             .set_video_frame_buffer(buffer)
++                             .set_rtp_timestamp(static_cast<uint32_t>(f->pts))
++                             .set_color_space(ExtractH264ColorSpace(context_.get()))
++                             .build();
++      callback_->Decoded(frame, std::nullopt, std::nullopt);
++      status = WEBRTC_VIDEO_CODEC_OK;
++    }
++  }
++
++ private:
++  std::unique_ptr<AVCodecContext, AVCodecContextDeleter> context_;
++  DecodedImageCallback* callback_ = nullptr;
++};
++
+ }  // namespace
+ 
++bool LdsHasHevcDecoder() {
++  return avcodec_find_decoder(AV_CODEC_ID_HEVC) != nullptr;
++}
++
++std::unique_ptr<VideoDecoder> CreateLdsHevcDecoder() {
++  return std::make_unique<LdsHevcDecoder>();
++}
++
+ int H264DecoderImpl::AVGetBuffer2(AVCodecContext* context,
+                                   AVFrame* av_frame,
+                                   int flags) {
+--- a/third_party/blink/renderer/platform/peerconnection/video_codec_factory.cc
++++ b/third_party/blink/renderer/platform/peerconnection/video_codec_factory.cc
+@@ -16,7 +16,13 @@
+ #include "base/memory/scoped_refptr.h"
+ #include "base/strings/string_util.h"
+ #include "build/build_config.h"
++#include "media/base/lds_media.h"
+ #include "media/base/lds_webrtc_codecs.h"
++#include "media/webrtc/webrtc_features.h"
++#include "third_party/blink/public/common/buildflags.h"
++#if BUILDFLAG(RTC_USE_H265)
++#include "third_party/webrtc/api/video_codecs/h265_profile_tier_level.h"
++#endif
+ #include "media/mojo/clients/mojo_video_encoder_metrics_provider.h"
+ #include "media/video/gpu_video_accelerator_factories.h"
+ #include "third_party/blink/public/platform/platform.h"
+@@ -69,6 +75,28 @@
+   return format.IsCodecInList(device);
+ }
+ 
++// Patch 0150. Limit the software path to HEVC Main and Main 10, SRST.
++// The native hardware factories continue to work independently.
++bool LdsHevc(const webrtc::SdpVideoFormat& format, bool send) {
++#if BUILDFLAG(RTC_USE_H265)
++  if (!media::LdsWebRtcCodecsFromSwitch() || !media::lds::HevcSoftware() ||
++      !base::EqualsCaseInsensitiveASCII(format.name, webrtc::kH265CodecName) ||
++      !base::FeatureList::IsEnabled(::features::kWebRtcAllowH265Receive) ||
++      (send && !base::FeatureList::IsEnabled(::features::kWebRtcAllowH265Send)))
++    return false;
++  auto id = webrtc::ParseSdpForH265ProfileTierLevel(format.parameters);
++  const auto tx = format.parameters.find(webrtc::kH265FmtpTxMode);
++  return id && id->tier == webrtc::H265Tier::kTier0 &&
++         (id->profile == webrtc::H265Profile::kProfileMain ||
++          (!send && id->profile == webrtc::H265Profile::kProfileMain10)) &&
++         (tx == format.parameters.end() ||
++          base::EqualsCaseInsensitiveASCII(tx->second, "SRST")) &&
++         webrtc::LdsHasHevcDecoder() && LdsDeviceHas(format, false);
++#else
++  return false;
++#endif
++}
++
+ // Patch 0087: `formats` (this build's) without the codecs the device lacks.
+ std::vector<webrtc::SdpVideoFormat> LdsDeviceFormats(std::vector<webrtc::SdpVideoFormat> formats,
+                                                      bool send) {
+@@ -78,7 +106,34 @@
+   // Patch 0142. Chrome appends the platform codecs after the software
+   // list. Keep the existing order within each group. WebRTC allocates
+   // the payloads and their RTX partners.
+-  if (media::LdsWebRtcCodecsFromSwitch()) {
++  if (const auto* device = media::LdsWebRtcCodecsFromSwitch()) {
++    // Preserve only parsed profile and level fields from the capture. Do
++    // not forward arbitrary fmtp keys or values into generated SDP.
++    for (const auto& [name, params] : send ? device->send : device->receive) {
++      webrtc::SdpVideoFormat measured(
++          name, webrtc::CodecParameterMap(params.begin(), params.end()));
++      if (base::EqualsCaseInsensitiveASCII(name, webrtc::kH264CodecName)) {
++        auto id = webrtc::ParseSdpForH264ProfileLevelId(measured.parameters);
++        if (id && id->profile == webrtc::H264Profile::kProfileHigh) {
++          for (auto& format : formats) {
++            if (format.IsSameCodec(measured)) {
++              format.parameters[webrtc::kH264FmtpProfileLevelId] =
++                  webrtc::H264ProfileLevelIdToString(*id).value();
++            }
++          }
++        }
++      }
++#if BUILDFLAG(RTC_USE_H265)
++      if (LdsHevc(measured, send) && !measured.IsCodecInList(formats)) {
++        auto id = webrtc::ParseSdpForH265ProfileTierLevel(measured.parameters);
++        formats.emplace_back(webrtc::kH265CodecName, webrtc::CodecParameterMap{
++            {webrtc::kH265FmtpProfileId, webrtc::H265ProfileToString(id->profile)},
++            {webrtc::kH265FmtpTierFlag, "0"},
++            {webrtc::kH265FmtpLevelId, webrtc::H265LevelToString(id->level)},
++            {webrtc::kH265FmtpTxMode, "SRST"}});
++      }
++#endif
++    }
+     auto rank = [](const webrtc::SdpVideoFormat& format) {
+       if (base::EqualsCaseInsensitiveASCII(format.name, "H265")) return 2;
+       if (base::EqualsCaseInsensitiveASCII(format.name, webrtc::kH264CodecName)) {
+@@ -207,6 +262,18 @@
+         /*send=*/true);
+   }
+ 
++  // WebRtcVideoSendChannel::SelectSendVideoCodecs intersects the remote
++  // preference order with GetImplementations(). Skip an unavailable encoder
++  // here, before the first frame, rather than waiting for an init failure.
++  std::vector<webrtc::SdpVideoFormat> GetImplementations() const override {
++    auto formats = GetSupportedFormats();
++    std::erase_if(formats, [&](const auto& format) {
++      return LdsHevc(format, true) &&
++             !IsFormatSupported(hardware_encoder_factory_.get(), format);
++    });
++    return formats;
++  }
++
+   webrtc::VideoEncoderFactory::CodecSupport QueryCodecSupport(
+       const webrtc::SdpVideoFormat& format,
+       std::optional<std::string> scalability_mode,
+@@ -259,7 +326,9 @@
+       const webrtc::Environment& env,
+       const webrtc::SdpVideoFormat& format) override {
+     std::unique_ptr<webrtc::VideoDecoder> software_decoder =
+-        CreateDecoder(&software_decoder_factory_, env, format);
++        LdsHevc(format, false)
++            ? webrtc::CreateLdsHevcDecoder()
++            : CreateDecoder(&software_decoder_factory_, env, format);
+ 
+     std::unique_ptr<webrtc::VideoDecoder> hardware_decoder =
+         CreateDecoder(hardware_decoder_factory_.get(), env, format);
+@@ -290,6 +359,8 @@
+     if (!LdsDeviceHas(format, /*send=*/false)) {  // patch 0087: MediaCapabilities' webrtc answers
+       return webrtc::VideoDecoderFactory::CodecSupport();
+     }
++    if (!reference_scaling && LdsHevc(format, false))
++      return {.is_supported = true, .is_power_efficient = false};
+     webrtc::VideoDecoderFactory::CodecSupport codec_support =
+         hardware_decoder_factory_
+             ? hardware_decoder_factory_->QueryCodecSupport(

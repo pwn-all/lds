@@ -499,7 +499,7 @@ COMPARED: dict[str, tuple[Adapter, str]] = {
     "capabilities.webrtc_codecs": (
         "browser",
         "the WebRTC video codecs are this build's, lowered to the device's (patch 0087, --lds-webrtc-codecs): a codec "
-        "the device lacks is not offered; one only the device has (its hardware encoder or decoder) stays missing",
+        "the device lacks is not offered. Patch 0150 decodes HEVC in software. Sending HEVC needs a real encoder",
     ),
     "capabilities.intl_output": (
         "browser",

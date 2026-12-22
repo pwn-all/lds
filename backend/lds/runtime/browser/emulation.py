@@ -1198,6 +1198,7 @@ BUILD_ONLY_FEATURES = frozenset(
         "apple_css_math",  # patch 0147: --lds-libm=cr also selects Mac double CSS math
         "arm_wasm",  # patch 0141, --lds-arm-default-nan also selects ARM Wasm operations
         "webrtc_high",  # patch 0142, --lds-webrtc-codecs with a High profile
+        "webrtc_hevc",  # patch 0150: HEVC reception and captured levels with --lds-webrtc-codecs
         "android_audio_period",  # patch 0149: Android's interactive and RTC output periods
         "mac_audio_period",  # patch 0143, --lds-api-platform=mac uses CoreAudio's buffer limit
         "mac_hyphenation",  # patch 0144, --lds-api-platform=mac limits Minikin dictionaries

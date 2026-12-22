@@ -692,3 +692,90 @@ async def test_android_installation_and_audio_periods(api, container, page):
         assert seen == [[False] * 3, [False] * 3, [960] + [240] * 7]
     finally:
         await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})
+
+
+RTC_HEVC = r"""(async () => {
+  const caps = t => t.getCapabilities('video').codecs
+  const lines = t => caps(t).map(c => [c.mimeType.slice(6),c.sdpFmtpLine || ''])
+  const offer = new RTCPeerConnection()
+  offer.addTransceiver('video')
+  const sdp = (await offer.createOffer()).sdp
+  offer.close()
+  async function fallback(name) {
+    const a = new RTCPeerConnection(), b = new RTCPeerConnection()
+    const canvas = document.createElement('canvas')
+    const ctx = canvas.getContext('2d')
+    const stream = canvas.captureStream(15)
+    const timer = setInterval(() => ctx.fillRect(0,0,canvas.width,canvas.height),50)
+    const candidates = []
+    for (const [from,to] of [[a,b],[b,a]]) from.onicecandidate = e => {
+      if (e.candidate) {
+        if (to.remoteDescription) to.addIceCandidate(e.candidate)
+        else candidates.push([to,e.candidate])
+      }
+    }
+    try {
+      const t = a.addTransceiver(stream.getVideoTracks()[0])
+      const receive = caps(RTCRtpReceiver)
+      const primary = receive.find(c => c.mimeType == 'video/H265' && c.sdpFmtpLine.includes('profile-id=1'))
+      const second = receive.find(c => c.mimeType == 'video/' + name)
+      t.setCodecPreferences([primary,second])
+      await a.setLocalDescription()
+      await b.setRemoteDescription(a.localDescription)
+      await b.setLocalDescription()
+      await a.setRemoteDescription(b.localDescription)
+      for (const [to,c] of candidates) await to.addIceCandidate(c)
+      const selected = b.localDescription.sdp.match(/m=video .*?SAVPF (\d+) (\d+)/)
+      if (!selected) throw Error('both codecs must be negotiated')
+      const types = selected.slice(1).map(id => b.localDescription.sdp.match(new RegExp('a=rtpmap:' + id + ' (\\w+)'))[1])
+      const start = performance.now()
+      while (performance.now()-start < 15000) {
+        const stats = await b.getStats()
+        for (const r of stats.values()) {
+          if (r.type === 'inbound-rtp' && r.framesDecoded > 0)
+            return [types,stats.get(r.codecId).mimeType]
+        }
+        await new Promise(resolve => setTimeout(resolve,100))
+      }
+      return [types,'timeout']
+    } finally {
+      clearInterval(timer)
+      a.close(); b.close()
+      stream.getTracks().forEach(t => t.stop())
+    }
+  }
+  return {send:lines(RTCRtpSender), receive:lines(RTCRtpReceiver), sdp,
+          vp8:await fallback('VP8'), h264:await fallback('H264')}
+})()"""
+
+
+@pytest.mark.skipif("webrtc_hevc" not in MANIFEST.get("features", []), reason="needs WebRTC HEVC")
+@pytest.mark.parametrize(("platform", "tx", "rx", "main10"), [("macos", 186, 180, 180), ("android", 153, 150, 153)])
+async def test_rtc_profiles_offer_and_first_available_encoder(api, container, page, platform, tx, rx, main10):
+    def avc(profile, mode=1):
+        return ["H264", f"level-asymmetry-allowed=1;packetization-mode={mode};profile-level-id={profile}"]
+
+    def hevc(level, profile=1):
+        return ["H265", f"level-id={level};profile-id={profile};tier-flag=0;tx-mode=SRST"]
+
+    common = [["VP8", ""], ["AV1", "level-idx=5;profile=0;tier=0"], ["VP9", "profile-id=0"], ["VP9", "profile-id=2"]]
+    common += [avc(p, m) for p in ["42001f", "42e01f", "4d001f"] for m in (1, 0)]
+    send = [*common, avc("640034"), hevc(tx)]
+    receive = [*common, ["VP9", "profile-id=1"], ["VP9", "profile-id=3"], ["AV1", "level-idx=5;profile=1;tier=0"],
+               avc("f4001f"), avc("f4001f", 0), avc("64001f"), avc("64001f", 0), hevc(rx), hevc(main10, 2)]
+    env = {**identity(platform), "webrtc_policy": "default", "webrtc_codecs": {"send": send, "receive": receive}}
+    p, sock = await start(api, container, env)
+    try:
+        assert (await control.call(sock, "navigate", {"url": page}))["ok"]
+        seen = await run(sock, RTC_HEVC)
+        assert [c for c in seen["send"] if c[0] == "H265"] == [hevc(tx)]
+        assert [c for c in seen["receive"] if c[0] == "H265"] == [hevc(rx), hevc(main10, 2)]
+        assert avc("640034") in seen["send"] and avc("64001f", 0) in seen["receive"]
+        sdp = seen["sdp"].splitlines()
+        assert f"a=fmtp:49 {hevc(rx)[1]}" in sdp and "a=fmtp:50 apt=49" in sdp
+        assert next(s for s in sdp if s.startswith("m=video ")).endswith(" 118 119 49 50 122 123 124")
+        assert "a=rtpmap:122 red/90000" in sdp and "a=fmtp:123 apt=122" in sdp and "a=rtpmap:124 ulpfec/90000" in sdp
+        assert seen["vp8"] == [["H265", "VP8"], "video/VP8"]
+        assert seen["h264"] == [["H265", "H264"], "video/H264"]
+    finally:
+        await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})

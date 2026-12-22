@@ -62,3 +62,29 @@ async def test_chromium_apple_arithmetic():
         "--unsafely-treat-insecure-origin-as-secure=http://lds.test",
     )
     check_apple(json.loads(out), False)
+
+
+@pytest.mark.chromium
+@pytest.mark.skipif("mali_shader_arithmetic" not in _features(), reason="needs Mali arithmetic")
+async def test_chromium_mali_arithmetic():
+    raw = await run(
+        f"async () => {{ {SCRIPT} }}",
+        "--lds-swiftshader=mali,fp16,ext",
+        "--lds-swiftshader-render=math,tan_rcp12",
+        "--lds-webgpu-software",
+        "--use-webgpu-adapter=swiftshader",
+        "--unsafely-treat-insecure-origin-as-secure=http://lds.test",
+    )
+    out = json.loads(raw)
+    sp = out["special"]
+    assert sp["z / z"] == "7fc40000"
+    assert sp["sqrt(-o)"] == sp["log(-o)"] == sp["pow(z, z)"] == "7ff00000"
+    assert sp["intBitsToFloat(int(1.0e20 * o))"] == "7fffffff"
+    assert sp["intBitsToFloat(int(z / z))"] == sp["intBitsToFloat(7 / int(z))"] == "00000000"
+    assert sp["intBitsToFloat(7 % int(z))"] == "00000007"
+    assert sp["dFdx(gl_FragCoord.x * gl_FragCoord.x)"] == "c4a68800"
+    assert sp["dFdy(gl_FragCoord.x * gl_FragCoord.y)"] == "00000000"
+    assert list(out["bits"].values()) == [10, 10, 23] * 2
+    compute = out["compute"]
+    assert compute["u.z * 0.01"] == sp["d * o"] == "000116c2"
+    assert compute["u.x * u.x + u.y"] == compute["fma(u.x, u.x, u.y)"] == "28800000"

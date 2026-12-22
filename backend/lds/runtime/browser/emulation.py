@@ -1220,6 +1220,7 @@ BUILD_ONLY_FEATURES = frozenset(
         "profile_hyphenation",  # patch 0151: Mac dictionaries and Android Polish via --lds-api-platform
         "bionic_path_length",  # patch 0152: --lds-libm=bionic for Blink path traversal
         "mac_hyphenation",  # patch 0144, --lds-api-platform=mac limits Minikin dictionaries
+        "mali_shader_arithmetic",  # patch 0186, the Mali mode of shader_arithmetic
         "apple_shader_round",  # patch 0145, Metal rounding of exact halves with math_precise
         "native_endings",  # patch 0156, native Blob and File text
         "platform_modifiers",  # patch 0157, keyboard, selection and navigation
@@ -1779,6 +1780,8 @@ def swiftshader_flags(env: BrowserEnvironmentConfig, features: frozenset[str]) -
         and (arithmetic := gpu.shader_arithmetic(env.webgl_identity.model_dump()))
     ):
         modes.append(arithmetic)
+        if arithmetic == "mali" and env.shader_precision is None:
+            precision = "fp16"
     if not native and "swiftshader_ubo" in features and (alignment := uniform_alignment(env)) < 256:
         modes.append(f"ubo{alignment}")
     if not native and "packed_targets" in features:

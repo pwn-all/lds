@@ -42,3 +42,10 @@ def test_no_arithmetic_without_a_software_device_or_build_support():
     assert "LDS_GPU_ARITHMETIC" not in webkit.engine_env(env.model_dump(), features=FEATURES - {"shader_arithmetic"})
     opts = webkit.engine_env({}, device={"gpu_identity": identity}, features=FEATURES)
     assert opts["LDS_GPU_ARITHMETIC"] == "apple"
+
+
+def test_mali_uses_half_precision_with_no_platform_override():
+    env = BrowserEnvironmentConfig(
+        webgl="swiftshader", webgl_identity={"mode": "device", "webgpu": {"vendor": "arm", "architecture": "valhall"}}
+    )
+    assert "--lds-swiftshader=mali,fp16" in emulation.swiftshader_flags(env, FEATURES | {"swiftshader_fp16"})

@@ -1,0 +1,188 @@
+LDS-Features: mali_rasterization
+--- a/third_party/swiftshader/src/Device/Renderer.cpp
++++ b/third_party/swiftshader/src/Device/Renderer.cpp
+@@ -26,6 +26,8 @@
+ #include "System/Math.hpp"
+ #include "System/Memory.hpp"
+ #include "System/Timer.hpp"
++#include "System/SwiftConfig.hpp"
++#include <cmath>
+ #include "Vulkan/VkConfig.hpp"
+ #include "Vulkan/VkDescriptorSet.hpp"
+ #include "Vulkan/VkDevice.hpp"
+@@ -308,7 +310,7 @@
+ 		float N = viewport.minDepth;
+ 		float F = viewport.maxDepth;
+ 		float Z = F - N;
+-		constexpr float subPixF = vk::SUBPIXEL_PRECISION_FACTOR;
++		const float subPixF = vk::SubpixelFactor();
+ 
+ 		data->WxF = W * subPixF;
+ 		data->HxF = H * subPixF;
+@@ -951,9 +953,17 @@
+ 	}
+ 
+ 	const DrawData &data = *draw.data;
+-	const float lineWidth = data.lineWidth;
++	float lineWidth = data.lineWidth;
++	if(GetGpuArithmetic() == GpuArithmetic::Mali)
++	{
++		// Vulkan aliased lines replicate an integral number of pixels on
++		// the minor axis. Rectangular lines retain fractional widths.
++		const float step = draw.lineRasterizationMode == VK_LINE_RASTERIZATION_MODE_BRESENHAM_EXT
++		                       ? 1.0f : vk::MALI_LINE_WIDTH_STEP;
++		lineWidth = std::floor(clamp(lineWidth, 1.0f, vk::MALI_LINE_WIDTH_MAX) / step + 0.5f) * step;
++	}
+ 	const int clipFlags = draw.depthClipEnable ? Clipper::CLIP_FRUSTUM : Clipper::CLIP_SIDES;
+-	constexpr float subPixF = vk::SUBPIXEL_PRECISION_FACTOR;
++	const float subPixF = vk::SubpixelFactor();
+ 
+ 	const float W = data.WxF * (1.0f / subPixF);
+ 	const float H = data.HxF * (1.0f / subPixF);
+--- a/third_party/swiftshader/src/Pipeline/Constants.cpp
++++ b/third_party/swiftshader/src/Pipeline/Constants.cpp
+@@ -275,7 +275,7 @@
+ 		sRGBtoLinearFF_FF00[i] = (unsigned short)(sRGBtoLinear((float)i / 0xFF) * 0xFF00 + 0.5f);
+ 	}
+ 
+-	constexpr auto subPixB = vk::SUBPIXEL_PRECISION_BITS;
++	const auto subPixB = vk::SubpixelBits();
+ 
+ 	// Local Device Studio (patch 0025): every sample count's table (Constants.hpp)
+ 	memset(&this->Xf, 0, sizeof(this->Xf));
+--- a/third_party/swiftshader/src/Pipeline/Constants.hpp
++++ b/third_party/swiftshader/src/Pipeline/Constants.hpp
+@@ -64,13 +64,13 @@
+ 	}
+ 	return m;
+ }
+-constexpr int yMinMultiSampleOffset(int count)
++constexpr int yMinMultiSampleOffset(int count, int bits = vk::SUBPIXEL_PRECISION_BITS)
+ {
+-	return sw::toFixedPoint(1, vk::SUBPIXEL_PRECISION_BITS) - sw::toFixedPoint(MaxSampleOffsetY(count), vk::SUBPIXEL_PRECISION_BITS) - 1;
++	return sw::toFixedPoint(1, bits) - sw::toFixedPoint(MaxSampleOffsetY(count), bits) - 1;
+ }
+-constexpr int yMaxMultiSampleOffset(int count)
++constexpr int yMaxMultiSampleOffset(int count, int bits = vk::SUBPIXEL_PRECISION_BITS)
+ {
+-	return sw::toFixedPoint(1, vk::SUBPIXEL_PRECISION_BITS) + sw::toFixedPoint(MaxSampleOffsetY(count), vk::SUBPIXEL_PRECISION_BITS) - 1;
++	return sw::toFixedPoint(1, bits) + sw::toFixedPoint(MaxSampleOffsetY(count), bits) - 1;
+ }
+ static_assert(yMinMultiSampleOffset(4) == sw::toFixedPoint(1, vk::SUBPIXEL_PRECISION_BITS) - sw::toFixedPoint(0.375f, vk::SUBPIXEL_PRECISION_BITS) - 1 &&
+                   yMaxMultiSampleOffset(4) == sw::toFixedPoint(1, vk::SUBPIXEL_PRECISION_BITS) + sw::toFixedPoint(0.375f, vk::SUBPIXEL_PRECISION_BITS) - 1,
+--- a/third_party/swiftshader/src/Pipeline/SetupRoutine.cpp
++++ b/third_party/swiftshader/src/Pipeline/SetupRoutine.cpp
+@@ -159,14 +159,14 @@
+ 		}
+ 		Until(i >= n);
+ 
+-		constexpr int subPixB = vk::SUBPIXEL_PRECISION_BITS;
+-		constexpr int subPixM = vk::SUBPIXEL_PRECISION_MASK;
+-		constexpr float subPixF = vk::SUBPIXEL_PRECISION_FACTOR;
++		const int subPixB = vk::SubpixelBits();
++		const int subPixM = (1 << subPixB) - 1;
++		const float subPixF = static_cast<float>(1 << subPixB);
+ 
+ 		if(state.enableMultiSampling)
+ 		{
+-			yMin = (yMin + yMinMultiSampleOffset(state.multiSampleCount)) >> subPixB;
+-			yMax = (yMax + yMaxMultiSampleOffset(state.multiSampleCount)) >> subPixB;
++			yMin = (yMin + yMinMultiSampleOffset(state.multiSampleCount, subPixB)) >> subPixB;
++			yMax = (yMax + yMaxMultiSampleOffset(state.multiSampleCount, subPixB)) >> subPixB;
+ 		}
+ 		else
+ 		{
+@@ -558,8 +558,8 @@
+ 		Int Y1 = IfThenElse(swap, Yb, Ya);
+ 		Int Y2 = IfThenElse(swap, Ya, Yb);
+ 
+-		constexpr int subPixB = vk::SUBPIXEL_PRECISION_BITS;
+-		constexpr int subPixM = vk::SUBPIXEL_PRECISION_MASK;
++		const int subPixB = vk::SubpixelBits();
++		const int subPixM = (1 << subPixB) - 1;
+ 
+ 		Int y1 = (Y1 + subPixM) >> subPixB;
+ 		Int y2 = (Y2 + subPixM) >> subPixB;
+--- a/third_party/swiftshader/src/Vulkan/VkConfig.hpp
++++ b/third_party/swiftshader/src/Vulkan/VkConfig.hpp
+@@ -129,8 +129,12 @@
+ constexpr int MAX_SAMPLER_ALLOCATION_COUNT = 4000;
+ 
+ constexpr int SUBPIXEL_PRECISION_BITS = SWIFTSHADER_LEGACY_PRECISION ? 4 : 8;
+-constexpr float SUBPIXEL_PRECISION_FACTOR = static_cast<float>(1 << SUBPIXEL_PRECISION_BITS);
+-constexpr int SUBPIXEL_PRECISION_MASK = 0xFFFFFFFF >> (32 - SUBPIXEL_PRECISION_BITS);
++// All fixed-point stages must use the same grid, including MSAA sample offsets.
++int SubpixelBits();
++inline float SubpixelFactor() { return static_cast<float>(1 << SubpixelBits()); }
++
++constexpr float MALI_LINE_WIDTH_MAX = 4095.9375f;
++constexpr float MALI_LINE_WIDTH_STEP = 1.0f / 16.0f;
+ 
+ constexpr int MAX_VIEWPORTS = 16;
+ 
+--- a/third_party/swiftshader/src/Vulkan/VkPhysicalDevice.cpp
++++ b/third_party/swiftshader/src/Vulkan/VkPhysicalDevice.cpp
+@@ -18,6 +18,7 @@
+ #include "VkStringify.hpp"
+ #include "Pipeline/SpirvShader.hpp"  // sw::SIMD::Width
+ #include "Reactor/Reactor.hpp"
++#include "System/SwiftConfig.hpp"
+ 
+ #include <cstdlib>
+ #include <cstring>
+@@ -29,6 +30,16 @@
+ 
+ namespace vk {
+ 
++static bool MaliRasterization()
++{
++	return sw::GetGpuArithmetic() == sw::GpuArithmetic::Mali;
++}
++
++int SubpixelBits()
++{
++	return MaliRasterization() ? 8 : SUBPIXEL_PRECISION_BITS;
++}
++
+ PhysicalDevice::PhysicalDevice(const void *, void *mem)
+ {
+ }
+@@ -51,7 +62,7 @@
+ 		VK_TRUE,   // depthBiasClamp
+ 		VK_TRUE,   // fillModeNonSolid
+ 		VK_TRUE,   // depthBounds
+-		VK_FALSE,  // wideLines
++		MaliRasterization() ? VK_TRUE : VK_FALSE,  // wideLines
+ 		VK_TRUE,   // largePoints
+ 		VK_FALSE,  // alphaToOne
+ 		VK_FALSE,  // multiViewport
+@@ -886,7 +897,7 @@
+ 		{ 65535, 65535, 65535 },                     // maxComputeWorkGroupCount[3]
+ 		lds ? vk::MAX_COMPUTE_WORKGROUP_INVOCATIONS : vk::STOCK_COMPUTE_WORKGROUP_INVOCATIONS,  // maxComputeWorkGroupInvocations
+ 		{ lds ? 1024u : 256u, lds ? 1024u : 256u, 64 },  // maxComputeWorkGroupSize[3]
+-		vk::SUBPIXEL_PRECISION_BITS,                 // subPixelPrecisionBits
++		static_cast<uint32_t>(SubpixelBits()),       // subPixelPrecisionBits
+ 		8,                                           // subTexelPrecisionBits
+ 		6,                                           // mipmapPrecisionBits
+ 		UINT32_MAX,                                  // maxDrawIndexedIndexValue
+@@ -931,9 +942,9 @@
+ 		sw::MAX_CLIP_DISTANCES + sw::MAX_CULL_DISTANCES,  // maxCombinedClipAndCullDistances
+ 		2,                                                // discreteQueuePriorities
+ 		{ 1.0, vk::PointSize() },                         // pointSizeRange[2] (patch 0023)
+-		{ 1.0, 1.0 },                                     // lineWidthRange[2] (unsupported)
++		{ 1.0f, MaliRasterization() ? MALI_LINE_WIDTH_MAX : 1.0f },  // lineWidthRange[2]
+ 		0.0,                                              // pointSizeGranularity (unsupported)
+-		0.0,                                              // lineWidthGranularity (unsupported)
++		MaliRasterization() ? MALI_LINE_WIDTH_STEP : 0.0f,  // lineWidthGranularity
+ 		VK_TRUE,                                          // strictLines
+ 		VK_TRUE,                                          // standardSampleLocations
+ 		64,                                               // optimalBufferCopyOffsetAlignment
+@@ -1313,7 +1324,7 @@
+ 
+ void PhysicalDevice::getProperties(VkPhysicalDeviceLineRasterizationPropertiesEXT *properties) const
+ {
+-	properties->lineSubPixelPrecisionBits = vk::SUBPIXEL_PRECISION_BITS;
++	properties->lineSubPixelPrecisionBits = SubpixelBits();
+ }
+ 
+ void PhysicalDevice::getProperties(VkPhysicalDeviceProvokingVertexPropertiesEXT *properties) const

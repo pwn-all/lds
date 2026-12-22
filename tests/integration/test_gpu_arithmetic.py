@@ -127,3 +127,49 @@ async def test_mali_vulkan_translations():
         "9b98591bbd20173f2f9903ee8314434b2f8c5eabb68ea7dc2f2e46a317a797e7",
         "cd0dca9e5031b6752595b978a7962c3ea2756e21ac7f3bfc3e3649016d3fc6ca",
     ]
+
+
+@pytest.mark.chromium
+@pytest.mark.skipif("mali_rasterization" not in _features(), reason="needs Mali rasterization")
+@pytest.mark.parametrize("mode", ["apple", "mali"])
+async def test_line_coverage_and_subpixel_edges(mode):
+    script = r"""() => {
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = 64;
+      const gl = canvas.getContext('webgl2', {antialias:false});
+      const p = gl.createProgram();
+      for (const [type, text] of [
+          [gl.VERTEX_SHADER, 'layout(location=0) in vec2 p;void main(){gl_Position=vec4(p,0.,1.);}'],
+          [gl.FRAGMENT_SHADER, 'precision highp float;out vec4 c;void main(){c=vec4(1.);}']]) {
+        const s = gl.createShader(type);
+        gl.shaderSource(s, '#version 300 es\n' + text);
+        gl.compileShader(s);
+        gl.attachShader(p, s);
+      }
+      gl.linkProgram(p);
+      if (!gl.getProgramParameter(p,gl.LINK_STATUS)) throw Error(gl.getProgramInfoLog(p));
+      gl.useProgram(p);
+      gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+      gl.enableVertexAttribArray(0);
+      function column(mode, coords, x) {
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(coords.map(v=>v/32-1)), gl.STATIC_DRAW);
+        gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.drawArrays(mode, 0, coords.length/2);
+        const px = new Uint8Array(256);
+        gl.readPixels(x, 0, 1, 64, gl.RGBA, gl.UNSIGNED_BYTE, px);
+        return px.filter((_, i) => i%4===0);
+      }
+      const widths = [1,3,8,40,4095.9375].map(w => {
+        gl.lineWidth(w);
+        return column(gl.LINES, [8,32,56,32], 32).filter(x=>x===255).length;
+      });
+      const edges = [16.501,16.503,16.52,16.54].map(x=>column(gl.TRIANGLES, [x,0,48,0,x,64],16)[16]);
+      return [Array.from(gl.getParameter(gl.ALIASED_LINE_WIDTH_RANGE)),gl.getParameter(gl.SUBPIXEL_BITS),
+              widths,edges,gl.getError()];
+    }"""
+    out = await run(script, f"--lds-swiftshader={mode}")
+    if mode == "mali":
+        assert out == [[1, 4095.9375], 8, [1, 3, 8, 40, 64], [255, 0, 0, 0], 0]
+    else:
+        assert out == [[1, 1], 4, [1] * 5, [255, 255, 255, 0], 0]

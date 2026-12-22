@@ -880,3 +880,13 @@ def test_webcodecs_uses_the_safari_platform_switch():
         assert webkit.device_env(device, features)["LDS_SAFARI_PLATFORM"] == platform
         assert "LDS_SAFARI_PLATFORM" not in webkit.device_env(device, {"safari_webcodecs"})
     assert "LDS_SAFARI_PLATFORM" not in webkit.device_env({}, features)
+
+
+def test_safari_messages_follow_the_platform_selected_for_the_process():
+    assert "safari_messages" in webkit.MANIFEST_FEATURES
+    features = {"safari_platform", "safari_messages"}
+    for platform in ("mac", "iphone", "ipad"):
+        device = {"safari_platform": platform}
+        assert webkit.device_env(device, features)["LDS_SAFARI_PLATFORM"] == platform
+        assert "LDS_SAFARI_PLATFORM" not in webkit.device_env(device, {"safari_messages"})
+    assert "LDS_SAFARI_PLATFORM" not in webkit.device_env({"webgpu": True}, features)

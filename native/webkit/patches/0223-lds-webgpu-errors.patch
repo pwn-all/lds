@@ -1,0 +1,247 @@
+Subject: [PATCH] LDS: translate Dawn device, encoder and pipeline errors for Safari
+
+--- /dev/null
++++ b/Source/WebCore/Modules/WebGPU/Implementation/LDSSafariGPUErrors.h
+@@ -0,0 +1,205 @@
++#pragma once
++
++#include <wtf/text/MakeString.h>
++#include <wtf/text/StringToIntegerConversion.h>
++
++namespace WebCore::WebGPU::SafariErrors {
++
++// Dawn's context can contain labels, source, debug groups and adapter
++// capabilities. Only return WebKit literals and validated numeric fields.
++inline std::optional<uint32_t> numberAfter(StringView text, ASCIILiteral prefix)
++{
++    auto pos = text.find(prefix);
++    if (pos == notFound)
++        return std::nullopt;
++    auto tail = text.substring(pos + prefix.length());
++    unsigned length = 0;
++    while (length < tail.length() && isASCIIDigit(tail[length]))
++        ++length;
++    return parseInteger<uint32_t>(tail.left(length));
++}
++
++inline String pipeline(StringView message, bool compute, bool async)
++{
++    if (message.contains("BindGroupLayout"_s) || message.contains("bind group layout"_s) || message.contains("binding layout"_s)
++        || message.contains("not present in the pipeline layout"_s) || message.contains("not visible"_s))
++        return "Shader is incompatible with layout pipeline"_s;
++    if (message.contains("Invalid PipelineLayout"_s))
++        return compute ? "GPUDevice.createComputePipeline: Pipeline layout is invalid"_s : "Pipeline layout is not valid or created from different device"_s;
++    if (compute) {
++        if (message.contains("workgroup_size"_s) || message.contains("workgroup size"_s) || message.startsWith("The stage ("_s))
++            return async ? ""_s : "createComputePipeline failed"_s;
++        return "Compute library failed creation"_s;
++    }
++    if (message.contains("sample count"_s) || message.contains("sampleCount"_s))
++        return "multisample count must be either 1 or 4"_s;
++    if (message.contains("no attachments"_s) || message.contains("at least one attachment"_s))
++        return "No color targets or depth stencil were specified in the descriptor"_s;
++    if (message.contains("blendable"_s))
++        return "Color target attempted to use blending on non-blendable format"_s;
++    if (message.contains("fragment stage"_s) || message.contains("ShaderStage::Fragment"_s))
++        return "Fragment library could not be created"_s;
++    return "Vertex library failed creation"_s;
++}
++
++inline String mapAsync(StringView message)
++{
++    if (message.startsWith("Offset ("_s))
++        return "GPUBuffer.mapAsync: Offset is not divisible by 8"_s;
++    if (message.startsWith("Size ("_s))
++        return "GPUBuffer.mapAsync: range size is not divisible by 4"_s;
++    if (message.startsWith("Mapping "_s))
++        return "GPUBuffer.mapAsync: offset and rangeSize overflowed"_s;
++    if (message.startsWith("Map mode ("_s))
++        return "GPUBuffer.mapAsync: readWriteModeFlags != Read && readWriteModeFlags != Write"_s;
++    if (message.contains("do not contain BufferUsage::MapRead"_s))
++        return "GPUBuffer.mapAsync: (mode & Read) && !(usage & Read)"_s;
++    if (message.contains("do not contain BufferUsage::MapWrite"_s))
++        return "GPUBuffer.mapAsync: (mode & Write) && !(usage & Write)"_s;
++    if (message.contains("mapped"_s))
++        return "GPUBuffer.mapAsync: state != Unmapped"_s;
++    return "GPUBuffer.mapAsync: Buffer is not valid"_s;
++}
++
++inline String passFailure(StringView message, bool compute)
++{
++    String reason;
++    if (auto group = numberAfter(message, "No bind group set at group index "_s))
++        reason = makeString("can not find bind group in pipeline for bindGroup index "_s, *group);
++    else if (message.startsWith("No pipeline set."_s))
++        reason = compute ? "pipeline is not set prior to dispatch"_s : "Missing pipeline before draw command"_s;
++    else if (message.startsWith("Index buffer was not set."_s))
++        reason = "Index buffer is not set"_s;
++    else if (auto slot = numberAfter(message, "Vertex buffer slot "_s))
++        reason = makeString("Buffer1 index["_s, *slot, "] is missing"_s);
++    else if (message.contains("Dispatch workgroup count "_s)) {
++        auto start = message.reverseFind(".DispatchWorkgroups("_s);
++        auto limit = numberAfter(message, "workgroups per dimension ("_s);
++        if (start != notFound && limit) {
++            auto args = message.substring(start);
++            auto x = numberAfter(args, "("_s);
++            auto y = numberAfter(args, ", "_s);
++            auto last = args.reverseFind(", "_s);
++            auto z = last != notFound ? numberAfter(args.substring(last), ", "_s) : std::nullopt;
++            if (x && y && z)
++                reason = makeString("x("_s, *x, ") > dimensionMax("_s, *limit, ") || y("_s, *y, ") > dimensionMax("_s, *limit, ") || z("_s, *z, ") > dimensionMax("_s, *limit, ')');
++        }
++    } else if (message.contains("Bind group layout"_s) || message.contains("bind group layout"_s))
++        reason = message.contains("getBindGroupLayout"_s) ? "Auto-generated layouts mismatch"_s : "entries are not equal"_s;
++    else if (message.contains(".SetPipeline("_s))
++        reason = compute ? "GPUComputePipeline is invalid to use with this GPUComputePassEncoder"_s : "setPipeline: invalid RenderPipeline"_s;
++    else if (message.contains(".SetVertexBuffer("_s))
++        reason = "setVertexBuffer: validation failed"_s;
++    else if (message.contains(".SetIndexBuffer("_s))
++        reason = "setIndexBuffer: validation failed"_s;
++    else if (compute && message.contains(".SetBindGroup("_s))
++        reason = message.contains("index"_s) ? "GPUComputePassEncoder.setBindGroup: groupIndex >= limits.maxBindGroups"_s : "GPUComputePassEncoder.setBindGroup: invalid bind group"_s;
++    if (reason.isEmpty())
++        return "Invalid CommandEncoder."_s;
++    if (compute)
++        return makeString("ComputePassEncoder.endPass failure, m_debugGroupStackSize = 0, isValid = 0, error = "_s, reason);
++    return makeString("RenderPassEncoder.endPass failure, m_debugGroupStackSize = 0, m_occlusionQueryActive = 0, isValid = 0, error = "_s, reason);
++}
++
++inline String copyBuffer(StringView message)
++{
++    constexpr auto prefix = "GPUCommandEncoder.copyBufferToBuffer: "_s;
++    if (message.contains("same buffer"_s))
++        return makeString(prefix, "source equals destination not valid"_s);
++    if (message.contains("BufferUsage::CopySrc"_s))
++        return makeString(prefix, "source usage does not have COPY_SRC"_s);
++    if (message.contains("BufferUsage::CopyDst"_s))
++        return makeString(prefix, "destination usage does not have COPY_DST"_s);
++    if (message.startsWith("Copy size "_s))
++        return makeString(prefix, "size is not a multiple of 4"_s);
++    if (auto offset = numberAfter(message, "Source offset ("_s))
++        return makeString(prefix, *offset % 4 ? "source offset is not a multiple of 4"_s : "destination offset is not a multiple of 4"_s);
++    if (message.contains("destination"_s))
++        return makeString(prefix, "destination size + offset overflows"_s);
++    return makeString(prefix, "source size + offset overflows"_s);
++}
++
++inline String validation(StringView message)
++{
++    if (message.contains(".CreateBuffer("_s) || message.contains(".CreateSampler("_s))
++        return "Validation failure."_s;
++    if (message.contains(".WriteBuffer("_s))
++        return message.contains("destroyed"_s) ? "GPUQueue.writeBuffer: destination buffer is destroyed"_s : "Validation failure."_s;
++    if (message.contains(".MapAsync("_s))
++        return mapAsync(message);
++    if (message.contains(".CreateTexture("_s)) {
++        if (message.contains("renderable"_s))
++            return "createTexture: descriptor.usage & WGPUTextureUsage_RenderAttachment && !isRenderableFormat(descriptor.format, *this)"_s;
++        if (message.contains("StorageBinding"_s))
++            return "createTexture: descriptor.usage & WGPUTextureUsage_StorageBinding && !hasStorageBindingCapability(descriptor.format)"_s;
++        if (message.contains("view format"_s))
++            return "createTexture: !textureViewFormatCompatible(descriptor.format, viewFormat)"_s;
++        return "GPUDevice.createTexture: invalid texture format"_s;
++    }
++    if (message.contains(".CreateView("_s)) {
++        if (message.contains("mip level"_s) || message.contains("mipLevel"_s))
++            return "GPUTexture.createView: endMipLevel is not valid"_s;
++        if (message.contains("format"_s))
++            return "GPUTexture.createView: invalid texture format"_s;
++        return "Validation failure in GPUTexture.createView: descriptor could not be resolved"_s;
++    }
++    if (message.contains(".CreateQuerySet("_s))
++        return "GPUQuerySetDescriptor.count must be <= 4096"_s;
++    if (message.contains(".CreateBindGroupLayout("_s)) {
++        if (message.contains("StorageTexture"_s))
++            return "Storage texture layout not valid"_s;
++        if (message.contains("Texture"_s))
++            return "Texture layout not valid"_s;
++        return "Buffer layout is not valid"_s;
++    }
++    if (message.contains(".CreatePipelineLayout("_s))
++        return message.contains("auto"_s) ? "Bind group layout was auto-generated by a pipeline"_s : "Bind group layout is invalid"_s;
++    if (message.contains(".CreateBindGroup("_s)) {
++        if (message.contains("already used by a previous entry"_s)) {
++            if (auto index = numberAfter(message, "binding index "_s))
++                return makeString("GPUDevice.createBindGroup: Binding "_s, *index, " is duplicated in the bind group descriptor"_s);
++        }
++        return "GPUDevice.createBindGroup: invalid BindGroupLayout createBindGroup"_s;
++    }
++    if (message.contains(".GetBindGroupLayout("_s)) {
++        if (message.contains("Invalid ComputePipeline"_s))
++            return "getBindGroupLayout: ComputePipeline is invalid"_s;
++        if (message.contains("Invalid RenderPipeline"_s))
++            return "getBindGroupLayout: RenderPipeline is invalid"_s;
++        return "getBindGroupLayout: groupIndex is out of range"_s;
++    }
++    if (message.contains(".CreateComputePipeline("_s))
++        return pipeline(message, true, false);
++    if (message.contains(".CreateRenderPipeline("_s))
++        return pipeline(message, false, false);
++    if (message.contains(".WriteTexture("_s))
++        return message.contains("CopyDst"_s) ? "GPUQueue.writeTexture: texture usage does not contain CopyDst"_s : "GPUQueue.writeTexture: destination texture is not valid"_s;
++    if (message.contains(".Submit("_s)) {
++        if (message.contains("more than once"_s))
++            return "Command buffer appears twice."_s;
++        if (message.contains("already been submitted"_s))
++            return "command buffer was submitted"_s;
++        return "Validation failure."_s;
++    }
++    if (message.contains(".CopyBufferToBuffer("_s))
++        return copyBuffer(message);
++    if (message.contains(".ClearBuffer("_s))
++        return "GPUCommandEncoder.clearBuffer validation failed"_s;
++    if (message.contains(".ResolveQuerySet("_s))
++        return "GPUCommandEncoder.resolveQuerySet validation failed"_s;
++    if (message.contains(".WriteTimestamp("_s))
++        return "GPUCommandEncoder.writeTimestamp validation failed"_s;
++    if (message.contains(".PopDebugGroup("_s))
++        return "validatePopDebugGroup failed"_s;
++    if (message.startsWith("Command buffer recording ended before "_s))
++        return "Invalid CommandEncoder."_s;
++    if (message.contains(" - While encoding [ComputePassEncoder"_s))
++        return passFailure(message, true);
++    if (message.contains(" - While encoding [RenderPassEncoder"_s))
++        return passFailure(message, false);
++    if (message.contains(" - While finishing [CommandEncoder"_s))
++        return "Invalid CommandEncoder."_s;
++    return "Validation failure."_s;
++}
++
++} // namespace WebCore::WebGPU::SafariErrors
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUDeviceImpl.cpp
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUDeviceImpl.cpp
+@@ -40,6 +40,7 @@
+ #if PLATFORM(GTK)
+ #include "../../../../WebGPU/WGSL/WGSLCheck.h"
+ #include "LDSSafari.h"
++#include "LDSSafariGPUErrors.h"
+ #include "WebGPUCompilationInfo.h"
+ #include "WebGPUCompilationMessage.h"
+ #include "WebGPUCompilationMessageType.h"
+@@ -309,7 +310,7 @@ String safariGPUMessage(String&& message)
+         if (end != notFound && end >= validationPrefix.length())
+             return message.substring(validationPrefix.length(), end - validationPrefix.length());
+     }
+-    return WTF::move(message);
++    return SafariErrors::validation(message);
+ }
+ 
+ static Ref<CompilationInfo> checkShader(DeviceImpl& device, const String& source, String& validation)
+@@ -620,7 +621,7 @@ void DeviceImpl::createComputePipelineAsync(const ComputePipelineDescriptor& des
+             else
+                 callback(nullptr,
+ #if PLATFORM(GTK)
+-                    ldsSafari() ? "Compute library failed creation"_s :
++                    ldsSafari() ? SafariErrors::pipeline(message, true, true) :
+ #endif
+                     WTF::move(message));
+         });
+@@ -656,7 +657,7 @@ void DeviceImpl::createRenderPipelineAsync(const RenderPipelineDescriptor& descr
+             else
+                 callback(nullptr,
+ #if PLATFORM(GTK)
+-                    ldsSafari() ? "Render library failed creation"_s :
++                    ldsSafari() ? SafariErrors::pipeline(message, false, true) :
+ #endif
+                     WTF::move(message));
+         });

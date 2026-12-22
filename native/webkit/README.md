@@ -151,3 +151,10 @@ on the installed prefix to check worker and page rendering, limits, compute and 
 Patches 0200–0208 use the same platform switch for WebCodecs audio packets, AVC and HEVC access
 units, color conversion, VP9 frame flags and decoded NV12 frames. The encoder settings apply only
 to WebCodecs. Run `tests/integration/test_webkit_codecs.py` with the `safari_webcodecs` build feature.
+
+## Safari error messages
+
+On GTK the `safari_messages` feature uses the platform selected by `LDS_SAFARI_PLATFORM`.
+Patches 0220–0221 link WGSLCore into WebKit and validate shaders in the GPU process before
+passing accepted code to Dawn. Run `tests/integration/test_webkit_safari_messages.py`
+against the installed build for page and worker diagnostics.

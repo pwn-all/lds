@@ -1,0 +1,162 @@
+Subject: [PATCH] LDS: report Safari command validation at clear, finish and submit
+
+--- a/Source/WebCore/Modules/WebGPU/Implementation/LDSSafariGPUErrors.h
++++ b/Source/WebCore/Modules/WebGPU/Implementation/LDSSafariGPUErrors.h
+@@ -68,7 +68,14 @@ inline String mapAsync(StringView message)
+ inline String passFailure(StringView message, bool compute)
+ {
+     String reason;
+-    if (auto group = numberAfter(message, "No bind group set at group index "_s))
++    auto unmatched = message.startsWith("PushDebugGroup called "_s) ? numberAfter(message, "PushDebugGroup called "_s) : std::nullopt;
++    if (unmatched)
++        reason = "(null)"_s;
++    else if (message.startsWith("PopDebugGroup called "_s))
++        reason = compute ? "(null)"_s : "popDebugGroup: validation failed"_s;
++    else if (message.startsWith("Render pass has no attachments."_s))
++        reason = "no color targets and depth-stencil texture is nil"_s;
++    else if (auto group = numberAfter(message, "No bind group set at group index "_s))
+         reason = makeString("can not find bind group in pipeline for bindGroup index "_s, *group);
+     else if (message.startsWith("No pipeline set."_s))
+         reason = compute ? "pipeline is not set prior to dispatch"_s : "Missing pipeline before draw command"_s;
+@@ -98,11 +105,12 @@ inline String passFailure(StringView message, bool compute)
+         reason = "setIndexBuffer: validation failed"_s;
+     else if (compute && message.contains(".SetBindGroup("_s))
+         reason = message.contains("index"_s) ? "GPUComputePassEncoder.setBindGroup: groupIndex >= limits.maxBindGroups"_s : "GPUComputePassEncoder.setBindGroup: invalid bind group"_s;
++    else if (message.contains(".SetBindGroup("_s))
++        reason = message.contains("index"_s) ? "setBindGroup: groupIndex >= limits.maxBindGroups"_s : "setBindGroup: invalid bind group"_s;
+     if (reason.isEmpty())
+         return "Invalid CommandEncoder."_s;
+-    if (compute)
+-        return makeString("ComputePassEncoder.endPass failure, m_debugGroupStackSize = 0, isValid = 0, error = "_s, reason);
+-    return makeString("RenderPassEncoder.endPass failure, m_debugGroupStackSize = 0, m_occlusionQueryActive = 0, isValid = 0, error = "_s, reason);
++    auto prefix = compute ? "ComputePassEncoder.endPass failure, m_debugGroupStackSize = "_s : "RenderPassEncoder.endPass failure, m_debugGroupStackSize = "_s;
++    return makeString(prefix, unmatched.value_or(0), compute ? ""_s : ", m_occlusionQueryActive = 0"_s, ", isValid = "_s, unmatched ? 1 : 0, ", error = "_s, reason);
+ }
+ 
+ inline String copyBuffer(StringView message)
+@@ -179,12 +187,33 @@ inline String validation(StringView message)
+     if (message.contains(".WriteTexture("_s))
+         return message.contains("CopyDst"_s) ? "GPUQueue.writeTexture: texture usage does not contain CopyDst"_s : "GPUQueue.writeTexture: destination texture is not valid"_s;
+     if (message.contains(".Submit("_s)) {
+-        if (message.contains("more than once"_s))
++        if (message.startsWith("Submit contains duplicates"_s))
+             return "Command buffer appears twice."_s;
+-        if (message.contains("already been submitted"_s))
++        if (message.contains("already been submitted"_s) || message.contains("cannot be submitted more than once"_s))
+             return "command buffer was submitted"_s;
+         return "Validation failure."_s;
+     }
++    if (message.contains(".CopyBufferToTexture("_s)) {
++        if (message.contains("CopySrc"_s))
++            return "GPUCommandEncoder.copyBufferToTexture: source usage does not contain CopySrc"_s;
++        if (message.contains("CopyDst"_s))
++            return "GPUCommandEncoder.copyBufferToTexture: destination usage does not contain CopyDst"_s;
++        return "GPUCommandEncoder.copyBufferToTexture: destination texture is not valid to use with this GPUCommandEncoder"_s;
++    }
++    if (message.contains(".CopyTextureToBuffer("_s)) {
++        if (message.contains("CopySrc"_s))
++            return "GPUCommandEncoder.copyTextureToBuffer: sourceTexture usage does not contain CopySrc"_s;
++        if (message.contains("CopyDst"_s))
++            return "GPUCommandEncoder.copyTextureToBuffer: destination buffer usage does not contain CopyDst"_s;
++        return "GPUCommandEncoder.copyTextureToBuffer: source texture is not valid to use with this GPUCommandEncoder"_s;
++    }
++    if (message.contains(".CopyTextureToTexture("_s)) {
++        if (message.contains("CopySrc"_s))
++            return "GPUCommandEncoder.copyTextureToTexture: source texture usage does not contain CopySrc"_s;
++        if (message.contains("CopyDst"_s))
++            return "GPUCommandEncoder.copyTextureToTexture: destination texture usage does not contain CopyDst"_s;
++        return "GPUCommandEncoder.copyTextureToTexture: source texture is not valid to use with this GPUCommandEncoder"_s;
++    }
+     if (message.contains(".CopyBufferToBuffer("_s))
+         return copyBuffer(message);
+     if (message.contains(".ClearBuffer("_s))
+@@ -193,14 +222,18 @@ inline String validation(StringView message)
+         return "GPUCommandEncoder.resolveQuerySet validation failed"_s;
+     if (message.contains(".WriteTimestamp("_s))
+         return "GPUCommandEncoder.writeTimestamp validation failed"_s;
+-    if (message.contains(".PopDebugGroup("_s))
+-        return "validatePopDebugGroup failed"_s;
+     if (message.startsWith("Command buffer recording ended before "_s))
+         return "Invalid CommandEncoder."_s;
+     if (message.contains(" - While encoding [ComputePassEncoder"_s))
+         return passFailure(message, true);
+-    if (message.contains(" - While encoding [RenderPassEncoder"_s))
++    if (message.contains(" - While encoding [RenderPassEncoder"_s) || message.startsWith("Render pass has no attachments."_s))
+         return passFailure(message, false);
++    if (message.contains(".PopDebugGroup("_s))
++        return "validatePopDebugGroup failed"_s;
++    if (message.startsWith("PushDebugGroup called "_s)) {
++        if (auto count = numberAfter(message, "PushDebugGroup called "_s))
++            return makeString("GPUCommandEncoder.finish: encoder stack size '"_s, *count, "'"_s);
++    }
+     if (message.contains(" - While finishing [CommandEncoder"_s))
+         return "Invalid CommandEncoder."_s;
+     return "Validation failure."_s;
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUCommandEncoderImpl.cpp
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUCommandEncoderImpl.cpp
+@@ -29,6 +29,9 @@
+ #if HAVE(WEBGPU_IMPLEMENTATION)
+ 
+ #include "WebGPUBufferImpl.h"
++#if USE(DAWN) && PLATFORM(GTK)
++#include "WebGPUDeviceImpl.h"
++#endif
+ #include "WebGPUCommandBufferImpl.h"
+ #include "WebGPUComputePassEncoderImpl.h"
+ #include "WebGPUConvertToBackingContext.h"
+@@ -328,7 +331,16 @@ void CommandEncoderImpl::clearBuffer(
+     Size64 offset,
+     std::optional<Size64> size)
+ {
+-    wgpuCommandEncoderClearBuffer(m_backing.get(), m_convertToBackingContext->convertToBacking(buffer), offset, size.value_or(WGPU_WHOLE_SIZE));
++    auto backing = m_convertToBackingContext->convertToBacking(buffer);
++#if USE(DAWN) && PLATFORM(GTK)
++    // With an implicit size, Cocoa reports subtraction overflow at the
++    // call and leaves the encoder usable. Explicit ranges fail at finish.
++    if (m_validationDevice && !size && offset > wgpuBufferGetSize(backing)) {
++        reportValidation(m_validationDevice.get(), "CommandEncoder::clearBuffer(): offset > buffer.size"_s);
++        return;
++    }
++#endif
++    wgpuCommandEncoderClearBuffer(m_backing.get(), backing, offset, size.value_or(WGPU_WHOLE_SIZE));
+ }
+ 
+ void CommandEncoderImpl::pushDebugGroup(String&& groupLabel)
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUCommandEncoderImpl.h
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUCommandEncoderImpl.h
+@@ -47,6 +47,9 @@ public:
+     }
+ 
+     virtual ~CommandEncoderImpl();
++#if USE(DAWN) && PLATFORM(GTK)
++    void setValidationDevice(WebGPUPtr<WGPUDevice>&& device) { m_validationDevice = WTF::move(device); }
++#endif
+ 
+ private:
+     friend class DowncastConvertToBackingContext;
+@@ -108,6 +111,9 @@ private:
+ 
+     void setLabelInternal(const String&) final;
+ 
++#if USE(DAWN) && PLATFORM(GTK)
++    WebGPUPtr<WGPUDevice> m_validationDevice;
++#endif
+     WebGPUPtr<WGPUCommandEncoder> m_backing;
+     const Ref<ConvertToBackingContext> m_convertToBackingContext;
+ };
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUDeviceImpl.cpp
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUDeviceImpl.cpp
+@@ -900,7 +900,12 @@ RefPtr<CommandEncoder> DeviceImpl::createCommandEncoder(const std::optional<Comm
+ {
+     CString label = descriptor ? descriptor->label.utf8() : CString(""_s);
+     WGPUCommandEncoderDescriptor backingDescriptor { .nextInChain = nullptr, .label = dawnStringView(label) };
+-    return CommandEncoderImpl::create(adoptWebGPU(wgpuDeviceCreateCommandEncoder(m_backing.get(), &backingDescriptor)), m_convertToBackingContext);
++    Ref encoder = CommandEncoderImpl::create(adoptWebGPU(wgpuDeviceCreateCommandEncoder(m_backing.get(), &backingDescriptor)), m_convertToBackingContext);
++#if PLATFORM(GTK)
++    if (ldsSafari())
++        encoder->setValidationDevice(m_backing.copyRef());
++#endif
++    return encoder;
+ }
+ 
+ RefPtr<RenderBundleEncoder> DeviceImpl::createRenderBundleEncoder(const RenderBundleEncoderDescriptor& descriptor)

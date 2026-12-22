@@ -649,7 +649,7 @@ while read -r _sum name; do
 done < "$SRC/.lds-patches"
 NAMES+=(apple_icu)
 NAMES+=(coretext_marks)  # lib/libharfbuzz.so.0 with native/webkit/harfbuzz (CoreText's Arabic marks)
-NAMES+=(webgpu_swiftshader)  # lib/swiftshader, the adapter of 0068 (swiftshader_install)
+NAMES+=(webgpu_swiftshader shader_arithmetic)  # lib/swiftshader, the adapter of 0068 (swiftshader_install)
 PATCHES=""
 while read -r sum name; do PATCHES+="{\"name\": \"$name\", \"sha256\": \"$sum\"}, "; done < "$SRC/.lds-patches"
 BUNDLED=("librice $RICE_VERSION (rice-proto, rice-io)" "CORE-MATH $CORE_MATH_COMMIT (lib/lds-math/libcr.so, libapple.so)")

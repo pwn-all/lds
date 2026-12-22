@@ -1738,6 +1738,19 @@ def webkit_device(docs: dict[str, DeviceSnapshotDoc], env: dict[str, Any] | None
     out: dict[str, Any] = {}
     if doc and doc.value("platform", "os_family") in ("macos", "ios", "ipados"):
         out["apple_ice"] = True
+        gpu_doc = docs.get("gpu") or doc
+        adapter = gpu_doc.value("gpu", "webgpu.adapter")
+        renderer = gpu_doc.value("gpu", "webgl.unmasked_renderer")
+        if isinstance(adapter, dict) or isinstance(renderer, str):
+            out["gpu_identity"] = {
+                "mode": "device",
+                "webgpu": {
+                    k: adapter[k]
+                    for k in ("vendor", "architecture")
+                    if isinstance(adapter, dict) and isinstance(adapter.get(k), str)
+                },
+                "unmasked_renderer": renderer if isinstance(renderer, str) else "",
+            }
         out["safari_rtc"] = True
         if rtc := want.get("capabilities.webrtc_codecs"):
             out["webrtc_codecs"] = rtc

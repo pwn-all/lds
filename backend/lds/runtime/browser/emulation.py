@@ -679,6 +679,7 @@ NATIVE_FEATURES = frozenset(
         "webgl_max_contexts",  # patch 0021: --lds-webgl-max-contexts
         "media_hw",  # patch 0022: --lds-media-hw
         "packed_targets",  # patch 0164, --lds-swiftshader packed format fallbacks
+        "shader_arithmetic",  # patch 0185, --lds-swiftshader arithmetic class
         "swiftshader_ubo",  # patch 0148: --lds-swiftshader=ubo16,ubo32,ubo64 or ubo128
         "swiftshader_limits",  # patch 0023: --lds-swiftshader=limits, SwiftShader's limits up to the device's
         "swiftshader_fp16",  # patch 0024: --lds-swiftshader=fp16, mediump/lowp in binary16 on SwiftShader
@@ -1771,6 +1772,13 @@ def swiftshader_flags(env: BrowserEnvironmentConfig, features: frozenset[str]) -
         return []
     native = "webgl" in env.host_classes  # Device Lab: SwiftShader's own drawing and precision, no GPU class
     modes, precision = [], None if native else shader_precision(env)
+    if (
+        not native
+        and "shader_arithmetic" in features
+        and env.webgl_identity
+        and (arithmetic := gpu.shader_arithmetic(env.webgl_identity.model_dump()))
+    ):
+        modes.append(arithmetic)
     if not native and "swiftshader_ubo" in features and (alignment := uniform_alignment(env)) < 256:
         modes.append(f"ubo{alignment}")
     if not native and "packed_targets" in features:

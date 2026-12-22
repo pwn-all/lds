@@ -605,6 +605,7 @@ USES = {
     "media_hw": _has("lds-media-hw"),
     # SwiftShader as the class (patches 0023, 0024): the bucket's limits above its stock ones, Android's binary16
     "packed_targets": lambda r: "rgba8_4444" in r.switches.get("lds-swiftshader", "").split(","),
+    "shader_arithmetic": lambda r: "apple" in r.switches.get("lds-swiftshader", "").split(","),
     "swiftshader_ubo": lambda r: "ubo16" in r.switches.get("lds-swiftshader", "").split(","),
     "swiftshader_limits": lambda r: "limits" in r.switches.get("lds-swiftshader", "").split(","),
     "swiftshader_fp16": lambda r: "fp16" in r.switches.get("lds-swiftshader", "").split(","),
@@ -772,6 +773,7 @@ async def test_launch_uses_every_feature_of_the_rm_build(api, container, tmp_pat
         (None, {"webgl_identity": {"mode": "masked"}}, None),  # GPU not checked: no bucket, empty GPUAdapterInfo
         (None, {"shader_precision": "highp", "webgl_render": {"math_precise": True, "tan_rcp": True, "uniform_alignment": 16}},
          no_gpu),  # a desktop class on SwiftShader: mediump as highp; an Apple GPU's sin, a Mali's tan
+        (None, {"webgl_identity": {"mode": "device", "unmasked_renderer": MAC_RENDERER}}, no_gpu),
         (None, {"webgl_identity": {"mode": "device", "unmasked_renderer": MAC_RENDERER,  # Metal translations
                                    "power": {"high-performance": {"unmasked_renderer": AMD_RENDERER}}}}, None),
         (None, {"client_hints": {"platform": "macOS", "architecture": "arm"}}, None),  # an Apple Silicon Mac: its wheel too

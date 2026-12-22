@@ -2179,11 +2179,9 @@ WEBGPU_CHROME_TOP = {
     "minStorageBufferOffsetAlignment": 256, "maxVertexBuffers": 8, "maxVertexAttributes": 30,
     "maxVertexBufferArrayStride": 2048, "maxColorAttachments": 8,
 }  # fmt: skip
-# SwiftShader's own reason, with why LDS does not raise it: Dawn's next tiers need a 2 GiB buffer
+# Before 0183 the WebGPU validation ceiling followed the allocation ceiling.
 WEBGPU_ABOVE_SOFTWARE = {
-    name: "SwiftShader allocates at most 1 GiB (its MAX_MEMORY_ALLOCATION_SIZE; its signed 32-bit offsets would allow "
-    "2 GiB); not raised: Dawn's next tier needs a 2 GiB buffer, the whole of SwiftShader's heap, whose remaining size "
-    "SwiftShader keeps in a signed int (robustnessSize), negative at 2 GiB"
+    name: "this build limits WebGPU to SwiftShader's 1 GiB allocation size (needs swiftshader_buffers and limits mode)"
     for name in ("maxBufferSize", "maxStorageBufferBindingSize")
 }
 NO_WEBGPU_CAPS = "this Chromium build lacks LDS patch 0028 (feature webgpu_caps)"
@@ -3983,7 +3981,10 @@ class _Builder:
                 why = "lowered in Dawn (patch 0028): reported and enforced (requestDevice refuses more)"
                 s = stock.get(name)
                 if where == "software" and isinstance(s, int) and better(target, s):
-                    why += f"; better than SwiftShader's stock {s}: its raised limits (patches 0023, 0029)"
+                    if name in WEBGPU_ABOVE_SOFTWARE:
+                        why += ". Allocations above 1 GiB fail with an out-of-memory error (0183)"
+                    else:
+                        why += f"; better than SwiftShader's stock {s}: its raised limits (patches 0023, 0029)"
                 self.row("webgl", p, target, target, key="webgpu_caps", reason=why)
         caps["limits"] = out
 

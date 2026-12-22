@@ -10,7 +10,7 @@ lowered in Dawn (reported, refused above with an OperationError, enforced on the
 isFallbackAdapter false and no fallback adapter; the swap buffers of a canvas keep the build's format. Patch 0029
 (feature swiftshader_webgpu_limits): with --lds-swiftshader=limits SwiftShader shows WebGPU's highest tiers (1024
 compute invocations, 48 sampled textures, 16 storage buffers, 30 vertex attributes, 10 + 8 dynamic buffers), so the
-Pixel 9a's limits apply but for the two buffer sizes (SwiftShader allocates at most 1 GiB). Also measures gpu_buckets.json's swiftshader_webgpu references. Launched directly
+Pixel 9a's limits apply including the two buffer sizes with patch 0183. Also measures gpu_buckets.json's swiftshader_webgpu references. Launched directly
 with Playwright on http://localhost (WebGPU needs a secure context). Runs as a regular user (sandbox).
 """
 
@@ -321,15 +321,19 @@ async def test_the_pixel_9a_on_swiftshader(worker):
     SwiftShader can show, the device's canvas format, a GPU's adapter."""
     allowed = sorted(set(PIXEL_FEATURES) - set(UNAVAILABLE_ON_SWIFTSHADER))
     limits = {k: v for k, v in PIXEL_LIMITS.items() if k not in ("maxBufferSize", "maxStorageBufferBindingSize")}
-    switches = [*SOFT_WEBGPU, "--lds-swiftshader=limits,ext",
+    if "swiftshader_buffers" in _features():
+        limits = PIXEL_LIMITS
+    modes = "limits,ext" + (",sg16-16" if "swiftshader_subgroups" in _features() else "")
+    switches = [*SOFT_WEBGPU, f"--lds-swiftshader={modes}",
                 caps(features=allowed, limits=limits, canvas_format="bgra8unorm", fallback=False)]  # fmt: skip
     got = await run(PROBE, *switches, arg={"size": 1024, "worker": worker})
     assert "error" not in got, got
     assert got["features"] == allowed  # dual-source blending and the texture-format tiers: patch 0025's ext mode
     assert {k: got["limits"][k] for k in limits} == limits
-    assert got["limits"]["maxBufferSize"] == got["limits"]["maxStorageBufferBindingSize"] == 1 << 30
+    if "swiftshader_buffers" not in _features():
+        assert got["limits"]["maxBufferSize"] == got["limits"]["maxStorageBufferBindingSize"] == 1 << 30
     assert got["info"]["fallback"] is False and got["fallback_adapter"] is False
-    assert got["info"]["subgroups"] == [4, 4]  # SwiftShader's lanes: the shader's subgroup_size agrees
+    assert got["info"]["subgroups"] == ([16, 16] if "swiftshader_subgroups" in _features() else [4, 4])
     assert got["canvas_format"] == "bgra8unorm"
     assert (got["above"], got["hidden"], got["enforced"]) == ("OperationError", "TypeError", True)
     assert got["device_limit"] == 16384 and got["compute"] == {"invocations": 1024, "ok": True}
@@ -463,3 +467,13 @@ async def test_compute_subgroups(lo, hi):
 
     got = await run(f"({SUBGROUPS})", *SOFT_WEBGPU, f"--lds-swiftshader=sg{lo}-{hi}")
     assert got == expected_subgroups(lo, hi)
+
+
+@pytest.mark.skipif("swiftshader_buffers" not in _features(), reason="requires 0183")
+@pytest.mark.parametrize("size,storage", [(4294967292, 4294967292), (4294967292, 2147483644), (2147483648, 2147483644)])
+async def test_software_buffer_oom(size, storage):
+    from tests.support.webgpu_execution import BUFFERS
+
+    limits = {"maxBufferSize": size, "maxStorageBufferBindingSize": storage}
+    got = await run(f"({BUFFERS})", *SOFT_WEBGPU, "--lds-swiftshader=limits", caps(limits=limits))
+    assert got == [[size, storage, 65536]] * 2 + [True] * 6 + [123]

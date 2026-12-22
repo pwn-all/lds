@@ -69,3 +69,26 @@ def expected_subgroups(lo, hi):
             words.extend([0] * 4)
         words.extend([sum(min(i % 7, lane % 7) for i in range(size)), size])
     return [[lo, hi], words]
+
+BUFFERS = """
+async function run() {
+    const a = await navigator.gpu.requestAdapter();
+    const keys = ['maxBufferSize','maxStorageBufferBindingSize','maxUniformBufferBindingSize'];
+    const limits = Object.fromEntries(keys.map(k=>[k,a.limits[k]]));
+    const d = await a.requestDevice({requiredLimits:limits});
+    const out = [keys.map(k=>a.limits[k]),keys.map(k=>d.limits[k])];
+    for (const usage of [GPUBufferUsage.STORAGE,GPUBufferUsage.UNIFORM,GPUBufferUsage.VERTEX]) {
+        const size = limits.maxBufferSize;
+        d.pushErrorScope('out-of-memory');
+        d.createBuffer({size,usage});
+        out.push((await d.popErrorScope()) instanceof GPUOutOfMemoryError);
+        try { d.createBuffer({size,usage,mappedAtCreation:true}); out.push(false); }
+        catch (e) { out.push(e instanceof RangeError); }
+    }
+    const b = d.createBuffer({size:4,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
+    d.queue.writeBuffer(b,0,new Uint32Array([123]));
+    await b.mapAsync(GPUMapMode.READ);
+    out.push(new Uint32Array(b.getMappedRange())[0]);
+    return out;
+}
+"""

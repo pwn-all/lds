@@ -1183,6 +1183,7 @@ BUILD_ONLY_FEATURES = frozenset(
         "swiftshader_msaa",  # patch 0025: 2, 8 and 16 samples behind the same --lds-swiftshader=limits
         "swiftshader_point_lod",  # patch 0023: points to 1024, a LOD bias to 126 behind the same switch
         "swiftshader_viewport",  # patch 0023: viewports reported to 65536 (drawn to 16384) behind the same switch
+        "swiftshader_buffers",  # patch 0183, WebGPU buffer tiers in limits mode
         "swiftshader_webgpu_limits",  # patch 0029: WebGPU's highest tiers behind the same --lds-swiftshader=limits
         "swiftshader_shader_f16",  # patch 0054: WebGPU's shader-f16 behind the same --lds-swiftshader=ext
         "swiftshader_primitive_index",  # patch 0055: WebGPU's primitive-index behind the same --lds-swiftshader=ext

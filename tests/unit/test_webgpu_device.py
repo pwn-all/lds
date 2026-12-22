@@ -300,3 +300,15 @@ def test_subgroup_widths_select_software_execution_and_keep_host_probes_measured
     for bad in ((128, 64), (8, 12), (4, 256)):
         with pytest.raises(ValidationError):
             WebGPUCaps(subgroup_sizes=bad)
+
+
+def test_large_buffer_tiers_are_selected_only_with_the_new_driver():
+    features = [*G6, "swiftshader_buffers"]
+    result, rows = plan(pixel9a(), host(no_gpu(), features))
+    assert result.env.webgpu_caps.limits == PIXEL_LIMITS
+    assert caps_doc(flags(result.env, features))["limits"] == PIXEL_LIMITS
+    for key in ("maxBufferSize", "maxStorageBufferBindingSize"):
+        assert gpu.swiftshader_webgpu(features)["webgpu.limits"][key] == 0xFFFFFFFC
+        assert gpu.swiftshader_webgpu(G6)["webgpu.limits"][key] == 1 << 30
+        row = rows[f"gpu.webgpu.limits.{key}"]
+        assert row.plan == "APPLY" and "out-of-memory" in row.reason

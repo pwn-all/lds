@@ -54,3 +54,12 @@ def test_webkit_subgroup_widths_require_the_new_driver():
     assert webkit.engine_env({}, device=profile, features=have)[key] == "32-32"
     assert key not in webkit.engine_env(env, device=profile, features=FEATURES)
     assert key not in webkit.engine_env({"webgpu": "disabled"}, device=profile, features=have)
+
+
+def test_webkit_buffer_tiers_are_mac_only():
+    for platform, enabled in (("mac", True), ("ios", False)):
+        device = {"safari272": platform}
+        features = FEATURES | {"swiftshader_buffers"}
+        key = "LDS_SWIFTSHADER_BUFFERS"
+        assert webkit.engine_env({}, device=device, features=features).get(key) == ("mac" if enabled else None)
+        assert key not in webkit.engine_env({}, device=device, features=FEATURES)

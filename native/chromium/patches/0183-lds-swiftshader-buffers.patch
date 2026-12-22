@@ -1,0 +1,109 @@
+LDS-Features: swiftshader_buffers
+--- a/gpu/config/lds_swiftshader.h
++++ b/gpu/config/lds_swiftshader.h
+@@ -181,6 +181,7 @@
+     }
+   };
+   set("limits", "LDS_SWIFTSHADER_LIMITS");
++  set("limits", "LDS_SWIFTSHADER_BUFFERS");
+   set("fp16", "LDS_SWIFTSHADER_FP16");
+   set("ext", "LDS_SWIFTSHADER_EXT");
+   // Local Device Studio (patch 0164). Actual storage of packed color targets.
+--- a/third_party/dawn/src/dawn/native/vulkan/BufferVk.cpp
++++ b/third_party/dawn/src/dawn/native/vulkan/BufferVk.cpp
+@@ -271,6 +271,14 @@
+         mAllocatedSize = Align(size, 16u);
+     }
+ 
++    // Patch 0183. Use the 64-bit padded size (possibly 4 GiB) here,
++    // before Vulkan resource creation, allocation and descriptor arithmetic.
++    if (mAllocatedSize.value() > 0x40000000 &&
++        gpu_info::IsGoogleSwiftshader(GetDevice()->GetPhysicalDevice()->GetVendorId(),
++                                      GetDevice()->GetPhysicalDevice()->GetDeviceId())) {
++        return DAWN_OUT_OF_MEMORY_ERROR("Buffer exceeds SwiftShader's allocation limit");
++    }
++
+     // Avoid passing ludicrously large sizes to drivers because it causes issues: drivers add
+     // some constants to the size passed and align it, but for values close to the maximum
+     // VkDeviceSize this can cause overflows and makes drivers crash or return bad sizes in the
+--- a/third_party/dawn/src/dawn/native/vulkan/PhysicalDeviceVk.cpp
++++ b/third_party/dawn/src/dawn/native/vulkan/PhysicalDeviceVk.cpp
+@@ -970,6 +970,22 @@
+         limits->v1.maxBufferSize = mDeviceInfo.maintenance3Properties.maxMemoryAllocationSize;
+     }
+ 
++    // Patch 0183. Separate WebGPU validation limits from Vulkan allocation
++    // limits. Buffer::Initialize rejects oversized padded allocations before
++    // any size is passed to SwiftShader. Keep Vulkan's own limits unchanged.
++    const char* profile = std::getenv("LDS_SWIFTSHADER_BUFFERS");
++    if (IsSwiftshader() && profile) {
++        if (std::string_view(profile) == "1") {
++            limits->v1.maxBufferSize = 0xfffffffc;
++            limits->v1.maxStorageBufferBindingSize = 0xfffffffc;
++        } else if (std::string_view(profile) == "mac") {
++            // WebKit does not use Chromium's limit tiers.
++            limits->v1.maxBufferSize = 0x7ffffffc;
++            limits->v1.maxStorageBufferBindingSize = 0x7ffffffc;
++            limits->v1.maxUniformBufferBindingSize = 0x7ffffffc;
++        }
++    }
++
+     // OpArrayLength returns 0 for buffers >= 2GB for some NVIDIA devices.
+     // There is an open bug with NVIDIA to resolve. Likely some issue with the sign bit.
+     // See: crbug.com/435684920
+--- a/third_party/dawn/src/dawn/wire/client/Adapter.h
++++ b/third_party/dawn/src/dawn/wire/client/Adapter.h
+@@ -56,6 +56,10 @@
+     void SetLimits(const Limits* limits);
+     void SetFeatures(Span<const wgpu::FeatureName> features);
+     void SetInfo(const AdapterInfo* info);
++    bool IsSwiftShader() const {
++        return mInfo.backendType == wgpu::BackendType::Vulkan && mInfo.vendorID == 0x1ae0 &&
++               mInfo.deviceID == 0xc0de;
++    }
+ 
+     Instance* APIGetInstance() const;
+     wgpu::Status APIGetLimits(Limits* limits) const;
+--- a/third_party/dawn/src/dawn/wire/client/Buffer.cpp
++++ b/third_party/dawn/src/dawn/wire/client/Buffer.cpp
+@@ -223,6 +223,17 @@
+         return ReturnOOMAtClient(device, descriptor);
+     }
+ 
++    // Patch 0183. A client mapping would reserve and zero memory for a
++    // buffer the server cannot allocate. Use the ordinary wire OOM path
++    // (null for mappedAtCreation, which Blink converts to RangeError).
++    constexpr uint64_t kMaxAllocation = 0x40000000;
++    const bool needsPadding =
++        (descriptor->usage & (wgpu::BufferUsage::Vertex | wgpu::BufferUsage::Index)) !=
++        wgpu::BufferUsage::None;
++    if (mappable && descriptor->size > kMaxAllocation - needsPadding && device->IsSwiftShader()) {
++        return ReturnOOMAtClient(device, descriptor);
++    }
++
+     // Create the MemoryHandle for mappable buffers.
+     std::shared_ptr<MemoryTransferService::MemoryHandle> memoryHandle = nullptr;
+     size_t memoryHandleCreateInfoLength = 0;
+--- a/third_party/dawn/src/dawn/wire/client/Device.cpp
++++ b/third_party/dawn/src/dawn/wire/client/Device.cpp
+@@ -409,6 +409,10 @@
+     return Texture::CreateError(this, descriptor);
+ }
+ 
++bool Device::IsSwiftShader() const {
++    return mAdapter && mAdapter->IsSwiftShader();
++}
++
+ Adapter* Device::APIGetAdapter() const {
+     Ref<Adapter> adapter = mAdapter;
+     return ReturnToAPI2(std::move(adapter));
+--- a/third_party/dawn/src/dawn/wire/client/Device.h
++++ b/third_party/dawn/src/dawn/wire/client/Device.h
+@@ -97,6 +97,7 @@
+     void APIGetFeatures(SupportedFeatures* features) const;
+     wgpu::Status APIGetAdapterInfo(AdapterInfo* info) const;
+     Adapter* APIGetAdapter() const;
++    bool IsSwiftShader() const;
+     Queue* APIGetQueue();
+ 
+     void APIDestroy();

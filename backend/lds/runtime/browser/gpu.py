@@ -193,6 +193,8 @@ def swiftshader_webgpu(features: Iterable[str] = ()) -> dict[str, Any]:
     ref = dict(t["swiftshader_webgpu"])
     if {"swiftshader_limits", "swiftshader_webgpu_limits"} <= features:
         ref["webgpu.limits"] = {**ref["webgpu.limits"], **t["swiftshader_webgpu_limits"]["webgpu.limits"]}
+        if "swiftshader_buffers" in features:
+            ref["webgpu.limits"].update(t["swiftshader_buffers"])
     if "swiftshader_ext" in features:
         ref["webgpu.features"] = sorted({*ref["webgpu.features"], *ext_webgpu_features(features)})
     return ref

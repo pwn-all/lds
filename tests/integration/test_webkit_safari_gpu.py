@@ -440,3 +440,14 @@ def test_apple_compute_subgroups(url):  # noqa: F811
         device={"webgpu": True, "safari272": "mac", "safari27": "mac"},
     )
     assert json.loads(result["result"]) == [expected_subgroups(32, 32)] * 2
+
+
+def test_mac_buffer_oom(url):  # noqa: F811
+    from tests.support.webgpu_execution import BUFFERS
+
+    needs("swiftshader_buffers", "0210")
+    result = webkit.run(
+        {}, url, action="call_async", script=BUFFERS + BOTH, timeout_ms=60000,
+        device={"webgpu": True, "safari272": "mac", "safari27": "mac"},
+    )
+    assert json.loads(result["result"]) == [[[2147483644] * 3] * 2 + [True] * 6 + [123]] * 2

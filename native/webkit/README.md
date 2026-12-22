@@ -142,6 +142,7 @@ The prefix also builds the shared Chromium GPU patches.
 | Feature | Setting | Execution |
 |---|---|---|
 | `swiftshader_subgroups` (0182) | `LDS_SWIFTSHADER_SUBGROUPS` | Compute uses the captured subgroup range, defaulting to 32 lanes for Apple GPUs. Without the setting SwiftShader uses four lanes. |
+| `swiftshader_buffers` (0183, 0210) | `LDS_SWIFTSHADER_BUFFERS=mac` | Mac buffer and binding limits up to 2 GiB minus four bytes. Allocations remain limited to 1 GiB. |
 
 ANGLE decodes PVRTC1 on upload, includes the provoking vertex in Vulkan pipeline state and
 uses the Metal translator for debug shader source. Run `tests/integration/test_webkit_safari_gpu.py`

@@ -1,0 +1,246 @@
+LDS-Features: arm_math
+--- a/v8/BUILD.gn
++++ b/v8/BUILD.gn
+@@ -7687,6 +7687,23 @@
+   ]
+ }
+ 
++# Patch 0146. Only this translation unit may emit FMA instructions.
++if (current_cpu == "x64") {
++  v8_source_set("lds_fma") {
++    sources = [ "src/base/lds-fma.cc" ]
++    configs = [ ":internal_config_base" ]
++    deps = [
++      ":v8_config_headers",
++      "//third_party/llvm-libc:headers",
++    ]
++    if (is_win) {
++      cflags_cc = [ "/clang:-mfma" ]
++    } else {
++      cflags_cc = [ "-mfma" ]
++    }
++  }
++}
++
+ v8_component("v8_libbase") {
+   sources = [
+     "src/base/abort-mode.cc",
+@@ -8031,6 +8048,9 @@
+   }
+ 
+   deps += [ "//third_party/llvm-libc:headers" ]
++  if (current_cpu == "x64") {
++    deps += [ ":lds_fma" ]
++  }
+ 
+   # TODO(infra): Add support for qnx, freebsd, openbsd, netbsd, and solaris.
+ }
+--- a/third_party/llvm-libc/BUILD.gn
++++ b/third_party/llvm-libc/BUILD.gn
+@@ -16,6 +16,6 @@
+ }
+ 
+ group("headers") {
+-  visibility = [ "//v8:v8_libbase" ]
++  visibility = [ "//v8:v8_libbase", "//v8:lds_fma" ]
+   public_configs = [ ":config" ]
+ }
+--- a/v8/src/base/ieee754.cc
++++ b/v8/src/base/ieee754.cc
+@@ -31,6 +31,38 @@
+ namespace base {
+ namespace ieee754 {
+ 
++// Patch 0146. All tiers and constant folding call the same entry points.
++#if defined(V8_HOST_ARCH_X64)
++namespace lds_fma {
++double acos(double x);
++double asin(double x);
++double atan(double x);
++double atan2(double y, double x);
++double cos(double x);
++double exp(double x);
++double log(double x);
++double log1p(double x);
++double log2(double x);
++double log10(double x);
++double expm1(double x);
++double cbrt(double x);
++double sin(double x);
++double tan(double x);
++double cosh(double x);
++double pow(double x, double y);
++double sinh(double x);
++double tanh(double x);
++}  // namespace lds_fma
++static bool use_arm_math = false;
++void EnableLdsArmMath() { use_arm_math = true; }
++#define LDS_MATH(fn, ...)                     \
++  (use_arm_math ? lds_fma::fn(__VA_ARGS__)    \
++                : LIBC_NAMESPACE::shared::fn(__VA_ARGS__))
++#else
++void EnableLdsArmMath() {}
++#define LDS_MATH(fn, ...) LIBC_NAMESPACE::shared::fn(__VA_ARGS__)
++#endif
++
+ /*
+  * The original fdlibm code used statements like:
+  *  n0 = ((*(int*)&one)>>29)^1;   * index of high word *
+@@ -71,7 +103,7 @@
+     (d) = base::bit_cast<double>(bits);          \
+   } while (false)
+ 
+-double acos(double x) { return LIBC_NAMESPACE::shared::acos(x); }
++double acos(double x) { return LDS_MATH(acos, x); }
+ 
+ /* acosh(x)
+  * Method :
+@@ -113,7 +145,7 @@
+   }
+ }
+ 
+-double asin(double x) { return LIBC_NAMESPACE::shared::asin(x); }
++double asin(double x) { return LDS_MATH(asin, x); }
+ 
+ /* asinh(x)
+  * Method :
+@@ -155,12 +187,12 @@
+   }
+ }
+ 
+-double atan(double x) { return LIBC_NAMESPACE::shared::atan(x); }
+-double atan2(double y, double x) { return LIBC_NAMESPACE::shared::atan2(y, x); }
++double atan(double x) { return LDS_MATH(atan, x); }
++double atan2(double y, double x) { return LDS_MATH(atan2, y, x); }
+ 
+-double cos(double x) { return LIBC_NAMESPACE::shared::cos(x); }
++double cos(double x) { return LDS_MATH(cos, x); }
+ 
+-double exp(double x) { return LIBC_NAMESPACE::shared::exp(x); }
++double exp(double x) { return LDS_MATH(exp, x); }
+ 
+ /*
+  * Method :
+@@ -211,34 +243,36 @@
+   }
+ }
+ 
+-double log(double x) { return LIBC_NAMESPACE::shared::log(x); }
+-double log1p(double x) { return LIBC_NAMESPACE::shared::log1p(x); }
+-double log2(double x) { return LIBC_NAMESPACE::shared::log2(x); }
+-double log10(double x) { return LIBC_NAMESPACE::shared::log10(x); }
++double log(double x) { return LDS_MATH(log, x); }
++double log1p(double x) { return LDS_MATH(log1p, x); }
++double log2(double x) { return LDS_MATH(log2, x); }
++double log10(double x) { return LDS_MATH(log10, x); }
+ 
+-double expm1(double x) { return LIBC_NAMESPACE::shared::expm1(x); }
++double expm1(double x) { return LDS_MATH(expm1, x); }
+ 
+-double cbrt(double x) { return LIBC_NAMESPACE::shared::cbrt(x); }
++double cbrt(double x) { return LDS_MATH(cbrt, x); }
+ 
+-double sin(double x) { return LIBC_NAMESPACE::shared::sin(x); }
++double sin(double x) { return LDS_MATH(sin, x); }
+ 
+-double tan(double x) { return LIBC_NAMESPACE::shared::tan(x); }
++double tan(double x) { return LDS_MATH(tan, x); }
+ 
+-double cosh(double x) { return LIBC_NAMESPACE::shared::cosh(x); }
++double cosh(double x) { return LDS_MATH(cosh, x); }
+ 
+ namespace legacy {
+ 
+-double pow(double x, double y) { return LIBC_NAMESPACE::shared::pow(x, y); }
++double pow(double x, double y) { return LDS_MATH(pow, x, y); }
+ 
+ }  // namespace legacy
+ 
+-double sinh(double x) { return LIBC_NAMESPACE::shared::sinh(x); }
++double sinh(double x) { return LDS_MATH(sinh, x); }
+ 
+ #undef EXTRACT_WORDS
+ #undef GET_HIGH_WORD
+ #undef SET_HIGH_WORD
+ 
+-double tanh(double x) { return LIBC_NAMESPACE::shared::tanh(x); }
++double tanh(double x) { return LDS_MATH(tanh, x); }
++
++#undef LDS_MATH
+ 
+ }  // namespace ieee754
+ }  // namespace base
+--- a/v8/src/base/ieee754.h
++++ b/v8/src/base/ieee754.h
+@@ -13,6 +13,9 @@
+ namespace base {
+ namespace ieee754 {
+ 
++// Called once during V8 initialization, before the first isolate.
++V8_BASE_EXPORT void EnableLdsArmMath();
++
+ // Returns the arc cosine of |x|; that is the value whose cosine is |x|.
+ V8_BASE_EXPORT double acos(double x);
+ 
+--- /dev/null
++++ b/v8/src/base/lds-fma.cc
+@@ -0,0 +1,37 @@
++// Local Device Studio, patch 0146. LLVM libc tests AVX2 together with
++// FMA on x64. Its scalar operations only need FMA3. Use the same FMA
++// paths as AArch64, without enabling AVX2 on older hosts. Keep the
++// inline definitions separate from the baseline LLVM libc namespace.
++#undef LIBC_NAMESPACE
++#define LIBC_NAMESPACE __llvm_libc_lds_fma
++#define LIBC_TARGET_CPU_HAS_FMA
++#define LIBC_TARGET_CPU_HAS_FMA_FLOAT
++#define LIBC_TARGET_CPU_HAS_FMA_DOUBLE
++#define LIBC_MATH                             \
++  (LIBC_MATH_NO_ERRNO | LIBC_MATH_NO_EXCEPT | \
++   LIBC_MATH_ASSUME_ROUND_NEAREST_ONLY)
++
++#include "third_party/llvm-libc/src/shared/math.h"
++
++namespace v8::base::ieee754::lds_fma {
++
++double acos(double x) { return LIBC_NAMESPACE::shared::acos(x); }
++double asin(double x) { return LIBC_NAMESPACE::shared::asin(x); }
++double atan(double x) { return LIBC_NAMESPACE::shared::atan(x); }
++double atan2(double y, double x) { return LIBC_NAMESPACE::shared::atan2(y, x); }
++double cos(double x) { return LIBC_NAMESPACE::shared::cos(x); }
++double exp(double x) { return LIBC_NAMESPACE::shared::exp(x); }
++double log(double x) { return LIBC_NAMESPACE::shared::log(x); }
++double log1p(double x) { return LIBC_NAMESPACE::shared::log1p(x); }
++double log2(double x) { return LIBC_NAMESPACE::shared::log2(x); }
++double log10(double x) { return LIBC_NAMESPACE::shared::log10(x); }
++double expm1(double x) { return LIBC_NAMESPACE::shared::expm1(x); }
++double cbrt(double x) { return LIBC_NAMESPACE::shared::cbrt(x); }
++double sin(double x) { return LIBC_NAMESPACE::shared::sin(x); }
++double tan(double x) { return LIBC_NAMESPACE::shared::tan(x); }
++double cosh(double x) { return LIBC_NAMESPACE::shared::cosh(x); }
++double pow(double x, double y) { return LIBC_NAMESPACE::shared::pow(x, y); }
++double sinh(double x) { return LIBC_NAMESPACE::shared::sinh(x); }
++double tanh(double x) { return LIBC_NAMESPACE::shared::tanh(x); }
++
++}  // namespace v8::base::ieee754::lds_fma
+--- a/v8/src/init/v8.cc
++++ b/v8/src/init/v8.cc
+@@ -11,6 +11,7 @@
+ #include "src/api/api.h"
+ #include "src/base/abort-mode.h"
+ #include "src/base/atomicops.h"
++#include "src/base/ieee754.h"
+ #include "src/base/once.h"
+ #include "src/base/platform/platform.h"
+ #include "src/base/synchronization-point-support.h"
+@@ -262,6 +263,11 @@
+   Simulator::InitializeOncePerProcess();
+ #endif
+   CpuFeatures::Probe(false);
++#if defined(V8_TARGET_ARCH_X64) && defined(V8_HOST_ARCH_X64)
++  if (v8_flags.lds_arm_default_nan && CpuFeatures::IsSupported(FMA3)) {
++    base::ieee754::EnableLdsArmMath();
++  }
++#endif
+   ElementsAccessor::InitializeOncePerProcess();
+   Bootstrapper::InitializeOncePerProcess();
+   CallDescriptors::InitializeOncePerProcess();

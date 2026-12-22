@@ -1,0 +1,115 @@
+LDS-Features: profile_hyphenation
+--- a/content/browser/hyphenation/hyphenation_impl.cc
++++ b/content/browser/hyphenation/hyphenation_impl.cc
+@@ -69,7 +69,8 @@
+   // Patch 0144. The component can be absent in an offline profile or
+   // predate a bundled dictionary. Keep preferring the component.
+   bool mac = blink::lds::GetApiPlatform() == blink::lds::ApiPlatform::kMac;
+-  if (dir.empty() && !mac)
++  const bool android_pl = blink::lds::ApiPlatformIsAndroid() && locale == "pl";
++  if (dir.empty() && !mac && !android_pl)
+     return base::File();
+ #endif
+ 
+@@ -86,6 +87,20 @@
+ #endif
+   std::string filename = base::StringPrintf("hyph-%s.hyb", locale);
+   constexpr uint32_t flags = base::File::FLAG_OPEN | base::File::FLAG_READ;
++#if !BUILDFLAG(IS_ANDROID)
++  // Patch 0151. The profile dictionaries take precedence over the
++  // common component, which may also have patterns for the same locale.
++  if (mac || android_pl) {
++    base::FilePath exe;
++    if (base::PathService::Get(base::DIR_EXE, &exe)) {
++      auto profile = exe.AppendASCII("hyphen-data")
++                         .AppendASCII(mac ? "mac" : "android");
++      file = base::File(profile.AppendASCII(filename), flags);
++      if (file.IsValid())
++        return file.Duplicate();
++    }
++  }
++#endif
+   if (!dir.empty()) {
+     file.Initialize(dir.AppendASCII(filename), flags);
+   }
+--- a/third_party/blink/renderer/platform/text/hyphenation/hyphenation_minikin.cc
++++ b/third_party/blink/renderer/platform/text/hyphenation/hyphenation_minikin.cc
+@@ -67,7 +67,14 @@
+   base::File file;
+   service->OpenDictionary(locale, &file);
+ 
+-  return OpenDictionary(std::move(file));
++  if (!OpenDictionary(std::move(file)))
++    return false;
++  if (lds::GetApiPlatform() == lds::ApiPlatform::kMac &&
++      (locale == "es" || locale == "cs" || locale == "hr" || locale == "fi" ||
++       locale == "pl" || locale == "sk" || locale == "ca")) {
++    hyphenator_->AllowTwoLetterSuffix();
++  }
++  return true;
+ }
+ 
+ bool HyphenationMinikin::OpenDictionary(base::File file) {
+@@ -302,6 +309,12 @@
+        lower_ascii_locale == "cy")) {
+     return nullptr;
+   }
++  // Patch 0151. The Android set includes Polish but not Finnish or
++  // Slovak. The Mac dictionaries allow a two-letter final syllable.
++  if (lds::ApiPlatformIsAndroid() &&
++      (lower_ascii_locale == "fi" || lower_ascii_locale == "sk")) {
++    return nullptr;
++  }
+   if (!hyphenation->OpenDictionary(lower_ascii_locale))
+     return nullptr;
+   hyphenation->Initialize(lower_ascii_locale);
+--- a/third_party/blink/renderer/platform/text/hyphenation/hyphenator_aosp.h
++++ b/third_party/blink/renderer/platform/text/hyphenation/hyphenator_aosp.h
+@@ -54,6 +54,9 @@
+   // soft hyphens
+   static Hyphenator* loadBinary(const uint8_t* patternData);
+ 
++  // Patch 0151. Selected dictionaries permit a two-letter final syllable.
++  void AllowTwoLetterSuffix() { min_suffix_ = 2; }
++
+  private:
+   // apply soft hyphens only, ignoring patterns
+   void hyphenateSoft(base::span<uint8_t> result,
+@@ -73,7 +76,7 @@
+   // TODO: these should become parameters, as they might vary by locale, screen
+   // size, and possibly explicit user control.
+   static const int MIN_PREFIX = 2;
+-  static const int MIN_SUFFIX = 3;
++  int min_suffix_ = 3;
+ 
+   // See also LONGEST_HYPHENATED_WORD in LineBreaker.cpp. Here the constant is
+   // used so that temporary buffers can be stack-allocated without waste, which
+--- a/third_party/blink/renderer/platform/text/hyphenation/hyphenator_aosp.cc
++++ b/third_party/blink/renderer/platform/text/hyphenation/hyphenator_aosp.cc
+@@ -131,7 +131,7 @@
+   result->resize(len);
+   auto result_span = base::span(*result);
+   const wtf_size_t paddedLen = len + 2;  // start and stop code each count for 1
+-  if (patternData != nullptr && (int)len >= MIN_PREFIX + MIN_SUFFIX &&
++  if (patternData != nullptr && (int)len >= MIN_PREFIX + min_suffix_ &&
+       paddedLen <= MAX_HYPHENATED_SIZE) {
+     uint16_t alpha_codes[MAX_HYPHENATED_SIZE];
+     if (alphabetLookup(base::span(alpha_codes).first(paddedLen), word)) {
+@@ -232,7 +232,7 @@
+   // defined by the hyb file format.
+   auto pattern_data =
+       UNSAFE_BUFFERS(base::span(pattern->data, pattern->n_entries));
+-  wtf_size_t maxOffset = len - MIN_SUFFIX - 1;
++  wtf_size_t maxOffset = len - min_suffix_ - 1;
+   for (wtf_size_t i = 0; i < len - 1; i++) {
+     uint32_t node = 0;  // index into Trie table
+     for (wtf_size_t j = i; j < len; j++) {
+@@ -268,7 +268,7 @@
+     }
+   }
+   // Since the above calculation does not modify values outside
+-  // [MIN_PREFIX, len - MIN_SUFFIX], they are left as 0.
++  // [MIN_PREFIX, len - min_suffix_], they are left as 0.
+   for (wtf_size_t i = MIN_PREFIX; i < maxOffset; i++) {
+     result[i] &= 1;
+   }

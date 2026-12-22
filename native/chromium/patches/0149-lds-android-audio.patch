@@ -1,0 +1,35 @@
+LDS-Features: android_audio_period
+--- a/content/renderer/media/renderer_webaudiodevice_impl.cc
++++ b/content/renderer/media/renderer_webaudiodevice_impl.cc
+@@ -27,6 +27,8 @@
+ #include "base/time/time.h"
+ #include "base/trace_event/trace_event.h"
+ #include "media/audio/audio_features.h"
++#include <numeric>
++
+ #include "media/audio/null_audio_sink.h"
+ #include "media/base/audio_bus.h"
+ #include "media/base/audio_glitch_info.h"
+@@ -196,6 +198,22 @@
+   scaled_default_buffer_size =
+       std::clamp(scaled_default_buffer_size, min_buffer_size, max_buffer_size);
+ 
++  // Patch 0149. AudioLatency uses the hardware callback period on
++  // Android. The destination resampler keeps the sink at its native rate.
++  if (blink::lds::ApiPlatformIsAndroid()) {
++    if (latency_hint.Category() == WebAudioLatencyHint::kCategoryBalanced) {
++      return std::max(scaled_default_buffer_size,
++                      2 * (resolved_context_sample_rate / 100));
++    }
++    if (latency_hint.Category() == WebAudioLatencyHint::kCategoryInteractive) {
++      constexpr int quantum = 128;
++      const int burst = hardware_params.frames_per_buffer();
++      if (burst > 0 && burst < quantum) {
++        return std::min(std::lcm(burst, quantum), 4 * quantum);
++      }
++      return scaled_default_buffer_size;
++    }
++  }
+   int output_buffer_size = -1;
+   switch (latency_hint.Category()) {
+     case WebAudioLatencyHint::kCategoryInteractive:

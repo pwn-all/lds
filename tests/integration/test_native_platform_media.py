@@ -601,3 +601,258 @@ async def test_shader_round_uses_the_apple_tie_rule_only_for_apple(api, containe
         assert await run(sock, SHADER_ROUND) == want
     finally:
         await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})
+
+
+@pytest.mark.skipif(not {"arm_math", "apple_css_math"} <= set(MANIFEST.get("features", [])),
+                    reason="needs Chromium with ARM and CSS math")
+@pytest.mark.parametrize("platform", ["macos", "android", "windows"])
+async def test_math_cold_optimized_and_worker(api, container, page, platform):
+    if not sys.platform.startswith("linux") or " fma " not in Path("/proc/cpuinfo").read_text():
+        pytest.skip("requires x64 with FMA3")
+    p, sock = await start(api, container, identity(platform))
+    try:
+        assert (await control.call(sock, "navigate", {"url": page}))["ok"]
+        bits = await run(sock, """(async () => {
+          function values() {
+            const hex = n => new BigUint64Array(new Float64Array([n]).buffer)[0].toString(16)
+            function literal() { return Math.atan(11 * 0.31 - 9) }
+            function variable(x) { return Math.atan(x * 0.31 - 9) }
+            const cold = hex(variable(11))
+            let sum = 0
+            for (let i = 0; i < 50000; ++i) sum += literal() + variable(i % 50)
+            return [cold, hex(literal()), hex(variable(11)), Number.isFinite(sum)]
+          }
+          const url = URL.createObjectURL(new Blob(['postMessage((' + values + ')())'], {type:'text/javascript'}))
+          const worker = new Worker(url)
+          try {
+            const data = await new Promise((resolve,reject) => {
+              worker.onmessage = e => resolve(e.data)
+              worker.onerror = e => reject(Error(e.message))
+            })
+            return [values(),data]
+          } finally { worker.terminate(); URL.revokeObjectURL(url) }
+        })()""")
+        expected = "bff64cea113fb4f6" if platform == "windows" else "bff64cea113fb4f7"
+        assert bits == [[expected] * 3 + [True]] * 2
+        if platform == "macos":
+            source = (Path(__file__).resolve().parents[2] / "capture/src/core/collect/deep/cpu.js").read_text()
+            fn = "async function cssMath()" + source.split("export async function cssMath()")[1].split("\n}")[0] + "\n}"
+            css = await run(sock, f"({fn})()")
+            assert css["hypot"] == [0,0,0,0,0,0,0,1,1,0,0,-0.5,0,-0.5,-0.5,0]
+            assert css["sin"] == [0,0,1,0,1,-3.5,-3,1,-6,0,7,-13,0,-4.5,-100000,0]
+            assert css["cos"] == [0,0,0,0,-1,1,0,-16.5,1,11,-1,1,-2,22,0,475]
+            assert css["tan"] == [0,0,-0.5,1,-0.5,-5.5,0,0,1,0,-0.5,1,0,-42,1,0]
+    finally:
+        await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})
+
+
+UNIFORM_DRAW = r"""(async () => {
+  const gl = document.createElement("canvas").getContext("webgl2")
+  const program = gl.createProgram()
+  for (const [type, body] of [
+    [gl.VERTEX_SHADER, 'void main(){gl_Position=vec4(0,0,0,1);gl_PointSize=1.;}'],
+    [gl.FRAGMENT_SHADER, 'precision highp float;layout(std140) uniform Color {vec4 value;};out vec4 color;void main(){color=value;}']
+  ]) {
+    const shader = gl.createShader(type)
+    gl.shaderSource(shader, "#version 300 es\n" + body)
+    gl.compileShader(shader)
+    gl.attachShader(program, shader)
+  }
+  gl.linkProgram(program)
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw Error(gl.getProgramInfoLog(program))
+  gl.useProgram(program)
+  gl.uniformBlockBinding(program, gl.getUniformBlockIndex(program, "Color"), 0)
+  const b = gl.createBuffer(), u = gl.UNIFORM_BUFFER
+  gl.bindBuffer(u,b)
+  gl.bufferData(u,512,gl.STATIC_DRAW)
+  gl.bufferSubData(u,16,new Float32Array([0,1,0,1]))
+  gl.bufferSubData(u,256,new Float32Array([1,0,0,1]))
+  gl.viewport(0,0,1,1)
+  const draw = offset => {
+    gl.bindBufferRange(u,0,b,offset,16)
+    const error = gl.getError()
+    if (error) return error
+    gl.drawArrays(gl.POINTS,0,1)
+    const pixel = new Uint8Array(4)
+    gl.readPixels(0,0,1,1,gl.RGBA,gl.UNSIGNED_BYTE,pixel)
+    return Array.from(pixel)
+  }
+  const adapter = await navigator.gpu.requestAdapter()
+  return [gl.getParameter(gl.UNIFORM_BUFFER_OFFSET_ALIGNMENT),draw(256),draw(16),draw(4),
+          adapter.limits.minUniformBufferOffsetAlignment]
+})()"""
+
+
+@pytest.mark.skipif("swiftshader_ubo" not in MANIFEST.get("features", []), reason="needs SwiftShader UBO offsets")
+@pytest.mark.parametrize("alignment", [16, 256])
+async def test_webgl_uniform_offset_and_webgpu_limit(api, container, page, alignment):
+    env = {**identity("macos"), "webgl_render": {"uniform_alignment": alignment}, "webgpu": "gpu",
+           "webgpu_caps": {"limits": {"minUniformBufferOffsetAlignment": 256}}, "noise": "device"}
+    p, sock = await start(api, container, env)
+    try:
+        assert (await control.call(sock, "navigate", {"url": page}))["ok"]
+        invalid = 0x0501
+        assert await run(sock, UNIFORM_DRAW) == [
+            alignment, [255, 0, 0, 255], [0, 255, 0, 255] if alignment == 16 else invalid, invalid, 256
+        ]
+    finally:
+        await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})
+
+
+@pytest.mark.skipif("android_audio_period" not in MANIFEST.get("features", []), reason="needs Android audio periods")
+async def test_android_installation_and_audio_periods(api, container, page):
+    env = {**identity("android"), **PHONE, "audio_output": {"sample_rate": 48000, "channels": 2, "buffer_frames": 240}}
+    p, sock = await start(api, container, env)
+    try:
+        assert (await control.call(sock, "navigate", {"url": page}))["ok"]
+        seen = await run(sock, """(async () => {
+          const frames = async (latencyHint,sampleRate) => {
+            const c = new AudioContext({latencyHint,sampleRate})
+            const n = Math.round(c.baseLatency*c.sampleRate)
+            await c.close()
+            return n
+          }
+          const result = [await frames('balanced',48000)]
+          for (const rate of [8000,16000,22050,44100,48000,96000,192000])
+            result.push(await frames('interactive',rate))
+          function features(w) {
+            const p = w.document.featurePolicy
+            return ['HTMLInstallElement' in w,'InstallResultEvent' in w,
+                    p.features().includes('web-app-installation')]
+          }
+          const frame = document.body.appendChild(document.createElement('iframe'))
+          return [features(window),features(frame.contentWindow),result]
+        })()""")
+        assert seen == [[False] * 3, [False] * 3, [960] + [240] * 7]
+    finally:
+        await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})
+
+
+RTC_HEVC = r"""(async () => {
+  const caps = t => t.getCapabilities('video').codecs
+  const lines = t => caps(t).map(c => [c.mimeType.slice(6),c.sdpFmtpLine || ''])
+  const offer = new RTCPeerConnection()
+  offer.addTransceiver('video')
+  const sdp = (await offer.createOffer()).sdp
+  offer.close()
+  async function fallback(name) {
+    const a = new RTCPeerConnection(), b = new RTCPeerConnection()
+    const canvas = document.createElement('canvas')
+    const ctx = canvas.getContext('2d')
+    const stream = canvas.captureStream(15)
+    const timer = setInterval(() => ctx.fillRect(0,0,canvas.width,canvas.height),50)
+    const candidates = []
+    for (const [from,to] of [[a,b],[b,a]]) from.onicecandidate = e => {
+      if (e.candidate) {
+        if (to.remoteDescription) to.addIceCandidate(e.candidate)
+        else candidates.push([to,e.candidate])
+      }
+    }
+    try {
+      const t = a.addTransceiver(stream.getVideoTracks()[0])
+      const receive = caps(RTCRtpReceiver)
+      const primary = receive.find(c => c.mimeType == 'video/H265' && c.sdpFmtpLine.includes('profile-id=1'))
+      const second = receive.find(c => c.mimeType == 'video/' + name)
+      t.setCodecPreferences([primary,second])
+      await a.setLocalDescription()
+      await b.setRemoteDescription(a.localDescription)
+      await b.setLocalDescription()
+      await a.setRemoteDescription(b.localDescription)
+      for (const [to,c] of candidates) await to.addIceCandidate(c)
+      const selected = b.localDescription.sdp.match(/m=video .*?SAVPF (\d+) (\d+)/)
+      if (!selected) throw Error('both codecs must be negotiated')
+      const types = selected.slice(1).map(id => b.localDescription.sdp.match(new RegExp('a=rtpmap:' + id + ' (\\w+)'))[1])
+      const start = performance.now()
+      while (performance.now()-start < 15000) {
+        const stats = await b.getStats()
+        for (const r of stats.values()) {
+          if (r.type === 'inbound-rtp' && r.framesDecoded > 0)
+            return [types,stats.get(r.codecId).mimeType]
+        }
+        await new Promise(resolve => setTimeout(resolve,100))
+      }
+      return [types,'timeout']
+    } finally {
+      clearInterval(timer)
+      a.close(); b.close()
+      stream.getTracks().forEach(t => t.stop())
+    }
+  }
+  return {send:lines(RTCRtpSender), receive:lines(RTCRtpReceiver), sdp,
+          vp8:await fallback('VP8'), h264:await fallback('H264')}
+})()"""
+
+
+@pytest.mark.skipif("webrtc_hevc" not in MANIFEST.get("features", []), reason="needs WebRTC HEVC")
+@pytest.mark.parametrize(("platform", "tx", "rx", "main10"), [("macos", 186, 180, 180), ("android", 153, 150, 153)])
+async def test_rtc_profiles_offer_and_first_available_encoder(api, container, page, platform, tx, rx, main10):
+    def avc(profile, mode=1):
+        return ["H264", f"level-asymmetry-allowed=1;packetization-mode={mode};profile-level-id={profile}"]
+
+    def hevc(level, profile=1):
+        return ["H265", f"level-id={level};profile-id={profile};tier-flag=0;tx-mode=SRST"]
+
+    common = [["VP8", ""], ["AV1", "level-idx=5;profile=0;tier=0"], ["VP9", "profile-id=0"], ["VP9", "profile-id=2"]]
+    common += [avc(p, m) for p in ["42001f", "42e01f", "4d001f"] for m in (1, 0)]
+    send = [*common, avc("640034"), hevc(tx)]
+    receive = [*common, ["VP9", "profile-id=1"], ["VP9", "profile-id=3"], ["AV1", "level-idx=5;profile=1;tier=0"],
+               avc("f4001f"), avc("f4001f", 0), avc("64001f"), avc("64001f", 0), hevc(rx), hevc(main10, 2)]
+    env = {**identity(platform), "webrtc_policy": "default", "webrtc_codecs": {"send": send, "receive": receive}}
+    p, sock = await start(api, container, env)
+    try:
+        assert (await control.call(sock, "navigate", {"url": page}))["ok"]
+        seen = await run(sock, RTC_HEVC)
+        assert [c for c in seen["send"] if c[0] == "H265"] == [hevc(tx)]
+        assert [c for c in seen["receive"] if c[0] == "H265"] == [hevc(rx), hevc(main10, 2)]
+        assert avc("640034") in seen["send"] and avc("64001f", 0) in seen["receive"]
+        sdp = seen["sdp"].splitlines()
+        assert f"a=fmtp:49 {hevc(rx)[1]}" in sdp and "a=fmtp:50 apt=49" in sdp
+        assert next(s for s in sdp if s.startswith("m=video ")).endswith(" 118 119 49 50 122 123 124")
+        assert "a=rtpmap:122 red/90000" in sdp and "a=fmtp:123 apt=122" in sdp and "a=rtpmap:124 ulpfec/90000" in sdp
+        assert seen["vp8"] == [["H265", "VP8"], "video/VP8"]
+        assert seen["h264"] == [["H265", "H264"], "video/H264"]
+    finally:
+        await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})
+
+
+@pytest.mark.skipif("profile_hyphenation" not in MANIFEST.get("features", []), reason="needs profile dictionaries")
+@pytest.mark.parametrize("platform", ["macos", "android"])
+async def test_profile_dictionary_breaks(api, container, page, platform):
+    source = (Path(__file__).resolve().parents[2] / "capture/src/core/collect/deep/text.js").read_text()
+    probe = source[source.index("const HYPH ="):].replace("export function hyphenation", "function hyphenation")
+    env = identity(platform)
+    if platform == "android":
+        env.update(PHONE)
+    p, sock = await start(api, container, env)
+    try:
+        assert (await control.call(sock, "navigate", {"url": page}))["ok"]
+        result = await run(sock, "(() => {const guard=f=>f();\n" + probe + "\nreturn hyphenation().breaks})()")
+        expected = {
+            "es": [5, 10, 16, 22], "cs": [6, 11, 17, 21, 27], "hr": [7, 13, 18, 24, 30],
+            "fi": [7, 13, 19, 24, 29, 35], "pl": [4, 10, 16, 22, 27],
+            "sk": [6, 11, 17, 22, 28], "ca": [5, 11, 16], "bg": [],
+        } if platform == "macos" else {"pl": [4, 8, 12, 16, 19, 24, 27], "fi": [], "sk": []}
+        assert {k: result[k] for k in expected} == expected
+    finally:
+        await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})
+
+
+@pytest.mark.skipif("bionic_path_length" not in MANIFEST.get("features", []), reason="needs Bionic path lengths")
+@pytest.mark.parametrize("platform", ["android", "macos"])
+async def test_svg_path_distances(api, container, page, platform):
+    p, sock = await start(api, container, identity(platform))
+    try:
+        assert (await control.call(sock, "navigate", {"url": page}))["ok"]
+        result = await run(sock, """(() => {
+          const path = document.createElementNS('http://www.w3.org/2000/svg','path')
+          path.setAttribute('d','M10,80 Q52.5,10 95,80 T180,80')
+          const pt = path.getPointAtLength(path.getTotalLength()/3)
+          path.setAttribute('d','M20,20 A30,50 30 1,0 100,100')
+          return [pt.x, pt.y, path.getTotalLength()]
+        })()""")
+        assert result == {
+            "android": [70.30093383789062, 51.14019775390625, 235.5672607421875],
+            "macos": [70.3009262084961, 51.140193939208984, 235.56723022460938],
+        }[platform]
+    finally:
+        await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})

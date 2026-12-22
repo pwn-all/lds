@@ -1818,6 +1818,11 @@ def webkit_device(docs: dict[str, DeviceSnapshotDoc], env: dict[str, Any] | None
             modern = True
         if modern:
             out["safari27"] = plat
+        if version >= (27, 0) or modern:
+            navigator = doc.value("platform", "navigator_platform")
+            ua = str(doc.value("platform", "user_agent") or "")
+            tablet = os_family == "ipados" or navigator in ("iPad", "MacIntel") or "iPad" in ua
+            out["safari_platform"] = "mac" if plat == "mac" else "ipad" if tablet else "iphone"
         if version >= (27, 2) or modern:
             out["safari272"] = plat
     video = want.get("capabilities.video_codecs") or {}

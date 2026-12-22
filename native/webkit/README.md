@@ -110,3 +110,9 @@ report lists missing capabilities under `capabilities.webrtc_codecs.missing_on_h
 The local offer sets the payload numbers and extension IDs used by the packetizers. The answer keeps the
 peer's assignments. BUNDLE shares one socket among media sections with the same ICE credentials. Two peers in
 one web process can use their private mDNS names to exchange data through Rice without a public STUN server.
+
+## Safari platform defaults
+
+Patch 0131 reads `LDS_SAFARI_PLATFORM` (`mac`, `iphone`, `ipad`) for Safari 27 and browsers on iOS 27.
+This selects the editing behavior before the first document and the iOS media buffer budget. The runner
+sets the corresponding WebKit preferences before view creation, including the worker preferences.

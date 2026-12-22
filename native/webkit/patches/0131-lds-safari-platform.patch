@@ -1,0 +1,124 @@
+Subject: [PATCH] LDS: Select Safari page defaults before document creation
+
+LDS-Features: safari_platform
+--- /dev/null
++++ b/Source/WebCore/page/LDSSafari.h
+@@ -0,0 +1,31 @@
++#pragma once
++
++#include <cstdlib>
++#include <cstring>
++
++namespace WebCore {
++
++enum class LDSSafariPlatform { Stock, Mac, Phone, Tablet };
++
++inline LDSSafariPlatform ldsSafariPlatform()
++{
++    static const auto platform = [] {
++        auto* value = std::getenv("LDS_SAFARI_PLATFORM");
++        if (value) {
++            if (!std::strcmp(value, "mac"))
++                return LDSSafariPlatform::Mac;
++            if (!std::strcmp(value, "iphone"))
++                return LDSSafariPlatform::Phone;
++            if (!std::strcmp(value, "ipad"))
++                return LDSSafariPlatform::Tablet;
++        }
++        return LDSSafariPlatform::Stock;
++    }();
++    return platform;
++}
++
++inline bool ldsSafari() { return ldsSafariPlatform() != LDSSafariPlatform::Stock; }
++inline bool ldsIPhone() { return ldsSafariPlatform() == LDSSafariPlatform::Phone; }
++inline bool ldsIOS() { return ldsIPhone() || ldsSafariPlatform() == LDSSafariPlatform::Tablet; }
++
++}
+--- a/Source/WebCore/Headers.cmake
++++ b/Source/WebCore/Headers.cmake
+@@ -2083,6 +2083,7 @@
+     page/SecurityOriginData.h
+     page/SecurityOriginHash.h
+     page/SecurityPolicy.h
++    page/LDSSafari.h
+     page/SettingsBase.h
+     page/ShadowRealmGlobalScope.h
+     page/ShareData.h
+--- a/Source/WebCore/page/Settings.yaml
++++ b/Source/WebCore/page/Settings.yaml
+@@ -101,6 +101,7 @@
+       PLATFORM(IOS_FAMILY): EditingBehaviorType::iOS
+       OS(DARWIN): EditingBehaviorType::Mac
+       OS(WINDOWS): EditingBehaviorType::Windows
++      PLATFORM(GTK): SettingsBase::gtkEditingBehavior()
+       OS(UNIX): EditingBehaviorType::Unix
+       default: EditingBehaviorType::Mac
+ 
+--- a/Source/WebCore/page/SettingsBase.h
++++ b/Source/WebCore/page/SettingsBase.h
+@@ -70,6 +70,10 @@
+     WEBCORE_EXPORT static uint64_t NODELETE defaultMaximumSourceBufferSize();
+ #endif
+ 
++#if PLATFORM(GTK)
++    static EditingBehaviorType gtkEditingBehavior();
++#endif
++
+     static const unsigned defaultMaximumHTMLParserDOMTreeDepth = 512;
+     static const unsigned defaultMaximumXMLParserEntityExpansionCount = 512;
+     static const unsigned defaultMaximumRenderTreeDepth = 512;
+--- a/Source/WebCore/page/SettingsBase.cpp
++++ b/Source/WebCore/page/SettingsBase.cpp
+@@ -24,6 +24,7 @@
+  */
+ 
+ #include "config.h"
++#include "LDSSafari.h"
+ #include "SettingsBase.h"
+ 
+ #include "BackForwardCache.h"
+@@ -72,6 +73,15 @@
+ 
+ SettingsBase::~SettingsBase() = default;
+ 
++#if PLATFORM(GTK)
++EditingBehaviorType SettingsBase::gtkEditingBehavior()
++{
++    if (ldsSafari())
++        return ldsIOS() ? EditingBehaviorType::iOS : EditingBehaviorType::Mac;
++    return EditingBehaviorType::Unix;
++}
++#endif
++
+ #if !PLATFORM(COCOA)
+ 
+ void SettingsBase::initializeDefaultFontFamilies()
+@@ -96,7 +106,7 @@
+ {
+     // Allow SourceBuffers to store up to 304MB each, enough for approximately five minutes
+     // of 1080p video and stereo audio.
+-    return 318767104;
++    return ldsIOS() ? 110376422 : 318767104;
+ }
+ #endif
+ 
+--- a/Source/WebCore/html/LinkRelAttribute.cpp
++++ b/Source/WebCore/html/LinkRelAttribute.cpp
+@@ -31,6 +31,7 @@
+  */
+ 
+ #include "config.h"
++#include "LDSSafari.h"
+ #include "DeprecatedGlobalSettings.h"
+ #include "LinkRelAttribute.h"
+ 
+@@ -60,7 +61,7 @@
+ #if ENABLE(APPLICATION_MANIFEST)
+     { "manifest"_s, { [](auto) { return true; }, [](auto relAttribute) { relAttribute.isApplicationManifest = true; } } },
+ #else
+-    { "manifest"_s, { [](auto) { return DeprecatedGlobalSettings::ldsSafari27Enabled(); }, [](auto) { } } },
++    { "manifest"_s, { [](auto) { return ldsSafari() || DeprecatedGlobalSettings::ldsSafari27Enabled(); }, [](auto) { } } },
+ #endif
+     { "modulepreload"_s, { [](auto) { return true; }, [](auto relAttribute) { relAttribute.isLinkModulePreload = true; } } },
+     { "preconnect"_s, { [](auto document) { return document.settings().linkPreconnectEnabled(); }, [](auto relAttribute) { relAttribute.isLinkPreconnect = true; } } },

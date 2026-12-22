@@ -360,6 +360,7 @@ PRECISIONS = tuple(
 # read by libjavascriptcoregtk; the others' names are compiled into libwebkit2gtk, where every runner looks for those
 # it sets.
 PATCH_FEATURES = {
+    "safari_platform": "LDS_SAFARI_PLATFORM",  # 0131: Mac, iPhone or iPad page defaults
     "safari27": "LDS_SAFARI_KEYS",  # 0109: Safari 27 WebKit and JavaScriptCore surface
     "audio_sample_rate": "LDS_AUDIO_SAMPLE_RATE",  # 0025: AudioContext.sampleRate and baseLatency
     "audio_dsp_apple": "LDS_AUDIO_DSP",  # 0026: vDSP's packed FFT layout (=apple)
@@ -894,6 +895,8 @@ def device_env(device: dict[str, Any], features: Collection[str] = ()) -> dict[s
     }
     if "LDS_SAFARI_RTC" in out and "safari_rtc_codecs" in features and (lists := device.get("webrtc_codecs")):
         out["LDS_WEBRTC_CODECS"] = "\n".join(f"{key}={','.join(values)}" for key, values in lists.items())
+    if "safari_platform" in features and device.get("safari_platform") in ("mac", "iphone", "ipad"):
+        out["LDS_SAFARI_PLATFORM"] = device["safari_platform"]
     if "safari27" in features:
         selected = _safari_features(device)
         native = [
@@ -1169,6 +1172,17 @@ def device_switches(device: dict[str, Any], have: Collection[str] = ()) -> tuple
     elif device.get("render_theme") == "ios":
         # UnifiedWebPreferences.yaml:2522-2534. A single value, without editable components.
         prefs.update(InputTypeMonth=True, InputTypeWeek=True, DateTimeInputsEditableComponents=False)
+    if (platform := device.get("safari_platform")) in ("mac", "iphone", "ipad"):
+        prefs.update(
+            LegacyWebRTCOfferOptions=False,
+            CSSTextTransformMathAuto=False,
+            CoreMathML=False,
+            TextAreasAreResizable=platform == "mac",
+            ServiceWorkerInstallEvent=True,
+            FileSystemHandleSerialization=True,
+            InlineMediaPlaybackRequiresPlaysInlineAttribute=platform == "iphone",
+            MediaDataLoadsAutomatically=platform != "iphone",
+        )
     if device.get("device_orientation") in ("ios", "w3c"):
         features.add("device_orientation")
         if device["device_orientation"] == "ios":

@@ -280,5 +280,53 @@ def test_relaxed_simd_cold_and_warm(url, runs):
     }
     if not Path("/proc/cpuinfo").exists() or "fma" in Path("/proc/cpuinfo").read_text().split():
         expected.update(f32_madd="0000803290c275329c99994ad7a33035", f32_nmadd="000000c048e11ac0989999ca713dae41")
+    assert result["nan"] == ["7fc00000"] * 4
     assert result.get("relaxed"), result
     assert {key: result["relaxed"][key] for key in expected} == expected
+
+
+# Keep operands and results as integer bits across the JS boundary. Floating-point
+# JS values would lose the payload before the assertion.
+SCALAR_WASM = """
+const results = [];
+for (const wide of [false, true]) {
+    const t = wide ? 126 : 127, toFloat = wide ? 191 : 190, toBits = wide ? 189 : 188;
+    const sign = wide ? 1n << 63n : 1n << 31n, one = wide ? 0x3ff0000000000000n : 0x3f800000n;
+    const inf = wide ? 0x7ff0000000000000n : 0x7f800000n, nan = wide ? 0x7ff8000000000000n : 0x7fc00000n;
+    const input = v => wide ? v : Number(v);
+    function literal(value) {
+        return [wide ? 68 : 67, ...Array.from({length:wide ? 8 : 4}, (_,i) =>
+            Number((value >> BigInt(8*i)) & 255n))];
+    }
+    function run(expr, a=0n, b=0n) {
+        const body = [0, ...expr, toBits, 11];
+        const bytes = new Uint8Array([0,97,115,109,1,0,0,0,1,7,1,96,2,t,t,1,t,3,2,1,0,5,3,1,0,1,
+            7,9,2,1,102,0,0,1,109,2,0,10,body.length+2,1,body.length,...body]);
+        const {f,m} = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;
+        new Uint8Array(m.buffer).set(literal(sign | nan).slice(1));
+        const x = input(a), y = input(b);
+        let result;
+        for (let i=0;i<RUNS;++i) result = f(x,y);
+        return BigInt.asUintN(wide ? 64 : 32, BigInt(result)).toString(16);
+    }
+    const operands = [[sign|one,0n], [inf,sign|inf], [inf,inf], [inf,0n], [0n,0n]];
+    const lhs = [32,0,toFloat], rhs = [32,1,toFloat];
+    const values = operands.map(([a,b],i) => {
+        const op = (wide ? 159 : 145) + i;
+        const code = [...lhs, ...(i ? rhs : []), op];
+        const folded = [...literal(a), ...(i ? literal(b) : []), op];
+        return [run(code,a,b),run(folded),run(code,sign|nan|0x321n,one),run(code,sign|nan,one)];
+    });
+    results.push([values,run(literal(sign|nan)),run(lhs,sign|nan),run([65,0,wide ? 43 : 42,0,0])]);
+}
+return JSON.stringify(results);
+"""
+
+
+@pytest.mark.parametrize("runs", [1, 50000])
+def test_scalar_wasm_default_nan_and_payloads(url, runs):
+    result = page(url, SCALAR_WASM.replace("RUNS", str(runs)), device=identity())
+    for row, positive, negative in zip(
+        result, ("7fc00000", "7ff8000000000000"), ("ffc00000", "fff8000000000000"), strict=True
+    ):
+        assert row == [[[positive, positive, negative[:-3] + "321", positive]] * 5, negative, negative, negative]

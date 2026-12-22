@@ -64,6 +64,24 @@ def test_the_validator_says_what_the_noise_lies_over():
     assert not {"noise_over_class", "noise_over_host"} & {i["code"] for i in validate(plain, ctx).issues}
 
 
+def test_a_canvas_is_said_to_be_on_the_gpu_only_where_one_draws_it():
+    def said(hardware: bool, **kw) -> dict[str, str]:
+        env = BrowserEnvironmentConfig(user_agent=ANDROID_UA, noise="profile", noise_seed=SEED, webgl="gpu", **kw)
+        ctx = Context(runtime="chromium", isolation="process", build_version="157.0.8103.78",
+                      build_patch={"features": sorted(EVERY)}, gpu_baseline={"gpu.hardware": hardware})  # fmt: skip
+        return {i["code"]: i["message"] for i in validate(env, ctx).issues}
+
+    both = said(True)
+    assert both["host_gpu_rendering"].startswith("WebGL and the 2D canvas render on this ")
+    assert "the 2D canvas, drawn on this host's GPU" in both["noise_over_class"]
+    portable = said(True, portable_rendering=True)  # the launch turns the accelerated canvas off
+    assert portable["host_gpu_rendering"].startswith("WebGL renders on this ")
+    assert "every 2D canvas is drawn on the CPU" in portable["noise_over_class"]
+    gpuless = said(False)
+    assert "webgl_no_gpu" in gpuless and "host_gpu_rendering" not in gpuless
+    assert "drawn on" not in gpuless["noise_over_class"].replace("canvas drawn on the CPU", "")
+
+
 def test_device_lab_compares_what_the_noise_leaves():
     """Under noise the exports and the full render are the profile's, not the device's; the getImageData readback and
     the render's upper 24 bits of each sample are the class's and are compared with the snapshot."""

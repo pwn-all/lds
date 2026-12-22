@@ -12,6 +12,7 @@ import pytest
 
 from lds.core.errors import LdsError
 from lds.diagnostics.browser import CAPTURE_PAGE, stable_port
+from lds.platform.process import still_running
 from lds.runtime import control
 from lds.runtime.browser.discovery import lds_patch_info
 from tests.conftest import NATIVE_CHROME, chromium_or_skip
@@ -252,7 +253,7 @@ async def test_no_display_runs_headed_on_its_own_xvfb(api, container):
     xvfb = [p for p in psutil.Process(rt["host_pid"]).children() if p.name() == "Xvfb"]
     assert len(xvfb) == 1 and "-auth" in xvfb[0].cmdline()
     await api.post(f"/profiles/{pid}/stop")
-    psutil.wait_procs(xvfb, timeout=10)
+    still_running(xvfb, 10)
     assert not xvfb[0].is_running()
 
 

@@ -1342,6 +1342,13 @@ def validate(env: BrowserEnvironmentConfig, ctx: Context) -> Report:
         and "webrtc_mdns_host" in (ctx.build_patch or {}).get("features", [])
         and env.webrtc_policy in {"auto", "default"}
     )
+    # Chrome on Android has no mDNS responder and names the phone's own address (devicelab.resolve.ANDROID_ICE)
+    phone = {"android_ice", "api_platform"} <= set((ctx.build_patch or {}).get("features", []))
+    candidate = (
+        "the page gets one host candidate as from Chrome on Android, with a home address made for the profile"
+        if phone and emulation.api_platform(env) == "android"
+        else "the page gets one mDNS host candidate as from Chrome"
+    )
     if env.webrtc_policy == "off":
         pass  # nothing is forced: see _privacy
     elif proxy_mode and udp_relay and relayed == "web_ports":
@@ -1350,7 +1357,7 @@ def validate(env: BrowserEnvironmentConfig, ctx: Context) -> Report:
         if mdns_relay:
             web += (
                 "WebRTC keeps Chrome's own policy (default) on one placeholder network (LDS patch 0003): "
-                "the page gets one mDNS host candidate as from Chrome, never an address of this machine; its UDP goes "
+                f"{candidate}, never an address of this machine; its UDP goes "
                 "through the proxy to ports 80/443 only (a TURN server on 443/udp works, TURN on other ports gets no "
                 "reply)" + _stun_tiers(env, "web_ports")
             )
@@ -1372,8 +1379,8 @@ def validate(env: BrowserEnvironmentConfig, ctx: Context) -> Report:
             "info",
             "webrtc_mdns_host",
             "WebRTC UDP goes through the SOCKS5 proxy (LDS patch 0003) with Chrome's own policy (default): its one "
-            "network is a placeholder, so the page gets one mDNS host candidate as from Chrome, never an "
-            "address of this machine, and the name is not announced on this machine's LAN" + _stun_tiers(env, "full"),
+            f"network is a placeholder, so {candidate}, never an address of this machine, and nothing is announced on "
+            "this machine's LAN" + _stun_tiers(env, "full"),
             "environment.webrtc_policy",
         )
     elif mdns_relay:
@@ -1383,7 +1390,7 @@ def validate(env: BrowserEnvironmentConfig, ctx: Context) -> Report:
             ("the proxy carries no UDP" if proxy_mode else "the namespace's proxy carries no UDP")
             + ("; the network's last check found it relays none" if relayed == "none" else "")
             + ": WebRTC keeps Chrome's own policy (default) on one placeholder network (LDS patch 0003), "
-            "so the page gets one mDNS host candidate as from Chrome, never an address of this machine; the LDS "
+            f"so {candidate}, never an address of this machine; the LDS "
             "relay drops every WebRTC datagram, whatever prefs, extensions or policies say (calls need TURN over "
             "TCP), and resolves STUN/TURN names through the proxy" + _stun_tiers(env, "none"),
             "environment.webrtc_policy",
@@ -1448,8 +1455,8 @@ def validate(env: BrowserEnvironmentConfig, ctx: Context) -> Report:
             "info",
             "webrtc_mdns_host",
             "WebRTC keeps to the network's default route with Chrome's own policy (default) on one placeholder "
-            "network (LDS patches 0003 and 0092): the page gets one mDNS host candidate as from Chrome, "
-            "never an address of this machine or its namespace, and the name is announced nowhere",
+            f"network (LDS patches 0003 and 0092): {candidate}, never an address of this machine or its namespace, and "
+            "nothing is announced on its LAN",
             "environment.webrtc_policy",
         )
     elif ctx.isolation == "os" and env.webrtc_policy in {"default", "default_public_and_private_interfaces"}:
@@ -1639,12 +1646,13 @@ def _webgl(env: BrowserEnvironmentConfig, r: Report, ctx: Context) -> None:
     if backend != "gpu" or not (baseline or {}).get("gpu.hardware"):
         return
     if os_name != host:
+        canvas = gpu_canvas(env.model_copy(update={"webgl": backend}))
         r.add(
             "warning",
             "host_gpu_rendering",
-            f"WebGL and the 2D canvas render on this {host} machine's GPU: their pixels (readPixels, canvas exports) "
-            f"are that GPU's, not a {os_name} device's; WebGL auto draws on SwiftShader as the device's class on every "
-            "host",
+            f"{'WebGL and the 2D canvas render' if canvas else 'WebGL renders'} on this {host} machine's GPU: "
+            f"{'their pixels (readPixels, canvas exports)' if canvas else 'its pixels'} are that GPU's, not a "
+            f"{os_name} device's; WebGL auto draws on SwiftShader as the device's class on every host",
             "environment.webgl",
         )
     ident = env.webgl_identity
@@ -2275,8 +2283,10 @@ def _noise_base(
     loose = [what for key, what in modes.items() if r.accuracy.get(key) != "class"]
     host = [what for key, what in NOISE_MODES if r.params.get(key) in (UNSUPPORTED, UNAVAILABLE)]
     # a raster class off this host's GPU (or portable_rendering) draws every 2D canvas on the CPU, under the modes above
-    on_gpu = gpu_canvas(env.model_copy(update={"webgl": gpu.backend_for(env, baseline)}))
-    cpu = env.portable_rendering or (r.params.get("raster_arch") in (PATCHED, UNAVAILABLE) and not on_gpu)
+    # (as Chromium by itself does without a GPU)
+    gpuless = (baseline or {}).get("gpu.hardware") is False
+    on_gpu = not gpuless and gpu_canvas(env.model_copy(update={"webgl": gpu.backend_for(env, baseline)}))
+    cpu = env.portable_rendering or gpuless or (r.params.get("raster_arch") in (PATCHED, UNAVAILABLE) and not on_gpu)
     canvas = (
         "every 2D canvas is drawn on the CPU (portable_rendering); WebGL"
         if env.portable_rendering

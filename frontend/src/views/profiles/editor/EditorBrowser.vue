@@ -196,8 +196,8 @@ const codeError = computed(() => Object.keys(form?.errors.value ?? {}).some((k) 
         </template>
         <template v-if="d.environment.webrtc_policy === 'auto'" #help>
           Direct and VPN networks: the default route only (no local addresses). A SOCKS5 proxy whose UDP the LDS relay
-          carries: through the proxy. Any other proxy, with an LDS build: one mDNS host candidate as from Chrome, and no
-          WebRTC datagram leaves around the proxy; an older build: no WebRTC UDP (Chromium's "disable non-proxied UDP").
+          carries: through the proxy. Any other proxy, with an LDS build: one host candidate as from Chrome (an mDNS name;
+          on Android a home address made for the profile), and no WebRTC datagram leaves around the proxy; an older build: no WebRTC UDP (Chromium's "disable non-proxied UDP").
         </template>
       </Field>
       <Field v-if="d.environment.webrtc_policy !== 'off'" label="When the proxy carries no UDP" path="environment.webrtc_no_udp">

@@ -127,9 +127,13 @@ WEBRTC_ICE_REASON = (
     "the session's ICE candidates (the capture page's data-channel offer, no STUN server): patch 0003 gives WebRTC one "
     "placeholder network under Chrome's own policy, behind the base profile's proxy through the LDS relay "
     "(the proxy's UDP where it relays it, every datagram dropped where it does not), else on the network's default "
-    "route (0092: a direct network, a VPN, a namespace), so a page gets one mDNS host candidate as from Chrome (with "
-    "camera or microphone permission a home address made for the profile), never an address of this machine, its name "
-    "announced on no LAN"
+    "route (0092: a direct network, a VPN, a namespace), so a page gets one mDNS host candidate as from Chrome, never "
+    "an address of this machine, its name announced on no LAN"
+)
+WEBRTC_ICE_LAN = "; with camera or microphone permission a page reads a home address made for the profile (patch 0176)"
+WEBRTC_ICE_RESERVED = (
+    "; with camera or microphone permission a page reads 192.0.2.1, an address of no network: this build has patch "
+    "0176 without lan_ice"
 )
 WEBRTC_ICE_RELAY_ONLY = (
     "the session's ICE candidates (the capture page's data-channel offer, no STUN server): behind the base profile's "
@@ -2709,7 +2713,11 @@ class _Builder:
             self.rows[-1][0].mechanism = UNSUPPORTED
             return
         direct = "webrtc_mdns_direct" in feats
-        why = (WEBRTC_ICE_REASON if direct else WEBRTC_ICE_RELAY_ONLY) + (WEBRTC_ICE_ANDROID if android else "")
+        why = WEBRTC_ICE_REASON if direct else WEBRTC_ICE_RELAY_ONLY
+        if android:
+            why += WEBRTC_ICE_ANDROID
+        elif direct:
+            why += WEBRTC_ICE_LAN if "lan_ice" in feats else WEBRTC_ICE_RESERVED
         self.row("browser", WEBRTC_ICE, device, gives, reason=why + differs)
         self.rows[-1][0].mechanism = WEBRTC_ICE_MECHANISM if direct else WEBRTC_ICE_MECHANISM_RELAY
         self.rows[-1][0].accuracy = "class"  # Chrome's own candidate lines; the address is the device class's

@@ -1205,7 +1205,7 @@ APPLE_COLORS = {
 # Computed font-size of the system font keywords (patch 0036's table: SystemFontDatabaseCoreText's sources at the
 # default content size).
 APPLE_FONT_SIZES = {
-    "ios": {"caption": "14px", "small-caption": "12px", "-webkit-small-control": "11px", "-apple-system-body": "17px",
+    "ios": {"caption": "13px", "small-caption": "12px", "-webkit-small-control": "11px", "-apple-system-body": "17px",
             "-apple-system-headline": "17px", "-apple-system-footnote": "13px", "-apple-system-title1": "28px"},
     "mac": {"caption": "13px", "small-caption": "11px", "-webkit-small-control": "11px", "-apple-system-body": "13px",
             "-apple-system-headline": "13px", "-apple-system-footnote": "10px", "-apple-system-title1": "22px"},
@@ -1731,10 +1731,13 @@ def _safari_version(doc: DeviceSnapshotDoc) -> tuple[int, int]:
         prefix = r"\bOS "
         if "Macintosh" in ua and str(version or "10").startswith("10"):
             # The desktop-class user agent has a frozen system (10.15.7), in the capture's os_version too: iPadOS as
-            # far as its window tells, 27.3 (DisposableStack) or the release before
+            # far as its window tells, 27.3 (DisposableStack), the releases before it down to 26.2 (Navigation), or
+            # one of which nothing is known
             keys = doc.value("capabilities", "global_keys")
             names = keys.get("window") if isinstance(keys, dict) else None
-            return (27, 2) if isinstance(names, list) and names and "DisposableStack" not in names else (27, 3)
+            if not isinstance(names, list) or "Navigation" not in names:
+                return (0, 0)
+            return (27, 3) if "DisposableStack" in names else (27, 2)
     else:
         return (0, 0)
     number = r"(\d{1,3})(?:[._](\d+))?(?=[._\s]|$)"

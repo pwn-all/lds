@@ -28,6 +28,7 @@ import psutil
 
 from lds.core.logging import get_logger
 from lds.core.paths import ensure_private_dir
+from lds.platform.process import still_running
 from lds.schemas.environment import (
     PLS_REPORTED,
     REPORTED_LIMITS,
@@ -764,7 +765,7 @@ def _sweep(d: str) -> None:
     for p in left:
         with contextlib.suppress(psutil.Error):
             p.terminate()
-    for p in psutil.wait_procs(left, timeout=3)[1]:
+    for p in still_running(left, 3):
         with contextlib.suppress(psutil.Error):
             p.kill()
 

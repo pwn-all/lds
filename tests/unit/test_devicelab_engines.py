@@ -1432,7 +1432,10 @@ def test_safari_api_set_and_engine_output_reach_the_engine_only_with_the_prefixs
               # the prefix's dictionaries, the locale, the ports, the captured codecs and the release's names
               # (test_webkit_safari_b, test_rtc_identity, test_webkit_safari27)
               "LDS_HYPHENATION_DIR", "LDS_UI_LOCALE", "LDS_ICE_PORTS", "LDS_WEBRTC_CODECS",
-              "LDS_SAFARI_KEYS", "LDS_SAFARI_PLATFORM", "JSC_ldsSafari"}  # fmt: skip
+              "LDS_SAFARI_KEYS", "LDS_SAFARI_PLATFORM", "JSC_ldsSafari",
+              # Safari 26.2's cookies and video planes, the profile's address on its network (test_webkit_partitions,
+              # test_rtc_identity)
+              "LDS_PARTITIONED_COOKIES", "LDS_EXTERNAL_TEXTURE", "LDS_RTC_LAN_ADDRESS"}  # fmt: skip
     assert set(patched) | others == set(webkit.PATCH_FEATURES.values())
     built, prefs = webkit.device_switches(device, EVERYTHING)
     assert {"gamepad", "speech_synthesis", *webkit.IOS_CSS} <= built and prefs[webkit.NOTIFICATIONS] is False

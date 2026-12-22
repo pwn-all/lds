@@ -364,7 +364,9 @@ def test_a_phones_page_is_told_its_lan_address():
     older = plan("android_chrome.json", ANDROID_ICE)  # a build without 0176 gives a phone's page the name too
     assert older.requested == MDNS_ICE and "page saw" in older.reason
     desktop = plan("windows_chrome_nvidia.json", MDNS_ICE, "android_ice")
-    assert desktop.requested == MDNS_ICE and "Android" not in desktop.reason
+    assert desktop.requested == MDNS_ICE and "Android" not in desktop.reason and "192.0.2.1" in desktop.reason
+    home = plan("windows_chrome_nvidia.json", MDNS_ICE, "android_ice", "lan_ice")
+    assert "a home address made for the profile" in home.reason and "192.0.2.1" not in home.reason
 
 
 def test_fonts_follow_fontconfig_names():

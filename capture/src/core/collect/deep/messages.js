@@ -2,7 +2,7 @@
 // images, GPU, keys), not from the engine: another library, another sentence. Nothing here can succeed or ask the person.
 import { guard } from './util.js'
 
-/** What `f` fails with: [name, message], or 'ok'. This server's own name is left out of the text. */
+/** What `f` fails with: [name, message], or 'ok'. The names of this server and its echo are left out of the text. */
 async function failure(f) {
   try {
     await f()
@@ -11,7 +11,17 @@ async function failure(f) {
     return words(e)
   }
 }
-const own = (s) => String(s ?? '').replaceAll(location.origin, 'ORIGIN').replaceAll(location.host, 'HOST').replaceAll(location.hostname, 'HOST').slice(0, 400)
+const echoUrl = () => {
+  const url = globalThis.document?.querySelector?.('meta[name="lds-echo"]')?.content
+  return url ? new URL(url, location.href) : null
+}
+const own = (s) => {
+  let text = String(s ?? '')
+  for (const at of [echoUrl(), location]) {
+    if (at) text = text.replaceAll(at.origin, 'ORIGIN').replaceAll(at.host, 'HOST').replaceAll(at.hostname, 'HOST')
+  }
+  return text.slice(0, 400)
+}
 const words = (e) => (e instanceof Object ? [String(e.name ?? e.constructor?.name ?? ''), own(e.message)] : [typeof e, own(e)])
 const event = (target, ...names) => new Promise((ok) => names.forEach((n) => target.addEventListener(n, ok, { once: true })))
 
@@ -19,7 +29,7 @@ const JUNK = new Uint8Array(64).fill(7)
 /** Where a connection ends without an answer: the echo server's own path for it, or a port nobody listens on (a firewall
  *  may leave that one waiting). server.py's policy lets the page ask either. */
 const CLOSED = () => {
-  const echo = globalThis.document?.querySelector?.('meta[name="lds-echo"]')?.content
+  const echo = echoUrl()
   return echo ? new URL('/closed/', echo).href : `${location.protocol}//${location.hostname}:10099/`
 }
 const junk = (type) => new Blob([JUNK], { type })

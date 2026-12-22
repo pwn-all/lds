@@ -32,7 +32,7 @@ page of LDS (Local Device Studio) and exports snapshots its Device Lab imports.
 </tr>
 </table>
 
-- **No analytics or tracking.** A capture in progress is kept in the browser's own storage until it ends, so that a page the browser closes can go on. In server mode the hardware detail sets one cookie (`lds=1`) for a second, to see the headers of requests that carry one. Server mode can save captures automatically when the operator enables `--autosave`.
+- **No analytics or tracking.** A capture in progress is kept in the browser's own storage until it ends, so that a page the browser closes can go on. The hardware detail sets two cookies and removes them: in server mode `lds=1` (it ends by itself after a minute), to see the headers of requests that carry one, and in every mode `lds_p`, to see how the browser stores a partitioned one. Server mode can save captures automatically when the operator enables `--autosave`.
   In static mode, the optional public STUN check shares your IP address with a third party.
 - **Standard web APIs only**, the same in every browser: no plug-ins, no tracking libraries. The only WebAssembly is
   a few small modules written out byte by byte in the source: which proposals the engine knows, and what the processor

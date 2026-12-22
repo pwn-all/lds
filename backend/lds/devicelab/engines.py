@@ -1760,6 +1760,28 @@ def safari_protection(docs: dict[str, DeviceSnapshotDoc]) -> str:
     return kind if noised else ""
 
 
+def _safari_version(docs: dict[str, DeviceSnapshotDoc]) -> tuple[int, int] | None:
+    """Return Safari/WebKit (major, minor) for version-gating Safari features, or None when unknown."""
+    doc = _source(docs)
+    if not doc:
+        return None
+    os_f = str(doc.value("platform", "os_family") or "").lower()
+    browser = str(doc.value("browser", "family") or "").lower()
+    ua = str(doc.value("browser", "user_agent") or "")
+    # On iOS non-Safari browsers (Chrome on iOS), WebKit tracks the iOS version, not the app's major version.
+    if os_f in ("ios", "ipados") and browser and browser != "safari":
+        raw = str(doc.value("platform", "os_version") or "")
+        if not raw and (m := re.search(r"OS (\d+)(?:_(\d+))?", ua)):
+            return int(m.group(1)), int(m.group(2) or 0)
+    else:
+        raw = str(doc.value("browser", "version") or "")
+        if not raw and (m := re.search(r"Version/(\d+)(?:\.(\d+))?", ua)):
+            return int(m.group(1)), int(m.group(2) or 0)
+    if m := re.match(r"(\d+)(?:\.(\d+))?", raw.strip()):
+        return int(m.group(1)), int(m.group(2) or 0)
+    return None
+
+
 def engine_output(docs: dict[str, DeviceSnapshotDoc]) -> dict[str, Any]:
     """webkit.run `device` keys for an Apple device's engine output: ARM's default NaN where the
     device has it (captured cpu.nan_sign 127, or an Apple device not captured: Apple Silicon), Math from the LDS math
@@ -1772,7 +1794,22 @@ def engine_output(docs: dict[str, DeviceSnapshotDoc]) -> dict[str, Any]:
 
     if v("platform", "os_family") not in ("ios", "ipados", "macos"):
         return {}
-    out: dict[str, Any] = {"audio_dsp": "apple", "path_coverage": "apple"}  # 0086: CoreGraphics' path coverage
+    ver = _safari_version(docs)
+    out: dict[str, Any] = {
+        "audio_dsp": "apple",
+        "path_coverage": "apple",  # 0086: CoreGraphics' path coverage
+        "image_encoder": "safari",  # 0117: Safari PNG/JPEG containers
+        "image_decoders": "heif,tiff" if (ver is None or ver >= (17, 0)) else "tiff",  # 0119
+        "media_requests": "safari",  # 0120: media element HTTP headers & initial 0-1 range probe
+        "hyphenation": "safari",  # 0122: Safari's hyphenation dictionary set
+    }
+    if ver is None or ver >= (15, 2):  # 0118: Safari 15.2+ Display P3 canvas colorSpace
+        out["canvas_color_space"] = True
+    if ver is None or ver >= (15, 0):
+        out["webrtc_h265"] = True
+    if ver is None or ver >= (17, 0):  # 0123: Safari 17+ MediaCapabilities, WebCodecs, VP9 Profile 2
+        out["media_capabilities"] = "safari"
+        out["webrtc_vp9_profile2"] = True
     if v("platform", "os_family") == "macos":  # 0084: CoreText's text rules (macOS 27.2's cascade lists)
         out["coretext"] = "mac"
     if afp := safari_protection(docs):  # 0087, 0103: Safari's own fingerprinting protection, which the capture shows

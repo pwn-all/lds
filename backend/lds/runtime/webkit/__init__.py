@@ -262,6 +262,12 @@ PATCH_FEATURES = {
     "path_coverage_apple": "LDS_PATH_COVERAGE",  # 0086: a path's anti-aliasing as CoreGraphics' (=apple)
     "fingerprinting_protections": "LDS_FINGERPRINTING_PROTECTIONS",  # 0087: Safari's own fingerprinting protection
     "fingerprinting_protections_ios": "LDS_FINGERPRINTING_PROTECTIONS",  # 0103: an iPhone's (=ios, iOS's screen rule)
+    "safari_image_encoder": "LDS_IMAGE_ENCODER",  # 0117: Safari PNG/JPEG container encoding
+    "extra_image_decoders": "LDS_IMAGE_DECODERS",  # 0119: runtime-loaded HEIF/HEIC and TIFF decoders + Accept
+    "safari_media_requests": "LDS_MEDIA_REQUESTS",  # 0120: Safari media HTTP requests (identity, 0-1 probe, session id)
+    "safari_ui_strings": "LDS_UI_LOCALE",  # 0121: localized form validation and control strings
+    "safari_hyphenation": "LDS_HYPHENATION_DIR",  # 0122: sandbox hyphenation dictionary path and locale filter
+    "safari_media_capabilities": "LDS_MEDIA_CAPABILITIES",  # 0123: Safari MediaCapabilities and WebCodecs answers
 }
 # The script message handlers Chrome for iOS's page-world scripts post to (gcrweb's registerFrame, error reporting):
 # registered with the stock API, they make window.webkit.messageHandlers, as a WKWebView app's (runner.py).
@@ -319,7 +325,9 @@ MANIFEST_FEATURES = frozenset({"apple_icu", "form_control_metrics", "capture_spe
                                "hvgl_outlines", "coretext_marks", "coretext_system_font_family",
                                "coretext_fallback_variations", "coretext_pingfang_ui",
                                "coretext_weight_fallback", "coretext_cjk_language",
-                               "media_source_containers", "coretext_system_wght", "audio_vdsp_apple"})  # fmt: skip
+                               "media_source_containers", "coretext_system_wght", "audio_vdsp_apple",
+                               "canvas_color_space"})  # fmt: skip
+SAFARI_HYPHENATION_LOCALES = "en,en-gb,de,fr,es,it,pt,nl,sv,nb,da,fi,pl,cs,hu,ru,uk,el,hr,sk,ca"
 SPEAKERS = ("ExposeSpeakers", "ExposeSpeakersWithoutMicrophone")  # Safari's (Cocoa's) default: on
 # The family names Safari's system fonts have on the page (patch 0036: system-ui, the font shorthands' families);
 # with LDS_APPLE_CSS the session's fontconfig aliases them to the device's system font.
@@ -470,9 +478,12 @@ def runner_env(where: Path) -> dict[str, str]:
         frameworks = str(where / "Frameworks")
         return {"DYLD_FRAMEWORK_PATH": frameworks, "__XPC_DYLD_FRAMEWORK_PATH": frameworks,
                 "LDS_WEBKIT_FRAMEWORKS": frameworks}  # fmt: skip
-    return {"LD_LIBRARY_PATH": first("LD_LIBRARY_PATH", where / "lib"),
-            "GI_TYPELIB_PATH": first("GI_TYPELIB_PATH", where / "lib" / "girepository-1.0"),
-            "GST_PLUGIN_PATH": first("GST_PLUGIN_PATH", where / "lib" / "gstreamer-1.0")}  # fmt: skip
+    out = {"LD_LIBRARY_PATH": first("LD_LIBRARY_PATH", where / "lib"),
+           "GI_TYPELIB_PATH": first("GI_TYPELIB_PATH", where / "lib" / "girepository-1.0"),
+           "GST_PLUGIN_PATH": first("GST_PLUGIN_PATH", where / "lib" / "gstreamer-1.0")}  # fmt: skip
+    if (heif_plugins := where / "lib" / "libheif" / "plugins").is_dir():
+        out["LIBHEIF_PLUGIN_PATH"] = first("LIBHEIF_PLUGIN_PATH", heif_plugins)
+    return out
 
 
 def manifest(where: Path) -> tuple[dict[str, Any] | None, str]:
@@ -699,6 +710,8 @@ def engine_env(
         out.pop("LDS_TEXT_RENDERING", None)
         if "font_render_system" in features:  # CoreText, DirectWrite (Linux: WebKitGTK's own fontconfig, no switch)
             out["LDS_FONT_RENDER"] = "system"
+    if "safari_ui_strings" in features and (ui_loc := env.get("locale") or (env.get("languages") or [None])[0]):
+        out["LDS_UI_LOCALE"] = str(ui_loc)  # 0121: localized validation and form control strings
     return out
 
 
@@ -716,6 +729,9 @@ DEVICE_PATCHES = {
     "coretext": ("mac", "coretext_text", "mac"),
     "path_coverage": ("apple", "path_coverage_apple", "apple"),
     "fingerprinting_protections": (True, "fingerprinting_protections", "1"),
+    "image_encoder": ("safari", "safari_image_encoder", "safari"),
+    "media_requests": ("safari", "safari_media_requests", "safari"),
+    "media_capabilities": ("safari", "safari_media_capabilities", "safari"),
 }
 
 
@@ -828,6 +844,14 @@ def device_env(device: dict[str, Any], features: Collection[str] = ()) -> dict[s
         out["LDS_CRIOS_SCRIPTS"] = ",".join(ids)
     if answers := device.get("webauthn"):  # 0042: {uvpaa, conditional, hybrid[, capabilities]}, Chromium 0048's
         out["LDS_WEBAUTHN"] = _b64(answers)
+    if (decoders := device.get("image_decoders")) and "extra_image_decoders" in features:  # 0119
+        out["LDS_IMAGE_DECODERS"] = str(decoders)
+    if device.get("hyphenation") == "safari" and "safari_hyphenation" in features:  # 0122
+        p = prefix()
+        hyphen_dir = (p / "share" / "hyphen") if p else None
+        chosen = hyphen_dir if (hyphen_dir and hyphen_dir.is_dir()) else Path("/usr/share/hyphen")
+        out["LDS_HYPHENATION_DIR"] = str(chosen)
+        out["LDS_HYPHENATION_LOCALES"] = SAFARI_HYPHENATION_LOCALES
     return out
 
 
@@ -962,6 +986,12 @@ def device_switches(device: dict[str, Any], have: Collection[str] = ()) -> tuple
         prefs[AUDIO_GESTURE] = True
     if "capture_speakers" in have and any(d[0] == "speaker" for d in device.get("capture_devices") or []):
         prefs.update(dict.fromkeys(SPEAKERS, True))  # 0059: enumerateDevices lists the device's speakers
+    if device.get("canvas_color_space") and "canvas_color_space" in have:  # 0118: Display P3 canvas colorSpace
+        prefs["CanvasColorSpace"] = True
+    if device.get("webrtc_h265"):
+        prefs["WebRTCH265Codec"] = True
+    if device.get("webrtc_vp9_profile2"):
+        prefs["WebRTCVP9Profile2Codec"] = True
     known = {feature for _obj, _name, feature in KEY_FEATURES}
     prefs.update({f: bool(on) for f, on in (device.get("key_features") or {}).items() if f in known})
     if sys.platform != "darwin":  # GTK's and the Windows port's NetworkTransportSession is a stub: no session

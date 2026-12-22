@@ -86,23 +86,28 @@ def impersonate_for_doc(doc: Any, identity: str = "device") -> str | None:
 # in this order, on every request; accept-encoding is "gzip, deflate, br, zstd" (WebKitGTK sends "gzip, deflate, br").
 SAFARI_TAIL = ("accept-language", "priority", "accept-encoding")
 SAFARI_ACCEPT_ENCODING = "gzip, deflate, br, zstd"
-# Safari's priority (RFC 9218) by Sec-Fetch-Dest where a capture shows it: fetch() "u=3, i" (the echo captures), a
-# navigation "u=0, i" (curl-impersonate's safari270 model). Shortcut: other destinations (scripts, images, styles)
-# get none, as WebKitGTK sends none; add theirs from a Safari capture of subresources.
-SAFARI_PRIORITY = {"empty": "u=3, i", "document": "u=0, i"}
+# Safari's priority (RFC 9218) by Sec-Fetch-Dest where a capture shows it: fetch() and media "u=3, i", navigation
+# "u=0, i", image "u=5, i". Other destinations (scripts, styles) get none until captured.
+SAFARI_PRIORITY = {"empty": "u=3, i", "document": "u=0, i", "image": "u=5, i", "video": "u=3, i", "audio": "u=3, i"}
 SAFARI_NAVIGATION = ["sec-fetch-dest", "user-agent", "accept", "sec-fetch-site", "sec-fetch-mode", *SAFARI_TAIL]
+SAFARI_MEDIA = [
+    "accept", "accept-encoding", "x-playback-session-id", "sec-fetch-site", "range",
+    "sec-fetch-mode", "user-agent", "sec-fetch-dest", "accept-language", "priority",
+]  # fmt: skip
 # Safari's whole order where a capture has the request's set of names: CFNetwork keeps headers in a hash table, so
 # the order follows the set of names and differs between macOS and iOS (cache-control and sec-fetch-dest swap)
 SAFARI_ORDERS = {
     "macos": [
         ["accept", "sec-fetch-site", "origin", "pragma", "sec-fetch-mode", "user-agent", "sec-fetch-dest",
          "cache-control", *SAFARI_TAIL],  # fetch(), the echo captures
-        SAFARI_NAVIGATION,  # curl-impersonate's safari270 model
+        SAFARI_NAVIGATION,  # navigation and image subresources
+        SAFARI_MEDIA,  # video / audio element requests
     ],
     "ios": [
         ["accept", "sec-fetch-site", "origin", "pragma", "sec-fetch-mode", "user-agent", "cache-control",
          "sec-fetch-dest", *SAFARI_TAIL],
         SAFARI_NAVIGATION,  # curl-impersonate's safari270_ios model (its upgrade-insecure-requests aside)
+        SAFARI_MEDIA,
     ],
 }  # fmt: skip
 # Chrome on iOS (WebKit in Chrome's own app) sends fetch()'s headers in macOS Safari's order, not in Safari's on the

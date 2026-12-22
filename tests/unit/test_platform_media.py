@@ -385,3 +385,53 @@ def test_media_containers_enables_audio_3gpp_for_identities_that_support_it():
     r_ch, rows_ch = plan(doc_chrome, ALL - {"media_containers"})
     assert r_ch.env is not None and r_ch.env.media_containers is None
     assert rows_ch["capabilities.media_type_answers"].plan == "APPLY"
+
+
+@pytest.mark.parametrize("platform", ["macOS", "Android", "Windows"])
+def test_chrome_159_release_features_share_the_launch_switches(platform):
+    ua = MAC["user_agent"].replace("157.", "159.") + (" Edg/159.0" if platform == "Windows" else "")
+    e = env(user_agent=ua, client_hints={"platform": platform}, disable_background_networking=True)
+    flags = emulation.chromium_flags(e)
+    off = [f.split("=")[1].split(",") for f in flags if f.startswith("--disable-features=")]
+    on = [f.split("=")[1].split(",") for f in flags if f.startswith("--enable-features=")]
+    assert len(off) == len(on) == 1
+    assert set(emulation.FENCED_FRAMES_DEPRECATION) <= set(off[0])
+    assert "FencedFrames" in off[0] and "NetworkTimeServiceQuerying" in off[0]
+    assert "SecurePaymentConfirmationBrowser" in on[0]
+    assert not any("FencedFrames" in f for f in emulation.chromium_flags(env(**MAC)))
+
+
+def test_measured_media_grid_is_sparse_and_keeps_the_older_codec_fallback():
+    from lds.devicelab.resolve import media_grid
+
+    value = {
+        "sizes": ["7680x4320x60", "1280x720x30", "3840x2160x60", "3840x2160x120"],
+        "decode": {"h264": "sS sSe se s", "h264_10": "sS sS x -", "vp9": "sSe", "bad": "s s s s"},
+        "encode_record": {"av1_high": "s - x sS"},
+        "encode_webrtc": {"hevc": "sSe sSe x x"},
+        "hw_decode": {"vp9_2": "011x"},
+        "hw_encode": {"h264": "0111", "hevc": "xxxx"},
+        "not_reached": ["vp8"],
+    }
+    expected = {"decode/h264": "ExxxesxS", "decode/h264_10": "Sxxxx-xS",
+                "encode_record/av1_high": "-xxxxSxs", "encode_webrtc/hevc": "ExxxxxxE",
+                "hw_decode/vp9_2": "1xxx1xx0", "hw_encode/h264": "1xxx11x0"}
+    assert media_grid(value) == expected
+    assert not media_grid(None) and not media_grid({"sizes": [[]]})
+    assert not media_grid(dict(value, sizes=["1280x720x30"] * 4))
+    doc = fixture("windows_chrome_nvidia")
+    doc["observations"].append({"category": "capabilities", "name": "media_grid", "status": "available",
+                                "method": "api", "source": "", "value": value, "note": ""})
+    current, _ = plan(doc, ALL)
+    old, _ = plan(doc, ALL - {"media_grid"})
+    assert current.env.media_grid == expected and old.env.media_grid is None
+    assert current.env.media_caps == old.env.media_caps
+    assert b64(switches(current.env)["lds-media-grid"]) == expected
+    info = {"features": ["media_grid"]}
+    assert emulation.platform_flags(current.env, info) == ["--enable-blink-features=MediaCapabilitiesEncodingInfo"]
+    assert emulation.platform_flags(old.env, info) == []
+    assert not media_grid({"sizes": ["1280x720x30"], "encode_record": {"vp8": "x"}})
+    assert "lds-media-grid" not in switches(current.env, ALL - {"media_grid"})
+    for invalid in ({"hw_encode/h264": "SSSSSSSS"}, {"decode/h264": "01"}, {"other": "xxxxxxxx"}):
+        with pytest.raises(ValidationError):
+            env(media_grid=invalid)

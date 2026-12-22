@@ -1653,6 +1653,46 @@ def media_caps_view(v: Any) -> dict[str, Any] | None:
 WEBRTC_ENGINE_CODECS = frozenset({"rtx", "red", "ulpfec", "flexfec-03"})
 
 
+# Collector 1.19.0. Preserve missing cells (including timeouts) so the engine can still
+# use the older per-codec answer. A partially completed grid need not have every profile.
+GRID_SIZES = (
+    "1280x720x30",
+    "1920x1080x60",
+    "2560x1440x60",
+    "3840x2160x30",
+    "3840x2160x60",
+    "3840x2160x120",
+    "7680x4320x30",
+    "7680x4320x60",
+)
+GRID_PROFILES = ("h264", "h264_10", "hevc", "hevc_10", "hevc_422", "vp8", "vp9", "vp9_2", "av1", "av1_10", "av1_high")
+
+
+def media_grid(value: Any) -> dict[str, str]:
+    if not isinstance(value, dict) or not isinstance(sizes := value.get("sizes"), list):
+        return {}
+    if len(sizes) > 64 or not all(isinstance(s, str) for s in sizes) or len(set(sizes)) != len(sizes):
+        return {}
+    grid = {}
+    for query in ("decode", "encode_record", "encode_webrtc", "hw_decode", "hw_encode"):
+        if not isinstance(rows := value.get(query), dict):
+            continue
+        hardware = query.startswith("hw_")
+        codes = {"0": "0", "1": "1"} if hardware else {"-": "-", "s": "s", "sS": "S", "se": "e", "sSe": "E"}
+        for profile in GRID_PROFILES:
+            row = rows.get(profile)
+            if not isinstance(row, str) or len(row) > 256:
+                continue
+            cells = list(row) if hardware else row.split()
+            if len(cells) != len(sizes):
+                continue
+            answers = dict(zip(sizes, cells, strict=True))
+            packed = "".join(codes.get(answers.get(size, ""), "x") for size in GRID_SIZES)
+            if packed.strip("x"):
+                grid[f"{query}/{profile}"] = packed
+    return grid
+
+
 def webrtc_video_codecs(seen: Any) -> dict[str, list[list[str]]] | None:
     """The capture's capabilities.webrtc_codecs as --lds-webrtc-codecs takes them (patch 0087): the video codecs each
     way as [name, fmtp], without the engine's own RTX, RED and FEC; None for a capture without them."""
@@ -3508,6 +3548,8 @@ class _Builder:
             if lack:
                 self.row("browser", f"{parameter}.missing_on_host", dict.fromkeys(lack, True), plan="UNSUPPORTED",
                          reason=NO_DECODER.format(types=", ".join(lack)), alternative=ON_DEVICE)  # fmt: skip
+        if "media_grid" in feats and (grid := media_grid(v("media_grid"))):
+            self.env["media_grid"] = grid
         # WebRTC's video codecs lowered to the device's (patch 0087); the compared row stays (compared())
         if (wc := webrtc_video_codecs(v("webrtc_codecs"))) is not None and "webrtc_codecs" in feats:
             self.env["webrtc_codecs"] = wc

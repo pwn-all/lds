@@ -822,6 +822,16 @@ class BrowserEnvironmentConfig(Strict):
     # Extra MimeUtil containers registered by the device's browser (patch 0134, --lds-media-containers): e.g.
     # audio/3gpp on Edge on Windows. None: upstream Chromium's container list.
     media_containers: list[Literal["audio/3gpp"]] | None = Field(default=None, max_length=8)
+    # One character per measured size/rate (devicelab.resolve.media_grid). x means unknown.
+    media_grid: (
+        dict[
+            Annotated[
+                str, Field(pattern=r"^(decode|encode_record|encode_webrtc|hw_decode|hw_encode)/[a-z0-9_]{1,16}$")
+            ],
+            Annotated[str, Field(pattern=r"^[xsSeE01-]{8}$")],
+        ]
+        | None
+    ) = Field(default=None, min_length=1, max_length=64)
     media_caps: dict[str, MediaCap] | None = Field(default=None, max_length=16)
     # The device's WebRTC video codecs (a capture's RTCRtpSender/RTCRtpReceiver.getCapabilities('video') without RTX,
     # RED and FEC): {"send": [[name, fmtp], ...], "receive": [...]}. Patch 0087 (--lds-webrtc-codecs) offers only this
@@ -1150,6 +1160,14 @@ class BrowserEnvironmentConfig(Strict):
     def _codecs(cls, v: list[str] | None) -> list[str] | None:
         if v is not None and (not v or any(not CODEC.fullmatch(c) for c in v)):
             raise ValueError("codecs_deny: 1..32 codec names as Chromium spells them (h264, hevc, av1, ac3, ...)")
+        return v
+
+    @field_validator("media_grid")
+    @classmethod
+    def _media_grid(cls, v: dict[str, str] | None) -> dict[str, str] | None:
+        for key, cells in (v or {}).items():
+            if set(cells) - set("x01" if key.startswith("hw_") else "xsSeE-"):
+                raise ValueError("invalid media_grid row for this query")
         return v
 
     @field_validator("media_caps")

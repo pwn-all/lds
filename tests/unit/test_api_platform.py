@@ -81,7 +81,10 @@ def test_the_table_lists_per_platform_the_features_stable_there_whose_status_dif
 def _pristine(path: str) -> str:
     """A pristine Chromium source file (as tests/unit/test_native_patches.py finds them), or skip."""
     version = (REPO / "native/chromium/VERSION").read_text().split("CHROMIUM_VERSION=")[1].split()[0]
-    for root in [os.environ.get("LDS_CHROMIUM_PRISTINE"), f"{Path.home()}/chromium-build/pristine-tarball/chromium-{version}"]:
+    for root in [
+        os.environ.get("LDS_CHROMIUM_PRISTINE"),
+        f"{Path.home()}/chromium-build/pristine-tarball/chromium-{version}",
+    ]:
         if root and (Path(root) / path).is_file():
             return (Path(root) / path).read_text()
     pytest.skip(f"no pristine {path} (set LDS_CHROMIUM_PRISTINE)")

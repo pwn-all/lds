@@ -60,9 +60,13 @@ def test_desktops_get_their_platforms_editing_scrollbars_wheel_and_no_xr():
     m = switches(env(**MAC))
     assert m["lds-display-color"] == "p3,1" and m["lds-barcode-formats"].split(",") == emulation.MAC_BARCODES
     mf = emulation.chromium_flags(env(**MAC, global_privacy_control=True))
-    assert [f for f in mf if "features=" in f] == ["--enable-features=GlobalPrivacyControlForce,OverlayScrollbar:mode/overlay"]
+    assert [f for f in mf if "features=" in f] == [
+        "--enable-features=GlobalPrivacyControlForce,OverlayScrollbar:mode/overlay"
+    ]
     assert "--blink-settings=editingBehaviorType=0,selectTrailingWhitespaceEnabled=false" in mf
-    assert not any(f.startswith("--enable-features") for f in emulation.chromium_flags(env(**MAC, scrollbars="classic")))
+    assert not any(
+        f.startswith("--enable-features") for f in emulation.chromium_flags(env(**MAC, scrollbars="classic"))
+    )
     linux = switches(env())  # this build's own: nothing of patch 0049 to pass
     assert not {k for k in linux if k in {"lds-display-color", "lds-xr", "lds-media-caps", "lds-wheel"}}
     assert not any("editingBehaviorType" in f for f in emulation.chromium_flags(env()))
@@ -78,7 +82,9 @@ def test_a_macs_wheel_is_macos_notch_model():
     ctx = Context("chromium", "process", "157.0.8103.78", {"features": sorted(ALL)})
     mac = validate(env(**MAC), ctx)
     assert (mac.params["wheel_delta"], mac.accuracy["wheel_delta"]) == (PATCHED, "plausible")
-    old = validate(env(**MAC), Context("chromium", "process", "157.0.8103.78", {"features": sorted(ALL - {"wheel_mac"})}))
+    old = validate(
+        env(**MAC), Context("chromium", "process", "157.0.8103.78", {"features": sorted(ALL - {"wheel_mac"})})
+    )
     assert old.params["wheel_delta"] == UNSUPPORTED and "wheel_delta" not in old.accuracy
     assert validate(env(**WINDOWS), ctx).accuracy["wheel_delta"] == "class"  # Windows's 100
     doc = fixture("windows_chrome_nvidia")
@@ -154,7 +160,9 @@ def test_the_validator_states_the_mechanisms_and_honest_accuracy():
     assert captured.accuracy["display_color"] == captured.accuracy["codecs_deny"] == "bit_exact"
     assert report(env(**ANDROID, device_memory=8), ALL - MEDIA).params["display_color"] == UNSUPPORTED
     # without patch 0051 a stream of a denied codec still plays: the answers alone are not the device's
-    assert report(env(**ANDROID, codecs_deny=["av1"]), ALL - {"codecs_deny_decode"}).accuracy["codecs_deny"] == "plausible"
+    assert (
+        report(env(**ANDROID, codecs_deny=["av1"]), ALL - {"codecs_deny_decode"}).accuracy["codecs_deny"] == "plausible"
+    )
     assert report(env()).params["display_color"] == NATIVE  # Linux: this build's own
 
 
@@ -169,7 +177,9 @@ def test_codec_names_follow_chromium():
 def test_a_1_5_capture_plans_the_devices_own_values():
     r, rows = plan(fixture("android_chrome"), ALL - {"hevc_software"})  # a build without patch 0058
     e = r.env
-    assert e is not None and e.display_color is not None and (e.display_color.gamut, e.display_color.hdr) == ("p3", True)
+    assert (
+        e is not None and e.display_color is not None and (e.display_color.gamut, e.display_color.hdr) == ("p3", True)
+    )
     assert e.codecs_deny is None  # the device has every codec this build has
     assert e.media_caps is not None and set(e.media_caps) == {"h264", "vp8", "vp9", "av1"}  # no HEVC decoder here
     assert e.media_caps["av1"].hardware is False and e.media_caps["h264"].hardware is True
@@ -184,8 +194,12 @@ def test_a_1_5_capture_plans_the_devices_own_values():
                            ("capabilities.intl", "class"), ("capabilities.window_chrome", "class")):  # fmt: skip
         row = rows[parameter]
         assert (row.plan, row.mechanism, row.accuracy) == ("APPLY", PATCHED, acc), row
-    assert rows["capabilities.media_caps"].requested["hevc"] == {"supported": False, "smooth": False,
-                                                                 "power_efficient": False, "hardware": False}
+    assert rows["capabilities.media_caps"].requested["hevc"] == {
+        "supported": False,
+        "smooth": False,
+        "power_efficient": False,
+        "hardware": False,
+    }
     # protected content blocked; the device had Widevine (its L1 too): an honest INFO row
     eme = rows["capabilities.eme"]
     assert (eme.plan, eme.requested["com.widevine.alpha"], eme.requested["org.w3.clearkey"]) == ("INFO", None, [""])
@@ -332,6 +346,7 @@ def test_media_containers_enables_audio_3gpp_for_identities_that_support_it():
     e = env(**WINDOWS, media_containers=["audio/3gpp"])
     assert switches(e)["lds-media-containers"] == "audio/3gpp"
     assert "lds-media-containers" not in switches(e, ALL - {"media_containers"})
+
     def c(feats):
         return Context("chromium", "process", "159.0.8154.112", build_patch={"features": sorted(feats)})
 
@@ -342,12 +357,24 @@ def test_media_containers_enables_audio_3gpp_for_identities_that_support_it():
         "hash": "243faca5408e3fb5",
         "kept": ["audio/mpeg", "audio/3gpp", "video/3gpp"],
         "answers": {
-            "audio/mpeg": {"audioSupport": "probably", "videoSupport": "probably",
-                           "mediaSourceSupport": True, "mediaRecorderSupport": False},
-            "audio/3gpp": {"audioSupport": "maybe", "videoSupport": "maybe",
-                           "mediaSourceSupport": False, "mediaRecorderSupport": False},
-            "video/3gpp": {"audioSupport": "maybe", "videoSupport": "maybe",
-                           "mediaSourceSupport": False, "mediaRecorderSupport": False},
+            "audio/mpeg": {
+                "audioSupport": "probably",
+                "videoSupport": "probably",
+                "mediaSourceSupport": True,
+                "mediaRecorderSupport": False,
+            },
+            "audio/3gpp": {
+                "audioSupport": "maybe",
+                "videoSupport": "maybe",
+                "mediaSourceSupport": False,
+                "mediaRecorderSupport": False,
+            },
+            "video/3gpp": {
+                "audioSupport": "maybe",
+                "videoSupport": "maybe",
+                "mediaSourceSupport": False,
+                "mediaRecorderSupport": False,
+            },
         },
     }
     chrome_mime = {
@@ -355,8 +382,12 @@ def test_media_containers_enables_audio_3gpp_for_identities_that_support_it():
         "kept": ["audio/mpeg", "video/3gpp"],
         "answers": {
             **edge_mime["answers"],
-            "audio/3gpp": {"audioSupport": "", "videoSupport": "",
-                           "mediaSourceSupport": False, "mediaRecorderSupport": False},
+            "audio/3gpp": {
+                "audioSupport": "",
+                "videoSupport": "",
+                "mediaSourceSupport": False,
+                "mediaRecorderSupport": False,
+            },
         },
     }
     assert media_containers_of(edge_mime) == ["audio/3gpp"]
@@ -364,8 +395,15 @@ def test_media_containers_enables_audio_3gpp_for_identities_that_support_it():
 
     doc = fixture("windows_chrome_nvidia")
     doc["observations"] = [o for o in doc["observations"] if o["name"] != "media_type_answers"] + [
-        {"category": "capabilities", "name": "media_type_answers", "status": "available", "method": "api",
-         "source": "", "value": edge_mime, "note": ""}
+        {
+            "category": "capabilities",
+            "name": "media_type_answers",
+            "status": "available",
+            "method": "api",
+            "source": "",
+            "value": edge_mime,
+            "note": "",
+        }
     ]
     r_with, rows_with = plan(doc, ALL)
     assert r_with.env is not None and r_with.env.media_containers == ["audio/3gpp"]
@@ -379,8 +417,15 @@ def test_media_containers_enables_audio_3gpp_for_identities_that_support_it():
 
     doc_chrome = fixture("windows_chrome_nvidia")
     doc_chrome["observations"] = [o for o in doc_chrome["observations"] if o["name"] != "media_type_answers"] + [
-        {"category": "capabilities", "name": "media_type_answers", "status": "available", "method": "api",
-         "source": "", "value": chrome_mime, "note": ""}
+        {
+            "category": "capabilities",
+            "name": "media_type_answers",
+            "status": "available",
+            "method": "api",
+            "source": "",
+            "value": chrome_mime,
+            "note": "",
+        }
     ]
     r_ch, rows_ch = plan(doc_chrome, ALL - {"media_containers"})
     assert r_ch.env is not None and r_ch.env.media_containers is None
@@ -417,15 +462,29 @@ def test_measured_media_grid_is_sparse_and_keeps_the_older_codec_fallback():
         "hw_encode": {"h264": "0111", "hevc": "xxxx"},
         "not_reached": ["vp8"],
     }
-    expected = {"decode/h264": "ExxxesxS", "decode/h264_10": "Sxxxx-xS",
-                "encode_record/av1_high": "-xxxxSxs", "encode_webrtc/hevc": "ExxxxxxE",
-                "hw_decode/vp9_2": "1xxx1xx0", "hw_encode/h264": "1xxx11x0"}
+    expected = {
+        "decode/h264": "ExxxesxS",
+        "decode/h264_10": "Sxxxx-xS",
+        "encode_record/av1_high": "-xxxxSxs",
+        "encode_webrtc/hevc": "ExxxxxxE",
+        "hw_decode/vp9_2": "1xxx1xx0",
+        "hw_encode/h264": "1xxx11x0",
+    }
     assert media_grid(value) == expected
     assert not media_grid(None) and not media_grid({"sizes": [[]]})
     assert not media_grid(dict(value, sizes=["1280x720x30"] * 4))
     doc = fixture("windows_chrome_nvidia")
-    doc["observations"].append({"category": "capabilities", "name": "media_grid", "status": "available",
-                                "method": "api", "source": "", "value": value, "note": ""})
+    doc["observations"].append(
+        {
+            "category": "capabilities",
+            "name": "media_grid",
+            "status": "available",
+            "method": "api",
+            "source": "",
+            "value": value,
+            "note": "",
+        }
+    )
     current, _ = plan(doc, ALL)
     old, _ = plan(doc, ALL - {"media_grid"})
     assert current.env.media_grid == expected and old.env.media_grid is None
@@ -444,12 +503,30 @@ def test_measured_media_grid_is_sparse_and_keeps_the_older_codec_fallback():
 def test_wasm_nan_is_an_architecture_fallback_for_the_device_class():
     doc = fixture("windows_chrome_nvidia")
     doc["observations"] = [o for o in doc["observations"] if o["name"] != "nan_sign"]
-    doc["observations"].append({"category": "cpu", "name": "instruction_set", "status": "available",
-                                "method": "api", "source": "", "value": {"nan": ["7fc00000"] * 4}, "note": ""})
+    doc["observations"].append(
+        {
+            "category": "cpu",
+            "name": "instruction_set",
+            "status": "available",
+            "method": "api",
+            "source": "",
+            "value": {"nan": ["7fc00000"] * 4},
+            "note": "",
+        }
+    )
     current, _ = plan(doc)
     assert current.env.default_nan == "arm"
-    doc["observations"].append({"category": "cpu", "name": "nan_sign", "status": "available",
-                                "method": "api", "source": "", "value": 255, "note": ""})
+    doc["observations"].append(
+        {
+            "category": "cpu",
+            "name": "nan_sign",
+            "status": "available",
+            "method": "api",
+            "source": "",
+            "value": 255,
+            "note": "",
+        }
+    )
     explicit, _ = plan(doc)
     assert explicit.env.default_nan == "x86"
 
@@ -466,14 +543,24 @@ def test_android_runtime_features_and_destination_resampling():
     assert not any(f in s for s in emulation.chromium_flags(env(**MAC)) for f in android)
 
 
-@pytest.mark.parametrize(("platform", "renderer", "want"), [
-    (MAC, "ANGLE (Apple, ANGLE Metal Renderer: Apple M4)", 16),
-    (ANDROID, "ANGLE (ARM, Mali-G715, OpenGL ES 3.2)", 16),
-    (ANDROID, "NVIDIA Tegra", 16), (ANDROID, "Adreno (TM) 740", 256), (WINDOWS, "Intel", 256),
-])
+@pytest.mark.parametrize(
+    ("platform", "renderer", "want"),
+    [
+        (MAC, "ANGLE (Apple, ANGLE Metal Renderer: Apple M4)", 16),
+        (ANDROID, "ANGLE (ARM, Mali-G715, OpenGL ES 3.2)", 16),
+        (ANDROID, "NVIDIA Tegra", 16),
+        (ANDROID, "Adreno (TM) 740", 256),
+        (WINDOWS, "Intel", 256),
+    ],
+)
 def test_webgl_alignment_defaults_and_independent_webgpu_limit(platform, renderer, want):
-    e = env(**platform, webgl="swiftshader", webgl_identity={"mode": "device", "unmasked_renderer": renderer},
-            webgpu="gpu", webgpu_caps={"limits": {"minUniformBufferOffsetAlignment": 256}})
+    e = env(
+        **platform,
+        webgl="swiftshader",
+        webgl_identity={"mode": "device", "unmasked_renderer": renderer},
+        webgpu="gpu",
+        webgpu_caps={"limits": {"minUniformBufferOffsetAlignment": 256}},
+    )
     assert emulation.uniform_alignment(e) == want
     assert ("ubo16" in switches(e).get("lds-swiftshader", "")) == (want == 16)
     assert "ubo16" not in switches(e, ALL - {"swiftshader_ubo"}).get("lds-swiftshader", "")

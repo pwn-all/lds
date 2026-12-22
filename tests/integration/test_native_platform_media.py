@@ -64,7 +64,10 @@ HINTS = {
 }
 PHONE = {"screen": {"width": 412, "height": 915}, "viewport": {"width": 412, "height": 839}, "mobile": True,
          "device_scale_factor": 2.625, "max_touch_points": 5, "device_memory": 8}  # fmt: skip
-COLORS = {"light": {"highlight": "b3d7ffff", "canvas": "fafafaff"}, "dark": {"highlight": "3f638bff", "canvas": "202124ff"}}
+COLORS = {
+    "light": {"highlight": "b3d7ffff", "canvas": "fafafaff"},
+    "dark": {"highlight": "3f638bff", "canvas": "202124ff"},
+}
 # what the device's capture page records (capture/src/core/collect/system.ts), in one expression
 PROBE = """(async () => {
   const v = document.createElement('video'), a = document.createElement('audio')
@@ -156,7 +159,11 @@ def identity(os_name: str) -> dict[str, Any]:
 async def start(api, container, env: dict[str, Any]):
     builds = {b["path"]: b for b in (await api.get("/browser-builds")).json()}
     # SwiftShader's bucket on every host: a Windows identity's masked WebGL has none for another OS's GPU
-    body = {"name": "platform-media", "environment": {"webgl": "swiftshader", **env}, "browser_build_id": builds[str(NATIVE_BUILD.resolve())]["id"]}
+    body = {
+        "name": "platform-media",
+        "environment": {"webgl": "swiftshader", **env},
+        "browser_build_id": builds[str(NATIVE_BUILD.resolve())]["id"],
+    }
     p = (await api.post("/profiles", json=body)).json()
     assert (await api.post(f"/profiles/{p['id']}/start", params={"wait": True})).json()["status"] == "RUNNING", p
     return p, container.browsers.socket_path(p["id"])
@@ -211,10 +218,13 @@ async def test_extended_desktop_icu_has_distinct_date_and_collation_locales(api,
     p, sock = await start(api, container, {**identity("windows"), "icu_data": "edge"})
     try:
         assert (await control.call(sock, "navigate", {"url": page}))["ok"]
-        seen = await run(sock, """(() => {
+        seen = await run(
+            sock,
+            """(() => {
           const locales = ["chr", "kok", "lo", "qu", "ast", "haw", "uz"];
           return [Intl.DateTimeFormat.supportedLocalesOf(locales), Intl.Collator.supportedLocalesOf(locales)];
-        })()""")
+        })()""",
+        )
         assert seen == [["chr", "kok", "qu", "uz"], ["chr", "kok", "lo"]]
     finally:
         await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})
@@ -517,32 +527,50 @@ CHROME_159 = r"""(async () => {
 
 
 @pytest.mark.skipif(
-    not {"media_grid", "arm_wasm", "webrtc_high", "mac_audio_period", "mac_hyphenation"} <= set(MANIFEST.get("features", []))
-    or not sys.platform.startswith("linux"), reason="needs Linux Chromium with patches 0140 to 0144"
+    not {"media_grid", "arm_wasm", "webrtc_high", "mac_audio_period", "mac_hyphenation"}
+    <= set(MANIFEST.get("features", []))
+    or not sys.platform.startswith("linux"),
+    reason="needs Linux Chromium with patches 0140 to 0144",
 )
 async def test_chrome_159_mac_media_and_arm_operations(api, container, page):
     # The capture worker reads raw Wasm memory. Exercise the cold and warmed-up paths.
     source = (Path(__file__).resolve().parents[2] / "capture/public/instruction-set.js").read_text()
     formats = [["VP8", ""], ["H264", "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=64001f"]]
     grid = {
-        "decode/h264": "EEEEEESS", "hw_decode/h264": "11111100", "hw_encode/h264": "11111100",
-        "decode/h264_10": "SSSSSSSS", "hw_decode/h264_10": "00000000",
-        "decode/hevc_422": "EEEEEEEE", "hw_decode/hevc_422": "11111111",
-        "decode/av1_high": "SSSSSSSS", "hw_decode/av1_high": "00000000",
-        "decode/vp9": "EEEEEESS", "hw_decode/vp9": "11111100",
-        "encode_webrtc/h264": "SSSSSSSS", "encode_record/vp8": "SSSSSSSS",
+        "decode/h264": "EEEEEESS",
+        "hw_decode/h264": "11111100",
+        "hw_encode/h264": "11111100",
+        "decode/h264_10": "SSSSSSSS",
+        "hw_decode/h264_10": "00000000",
+        "decode/hevc_422": "EEEEEEEE",
+        "hw_decode/hevc_422": "11111111",
+        "decode/av1_high": "SSSSSSSS",
+        "hw_decode/av1_high": "00000000",
+        "decode/vp9": "EEEEEESS",
+        "hw_decode/vp9": "11111100",
+        "encode_webrtc/h264": "SSSSSSSS",
+        "encode_record/vp8": "SSSSSSSS",
     }
-    env = {**identity("macos"), "media_grid": grid, "webrtc_codecs": {"send": formats, "receive": formats},
-           "api_features": {"FencedFrames": False},  # the device's window has none
-           "audio_output": {"sample_rate": 48000, "channels": 2, "buffer_frames": 256}}
+    env = {
+        **identity("macos"),
+        "media_grid": grid,
+        "webrtc_codecs": {"send": formats, "receive": formats},
+        "api_features": {"FencedFrames": False},  # the device's window has none
+        "audio_output": {"sample_rate": 48000, "channels": 2, "buffer_frames": 256},
+    }
     p, sock = await start(api, container, env)
     try:
         assert (await control.call(sock, "navigate", {"url": page}))["ok"]
         seen = await run(sock, CHROME_159.replace("INSTRUCTION_SOURCE", json.dumps(source)))
         hard, soft = [True, True, True, True], [True, True, False, False]
         for context in ("main", "frame", "dedicated"):
-            assert seen[context] == {"fence": [], "sizes": [hard, soft, soft, hard, soft, soft],
-                                     "supported": True, "large": False, "nan": 0x7FC00000}, seen[context]
+            assert seen[context] == {
+                "fence": [],
+                "sizes": [hard, soft, soft, hard, soft, soft],
+                "supported": True,
+                "large": False,
+                "nan": 0x7FC00000,
+            }, seen[context]
         assert seen["audio"] == [48000, 8192] and seen["payment"] is True
         assert seen["high"] and seen["webrtc"] == seen["record"] == [True, True, False]
         assert seen["frames"] == 1 and not seen["failed"]
@@ -551,17 +579,20 @@ async def test_chrome_159_mac_media_and_arm_operations(api, container, page):
         warmed = await run(sock, "(async () => {" + hot.split("self.onmessage")[0] + "return await read()})()")
         for result in (seen["wasm"], warmed):
             assert result["nan"] == ["7fc00000"] * 4
-            assert result["relaxed"].items() >= {
-                "dot_i16": "02ff00017d0147fe40d4c02bbf003802",
-                "dot_add_i32": "03000000c6ffffff03000000fb020000",
-                "swizzle": "0000000000000000000000007f000008",
-                "trunc_s": "00000000ffffff7ffbffffffffffff7f",
-                "trunc_f64_s": "ffffff7fffffff7f0000000000000000",
-                "laneselect_i8": "7ffff08f017f110548489c9c010e040c",
-                "laneselect_i32": "7ffff08f017f110548489c9c010e040c",
-                "min": "0000c07f00000080000000000000c07f",
-                "q15mulr": "ff7f0180852200000000000000000000",
-            }.items()
+            assert (
+                result["relaxed"].items()
+                >= {
+                    "dot_i16": "02ff00017d0147fe40d4c02bbf003802",
+                    "dot_add_i32": "03000000c6ffffff03000000fb020000",
+                    "swizzle": "0000000000000000000000007f000008",
+                    "trunc_s": "00000000ffffff7ffbffffffffffff7f",
+                    "trunc_f64_s": "ffffff7fffffff7f0000000000000000",
+                    "laneselect_i8": "7ffff08f017f110548489c9c010e040c",
+                    "laneselect_i32": "7ffff08f017f110548489c9c010e040c",
+                    "min": "0000c07f00000080000000000000c07f",
+                    "q15mulr": "ff7f0180852200000000000000000000",
+                }.items()
+            )
     finally:
         await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})
 
@@ -593,8 +624,12 @@ SHADER_ROUND = r"""(() => {
 @pytest.mark.skipif("apple_shader_round" not in MANIFEST.get("features", []), reason="needs Apple shader rounding")
 @pytest.mark.parametrize(("vendor", "want"), [("Apple", [1, 3, 1, 0]), ("Intel", [0, 2, 0, 0])])
 async def test_shader_round_uses_the_apple_tie_rule_only_for_apple(api, container, page, vendor, want):
-    env = {**identity("macos"), "webgl_render": {"math_precise": True}, "noise": "device",
-           "webgl_identity": {"mode": "device", "unmasked_renderer": f"ANGLE ({vendor}, ANGLE Metal Renderer: {vendor})"}}
+    env = {
+        **identity("macos"),
+        "webgl_render": {"math_precise": True},
+        "noise": "device",
+        "webgl_identity": {"mode": "device", "unmasked_renderer": f"ANGLE ({vendor}, ANGLE Metal Renderer: {vendor})"},
+    }
     p, sock = await start(api, container, env)
     try:
         assert (await control.call(sock, "navigate", {"url": page}))["ok"]
@@ -603,8 +638,10 @@ async def test_shader_round_uses_the_apple_tie_rule_only_for_apple(api, containe
         await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})
 
 
-@pytest.mark.skipif(not {"arm_math", "apple_css_math"} <= set(MANIFEST.get("features", [])),
-                    reason="needs Chromium with ARM and CSS math")
+@pytest.mark.skipif(
+    not {"arm_math", "apple_css_math"} <= set(MANIFEST.get("features", [])),
+    reason="needs Chromium with ARM and CSS math",
+)
 @pytest.mark.parametrize("platform", ["macos", "android", "windows"])
 async def test_math_cold_optimized_and_worker(api, container, page, platform):
     if not sys.platform.startswith("linux") or " fma " not in Path("/proc/cpuinfo").read_text():
@@ -612,7 +649,9 @@ async def test_math_cold_optimized_and_worker(api, container, page, platform):
     p, sock = await start(api, container, identity(platform))
     try:
         assert (await control.call(sock, "navigate", {"url": page}))["ok"]
-        bits = await run(sock, """(async () => {
+        bits = await run(
+            sock,
+            """(async () => {
           function values() {
             const hex = n => new BigUint64Array(new Float64Array([n]).buffer)[0].toString(16)
             function literal() { return Math.atan(11 * 0.31 - 9) }
@@ -631,17 +670,18 @@ async def test_math_cold_optimized_and_worker(api, container, page, platform):
             })
             return [values(),data]
           } finally { worker.terminate(); URL.revokeObjectURL(url) }
-        })()""")
+        })()""",
+        )
         expected = "bff64cea113fb4f6" if platform == "windows" else "bff64cea113fb4f7"
         assert bits == [[expected] * 3 + [True]] * 2
         if platform == "macos":
             source = (Path(__file__).resolve().parents[2] / "capture/src/core/collect/deep/cpu.js").read_text()
             fn = "async function cssMath()" + source.split("export async function cssMath()")[1].split("\n}")[0] + "\n}"
             css = await run(sock, f"({fn})()")
-            assert css["hypot"] == [0,0,0,0,0,0,0,1,1,0,0,-0.5,0,-0.5,-0.5,0]
-            assert css["sin"] == [0,0,1,0,1,-3.5,-3,1,-6,0,7,-13,0,-4.5,-100000,0]
-            assert css["cos"] == [0,0,0,0,-1,1,0,-16.5,1,11,-1,1,-2,22,0,475]
-            assert css["tan"] == [0,0,-0.5,1,-0.5,-5.5,0,0,1,0,-0.5,1,0,-42,1,0]
+            assert css["hypot"] == [0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, -0.5, 0, -0.5, -0.5, 0]
+            assert css["sin"] == [0, 0, 1, 0, 1, -3.5, -3, 1, -6, 0, 7, -13, 0, -4.5, -100000, 0]
+            assert css["cos"] == [0, 0, 0, 0, -1, 1, 0, -16.5, 1, 11, -1, 1, -2, 22, 0, 475]
+            assert css["tan"] == [0, 0, -0.5, 1, -0.5, -5.5, 0, 0, 1, 0, -0.5, 1, 0, -42, 1, 0]
     finally:
         await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})
 
@@ -686,14 +726,23 @@ UNIFORM_DRAW = r"""(async () => {
 @pytest.mark.skipif("swiftshader_ubo" not in MANIFEST.get("features", []), reason="needs SwiftShader UBO offsets")
 @pytest.mark.parametrize("alignment", [16, 256])
 async def test_webgl_uniform_offset_and_webgpu_limit(api, container, page, alignment):
-    env = {**identity("macos"), "webgl_render": {"uniform_alignment": alignment}, "webgpu": "gpu",
-           "webgpu_caps": {"limits": {"minUniformBufferOffsetAlignment": 256}}, "noise": "device"}
+    env = {
+        **identity("macos"),
+        "webgl_render": {"uniform_alignment": alignment},
+        "webgpu": "gpu",
+        "webgpu_caps": {"limits": {"minUniformBufferOffsetAlignment": 256}},
+        "noise": "device",
+    }
     p, sock = await start(api, container, env)
     try:
         assert (await control.call(sock, "navigate", {"url": page}))["ok"]
         invalid = 0x0501
         assert await run(sock, UNIFORM_DRAW) == [
-            alignment, [255, 0, 0, 255], [0, 255, 0, 255] if alignment == 16 else invalid, invalid, 256
+            alignment,
+            [255, 0, 0, 255],
+            [0, 255, 0, 255] if alignment == 16 else invalid,
+            invalid,
+            256,
         ]
     finally:
         await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})
@@ -705,7 +754,9 @@ async def test_android_installation_and_audio_periods(api, container, page):
     p, sock = await start(api, container, env)
     try:
         assert (await control.call(sock, "navigate", {"url": page}))["ok"]
-        seen = await run(sock, """(async () => {
+        seen = await run(
+            sock,
+            """(async () => {
           const frames = async (latencyHint,sampleRate) => {
             const c = new AudioContext({latencyHint,sampleRate})
             const n = Math.round(c.baseLatency*c.sampleRate)
@@ -722,7 +773,8 @@ async def test_android_installation_and_audio_periods(api, container, page):
           }
           const frame = document.body.appendChild(document.createElement('iframe'))
           return [features(window),features(frame.contentWindow),result]
-        })()""")
+        })()""",
+        )
         assert seen == [[False] * 3, [False] * 3, [960] + [240] * 7]
     finally:
         await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})
@@ -795,8 +847,18 @@ async def test_rtc_profiles_offer_and_first_available_encoder(api, container, pa
     common = [["VP8", ""], ["AV1", "level-idx=5;profile=0;tier=0"], ["VP9", "profile-id=0"], ["VP9", "profile-id=2"]]
     common += [avc(p, m) for p in ["42001f", "42e01f", "4d001f"] for m in (1, 0)]
     send = [*common, avc("640034"), hevc(tx)]
-    receive = [*common, ["VP9", "profile-id=1"], ["VP9", "profile-id=3"], ["AV1", "level-idx=5;profile=1;tier=0"],
-               avc("f4001f"), avc("f4001f", 0), avc("64001f"), avc("64001f", 0), hevc(rx), hevc(main10, 2)]
+    receive = [
+        *common,
+        ["VP9", "profile-id=1"],
+        ["VP9", "profile-id=3"],
+        ["AV1", "level-idx=5;profile=1;tier=0"],
+        avc("f4001f"),
+        avc("f4001f", 0),
+        avc("64001f"),
+        avc("64001f", 0),
+        hevc(rx),
+        hevc(main10, 2),
+    ]
     env = {**identity(platform), "webrtc_policy": "default", "webrtc_codecs": {"send": send, "receive": receive}}
     p, sock = await start(api, container, env)
     try:
@@ -819,7 +881,7 @@ async def test_rtc_profiles_offer_and_first_available_encoder(api, container, pa
 @pytest.mark.parametrize("platform", ["macos", "android"])
 async def test_profile_dictionary_breaks(api, container, page, platform):
     source = (Path(__file__).resolve().parents[2] / "capture/src/core/collect/deep/text.js").read_text()
-    probe = source[source.index("const HYPH ="):].replace("export function hyphenation", "function hyphenation")
+    probe = source[source.index("const HYPH =") :].replace("export function hyphenation", "function hyphenation")
     env = identity(platform)
     if platform == "android":
         env.update(PHONE)
@@ -827,11 +889,20 @@ async def test_profile_dictionary_breaks(api, container, page, platform):
     try:
         assert (await control.call(sock, "navigate", {"url": page}))["ok"]
         result = await run(sock, "(() => {const guard=f=>f();\n" + probe + "\nreturn hyphenation().breaks})()")
-        expected = {
-            "es": [5, 10, 16, 22], "cs": [6, 11, 17, 21, 27], "hr": [7, 13, 18, 24, 30],
-            "fi": [7, 13, 19, 24, 29, 35], "pl": [4, 10, 16, 22, 27],
-            "sk": [6, 11, 17, 22, 28], "ca": [5, 11, 16], "bg": [],
-        } if platform == "macos" else {"pl": [4, 8, 12, 16, 19, 24, 27], "fi": [], "sk": []}
+        expected = (
+            {
+                "es": [5, 10, 16, 22],
+                "cs": [6, 11, 17, 21, 27],
+                "hr": [7, 13, 18, 24, 30],
+                "fi": [7, 13, 19, 24, 29, 35],
+                "pl": [4, 10, 16, 22, 27],
+                "sk": [6, 11, 17, 22, 28],
+                "ca": [5, 11, 16],
+                "bg": [],
+            }
+            if platform == "macos"
+            else {"pl": [4, 8, 12, 16, 19, 24, 27], "fi": [], "sk": []}
+        )
         assert {k: result[k] for k in expected} == expected
     finally:
         await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})
@@ -843,16 +914,22 @@ async def test_svg_path_distances(api, container, page, platform):
     p, sock = await start(api, container, identity(platform))
     try:
         assert (await control.call(sock, "navigate", {"url": page}))["ok"]
-        result = await run(sock, """(() => {
+        result = await run(
+            sock,
+            """(() => {
           const path = document.createElementNS('http://www.w3.org/2000/svg','path')
           path.setAttribute('d','M10,80 Q52.5,10 95,80 T180,80')
           const pt = path.getPointAtLength(path.getTotalLength()/3)
           path.setAttribute('d','M20,20 A30,50 30 1,0 100,100')
           return [pt.x, pt.y, path.getTotalLength()]
-        })()""")
-        assert result == {
-            "android": [70.30093383789062, 51.14019775390625, 235.5672607421875],
-            "macos": [70.3009262084961, 51.140193939208984, 235.56723022460938],
-        }[platform]
+        })()""",
+        )
+        assert (
+            result
+            == {
+                "android": [70.30093383789062, 51.14019775390625, 235.5672607421875],
+                "macos": [70.3009262084961, 51.140193939208984, 235.56723022460938],
+            }[platform]
+        )
     finally:
         await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})

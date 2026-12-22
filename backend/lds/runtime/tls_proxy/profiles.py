@@ -82,8 +82,8 @@ def impersonate_for_doc(doc: Any, identity: str = "device") -> str | None:
 
 # What Safari's network layer (CFNetwork) does to each request of WebKit's, which the proxy does in its place for
 # WebKitGTK's (libsoup's order and values are not Safari's). Safari 27.2 on macOS and iOS through the capture page's
-# echo (a MacBook Air and an iPhone): accept-language, priority and accept-encoding come last,
-# in this order, on every request; accept-encoding is "gzip, deflate, br, zstd" (WebKitGTK sends "gzip, deflate, br").
+# echo (a MacBook Air and an iPhone): accept-language, priority and accept-encoding come last, in this order, on every
+# request, and the cookies after them; accept-encoding is "gzip, deflate, br, zstd" (WebKitGTK's has no zstd).
 SAFARI_TAIL = ("accept-language", "priority", "accept-encoding")
 SAFARI_ACCEPT_ENCODING = "gzip, deflate, br, zstd"
 # Safari's priority (RFC 9218) by Sec-Fetch-Dest, as Safari 27.3 on a Mac sent it (its media stack asks for audio as
@@ -95,37 +95,64 @@ SAFARI_PRIORITY = {
     "image": "u=5, i",
 }
 SAFARI_BEACON_PRIORITY = "u=7, i"  # a POST with Sec-Fetch-Dest empty and Sec-Fetch-Mode no-cors
-SAFARI_SUBRESOURCE = ["sec-fetch-dest", "user-agent", "accept", "sec-fetch-site", "sec-fetch-mode", *SAFARI_TAIL]
-SAFARI_CORS = ["sec-fetch-dest", "user-agent", "accept", "sec-fetch-site", "origin", "sec-fetch-mode", *SAFARI_TAIL]
+# Safari's order of the other names: CFNetwork keeps a request's headers in a CFDictionary, so the order on the wire is
+# that of its buckets (_cf_order), whatever the request. Where two names want one bucket the one put in first has it:
+# these are the orders of putting them in that give every request of the captures (Safari 27.3 on a Mac, 27.2 and
+# Chrome 159 on an iPhone). A name not listed is the page's own and goes in before them. No capture: a Mac's Referer.
+SAFARI_INSERTED = {
+    "macos": ["accept", "content-type", "origin", "referer", "sec-fetch-mode", "cache-control", "sec-fetch-dest",
+              "user-agent", "sec-fetch-site", "pragma"],
+    "ios": ["sec-fetch-site", "referer", "content-type", "origin", "accept", "pragma", "cache-control",
+            "sec-fetch-mode", "sec-fetch-dest", "user-agent"],
+    "ios_chrome": ["sec-fetch-site", "origin", "cache-control", "content-type", "referer", "accept", "sec-fetch-mode",
+                   "sec-fetch-dest", "user-agent", "pragma"],
+}  # fmt: skip
+# Captured orders that these do not give: the media stack's own requests, and
 SAFARI_MEDIA = ["accept", "accept-encoding", "x-playback-session-id", "sec-fetch-site", "range", "sec-fetch-mode",
-                "user-agent", "sec-fetch-dest", "accept-language", "priority"]  # fmt: skip
-# Safari's whole order where a capture has the request's set of names: CFNetwork keeps headers in a hash table, so
-# the order follows the set of names and differs between macOS and iOS (cache-control and sec-fetch-dest swap)
+                 "user-agent", "sec-fetch-dest"]  # fmt: skip
 SAFARI_ORDERS = {
     "macos": [
+        SAFARI_MEDIA,
         ["accept", "sec-fetch-site", "origin", "pragma", "sec-fetch-mode", "user-agent", "sec-fetch-dest",
-         "cache-control", *SAFARI_TAIL],  # fetch() with cache: no-store, the echo captures
-        SAFARI_SUBRESOURCE,  # a navigation, frame, image, style, script, worker, same-origin fetch()
-        SAFARI_CORS,  # a module script, a font
-        ["accept", "content-type", "origin", "sec-fetch-site", "sec-fetch-mode", "user-agent", "sec-fetch-dest",
-         *SAFARI_TAIL],  # fetch() with a body
-        ["accept", "content-type", "origin", "sec-fetch-site", "sec-fetch-mode", "user-agent", "cache-control",
-         "sec-fetch-dest", *SAFARI_TAIL],  # sendBeacon()
-        ["accept", "sec-fetch-site", "pragma", "sec-fetch-mode", "user-agent", "sec-fetch-dest", "cache-control",
-         *SAFARI_TAIL],  # EventSource
-        SAFARI_MEDIA,
+         "cache-control"],  # fetch() with cache: no-store in Safari 27.2
     ],
-    "ios": [
-        ["accept", "sec-fetch-site", "origin", "pragma", "sec-fetch-mode", "user-agent", "cache-control",
-         "sec-fetch-dest", *SAFARI_TAIL],
-        SAFARI_SUBRESOURCE,  # curl-impersonate's safari270_ios model (its upgrade-insecure-requests aside)
+    "ios": [SAFARI_MEDIA],
+    "ios_chrome": [
         SAFARI_MEDIA,
+        ["sec-fetch-site", "accept", "origin", "sec-fetch-mode", "user-agent", "referer",
+         "sec-fetch-dest"],  # a module script or a font with a Referer
     ],
 }  # fmt: skip
-# Chrome on iOS (WebKit in Chrome's own app) sends fetch()'s headers in macOS Safari's order, not in Safari's on the
-# same iPhone (sec-fetch-dest before cache-control): an iPhone's Chrome 158 captures
-# against Safari 27.2's through the echo. Its navigations: not captured.
-SAFARI_ORDERS["ios_chrome"] = SAFARI_ORDERS["macos"]
+_CF_SIZES = ((3, 3), (6, 7), (11, 13), (19, 23), (32, 41), (52, 71), (85, 127))  # names it holds, buckets
+
+
+def _cf_hash(name: str) -> int:
+    """CoreFoundation's hash of a short ASCII string (CFString.c)."""
+    data = name.encode("latin-1", "replace")
+    result, whole = len(data), len(data) & ~3
+    for i in range(0, whole, 4):
+        a, b, c, d = data[i : i + 4]
+        result = (result * 67503105 + a * 16974593 + b * 66049 + c * 257 + d) & 0xFFFFFFFFFFFFFFFF
+    for byte in data[whole:]:
+        result = (result * 257 + byte) & 0xFFFFFFFFFFFFFFFF
+    return (result + (result << (len(data) & 31))) & 0xFFFFFFFFFFFFFFFF
+
+
+def _cf_order(names: list[str]) -> list[str]:
+    """The bucket order of a CFDictionary these lower-case names were put into one by one (CFBasicHash.c: linear
+    probing; a table that is full is filled again, larger, in its own order)."""
+    table: list[str | None] = []
+    for count, name in enumerate(names[: _CF_SIZES[-1][0]], 1):
+        size = next(buckets for holds, buckets in _CF_SIZES if count <= holds)
+        put = [name] if size == len(table) else [n for n in table if n] + [name]
+        if size != len(table):
+            table = [None] * size
+        for n in put:
+            at = _cf_hash(n) % size
+            while table[at]:
+                at = (at + 1) % size
+            table[at] = n
+    return [n for n in table if n] + names[_CF_SIZES[-1][0] :]
 
 
 def header_order_for(os_family: str | None, browser: str | None) -> str | None:
@@ -151,11 +178,16 @@ def request_headers(
     if "priority" not in names and priority:
         out.append(("priority", priority))  # curl leaves it out of HTTP/1.1 itself, as Safari does
     out = [(k, SAFARI_ACCEPT_ENCODING if k.lower() == "accept-encoding" and v and "gzip" in v else v) for k, v in out]
-    sent = {k.lower() for k, v in out if v is not None}
     key = orders or ("ios" if str(target).endswith("_ios") else "macos")
-    known = next((o for o in SAFARI_ORDERS[key] if set(o) == sent), [])
-    rank = {n: i for i, n in enumerate(known)} or {n: len(out) + i for i, n in enumerate(SAFARI_TAIL)}
-    return sorted(out, key=lambda kv: rank.get(kv[0].lower(), -1))  # stable: the rest keeps the browser's order
+    # the network layer adds the tail (but not the Accept-Encoding a request for a range has of its own) and,
+    # last, the cookies
+    whole = any((k.lower(), v) == ("accept-encoding", "identity") for k, v in out)
+    last = [n for n in SAFARI_TAIL if n != "accept-encoding" or not whole]
+    sent = [k for k in dict.fromkeys(k.lower() for k, v in out if v is not None) if k not in ("host", *last, "cookie")]
+    put = sorted(sent, key=lambda n: SAFARI_INSERTED[key].index(n) if n in SAFARI_INSERTED[key] else -1)
+    order = next((o for o in SAFARI_ORDERS[key] if set(o) == set(sent)), None) or _cf_order(put)
+    rank = {n: i for i, n in enumerate([*order, *last, "cookie"])}
+    return sorted(out, key=lambda kv: rank.get(kv[0].lower(), -1))
 
 
 def header_order(headers: list[tuple[str, str | None]]) -> str:

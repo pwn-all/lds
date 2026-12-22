@@ -100,19 +100,22 @@ GTK_FETCH = [("accept", "*/*"), ("origin", "http://127.0.0.1:1"), ("user-agent",
              ("sec-fetch-dest", "empty"), ("sec-fetch-mode", "cors"), ("sec-fetch-site", "cross-site")]  # fmt: skip
 
 
+TAIL = ["accept-language", "priority", "accept-encoding"]
+
+
 def test_a_safari_fetch_leaves_in_safaris_captured_order_with_cfnetworks_values():
-    from lds.runtime.tls_proxy.profiles import SAFARI_ORDERS, header_order, request_headers
+    from lds.runtime.tls_proxy.profiles import header_order, request_headers
 
     out = request_headers("safari270", GTK_FETCH)
     sent = [(k, v) for k, v in out if v is not None]
-    assert [k for k, _ in sent] == SAFARI_ORDERS["macos"][0]  # a MacBook's Safari 27.2 through the echo
+    begin = ["accept", "sec-fetch-site", "origin", "pragma", "sec-fetch-mode", "user-agent"]
+    mac = [*begin, "sec-fetch-dest", "cache-control", *TAIL]  # a MacBook's Safari 27.2 through the echo
+    assert [k for k, _ in sent] == mac and header_order(out) == ",".join(mac)
     assert dict(sent)["priority"] == "u=3, i" and dict(sent)["accept-encoding"] == "gzip, deflate, br, zstd"
-    assert header_order(out) == ",".join(SAFARI_ORDERS["macos"][0])
     ios = [k for k, v in request_headers("safari270_ios", GTK_FETCH) if v is not None]
-    assert ios == SAFARI_ORDERS["ios"][0] and ios != SAFARI_ORDERS["macos"][0]
+    assert ios == [*begin, "cache-control", "sec-fetch-dest", *TAIL]
     # Chrome on the same iPhone (WebKit, Apple's TLS) sends fetch() in the Mac's order
-    crios = [k for k, v in request_headers("safari270_ios", GTK_FETCH, "ios_chrome") if v is not None]
-    assert crios == SAFARI_ORDERS["macos"][0] and crios.index("sec-fetch-dest") < crios.index("cache-control")
+    assert [k for k, v in request_headers("safari270_ios", GTK_FETCH, "ios_chrome") if v is not None] == mac
 
 
 def test_a_chrome_on_ios_identity_plans_its_own_header_order():
@@ -122,12 +125,19 @@ def test_a_chrome_on_ios_identity_plans_its_own_header_order():
     assert header_order_for("ios", "safari") is None and header_order_for("macos", "chrome") is None
 
 
-def test_an_uncaptured_set_keeps_the_browsers_order_with_safaris_tail_last():
-    from lds.runtime.tls_proxy.profiles import request_headers
+def test_a_request_with_the_pages_own_headers_has_cfnetworks_order_too():
+    from lds.runtime.tls_proxy.profiles import _cf_hash, request_headers
 
-    headers = [("referer", "https://a.test/"), *GTK_FETCH]
-    sent = [k for k, v in request_headers("safari270", headers) if v is not None]
-    assert sent[:1] == ["referer"] and sent[-3:] == ["accept-language", "priority", "accept-encoding"]
+    # any name has its bucket: no order of the browser's own is left, whatever it sent first
+    own = [("x-csrf-token", "1"), ("authorization", "Bearer 1"), ("if-none-match", '"1"')]
+    orders = {
+        tuple(k for k, v in request_headers("safari270", [*own, *headers]) if v is not None)
+        for headers in (GTK_FETCH, GTK_FETCH[::-1])
+    }
+    assert len(orders) == 1
+    order = list(orders.pop())
+    assert order[-3:] == TAIL and set(order[:-3]) == {k for k, _ in (*own, *GTK_FETCH)} - set(TAIL)
+    assert [_cf_hash(n) % 13 for n in ("accept", "sec-fetch-mode", "user-agent", "referer")] == [0, 7, 9, 10]
     # nothing curl would add on its own: the absent Content-Type stays absent (None), no priority for uncaptured dests
     script = request_headers("safari270", [("accept", "*/*"), ("sec-fetch-dest", "manifest")])
     assert ("content-type", None) in script and not any(k == "priority" for k, _ in script)
@@ -135,7 +145,7 @@ def test_an_uncaptured_set_keeps_the_browsers_order_with_safaris_tail_last():
 
 
 def test_safari_image_and_media_requests_match_order_and_priority():
-    from lds.runtime.tls_proxy.profiles import SAFARI_MEDIA, SAFARI_SUBRESOURCE, request_headers
+    from lds.runtime.tls_proxy.profiles import request_headers
 
     gtk_image = [
         ("accept", "image/webp,image/avif,image/jxl,image/heic,image/heic-sequence,video/*;q=0.8,image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5"),
@@ -147,7 +157,8 @@ def test_safari_image_and_media_requests_match_order_and_priority():
         ("sec-fetch-site", "same-origin"),
     ]
     img_sent = [(k, v) for k, v in request_headers("safari270", gtk_image) if v is not None]
-    assert [k for k, _ in img_sent] == SAFARI_SUBRESOURCE
+    plain = ["sec-fetch-dest", "user-agent", "accept", "sec-fetch-site", "sec-fetch-mode"]
+    assert [k for k, _ in img_sent] == [*plain, *TAIL]
     assert dict(img_sent)["priority"] == "u=5, i"
     assert dict(img_sent)["accept-encoding"] == "gzip, deflate, br, zstd"
 
@@ -163,7 +174,10 @@ def test_safari_image_and_media_requests_match_order_and_priority():
         ("sec-fetch-site", "same-origin"),
     ]
     vid_sent = [(k, v) for k, v in request_headers("safari270", gtk_video) if v is not None]
-    assert [k for k, _ in vid_sent] == SAFARI_MEDIA
+    assert [k for k, _ in vid_sent] == [
+        "accept", "accept-encoding", "x-playback-session-id", "sec-fetch-site", "range", "sec-fetch-mode",
+        "user-agent", "sec-fetch-dest", "accept-language", "priority",
+    ]  # fmt: skip
     assert dict(vid_sent)["priority"] == "u=3, i"
     assert dict(vid_sent)["accept-encoding"] == "identity"
 
@@ -194,6 +208,34 @@ def test_each_kind_of_request_has_safaris_priority_and_order_on_a_mac():
     assert beacon == ("u=7, i", "accept content-type origin site mode user-agent cache-control dest")
     events = sent("empty", "cors", pragma="no-cache", cache_control="no-cache")
     assert events == ("u=3, i", "accept site pragma mode user-agent dest cache-control")
+
+
+def test_safari_and_chrome_on_an_iphone_order_referer_cookie_and_body_as_captured():
+    """iOS 27.2, the capture page's 13 kinds of request, 8 of them also with a Referer, a cookie and both."""
+    from lds.runtime.tls_proxy.profiles import request_headers
+
+    def sent(orders: str | None, *more: str) -> str:
+        names = ["accept", "user-agent", *more, "accept-encoding", "accept-language", "sec-fetch-dest",
+                 "sec-fetch-mode", "sec-fetch-site"]  # fmt: skip
+        gtk = [(n, "gzip" if n == "accept-encoding" else "empty" if n == "sec-fetch-dest" else "x") for n in names]
+        out = [k for k, v in request_headers("safari270_ios", gtk, orders) if v is not None]
+        at = out.index("accept-language")
+        assert out[at:] == [*TAIL, *(["cookie"] if "cookie" in more else [])]  # the cookies are always the last
+        return " ".join(k.removeprefix("sec-fetch-") for k in out[:at])
+
+    for orders in (None, "ios_chrome"):
+        for cookie in ((), ("cookie",)):
+            assert sent(orders, *cookie) == "dest user-agent accept site mode"
+            assert sent(orders, "origin", *cookie) == "dest user-agent accept site origin mode"
+            assert sent(orders, "referer", *cookie) == "dest user-agent accept referer site mode"
+            first = "accept site" if orders is None else "site accept"
+            assert sent(orders, "referer", "origin", *cookie) == f"{first} origin mode user-agent referer dest"
+            post = ("origin", "content-type", *cookie)
+            assert sent(orders, *post) == "accept content-type site origin mode user-agent dest"
+            assert sent(orders, "referer", *post) == "accept content-type site origin mode user-agent referer dest"
+        beacon = sent(orders, "origin", "content-type", "cache-control")
+        assert beacon == "accept content-type site origin mode user-agent cache-control dest"
+        assert sent(orders, "pragma", "cache-control") == "accept site pragma mode user-agent dest cache-control"
 
 
 def test_other_models_keep_the_browsers_headers_and_order():

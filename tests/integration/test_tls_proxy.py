@@ -173,7 +173,7 @@ def test_webkits_fetch_reaches_the_origin_with_safaris_headers_in_safaris_order(
     from curl_cffi.const import CurlOpt
 
     from lds.diagnostics.tls_echo import TlsEcho
-    from lds.runtime.tls_proxy.profiles import SAFARI_ORDERS
+    from lds.runtime.tls_proxy.profiles import SAFARI_ORDERS, SAFARI_TAIL
 
     echo = TlsEcho(name="echo.test", cors_origins=("https://capture.example",), loopback_origins=True)
     (tmp_path / "echo.pem").write_bytes(echo.cert_pem)
@@ -216,7 +216,7 @@ def test_webkits_fetch_reaches_the_origin_with_safaris_headers_in_safaris_order(
         echo.close()
     got = json.loads(out["result"])
     names = [k for k, _ in got["http2"]["headers"] if not k.startswith(":")]
-    assert names == SAFARI_ORDERS["macos"][0], names
+    assert names == [*SAFARI_ORDERS["macos"][1], *SAFARI_TAIL], names
     sent = dict(got["http2"]["headers"])
     assert sent["priority"] == "u=3, i" and sent["accept-encoding"] == "gzip, deflate, br, zstd"
     assert sent["origin"].startswith("http://127.0.0.1:")
@@ -237,7 +237,7 @@ def test_a_webkit_sessions_capture_page_reads_the_echo_through_its_route(tmp_pat
     from lds.devicelab.tls import Route
     from lds.diagnostics.browser import CAPTURE_PAGE
     from lds.diagnostics.tls_echo import TlsEcho
-    from lds.runtime.tls_proxy.profiles import SAFARI_ORDERS
+    from lds.runtime.tls_proxy.profiles import SAFARI_ORDERS, SAFARI_TAIL
 
     if not CAPTURE_PAGE.is_file():
         pytest.skip("the capture page is not built (npm run build)")
@@ -264,7 +264,7 @@ def test_a_webkit_sessions_capture_page_reads_the_echo_through_its_route(tmp_pat
     seen = doc.value("browser", "http_headers")
     assert isinstance(seen, dict), doc.obs("browser", "http_headers")
     names = [k for k, _ in seen["headers"] if not k.startswith(":")]
-    assert seen["http_version"] == "h2" and names == SAFARI_ORDERS["macos"][0], seen
+    assert seen["http_version"] == "h2" and names == [*SAFARI_ORDERS["macos"][1], *SAFARI_TAIL], seen
 
 
 @needs_engine

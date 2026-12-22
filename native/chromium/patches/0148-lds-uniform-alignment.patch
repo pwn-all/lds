@@ -1,0 +1,106 @@
+LDS-Features: swiftshader_ubo
+--- a/content/app/lds_switches_g.inc
++++ b/content/app/lds_switches_g.inc
+@@ -32,7 +32,7 @@
+     // extensions (gpu/config/lds_swiftshader.h)
+     {.name = "lds-swiftshader",
+      .problem = [](std::string_view v) {
+-       return gpu::LdsSwiftShaderModes(v) ? nullptr : "not a comma-separated list of limits, fp16, ext";
++       return gpu::LdsSwiftShaderModes(v) ? nullptr : "expected limits, fp16, ext and at most one of ubo16, ubo32, ubo64, ubo128";
+      }},
+     // patch 0027: SwiftShader's filtering weights and transcendental functions as a GPU's
+     {.name = "lds-swiftshader-render",
+--- a/gpu/config/lds_swiftshader.h
++++ b/gpu/config/lds_swiftshader.h
+@@ -69,7 +69,8 @@
+ 
+ namespace gpu {
+ 
+-inline constexpr std::string_view kLdsSwiftShaderModes[] = {"limits", "fp16", "ext"};
++inline constexpr std::string_view kLdsSwiftShaderModes[] = {
++    "limits", "fp16", "ext", "ubo16", "ubo32", "ubo64", "ubo128"};
+ inline constexpr std::string_view kLdsShaderLanguages[] = {"hlsl", "msl", "essl"};
+ inline constexpr std::string_view kLdsShaderVendors[] = {"nvidia", "amd",      "intel",   "apple",
+                                                          "arm",    "qualcomm", "powervr", "other"};
+@@ -137,11 +138,17 @@
+   if (value.empty()) {
+     return modes;
+   }
++  bool alignment = false;
+   for (std::string_view m :
+        base::SplitStringPiece(value, ",", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL)) {
+     if (!std::ranges::contains(kLdsSwiftShaderModes, m)) {
+       return std::nullopt;
+     }
++    if (m.starts_with("ubo")) {
++      if (alignment)
++        return std::nullopt;
++      alignment = true;
++    }
+     modes.push_back(m);
+   }
+   return modes;
+@@ -164,6 +171,12 @@
+   set("limits", "LDS_SWIFTSHADER_LIMITS");
+   set("fp16", "LDS_SWIFTSHADER_FP16");
+   set("ext", "LDS_SWIFTSHADER_EXT");
++  // Patch 0148. Vulkan descriptor offsets, independent of the WebGPU tier.
++  env->UnSetVar("LDS_SWIFTSHADER_UBO");
++  for (std::string_view m : modes) {
++    if (m.starts_with("ubo"))
++      env->SetVar("LDS_SWIFTSHADER_UBO", std::string(m.substr(3)));
++  }
+   const std::string output =
+       base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII("lds-angle-shader-output");
+   if (LdsShaderOutputValid(output)) {
+--- a/third_party/swiftshader/src/Vulkan/VkPhysicalDevice.cpp
++++ b/third_party/swiftshader/src/Vulkan/VkPhysicalDevice.cpp
+@@ -805,6 +805,20 @@
+ 
+ const VkPhysicalDeviceLimits &PhysicalDevice::getLimits()
+ {
++	// Patch 0148. VkBuffer retains the stricter base allocation alignment.
++	// Descriptor offsets are byte additions to that base. ANGLE uses this
++	// limit both for validation and for its dynamic uniform offsets.
++	static const VkDeviceSize uniformAlignment = []() -> VkDeviceSize {
++		const char *value = std::getenv("LDS_SWIFTSHADER_UBO");
++		if(value)
++		{
++			if(std::strcmp(value, "16") == 0) return 16;
++			if(std::strcmp(value, "32") == 0) return 32;
++			if(std::strcmp(value, "64") == 0) return 64;
++			if(std::strcmp(value, "128") == 0) return 128;
++		}
++		return vk::MIN_UNIFORM_BUFFER_OFFSET_ALIGNMENT;
++	}();
+ 	VkSampleCountFlags sampleCounts = getSampleCounts();
+ 	// Local Device Studio (patch 0023): framebuffers up to 32768 (the rasterizer's spans are 16-bit unsigned),
+ 	// viewports up to 16384 (the edge setup's fixed-point range) placed anywhere within twice the framebuffer's size
+@@ -887,7 +901,7 @@
+ 		0,                                                // viewportSubPixelBits
+ 		vk::MIN_MEMORY_MAP_ALIGNMENT,                     // minMemoryMapAlignment
+ 		vk::MIN_TEXEL_BUFFER_OFFSET_ALIGNMENT,            // minTexelBufferOffsetAlignment
+-		vk::MIN_UNIFORM_BUFFER_OFFSET_ALIGNMENT,          // minUniformBufferOffsetAlignment
++		uniformAlignment,                                // minUniformBufferOffsetAlignment
+ 		vk::MIN_STORAGE_BUFFER_OFFSET_ALIGNMENT,          // minStorageBufferOffsetAlignment
+ 		sw::MIN_TEXEL_OFFSET,                             // minTexelOffset
+ 		sw::MAX_TEXEL_OFFSET,                             // maxTexelOffset
+--- a/lds/g_unittest.cc
++++ b/lds/g_unittest.cc
+@@ -75,11 +75,14 @@
+     EXPECT_EQ(lds::LdsSwitchProblem("lds-swiftshader", good), nullptr) << good;
+   }
+   EXPECT_EQ(gpu::LdsSwiftShaderModes("limits,fp16")->size(), 2u);
++  for (const char* value : {"ubo16", "ubo32", "limits,ubo64", "ubo128,ext"})
++    EXPECT_EQ(lds::LdsSwitchProblem("lds-swiftshader", value), nullptr);
+   for (const char* bad :
+-       {"highp", "limits,", ",fp16", "limits,,fp16", " limits", "LIMITS", "ext,", "extensions"}) {
++       {"highp", "limits,", ",fp16", "limits,,fp16", " limits", "LIMITS", "ext,", "extensions",
++        "ubo8", "ubo16,ubo32", "ubo255"}) {
+     EXPECT_FALSE(gpu::LdsSwiftShaderModes(bad).has_value()) << bad;
+     EXPECT_STREQ(lds::LdsSwitchProblem("lds-swiftshader", bad),
+-                 "not a comma-separated list of limits, fp16, ext")
++                 "expected limits, fp16, ext and at most one of ubo16, ubo32, ubo64, ubo128")
+         << bad;
+   }
+ }

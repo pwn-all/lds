@@ -676,6 +676,7 @@ NATIVE_FEATURES = frozenset(
         "webgl_caps_pls_reported",
         "webgl_max_contexts",  # patch 0021: --lds-webgl-max-contexts
         "media_hw",  # patch 0022: --lds-media-hw
+        "swiftshader_ubo",  # patch 0148: --lds-swiftshader=ubo16,ubo32,ubo64 or ubo128
         "swiftshader_limits",  # patch 0023: --lds-swiftshader=limits, SwiftShader's limits up to the device's
         "swiftshader_fp16",  # patch 0024: --lds-swiftshader=fp16, mediump/lowp in binary16 on SwiftShader
         "angle_precision_highp",  # patch 0024: with the stock enablePrecisionQualifiers off, mediump reported highp
@@ -1193,9 +1194,15 @@ BUILD_ONLY_FEATURES = frozenset(
         "coretext_symbols",  # patch 0113: the cascade's .Apple Symbols Fallback as Apple Symbols and Zapf Dingbats
         "coretext_glyph_bounds",  # patch 0119 with --lds-font-platform=mac: outline bounds from CoreText's 64 px path
         "coretext_weights",  # patch 0120 with --lds-font-platform=mac: a fallback face by CoreText's weight traits
+        "arm_math",  # patch 0146: --lds-arm-default-nan uses AArch64 LLVM libc math on FMA3 hosts
+        "apple_css_math",  # patch 0147: --lds-libm=cr also selects Mac double CSS math
         "arm_wasm",  # patch 0141, --lds-arm-default-nan also selects ARM Wasm operations
         "webrtc_high",  # patch 0142, --lds-webrtc-codecs with a High profile
+        "webrtc_hevc",  # patch 0150: HEVC reception and captured levels with --lds-webrtc-codecs
+        "android_audio_period",  # patch 0149: Android's interactive and RTC output periods
         "mac_audio_period",  # patch 0143, --lds-api-platform=mac uses CoreAudio's buffer limit
+        "profile_hyphenation",  # patch 0151: Mac dictionaries and Android Polish via --lds-api-platform
+        "bionic_path_length",  # patch 0152: --lds-libm=bionic for Blink path traversal
         "mac_hyphenation",  # patch 0144, --lds-api-platform=mac limits Minikin dictionaries
         "apple_shader_round",  # patch 0145, Metal rounding of exact halves with math_precise
         "form_controls",  # patch 0155, --lds-api-platform=mac|win: form controls without Linux's own style sheet
@@ -1358,6 +1365,11 @@ def chromium_flags(env: BrowserEnvironmentConfig, features: Iterable[str] = ()) 
         flags = disable_features(flags, *FENCED_FRAMES_DEPRECATION)
     if re.search(r"\bChrome/159\.", env.user_agent or "") and api_platform(env) in {"android", "macos", "windows"}:
         flags = disable_features(flags, "SecurePaymentConfirmationBrowser", switch="--enable-features")
+    if api_platform(env) == "android":
+        # Linux enables all three browser features. Android resamples at the WebAudio destination.
+        flags = disable_features(
+            flags, "InstallElement", "WebAppInstallation", "WebAudioRemoveAudioDestinationResampler"
+        )
     if not trust_anchor_ids(env):  # Brave's and Samsung Internet's ClientHello: 16 extensions
         flags = disable_features(flags, "TLSTrustAnchorIDs")
     if not aac and sys.platform.startswith(("darwin", "win")):  # Chrome on Linux and ChromeOS has no AAC encoder
@@ -1466,11 +1478,12 @@ API_FEATURES = frozenset(
         "ContactsManager", "ContactsManagerExtraProperties", "ContentIndex", "CSSAccentColorKeyword",
         "CSSSystemAccentColor", "DigitalGoods", "DigitalGoodsV2_1", "DisplayCutoutAPI", "DocumentPictureInPictureAPI",
         "DocumentPictureInPicturePreferInitialPlacement", "DocumentPictureInPictureUserActivation", "ElementCapture",
-        "EyeDropperAPI", "FileHandling", "FileSystemObserver", "FontAccess", "GetDisplayMedia", "MediaCapture",
+        "EyeDropperAPI", "FileHandling", "FileSystemObserver", "FontAccess", "GetDisplayMedia", "InstallElement",
+        "MediaCapture",
         "MediaStreamTrackWebSpeech", "NavigatorContentUtils", "NetInfoDownlinkMax", "NotificationConstructor",
         "NotificationContentImage", "OrientationEvent", "RegionCapture", "RemotePlaybackBackend",
         "RTCDiagnosticLogging", "WebBluetooth", "WebHID", "WebNFC", "WebShare", "WebSpeechRecognitionContext",
-        "WebSpeechUnspokenPunctuation",
+        "WebSpeechUnspokenPunctuation", "WebSpeechTimestamps", "WebAppInstallation", "WebAudioBypassOutputBuffering",
         # the same everywhere in the json5, set per device by Device Lab (api_features): Chrome turns them by field
         # trial (navigator.globalPrivacyControl, document.browsingTopics: kBrowsingTopics, XSLTProcessor: kXSLT)
         "GlobalPrivacyControlApi", "TopicsAPI", "XSLT",
@@ -1655,6 +1668,7 @@ def webgl_render(env: BrowserEnvironmentConfig) -> WebGLRender:
         math=r.math is not False,
         math_precise=r.math_precise,
         tan_rcp=r.tan_rcp,
+        uniform_alignment=r.uniform_alignment,
     )
 
 
@@ -1669,6 +1683,19 @@ def render_items(r: WebGLRender, features: Iterable[str] = ()) -> list[str]:
     return items
 
 
+def uniform_alignment(env: BrowserEnvironmentConfig) -> int:
+    """WebGL2 range alignment, with a class default only for known renderers."""
+    if env.webgl_render and env.webgl_render.uniform_alignment is not None:
+        return env.webgl_render.uniform_alignment
+    ident = env.webgl_identity
+    renderer = (ident.unmasked_renderer or ident.renderer or "") if ident and ident.mode != "host" else ""
+    if gpu.gpu_vendor(renderer) == "apple" or (
+        chrome_ranges.target_os(env) == "android" and re.search(r"\b(?:Mali|Tegra)\b", renderer, re.I)
+    ):
+        return 16
+    return 256
+
+
 def swiftshader_flags(env: BrowserEnvironmentConfig, features: frozenset[str]) -> list[str]:
     """SwiftShader as the device's GPU class, for a launch that renders on it (env.webgl as
     gpu.resolve left it): its raised limits and sample counts when the profile's are above its stock ones (patches
@@ -1680,6 +1707,8 @@ def swiftshader_flags(env: BrowserEnvironmentConfig, features: frozenset[str]) -
         return []
     native = "webgl" in env.host_classes  # Device Lab: SwiftShader's own drawing and precision, no GPU class
     modes, precision = [], None if native else shader_precision(env)
+    if not native and "swiftshader_ubo" in features and (alignment := uniform_alignment(env)) < 256:
+        modes.append(f"ubo{alignment}")
     webgpu = env.webgpu_caps if webgpu_software(env, features) else None  # its adapter is SwiftShader's too
     # limits (and ext) change WebGL's SwiftShader as well: --lds-webgl-caps lowers what the profile names, the
     # validator warns about the rest (webgpu_changes_webgl)

@@ -1,0 +1,65 @@
+LDS-Features: bionic_path_length
+--- a/third_party/blink/renderer/platform/graphics/path_traversal_state.cc
++++ b/third_party/blink/renderer/platform/graphics/path_traversal_state.cc
+@@ -19,6 +19,11 @@
+ 
+ #include "third_party/blink/renderer/platform/graphics/path_traversal_state.h"
+ 
++#include <bit>
++#include <cmath>
++#include <utility>
++
++#include "base/command_line.h"
+ #include "base/numerics/angle_conversions.h"
+ #include "third_party/blink/renderer/platform/wtf/vector.h"
+ 
+@@ -30,9 +35,48 @@
+                      (first.y() + second.y()) / 2.0f);
+ }
+ 
++// Patch 0152. Bionic rounds the squared length in float after a
++// compensated sum. Even a one-ulp difference can change subdivision.
++// Adapted from the fdlibm e_hypot algorithm.
++// Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
++// Developed at SunPro, a Sun Microsystems, Inc. business.
++// Permission to use, copy, modify, and distribute this software is freely
++// granted, provided that this notice is preserved.
++static float BionicPathLength(float x, float y) {
++  float a = std::abs(x);
++  float b = std::abs(y);
++  if (a < b) {
++    std::swap(a, b);
++  }
++  // Keep the system implementation for exceptional inputs and ranges
++  // that require rescaling to prevent overflow or underflow.
++  if (!(a <= 0x1p50f && b >= 0x1p-50f)) {
++    return std::hypot(x, y);
++  }
++  auto high = [](float v) {
++    return std::bit_cast<float>(std::bit_cast<uint32_t>(v) & 0xfffff000u);
++  };
++  float gap = a - b;
++  if (gap > b) {
++    float hi = high(a);
++    return std::sqrt(hi * hi + (b * b + (a - hi) * (a + hi)));
++  }
++  // a² + b² = (a - b)² + 2ab.
++  float twice = a + a;
++  float hi = high(twice);
++  float bh = high(b);
++  float tail = hi * (b - bh) + (twice - hi) * b;
++  return std::sqrt(hi * bh + (gap * gap + tail));
++}
++
+ static inline float DistanceLine(const gfx::PointF& start,
+                                  const gfx::PointF& end) {
+-  return (end - start).Length();
++  static const bool bionic =
++      base::CommandLine::InitializedForCurrentProcess() &&
++      base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII("lds-libm") ==
++          "bionic";
++  const auto delta = end - start;
++  return bionic ? BionicPathLength(delta.x(), delta.y()) : delta.Length();
+ }
+ 
+ static inline double DotSelf(const gfx::PointF& p) {

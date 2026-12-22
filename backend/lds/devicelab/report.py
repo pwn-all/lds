@@ -334,7 +334,7 @@ def _same(
     if p == "display.refresh_rate_hz" and isinstance(seen, int | float) and isinstance(req, int):
         return abs(seen - req) <= max(2, req / 20)  # measured from requestAnimationFrame intervals: never exact
     per_key = ("gpu.webgl.precision", "gpu.webgl2.samples", "gpu.webgl2.msaa_levels", "gpu.webgl.translated_shader",
-               "gpu.webgl.dither", "gpu.webgl.filtering")  # fmt: skip
+               "gpu.webgl.dither", "gpu.webgl.filtering", "gpu.extra_parameters")  # fmt: skip
     if p in per_key and isinstance(req, dict) and isinstance(seen, dict):
         return all(seen.get(k) == x for k, x in req.items())  # the formats (sample counts, language, traits) applied
     if p == "gpu.webgl.math" and isinstance(req, dict) and isinstance(seen, dict):

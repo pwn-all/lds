@@ -604,6 +604,7 @@ USES = {
     "webgl_max_contexts": _has("lds-webgl-max-contexts"),
     "media_hw": _has("lds-media-hw"),
     # SwiftShader as the class (patches 0023, 0024): the bucket's limits above its stock ones, Android's binary16
+    "packed_targets": lambda r: "rgba8_4444" in r.switches.get("lds-swiftshader", "").split(","),
     "swiftshader_ubo": lambda r: "ubo16" in r.switches.get("lds-swiftshader", "").split(","),
     "swiftshader_limits": lambda r: "limits" in r.switches.get("lds-swiftshader", "").split(","),
     "swiftshader_fp16": lambda r: "fp16" in r.switches.get("lds-swiftshader", "").split(","),
@@ -753,6 +754,7 @@ async def test_launch_uses_every_feature_of_the_rm_build(api, container, tmp_pat
         "geolocation": {"latitude": 52.52, "longitude": 13.4}, "ip_family": "ipv4", "max_fps": 60,
         "disable_background_networking": True, "enable_widevine": "widevine" in features,
         "webgl_caps": {"precision": {"VERTEX_SHADER.MEDIUM_FLOAT": [15, 15, 10]}}, "webgl_max_contexts": 8,
+        "webgl_render": {"packed_rgba8": {"RGBA4": True}},
         "media_hw": ["h264", "vp9"],
         "screen_avail": {"x": 0, "y": 0, "width": 412, "height": 890}, "screen_label": "Built-in screen",
         "screen_internal": True, "camera_facing": {"LDS Cam": "user"},

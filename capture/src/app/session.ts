@@ -21,7 +21,7 @@ import { measureParallel } from './parallel'
 import type { Parallel } from './parallel'
 import type { ExportNoise } from './noise'
 import type { ServerNet, StunResult } from './net'
-import { summarize } from './runs'
+import { fillFromLaterRuns, summarize } from './runs'
 import type { RunsSummary } from './runs'
 
 export const RUNS = 3
@@ -99,6 +99,7 @@ export async function capture(mode: Mode, opts: CaptureOptions, onProgress: (p: 
     }))
   }
   const runs = summarize(docs) // before the media part, which only the first run has
+  fillFromLaterRuns(docs)
   if (opts.media) {
     onProgress({ run: RUNS, runs: RUNS, label: 'camera and microphone', share: 0.99 })
     const first = docs[0]!

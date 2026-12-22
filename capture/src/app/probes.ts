@@ -311,16 +311,19 @@ async function audioReplay(): Promise<number | null> {
 
 function cost(): Cost {
   const n = navigator as unknown as Record<string, unknown>
-  const time = (key: string) => {
+  const time = (key: string, loops: number) => {
     const t0 = performance.now()
     let s = 0
-    for (let i = 0; i < 40000; i++) s += String(n[key]).length // the result is used: no dead-code removal
+    for (let i = 0; i < loops; i++) s += String(n[key]).length // the result is used: no dead-code removal
     return [performance.now() - t0, s] as const
   }
+  // enough reads for a millisecond clock: an iPhone or a Mac reads 40000 in less than Safari's 1 ms step
+  let loops = 40000
+  while (time('onLine', loops)[0] < 12 && loops < 4e7) loops *= 2
   const ratios: number[] = []
   for (let round = 0; round < 5; round++) {
-    const [ua] = time('userAgent')
-    const [on] = time('onLine')
+    const [ua] = time('userAgent', loops)
+    const [on] = time('onLine', loops)
     if (on > 0) ratios.push(ua / on)
   }
   ratios.sort((a, b) => a - b)

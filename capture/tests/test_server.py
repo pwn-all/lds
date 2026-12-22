@@ -58,6 +58,10 @@ class Parsers(unittest.TestCase):
         self.assertEqual(h["key_shares"][1:], [4588, 29])
         self.assertEqual(h["alpn"], [b"h2", b"http/1.1"])
         self.assertTrue(tls_echo.ja3(h).startswith("771,4865-4866-4867-"))
+        # what JA3 and JA4 leave out: ALPS for h2, one PSK mode, a 32-byte session id, each extension's length
+        self.assertEqual((h["alps"], h["psk_modes"], h["session_id_length"], h["padding"]), (["h2"], [1], 32, None))
+        self.assertEqual((h["record_version"], h["length"]), (0x0301, len(fixture("chromium158_client_hello.hex")) - 5))
+        self.assertEqual(len(h["extension_lengths"]), len(h["extensions"]))
 
     def test_safari_client_hello(self) -> None:
         h = tls_echo.parse_client_hello(fixture("safari270_client_hello.hex"))
@@ -69,6 +73,36 @@ class Parsers(unittest.TestCase):
             akamai(fixture("chromium158_h2_preface.hex")), "1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p"
         )
         self.assertEqual(akamai(fixture("safari270_h2_preface.hex")), "2:0;3:100;4:2097152;9:1|10420225|0|m,s,a,p")
+
+    def test_the_request_frames_order_and_priority(self) -> None:
+        """The frames before the answer as [type, stream], without the SETTINGS ACK, and the HEADERS frame's own
+        priority: a browser's differs from an HTTP library's."""
+        settings, window = tls_echo._frame(4, 0, 0, bytes(6)), tls_echo._frame(8, 0, 0, bytes([0, 1, 0, 0]))
+        block = bytes([0x82, 0x84, 0x87, 0x01, 1, ord("x")])  # GET / https, :authority
+        weighted = tls_echo._frame(1, 0x25, 1, struct.pack(">IB", 0x80000000, 255) + block)
+        ack = tls_echo._frame(4, 1, 0)
+        with mock.patch.object(tls_echo, "_decoder", return_value=SimpleNamespace(decode=lambda _: [(":method", "GET")])):
+            got = first_http2(tls_echo._PREFACE + settings + window + ack + weighted)
+            self.assertEqual(got["frames"], [[4, 0], [8, 0], [1, 1]])
+            self.assertEqual(got["headers_priority"], {"exclusive": True, "depends_on": 0, "weight": 256})
+            plain = first_http2(tls_echo._PREFACE + settings + tls_echo._frame(1, 0x5, 1, block))
+            self.assertIsNone(plain["headers_priority"])
+
+    def test_quic_transport_parameters_with_their_values(self) -> None:
+        """Numbers as numbers, the versions of version_information, only the length of a connection ID or an unknown
+        parameter."""
+        def param(pid: bytes, value: bytes) -> bytes:
+            return pid + bytes([len(value)]) + value
+
+        data = b"".join([param(b"\x01", b"\x80\x00\x75\x30"), param(b"\x0f", b"\x01\x02\x03"), param(b"\x1b", b"\x07"),
+                         param(b"\x11", bytes.fromhex("000000011a2a3a4a00000001")), param(b"\x03", b"\x45\xc0")])  # fmt: skip
+        body = struct.pack(">H", 0x0303) + bytes(32) + b"\0" + struct.pack(">HH", 2, 0x1301) + b"\x01\0"
+        body += struct.pack(">HHH", 4 + len(data), 0x39, len(data)) + data
+        hello = b"\x01" + len(body).to_bytes(3, "big") + body
+        h = tls_echo.parse_client_hello(b"\x16\x03\x01" + struct.pack(">H", len(hello)) + hello)
+        self.assertEqual(h["quic_parameters"], [1, 15, "GREASE", 17, 3])
+        self.assertEqual(h["quic_values"], [[1, 30000], [15, {"length": 3}], ["GREASE", {"length": 1}],
+                                            [17, ["00000001", "GREASE", "00000001"]], [3, 1472]])  # fmt: skip
 
     def test_padded_headers_keep_the_first_header_and_ignore_padding(self) -> None:
         prefix = tls_echo._PREFACE
@@ -148,6 +182,12 @@ class Parsers(unittest.TestCase):
         self.assertEqual(addr, ("203.0.113.5", 50000))
         self.assertEqual((f["initial_ttl"], f["distance"], f["mss"], f["window_scale"]), (128, 2, 1460, 8))
         self.assertEqual(f["p0f"], "4:128+2:0:1460:64240,8:mss,nop,ws,nop,nop,sok:df,id+:0")
+        self.assertEqual((f["tos"], f["length"], f["options_length"], f["ecn_flags"]), (0, 52, 12, []))
+        ecn = bytearray(ip + tcp)
+        ecn[1], ecn[32], ecn[33] = 0x02, ecn[32] | 1, 0xC2  # ECT(0) in the IP header; accurate ECN's three flags
+        got = tls_echo.parse_syn(bytes(ecn), 8444)
+        assert got is not None
+        self.assertEqual((got[1]["tos"], got[1]["ecn_flags"]), (2, ["ae", "cwr", "ece"]))
 
 
 class Stun(unittest.TestCase):

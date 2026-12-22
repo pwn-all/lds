@@ -90,6 +90,26 @@ const TIMING_LEAF = /(^|[._])(ms|seconds|elapsed|latency|duration|timestamp)$|_m
 const isExpected = (o: Observation | undefined, key: string, path: string) =>
   o?.method === 'measurement' || VOLATILE.has(key) || TIMING_LEAF.test(path.replace(/\[\d+\]$/, '').split('.').pop() ?? '')
 
+// readings that need the person: a press, a wheel notch, running audio, iOS's motion sensors
+const GESTURES = ['browser.tap', 'capabilities.wheel', 'audio.output_latency', 'capabilities.sensors', 'capabilities.sensor_noise']
+const answered = (o: Observation | undefined) => o?.status === 'available' &&
+  !(o.name === 'sensors' && (o.value as { motion?: { events?: number } } | null)?.motion?.events === 0)
+
+/** The first run is the exported snapshot. What it could not read because nobody had touched the page yet is taken
+ *  from the first later run that could, and its note says so. */
+export function fillFromLaterRuns(docs: DeviceSnapshotDoc[]): void {
+  const first = docs[0]
+  if (!first) return
+  first.observations = first.observations.map((o) => {
+    if (!GESTURES.includes(`${o.category}.${o.name}`) || answered(o)) return o
+    for (let i = 1; i < docs.length; i++) {
+      const later = docs[i]!.observations.find((x) => x.category === o.category && x.name === o.name)
+      if (answered(later)) return { ...later!, note: [`read in run ${i + 1}, after the first touch`, later!.note].filter(Boolean).join('; ') }
+    }
+    return o
+  })
+}
+
 export function summarize(docs: DeviceSnapshotDoc[]): RunsSummary {
   const n = docs.length
   const rows: Row[] = []

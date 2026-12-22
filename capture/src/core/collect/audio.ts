@@ -157,6 +157,22 @@ export async function bufferIntegrity(): Promise<unknown> {
 
 /** A running context's outputLatency once it has rendered: it plays silence and is read again until it is positive,
  * 1.5 s at most (also the capture page's, while it captures the microphone and a context runs without a tap). */
+// A browser starts audio only inside a gesture (iOS each context on its own), and a capture may start without one or
+// take longer than the gesture lasts: the first click or key press starts a context that stays for the reading.
+let primed: AudioContext | null = null
+function prime(): void {
+  const C = AudioCtx()
+  if (!C || primed) return
+  try {
+    primed = new C()
+    void primed.resume().catch(() => undefined)
+  } catch {
+    primed = null
+  }
+}
+addEventListener('click', prime, { capture: true, passive: true })
+addEventListener('keydown', prime, { capture: true, passive: true })
+
 export async function renderedOutputLatency(ctx: AudioContext): Promise<number> {
   const mute = ctx.createGain()
   mute.gain.value = 0
@@ -186,8 +202,9 @@ export function probes(): Probes<'audio'> {
         void ctx.resume().catch(() => undefined)
         await sleep(100)
       }
-      if (ctx.state === 'running') {
-        v.output_latency = await renderedOutputLatency(ctx)
+      const running = ctx.state === 'running' ? ctx : primed?.state === 'running' ? primed : null
+      if (running) {
+        v.output_latency = await renderedOutputLatency(running)
         v.rendered = true
       }
     }

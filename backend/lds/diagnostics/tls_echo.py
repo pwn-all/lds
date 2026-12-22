@@ -48,26 +48,44 @@ def _u16s(b: bytes) -> list[int]:
     return [v for (v,) in struct.iter_unpack(">H", b[: len(b) // 2 * 2])]
 
 
+def _quic_value(pid: int, value: bytes) -> Any:
+    """A QUIC transport parameter's value: a number, version_information's versions, else its length (a connection
+    ID is random, an unknown parameter may be anything)."""
+    if pid == 0x11:  # version_information (RFC 9368): the chosen version, then the available ones
+        versions = [v for (v,) in struct.iter_unpack(">I", value[: len(value) // 4 * 4])]
+        return ["GREASE" if v & 0x0F0F0F0F == 0x0A0A0A0A else f"{v:08x}" for v in versions]
+    if value and pid != 0x0F and pid % 31 != 27 and len(value) == 1 << (value[0] >> 6):
+        return _varint(value, 0)[0]
+    return {"length": len(value)}
+
+
 def parse_client_hello(record: bytes) -> dict[str, Any]:
-    """The JA3/JA4 fields of a TLS ClientHello record (one record: the 5-byte header and the handshake)."""
+    """The JA3/JA4 fields of a TLS ClientHello record (one record: the 5-byte header and the handshake), and the
+    sizes and lists those leave out."""
     p = 5 + 4  # record header, handshake type + length
     version = struct.unpack_from(">H", record, p)[0]
     p += 2 + 32
+    session_id = record[p]
     p += 1 + record[p]  # session id
     n = struct.unpack_from(">H", record, p)[0]
     ciphers = _u16s(record[p + 2 : p + 2 + n])
     p += 2 + n
+    compression = list(record[p + 1 : p + 1 + record[p]])
     p += 1 + record[p]  # compression methods
     end = p + 2 + struct.unpack_from(">H", record, p)[0] if p < len(record) else p
     p += 2
     out: dict[str, Any] = {"version": version, "ciphers": ciphers, "extensions": [], "groups": [], "formats": [],
                            "sigalgs": [], "alpn": [], "versions": [], "quic_parameters": [], "key_shares": [],
-                           "cert_compression": []}  # fmt: skip
+                           "cert_compression": [], "record_version": struct.unpack_from(">H", record, 1)[0],
+                           "length": len(record) - 5, "session_id_length": session_id, "compression": compression,
+                           "padding": None, "psk_modes": [], "alps": [], "record_size_limit": None,
+                           "delegated_credentials": [], "extension_lengths": [], "quic_values": []}  # fmt: skip
     while p + 4 <= end:
         typ, size = struct.unpack_from(">HH", record, p)
         data = record[p + 4 : p + 4 + size]
         p += 4 + size
         out["extensions"].append(typ)
+        out["extension_lengths"].append(size)
         if typ == 0x000A:
             out["groups"] = _u16s(data[2:])
         elif typ == 0x000B:
@@ -81,8 +99,10 @@ def parse_client_hello(record: bytes) -> dict[str, Any]:
             while q < len(data):
                 pid, q = _varint(data, q)
                 size, q = _varint(data, q)
+                name = pid if pid % 31 != 27 else "GREASE"
+                out["quic_parameters"].append(name)
+                out["quic_values"].append([name, _quic_value(pid, data[q : q + size])])
                 q += size
-                out["quic_parameters"].append(pid if pid % 31 != 27 else "GREASE")
         elif typ == 0x0010:
             q = 2
             while q < len(data):
@@ -96,13 +116,28 @@ def parse_client_hello(record: bytes) -> dict[str, Any]:
                 q += 4 + size
         elif typ == 0x001B:
             out["cert_compression"] = _u16s(data[1:])
+        elif typ == 0x0015:
+            out["padding"] = size
+        elif typ == 0x002D:
+            out["psk_modes"] = list(data[1:])
+        elif typ in (0x4469, 0x44CD):  # ALPS (application settings), its earlier and its current number
+            q = 2
+            while q < len(data):
+                out["alps"].append(data[q + 1 : q + 1 + data[q]].decode("latin-1"))
+                q += 1 + data[q]
+        elif typ == 0x001C and size == 2:
+            out["record_size_limit"] = struct.unpack(">H", data)[0]
+        elif typ == 0x0022:
+            out["delegated_credentials"] = _u16s(data[2:])
     return out
 
 
 def hello_fields(h: dict[str, Any]) -> dict[str, Any]:
     """A ClientHello's fields as JSON, in the order sent, GREASE values kept (0x?A?A), as TLS echoes list them."""
     keep = ("version", "ciphers", "extensions", "groups", "key_shares", "sigalgs", "versions", "formats",
-            "cert_compression", "quic_parameters")  # fmt: skip
+            "cert_compression", "quic_parameters", "record_version", "length", "session_id_length", "compression",
+            "padding", "psk_modes", "alps", "record_size_limit", "delegated_credentials",
+            "extension_lengths")  # fmt: skip
     return {
         **{k: h[k] for k in keep},
         "alpn": [a.decode("latin-1") for a in h["alpn"]],
@@ -218,10 +253,12 @@ class QuicHellos:
     """ClientHellos of QUIC clients, from their Initial packets (`datagram()` each one a server receives); a
     ClientHello with a post-quantum key share spans several. `fingerprints` maps the client's first destination
     connection ID to the TLS fields of tls.peet.ws' QUIC answer (ja3, ja3_hash, ja4 with "q", and the QUIC transport
-    parameter IDs in order)."""
+    parameter IDs in order), every field of the ClientHello, the parameters' values, and how the client packs its
+    Initial (datagram sizes, connection ID lengths, the CRYPTO frames in the order sent)."""
 
     def __init__(self) -> None:
         self._crypto: dict[bytes, dict[int, bytes]] = {}
+        self._packets: dict[bytes, dict[str, Any]] = {}
         self.fingerprints: dict[bytes, dict[str, Any]] = {}
 
     def datagram(self, data: bytes) -> None:
@@ -229,6 +266,14 @@ class QuicHellos:
         if got is None or got[0] in self.fingerprints:
             return
         dcid, frames = got
+        for held in (self._crypto, self._packets):  # hellos that never became whole: at most 1024, the oldest go
+            while len(held) >= 1024 and dcid not in held:
+                held.pop(next(iter(held)))
+        seen = self._packets.setdefault(dcid, {"version": data[1:5].hex(), "destination_id_length": len(dcid),
+                                               "source_id_length": data[6 + len(dcid)], "datagrams": [],
+                                               "crypto_frames": []})  # fmt: skip
+        seen["datagrams"].append(len(data))
+        seen["crypto_frames"].append([[offset, len(part)] for offset, part in frames.items()])
         parts = self._crypto.setdefault(dcid, {})
         parts.update(frames)
         stream, at = b"", 0
@@ -242,7 +287,9 @@ class QuicHellos:
         h = parse_client_hello(record)
         j3 = ja3(h)
         self.fingerprints[dcid] = {"ja3": j3, "ja3_hash": hashlib.md5(j3.encode(), usedforsecurity=False).hexdigest(),
-                                   "ja4": ja4(h, "q"), "transport_parameters": h["quic_parameters"]}  # fmt: skip
+                                   "ja4": ja4(h, "q"), "transport_parameters": h["quic_parameters"],
+                                   "transport_values": h["quic_values"], "hello": hello_fields(h),
+                                   "initial": self._packets.pop(dcid)}  # fmt: skip
         del self._crypto[dcid]
 
 
@@ -352,8 +399,13 @@ def _serve_h2(
     settings, window, priority, decoder = "", "00", [], _decoder()
     first_order = ""  # without hpack: the connection's first request, whose block names every pseudo-header statically
     block, stream_of = b"", 0  # a HEADERS block still waiting for its CONTINUATION frames
+    # the client's first frames in order ([type, stream]) and the priority its HEADERS frame carries (RFC 7540 6.2)
+    frames: list[list[int]] = []
+    headers_priority: dict[str, Any] | None = None
     while (fr := _read_frame(f)) is not None:
         typ, flags, stream, data = fr
+        if len(frames) < 16 and not (typ == 4 and flags & 1):  # without the SETTINGS ACK: it races the request
+            frames.append([typ, stream])
         if typ == 4 and not flags & 1 and not settings:  # the client's first SETTINGS
             settings = ";".join(f"{k}:{v}" for k, v in struct.iter_unpack(">HI", data))
             conn.sendall(_frame(4, 1, 0))
@@ -369,6 +421,11 @@ def _serve_h2(
                 if flags & 0x8 and (not data or data[0] >= len(data)):
                     return  # invalid pad length
                 part = data[1 : len(data) - data[0]] if flags & 0x8 else data
+                headers_priority = None
+                if flags & 0x20 and len(part) >= 5:
+                    dep, weight = struct.unpack(">IB", part[:5])
+                    headers_priority = {"exclusive": bool(dep >> 31), "depends_on": dep & 0x7FFFFFFF,
+                                        "weight": weight + 1}  # fmt: skip
                 block, stream_of = (part[5:] if flags & 0x20 else part), stream  # priority fields
             else:
                 block += data
@@ -389,7 +446,7 @@ def _serve_h2(
             http2: dict[str, Any] = {"akamai_fingerprint": akamai, "akamai_fingerprint_hash": hashed}
             if headers is not None:
                 http2.update(settings=settings, window_update=window, priority=priority, headers=headers,
-                             pseudo_order=order)  # fmt: skip
+                             pseudo_order=order, headers_priority=headers_priority, frames=frames)  # fmt: skip
             body = _body({**fingerprint, "http_version": "h2"}, http2, extra() if extra else None)
             ctype = b"application/json"
             out = b"\x88" + b"\x0f\x10" + bytes([len(ctype)]) + ctype  # :status 200, content-type (static 31)
@@ -463,6 +520,10 @@ def parse_syn(packet: bytes, port: int) -> tuple[tuple[str, int], dict[str, Any]
                               ("ecn", bool(flags & 0xC0))) if on]  # fmt: skip
     window = struct.unpack_from(">H", tcp, 14)[0]
     fields = {
+        # the IP header's DSCP and ECN bits, the packet's and the options' size, and the SYN's ECN flags: classic ECN
+        # sets CWR and ECE, accurate ECN AE too
+        "tos": packet[1], "length": struct.unpack_from(">H", packet, 2)[0], "options_length": len(opts),
+        "ecn_flags": [name for name, on in (("ae", tcp[12] & 1), ("cwr", flags & 0x80), ("ece", flags & 0x40)) if on],
         "ttl": ttl, "initial_ttl": initial, "distance": initial - ttl, "df": df, "ip_id": ip_id, "window": window,
         "mss": mss, "window_scale": wscale, "options": layout, "timestamps": ts is not None,
         "p0f": f"4:{initial}+{initial - ttl}:0:{mss if mss is not None else '*'}:{window},"

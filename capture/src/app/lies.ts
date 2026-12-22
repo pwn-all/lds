@@ -39,8 +39,8 @@ type ProbeWindow = Window & { realmProbe?: ProbeFn; Worker: typeof Worker }
 
 const probeUrl = () => new URL('./realm-probe.js', document.baseURI).href
 
-function timeout<T>(p: Promise<T>, what: string): Promise<T> {
-  return Promise.race([p, new Promise<T>((_, rej) => setTimeout(() => rej(new Error(`${what}: no answer in ${MS / 1000} s`)), MS))])
+function timeout<T>(p: Promise<T>, what: string, ms = MS): Promise<T> {
+  return Promise.race([p, new Promise<T>((_, rej) => setTimeout(() => rej(new Error(`${what}: no answer in ${ms / 1000} s`)), ms))])
 }
 
 /** <script src=realm-probe.js> into a document (CSP-safe: same origin, no inline code). */
@@ -99,21 +99,22 @@ async function shared(opts: Record<string, unknown>): Promise<RealmResult> {
   }).finally(() => w.port.close())
 }
 
-async function service(opts: Record<string, unknown>): Promise<RealmResult> {
-  const c = navigator.serviceWorker as ServiceWorkerContainer | undefined
-  if (!c) throw new Error(isSecureContext ? 'navigator.serviceWorker is not exposed' : 'service workers need a secure context')
-  const reg = await c.register(probeUrl(), { scope: './realm-probe-scope/' })
+/** One service worker's answer. Each registration has a scope of its own: register() on the scope a run just
+ *  unregistered can give back the worker the browser is about to stop, which never answers. */
+let scopes = 0
+async function serviceOnce(c: ServiceWorkerContainer, opts: Record<string, unknown>): Promise<RealmResult> {
+  const reg = await c.register(probeUrl(), { scope: `./realm-probe-scope/${Date.now().toString(36)}-${scopes++}/` })
   try {
     const sw = reg.installing ?? reg.waiting ?? reg.active
     if (!sw) throw new Error('no service worker after register()')
-    if (sw.state !== 'activated') {
-      await new Promise<void>((resolve, reject) => {
-        sw.addEventListener('statechange', () => {
-          if (sw.state === 'activated') resolve()
-          if (sw.state === 'redundant') reject(new Error('the service worker became redundant'))
-        })
-      })
-    }
+    await new Promise<void>((resolve, reject) => {
+      const check = () => {
+        if (sw.state === 'activated') resolve()
+        if (sw.state === 'redundant') reject(new Error('the service worker became redundant'))
+      }
+      sw.addEventListener('statechange', check)
+      check()
+    })
     const ch = new MessageChannel()
     return await new Promise<RealmResult>((resolve) => {
       ch.port1.onmessage = (e: MessageEvent<RealmResult>) => resolve(e.data)
@@ -124,14 +125,21 @@ async function service(opts: Record<string, unknown>): Promise<RealmResult> {
   }
 }
 
+async function service(opts: Record<string, unknown>): Promise<RealmResult> {
+  const c = navigator.serviceWorker as ServiceWorkerContainer | undefined
+  if (!c) throw new Error(isSecureContext ? 'navigator.serviceWorker is not exposed' : 'service workers need a secure context')
+  // a worker that does not answer in time is asked once more, as a new one
+  return timeout(serviceOnce(c, opts), 'service').catch(() => serviceOnce(c, opts))
+}
+
 /** `net`: the server's ./api/net (server mode); each realm fetches it and reports the headers its request carried. */
 export async function checkRealms(net?: string): Promise<LieSummary> {
   const url = probeUrl()
   const opts: Record<string, unknown> = net ? { net } : {}
   const realms: Record<string, RealmResult> = {}
-  const step = async (name: string, f: () => Promise<RealmResult>) => {
+  const step = async (name: string, f: () => Promise<RealmResult>, ms = MS) => {
     try {
-      realms[name] = await timeout(f(), name)
+      realms[name] = await timeout(f(), name, ms)
     } catch (e) {
       realms[name] = { error: e instanceof Error ? e.message : String(e) }
     }
@@ -188,7 +196,7 @@ export async function checkRealms(net?: string): Promise<LieSummary> {
     }
   })
   await step('shared', () => shared(opts))
-  await step('service', () => service(opts))
+  await step('service', () => service(opts), 2 * MS + 1000)
   return summarizeRealms(realms)
 }
 

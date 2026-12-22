@@ -1,7 +1,7 @@
 // The three-run statistics: Device Lab's formulas, flattening, and noise against measurements.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { flatten, numStats, summarize } from '../src/app/runs.ts'
+import { fillFromLaterRuns, flatten, numStats, summarize } from '../src/app/runs.ts'
 
 const obs = (category, name, value, method = 'api') => ({ category, name, value, status: 'available', source: '', method, note: '' })
 const doc = (observations, benchmarks = []) => ({ observations, benchmarks })
@@ -60,4 +60,21 @@ test('benchmark medians get AVG ± threshold', () => {
   const r = s.rows.find((x) => x.path === 'bench.cpu.int_arith.median')
   assert.equal(r.numeric.avg, 11)
   assert.equal(r.expected, true)
+})
+
+test('a reading that needed a touch comes from the first later run that has it', () => {
+  const missing = (category, name) => ({ ...obs(category, name, null), status: 'unavailable', note: 'nobody pressed the page before the scan' })
+  const still = { motion: { events: 0 } }
+  const moving = { motion: { events: 60 } }
+  const docs = [
+    doc([missing('browser', 'tap'), obs('capabilities', 'sensors', still), missing('capabilities', 'wheel'), missing('cpu', 'model')]),
+    doc([missing('browser', 'tap'), obs('capabilities', 'sensors', moving), missing('capabilities', 'wheel'), obs('cpu', 'model', 'x')]),
+    doc([obs('browser', 'tap', { width: 23 }), obs('capabilities', 'sensors', still), missing('capabilities', 'wheel'), obs('cpu', 'model', 'x')]),
+  ]
+  fillFromLaterRuns(docs)
+  const [tap, sensors, wheel, model] = docs[0].observations
+  assert.deepEqual([tap.status, tap.value, tap.note], ['available', { width: 23 }, 'read in run 3, after the first touch'])
+  assert.deepEqual([sensors.value, sensors.note], [moving, 'read in run 2, after the first touch'])
+  assert.equal(wheel.status, 'unavailable') // no run had it
+  assert.equal(model.status, 'unavailable') // not a gesture's: a difference between runs stays visible
 })

@@ -9,8 +9,11 @@ import { probes as scopes } from './scopes'
 let firstPress: PointerEvent | null = null
 addEventListener('pointerdown', (e) => void (firstPress ??= e), { capture: true, passive: true })
 
+let waited = false // for a press: once per page, not in every run of a capture
+
 async function tap(waitMs = 4000): Promise<unknown> {
-  for (let t = 0; !firstPress && t < waitMs; t += 100) await new Promise((r) => setTimeout(r, 100))
+  for (let t = 0; !firstPress && !waited && t < waitMs; t += 100) await new Promise((r) => setTimeout(r, 100))
+  waited = true
   const e = firstPress
   if (!e) return none('unavailable', 'nobody pressed the page before the scan')
   return {

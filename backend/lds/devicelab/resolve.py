@@ -893,6 +893,9 @@ GLOBAL_KEY_APIS = (
     ("document", "browsingTopics", "TopicsAPI"),
     # XSLT: off by default since Chrome 158 (XSLTSpecialTrial), on in a Chrome 157 by its seed or the XSLTEnabled policy
     ("window", "XSLTProcessor", "XSLT"),
+    # Fenced frames: removed by a field trial that reached some Chromes of every version from 157 to 159
+    # (emulation.chromium_flags: the browser's feature, not only Blink's)
+    ("window", "HTMLFencedFrameElement", "FencedFrames"),
 )
 NO_API_TABLE = (
     "this build's lds-build.json has no blink_features table (an older build): the session has the API set "
@@ -1651,6 +1654,46 @@ def media_caps_view(v: Any) -> dict[str, Any] | None:
 
 # RTCRtpSender/Receiver.getCapabilities('video') entries the engine adds to every codec list itself
 WEBRTC_ENGINE_CODECS = frozenset({"rtx", "red", "ulpfec", "flexfec-03"})
+
+
+# Collector 1.19.0. Preserve missing cells (including timeouts) so the engine can still
+# use the older per-codec answer. A partially completed grid need not have every profile.
+GRID_SIZES = (
+    "1280x720x30",
+    "1920x1080x60",
+    "2560x1440x60",
+    "3840x2160x30",
+    "3840x2160x60",
+    "3840x2160x120",
+    "7680x4320x30",
+    "7680x4320x60",
+)
+GRID_PROFILES = ("h264", "h264_10", "hevc", "hevc_10", "hevc_422", "vp8", "vp9", "vp9_2", "av1", "av1_10", "av1_high")
+
+
+def media_grid(value: Any) -> dict[str, str]:
+    if not isinstance(value, dict) or not isinstance(sizes := value.get("sizes"), list):
+        return {}
+    if len(sizes) > 64 or not all(isinstance(s, str) for s in sizes) or len(set(sizes)) != len(sizes):
+        return {}
+    grid = {}
+    for query in ("decode", "encode_record", "encode_webrtc", "hw_decode", "hw_encode"):
+        if not isinstance(rows := value.get(query), dict):
+            continue
+        hardware = query.startswith("hw_")
+        codes = {"0": "0", "1": "1"} if hardware else {"-": "-", "s": "s", "sS": "S", "se": "e", "sSe": "E"}
+        for profile in GRID_PROFILES:
+            row = rows.get(profile)
+            if not isinstance(row, str) or len(row) > 256:
+                continue
+            cells = list(row) if hardware else row.split()
+            if len(cells) != len(sizes):
+                continue
+            answers = dict(zip(sizes, cells, strict=True))
+            packed = "".join(codes.get(answers.get(size, ""), "x") for size in GRID_SIZES)
+            if packed.strip("x"):
+                grid[f"{query}/{profile}"] = packed
+    return grid
 
 
 def webrtc_video_codecs(seen: Any) -> dict[str, list[list[str]]] | None:
@@ -3508,6 +3551,8 @@ class _Builder:
             if lack:
                 self.row("browser", f"{parameter}.missing_on_host", dict.fromkeys(lack, True), plan="UNSUPPORTED",
                          reason=NO_DECODER.format(types=", ".join(lack)), alternative=ON_DEVICE)  # fmt: skip
+        if "media_grid" in feats and (grid := media_grid(v("media_grid"))):
+            self.env["media_grid"] = grid
         # WebRTC's video codecs lowered to the device's (patch 0087); the compared row stays (compared())
         if (wc := webrtc_video_codecs(v("webrtc_codecs"))) is not None and "webrtc_codecs" in feats:
             self.env["webrtc_codecs"] = wc
@@ -4971,6 +5016,15 @@ class _Builder:
                 reason += f"; the {self.cls} class (profile setting)"
             if own and p == "cpu.nan_sign" and source in (127, 255):  # the device CPU's default NaN: ARM's or x86's
                 self.env["default_nan"] = "arm" if source == 127 else "x86"
+            elif own and p == "cpu.nan_sign" and doc and "arm_wasm" in self.host.features:
+                # The deep worker stores the four arithmetic NaNs directly into Wasm memory.
+                # Do not infer a class from a partial or mixed result.
+                instruction_set = doc.value("cpu", "instruction_set")
+                nan = instruction_set.get("nan") if isinstance(instruction_set, dict) else None
+                if nan == ["7fc00000"] * 4:
+                    self.env["default_nan"] = "arm"
+                elif nan == ["ffc00000"] * 4:
+                    self.env["default_nan"] = "x86"
             unmatched = self._raster_unmatched(source) if key == "raster_arch" and not why and source else None
             if source is None:
                 self.row(a, p, None, plan="NOT_REQUESTED", reason=NOT_CAPTURED)

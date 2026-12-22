@@ -574,6 +574,8 @@ def platform_media_flags(env: BrowserEnvironmentConfig, features: frozenset[str]
         flags.append(f"--lds-media-containers={','.join(env.media_containers)}")
     if hevc_software(env) and "hevc_software" in features:
         flags.append("--lds-hevc-decoder=software")
+    if env.media_grid and "media_grid" in features:
+        flags.append(f"--lds-media-grid={b64(env.media_grid)}")
     if env.webrtc_codecs is not None and "webrtc_codecs" in features:  # patch 0087
         flags.append(f"--lds-webrtc-codecs={b64({k: [list(c) for c in env.webrtc_codecs.get(k, [])]
                                                  for k in ('send', 'receive')})}")  # fmt: skip
@@ -744,6 +746,7 @@ NATIVE_FEATURES = frozenset(
         "codecs_deny",  # --lds-codecs-deny: the codecs the device lacks
         "media_containers",  # patch 0134: --lds-media-containers, extra MimeUtil containers (audio/3gpp)
         "media_caps",  # --lds-media-caps: MediaCapabilities and WebCodecs hardware answers
+        "media_grid",  # patch 0140: --lds-media-grid, measured video profiles by size and frame rate
         "webrtc_codecs",  # patch 0087: --lds-webrtc-codecs, WebRTC's video codecs lowered to the device's
         "hevc_software",  # patch 0058: --lds-hevc-decoder=software (FFmpeg's HEVC decoder in the build)
         "display_color",  # --lds-display-color: color-gamut, dynamic-range
@@ -1188,6 +1191,11 @@ BUILD_ONLY_FEATURES = frozenset(
         "coretext_symbols",  # patch 0113: the cascade's .Apple Symbols Fallback as Apple Symbols and Zapf Dingbats
         "coretext_glyph_bounds",  # patch 0119 with --lds-font-platform=mac: outline bounds from CoreText's 64 px path
         "coretext_weights",  # patch 0120 with --lds-font-platform=mac: a fallback face by CoreText's weight traits
+        "arm_wasm",  # patch 0141, --lds-arm-default-nan also selects ARM Wasm operations
+        "webrtc_high",  # patch 0142, --lds-webrtc-codecs with a High profile
+        "mac_audio_period",  # patch 0143, --lds-api-platform=mac uses CoreAudio's buffer limit
+        "mac_hyphenation",  # patch 0144, --lds-api-platform=mac limits Minikin dictionaries
+        "apple_shader_round",  # patch 0145, Metal rounding of exact halves with math_precise
         "coretext_miss_cache",  # patch 0135: remember absent PostScript names during CoreText fallback
         "coretext_emoji_large",  # patch 0121 with --lds-font-platform=mac: an emoji beyond 256 px as Skia measures it
         "coretext_hidden",  # patch 0122 with --lds-font-platform=mac: CoreText's hidden faces, no page names them
@@ -1341,6 +1349,12 @@ def chromium_flags(env: BrowserEnvironmentConfig, features: Iterable[str] = ()) 
         flags = disable_features(flags, *QUIET_START_ON, switch="--enable-features")
     if env.webgl == "swiftshader":  # stock: Chrome on Windows and macOS rasters pages and 2D canvases with Skia
         flags = disable_features(flags, "SkiaGraphite")  # Graphite on Dawn over this GPU; Ganesh on ANGLE: SwiftShader
+    # Chrome's FencedFramesDeprecation / Disabled group where the device's Chrome was in it (its own window keys). The
+    # browser feature, so content/child/runtime_features.cc turns it off after Blink's platform overrides too.
+    if (env.api_features or {}).get("FencedFrames") is False:
+        flags = disable_features(flags, *FENCED_FRAMES_DEPRECATION)
+    if re.search(r"\bChrome/159\.", env.user_agent or "") and api_platform(env) in {"android", "macos", "windows"}:
+        flags = disable_features(flags, "SecurePaymentConfirmationBrowser", switch="--enable-features")
     if not trust_anchor_ids(env):  # Brave's and Samsung Internet's ClientHello: 16 extensions
         flags = disable_features(flags, "TLSTrustAnchorIDs")
     if not aac and sys.platform.startswith(("darwin", "win")):  # Chrome on Linux and ChromeOS has no AAC encoder
@@ -1376,6 +1390,17 @@ def aac_encoder(env: BrowserEnvironmentConfig, features: Iterable[str] = ()) -> 
         return False
     return sys.platform.startswith(("darwin", "win")) or "aac_encoder" in set(features)
 
+
+FENCED_FRAMES_DEPRECATION = (
+    "FencedFrames",
+    "FencedFramesAPIChanges",
+    "FencedFramesAutomaticBeaconCredentials",
+    "FencedFramesCrossOriginAutomaticBeaconData",
+    "FencedFramesCrossOriginEventReporting",
+    "FencedFramesLocalUnpartitionedDataAccess",
+    "FencedFramesReportEventHeaderChanges",
+    "FencedFramesSrcPermissionsPolicy",
+)
 
 WEBRTC_NO_IPV6 = "WebRTC-IPv6Default/Disabled/"  # stock WebRTC field trial, read through base::FieldTrialList
 # Browsers whose ClientHello has no Trust Anchor IDs extension (0xca34, net::features::kTLSTrustAnchorIDs): 16
@@ -1526,6 +1551,10 @@ def platform_flags(env: BrowserEnvironmentConfig, info: dict[str, Any]) -> list[
     joins every occurrence) and, with patch 0040, --lds-api-platform for its answers."""
     features = frozenset(info.get("features") or [])
     enable, disable = blink_features(env, info.get("blink_features"), features, build_api_key(info))
+    # The record query is experimental on 159. A returned cell (even unsupported)
+    # establishes that the device accepts the enum. Throws and timeouts have no row.
+    if "media_grid" in features and any(k.startswith("encode_record/") for k in env.media_grid or {}):
+        enable.append("MediaCapabilitiesEncodingInfo")
     flags = [f"--enable-blink-features={','.join(enable)}"] if enable else []
     flags += [f"--disable-blink-features={','.join(disable)}"] if disable else []
     if (os_name := api_platform(env)) and "api_platform" in features:
@@ -1938,7 +1967,7 @@ FILE_SWITCHES = ("lds-farbling-seed", "lds-webgl-identity", "lds-ua-metadata", "
 # A phone's two cameras with their modes and photo state make --lds-file-cameras 3.2 KB, which failed every
 # Android session so too; every switch a patch marks in_file is here (test_every_in_file_switch_is_moved).
 LONG_FILE_SWITCHES = ("lds-font-fallback", "lds-system-colors", "lds-speech-voices", "lds-keyboard-layout",
-                      "lds-webauthn", "lds-media-caps", "lds-webrtc-codecs", "lds-file-cameras",
+                      "lds-webauthn", "lds-media-caps", "lds-media-grid", "lds-webrtc-codecs", "lds-file-cameras",
                       "lds-audio-devices")  # fmt: skip
 
 

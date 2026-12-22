@@ -692,6 +692,7 @@ USES = {
     "codecs_deny": lambda r: r.switches.get("lds-codecs-deny") == "ac3",
     "media_containers": lambda r: r.switches.get("lds-media-containers") == "audio/3gpp",
     "hevc_software": lambda r: r.switches.get("lds-hevc-decoder") == "software",  # an Android identity
+    "media_grid": _has("lds-media-grid"),
     "media_caps": _has("lds-media-caps"),
     "webrtc_codecs": _has("lds-webrtc-codecs"),  # patch 0087: the device's WebRTC video codecs
     "display_color": lambda r: r.switches.get("lds-display-color") == "srgb,1",  # an Android phone's class
@@ -757,6 +758,7 @@ async def test_launch_uses_every_feature_of_the_rm_build(api, container, tmp_pat
         "speech_voices": [{"name": "English United States", "lang": "en-US"}],
         "codecs_deny": ["ac3"], "media_containers": ["audio/3gpp"],
         "system_colors": {"light": {"highlight": "b3d7ffff"}}, "wheel_delta": 100,
+        "media_grid": {"decode/h264": "EEEEEESS"},
         "webrtc_codecs": {"send": [["VP8", ""]], "receive": [["VP8", ""], ["VP9", "profile-id=0"]]},
     }  # fmt: skip
     no_gpu = {"gpu.hardware": False, "gpu.unmasked_vendor": None, "gpu.unmasked_renderer": None}

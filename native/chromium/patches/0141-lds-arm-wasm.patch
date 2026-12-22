@@ -1,0 +1,344 @@
+LDS-Features: arm_wasm
+--- /dev/null
++++ b/v8/src/wasm/lds-arm-simd.h
+@@ -0,0 +1,41 @@
++// Local Device Studio, patch 0141. Select the strict equivalent when
++// relaxed SIMD on ARM64 uses that operation. Both Wasm tiers use this map.
++#ifndef V8_WASM_LDS_ARM_SIMD_H_
++#define V8_WASM_LDS_ARM_SIMD_H_
++
++#include "src/wasm/wasm-opcodes.h"
++
++namespace v8::internal::wasm {
++
++inline WasmOpcode LdsArmOpcode(WasmOpcode op) {
++  switch (op) {
++    case kExprI8x16RelaxedSwizzle: return kExprI8x16Swizzle;
++    case kExprI16x8RelaxedQ15MulRS: return kExprI16x8Q15MulRSatS;
++    case kExprI8x16RelaxedLaneSelect:
++    case kExprI16x8RelaxedLaneSelect:
++    case kExprI32x4RelaxedLaneSelect:
++    case kExprI64x2RelaxedLaneSelect: return kExprS128Select;
++    case kExprI32x4RelaxedTruncF32x4S: return kExprI32x4SConvertF32x4;
++    case kExprI32x4RelaxedTruncF32x4U: return kExprI32x4UConvertF32x4;
++    case kExprI32x4RelaxedTruncF64x2SZero: return kExprI32x4TruncSatF64x2SZero;
++    case kExprI32x4RelaxedTruncF64x2UZero: return kExprI32x4TruncSatF64x2UZero;
++    case kExprF32x4RelaxedMin: return kExprF32x4Min;
++    case kExprF32x4RelaxedMax: return kExprF32x4Max;
++    case kExprF64x2RelaxedMin: return kExprF64x2Min;
++    case kExprF64x2RelaxedMax: return kExprF64x2Max;
++    default: return op;
++  }
++}
++
++// Signed byte products, summed in pairs of 32-bit lanes. For dot,
++// truncate each sum to 16 bits (wrap on -128 * -128 twice). For
++// dot-add, keep full precision and add even and odd lanes before the bias.
++inline constexpr uint8_t kLdsLow16[] = {
++    0, 1, 4, 5, 8, 9, 12, 13, 16, 17, 20, 21, 24, 25, 28, 29};
++inline constexpr uint8_t kLdsEven32[] = {
++    0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 24, 25, 26, 27};
++inline constexpr uint8_t kLdsOdd32[] = {
++    4, 5, 6, 7, 12, 13, 14, 15, 20, 21, 22, 23, 28, 29, 30, 31};
++
++}  // namespace v8::internal::wasm
++#endif  // V8_WASM_LDS_ARM_SIMD_H_
+--- a/v8/src/wasm/baseline/liftoff-compiler.cc
++++ b/v8/src/wasm/baseline/liftoff-compiler.cc
+@@ -39,6 +39,7 @@
+ #include "src/wasm/wasm-engine.h"
+ #include "src/wasm/wasm-linkage.h"
+ #include "src/wasm/wasm-objects.h"
++#include "src/wasm/lds-arm-simd.h"
+ #include "src/wasm/wasm-opcodes-inl.h"
+ #include "src/wasm/wasm-tracing.h"
+ 
+@@ -2742,14 +2743,18 @@
+       CASE_FLOAT_UNOP_WITH_CFALLBACK(F32Floor, F32, f32_floor)
+       CASE_FLOAT_UNOP_WITH_CFALLBACK(F32Trunc, F32, f32_trunc)
+       CASE_FLOAT_UNOP_WITH_CFALLBACK(F32NearestInt, F32, f32_nearest_int)
+-      CASE_FLOAT_UNOP(F32Sqrt, F32, f32_sqrt)
++      case kExprF32Sqrt:
++        EmitUnOp<kF32, kF32>(&LiftoffAssembler::emit_f32_sqrt);
++        return LdsArithmeticNaN(kF32);
+       CASE_FLOAT_UNOP(F64Abs, F64, f64_abs)
+       CASE_FLOAT_UNOP(F64Neg, F64, f64_neg)
+       CASE_FLOAT_UNOP_WITH_CFALLBACK(F64Ceil, F64, f64_ceil)
+       CASE_FLOAT_UNOP_WITH_CFALLBACK(F64Floor, F64, f64_floor)
+       CASE_FLOAT_UNOP_WITH_CFALLBACK(F64Trunc, F64, f64_trunc)
+       CASE_FLOAT_UNOP_WITH_CFALLBACK(F64NearestInt, F64, f64_nearest_int)
+-      CASE_FLOAT_UNOP(F64Sqrt, F64, f64_sqrt)
++      case kExprF64Sqrt:
++        EmitUnOp<kF64, kF64>(&LiftoffAssembler::emit_f64_sqrt);
++        return LdsArithmeticNaN(kF64);
+       CASE_TYPE_CONVERSION(I32ConvertI64, I32, I64, nullptr, kNoTrap)
+       CASE_TYPE_CONVERSION(I32SConvertF32, I32, F32, nullptr, kCanTrap)
+       CASE_TYPE_CONVERSION(I32UConvertF32, I32, F32, nullptr, kCanTrap)
+@@ -3167,13 +3172,17 @@
+         return EmitBitRotationCCall<kI64, ExternalReference::wasm_word64_ror>();
+ #endif
+       case kExprF32Add:
+-        return EmitBinOp<kF32, kF32>(&LiftoffAssembler::emit_f32_add);
++        EmitBinOp<kF32, kF32>(&LiftoffAssembler::emit_f32_add);
++        return LdsArithmeticNaN(kF32);
+       case kExprF32Sub:
+-        return EmitBinOp<kF32, kF32>(&LiftoffAssembler::emit_f32_sub);
++        EmitBinOp<kF32, kF32>(&LiftoffAssembler::emit_f32_sub);
++        return LdsArithmeticNaN(kF32);
+       case kExprF32Mul:
+-        return EmitBinOp<kF32, kF32>(&LiftoffAssembler::emit_f32_mul);
++        EmitBinOp<kF32, kF32>(&LiftoffAssembler::emit_f32_mul);
++        return LdsArithmeticNaN(kF32);
+       case kExprF32Div:
+-        return EmitBinOp<kF32, kF32>(&LiftoffAssembler::emit_f32_div);
++        EmitBinOp<kF32, kF32>(&LiftoffAssembler::emit_f32_div);
++        return LdsArithmeticNaN(kF32);
+       case kExprF32Min:
+         return EmitBinOp<kF32, kF32>(&LiftoffAssembler::emit_f32_min);
+       case kExprF32Max:
+@@ -3181,13 +3190,17 @@
+       case kExprF32CopySign:
+         return EmitBinOp<kF32, kF32>(&LiftoffAssembler::emit_f32_copysign);
+       case kExprF64Add:
+-        return EmitBinOp<kF64, kF64>(&LiftoffAssembler::emit_f64_add);
++        EmitBinOp<kF64, kF64>(&LiftoffAssembler::emit_f64_add);
++        return LdsArithmeticNaN(kF64);
+       case kExprF64Sub:
+-        return EmitBinOp<kF64, kF64>(&LiftoffAssembler::emit_f64_sub);
++        EmitBinOp<kF64, kF64>(&LiftoffAssembler::emit_f64_sub);
++        return LdsArithmeticNaN(kF64);
+       case kExprF64Mul:
+-        return EmitBinOp<kF64, kF64>(&LiftoffAssembler::emit_f64_mul);
++        EmitBinOp<kF64, kF64>(&LiftoffAssembler::emit_f64_mul);
++        return LdsArithmeticNaN(kF64);
+       case kExprF64Div:
+-        return EmitBinOp<kF64, kF64>(&LiftoffAssembler::emit_f64_div);
++        EmitBinOp<kF64, kF64>(&LiftoffAssembler::emit_f64_div);
++        return LdsArithmeticNaN(kF64);
+       case kExprF64Min:
+         return EmitBinOp<kF64, kF64>(&LiftoffAssembler::emit_f64_min);
+       case kExprF64Max:
+@@ -5286,8 +5299,85 @@
+     __ PushRegister(kS128, dst);
+   }
+ 
++  // Patch 0141. Fix the default NaN at the producing operation. Loads,
++  // stores, negation and reinterpretation must preserve all input bits.
++  void LdsArithmeticNaN(ValueKind kind) {
++#if V8_TARGET_ARCH_X64
++    if (!v8_flags.lds_arm_default_nan) return;
++    XMMRegister result = __ PeekToRegister(0, {}).fp();
++    Label keep;
++    if (kind == kF32) {
++      __ movd(kScratchRegister, result);
++      __ cmpl(kScratchRegister, Immediate(static_cast<int32_t>(0xffc00000)));
++      __ j(not_equal, &keep, Label::kNear);
++      __ movl(kScratchRegister, Immediate(0x7fc00000));
++      __ movd(result, kScratchRegister);
++    } else {
++      __ movq(kScratchRegister, result);
++      __ rolq(kScratchRegister, Immediate(13));
++      __ cmpq(kScratchRegister, Immediate(0x1fff));
++      __ j(not_equal, &keep, Label::kNear);
++      __ movl(kScratchRegister, Immediate(0xfff));
++      __ rorq(kScratchRegister, Immediate(13));
++      __ movq(result, kScratchRegister);
++    }
++    __ bind(&keep);
++#endif
++  }
++
++#if V8_TARGET_ARCH_X64
++  void EmitLdsSignedDot(bool add) {
++    LiftoffRegList pinned;
++    std::optional<LiftoffRegister> acc;
++    if (add) acc = pinned.set(__ PopToRegister(pinned));
++    auto b = pinned.set(__ PopToRegister(pinned));
++    auto a = pinned.set(__ PopToRegister(pinned));
++    auto lo = pinned.set(__ GetUnusedRegister(kFpReg, pinned));
++    auto hi = pinned.set(__ GetUnusedRegister(kFpReg, pinned));
++    __ emit_i16x8_extmul_low_i8x16_s(lo, a, b);
++    __ emit_i16x8_extmul_high_i8x16_s(hi, a, b);
++    __ emit_i32x4_extadd_pairwise_i16x8_s(lo, lo);
++    __ emit_i32x4_extadd_pairwise_i16x8_s(hi, hi);
++    auto dst = pinned.set(__ GetUnusedRegister(kFpReg, pinned));
++    if (add) {
++      __ emit_i8x16_shuffle(dst, lo, hi, kLdsEven32, false);
++      __ emit_i8x16_shuffle(lo, lo, hi, kLdsOdd32, false);
++      __ emit_i32x4_add(dst, dst, lo);
++      __ emit_i32x4_add(dst, dst, *acc);
++    } else {
++      __ emit_i8x16_shuffle(dst, lo, hi, kLdsLow16, false);
++    }
++    __ PushRegister(kS128, dst);
++  }
++#endif
++
+   void SimdOp(FullDecoder* decoder, WasmOpcode opcode, const Value* /* args */,
+               Value* /* result */) {
++#if V8_TARGET_ARCH_X64
++    if (v8_flags.lds_arm_default_nan) {
++      if (opcode == kExprI16x8DotI8x16I7x16S) return EmitLdsSignedDot(false);
++      if (opcode == kExprI32x4DotI8x16I7x16AddS) return EmitLdsSignedDot(true);
++      bool f32 = opcode == kExprF32x4RelaxedMin || opcode == kExprF32x4RelaxedMax;
++      bool f64 = opcode == kExprF64x2RelaxedMin || opcode == kExprF64x2RelaxedMax;
++      if (f32 || f64) {
++        SimdOp(decoder, LdsArmOpcode(opcode), nullptr, nullptr);
++        auto value = __ PopToRegister({});
++        LiftoffRegList pinned;
++        pinned.set(value);
++        auto sign = __ GetUnusedRegister(kFpReg, pinned);
++        if (f32) {
++          __ emit_f32x4_ne(sign, value, value);
++          __ emit_i32x4_shli(sign, sign, 31);
++        } else {
++          __ emit_f64x2_ne(sign, value, value);
++          __ emit_i64x2_shli(sign, sign, 63);
++        }
++        __ emit_s128_and_not(sign, value, sign);
++        return __ PushRegister(kS128, sign);
++      }
++      opcode = LdsArmOpcode(opcode);
++    }
++#endif
+     CHECK(CpuFeatures::SupportsSimd128());
+     switch (opcode) {
+       case wasm::kExprI8x16Swizzle:
+--- a/v8/src/wasm/turboshaft-graph-interface.cc
++++ b/v8/src/wasm/turboshaft-graph-interface.cc
+@@ -39,6 +39,7 @@
+ #include "src/wasm/wasm-linkage.h"
+ #include "src/wasm/wasm-objects-inl.h"
+ #include "src/wasm/wasm-objects.h"
++#include "src/wasm/lds-arm-simd.h"
+ #include "src/wasm/wasm-opcodes-inl.h"
+ #include "src/wasm/wasm-tracing.h"
+ 
+@@ -3388,8 +3389,75 @@
+     }
+   }
+ 
++  // Same default NaN as Liftoff. Change only the exact negative
++  // indefinite bit pattern, leaving payloads and negative zero alone.
++  V<Float32> LdsArithmeticNaN(V<Float32> value) {
++#if V8_TARGET_ARCH_X64
++    if (v8_flags.lds_arm_default_nan) {
++      auto bits = __ BitcastFloat32ToWord32(value);
++      auto change = __ Word32Equal(bits, 0xffc00000u);
++      return __ BitcastWord32ToFloat32(
++          __ Word32BitwiseXor(bits, __ Word32ShiftLeft(change, 31)));
++    }
++#endif
++    return value;
++  }
++
++  V<Float64> LdsArithmeticNaN(V<Float64> value) {
++#if V8_TARGET_ARCH_X64
++    if (v8_flags.lds_arm_default_nan) {
++      auto bits = __ BitcastFloat64ToWord64(value);
++      auto change = __ Word64Equal(bits, 0xfff8000000000000ull);
++      return __ BitcastWord64ToFloat64(__ Word64BitwiseXor(
++          bits, __ Word64ShiftLeft(__ ChangeUint32ToUint64(change), 63)));
++    }
++#endif
++    return value;
++  }
++
+   void SimdOp(FullDecoder* decoder, WasmOpcode opcode, const Value* args,
+               Value* result) {
++#if V8_TARGET_ARCH_X64
++    if (v8_flags.lds_arm_default_nan) {
++      using compiler::turboshaft::Simd128;
++      using Bin = compiler::turboshaft::Simd128BinopOp::Kind;
++      using Unary = compiler::turboshaft::Simd128UnaryOp::Kind;
++      using Shift = compiler::turboshaft::Simd128ShiftOp::Kind;
++      using Shuffle = compiler::turboshaft::Simd128ShuffleOp::Kind;
++      if (opcode == kExprI16x8DotI8x16I7x16S ||
++          opcode == kExprI32x4DotI8x16I7x16AddS) {
++        auto pairs = [&](Bin mul) {
++          return __ Simd128Unary(
++              __ Simd128Binop(args[0].get<Simd128>(), args[1].get<Simd128>(), mul),
++              Unary::kI32x4ExtAddPairwiseI16x8S);
++        };
++        auto lo = pairs(Bin::kI16x8ExtMulLowI8x16S);
++        auto hi = pairs(Bin::kI16x8ExtMulHighI8x16S);
++        if (opcode == kExprI16x8DotI8x16I7x16S) {
++          result->op = __ Simd128Shuffle(lo, hi, Shuffle::kI8x16, kLdsLow16);
++        } else {
++          auto even = __ Simd128Shuffle(lo, hi, Shuffle::kI8x16, kLdsEven32);
++          auto odd = __ Simd128Shuffle(lo, hi, Shuffle::kI8x16, kLdsOdd32);
++          result->op = __ Simd128Binop(
++              __ Simd128Binop(even, odd, Bin::kI32x4Add),
++              args[2].get<Simd128>(), Bin::kI32x4Add);
++        }
++        return;
++      }
++      bool f32 = opcode == kExprF32x4RelaxedMin || opcode == kExprF32x4RelaxedMax;
++      bool f64 = opcode == kExprF64x2RelaxedMin || opcode == kExprF64x2RelaxedMax;
++      opcode = LdsArmOpcode(opcode);
++      if (f32 || f64) {
++        SimdOp(decoder, opcode, args, result);
++        auto value = result->get<Simd128>();
++        auto nan = __ Simd128Binop(value, value, f32 ? Bin::kF32x4Ne : Bin::kF64x2Ne);
++        auto sign = __ Simd128Shift(nan, __ Word32Constant(f32 ? 31 : 63),
++                                    f32 ? Shift::kI32x4Shl : Shift::kI64x2Shl);
++        result->op = __ Simd128Binop(value, sign, Bin::kS128AndNot);
++        return;
++      }
++    }
++#endif
+     switch (opcode) {
+ #define HANDLE_BINARY_OPCODE(kind)                                            \
+   case kExpr##kind:                                                           \
+@@ -7353,13 +7421,13 @@
+       case kExprF32Neg:
+         return __ Float32Negate(arg);
+       case kExprF32Sqrt:
+-        return __ Float32Sqrt(arg);
++        return LdsArithmeticNaN(__ Float32Sqrt(arg));
+       case kExprF64Abs:
+         return __ Float64Abs(arg);
+       case kExprF64Neg:
+         return __ Float64Negate(arg);
+       case kExprF64Sqrt:
+-        return __ Float64Sqrt(arg);
++        return LdsArithmeticNaN(__ Float64Sqrt(arg));
+       case kExprI32SConvertF32: {
+         V<Float32> truncated = UnOpImpl(kExprF32Trunc, arg, kWasmF32);
+         V<Word32> result = __ TruncateFloat32ToInt32OverflowToMin(truncated);
+@@ -8103,13 +8171,13 @@
+             __ Word32BitwiseOr(lhs_without_sign, rhs_sign));
+       }
+       case kExprF32Add:
+-        return __ Float32Add(lhs, rhs);
++        return LdsArithmeticNaN(__ Float32Add(lhs, rhs));
+       case kExprF32Sub:
+-        return __ Float32Sub(lhs, rhs);
++        return LdsArithmeticNaN(__ Float32Sub(lhs, rhs));
+       case kExprF32Mul:
+-        return __ Float32Mul(lhs, rhs);
++        return LdsArithmeticNaN(__ Float32Mul(lhs, rhs));
+       case kExprF32Div:
+-        return __ Float32Div(lhs, rhs);
++        return LdsArithmeticNaN(__ Float32Div(lhs, rhs));
+       case kExprF32Eq:
+         return __ Float32Equal(lhs, rhs);
+       case kExprF32Ne:
+@@ -8135,13 +8203,13 @@
+             __ Word64BitwiseOr(lhs_without_sign, rhs_sign));
+       }
+       case kExprF64Add:
+-        return __ Float64Add(lhs, rhs);
++        return LdsArithmeticNaN(__ Float64Add(lhs, rhs));
+       case kExprF64Sub:
+-        return __ Float64Sub(lhs, rhs);
++        return LdsArithmeticNaN(__ Float64Sub(lhs, rhs));
+       case kExprF64Mul:
+-        return __ Float64Mul(lhs, rhs);
++        return LdsArithmeticNaN(__ Float64Mul(lhs, rhs));
+       case kExprF64Div:
+-        return __ Float64Div(lhs, rhs);
++        return LdsArithmeticNaN(__ Float64Div(lhs, rhs));
+       case kExprF64Eq:
+         return __ Float64Equal(lhs, rhs);
+       case kExprF64Ne:

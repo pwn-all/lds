@@ -1,0 +1,40 @@
+LDS-Features: apple_shader_round
+--- a/third_party/swiftshader/src/Pipeline/SpirvShaderGLSLstd450.cpp
++++ b/third_party/swiftshader/src/Pipeline/SpirvShaderGLSLstd450.cpp
+@@ -18,6 +18,8 @@
+ #include "Device/Primitive.hpp"
+ #include "Pipeline/Constants.hpp"
+ 
++#include <cstdlib>
++#include <string_view>
+ #include <spirv/unified1/GLSL.std.450.h>
+ #include <spirv/unified1/spirv.hpp>
+ 
+@@ -101,7 +103,26 @@
+ 			auto src = Operand(shader, *this, insn.word(5));
+ 			for(auto i = 0u; i < type.componentCount; i++)
+ 			{
+-				dst.move(i, Round(src.Float(i)));
++				// Patch 0145. Metal's round takes exact halves away from zero.
++				// Select at shader generation time. RoundEven (including
++				// WGSL round) and the other GPU classes keep their own code.
++				static const bool apple = [] {
++					const char *output = std::getenv("LDS_ANGLE_SHADER_OUTPUT");
++					return output && std::string_view(output) == "msl:apple";
++				}();
++				if(apple && GetLdsRender().mathPrecise)
++				{
++					auto x = src.Float(i);
++					auto whole = Trunc(x);
++					auto tie = CmpEQ(Abs(x - whole), SIMD::Float(0.5f));
++					auto away = whole + (x - whole) * SIMD::Float(2.0f);
++					dst.move(i, As<SIMD::Float>((tie & As<SIMD::Int>(away)) |
++					                           (~tie & As<SIMD::Int>(Round(x)))));
++				}
++				else
++				{
++					dst.move(i, Round(src.Float(i)));
++				}
+ 			}
+ 		}
+ 		break;

@@ -1,0 +1,397 @@
+LDS-Features: media_grid
+--- a/content/app/lds_switches_c.inc
++++ b/content/app/lds_switches_c.inc
+@@ -16,6 +16,7 @@
+ #include "content/browser/speech/lds_speech.h"  // patch 0047
+ #include "content/browser/webauth/lds_webauthn.h"  // patch 0048
+ #include "media/base/lds_media.h"  // patch 0049
++#include "media/base/lds_media_grid.h"  // patch 0140
+ #include "media/base/lds_webrtc_codecs.h"  // patch 0087
+ #include "services/shape_detection/lds_barcode_formats.h"  // patch 0049
+ #include "third_party/blink/public/common/lds_system_colors.h"  // patch 0049
+@@ -395,6 +396,11 @@
+        return Size(v) ? nullptr : "not WxH with sides 1..16384";
+      },
+      .needs = "lds-mobile"},
++    // patch 0140: captured MediaCapabilities and WebCodecs answers.
++    {.name = "lds-media-grid",
++     .problem = [](std::string_view v) -> const char* {
++       return media::lds::ParseMediaGrid(v) ? nullptr : "not a base64 video capability grid";
++     }, .in_file = true},
+     // patch 0134 (media_containers): extra MimeUtil containers the device's browser registers,
+     // MIME[,MIME...] (media/base/lds_media.h, media/base/mime_util_internal.cc)
+     {.name = "lds-media-containers",
+--- /dev/null
++++ b/media/base/lds_media_grid.h
+@@ -0,0 +1,117 @@
++// Local Device Studio, patch 0140. Each row has one entry per measured size
++// and frame rate. x means no observation. The caller still checks the codec.
++#ifndef MEDIA_BASE_LDS_MEDIA_GRID_H_
++#define MEDIA_BASE_LDS_MEDIA_GRID_H_
++
++#include <array>
++#include <string>
++#include <string_view>
++
++#include "media/base/lds_media.h"
++#include "media/base/media_types.h"
++
++namespace media::lds {
++
++using MediaGrid = base::flat_map<std::string, std::string>;
++
++inline std::optional<MediaGrid> ParseMediaGrid(std::string_view encoded) {
++  std::string json;
++  if (!base::Base64Decode(encoded, &json)) {
++    return std::nullopt;
++  }
++  auto rows = base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC);
++  if (!rows || rows->empty() || rows->size() > 64) {
++    return std::nullopt;
++  }
++  MediaGrid grid;
++  for (const auto [key, value] : *rows) {
++    size_t slash = key.find('/');
++    const auto query = key.substr(0, slash);
++    bool hw = query == "hw_decode" || query == "hw_encode";
++    const auto* cells = value.GetIfString();
++    if (slash == std::string_view::npos || !CodecName(key.substr(slash + 1)) ||
++        (!hw && query != "decode" && query != "encode_record" && query != "encode_webrtc") ||
++        !cells || cells->size() != 8 ||
++        cells->find_first_not_of(hw ? "x01" : "x-sSeE") != std::string::npos) {
++      return std::nullopt;
++    }
++    grid.emplace(key, *cells);
++  }
++  return grid;
++}
++
++inline const MediaGrid& GetMediaGrid() {
++  static const base::NoDestructor<MediaGrid> grid([] {
++    if (!base::CommandLine::InitializedForCurrentProcess()) {
++      return MediaGrid();
++    }
++    return ParseMediaGrid(base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
++                              "lds-media-grid")).value_or(MediaGrid());
++  }());
++  return *grid;
++}
++
++inline bool HasRangeExtensionDecoder() {
++  const auto& grid = GetMediaGrid();
++  auto row = grid.find("decode/hevc_422");
++  return row != grid.end() && row->second.find_first_of("sSeE") != std::string::npos;
++}
++
++inline std::string_view GridProfile(const VideoType& type) {
++  switch (type.profile) {
++    case H264PROFILE_BASELINE:
++    case H264PROFILE_MAIN:
++    case H264PROFILE_HIGH: return "h264";
++    case H264PROFILE_HIGH10PROFILE: return "h264_10";
++    case HEVCPROFILE_MAIN: return "hevc";
++    case HEVCPROFILE_MAIN10: return "hevc_10";
++    case HEVCPROFILE_REXT: return "hevc_422";
++    case VP8PROFILE_ANY: return "vp8";
++    case VP9PROFILE_PROFILE0: return "vp9";
++    case VP9PROFILE_PROFILE2: return "vp9_2";
++    case AV1PROFILE_PROFILE_MAIN: return type.bit_depth == 10 ? "av1_10" : "av1";
++    case AV1PROFILE_PROFILE_HIGH: return "av1_high";
++    default: return {};
++  }
++}
++
++// Same column order as GRID_SIZES in devicelab/resolve.py. WebCodecs
++// decoder queries have no rate. Require agreement across rates in that case.
++inline char GridCell(std::string_view query, std::string_view profile,
++                     unsigned width, unsigned height, double fps) {
++  const auto& grid = GetMediaGrid();
++  if (grid.empty() || profile.empty()) {
++    return 'x';
++  }
++  auto it = grid.find(std::string(query) + "/" + std::string(profile));
++  if (it == grid.end()) {
++    return 'x';
++  }
++  struct Size { unsigned width, height, fps; };
++  static constexpr std::array<Size, 8> sizes = {{
++      {1280, 720, 30}, {1920, 1080, 60}, {2560, 1440, 60}, {3840, 2160, 30},
++      {3840, 2160, 60}, {3840, 2160, 120}, {7680, 4320, 30}, {7680, 4320, 60}}};
++  char answer = 'x';
++  for (size_t i = 0; i < sizes.size(); ++i) {
++    const auto& size = sizes[i];
++    if (width == size.width && height == size.height && (!fps || fps == size.fps)) {
++      char cell = it->second[i];
++      if (answer != 'x' && cell != 'x' && answer != cell) {
++        return 'x';
++      }
++      if (cell != 'x') {
++        answer = cell;
++      }
++    }
++  }
++  // A smaller encode can use the same encoder as 720p. WebCodecs
++  // still has to initialize it with the requested dimensions and profile.
++  if (query == "hw_encode" && width <= 1280 && height <= 720 && fps <= 30 &&
++      it->second.front() == '1') {
++    return '1';
++  }
++  return answer;
++}
++
++}  // namespace media::lds
++#endif  // MEDIA_BASE_LDS_MEDIA_GRID_H_
+--- a/media/base/supported_types.cc
++++ b/media/base/supported_types.cc
+@@ -11,6 +11,7 @@
+ #include "base/notreached.h"
+ #include "build/build_config.h"
+ #include "media/base/lds_media.h"
++#include "media/base/lds_media_grid.h"
+ #include "media/base/media.h"
+ #include "media/base/media_client.h"
+ #include "media/base/media_switches.h"
+@@ -237,7 +238,9 @@
+   // Local Device Studio (--lds-hevc-decoder=software, patch 0058): the profiles FFmpeg decodes.
+   if (lds::HevcSoftware() && (type.profile == HEVCPROFILE_MAIN ||
+                               type.profile == HEVCPROFILE_MAIN10 ||
+-                              type.profile == HEVCPROFILE_MAIN_STILL_PICTURE)) {
++                              type.profile == HEVCPROFILE_MAIN_STILL_PICTURE ||
++                              (type.profile == HEVCPROFILE_REXT &&
++                               lds::HasRangeExtensionDecoder()))) {
+     return true;
+   }
+ 
+--- a/third_party/blink/renderer/modules/media_capabilities/media_capabilities.cc
++++ b/third_party/blink/renderer/modules/media_capabilities/media_capabilities.cc
+@@ -20,6 +20,7 @@
+ #include "media/base/media_switches.h"
+ #include "media/base/media_util.h"
+ #include "media/base/lds_media.h"
++#include "media/base/lds_media_grid.h"
+ #include "media/base/mime_util.h"
+ #include "media/base/supported_types.h"
+ #include "media/base/supported_video_decoder_config.h"
+@@ -752,7 +753,43 @@
+                                              hdr_metadata_type});
+ }
+ 
++// Patch 0140. A captured row never turns an unsupported configuration into
++// a supported one. Keep the existing answers for any unmeasured cell.
++char DeviceVideoCell(std::string_view query, const VideoConfiguration* video) {
++  if (!video || media::lds::GetMediaGrid().empty()) {
++    return 'x';
++  }
++  ParsedContentType parsed(video->contentType());
++  auto mime = parsed.MimeType().ToAsciiLower();
++  std::string_view profile;
++  if (query == "encode_webrtc") {
++    if (mime == "video/h264") profile = "h264";
++    if (mime == "video/h265") profile = "hevc";
++    if (mime == "video/vp8") profile = "vp8";
++    if (mime == "video/vp9") profile = "vp9";
++    if (mime == "video/av1") profile = "av1";
++  } else {
++    auto type = media::ParseVideoCodecString(
++        mime.Ascii(), parsed.ParameterValueForName(kCodecsMimeTypeParam).Ascii(), false);
++    if (type) {
++      profile = media::lds::GridProfile(*type);
++    }
++  }
++  return media::lds::GridCell(query, profile, video->width(), video->height(),
++                              video->framerate());
++}
++
++template <typename Info>
++void ApplyDeviceCell(Info* info, char cell) {
++  if (info->supported() && cell != 'x') {
++    info->setSupported(cell != '-');
++    info->setSmooth(cell == 'S' || cell == 'E');
++    info->setPowerEfficient(cell == 'e' || cell == 'E');
++  }
++}
++
+ void OnMediaCapabilitiesEncodingInfo(
++    char cell,
+     ScriptPromiseResolver<MediaCapabilitiesInfo>* resolver,
+     std::unique_ptr<WebMediaCapabilitiesInfo> result) {
+   if (!resolver->GetExecutionContext() ||
+@@ -764,6 +801,7 @@
+   info->setSupported(result->supported);
+   info->setSmooth(result->smooth);
+   info->setPowerEfficient(result->power_efficient);
++  ApplyDeviceCell(info, cell);
+ 
+   resolver->Resolve(std::move(info));
+ }
+@@ -1164,6 +1202,8 @@
+         video_resolution =
+             gfx::Size(config->video()->width(), config->video()->height());
+ 
++        pending_cb_map_.at(callback_id)->device_encoding =
++            DeviceVideoCell("encode_webrtc", config->video());
+         pending_cb_map_.at(callback_id)->is_builtin_video_codec =
+             handler->IsSoftwareEncoderSupported(
+                 *sdp_video_format, scalability_mode, video_resolution);
+@@ -1205,6 +1245,8 @@
+                                    WrapPersistent(handler),
+                                    ToWebMediaConfiguration(config),
+                                    BindOnce(&OnMediaCapabilitiesEncodingInfo,
++                                            DeviceVideoCell("encode_record",
++                                                config->hasVideo() ? config->video() : nullptr),
+                                             WrapPersistent(resolver))));
+ 
+     return promise;
+@@ -1429,6 +1471,16 @@
+     return;
+   }
+ 
++  if (!access) {
++    char cell = DeviceVideoCell("decode", decoding_config->video());
++    if (cell != 'x') {
++      auto* info = CreateDecodingInfoWith(true);
++      ApplyDeviceCell(info, cell);
++      resolver->Resolve(info);
++      return;
++    }
++  }
++
+   // Local Device Studio (--lds-media-caps, patch 0049): the device's own answers for this codec
+   // (its hardware decoders), not this machine's perf history and GPU.
+   if (const media::lds::MediaCap* cap =
+@@ -1749,6 +1801,7 @@
+     info->setSupported(is_supported);
+     info->setPowerEfficient(is_power_efficient);
+     info->setSmooth(is_smooth);
++    ApplyDeviceCell(info, pending_cb->device_encoding);
+     pending_cb->resolver->DowncastTo<MediaCapabilitiesInfo>()->Resolve(info);
+   } else {
+     CHECK_EQ(pending_cb->query_type, QueryType::kWebrtcDecoding);
+--- a/third_party/blink/renderer/modules/media_capabilities/media_capabilities.h
++++ b/third_party/blink/renderer/modules/media_capabilities/media_capabilities.h
+@@ -157,6 +157,7 @@
+     std::optional<bool> db_is_power_efficient;
+     std::optional<bool> is_gpu_factories_supported;
+     std::optional<bool> is_builtin_video_codec;
++    char device_encoding = 'x';  // Patch 0140, used only after the encoder check.
+     base::TimeTicks request_time;
+     QueryType query_type;
+ 
+--- a/third_party/blink/renderer/modules/webcodecs/video_decoder.cc
++++ b/third_party/blink/renderer/modules/webcodecs/video_decoder.cc
+@@ -14,6 +14,7 @@
+ #include "base/time/time.h"
+ #include "media/base/decoder_buffer.h"
+ #include "media/base/lds_media.h"
++#include "media/base/lds_media_grid.h"
+ #include "media/base/limits.h"
+ #include "media/base/media_util.h"
+ #include "media/base/mime_util.h"
+@@ -117,6 +118,7 @@
+ 
+   out_video_type = {result->codec, result->profile, result->level,
+                     result->color_space};
++  out_video_type.bit_depth = result->bit_depth;
+   return true;
+ }
+ 
+@@ -230,6 +232,24 @@
+                                               media_log);
+ }
+ 
++namespace {
++// Patch 0140. Use the same decision for the support query and configure().
++std::optional<bool> DeviceHardware(const VideoDecoderConfig& config,
++                                   const media::VideoType& type) {
++  if (config.hasCodedWidth() && config.hasCodedHeight()) {
++    char cell = media::lds::GridCell("hw_decode", media::lds::GridProfile(type),
++                                    config.codedWidth(), config.codedHeight(), 0);
++    if (cell != 'x') {
++      return cell == '1';
++    }
++  }
++  if (auto* cap = media::lds::GetMediaCap(media::GetCodecName(type.codec))) {
++    return cap->hardware;
++  }
++  return std::nullopt;
++}
++}  // namespace
++
+ // static
+ HardwarePreference VideoDecoder::GetHardwareAccelerationPreference(
+     const ConfigType& config) {
+@@ -305,9 +325,8 @@
+   HardwarePreference hw_pref = GetHardwareAccelerationPreference(*config_copy);
+   // Local Device Studio (--lds-media-caps, patch 0049): the device has a hardware decoder for
+   // this codec; this build's own decoder stands in for it.
+-  const media::lds::MediaCap* lds_cap =
+-      media::lds::GetMediaCap(media::GetCodecName(video_type->codec));
+-  if (hw_pref == HardwarePreference::kPreferHardware && lds_cap && lds_cap->hardware) {
++  auto hardware = DeviceHardware(*config_copy, *video_type);
++  if (hw_pref == HardwarePreference::kPreferHardware && hardware == true) {
+     hw_pref = HardwarePreference::kNoPreference;
+   }
+   VideoDecoderSupport* support = VideoDecoderSupport::Create();
+@@ -316,7 +335,7 @@
+   // Local Device Studio (patch 0075): a device without a hardware decoder for this codec has no
+   // prefer-hardware decoder, whatever this machine's GPU decodes (VideoToolbox, D3D11).
+   const bool lds_no_hardware =
+-      hw_pref == HardwarePreference::kPreferHardware && lds_cap && !lds_cap->hardware;
++      hw_pref == HardwarePreference::kPreferHardware && hardware == false;
+   if (lds_no_hardware ||
+       (hw_pref == HardwarePreference::kPreferSoftware &&
+        !media::IsDecoderBuiltInVideoCodec(video_type->codec)) ||
+@@ -366,9 +385,7 @@
+   if (config_pref == HardwarePreference::kPreferHardware) {  // Local Device Studio, as above
+     String unused;
+     std::optional<media::VideoType> type = IsValidVideoDecoderConfig(config, &unused);
+-    const media::lds::MediaCap* cap =
+-        type ? media::lds::GetMediaCap(media::GetCodecName(type->codec)) : nullptr;
+-    if (cap && cap->hardware) {
++    if (type && DeviceHardware(config, *type) == true) {
+       config_pref = HardwarePreference::kNoPreference;
+     }
+   }
+@@ -483,6 +500,13 @@
+     return std::nullopt;
+   }
+ 
++  if (GetHardwareAccelerationPreference(config) == HardwarePreference::kPreferHardware &&
++      config.hasCodedWidth() && config.hasCodedHeight() &&
++      media::lds::GridCell("hw_decode", media::lds::GridProfile(video_type),
++                           config.codedWidth(), config.codedHeight(), 0) == '0') {
++    *js_error_message = "No hardware decoder for this configuration.";
++    return std::nullopt;
++  }
+   std::vector<uint8_t> extra_data;
+   if (config.hasDescription()) {
+     base::span<const uint8_t> desc_wrapper =
+--- a/third_party/blink/renderer/modules/webcodecs/video_encoder.cc
++++ b/third_party/blink/renderer/modules/webcodecs/video_encoder.cc
+@@ -28,6 +28,7 @@
+ #include "gpu/command_buffer/common/shared_image_capabilities.h"
+ #include "media/base/async_destroy_video_encoder.h"
+ #include "media/base/format_utils.h"
++#include "media/base/lds_media_grid.h"
+ #include "media/base/limits.h"
+ #include "media/base/media_log.h"
+ #include "media/base/media_util.h"
+@@ -416,6 +417,18 @@
+   // ignored. Instead, the VideoFrames given to encode() are the source of truth
+   // for input color space. Note also that the output color space is up to the
+   // underlying codec impl. See https://github.com/w3c/webcodecs/issues/345.
++  // Patch 0140. The ordinary no-preference path tries the platform
++  // encoder and then a real software encoder, in both queries and configure.
++  if (result->hw_pref == HardwarePreference::kPreferHardware) {
++    char cell = media::lds::GridCell("hw_encode", media::lds::GridProfile(*parse_result),
++                                    config->width(), config->height(),
++                                    config->hasFramerate() ? config->framerate() : 0);
++    if (cell == '1') {
++      result->hw_pref = HardwarePreference::kNoPreference;
++    } else if (cell == '0') {
++      result->not_supported_error_message = "No hardware encoder for this configuration.";
++    }
++  }
+   result->codec = parse_result->codec;
+   result->profile = parse_result->profile;
+   result->level = parse_result->level;

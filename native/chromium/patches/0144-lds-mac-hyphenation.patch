@@ -1,0 +1,71 @@
+LDS-Features: mac_hyphenation
+--- a/third_party/blink/renderer/platform/text/hyphenation/hyphenation_minikin.cc
++++ b/third_party/blink/renderer/platform/text/hyphenation/hyphenation_minikin.cc
+@@ -14,6 +14,7 @@
+ #include "base/memory/ptr_util.h"
+ #include "mojo/public/cpp/bindings/remote.h"
+ #include "third_party/blink/public/common/thread_safe_browser_interface_broker_proxy.h"
++#include "third_party/blink/public/common/lds_api_platform.h"
+ #include "third_party/blink/public/mojom/hyphenation/hyphenation.mojom-blink.h"
+ #include "third_party/blink/public/platform/platform.h"
+ #include "third_party/blink/renderer/platform/text/character.h"
+@@ -293,6 +294,14 @@
+   scoped_refptr<HyphenationMinikin> hyphenation(
+       base::AdoptRef(new HyphenationMinikin));
+   const AtomicString lower_ascii_locale = locale.ToAsciiLower();
++  // Patch 0144. Minikin maps regional variants to the dictionary
++  // locale above. Skip dictionaries absent from the Mac's language set.
++  if (lds::GetApiPlatform() == lds::ApiPlatform::kMac &&
++      (lower_ascii_locale == "bg" || lower_ascii_locale == "sl" ||
++       lower_ascii_locale == "la" || lower_ascii_locale == "ta" ||
++       lower_ascii_locale == "cy")) {
++    return nullptr;
++  }
+   if (!hyphenation->OpenDictionary(lower_ascii_locale))
+     return nullptr;
+   hyphenation->Initialize(lower_ascii_locale);
+--- a/content/browser/hyphenation/hyphenation_impl.cc
++++ b/content/browser/hyphenation/hyphenation_impl.cc
+@@ -8,6 +8,9 @@
+ #include <map>
+ #include <utility>
+ 
++#include "base/base_paths.h"
++#include "base/path_service.h"
++#include "third_party/blink/public/common/lds_api_platform.h"
+ #include "base/files/file.h"
+ #include "base/files/file_path.h"
+ #include "base/files/file_util.h"
+@@ -63,7 +66,10 @@
+   Dictionaries* dictionaries = Dictionaries::Get();
+ #if !BUILDFLAG(IS_ANDROID)
+   const base::FilePath& dir = dictionaries->dir;
+-  if (dir.empty())
++  // Patch 0144. The component can be absent in an offline profile or
++  // predate a bundled dictionary. Keep preferring the component.
++  bool mac = blink::lds::GetApiPlatform() == blink::lds::ApiPlatform::kMac;
++  if (dir.empty() && !mac)
+     return base::File();
+ #endif
+ 
+@@ -79,8 +85,18 @@
+   base::FilePath dir("/system/usr/hyphen-data");
+ #endif
+   std::string filename = base::StringPrintf("hyph-%s.hyb", locale);
+-  base::FilePath path = dir.AppendASCII(filename);
+-  file.Initialize(path, base::File::FLAG_OPEN | base::File::FLAG_READ);
++  constexpr uint32_t flags = base::File::FLAG_OPEN | base::File::FLAG_READ;
++  if (!dir.empty()) {
++    file.Initialize(dir.AppendASCII(filename), flags);
++  }
++#if !BUILDFLAG(IS_ANDROID)
++  if (!file.IsValid() && mac) {
++    base::FilePath exe;
++    if (base::PathService::Get(base::DIR_EXE, &exe)) {
++      file = base::File(exe.AppendASCII("hyphen-data").AppendASCII(filename), flags);
++    }
++  }
++#endif
+   return file.Duplicate();
+ }
+ 

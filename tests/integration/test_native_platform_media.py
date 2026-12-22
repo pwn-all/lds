@@ -329,7 +329,8 @@ HEVC_PROBE = """(async () => {
 
 
 @pytest.mark.skipif("hevc_software" not in MANIFEST.get("features", []), reason="no LDS Chromium build with 0058")
-async def test_a_mac_plays_hevc_with_this_builds_ffmpeg_and_linux_keeps_its_own(api, container, tmp_path):
+@pytest.mark.parametrize("pixel_format", ["yuv420p", "yuv422p10le"])
+async def test_a_mac_plays_hevc_with_this_builds_ffmpeg_and_linux_keeps_its_own(api, container, tmp_path, pixel_format):
     """Patch 0058: a Mac identity gets --lds-hevc-decoder=software: HEVC Main is supported everywhere a
     page asks and a clip plays (FFmpeg's decoder); WebCodecs prefer-software still refuses it, as on a Mac. A Linux
     identity keeps this build's own HEVC: none on a host without a hardware decoder."""
@@ -342,8 +343,11 @@ async def test_a_mac_plays_hevc_with_this_builds_ffmpeg_and_linux_keeps_its_own(
                     if f" {e[0]} " in encoders.stdout), None)  # fmt: skip
     if encoder is None:
         pytest.skip("no ffmpeg with libx265 or VideoToolbox to make an HEVC clip")
+    rext = pixel_format == "yuv422p10le"
+    if rext and (encoder[0] != "libx265" or "media_grid" not in MANIFEST.get("features", [])):
+        pytest.skip("HEVC range extensions need libx265 and media_grid")
     subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=30:duration=1", "-c:v",
-                    *encoder, "-tag:v", "hvc1", "-pix_fmt", "yuv420p", str(tmp_path / "hevc.mp4")], check=True)  # fmt: skip
+                    *encoder, "-tag:v", "hvc1", "-pix_fmt", pixel_format, str(tmp_path / "hevc.mp4")], check=True)  # fmt: skip
     (tmp_path / "index.html").write_text("<!doctype html><title>lds</title><p>hevc")
     handler = functools.partial(SimpleHTTPRequestHandler, directory=str(tmp_path))
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
@@ -353,11 +357,16 @@ async def test_a_mac_plays_hevc_with_this_builds_ffmpeg_and_linux_keeps_its_own(
         # a Mac whose captured media answers lack HEVC (decodingInfo without --lds-media-caps' row): still supported,
         # as canPlayType says, on a host without a hardware decoder too (0058's MediaCapabilities hunk)
         h264_only = {**identity("macos"), "media_caps": {"h264": {"power_efficient": True, "hardware": True}}}
-        for env, want in ((identity("macos"), True), (h264_only, True), ({}, False)):
+        cases = [(identity("macos"), True), (h264_only, True), ({}, False)]
+        probe = HEVC_PROBE
+        if rext:
+            cases = [({**identity("macos"), "media_grid": {"decode/hevc_422": "EEEEEEEE"}}, True)]
+            probe = probe.replace("hvc1.1.6.L93.B0", "hvc1.4.10.L186.B0")
+        for env, want in cases:
             p, sock = await start(api, container, env)
             try:
                 assert (await control.call(sock, "navigate", {"url": url}))["ok"]
-                seen = await run(sock, HEVC_PROBE)
+                seen = await run(sock, probe)
                 if want:
                     assert seen == {"canplay": "probably", "mse": True, "decoding": True, "webcodecs": True,
                                     "soft": False, "played": [320, 240]}, seen  # fmt: skip
@@ -395,3 +404,166 @@ async def test_audio_3gpp_is_answered_only_with_media_containers(api, container)
             assert seen == {"audio": want[0], "video": want[1], "aac": want[2], "mse": False, "recorder": False}, seen
         finally:
             await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})
+
+
+CHROME_159 = r"""(async () => {
+  const probe = async () => {
+    const fence = ['Fence','FencedFrameConfig','HTMLFencedFrameElement','fence'].filter(k => k in globalThis)
+    const hw = 'prefer-hardware'
+    const decode = async (codec, width, height, framerate) => {
+      const mime = codec.startsWith('vp09') ? 'webm' : 'mp4'
+      const contentType = 'video/' + mime + '; codecs="' + codec + '"'
+      const video = {contentType, width, height, framerate, bitrate: 8000000}
+      const r = await navigator.mediaCapabilities.decodingInfo({type:'media-source', video})
+      const d = await VideoDecoder.isConfigSupported({codec, codedWidth:width, codedHeight:height, hardwareAcceleration:hw})
+      return [r.supported, r.smooth, r.powerEfficient, d.supported]
+    }
+    const avc = 'avc1.640034'
+    const sizes = await Promise.all([
+      decode(avc,3840,2160,60), decode(avc,7680,4320,30),
+      decode('avc1.6E0033',1280,720,30), decode('hvc1.4.10.L186.B0',1280,720,30),
+      decode('av01.1.16M.08',1280,720,30), decode('vp09.00.61.08',7680,4320,60)])
+    const config = {codec:'avc1.42001f', width:640, height:368, bitrate:1000000, framerate:30, hardwareAcceleration:hw}
+    const supported = (await VideoEncoder.isConfigSupported(config)).supported
+    const large = (await VideoEncoder.isConfigSupported({...config,codec:avc,width:7680,height:4320})).supported
+    const array = new Float32Array(1)
+    array[0] = 0 / array[0]
+    return {fence, sizes, supported, large, nan:new Uint32Array(array.buffer)[0]}
+  }
+  const iframe = document.body.appendChild(document.createElement('iframe'))
+  const frame = await iframe.contentWindow.eval('(' + probe.toString() + ')()')
+  const worker = async src => {
+    const url = URL.createObjectURL(new Blob([src], {type:'text/javascript'}))
+    const w = new Worker(url)
+    try {
+      return await new Promise((resolve,reject) => {
+        w.onmessage = e => resolve(e.data)
+        w.onerror = e => reject(Error(e.message))
+        w.postMessage(null)
+      })
+    } finally { w.terminate(); URL.revokeObjectURL(url) }
+  }
+  const dedicated = await worker('onmessage = async () => postMessage(await (' + probe.toString() + ')())')
+  const wasm = await worker(INSTRUCTION_SOURCE)
+  const payment = (await PublicKeyCredential.getClientCapabilities())['extension:payment']
+  const ctx = new AudioContext({latencyHint:0.1})
+  const audio = [ctx.sampleRate, Math.round(ctx.baseLatency * ctx.sampleRate)]
+  await ctx.close()
+  function lines(lang,word) {
+    const d = document.body.appendChild(document.createElement('div'))
+    d.lang = lang
+    d.style.cssText = 'width:7ch;font:16px/20px monospace;hyphens:auto'
+    d.textContent = word
+    return d.offsetHeight / 20
+  }
+  const hyphen = [lines('bg','непротивоконституционствувателствувайте'),lines('sk','najneobhospodarovateľnejšieho')]
+  const rtc = new RTCPeerConnection()
+  rtc.addTransceiver('video')
+  const offer = (await rtc.createOffer()).sdp
+  rtc.close()
+  const high = /a=fmtp:\d+ [^\r\n]*profile-level-id=64001f/.test(offer)
+  const video = {width:1280,height:720,framerate:30,bitrate:2000000}
+  const encode = async (type,contentType) => {
+    const r = await navigator.mediaCapabilities.encodingInfo({type,video:{...video,contentType}})
+    return [r.supported,r.smooth,r.powerEfficient]
+  }
+  const webrtc = await encode('webrtc','video/H264;level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640c34')
+  const record = await encode('record','video/webm; codecs="vp8"')
+  let frames = 0
+  const failed = []
+  const out = new VideoEncoder({output: chunk => {if (chunk.byteLength) ++frames},error:e => failed.push(String(e))})
+  out.configure({codec:'avc1.640028',width:640,height:368,framerate:30,bitrate:1000000,hardwareAcceleration:'prefer-hardware'})
+  const canvas = document.createElement('canvas')
+  canvas.width = 640; canvas.height = 368
+  canvas.getContext('2d').fillRect(0,0,640,368)
+  const f = new VideoFrame(canvas,{timestamp:0})
+  out.encode(f,{keyFrame:true}); f.close()
+  await out.flush(); out.close()
+  return {main:await probe(),frame,dedicated,wasm,payment,audio,hyphen,high,webrtc,record,frames,failed}
+})()"""
+
+
+@pytest.mark.skipif(
+    not {"media_grid", "arm_wasm", "webrtc_high", "mac_audio_period", "mac_hyphenation"} <= set(MANIFEST.get("features", []))
+    or not sys.platform.startswith("linux"), reason="needs Linux Chromium with patches 0140 to 0144"
+)
+async def test_chrome_159_mac_media_and_arm_operations(api, container, page):
+    # The capture worker reads raw Wasm memory. Exercise the cold and warmed-up paths.
+    source = (Path(__file__).resolve().parents[2] / "capture/public/instruction-set.js").read_text()
+    formats = [["VP8", ""], ["H264", "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=64001f"]]
+    grid = {
+        "decode/h264": "EEEEEESS", "hw_decode/h264": "11111100", "hw_encode/h264": "11111100",
+        "decode/h264_10": "SSSSSSSS", "hw_decode/h264_10": "00000000",
+        "decode/hevc_422": "EEEEEEEE", "hw_decode/hevc_422": "11111111",
+        "decode/av1_high": "SSSSSSSS", "hw_decode/av1_high": "00000000",
+        "decode/vp9": "EEEEEESS", "hw_decode/vp9": "11111100",
+        "encode_webrtc/h264": "SSSSSSSS", "encode_record/vp8": "SSSSSSSS",
+    }
+    env = {**identity("macos"), "media_grid": grid, "webrtc_codecs": {"send": formats, "receive": formats},
+           "audio_output": {"sample_rate": 48000, "channels": 2, "buffer_frames": 256}}
+    p, sock = await start(api, container, env)
+    try:
+        assert (await control.call(sock, "navigate", {"url": page}))["ok"]
+        seen = await run(sock, CHROME_159.replace("INSTRUCTION_SOURCE", json.dumps(source)))
+        hard, soft = [True, True, True, True], [True, True, False, False]
+        for context in ("main", "frame", "dedicated"):
+            assert seen[context] == {"fence": [], "sizes": [hard, soft, soft, hard, soft, soft],
+                                     "supported": True, "large": False, "nan": 0x7FC00000}, seen[context]
+        assert seen["audio"] == [48000, 8192] and seen["payment"] is True
+        assert seen["high"] and seen["webrtc"] == seen["record"] == [True, True, False]
+        assert seen["frames"] == 1 and not seen["failed"]
+        assert seen["hyphen"][0] == 1 and seen["hyphen"][1] > 1
+        hot = source.replace("i.f()", "for (let j=0; j<50000; ++j) i.f()")
+        warmed = await run(sock, "(async () => {" + hot.split("self.onmessage")[0] + "return await read()})()")
+        for result in (seen["wasm"], warmed):
+            assert result["nan"] == ["7fc00000"] * 4
+            assert result["relaxed"].items() >= {
+                "dot_i16": "02ff00017d0147fe40d4c02bbf003802",
+                "dot_add_i32": "03000000c6ffffff03000000fb020000",
+                "swizzle": "0000000000000000000000007f000008",
+                "trunc_s": "00000000ffffff7ffbffffffffffff7f",
+                "trunc_f64_s": "ffffff7fffffff7f0000000000000000",
+                "laneselect_i8": "7ffff08f017f110548489c9c010e040c",
+                "laneselect_i32": "7ffff08f017f110548489c9c010e040c",
+                "min": "0000c07f00000080000000000000c07f",
+                "q15mulr": "ff7f0180852200000000000000000000",
+            }.items()
+    finally:
+        await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})
+
+
+SHADER_ROUND = r"""(() => {
+  const gl = document.createElement("canvas").getContext("webgl2")
+  const program = gl.createProgram()
+  function shader(type, text) {
+    const s = gl.createShader(type)
+    gl.shaderSource(s, "#version 300 es\n" + text)
+    gl.compileShader(s)
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw Error(gl.getShaderInfoLog(s))
+    gl.attachShader(program, s)
+  }
+  shader(gl.VERTEX_SHADER, 'void main(){gl_Position=vec4(0,0,0,1); gl_PointSize=1.;}')
+  shader(gl.FRAGMENT_SHADER, 'precision highp float; uniform float a; out vec4 color; void main(){' +
+    'color=vec4(round(a),round(5.*a),-round(-a),roundEven(a))/255.;}')
+  gl.linkProgram(program)
+  gl.useProgram(program)
+  gl.uniform1f(gl.getUniformLocation(program, "a"), 0.5)
+  gl.viewport(0,0,1,1)
+  gl.drawArrays(gl.POINTS,0,1)
+  const pixel = new Uint8Array(4)
+  gl.readPixels(0,0,1,1,gl.RGBA,gl.UNSIGNED_BYTE,pixel)
+  return Array.from(pixel)
+})()"""
+
+
+@pytest.mark.skipif("apple_shader_round" not in MANIFEST.get("features", []), reason="needs Apple shader rounding")
+@pytest.mark.parametrize(("vendor", "want"), [("Apple", [1, 3, 1, 0]), ("Intel", [0, 2, 0, 0])])
+async def test_shader_round_uses_the_apple_tie_rule_only_for_apple(api, container, page, vendor, want):
+    env = {**identity("macos"), "webgl_render": {"math_precise": True}, "noise": "device",
+           "webgl_identity": {"mode": "device", "unmasked_renderer": f"ANGLE ({vendor}, ANGLE Metal Renderer: {vendor})"}}
+    p, sock = await start(api, container, env)
+    try:
+        assert (await control.call(sock, "navigate", {"url": page}))["ok"]
+        assert await run(sock, SHADER_ROUND) == want
+    finally:
+        await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})

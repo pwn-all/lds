@@ -219,6 +219,7 @@ KEY_FEATURES = (
     ("WebTransportDatagramDuplexStream", "incomingMaxBufferedDatagrams", "NativeBufferedDatagrams"),
     ("window", "browser", "EnvironmentNamespace"),
     ("window.readonly", "browser", "NativeBrowserReadonly"),
+    ("window.getters", "browser", "NativeBrowserGetter"),
     ("window", "ApplePaySession", "EnvironmentApplePay"),
     ("window", "TouchEvent", "EnvironmentTouch"),
     ("Touch", "radiusX", "NativeTouchGeometry"),

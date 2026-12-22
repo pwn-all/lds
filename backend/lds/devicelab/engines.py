@@ -1699,6 +1699,7 @@ def _webkit_lists(doc: DeviceSnapshotDoc, keys: dict[str, Any]) -> dict[str, set
             descriptors = set(members.split())
             if descriptors & {"browser", "browser:", "browser="}:
                 lists["window.readonly"] = {"browser"} if "browser=" not in descriptors else set()
+                lists["window.getters"] = {"browser"} if "browser:" in descriptors else set()
         if name == "MediaSource":
             lists["MediaSource.static"] = {k.rstrip("():=") for k in row[1].split()}
         if name == "Iterator":

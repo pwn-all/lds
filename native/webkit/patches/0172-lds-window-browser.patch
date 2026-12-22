@@ -1,0 +1,43 @@
+Subject: [PATCH] LDS: Expose the read-only browser namespace as a lazy value
+
+--- a/Source/WebCore/bindings/scripts/CodeGeneratorJS.pm
++++ b/Source/WebCore/bindings/scripts/CodeGeneratorJS.pm
+@@ -5214,8 +5214,12 @@ sub GenerateImplementation
+         my $runtimeEnableConditionalString = GenerateRuntimeEnableConditionalString($interface, $attribute, "realm()", 1);        my $attributeName = $attribute->name;
+         my $getter = GetAttributeGetterName($interface, $className, $attribute);
+         my $setter = IsReadonly($attribute) || $codeGenerator->IsConstructorType($attribute->type) ? "nullptr" : GetAttributeSetterName($interface, $className, $attribute);
+-        $setter = "DeprecatedGlobalSettings::ldsBrowserReadonlyEnabled() ? nullptr : $setter" if $className eq "JSDOMWindow" && $attributeName eq "browser";
+         my $jscAttributes = StringifyJSCAttributes(GetJSCAttributesForAttribute($interface, $attribute));
++        if ($className eq "JSDOMWindow" && $attributeName eq "browser") {
++            # A read-only data property uses a lazy value, as for the global constructors.
++            $setter = "DeprecatedGlobalSettings::ldsBrowserReadonlyEnabled() ? nullptr : $setter";
++            $jscAttributes = "DeprecatedGlobalSettings::ldsBrowserReadonlyEnabled() ? (DeprecatedGlobalSettings::ldsBrowserGetterEnabled() ? JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::CustomAccessor : static_cast<unsigned>(JSC::PropertyAttribute::ReadOnly)) : $jscAttributes";
++        }
+         my $isPrivateAndPublic = $attribute->extendedAttributes->{PublicIdentifier} && $attribute->extendedAttributes->{PrivateIdentifier};
+ 
+         my $conditionalString = $codeGenerator->GenerateConditionalString($attribute);
+--- a/Source/WebCore/page/DeprecatedGlobalSettings.cpp
++++ b/Source/WebCore/page/DeprecatedGlobalSettings.cpp
+@@ -289,6 +289,12 @@ bool DeprecatedGlobalSettings::ldsImageDecoderEnabled()
+     return enabled;
+ }
+ 
++bool DeprecatedGlobalSettings::ldsBrowserGetterEnabled()
++{
++    static const bool enabled = ldsSafariKey("+NativeBrowserGetter,", "-NativeBrowserGetter,", false);
++    return enabled;
++}
++
+ bool DeprecatedGlobalSettings::ldsSVGEnabled()
+ {
+     static const bool enabled = ldsSafariKey("+NativeSVG,", "-NativeSVG,", ldsBeforeSafari27());
+--- a/Source/WebCore/page/DeprecatedGlobalSettings.h
++++ b/Source/WebCore/page/DeprecatedGlobalSettings.h
+@@ -138,6 +138,7 @@ public:
+     static bool ldsTransportOverrideEnabled();
+     static bool ldsTransportTimeoutEnabled();
+     static bool ldsImageDecoderEnabled();
++    static bool ldsBrowserGetterEnabled();
+     static bool ldsSVGEnabled();
+     static bool ldsQuotaEnabled();
+     static bool ldsPayErrorEnabled();

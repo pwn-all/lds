@@ -1,7 +1,11 @@
 """Release-specific bindings on the combined GTK build."""
 
+import asyncio
+
 import pytest
 
+from lds.runtime import webkit
+from tests.integration.test_webkit_live import IPHONE_ENV, read
 from tests.integration.test_webkit_safari_apis import needs, page, url  # noqa: F401
 
 pytestmark = pytest.mark.usefixtures("webkit_engine")
@@ -25,6 +29,8 @@ def test_graphics_and_window(url, modern):  # noqa: F811
         """
         const own = (c, k) => Object.hasOwn(c.prototype, k);
         const errors = [GPUValidationError, GPUOutOfMemoryError, GPUInternalError];
+        const b = Object.getOwnPropertyDescriptor(window, 'browser');
+        const frame = document.body.appendChild(document.createElement('iframe')).contentWindow;
         return JSON.stringify({
             errors: errors.map(c => [Object.getPrototypeOf(c).name || '',
                 Object.getPrototypeOf(c.prototype).constructor.name, own(c, 'message'), new c('x').message]),
@@ -33,9 +39,9 @@ def test_graphics_and_window(url, modern):  # noqa: F811
             colors: [WebGLRenderingContext, WebGL2RenderingContext].map(c =>
                 typeof Object.getOwnPropertyDescriptor(c.prototype, 'drawingBufferColorSpace')?.set),
             angle: new PointerEvent('pointerdown', {azimuthAngle: 0.5}).azimuthAngle,
-            notifications: own(ServiceWorkerRegistration, 'showNotification') ||
-                own(ServiceWorkerRegistration, 'getNotifications'),
-            browser: Object.getOwnPropertyDescriptor(window, 'browser')?.set === undefined
+            notifications: ['showNotification','getNotifications'].map(k => own(ServiceWorkerRegistration, k)),
+            browser: b ? [b.writable, b.value === window.browser, !!b.value?.runtime] : null,
+            blank: [typeof frame.Touch, typeof frame.ImageDecoder, typeof frame.WebTransport]
         });
         """,
         device=profile(modern),
@@ -46,8 +52,9 @@ def test_graphics_and_window(url, modern):  # noqa: F811
         "groups": [modern] * 2,
         "colors": ["function"] * 2,
         "angle": 0.5,
-        "notifications": modern,
-        "browser": True,
+        "notifications": [modern, modern],
+        "browser": None if modern else [False, True, True],
+        "blank": ["undefined", "function", "function"] if modern else ["function", "undefined", "function"],
     }
 
 
@@ -335,3 +342,38 @@ def test_transport_timeout(url):  # noqa: F811
     )
     assert 29000 <= got[0] < 45000
     assert got[1] == [["WebTransportError", "session", ""]] * 2
+
+
+async def test_touch_contact_and_rotation(url):  # noqa: F811
+    needs("safari_pointer", "0141")
+    env = IPHONE_ENV | {"touch_input": {"radius": 11, "force": 0.5}}
+    live = await webkit.Live.start(env, url, device=profile(False), pointer="coarse", hover=False)
+    try:
+        await read(
+            live,
+            """
+            window.contacts = [];
+            for (const name of ['touchstart', 'touchmove']) {
+                addEventListener(name, e => {
+                    e.preventDefault();
+                    const t = e.touches[0];
+                    contacts.push([e.touches.length,t.radiusX,t.radiusY,t.force,t.touchType,e.scale,e.rotation]);
+                }, {passive:false});
+            }
+            JSON.stringify(true)
+            """,
+        )
+        for event, finger, x, y in [
+            ("touchStart", 0, 80, 100),
+            ("touchStart", 1, 130, 100),
+            ("touchMove", 1, 80, 200),
+            ("touchEnd", 1, 80, 200),
+            ("touchEnd", 0, 80, 100),
+        ]:
+            await live.send({"type": "touch", "event": event, "id": finger, "x": x, "y": y})
+            await asyncio.sleep(0.1)
+        contacts = await read(live, "JSON.stringify(contacts)")
+        assert contacts[0] == [1, 11, 11, 0, "direct", 1, 0]
+        assert contacts[-1] == [2, 11, 11, 0, "direct", 2, 90]
+    finally:
+        await live.close()

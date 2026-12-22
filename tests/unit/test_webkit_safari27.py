@@ -335,6 +335,7 @@ def test_browser_descriptor_and_worker_static_override_release():
             },
         )
         assert webkit._safari_features(d)["NativeBrowserReadonly"] is readonly
+        assert webkit._safari_features(d)["NativeBrowserGetter"] is (token == "browser:")
     d = device(
         safari_doc(),
         **{"browser.version": "27.3", "browser.interfaces": {"MediaSource": ["EventTarget", "isTypeSupported()", ""]}},

@@ -1,0 +1,421 @@
+Subject: [PATCH] LDS: safari limits
+
+--- a/src/dawn/common/Constants.h
++++ b/src/dawn/common/Constants.h
+@@ -37,11 +37,11 @@ namespace dawn {
+ // many descriptor sets (the WebKit prefix's SwiftShader with LDS_SWIFTSHADER_LIMITS=1; every other device's own
+ // maxBoundDescriptorSets as before); Dawn's own is 4
+ inline constexpr uint32_t kMaxBindGroups = 16u;
+-inline constexpr uint32_t kMaxBindingsPerBindGroup = 1000u;
++inline constexpr uint32_t kMaxBindingsPerBindGroup = 65535u;
+ inline constexpr uint8_t kMaxVertexAttributes = 30u;
+-inline constexpr uint8_t kMaxVertexBuffers = 8u;
+-inline constexpr uint32_t kMaxVertexBufferArrayStride = 2048u;
+-inline constexpr uint32_t kMaxBindGroupsPlusVertexBuffers = 24u;
++inline constexpr uint8_t kMaxVertexBuffers = 12u;
++inline constexpr uint32_t kMaxVertexBufferArrayStride = 65532u;
++inline constexpr uint32_t kMaxBindGroupsPlusVertexBuffers = 30u;
+ inline constexpr uint32_t kNumStages = 3;
+ inline constexpr uint8_t kMaxColorAttachments = 8u;
+ inline constexpr uint32_t kTextureBytesPerRowAlignment = 256u;
+@@ -70,10 +70,10 @@ inline constexpr uint32_t kDefaultSubgroupMaxSize = 128u;
+ 
+ // Per stage maximum limits used to optimized Dawn internals.
+ inline constexpr uint32_t kMaxSampledTexturesPerShaderStage = 48;
+-inline constexpr uint32_t kMaxSamplersPerShaderStage = 16;
+-inline constexpr uint32_t kMaxStorageBuffersPerShaderStage = 16;
+-inline constexpr uint32_t kMaxStorageTexturesPerShaderStage = 8;
+-inline constexpr uint32_t kMaxUniformBuffersPerShaderStage = 12;
++inline constexpr uint32_t kMaxSamplersPerShaderStage = 22;
++inline constexpr uint32_t kMaxStorageBuffersPerShaderStage = 44;
++inline constexpr uint32_t kMaxStorageTexturesPerShaderStage = 44;
++inline constexpr uint32_t kMaxUniformBuffersPerShaderStage = 44;
+ 
+ // Indirect command sizes
+ inline constexpr uint64_t kDispatchIndirectSize = 3 * sizeof(uint32_t);
+@@ -113,8 +113,8 @@ inline constexpr size_t kWireBufferAlignment = 8u;
+ inline constexpr uint32_t kTimestampQuantizationMask = 0xFFFF0000;
+ 
+ // Max dynamic offset counts used to optimize Dawn internals.
+-inline constexpr uint32_t kMaxDynamicUniformBuffersPerPipelineLayout = 16u;
+-inline constexpr uint32_t kMaxDynamicStorageBuffersPerPipelineLayout = 16u;
++inline constexpr uint32_t kMaxDynamicUniformBuffersPerPipelineLayout = 65535u;
++inline constexpr uint32_t kMaxDynamicStorageBuffersPerPipelineLayout = 65535u;
+ 
+ // Maximum ResourceTable size.
+ inline constexpr uint32_t kMaxResourceTableSize = 64 * 1024;
+--- a/src/dawn/native/BindGroup.cpp
++++ b/src/dawn/native/BindGroup.cpp
+@@ -443,7 +443,7 @@ MaybeValError ValidateStaticSamplersWithSampledTextures(
+     }
+ 
+     // Gather the indices of YCbCr textures sampled by a static sampler.
+-    ityp::bitset<size_t, kMaxBindingsPerPipelineLayout> sampledYcbcrTextures;
++    std::vector<bool> sampledYcbcrTextures(descriptor->entries.size());
+     for (BindingIndex samplerIndex : layout->GetStaticSamplerIndices()) {
+         const BindingInfo& bindingInfo = layout->GetBindingInfo(samplerIndex);
+         const auto& staticSamplerLayout =
+@@ -478,7 +478,7 @@ MaybeValError ValidateStaticSamplersWithSampledTextures(
+                             "unfilterable YCbCr %s.",
+                             sampler, bindingInfo.binding, textureView);
+ 
+-            sampledYcbcrTextures.set(textureEntryIndex);
++            sampledYcbcrTextures[textureEntryIndex] = true;
+         } else {
+             DAWN_INVALID_IF(textureView->IsYCbCr(),
+                             "Non-YCbCr static sampler at binding (%u) samples a YCbCr texture.",
+@@ -493,7 +493,7 @@ MaybeValError ValidateStaticSamplersWithSampledTextures(
+             layout->GetAPIBindingInfo(bindingMap.at(BindingNumber(entry.binding)));
+         if (std::holds_alternative<TextureBindingInfo>(bindingInfo.bindingLayout) &&
+             entry.textureView && entry.textureView->IsYCbCr()) {
+-            DAWN_INVALID_IF(!sampledYcbcrTextures.test(static_cast<uint32_t>(i)),
++            DAWN_INVALID_IF(!sampledYcbcrTextures[static_cast<uint32_t>(i)],
+                             "YCbCr texture at binding (%u) is not sampled by a static sampler.",
+                             entry.binding);
+         }
+@@ -517,9 +517,9 @@ ResultOrValError<UnpackedPtr<BindGroupDescriptor>> ValidateBindGroupDescriptor(
+ 
+     // Validate individual entries.
+     bool needsCrossBindingValidation = layout->NeedsCrossBindingValidation();
+-    // TODO(https://issues.chromium.org/448578977): Use a more optimized type as 1000 bits on the
+-    // stack is a bit much.
+-    ityp::bitset<BindingNumber, kMaxBindingsPerBindGroup> bindingsSet;
++    // API indices include internal expansion slots for external textures.
++    // Index by validated binding number and keep the bitmap off the stack.
++    std::vector<bool> bindingsSet(device->GetLimits().v1.maxBindingsPerBindGroup);
+     for (auto [i, entry] : Enumerate(descriptor->entries)) {
+         BindingNumber binding = BindingNumber(entry.binding);
+ 
+@@ -532,10 +532,10 @@ ResultOrValError<UnpackedPtr<BindGroupDescriptor>> ValidateBindGroupDescriptor(
+         const BindingInfo& bindingInfo = layout->GetAPIBindingInfo(it->second);
+ 
+         // Check for redundant entries.
+-        DAWN_INVALID_IF(bindingsSet[binding],
++        DAWN_INVALID_IF(bindingsSet[entry.binding],
+                         "In entries[%u], binding index %u already used by a previous entry", i,
+                         binding);
+-        bindingsSet.set(binding);
++        bindingsSet[entry.binding] = true;
+ 
+         // Below this block we validate entries based on the bind group layout, in which
+         // external textures have been expanded into their underlying contents. For this reason
+@@ -601,7 +601,7 @@ ResultOrValError<UnpackedPtr<BindGroupDescriptor>> ValidateBindGroupDescriptor(
+     //  - Each binding must be set at most once
+     //
+     // We don't validate the equality because it wouldn't be possible to cover it with a test.
+-    DAWN_CHECK(bindingsSet.count() == expectedEntryCount);
++    DAWN_CHECK(std::ranges::count(bindingsSet, true) == expectedEntryCount);
+ 
+     if (needsCrossBindingValidation) {
+         // This additional validation is only needed when there are static samplers used with a
+--- a/src/dawn/native/BindGroupLayoutInternal.cpp
++++ b/src/dawn/native/BindGroupLayoutInternal.cpp
+@@ -354,9 +354,9 @@ ResultOrValError<UnpackedPtr<BindGroupLayoutDescriptor>> ValidateBindGroupLayout
+ 
+         BindingNumber bindingNumber = BindingNumber(entry->binding);
+         DAWN_INVALID_IF(
+-            bindingNumber >= kMaxBindingsPerBindGroupTyped,
++            bindingNumber >= BindingNumber(device->GetLimits().v1.maxBindingsPerBindGroup),
+             "On entries[%u]: binding number (%u) exceeds the maxBindingsPerBindGroup limit (%u).",
+-            i, bindingNumber, kMaxBindingsPerBindGroup);
++            i, bindingNumber, device->GetLimits().v1.maxBindingsPerBindGroup);
+ 
+         BindingNumber arraySize{1u};
+         if (entry->bindingArraySize > 1) {
+@@ -367,16 +367,16 @@ ResultOrValError<UnpackedPtr<BindGroupLayoutDescriptor>> ValidateBindGroupLayout
+             DAWN_INVALID_IF(!device->IsToggleEnabled(Toggle::AllowUnsafeAPIs),
+                             "On entries[%u]: use of bindingArraySize > 1 is currently unsafe.", i);
+ 
+-            DAWN_INVALID_IF(arraySize > kMaxBindingsPerBindGroupTyped - bindingNumber,
++            DAWN_INVALID_IF(arraySize > BindingNumber(device->GetLimits().v1.maxBindingsPerBindGroup) - bindingNumber,
+                             "On entries[%u]: binding (%u) + arraySize (%u) is %u which is larger "
+                             "than maxBindingsPerBindGroup (%u).",
+                             i, arraySize, bindingNumber,
+                             uint32_t{arraySize} + uint32_t{bindingNumber},
+-                            kMaxBindingsPerBindGroupTyped);
++                            BindingNumber(device->GetLimits().v1.maxBindingsPerBindGroup));
+         }
+ 
+         // Check that the same binding is not set twice. bindingNumber + arraySize cannot overflow
+-        // as they are both smaller than kMaxBindingsPerBindGroupTyped.
++        // as they are both smaller than BindingNumber(device->GetLimits().v1.maxBindingsPerBindGroup).
+         static_assert(kMaxBindingsPerBindGroup < std::numeric_limits<uint32_t>::max() / 2);
+         for (BindingNumber usedBinding : Range(bindingNumber, bindingNumber + arraySize)) {
+             DAWN_INVALID_IF(bindingMap.contains(usedBinding),
+--- a/src/dawn/native/BindGroupTracker.h
++++ b/src/dawn/native/BindGroupTracker.h
+@@ -34,6 +34,7 @@
+ 
+ #include "partition_alloc/pointers/raw_ptr_exclusion.h"
+ #include "src/dawn/common/Constants.h"
++#include "src/dawn/common/ityp_vector.h"
+ #include "src/dawn/native/BindGroup.h"
+ #include "src/dawn/native/IntegerTypes.h"
+ #include "src/dawn/native/Pipeline.h"
+@@ -72,9 +73,7 @@ class BindGroupTrackerBase {
+         }
+ 
+         mBindGroups[index] = bindGroup;
+-        mDynamicOffsets[index].count = dynamicOffsets.size();
+-        // TODO(https://crbug.com/524406299): Use Span::CopyFrom
+-        std::ranges::copy(dynamicOffsets, mDynamicOffsets[index].offsets.begin());
++        mDynamicOffsets[index].assign(dynamicOffsets.begin(), dynamicOffsets.end());
+     }
+ 
+     void OnSetPipeline(PipelineBase* pipeline) { mPipeline = pipeline; }
+@@ -87,9 +86,7 @@ class BindGroupTrackerBase {
+ 
+     ityp::span<DynamicOffsetsIndex, const BufferDynamicOffset> GetDynamicOffsets(
+         BindGroupIndex index) {
+-        return ityp::span<DynamicOffsetsIndex, const BufferDynamicOffset>(
+-                   mDynamicOffsets[index].offsets)
+-            .first(mDynamicOffsets[index].count);
++        return mDynamicOffsets[index];
+     }
+ 
+     // The Derived class should call this before it applies bind groups.
+@@ -157,13 +154,7 @@ class BindGroupTrackerBase {
+     static constexpr DynamicOffsetsIndex kMaxDynamicOffsetsPerBindGroupTyped{
+         kMaxDynamicOffsetsPerBindGroup};
+ 
+-    struct BindingDynamicOffsets {
+-        ityp::array<DynamicOffsetsIndex, BufferDynamicOffset, kMaxDynamicOffsetsPerBindGroup>
+-            offsets = {};
+-        DynamicOffsetsIndex count = {};
+-    };
+-
+-    PerBindGroup<BindingDynamicOffsets> mDynamicOffsets = {};
++    PerBindGroup<ityp::vector<DynamicOffsetsIndex, BufferDynamicOffset>> mDynamicOffsets;
+ };
+ 
+ }  // namespace dawn::native
+--- a/src/dawn/native/CommandBufferStateTracker.cpp
++++ b/src/dawn/native/CommandBufferStateTracker.cpp
+@@ -434,7 +434,7 @@ MaybeValError CommandBufferStateTracker::ValidateBufferInRangeForVertexBuffer(
+             uint64_t requiredSize = (strideCount - 1u) * arrayStride + vertexBuffer.lastStride;
+             // firstVertex and vertexCount are in uint32_t,
+             // arrayStride must not be larger than kMaxVertexBufferArrayStride, which is
+-            // currently 2048, and vertexBuffer.lastStride = max(attribute.offset +
++            // at most 65532, and vertexBuffer.lastStride = max(attribute.offset +
+             // sizeof(attribute.format)) with attribute.offset being no larger than
+             // kMaxVertexBufferArrayStride, so by doing checks in uint64_t we avoid
+             // overflows.
+@@ -480,7 +480,7 @@ MaybeValError CommandBufferStateTracker::ValidateBufferInRangeForInstanceBuffer(
+             uint64_t requiredSize = (strideCount - 1u) * arrayStride + vertexBuffer.lastStride;
+             // firstInstance and instanceCount are in uint32_t,
+             // arrayStride must not be larger than kMaxVertexBufferArrayStride, which is
+-            // currently 2048, and vertexBuffer.lastStride = max(attribute.offset +
++            // at most 65532, and vertexBuffer.lastStride = max(attribute.offset +
+             // sizeof(attribute.format)) with attribute.offset being no larger than
+             // kMaxVertexBufferArrayStride, so by doing checks in uint64_t we avoid
+             // overflows.
+--- a/src/dawn/native/Limits.h
++++ b/src/dawn/native/Limits.h
+@@ -162,6 +162,8 @@ DAWN_SERIALIZABLE(struct, LimitsForCompilationRequest, LIMITS_FOR_COMPILATION_RE
+ 
+ #define LIMITS_FOR_SHADER_MODULE_PARSE_REQUEST_MEMBERS(X) \
+     X(uint32_t, maxVertexAttributes)                      \
++    X(uint32_t, maxBindGroups)                            \
++    X(uint32_t, maxBindingsPerBindGroup)                   \
+     X(uint32_t, maxInterStageShaderVariables)             \
+     X(uint32_t, maxColorAttachments)
+ 
+--- a/src/dawn/native/Pipeline.cpp
++++ b/src/dawn/native/Pipeline.cpp
+@@ -350,15 +350,15 @@ MaybeValError PipelineBase::ValidateGetBindGroupLayout(BindGroupIndex groupIndex
+     DAWN_TRY(GetDevice()->ValidateObject(mLayout.Get()));
+ 
+     if (mLayout->UsesResourceTable()) {
+-        DAWN_INVALID_IF(groupIndex >= kMaxBindGroupsTyped - BindGroupIndex(1u),
++        DAWN_INVALID_IF(groupIndex >= BindGroupIndex(GetDevice()->GetLimits().v1.maxBindGroups) - BindGroupIndex(1u),
+                         "Bind group layout index (%u) exceeds or equals the maximum number of bind "
+                         "groups (%u) - 1 (one slot reserved for the resource table).",
+-                        groupIndex, kMaxBindGroups);
++                        groupIndex, GetDevice()->GetLimits().v1.maxBindGroups);
+     } else {
+-        DAWN_INVALID_IF(groupIndex >= kMaxBindGroupsTyped,
++        DAWN_INVALID_IF(groupIndex >= BindGroupIndex(GetDevice()->GetLimits().v1.maxBindGroups),
+                         "Bind group layout index (%u) exceeds or equals the maximum number of bind "
+                         "groups (%u).",
+-                        groupIndex, kMaxBindGroups);
++                        groupIndex, GetDevice()->GetLimits().v1.maxBindGroups);
+     }
+     return {};
+ }
+--- a/src/dawn/native/PipelineLayout.cpp
++++ b/src/dawn/native/PipelineLayout.cpp
+@@ -108,14 +108,14 @@ ResultOrValError<UnpackedPtr<PipelineLayoutDescriptor>> ValidatePipelineLayoutDe
+ 
+     // Validation for the bind group layouts.
+     if (usesResourceTable) {
+-        DAWN_INVALID_IF(descriptor->bindGroupLayouts.untyped_size() >= kMaxBindGroups,
++        DAWN_INVALID_IF(descriptor->bindGroupLayouts.untyped_size() >= device->GetLimits().v1.maxBindGroups,
+                         "bindGroupLayoutCount (%i) + 1 for the resource table is larger than the "
+                         "maximum allowed (%i).",
+-                        descriptor->bindGroupLayouts.untyped_size(), kMaxBindGroups);
++                        descriptor->bindGroupLayouts.untyped_size(), device->GetLimits().v1.maxBindGroups);
+     } else {
+-        DAWN_INVALID_IF(descriptor->bindGroupLayouts.untyped_size() > kMaxBindGroups,
++        DAWN_INVALID_IF(descriptor->bindGroupLayouts.untyped_size() > device->GetLimits().v1.maxBindGroups,
+                         "bindGroupLayoutCount (%i) is larger than the maximum allowed (%i).",
+-                        descriptor->bindGroupLayouts.untyped_size(), kMaxBindGroups);
++                        descriptor->bindGroupLayouts.untyped_size(), device->GetLimits().v1.maxBindGroups);
+     }
+ 
+     for (auto [i, bgl] : Enumerate(descriptor->bindGroupLayouts)) {
+--- a/src/dawn/native/ProgrammableEncoder.cpp
++++ b/src/dawn/native/ProgrammableEncoder.cpp
+@@ -148,8 +148,8 @@ MaybeValError ProgrammableEncoder::ValidateSetBindGroup(
+     BindGroupIndex index,
+     BindGroupBase* group,
+     ityp::span<DynamicOffsetsIndex, const BufferDynamicOffset> dynamicOffsets) const {
+-    DAWN_INVALID_IF(index >= kMaxBindGroupsTyped, "Bind group index (%u) exceeds the maximum (%u).",
+-                    index, kMaxBindGroupsTyped);
++    DAWN_INVALID_IF(index >= BindGroupIndex(GetDevice()->GetLimits().v1.maxBindGroups), "Bind group index (%u) exceeds the maximum (%u).",
++                    index, BindGroupIndex(GetDevice()->GetLimits().v1.maxBindGroups));
+ 
+     if (group == nullptr) {
+         uint32_t size = static_cast<uint32_t>(dynamicOffsets.size());
+--- a/src/dawn/native/RenderEncoderBase.cpp
++++ b/src/dawn/native/RenderEncoderBase.cpp
+@@ -653,9 +653,9 @@ void RenderEncoderBase::APISetVertexBuffer(uint32_t slot,
+         this,
+         [&](CommandAllocator* allocator) -> MaybeValError {
+             if (IsValidationEnabled()) {
+-                DAWN_INVALID_IF(slot >= kMaxVertexBuffers,
++                DAWN_INVALID_IF(slot >= GetDevice()->GetLimits().v1.maxVertexBuffers,
+                                 "Vertex buffer slot (%u) is larger the maximum (%u)", slot,
+-                                kMaxVertexBuffers - 1);
++                                GetDevice()->GetLimits().v1.maxVertexBuffers - 1);
+ 
+                 if (buffer == nullptr) {
+                     DAWN_INVALID_IF(offset != 0, "Offset (%u) must be 0 if buffer is null", offset);
+--- a/src/dawn/native/RenderPipeline.cpp
++++ b/src/dawn/native/RenderPipeline.cpp
+@@ -128,19 +128,19 @@ MaybeValError ValidateVertexAttribute(DeviceBase* device,
+     VertexAttributeLocation location(static_cast<uint8_t>(attribute.shaderLocation));
+ 
+     // No underflow is possible because the max vertex format size is smaller than
+-    // kMaxVertexBufferArrayStride.
+-    DAWN_CHECK(kMaxVertexBufferArrayStride >= formatInfo.byteSize);
+-    DAWN_INVALID_IF(attribute.offset > kMaxVertexBufferArrayStride - formatInfo.byteSize,
++    // device->GetLimits().v1.maxVertexBufferArrayStride.
++    DAWN_CHECK(device->GetLimits().v1.maxVertexBufferArrayStride >= formatInfo.byteSize);
++    DAWN_INVALID_IF(attribute.offset > device->GetLimits().v1.maxVertexBufferArrayStride - formatInfo.byteSize,
+                     "Attribute offset (%u) + format size (%u for %s) must be <= the maximum vertex "
+                     "buffer stride (%u). Offsets larger than the maximum vertex buffer stride are "
+                     "accommodated by setting buffer offsets when calling setVertexBuffer, which "
+                     "the attribute offset is added to.",
+                     attribute.offset, formatInfo.byteSize, attribute.format,
+-                    kMaxVertexBufferArrayStride);
++                    device->GetLimits().v1.maxVertexBufferArrayStride);
+ 
+     // No overflow is possible because the offset is already validated to be less
+-    // than kMaxVertexBufferArrayStride.
+-    DAWN_CHECK(attribute.offset < kMaxVertexBufferArrayStride);
++    // than device->GetLimits().v1.maxVertexBufferArrayStride.
++    DAWN_CHECK(attribute.offset < device->GetLimits().v1.maxVertexBufferArrayStride);
+     DAWN_INVALID_IF(
+         vertexBufferStride > 0 && attribute.offset + formatInfo.byteSize > vertexBufferStride,
+         "Attribute offset (%u) + format size (%u for %s) must be <= the vertex buffer stride (%u). "
+@@ -172,9 +172,9 @@ MaybeValError ValidateVertexBufferLayout(DeviceBase* device,
+                                          const EntryPointMetadata& metadata,
+                                          VertexAttributeMask* attributesSetMask) {
+     DAWN_TRY(ValidateVertexStepMode(buffer.stepMode));
+-    DAWN_INVALID_IF(buffer.arrayStride > kMaxVertexBufferArrayStride,
++    DAWN_INVALID_IF(buffer.arrayStride > device->GetLimits().v1.maxVertexBufferArrayStride,
+                     "Vertex buffer arrayStride (%u) is larger than the maximum array stride (%u).",
+-                    buffer.arrayStride, kMaxVertexBufferArrayStride);
++                    buffer.arrayStride, device->GetLimits().v1.maxVertexBufferArrayStride);
+ 
+     DAWN_INVALID_IF(buffer.arrayStride % 4 != 0,
+                     "Vertex buffer arrayStride (%u) is not a multiple of 4.", buffer.arrayStride);
+@@ -996,11 +996,11 @@ RenderPipelineBase::RenderPipelineBase(DeviceBase* device,
+             mAttributeInfos[location].format = attribute.format;
+             // Compute the access boundary of this attribute by adding attribute format size to
+             // attribute offset. Although offset is in uint64_t, such sum must be no larger than
+-            // maxVertexBufferArrayStride (2048), which is promised by the GPUVertexBufferLayout
++            // maxVertexBufferArrayStride, which is promised by the GPUVertexBufferLayout
+             // validation of creating render pipeline. Therefore, calculating in uint16_t will
+             // cause no overflow.
+             uint32_t formatByteSize = GetVertexFormatInfo(attribute.format).byteSize;
+-            DAWN_CHECK(attribute.offset <= 2048);
++            static_assert(kMaxVertexBufferArrayStride <= UINT16_MAX);
+             uint16_t accessBoundary = checked_cast<uint16_t>(attribute.offset + formatByteSize);
+             mVertexBufferInfos[slot].usedBytesInStride =
+                 std::max(mVertexBufferInfos[slot].usedBytesInStride, accessBoundary);
+--- a/src/dawn/native/ShaderModule.cpp
++++ b/src/dawn/native/ShaderModule.cpp
+@@ -1141,9 +1141,9 @@ ResultOrValError<std::unique_ptr<EntryPointMetadata>> ReflectEntryPointUsingTint
+             "Use of binding_array is disabled as an unsafe API.");
+         DAWN_INVALID_IF(info.arraySize == BindingIndex(0u), "binding_array size is 0.");
+         if (DelayedInvalidIf(
+-                info.arraySize >= BindingIndex(kMaxBindingsPerBindGroup),
++                info.arraySize >= BindingIndex(limits.maxBindingsPerBindGroup),
+                 "binding_array size (%u) exceeds the maxBindingsPerBindGroup (%u) - 1.",
+-                info.arraySize, kMaxBindingsPerBindGroup)) {
++                info.arraySize, limits.maxBindingsPerBindGroup)) {
+             continue;
+         }
+ 
+@@ -1225,18 +1225,18 @@ ResultOrValError<std::unique_ptr<EntryPointMetadata>> ReflectEntryPointUsingTint
+         }
+ 
+         BindGroupIndex bindGroupIndex(resource.bind_group);
+-        if (DelayedInvalidIf(bindGroupIndex >= kMaxBindGroupsTyped,
++        if (DelayedInvalidIf(bindGroupIndex >= BindGroupIndex(limits.maxBindGroups),
+                              "The entry-point uses a binding with a group decoration (%u) "
+                              "that exceeds maxBindGroups (%u) - 1.",
+-                             resource.bind_group, kMaxBindGroups)) {
++                             resource.bind_group, limits.maxBindGroups)) {
+             continue;
+         }
+ 
+         BindingNumber bindingNumber(resource.binding);
+         if (DelayedInvalidIf(
+-                bindingNumber >= kMaxBindingsPerBindGroupTyped,
++                bindingNumber >= BindingNumber(limits.maxBindingsPerBindGroup),
+                 "Binding number (%u) exceeds the maxBindingsPerBindGroup limit (%u) - 1.",
+-                uint32_t{bindingNumber}, kMaxBindingsPerBindGroup)) {
++                uint32_t{bindingNumber}, limits.maxBindingsPerBindGroup)) {
+             continue;
+         }
+ 
+--- a/src/dawn/native/vulkan/PhysicalDeviceVk.cpp
++++ b/src/dawn/native/vulkan/PhysicalDeviceVk.cpp
+@@ -815,6 +815,13 @@ MaybeError PhysicalDevice::InitializeSupportedLimitsInternal(wgpu::FeatureLevel
+ 
+     CHECK_AND_SET_V1_MAX_LIMIT(maxImageDimension3D, maxTextureDimension3D);
+     CHECK_AND_SET_V1_MAX_LIMIT(maxImageArrayLayers, maxTextureArrayLayers);
++    // The prefix's SwiftShader stores builtins separately from its 32 location
++    // slots. Reserve one location for fragment pixel center emulation below.
++    const bool safari = IsSwiftshader() && vkLimits.maxDescriptorSetUniformBuffersDynamic == 65535;
++    if (safari) {
++        limits->v1.maxBindingsPerBindGroup = kMaxBindingsPerBindGroup;
++        limits->v1.maxBindGroupsPlusVertexBuffers = kMaxBindGroupsPlusVertexBuffers;
++    }
+     CHECK_AND_SET_V1_MAX_LIMIT(maxBoundDescriptorSets, maxBindGroups);
+     CHECK_AND_SET_V1_MAX_LIMIT(maxDescriptorSetUniformBuffersDynamic,
+                                maxDynamicUniformBuffersPerPipelineLayout);
+@@ -922,11 +929,20 @@ MaybeError PhysicalDevice::InitializeSupportedLimitsInternal(wgpu::FeatureLevel
+             "Insufficient Vulkan limits for maxInterStageShaderVariables");
+     }
+     // Reserve 1 for position and 1 for emulated fragment pixel center.
+-    auto constexpr kNumReservedVariables = 1 + 1;
++    const uint32_t kNumReservedVariables = safari ? 1 : 2;
+     limits->v1.maxInterStageShaderVariables =
+         std::min(vkLimits.maxVertexOutputComponents, vkLimits.maxFragmentInputComponents) / 4 -
+         kNumReservedVariables;
+ 
++    if (!safari) {
++        limits->v1.maxVertexBuffers = std::min(limits->v1.maxVertexBuffers, 8u);
++        limits->v1.maxVertexBufferArrayStride = std::min(limits->v1.maxVertexBufferArrayStride, 2048u);
++        limits->v1.maxSamplersPerShaderStage = std::min(limits->v1.maxSamplersPerShaderStage, 16u);
++        limits->v1.maxStorageBuffersPerShaderStage = std::min(limits->v1.maxStorageBuffersPerShaderStage, 16u);
++        limits->v1.maxStorageTexturesPerShaderStage = std::min(limits->v1.maxStorageTexturesPerShaderStage, 8u);
++        limits->v1.maxUniformBuffersPerShaderStage = std::min(limits->v1.maxUniformBuffersPerShaderStage, 12u);
++    }
++
+     CHECK_AND_SET_V1_MAX_LIMIT(maxComputeSharedMemorySize, maxComputeWorkgroupStorageSize);
+     CHECK_AND_SET_V1_MAX_LIMIT(maxComputeWorkGroupInvocations, maxComputeInvocationsPerWorkgroup);
+     CHECK_AND_SET_V1_MAX_LIMIT(maxComputeWorkGroupSize[0], maxComputeWorkgroupSizeX);

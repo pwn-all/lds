@@ -1,0 +1,248 @@
+Subject: [PATCH] LDS: safari limits
+
+--- a/src/Device/Renderer.cpp
++++ b/src/Device/Renderer.cpp
+@@ -277,7 +277,8 @@ void Renderer::draw(const vk::GraphicsPipeline *pipeline, const vk::DynamicState
+ 	data->rasterizerDiscard = hasRasterizerDiscard;
+ 
+ 	data->descriptorSets = inputs.getDescriptorSets();
+-	data->descriptorDynamicOffsets = inputs.getDescriptorDynamicOffsets();
++	draw->offsets = inputs.getDescriptorDynamicOffsets();
++	data->descriptorDynamicOffsets = draw->offsets.data();
+ 
+ 	for(int i = 0; i < MAX_INTERFACE_COMPONENTS / 4; i++)
+ 	{
+--- a/src/Device/Renderer.hpp
++++ b/src/Device/Renderer.hpp
+@@ -58,7 +58,7 @@ using PrimitiveBatch = std::array<Primitive, MaxBatchSize>;
+ struct DrawData
+ {
+ 	vk::DescriptorSet::Bindings descriptorSets = {};
+-	vk::DescriptorSet::DynamicOffsets descriptorDynamicOffsets = {};
++	const uint32_t *descriptorDynamicOffsets;
+ 
+ 	const void *input[MAX_INTERFACE_COMPONENTS / 4];
+ 	unsigned int robustnessSize[MAX_INTERFACE_COMPONENTS / 4];
+@@ -173,6 +173,8 @@ struct DrawCall
+ 
+ 	vk::Query *occlusionQuery;
+ 
++	// Keep the array alive until the last raster task releases this draw.
++	vk::DescriptorSet::DynamicOffsets offsets;
+ 	DrawData *data;
+ 
+ 	static void processPrimitiveVertices(
+--- a/src/Pipeline/ComputeProgram.cpp
++++ b/src/Pipeline/ComputeProgram.cpp
+@@ -161,7 +161,7 @@ void ComputeProgram::emit(SpirvRoutine *routine)
+ 
+ 	routine->device = device;
+ 	routine->descriptorSets = data + OFFSET(Data, descriptorSets);
+-	routine->descriptorDynamicOffsets = data + OFFSET(Data, descriptorDynamicOffsets);
++	routine->descriptorDynamicOffsets = *Pointer<Pointer<Int>>(data + OFFSET(Data, descriptorDynamicOffsets));
+ 	routine->pushConstants = data + OFFSET(Data, pushConstants);
+ 	routine->constants = device + OFFSET(vk::Device, constants);
+ 	routine->workgroupMemory = workgroupMemory;
+@@ -205,7 +205,7 @@ void ComputeProgram::run(
+ 
+ 	Data data;
+ 	data.descriptorSets = descriptorSets;
+-	data.descriptorDynamicOffsets = descriptorDynamicOffsets;
++	data.descriptorDynamicOffsets = descriptorDynamicOffsets.data();
+ 	data.numWorkgroups[0] = groupCountX;
+ 	data.numWorkgroups[1] = groupCountY;
+ 	data.numWorkgroups[2] = groupCountZ;
+--- a/src/Pipeline/ComputeProgram.hpp
++++ b/src/Pipeline/ComputeProgram.hpp
+@@ -71,7 +71,7 @@ protected:
+ 	struct Data
+ 	{
+ 		vk::DescriptorSet::Bindings descriptorSets;
+-		vk::DescriptorSet::DynamicOffsets descriptorDynamicOffsets;
++		const uint32_t *descriptorDynamicOffsets;
+ 		uint4 numWorkgroups;               // [x, y, z, -]
+ 		uint4 workgroupSize;               // [x, y, z, -]
+ 		uint32_t invocationsPerSubgroup;   // SPIR-V: "SubgroupSize"
+--- a/src/Pipeline/PixelProgram.cpp
++++ b/src/Pipeline/PixelProgram.cpp
+@@ -146,7 +146,7 @@ void PixelProgram::executeShader(Int cMask[4], Int sMask[4], Int zMask[4], const
+ {
+ 	routine.device = device;
+ 	routine.descriptorSets = data + OFFSET(DrawData, descriptorSets);
+-	routine.descriptorDynamicOffsets = data + OFFSET(DrawData, descriptorDynamicOffsets);
++	routine.descriptorDynamicOffsets = *Pointer<Pointer<Int>>(data + OFFSET(DrawData, descriptorDynamicOffsets));
+ 	routine.pushConstants = data + OFFSET(DrawData, pushConstants);
+ 	routine.constants = device + OFFSET(vk::Device, constants);
+ 
+--- a/src/Pipeline/VertexProgram.cpp
++++ b/src/Pipeline/VertexProgram.cpp
+@@ -57,7 +57,7 @@ VertexProgram::VertexProgram(
+ 
+ 	routine.device = device;
+ 	routine.descriptorSets = data + OFFSET(DrawData, descriptorSets);
+-	routine.descriptorDynamicOffsets = data + OFFSET(DrawData, descriptorDynamicOffsets);
++	routine.descriptorDynamicOffsets = *Pointer<Pointer<Int>>(data + OFFSET(DrawData, descriptorDynamicOffsets));
+ 	routine.pushConstants = data + OFFSET(DrawData, pushConstants);
+ 	routine.constants = device + OFFSET(vk::Device, constants);
+ }
+--- a/src/Vulkan/VkCommandBuffer.cpp
++++ b/src/Vulkan/VkCommandBuffer.cpp
+@@ -1784,9 +1784,9 @@ public:
+ 			descriptorSets[firstSet + i] = vk::Cast(pDescriptorSets[i])->getDataAddress();
+ 		}
+ 
+-		for(uint32_t i = 0; i < dynamicOffsetCount; i++)
++		if(dynamicOffsetCount)
+ 		{
+-			dynamicOffsets[firstDynamicOffset + i] = pDynamicOffsets[i];
++			dynamicOffsets.assign(pDynamicOffsets, pDynamicOffsets + dynamicOffsetCount);
+ 		}
+ 	}
+ 
+@@ -1804,9 +1804,14 @@ public:
+ 			pipelineState.descriptorSets[i] = descriptorSets[i];
+ 		}
+ 
+-		for(uint32_t i = firstDynamicOffset; i < firstDynamicOffset + dynamicOffsetCount; i++)
++		auto &offsets = pipelineState.descriptorDynamicOffsets;
++		if(offsets.size() < firstDynamicOffset + dynamicOffsetCount)
+ 		{
+-			pipelineState.descriptorDynamicOffsets[i] = dynamicOffsets[i];
++			offsets.resize(firstDynamicOffset + dynamicOffsetCount);
++		}
++		if(dynamicOffsetCount)
++		{
++			std::copy(dynamicOffsets.begin(), dynamicOffsets.end(), offsets.begin() + firstDynamicOffset);
+ 		}
+ 	}
+ 
+--- a/src/Vulkan/VkConfig.hpp
++++ b/src/Vulkan/VkConfig.hpp
+@@ -82,6 +82,7 @@ constexpr uint32_t STOCK_FRAMEBUFFER_DIM = 8192;
+ constexpr uint32_t STOCK_PER_STAGE_UNIFORM_BUFFERS = 15;
+ constexpr uint32_t MAX_PER_STAGE_UNIFORM_BUFFERS = 17;  // ANGLE keeps one per stage: 16 uniform blocks
+ bool LdsLimits();
++bool LdsSafariGPU();
+ // Local Device Studio (patch 0025): dual-source blending, norm16 texel buffers, SNORM and RGB9E5 colour attachments are
+ // reported only with LDS_SWIFTSHADER_EXT=1 (--lds-swiftshader=ext), read once.
+ bool LdsExt();
+@@ -114,8 +115,8 @@ constexpr uint32_t MAX_UPDATE_AFTER_BIND_DESCRIPTORS = 500000;
+ // GPUs reach them; reported only with LDS_SWIFTSHADER_LIMITS=1 (VkPhysicalDevice.cpp), else the stock values.
+ constexpr uint32_t STOCK_DESCRIPTOR_SET_UNIFORM_BUFFERS_DYNAMIC = 8;
+ constexpr uint32_t STOCK_DESCRIPTOR_SET_STORAGE_BUFFERS_DYNAMIC = 4;
+-constexpr uint32_t MAX_DESCRIPTOR_SET_UNIFORM_BUFFERS_DYNAMIC = 10;
+-constexpr uint32_t MAX_DESCRIPTOR_SET_STORAGE_BUFFERS_DYNAMIC = 8;
++constexpr uint32_t MAX_DESCRIPTOR_SET_UNIFORM_BUFFERS_DYNAMIC = 65535;
++constexpr uint32_t MAX_DESCRIPTOR_SET_STORAGE_BUFFERS_DYNAMIC = 65535;
+ constexpr uint32_t MAX_DESCRIPTOR_SET_COMBINED_BUFFERS_DYNAMIC =
+     MAX_DESCRIPTOR_SET_UNIFORM_BUFFERS_DYNAMIC +
+     MAX_DESCRIPTOR_SET_STORAGE_BUFFERS_DYNAMIC;
+--- a/src/Vulkan/VkDescriptorSet.hpp
++++ b/src/Vulkan/VkDescriptorSet.hpp
+@@ -21,6 +21,7 @@
+ #include <array>
+ #include <cstdint>
+ #include <memory>
++#include <vector>
+ 
+ namespace vk {
+ 
+@@ -39,7 +40,7 @@ class alignas(16) DescriptorSet : public Object<DescriptorSet, VkDescriptorSet>
+ public:
+ 	using Array = std::array<DescriptorSet *, vk::MAX_BOUND_DESCRIPTOR_SETS>;
+ 	using Bindings = std::array<uint8_t *, vk::MAX_BOUND_DESCRIPTOR_SETS>;
+-	using DynamicOffsets = std::array<uint32_t, vk::MAX_DESCRIPTOR_SET_COMBINED_BUFFERS_DYNAMIC>;
++	using DynamicOffsets = std::vector<uint32_t>;
+ 
+ 	static void ContentsChanged(const Array &descriptorSets, const PipelineLayout *layout, Device *device);
+ 	static void PrepareForSampling(const Array &descriptorSets, const PipelineLayout *layout, Device *device);
+--- a/src/Vulkan/VkPhysicalDevice.cpp
++++ b/src/Vulkan/VkPhysicalDevice.cpp
+@@ -794,6 +794,12 @@ bool LdsLimits()
+ 	return on;
+ }
+ 
++bool LdsSafariGPU()
++{
++	static const bool on = LdsLimits() && std::getenv("LDS_SAFARI_GPU");
++	return on;
++}
++
+ bool LdsExt()
+ {
+ 	static const bool on = [] {
+@@ -826,6 +832,7 @@ const VkPhysicalDeviceLimits &PhysicalDevice::getLimits()
+ 	// Patch 0029: 10 dynamic uniform and 8 dynamic storage buffers, 32 vertex attributes (every array of them holds
+ 	// MAX_INTERFACE_COMPONENTS / 4), the fragment stage's storage buffers, storage images and attachments without a
+ 	// combined cap below their sum, 1024 compute invocations per workgroup: WebGPU's highest tiers.
++	static const bool safari = LdsSafariGPU();
+ 	static const bool lds = LdsLimits();
+ 	static const uint32_t framebufferDim = lds ? sw::MAX_FRAMEBUFFER_DIM : vk::STOCK_FRAMEBUFFER_DIM;
+ 	static const float viewportDim = lds ? sw::MAX_VIEWPORT_DIM : vk::STOCK_FRAMEBUFFER_DIM;
+@@ -837,7 +844,7 @@ const VkPhysicalDeviceLimits &PhysicalDevice::getLimits()
+ 		1u << (vk::ImageLevelsCube() - 1),           // maxImageDimensionCube
+ 		vk::ImageArrayLayers(),                      // maxImageArrayLayers
+ 		65536,                                       // maxTexelBufferElements
+-		65536,                                       // maxUniformBufferRange
++		safari ? 0x40000000u : 65536,  // maxUniformBufferRange
+ 		vk::MAX_MEMORY_ALLOCATION_SIZE,              // maxStorageBufferRange
+ 		vk::MAX_PUSH_CONSTANT_SIZE,                  // maxPushConstantsSize
+ 		4096,                                        // maxMemoryAllocationCount
+@@ -846,24 +853,24 @@ const VkPhysicalDeviceLimits &PhysicalDevice::getLimits()
+ 		0,                                           // sparseAddressSpaceSize (unsupported)
+ 		lds ? MAX_BOUND_DESCRIPTOR_SETS : STOCK_BOUND_DESCRIPTOR_SETS,  // maxBoundDescriptorSets
+ 		64,                                          // maxPerStageDescriptorSamplers
+-		lds ? vk::MAX_PER_STAGE_UNIFORM_BUFFERS : vk::STOCK_PER_STAGE_UNIFORM_BUFFERS,  // maxPerStageDescriptorUniformBuffers
+-		30,                                          // maxPerStageDescriptorStorageBuffers
++		safari ? 44u : lds ? vk::MAX_PER_STAGE_UNIFORM_BUFFERS : vk::STOCK_PER_STAGE_UNIFORM_BUFFERS,  // maxPerStageDescriptorUniformBuffers
++		safari ? 44u : 30,  // maxPerStageDescriptorStorageBuffers
+ 		200,                                         // maxPerStageDescriptorSampledImages
+-		16,                                          // maxPerStageDescriptorStorageImages
++		safari ? 44u : 16,  // maxPerStageDescriptorStorageImages
+ 		sw::MAX_COLOR_BUFFERS,                       // maxPerStageDescriptorInputAttachments
+-		200,                                         // maxPerStageResources
++		safari ? 400u : 200,  // maxPerStageResources
+ 		576,                                         // maxDescriptorSetSamplers
+-		90,                                          // maxDescriptorSetUniformBuffers
+-		lds ? MAX_DESCRIPTOR_SET_UNIFORM_BUFFERS_DYNAMIC : STOCK_DESCRIPTOR_SET_UNIFORM_BUFFERS_DYNAMIC,  // maxDescriptorSetUniformBuffersDynamic
+-		96,                                          // maxDescriptorSetStorageBuffers
+-		lds ? MAX_DESCRIPTOR_SET_STORAGE_BUFFERS_DYNAMIC : STOCK_DESCRIPTOR_SET_STORAGE_BUFFERS_DYNAMIC,  // maxDescriptorSetStorageBuffersDynamic
++		safari ? 65535u : 90,  // maxDescriptorSetUniformBuffers
++		safari ? MAX_DESCRIPTOR_SET_UNIFORM_BUFFERS_DYNAMIC : lds ? 10u : STOCK_DESCRIPTOR_SET_UNIFORM_BUFFERS_DYNAMIC,  // maxDescriptorSetUniformBuffersDynamic
++		safari ? 65535u : 96,  // maxDescriptorSetStorageBuffers
++		safari ? MAX_DESCRIPTOR_SET_STORAGE_BUFFERS_DYNAMIC : lds ? 8u : STOCK_DESCRIPTOR_SET_STORAGE_BUFFERS_DYNAMIC,  // maxDescriptorSetStorageBuffersDynamic
+ 		1800,                                        // maxDescriptorSetSampledImages
+ 		144,                                         // maxDescriptorSetStorageImages
+ 		sw::MAX_COLOR_BUFFERS,                       // maxDescriptorSetInputAttachments
+ 		static_cast<uint32_t>(lds ? sw::MAX_INTERFACE_COMPONENTS / 4 : 16),  // maxVertexInputAttributes
+ 		vk::MAX_VERTEX_INPUT_BINDINGS,               // maxVertexInputBindings
+-		2047,                                        // maxVertexInputAttributeOffset
+-		2048,                                        // maxVertexInputBindingStride
++		safari ? 65531u : 2047,  // maxVertexInputAttributeOffset
++		safari ? 65532u : 2048,  // maxVertexInputBindingStride
+ 		sw::MAX_INTERFACE_COMPONENTS,                // maxVertexOutputComponents
+ 		0,                                           // maxTessellationGenerationLevel (unsupported)
+ 		0,                                           // maxTessellationPatchSize (unsupported)
+@@ -881,11 +888,11 @@ const VkPhysicalDeviceLimits &PhysicalDevice::getLimits()
+ 		sw::MAX_INTERFACE_COMPONENTS,                // maxFragmentInputComponents
+ 		sw::MAX_COLOR_BUFFERS,                       // maxFragmentOutputAttachments
+ 		1,                                           // maxFragmentDualSrcAttachments
+-		static_cast<uint32_t>(lds ? 30 + 16 + sw::MAX_COLOR_BUFFERS : 28),  // maxFragmentCombinedOutputResources (storage buffers, images, attachments)
++		safari ? 96u : static_cast<uint32_t>(lds ? 30 + 16 + sw::MAX_COLOR_BUFFERS : 28),  // maxFragmentCombinedOutputResources (storage buffers, images, attachments)
+ 		32768,                                       // maxComputeSharedMemorySize
+ 		{ 65535, 65535, 65535 },                     // maxComputeWorkGroupCount[3]
+ 		lds ? vk::MAX_COMPUTE_WORKGROUP_INVOCATIONS : vk::STOCK_COMPUTE_WORKGROUP_INVOCATIONS,  // maxComputeWorkGroupInvocations
+-		{ lds ? 1024u : 256u, lds ? 1024u : 256u, 64 },  // maxComputeWorkGroupSize[3]
++		{ lds ? 1024u : 256u, lds ? 1024u : 256u, safari ? 1024u : 64u },  // maxComputeWorkGroupSize[3]
+ 		vk::SUBPIXEL_PRECISION_BITS,                 // subPixelPrecisionBits
+ 		8,                                           // subTexelPrecisionBits
+ 		6,                                           // mipmapPrecisionBits
+@@ -902,7 +909,7 @@ const VkPhysicalDeviceLimits &PhysicalDevice::getLimits()
+ 		vk::MIN_MEMORY_MAP_ALIGNMENT,                     // minMemoryMapAlignment
+ 		vk::MIN_TEXEL_BUFFER_OFFSET_ALIGNMENT,            // minTexelBufferOffsetAlignment
+ 		uniformAlignment,                                // minUniformBufferOffsetAlignment
+-		vk::MIN_STORAGE_BUFFER_OFFSET_ALIGNMENT,          // minStorageBufferOffsetAlignment
++		safari ? 32u : vk::MIN_STORAGE_BUFFER_OFFSET_ALIGNMENT,  // minStorageBufferOffsetAlignment
+ 		sw::MIN_TEXEL_OFFSET,                             // minTexelOffset
+ 		sw::MAX_TEXEL_OFFSET,                             // maxTexelOffset
+ 		sw::MIN_TEXEL_OFFSET,                             // minTexelGatherOffset

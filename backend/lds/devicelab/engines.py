@@ -1840,6 +1840,13 @@ def webkit_device(docs: dict[str, DeviceSnapshotDoc], env: dict[str, Any] | None
             out["safari_platform"] = "mac" if plat == "mac" else "ipad" if tablet else "iphone"
         if version >= (27, 2) or modern:
             out["safari272"] = plat
+            gpu_doc = docs.get("gpu") or doc
+            extra = gpu_doc.value("gpu", "extra_parameters")
+            if isinstance(extra, dict) and extra.get("UNIFORM_BUFFER_OFFSET_ALIGNMENT") in (16, 32, 64, 128, 256):
+                out["gpu_uniform_alignment"] = int(extra["UNIFORM_BUFFER_OFFSET_ALIGNMENT"])
+            wgsl = gpu_doc.value("gpu", "webgpu.wgsl_features")
+            if isinstance(wgsl, list):
+                out["wgsl_subgroups"] = "subgroup_id" in wgsl and "subgroup_uniformity" in wgsl
     video = want.get("capabilities.video_codecs") or {}
     audio = want.get("capabilities.audio_codecs") or {}
     mixed = (docs.get("capabilities") or doc).value("capabilities", "media_type_answers") if doc else None

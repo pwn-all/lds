@@ -1,0 +1,97 @@
+Subject: [PATCH] LDS: metal shader options
+
+--- a/Source/ThirdParty/ANGLE/src/compiler/translator/msl/ProgramPrelude.cpp
++++ b/Source/ThirdParty/ANGLE/src/compiler/translator/msl/ProgramPrelude.cpp
+@@ -9,6 +9,7 @@
+ #endif
+ 
+ #include <cctype>
++#include <cstdlib>
+ 
+ #include "compiler/translator/InfoSink.h"
+ #include "compiler/translator/Name.h"
+@@ -1323,26 +1324,40 @@ struct ANGLE_TextureEnv
+ };
+ )")
+ 
+-PROGRAM_PRELUDE_DECLARE(functionConstants,
+-                        R"(
+-#define ANGLE_SAMPLE_COMPARE_GRADIENT_INDEX   0
++void ProgramPrelude::functionConstants()
++{
++    if (!emitGuard(__LINE__))
++    {
++        return;
++    }
++    // Safari uses the sample mask helper path without barycentric inputs.
++    const bool barycentrics = !std::getenv("LDS_SAFARI_GPU");
++    mOut << R"(#define ANGLE_SAMPLE_COMPARE_GRADIENT_INDEX   0
+ #define ANGLE_RASTERIZATION_DISCARD_INDEX     1
+ #define ANGLE_MULTISAMPLED_RENDERING_INDEX    2
+ #define ANGLE_DEPTH_WRITE_ENABLED_INDEX       3
+ #define ANGLE_EMULATE_ALPHA_TO_COVERAGE_INDEX 4
+ #define ANGLE_WRITE_HELPER_SAMPLE_MASK_INDEX  5
+-#define ANGLE_USE_BARYCENTRIC_COORDINATES_FOR_HELPER_INVOCATIONS_INDEX 6
+-
++)";
++    if (barycentrics)
++    {
++        mOut << "#define ANGLE_USE_BARYCENTRIC_COORDINATES_FOR_HELPER_INVOCATIONS_INDEX 6\n";
++    }
++    mOut << R"(
+ constant bool ANGLEUseSampleCompareGradient [[function_constant(ANGLE_SAMPLE_COMPARE_GRADIENT_INDEX)]];
+ constant bool ANGLERasterizerDisabled       [[function_constant(ANGLE_RASTERIZATION_DISCARD_INDEX)]];
+ constant bool ANGLEMultisampledRendering    [[function_constant(ANGLE_MULTISAMPLED_RENDERING_INDEX)]];
+ constant bool ANGLEDepthWriteEnabled        [[function_constant(ANGLE_DEPTH_WRITE_ENABLED_INDEX)]];
+ constant bool ANGLEEmulateAlphaToCoverage   [[function_constant(ANGLE_EMULATE_ALPHA_TO_COVERAGE_INDEX)]];
+ constant bool ANGLEWriteHelperSampleMask    [[function_constant(ANGLE_WRITE_HELPER_SAMPLE_MASK_INDEX)]];
+-constant bool ANGLEUseBarycentricCoordinatesForHelperInvocations [[function_constant(ANGLE_USE_BARYCENTRIC_COORDINATES_FOR_HELPER_INVOCATIONS_INDEX)]];
+-
+-#define ANGLE_ALPHA0
+-)")
++)";
++    if (barycentrics)
++    {
++        mOut << "constant bool ANGLEUseBarycentricCoordinatesForHelperInvocations "
++                "[[function_constant(ANGLE_USE_BARYCENTRIC_COORDINATES_FOR_HELPER_INVOCATIONS_INDEX)]];\n";
++    }
++    mOut << "\n#define ANGLE_ALPHA0\n\n";
++}
+ 
+ PROGRAM_PRELUDE_DECLARE(texelFetch_2D,
+                         R"(
+--- a/Source/ThirdParty/ANGLE/src/compiler/translator/msl/TranslatorMSL.cpp
++++ b/Source/ThirdParty/ANGLE/src/compiler/translator/msl/TranslatorMSL.cpp
+@@ -6,6 +6,8 @@
+ 
+ #include "compiler/translator/msl/TranslatorMSL.h"
+ 
++#include <cstdlib>
++
+ #include "angle_gl.h"
+ #include "common/utilities.h"
+ #include "compiler/translator/ImmutableStringBuilder.h"
+@@ -1407,7 +1409,8 @@ bool TranslatorMSL::translateImpl(TInfoSinkBase &sink,
+         {
+             return false;
+         }
+-        if (usesDerivatives() && !AddHelperBaryCoordRead(*this, *root, symbolTable))
++        if (!std::getenv("LDS_SAFARI_GPU") && usesDerivatives() &&
++            !AddHelperBaryCoordRead(*this, *root, symbolTable))
+         {
+             return false;
+         }
+--- a/Source/ThirdParty/ANGLE/src/libANGLE/Shader.cpp
++++ b/Source/ThirdParty/ANGLE/src/libANGLE/Shader.cpp
+@@ -67,6 +67,11 @@ ShCompileOptions LdsMetalCompileOptions(const Context *context, ShaderType type)
+     options.initOutputVariables           = type != ShaderType::Compute;
+     options.clampPointSize                = true;
+     options.rewriteRowMajorMatrices       = true;
++    if (getenv("LDS_SAFARI_GPU"))
++    {
++        options.emulateAlphaToCoverage = true;
++        options.simplifyLoopConditions = true;
++    }
+     constexpr int kDefaultAttribsBindingIndex  = MAX_VERTEX_ATTRIBS;  // after the vertex buffers
+     options.metal.driverUniformsBindingIndex   = kDefaultAttribsBindingIndex + 1;
+     options.metal.defaultUniformsBindingIndex  = kDefaultAttribsBindingIndex + 3;

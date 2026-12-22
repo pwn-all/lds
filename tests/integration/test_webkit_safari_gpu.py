@@ -164,3 +164,51 @@ def test_webgl_formats_and_flat_interpolation(url):  # noqa: F811
     )
     expected = [True, list(range(0x8C00, 0x8C04)), 4294967294, 16, 511, 15, 0, 0, [True, False, True, True] * 4, 0]
     assert json.loads(out["result"]) == [expected, expected]
+
+MSL = """
+async function run() {
+    const gl = new OffscreenCanvas(4,4).getContext('webgl2');
+    const ext = gl.getExtension('WEBGL_debug_shaders');
+    function translate(type, code) {
+        const s = gl.createShader(type);
+        gl.shaderSource(s, '#version 300 es\\n' + code);
+        gl.compileShader(s);
+        if (!gl.getShaderParameter(s,gl.COMPILE_STATUS)) throw Error(gl.getShaderInfoLog(s));
+        return ext.getTranslatedShaderSource(s);
+    }
+    async function digest(text) {
+        const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+        return [...new Uint8Array(bytes)].map(v => v.toString(16).padStart(2,'0')).join('');
+    }
+    const v = translate(gl.VERTEX_SHADER,
+        'in vec4 p; uniform mat4 m; out vec2 v; void main() { v = p.xy * 0.5 + 0.5; gl_Position = m * p; }');
+    const f = translate(gl.FRAGMENT_SHADER,
+        'precision mediump float; in vec2 v; uniform sampler2D t; out vec4 o;\\n' +
+        'void main() { o = texture(t, v) * vec4(v, sin(v.x * 3.0), 1.0); }');
+    const coord = translate(gl.FRAGMENT_SHADER,
+        'precision highp float; uniform vec4 base; out vec4 result; void main(){ result = base + vec4(dFdx(gl_FragCoord.x)); }');
+    return [await digest(v), await digest(f), coord.includes('ANGLE_flippedFragCoord'),
+            coord.includes('ANGLEEmulateAlphaToCoverage'), coord.includes('BaryCoord')];
+}
+"""
+
+
+def test_debug_shader_translation(url):  # noqa: F811
+    needs("safari_gpu", "0190")
+    out = webkit.run(
+        {},
+        url,
+        action="call_async",
+        script=MSL + BOTH,
+        webgl={"workers": True, "translated_source": "msl"},
+        device={"safari272": "mac", "safari27": "mac"},
+        timeout_ms=60000,
+    )
+    expected = [
+        "b1381b89c9853746ca8e2bf531ce6b7dacbae5e563c9f41cc3e906de1f06321f",
+        "bcdcd45e9740d7e5d414451c0c5426c23a8dc3ff6c9027a200c50cda34e5df9c",
+        True,
+        True,
+        False,
+    ]
+    assert json.loads(out["result"]) == [expected, expected]

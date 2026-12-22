@@ -522,6 +522,16 @@ class WebGPUCaps(Strict):
 
     features: list[str] | None = Field(default=None, max_length=128)  # allow-list (None: no filtering)
     limits: dict[str, int] = Field(default_factory=dict)
+    # SwiftShader execution setting, separate from the Dawn allow-list.
+    subgroup_sizes: tuple[int, int] | None = None
+
+    @field_validator("subgroup_sizes")
+    @classmethod
+    def _sizes(cls, v: tuple[int, int] | None) -> tuple[int, int] | None:
+        if v and (v[0] > v[1] or any(n not in (4, 8, 16, 32, 64, 128) for n in v)):
+            raise ValueError("subgroup sizes must be ordered powers of two from 4 to 128")
+        return v
+
     # navigator.gpu.getPreferredCanvasFormat(); None: the build's own (rgba8unorm on Linux and Android)
     canvas_format: Literal["bgra8unorm", "rgba8unorm"] | None = None
 

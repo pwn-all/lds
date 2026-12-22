@@ -320,7 +320,9 @@ def apply_rows(host: HostInfo) -> list[dict[str, Any]]:
             "webgpu_software" in feats,
             "NATIVE (LDS patch)",
             "SwiftShader's Vulkan adapter where WebGL renders on SwiftShader; reported as a GPU's for GPU identity "
-            "masked or device; subgroups stay its 4 lanes, buffers at most 1 GiB"
+            "masked or device"
+            + (", device subgroup sizes" if "swiftshader_subgroups" in feats else ", 4-lane subgroups")
+            + ", buffers at most 1 GiB"
             if "webgpu_software" in feats
             else "needs the LDS patch feature webgpu_software: without a GPU Chromium offers no WebGPU adapter",
             "" if "webgpu_software" in feats else BUILD_ALT,  # patch 0028

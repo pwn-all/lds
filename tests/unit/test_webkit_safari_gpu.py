@@ -43,3 +43,14 @@ def test_safari_gpu_defaults():
         assert ("LDS_SAFARI_WGSL_SUBGROUPS" in args) == ("safari27" in profile)
         assert args["LDS_SWIFTSHADER_UBO"] == "16"
         assert f"maxDynamicUniformBuffersPerPipelineLayout={dynamic}," in args["LDS_WEBGPU_LIMITS"]
+
+
+def test_webkit_subgroup_widths_require_the_new_driver():
+    have = FEATURES | {"swiftshader_subgroups"}
+    profile = {"safari272": "mac", "safari27": "mac"}
+    env = {"webgpu_caps": {"subgroup_sizes": [16, 32]}}
+    key = "LDS_SWIFTSHADER_SUBGROUPS"
+    assert webkit.engine_env(env, device=profile, features=have)[key] == "16-32"
+    assert webkit.engine_env({}, device=profile, features=have)[key] == "32-32"
+    assert key not in webkit.engine_env(env, device=profile, features=FEATURES)
+    assert key not in webkit.engine_env({"webgpu": "disabled"}, device=profile, features=have)

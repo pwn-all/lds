@@ -679,6 +679,7 @@ NATIVE_FEATURES = frozenset(
         "webgl_max_contexts",  # patch 0021: --lds-webgl-max-contexts
         "media_hw",  # patch 0022: --lds-media-hw
         "packed_targets",  # patch 0164, --lds-swiftshader packed format fallbacks
+        "swiftshader_subgroups",  # patch 0182, --lds-swiftshader=sg<min>-<max>
         "swiftshader_ubo",  # patch 0148: --lds-swiftshader=ubo16,ubo32,ubo64 or ubo128
         "swiftshader_limits",  # patch 0023: --lds-swiftshader=limits, SwiftShader's limits up to the device's
         "swiftshader_fp16",  # patch 0024: --lds-swiftshader=fp16, mediump/lowp in binary16 on SwiftShader
@@ -1784,6 +1785,9 @@ def swiftshader_flags(env: BrowserEnvironmentConfig, features: frozenset[str]) -
             if packed.get(name, metal or (backend == "hlsl:amd" and name == "RGB565")):
                 modes.append(f"rgba8_{suffix}")
     webgpu = env.webgpu_caps if webgpu_software(env, features) else None  # its adapter is SwiftShader's too
+    if webgpu and webgpu.subgroup_sizes and "swiftshader_subgroups" in features:
+        lo, hi = webgpu.subgroup_sizes
+        modes.append(f"sg{lo}-{hi}")
     # limits (and ext) change WebGL's SwiftShader as well: --lds-webgl-caps lowers what the profile names, the
     # validator warns about the rest (webgpu_changes_webgl)
     if (gpu.raises_limits(env.webgl_caps) or gpu.raises_webgpu_limits(webgpu)) and "swiftshader_limits" in features:
@@ -1825,6 +1829,7 @@ def webgpu_caps_doc(env: BrowserEnvironmentConfig, features: frozenset[str]) -> 
     if "webgpu_caps" not in features:
         return None
     doc: dict[str, Any] = env.webgpu_caps.model_dump(exclude_none=True) if env.webgpu_caps else {}
+    doc.pop("subgroup_sizes", None)  # a SwiftShader mode, outside the caps document
     if not doc.get("limits"):
         doc.pop("limits", None)
     ident = env.webgl_identity

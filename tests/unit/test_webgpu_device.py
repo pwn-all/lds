@@ -269,3 +269,34 @@ def test_subgroup_sizes_on_a_gpu_host_are_the_devices_only_where_its_adapter_has
         row = rows["gpu.webgpu.subgroup_sizes"]
         assert (row.plan, row.source) == (want, [16, 16]), row
         assert bool(row.alternative) == (want == "UNSUPPORTED") and ("not probed" in row.reason) == (probed is None)
+
+
+def test_subgroup_widths_select_software_execution_and_keep_host_probes_measured():
+    features = [*G6, "swiftshader_subgroups"]
+    for vendor, arch, expected in (
+        ("apple", "metal-3", [32, 32]),
+        ("arm", "valhall", [16, 16]),
+        ("arm", "gen-5", [16, 16]),
+        ("qualcomm", "adreno-6xx", [32, 64]),
+        ("qualcomm", "adreno-7xx", [64, 128]),
+        ("qualcomm", "adreno-8xx", [64, 64]),
+        ("intel", "gen-12lp", [8, 16]),
+    ):
+        adapter = {"vendor": vendor, "architecture": arch}
+        assert gpu.subgroup_sizes(adapter) is None
+        assert gpu.subgroup_sizes(adapter, defaults=True) == expected
+    for adapter, expected in (
+        ({"vendor": "apple"}, [32, 32]),
+        ({**PIXEL_ADAPTER, "subgroup_min_size": 8}, [8, 16]),
+    ):
+        r, rows = plan(pixel9a(**{"gpu:webgpu.adapter": adapter}), host(no_gpu(), features))
+        row = rows["gpu.webgpu.subgroup_sizes"]
+        assert row.plan == "APPLY" and row.requested == expected
+        assert r.env.webgpu_caps.subgroup_sizes == tuple(expected)
+        mode = f"sg{expected[0]}-{expected[1]}"
+        assert any(mode in f for f in flags(r.env, features))
+        assert not any(mode in f for f in flags(r.env, G6))
+        assert "subgroup_sizes" not in caps_doc(flags(r.env, features))
+    for bad in ((128, 64), (8, 12), (4, 256)):
+        with pytest.raises(ValidationError):
+            WebGPUCaps(subgroup_sizes=bad)

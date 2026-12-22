@@ -425,3 +425,18 @@ def test_vertex_slots_stride_interstage_and_float_rendering(url):  # noqa: F811
         timeout_ms=60000,
     )
     assert json.loads(out["result"]) == [[0x3A00, 0.5]] * 2  # half-precision 0.75 after blending
+
+
+def test_apple_compute_subgroups(url):  # noqa: F811
+    from tests.support.webgpu_execution import SUBGROUPS, expected_subgroups
+
+    needs("swiftshader_subgroups", "0182")
+    result = webkit.run(
+        {"webgpu_caps": {"subgroup_sizes": [32, 32]}},
+        url,
+        action="call_async",
+        script=SUBGROUPS + BOTH,
+        timeout_ms=60000,
+        device={"webgpu": True, "safari272": "mac", "safari27": "mac"},
+    )
+    assert json.loads(result["result"]) == [expected_subgroups(32, 32)] * 2

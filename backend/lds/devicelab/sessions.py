@@ -50,7 +50,7 @@ from lds.media.audio import VirtualAudio
 from lds.models.orm import LabSession
 from lds.platform import cpu_quota
 from lds.runtime import control, display, webkit
-from lds.runtime.browser import emulation
+from lds.runtime.browser import emulation, gpu
 from lds.schemas.camera import CameraBody
 from lds.schemas.environment import BrowserEnvironmentConfig
 from lds.schemas.profile import DEVICE_LABEL, MediaConfig, ProfileCreate
@@ -1436,8 +1436,7 @@ class Sessions:
                 keys += ("webgpu.features", "webgpu.limits")
             seen = {k: doc.value("gpu", k) for k in keys}
             a = doc.value("gpu", "webgpu.adapter") if env.webgpu_caps is None else None
-            sizes = [a.get("subgroup_min_size"), a.get("subgroup_max_size")] if isinstance(a, dict) else []
-            if sizes and all(isinstance(x, int) for x in sizes):  # what gpu.webgpu.subgroup_sizes compares on a GPU
+            if sizes := gpu.subgroup_sizes(a):
                 seen["webgpu.subgroup_sizes"] = sizes
             self.lab.set_webgl_host(build["id"], seen, self.c.browsers.launch_context(env)[0])  # the launch's context
         control_set = {"rate": rate, "rate_1": perf["base"], "rate_r": perf["measured"]} if perf else None

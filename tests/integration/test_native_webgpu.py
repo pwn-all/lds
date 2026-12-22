@@ -454,3 +454,12 @@ async def test_primitive_index_reaches_a_fragment_shader_on_swiftshader():
     assert await run(PRIMITIVE, *SOFT_WEBGPU) == {"has": False}
     got = await run(PRIMITIVE, *SOFT_WEBGPU, "--lds-swiftshader=ext")
     assert got == {"has": True, "both": [50, 100], "second": [0, 50], "instances": [0, 50]}, got
+
+
+@pytest.mark.skipif("swiftshader_subgroups" not in _features(), reason="requires 0182")
+@pytest.mark.parametrize("lo,hi", [(8, 8), (16, 16), (32, 32), (32, 64), (64, 128)])
+async def test_compute_subgroups(lo, hi):
+    from tests.support.webgpu_execution import SUBGROUPS, expected_subgroups
+
+    got = await run(f"({SUBGROUPS})", *SOFT_WEBGPU, f"--lds-swiftshader=sg{lo}-{hi}")
+    assert got == expected_subgroups(lo, hi)

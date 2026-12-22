@@ -1665,8 +1665,12 @@ def _webgpu(env: BrowserEnvironmentConfig, r: Report, ctx: Context) -> None:
             "webgpu_software",
             "WebGPU runs on SwiftShader's Vulkan adapter (no GPU renders here; patch 0028 --lds-webgpu-software, stock "
             "--use-webgpu-adapter=swiftshader) at Chromium's safe level: no unsafe features, the blocklist and "
-            "timestamp quantization stay; compute and rendering are software, slower than a GPU, with SwiftShader's "
-            "4-lane subgroups"
+            "timestamp quantization stay. Compute and rendering run in software"
+            + (
+                f" with subgroup sizes {caps.subgroup_sizes[0]} to {caps.subgroup_sizes[1]}"
+                if caps and caps.subgroup_sizes and "swiftshader_subgroups" in patched
+                else " with 4-lane subgroups"
+            )
             + (
                 "; reported as the identity's GPU: isFallbackAdapter false and no fallback adapter"
                 if ident and ident.mode != "host" and "webgpu_caps" in patched

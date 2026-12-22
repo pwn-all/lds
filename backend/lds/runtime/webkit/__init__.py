@@ -477,7 +477,7 @@ APPLE_MATH = "apple"  # lds-math/libapple.so: with Apple silicon's acosh, asinh 
 # 0182's safari_paths: with LDS_SAFARI_PLATFORM an ellipse is CoreGraphics' four cubics and a stroke hit test is exact.
 # 0180's math_library_apple: 0028's ldsMathLibrary=apple, Math.hypot and CSS hypot() as Apple silicon computes them.
 MANIFEST_FEATURES = frozenset({"apple_icu", "math_library_apple", "form_control_metrics", "capture_speakers",
-                               "webgpu_swiftshader",
+                               "webgpu_swiftshader", "swiftshader_subgroups",
                                "safari_push", "safari_transport", "safari_image_decoder",
                                "webgpu_gpu_process", "webgl_gpu_process", "capture_groups",
                                "noise_audio_realtime", "profile_noise_v3", "profile_noise_v4", "noise_webgl_export",
@@ -836,6 +836,12 @@ def engine_env(
         out["LDS_WEBGL_SWIFTSHADER"] = "1"
     if "webgpu_swiftshader" in features and (webgpu or software):  # its one SwiftShader's
         out.update(swiftshader_env(env))
+        if webgpu and "swiftshader_subgroups" in features:
+            sizes = (env.get("webgpu_caps") or {}).get("subgroup_sizes")
+            if sizes:
+                out["LDS_SWIFTSHADER_SUBGROUPS"] = f"{sizes[0]}-{sizes[1]}"
+            elif device and device.get("safari272"):
+                out["LDS_SWIFTSHADER_SUBGROUPS"] = "32-32"
         if "safari_gpu" in features and device and device.get("safari272") in ("mac", "ios"):
             out["LDS_SAFARI_GPU"] = device["safari272"]
             out["LDS_SWIFTSHADER_UBO"] = str(device.get("gpu_uniform_alignment", 16))

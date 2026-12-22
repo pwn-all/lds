@@ -1,0 +1,622 @@
+LDS-Features: swiftshader_subgroups
+--- a/content/app/lds_switches_g.inc
++++ b/content/app/lds_switches_g.inc
+@@ -32,7 +32,7 @@
+     // extensions (gpu/config/lds_swiftshader.h)
+     {.name = "lds-swiftshader",
+      .problem = [](std::string_view v) {
+-       return gpu::LdsSwiftShaderModes(v) ? nullptr : "expected limits, fp16, ext, rgba8_565, rgba8_4444, rgba8_5551 and at most one of ubo16, ubo32, ubo64, ubo128";
++       return gpu::LdsSwiftShaderModes(v) ? nullptr : "expected limits, fp16, ext, sg<min>-<max>, rgba8_565, rgba8_4444, rgba8_5551 and at most one of ubo16, ubo32, ubo64, ubo128";
+      }},
+     // patch 0027: SwiftShader's filtering weights and transcendental functions as a GPU's
+     {.name = "lds-swiftshader-render",
+--- a/gpu/config/lds_swiftshader.h
++++ b/gpu/config/lds_swiftshader.h
+@@ -140,9 +140,20 @@
+     return modes;
+   }
+   bool alignment = false;
++  bool subgroups = false;
++  constexpr std::string_view sizes[] = {"4", "8", "16", "32", "64", "128"};
+   for (std::string_view m :
+        base::SplitStringPiece(value, ",", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL)) {
+-    if (!std::ranges::contains(kLdsSwiftShaderModes, m)) {
++    if (m.starts_with("sg")) {
++      const auto sep = m.find('-');
++      if (subgroups || sep == m.npos)
++        return std::nullopt;
++      auto lo = std::ranges::find(sizes, m.substr(2, sep - 2));
++      auto hi = std::ranges::find(sizes, m.substr(sep + 1));
++      if (lo > hi || hi == std::end(sizes))
++        return std::nullopt;
++      subgroups = true;
++    } else if (!std::ranges::contains(kLdsSwiftShaderModes, m)) {
+       return std::nullopt;
+     }
+     if (m.starts_with("ubo")) {
+@@ -178,7 +189,10 @@
+   set("rgba8_5551", "LDS_RGBA8_5551");
+   // Patch 0148. Vulkan descriptor offsets, independent of the WebGPU tier.
+   env->UnSetVar("LDS_SWIFTSHADER_UBO");
++  env->UnSetVar("LDS_SWIFTSHADER_SUBGROUPS");
+   for (std::string_view m : modes) {
++    if (m.starts_with("sg"))
++      env->SetVar("LDS_SWIFTSHADER_SUBGROUPS", std::string(m.substr(2)));
+     if (m.starts_with("ubo"))
+       env->SetVar("LDS_SWIFTSHADER_UBO", std::string(m.substr(3)));
+   }
+--- a/lds/g_unittest.cc
++++ b/lds/g_unittest.cc
+@@ -75,14 +75,15 @@
+     EXPECT_EQ(lds::LdsSwitchProblem("lds-swiftshader", good), nullptr) << good;
+   }
+   EXPECT_EQ(gpu::LdsSwiftShaderModes("limits,fp16")->size(), 2u);
+-  for (const char* value : {"ubo16", "ubo32", "limits,ubo64", "ubo128,ext", "rgba8_565", "ubo16,rgba8_4444,rgba8_5551"})
++  for (const char* value : {"ubo16", "ubo32", "limits,ubo64", "ubo128,ext", "rgba8_565", "ubo16,rgba8_4444,rgba8_5551",
++                            "sg8-16", "sg128-128,ext"})
+     EXPECT_EQ(lds::LdsSwitchProblem("lds-swiftshader", value), nullptr);
+   for (const char* bad :
+        {"highp", "limits,", ",fp16", "limits,,fp16", " limits", "LIMITS", "ext,", "extensions",
+-        "ubo8", "ubo16,ubo32", "ubo255", "rgba8_888"}) {
++        "ubo8", "ubo16,ubo32", "ubo255", "rgba8_888", "sg16-8", "sg8-9", "sg4", "sg8-8,sg8-16"}) {
+     EXPECT_FALSE(gpu::LdsSwiftShaderModes(bad).has_value()) << bad;
+     EXPECT_STREQ(lds::LdsSwitchProblem("lds-swiftshader", bad),
+-                 "expected limits, fp16, ext, rgba8_565, rgba8_4444, rgba8_5551 and at most one of ubo16, ubo32, ubo64, ubo128")
++                 "expected limits, fp16, ext, sg<min>-<max>, rgba8_565, rgba8_4444, rgba8_5551 and at most one of ubo16, ubo32, ubo64, ubo128")
+         << bad;
+   }
+ }
+--- a/third_party/swiftshader/src/Pipeline/ComputeProgram.cpp
++++ b/third_party/swiftshader/src/Pipeline/ComputeProgram.cpp
+@@ -112,6 +112,9 @@
+ 	globalInvocationID[1] = SIMD::Int(Extract(localBase, 1)) + localInvocationID[1];
+ 	globalInvocationID[2] = SIMD::Int(Extract(localBase, 2)) + localInvocationID[2];
+ 
++	if(shader->hasBuiltinInput(spv::BuiltInSubgroupId))
++		subgroupIndex = subgroupIndex * SIMD::Width / routine->invocationsPerSubgroup;
++
+ 	routine->localInvocationIndex = localInvocationIndex;
+ 	routine->subgroupIndex = subgroupIndex;
+ 	routine->localInvocationID[0] = localInvocationID[0];
+@@ -159,6 +162,12 @@
+ 	Int firstSubgroup = Arg<6>();
+ 	Int subgroupCount = Arg<7>();
+ 
++	if(shader->getAnalysis().ContainsCollectives && vk::LdsSubgroups().max > uint32_t(SIMD::Width))
++	{
++		routine->slot = std::make_unique<Pointer<Byte>>(workgroupMemory);
++		workgroupMemory = *Pointer<Pointer<Byte>>(workgroupMemory + OFFSET(SubgroupSlot, memory));
++	}
++
+ 	routine->device = device;
+ 	routine->descriptorSets = data + OFFSET(Data, descriptorSets);
+ 	routine->descriptorDynamicOffsets = data + OFFSET(Data, descriptorDynamicOffsets);
+@@ -182,6 +191,9 @@
+ 		auto activeLaneMask = CmpLT(localInvocationIndex, SIMD::Int(invocationsPerWorkgroup));
+ 
+ 		setSubgroupBuiltins(data, routine, workgroupID, localInvocationIndex, subgroupIndex);
++		routine->setInputBuiltin(shader.get(), spv::BuiltInSubgroupLocalInvocationId, [&](const Spirv::BuiltinMapping &builtin, Array<SIMD::Float> &value) {
++			value[builtin.FirstComponent] = As<SIMD::Float>(localInvocationIndex & SIMD::Int(routine->invocationsPerSubgroup - 1));
++		});
+ 
+ 		shader->emit(routine, activeLaneMask, activeLaneMask, descriptorSets);
+ 	}
+@@ -193,15 +205,18 @@
+     const vk::DescriptorSet::DynamicOffsets &descriptorDynamicOffsets,
+     const vk::Pipeline::PushConstantStorage &pushConstants,
+     uint32_t baseGroupX, uint32_t baseGroupY, uint32_t baseGroupZ,
+-    uint32_t groupCountX, uint32_t groupCountY, uint32_t groupCountZ)
++    uint32_t groupCountX, uint32_t groupCountY, uint32_t groupCountZ, uint32_t subgroupSize)
+ {
+ 	uint32_t workgroupSizeX = shader->getWorkgroupSizeX();
+ 	uint32_t workgroupSizeY = shader->getWorkgroupSizeY();
+ 	uint32_t workgroupSizeZ = shader->getWorkgroupSizeZ();
+ 
+-	auto invocationsPerSubgroup = SIMD::Width;
++	const bool collectives = shader->getAnalysis().ContainsCollectives && vk::LdsSubgroups().max > uint32_t(SIMD::Width);
++	auto invocationsPerSubgroup = subgroupSize;
+ 	auto invocationsPerWorkgroup = workgroupSizeX * workgroupSizeY * workgroupSizeZ;
+-	auto subgroupsPerWorkgroup = (invocationsPerWorkgroup + invocationsPerSubgroup - 1) / invocationsPerSubgroup;
++	// The original dispatch loop counts SIMD vectors, independently of
++	// the number of logical subgroups visible to the shader.
++	auto subgroupsPerWorkgroup = (invocationsPerWorkgroup + SIMD::Width - 1) / SIMD::Width;
+ 
+ 	Data data;
+ 	data.descriptorSets = descriptorSets;
+@@ -214,7 +229,7 @@
+ 	data.workgroupSize[2] = workgroupSizeZ;
+ 	data.invocationsPerSubgroup = invocationsPerSubgroup;
+ 	data.invocationsPerWorkgroup = invocationsPerWorkgroup;
+-	data.subgroupsPerWorkgroup = subgroupsPerWorkgroup;
++	data.subgroupsPerWorkgroup = (invocationsPerWorkgroup + subgroupSize - 1) / subgroupSize;
+ 	data.pushConstants = pushConstants;
+ 
+ 	marl::WaitGroup wg;
+@@ -226,13 +241,16 @@
+ 	{
+ 		wg.add(1);
+ 		marl::schedule([this, batchID, groupCount, groupCountX, groupCountY,
+-		                baseGroupZ, baseGroupY, baseGroupX, wg, subgroupsPerWorkgroup,
++		                baseGroupZ, baseGroupY, baseGroupX, wg, subgroupsPerWorkgroup, collectives,
+ 		                &data] {
+ 			// Workaround for the fact that some compilers don't allow batchCount to be captured.
+ 			constexpr uint32_t batchCount = 16;
+ 			defer(wg.done());
+ 			std::vector<uint8_t> workgroupMemory(shader->workgroupMemory.size());
+ 
++			using Coroutine = std::unique_ptr<rr::Stream<SpirvEmitter::YieldResult>>;
++			std::vector<SubgroupSlot> slots(collectives ? subgroupsPerWorkgroup : 0);
++			std::vector<Coroutine> streams(slots.size());
+ 			for(uint32_t groupIndex = batchID; groupIndex < groupCount; groupIndex += batchCount)
+ 			{
+ 				auto modulo = groupIndex;
+@@ -247,7 +265,46 @@
+ 				auto groupX = baseGroupX + groupOffsetX;
+ 				MARL_SCOPED_EVENT("groupX: %d, groupY: %d, groupZ: %d", groupX, groupY, groupZ);
+ 
+-				using Coroutine = std::unique_ptr<rr::Stream<SpirvEmitter::YieldResult>>;
++				if(collectives)
++				{
++					// Begin runs through the first yield. await consumes
++					// that yield and runs to the next one or completion.
++					// An empty mailbox means workgroup barrier or return.
++					const uint32_t vectors = data.invocationsPerSubgroup / SIMD::Width;
++					for(uint32_t i = 0; i < slots.size(); ++i)
++					{
++						slots[i].memory = workgroupMemory.data();
++						streams[i] = (*this)(device, &data, groupX, groupY, groupZ, &slots[i], i, 1);
++					}
++					auto resume = [&](uint32_t i) {
++						slots[i].opcode = 0;
++						SpirvEmitter::YieldResult result;
++						if(streams[i] && !streams[i]->await(result))
++							streams[i].reset();
++					};
++					bool pending;
++					do
++					{
++						for(uint32_t i = 0; i < slots.size(); i += vectors)
++						{
++							uint32_t count = std::min(vectors, uint32_t(slots.size() - i));
++							while(slots[i].opcode)
++							{
++								SubgroupSlot::evaluate(&slots[i], count, data.invocationsPerSubgroup);
++								for(uint32_t j = i; j < i + count; ++j)
++									resume(j);
++							}
++						}
++						// All subgroups have finished this barrier phase.
++						pending = false;
++						for(uint32_t i = 0; i < streams.size(); ++i)
++						{
++							resume(i);
++							pending |= bool(streams[i]);
++						}
++					} while(pending);
++					continue;
++				}
+ 				std::queue<Coroutine> coroutines;
+ 
+ 				if(shader->getAnalysis().ContainsControlBarriers)
+--- a/third_party/swiftshader/src/Pipeline/ComputeProgram.hpp
++++ b/third_party/swiftshader/src/Pipeline/ComputeProgram.hpp
+@@ -61,7 +61,7 @@
+ 	    const vk::DescriptorSet::DynamicOffsets &descriptorDynamicOffsets,
+ 	    const vk::Pipeline::PushConstantStorage &pushConstants,
+ 	    uint32_t baseGroupX, uint32_t baseGroupY, uint32_t baseGroupZ,
+-	    uint32_t groupCountX, uint32_t groupCountY, uint32_t groupCountZ);
++	    uint32_t groupCountX, uint32_t groupCountY, uint32_t groupCountZ, uint32_t subgroupSize);
+ 
+ protected:
+ 	void emit(SpirvRoutine *routine);
+--- a/third_party/swiftshader/src/Pipeline/SpirvShader.cpp
++++ b/third_party/swiftshader/src/Pipeline/SpirvShader.cpp
+@@ -739,6 +739,11 @@
+ 		case spv::OpImageQuerySamples:
+ 		case spv::OpImageRead:
+ 		case spv::OpImageTexelPointer:
++		case spv::OpArrayLength:
++		case spv::OpIsHelperInvocationEXT:
++			DefineResult(insn);
++			break;
++
+ 		case spv::OpGroupNonUniformElect:
+ 		case spv::OpGroupNonUniformAll:
+ 		case spv::OpGroupNonUniformAny:
+@@ -773,9 +778,8 @@
+ 		case spv::OpGroupNonUniformLogicalAnd:
+ 		case spv::OpGroupNonUniformLogicalOr:
+ 		case spv::OpGroupNonUniformLogicalXor:
+-		case spv::OpArrayLength:
+-		case spv::OpIsHelperInvocationEXT:
+-			// Instructions that yield an intermediate value or divergent pointer
++			if(insn.opcode() != spv::OpGroupNonUniformQuadBroadcast && insn.opcode() != spv::OpGroupNonUniformQuadSwap)
++				analysis.ContainsCollectives = true;
+ 			DefineResult(insn);
+ 			break;
+ 
+@@ -809,6 +813,8 @@
+ 
+ 		case spv::OpControlBarrier:
+ 			analysis.ContainsControlBarriers = true;
++			if(GetConstScalarInt(insn.word(1)) == spv::ScopeSubgroup)
++				analysis.ContainsCollectives = true;
+ 			break;
+ 
+ 		case spv::OpExtension:
+--- a/third_party/swiftshader/src/Pipeline/SpirvShader.hpp
++++ b/third_party/swiftshader/src/Pipeline/SpirvShader.hpp
+@@ -570,6 +570,7 @@
+ 	{
+ 		bool ContainsDiscard : 1;  // OpKill, OpTerminateInvocation, or OpDemoteToHelperInvocation
+ 		bool ContainsControlBarriers : 1;
++		bool ContainsCollectives : 1;
+ 		bool NeedsCentroid : 1;
+ 		bool ContainsSampleQualifier : 1;
+ 		bool ContainsImageWrite : 1;
+@@ -1075,6 +1076,7 @@
+ 	enum class YieldResult
+ 	{
+ 		ControlBarrier = 0,
++		Subgroup,
+ 	};
+ 
+ private:
+@@ -1617,6 +1619,17 @@
+ 	const unsigned int multiSampleCount;
+ };
+ 
++// One mailbox for each SIMD vector of a compute workgroup. Coroutine
++// arguments and workgroup memory layout stay unchanged on the fast path.
++struct alignas(16) SubgroupSlot
++{
++	uint32_t input[4][4], result[4][4], index[4];
++	uint32_t active, opcode, operation, components;
++	void *memory;
++
++	static void evaluate(SubgroupSlot *slots, uint32_t count, uint32_t width);
++};
++
+ class SpirvRoutine
+ {
+ 	using Object = Spirv::Object;
+@@ -1664,6 +1677,7 @@
+ 
+ 	Pointer<Byte> device;
+ 	Pointer<Byte> workgroupMemory;
++	std::unique_ptr<Pointer<Byte>> slot;
+ 	Pointer<Pointer<Byte>> descriptorSets;
+ 	Pointer<Int> descriptorDynamicOffsets;
+ 	Pointer<Byte> pushConstants;
+--- a/third_party/swiftshader/src/Pipeline/SpirvShaderControlFlow.cpp
++++ b/third_party/swiftshader/src/Pipeline/SpirvShaderControlFlow.cpp
+@@ -486,7 +486,22 @@
+ 	// Loop body now done.
+ 	// If any lanes are still active, jump back to the loop header,
+ 	// otherwise jump to the merge block.
+-	Nucleus::createCondBr(AnyTrue(loopActiveLaneMask).value(), headerBasicBlock, mergeBasicBlock);
++	if(routine->slot)
++	{
++		// Branches are predicated, so even a vector with mask zero visits
++		// every instruction. Keep loop backedges in lockstep as well. This
++		// separates dynamic instances even for nested loops and early exits.
++		auto &slot = *routine->slot;
++		*Pointer<Int>(slot + OFFSET(SubgroupSlot, active)) = SignMask(loopActiveLaneMask);
++		*Pointer<Int>(slot + OFFSET(SubgroupSlot, opcode)) = int(spv::OpLoopMerge);
++		Yield(YieldResult::Subgroup);
++		Int more = *Pointer<Int>(slot + OFFSET(SubgroupSlot, result));
++		Nucleus::createCondBr((more != 0).value(), headerBasicBlock, mergeBasicBlock);
++	}
++	else
++	{
++		Nucleus::createCondBr(AnyTrue(loopActiveLaneMask).value(), headerBasicBlock, mergeBasicBlock);
++	}
+ 
+ 	// Continue emitting from the merge block.
+ 	Nucleus::setInsertBlock(mergeBasicBlock);
+@@ -641,6 +656,11 @@
+ 		Yield(YieldResult::ControlBarrier);
+ 		break;
+ 	case spv::ScopeSubgroup:
++		if(routine->slot)
++		{
++			*Pointer<Int>(*routine->slot + OFFSET(SubgroupSlot, opcode)) = int(spv::OpControlBarrier);
++			Yield(YieldResult::Subgroup);
++		}
+ 		break;
+ 	default:
+ 		// See Vulkan 1.1 spec, Appendix A, Validation Rules within a Module.
+--- a/third_party/swiftshader/src/Pipeline/SpirvShaderGroup.cpp
++++ b/third_party/swiftshader/src/Pipeline/SpirvShaderGroup.cpp
+@@ -18,6 +18,148 @@
+ 
+ namespace sw {
+ 
++// The coroutine scheduler serializes accesses to these slots. Lane numbers
++// are relative to this subgroup, even in the final partial workgroup.
++void SubgroupSlot::evaluate(SubgroupSlot *slots, uint32_t count, uint32_t width)
++{
++	using namespace spv;
++	const auto op = Op(slots->opcode);
++	if(op == OpControlBarrier) return;
++	if(op == OpLoopMerge)
++	{
++		uint32_t more = 0;
++		for(uint32_t i = 0; i < count; ++i) more |= slots[i].active;
++		for(uint32_t i = 0; i < count; ++i) slots[i].result[0][0] = more;
++		return;
++	}
++
++	auto active = [&](uint32_t i) {
++		return i < count * 4 && (slots[i / 4].active & (1u << (i % 4)));
++	};
++	auto read = [&](uint32_t i, uint32_t c) { return slots[i / 4].input[c][i % 4]; };
++	auto write = [&](uint32_t i, uint32_t c, uint32_t value) { slots[i / 4].result[c][i % 4] = value; };
++	auto each = [&](auto f) {
++		for(uint32_t i = 0; i < count * 4; ++i)
++			if(active(i)) f(i);
++	};
++	uint32_t first = 0;
++	while(first < count * 4 && !active(first)) ++first;
++	if(first == count * 4) return;
++	const auto mode = GroupOperation(slots->operation);
++	const auto components = slots->components;
++	switch(op)
++	{
++	case OpGroupNonUniformElect:
++		each([&](uint32_t i) { write(i, 0, i == first ? ~0u : 0); });
++		return;
++	case OpGroupNonUniformBallot:
++		{
++			uint32_t bits[4] = {};
++			each([&](uint32_t i) {
++				if(read(i, 0)) bits[i / 32] |= 1u << (i % 32);
++			});
++			each([&](uint32_t i) {
++				for(uint32_t c = 0; c < 4; ++c) write(i, c, bits[c]);
++			});
++			return;
++		}
++	case OpGroupNonUniformInverseBallot:
++	case OpGroupNonUniformBallotBitExtract:
++	case OpGroupNonUniformBallotBitCount:
++	case OpGroupNonUniformBallotFindLSB:
++	case OpGroupNonUniformBallotFindMSB:
++		each([&](uint32_t i) {
++			auto bit = [&](uint32_t j) {
++				return j < 128 && ((read(i, j / 32) >> (j % 32)) & 1u);
++			};
++			uint32_t r = 0;
++			if(op == OpGroupNonUniformInverseBallot) r = bit(i) ? ~0u : 0;
++			else if(op == OpGroupNonUniformBallotBitExtract) r = bit(slots[i / 4].index[i % 4]) ? ~0u : 0;
++			else
++			{
++				auto end = mode == GroupOperationReduce ? width : i + (mode == GroupOperationInclusiveScan);
++				for(uint32_t j = 0; j < end; ++j)
++				{
++					if(!bit(j)) continue;
++					if(op == OpGroupNonUniformBallotBitCount) ++r;
++					else r = j;
++					if(op == OpGroupNonUniformBallotFindLSB) break;
++				}
++			}
++			write(i, 0, r);
++		});
++		return;
++	case OpGroupNonUniformAllEqual:
++		{
++			bool same = true;
++			each([&](uint32_t i) {
++				for(uint32_t c = 0; c < components; ++c) same &= read(i, c) == read(first, c);
++			});
++			each([&](uint32_t i) { write(i, 0, same ? ~0u : 0); });
++			return;
++		}
++	case OpGroupNonUniformBroadcast:
++	case OpGroupNonUniformBroadcastFirst:
++	case OpGroupNonUniformShuffle:
++	case OpGroupNonUniformShuffleXor:
++	case OpGroupNonUniformShuffleUp:
++	case OpGroupNonUniformShuffleDown:
++		each([&](uint32_t i) {
++			uint32_t j = slots[i / 4].index[i % 4];
++			if(op == OpGroupNonUniformBroadcastFirst) j = first;
++			if(op == OpGroupNonUniformShuffleXor) j ^= i;
++			if(op == OpGroupNonUniformShuffleUp) j = i - j;
++			if(op == OpGroupNonUniformShuffleDown) j += i;
++			for(uint32_t c = 0; c < components; ++c)
++				write(i, c, active(j) ? read(j, c) : 0);
++		});
++		return;
++	default: break;
++	}
++
++	// Work in lane order. Unsigned operations also implement signed
++	// wraparound. Floating-point operands use SwiftShader's f32 registers.
++	for(uint32_t c = 0; c < components; ++c)
++	{
++		auto fold = [&](uint32_t acc, auto combine) {
++			each([&](uint32_t i) {
++				if(mode == GroupOperationExclusiveScan) write(i, c, acc);
++				acc = combine(acc, read(i, c));
++				if(mode == GroupOperationInclusiveScan) write(i, c, acc);
++			});
++			if(mode == GroupOperationReduce)
++				each([&](uint32_t i) { write(i, c, acc); });
++		};
++		auto floats = [&](float identity, auto combine) {
++			fold(bit_cast<uint32_t>(identity), [&](uint32_t a, uint32_t b) {
++				return bit_cast<uint32_t>(combine(bit_cast<float>(a), bit_cast<float>(b)));
++			});
++		};
++		switch(op)
++		{
++		case OpGroupNonUniformIAdd: fold(0, [](auto a, auto b) { return a + b; }); break;
++		case OpGroupNonUniformIMul: fold(1, [](auto a, auto b) { return a * b; }); break;
++		case OpGroupNonUniformUMin: fold(~0u, [](auto a, auto b) { return std::min(a, b); }); break;
++		case OpGroupNonUniformUMax: fold(0, [](auto a, auto b) { return std::max(a, b); }); break;
++		case OpGroupNonUniformSMin: fold(INT32_MAX, [](auto a, auto b) { return int32_t(a) < int32_t(b) ? a : b; }); break;
++		case OpGroupNonUniformSMax: fold(0x80000000u, [](auto a, auto b) { return int32_t(a) > int32_t(b) ? a : b; }); break;
++		case OpGroupNonUniformFAdd: floats(0, [](float a, float b) { return a + b; }); break;
++		case OpGroupNonUniformFMul: floats(1, [](float a, float b) { return a * b; }); break;
++		case OpGroupNonUniformFMin: floats(INFINITY, [](float a, float b) { return std::fmin(a, b); }); break;
++		case OpGroupNonUniformFMax: floats(-INFINITY, [](float a, float b) { return std::fmax(a, b); }); break;
++		case OpGroupNonUniformAll:
++		case OpGroupNonUniformLogicalAnd:
++		case OpGroupNonUniformBitwiseAnd: fold(~0u, [](auto a, auto b) { return a & b; }); break;
++		case OpGroupNonUniformAny:
++		case OpGroupNonUniformLogicalOr:
++		case OpGroupNonUniformBitwiseOr: fold(0, [](auto a, auto b) { return a | b; }); break;
++		case OpGroupNonUniformLogicalXor:
++		case OpGroupNonUniformBitwiseXor: fold(0, [](auto a, auto b) { return a ^ b; }); break;
++		default: UNREACHABLE("Unknown subgroup operation");
++		}
++	}
++}
++
+ // Template function to perform a binary group operation.
+ // |TYPE| should be the type of the binary operation (as a SIMD::<ScalarType>).
+ // |I| should be a type suitable to initialize the identity value.
+@@ -75,6 +217,30 @@
+ 
+ 	auto &dst = createIntermediate(resultId, type.componentCount);
+ 
++	const auto op = insn.opcode();
++	if(routine->slot && op != spv::OpGroupNonUniformQuadSwap && op != spv::OpGroupNonUniformQuadBroadcast)
++	{
++		auto &slot = *routine->slot;
++		*Pointer<Int>(slot + OFFSET(SubgroupSlot, active)) = SignMask(activeLaneMask());
++		*Pointer<Int>(slot + OFFSET(SubgroupSlot, opcode)) = int(op);
++		bool grouped = op == spv::OpGroupNonUniformBallotBitCount ||
++		               (op >= spv::OpGroupNonUniformIAdd && op <= spv::OpGroupNonUniformLogicalXor);
++		*Pointer<Int>(slot + OFFSET(SubgroupSlot, operation)) = grouped ? int(insn.word(4)) : int(spv::GroupOperationReduce);
++		if(op != spv::OpGroupNonUniformElect)
++		{
++			Operand value(shader, *this, insn.word(grouped ? 5 : 4));
++			*Pointer<Int>(slot + OFFSET(SubgroupSlot, components)) = int(value.componentCount);
++			for(uint32_t c = 0; c < value.componentCount; ++c)
++				Pointer<SIMD::UInt>(slot + OFFSET(SubgroupSlot, input))[c] = value.UInt(c);
++			if(!grouped && insn.wordCount() > 5)
++				*Pointer<SIMD::UInt>(slot + OFFSET(SubgroupSlot, index)) = Operand(shader, *this, insn.word(5)).UInt(0);
++		}
++		Yield(YieldResult::Subgroup);
++		for(uint32_t c = 0; c < type.componentCount; ++c)
++			dst.move(c, RValue<SIMD::UInt>(Pointer<SIMD::UInt>(slot + OFFSET(SubgroupSlot, result))[c]));
++		return;
++	}
++
+ 	switch(insn.opcode())
+ 	{
+ 	case spv::OpGroupNonUniformElect:
+--- a/third_party/swiftshader/src/Vulkan/VkConfig.hpp
++++ b/third_party/swiftshader/src/Vulkan/VkConfig.hpp
+@@ -120,6 +120,14 @@
+ constexpr uint32_t STOCK_COMPUTE_WORKGROUP_INVOCATIONS = 256;
+ constexpr uint32_t MAX_COMPUTE_WORKGROUP_INVOCATIONS = 1024;  // workgroups run as coroutines of subgroups: any size
+ 
++// Patch 0182. The default follows Dawn's Vulkan compute selection.
++struct SubgroupSizes
++{
++	uint32_t min, max;
++	uint32_t preferred() const { return 2 * min <= max ? 2 * min : min; }
++};
++SubgroupSizes LdsSubgroups();
++
+ constexpr size_t MAX_INLINE_UNIFORM_BLOCK_SIZE = 256;
+ 
+ constexpr float MAX_POINT_SIZE = 1023.0;
+--- a/third_party/swiftshader/src/Vulkan/VkPhysicalDevice.cpp
++++ b/third_party/swiftshader/src/Vulkan/VkPhysicalDevice.cpp
+@@ -1046,10 +1046,30 @@
+ 	getProtectedMemoryProperties(properties);
+ }
+ 
++SubgroupSizes LdsSubgroups()
++{
++	static const auto sizes = []() -> SubgroupSizes {
++		const char *s = std::getenv("LDS_SWIFTSHADER_SUBGROUPS");
++		if(s)
++		{
++			char *end = nullptr;
++			auto lo = std::strtoul(s, &end, 10);
++			if(*end == '-' && lo >= 4 && lo <= 128 && !(lo & (lo - 1)))
++			{
++				auto hi = std::strtoul(end + 1, &end, 10);
++				if(!*end && hi >= lo && hi <= 128 && !(hi & (hi - 1)))
++					return { uint32_t(lo), uint32_t(hi) };
++			}
++		}
++		return { uint32_t(sw::SIMD::Width), uint32_t(sw::SIMD::Width) };
++	}();
++	return sizes;
++}
++
+ template<typename T>
+ static void getSubgroupProperties(T *properties)
+ {
+-	properties->subgroupSize = sw::SIMD::Width;
++	properties->subgroupSize = LdsSubgroups().preferred();
+ 	properties->supportedStages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
+ 	properties->supportedOperations =
+ 	    VK_SUBGROUP_FEATURE_BASIC_BIT |
+@@ -1433,12 +1453,14 @@
+ {
+ 	VkPhysicalDeviceSubgroupProperties subgroupProperties = {};
+ 	getSubgroupProperties(&subgroupProperties);
+-	properties->minSubgroupSize = subgroupProperties.subgroupSize;
+-	properties->maxSubgroupSize = subgroupProperties.subgroupSize;
++	properties->minSubgroupSize = LdsSubgroups().min;
++	properties->maxSubgroupSize = LdsSubgroups().max;
+ 	properties->maxComputeWorkgroupSubgroups = (vk::LdsLimits() ? vk::MAX_COMPUTE_WORKGROUP_INVOCATIONS
+ 	                                                             : vk::STOCK_COMPUTE_WORKGROUP_INVOCATIONS) /
+ 	                                           properties->minSubgroupSize;
+-	properties->requiredSubgroupSizeStages = subgroupProperties.supportedStages;
++	properties->requiredSubgroupSizeStages = LdsSubgroups().max == uint32_t(sw::SIMD::Width)
++	                                             ? subgroupProperties.supportedStages
++	                                             : VK_SHADER_STAGE_COMPUTE_BIT;
+ }
+ 
+ void PhysicalDevice::getProperties(VkPhysicalDeviceSubgroupSizeControlProperties *properties) const
+--- a/third_party/swiftshader/src/Vulkan/VkPipeline.cpp
++++ b/third_party/swiftshader/src/Vulkan/VkPipeline.cpp
+@@ -686,6 +686,21 @@
+ 	shader = std::make_shared<sw::SpirvShader>(stage.stage, stage.pName, spirv,
+ 	                                           nullptr, 0, nullptr, stageRobustBufferAccess);
+ 
++	// The cached routine accepts the subgroup size as dispatch data.
++	auto sizes = LdsSubgroups();
++	subgroupSize = sizes.preferred();
++	if(auto required = vk::GetExtendedStruct<VkPipelineShaderStageRequiredSubgroupSizeCreateInfo>(
++	       stage.pNext, VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO))
++	{
++		auto n = required->requiredSubgroupSize;
++		if(n < sizes.min || n > sizes.max || (n & (n - 1)))
++			return VK_ERROR_FEATURE_NOT_PRESENT;
++		subgroupSize = n;
++	}
++	if((stage.flags & VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT) &&
++	   shader->getWorkgroupSizeX() % subgroupSize != 0)
++		return VK_ERROR_FEATURE_NOT_PRESENT;
++
+ 	const PipelineCache::ComputeProgramKey programKey(shader->getIdentifier(), layout->identifier);
+ 
+ 	if(pPipelineCache)
+@@ -715,7 +730,7 @@
+ 	program->run(
+ 	    descriptorSetObjects, descriptorSets, descriptorDynamicOffsets, pushConstants,
+ 	    baseGroupX, baseGroupY, baseGroupZ,
+-	    groupCountX, groupCountY, groupCountZ);
++	    groupCountX, groupCountY, groupCountZ, subgroupSize);
+ }
+ 
+ }  // namespace vk
+--- a/third_party/swiftshader/src/Vulkan/VkPipeline.hpp
++++ b/third_party/swiftshader/src/Vulkan/VkPipeline.hpp
+@@ -150,6 +150,7 @@
+ protected:
+ 	std::shared_ptr<sw::SpirvShader> shader;
+ 	std::shared_ptr<sw::ComputeProgram> program;
++	uint32_t subgroupSize = 0;
+ };
+ 
+ static inline Pipeline *Cast(VkPipeline object)

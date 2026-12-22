@@ -105,6 +105,8 @@ WEBGPU_PROBE = """
       webgpu.adapter = {vendor: s('vendor'), architecture: s('architecture'), device: s('device'),
         description: s('description'), is_fallback: typeof i.isFallbackAdapter === 'boolean' ? i.isFallbackAdapter
           : (adapter.isFallbackAdapter ?? null)};
+      if (typeof i.subgroupMinSize === 'number' && typeof i.subgroupMaxSize === 'number')
+        webgpu.subgroups = [i.subgroupMinSize, i.subgroupMaxSize];
       webgpu.features = [...adapter.features].sort();
       webgpu.limits = {};
       for (const k in adapter.limits) if (typeof adapter.limits[k] === 'number') webgpu.limits[k] = adapter.limits[k];
@@ -350,6 +352,7 @@ PROBE = (
     'gpu.webgl.unmasked_renderer': dbg ? String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL)) : null,
     'gpu.webgpu.readback': webgpuState, 'gpu.webgpu.canvas': webgpuCanvasState, 'gpu.webgpu': webgpu.available,
     'gpu.webgpu.adapter': webgpu.adapter ?? null, 'gpu.webgpu.features': webgpu.features ?? null,
+    'gpu.webgpu.subgroup_sizes': webgpu.subgroups ?? null,
     'gpu.webgpu.canvas_format': webgpu.format ?? null,
     ...Object.fromEntries(Object.entries(webgpu.limits || {}).map(([k, v]) => ['gpu.webgpu.limits.' + k, v])),
     'gpu.webgl.masked': !!gl && !dbg, 'fonts.families': fonts, apis,
@@ -596,6 +599,7 @@ OBSERVED: dict[str, tuple[Adapter, str]] = {
     "gpu.webgpu": ("webgl", "webgpu"),
     "gpu.webgpu.adapter": ("webgl", "webgl_identity"),
     "gpu.webgpu.features": ("webgl", "webgpu_caps"),
+    "gpu.webgpu.subgroup_sizes": ("webgl", "webgpu_caps"),
     **{f"gpu.webgpu.limits.{n}": ("webgl", "webgpu_caps") for n in WEBGPU_LIMITS},
     "gpu.webgpu.canvas_format": ("webgl", "webgpu_caps"),
 }
@@ -864,6 +868,9 @@ WEBGPU_OFF = (
 )
 # WebGPU rows whose reason is their parameter's, not their key's (plan_reason), by mechanism
 WEBGPU_ROWS = {
+    "gpu.webgpu.subgroup_sizes": {
+        PATCHED: "LDS_SWIFTSHADER_SUBGROUPS selects the prefix's WebGPU execution widths (0182)"
+    },
     "gpu.webgpu.adapter": {
         OWN: "WebKit's own GPUAdapterInfo: 'apple' in every field (the first word of 'Apple GPU', as Safari reports on "
         "every Apple device) and isFallbackAdapter false; LDS passes nothing",
@@ -991,6 +998,8 @@ def applies(
         return None  # its optional patch is not in the library: nothing is passed (webkit._launch)
     if key == "webgl":  # gpu.backend: 0071's SwiftShader (LDS_WEBGL_SWIFTSHADER) or the port's stock backend
         return PATCHED if requested in ("gpu", "swiftshader") and "webgl_swiftshader" in features else None
+    if parameter == "gpu.webgpu.subgroup_sizes" and "swiftshader_subgroups" not in features:
+        return None
     if parameter == "gpu.webgpu.adapter":  # another name than WebKit's own: LDS_WEBGPU_ADAPTER (0068)
         return MECHANISM[key] if "webgpu_caps" in features else None
     if key in MECHANISM and parameter not in NOT_APPLIED_PARAMETER:
@@ -2205,6 +2214,9 @@ def webkit_expectations(docs: dict[str, DeviceSnapshotDoc]) -> dict[str, Any]:
     limits = merge_limits(v("gpu", "webgl.limits"), v("gpu", "webgl2.limits"))  # as the resolver plans them
     out.update({f"gpu.webgl.limits.{n}": limits.get(n) for n in LIMIT_NAMES})
     out["gpu.webgpu"] = v("gpu", "webgpu.available")
+    adapter = v("gpu", "webgpu.adapter")
+    if isinstance(adapter, dict):
+        out["gpu.webgpu.subgroup_sizes"] = [adapter.get(k) for k in ("subgroup_min_size", "subgroup_max_size")]
     gpu_limits = v("gpu", "webgpu.limits") if isinstance(v("gpu", "webgpu.limits"), dict) else {}
     out.update({f"gpu.webgpu.limits.{n}": gpu_limits.get(n) for n in WEBGPU_LIMITS})
     apis = v("capabilities", "apis") or {}

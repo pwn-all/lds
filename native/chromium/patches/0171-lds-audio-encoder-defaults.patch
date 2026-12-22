@@ -1,0 +1,101 @@
+LDS-Features: audio_encoder_defaults
+--- a/third_party/blink/renderer/modules/mediarecorder/media_recorder_handler.cc
++++ b/third_party/blink/renderer/modules/mediarecorder/media_recorder_handler.cc
+@@ -5,6 +5,7 @@
+ #include "third_party/blink/renderer/modules/mediarecorder/media_recorder_handler.h"
+ 
+ #include <algorithm>
++#include <array>
+ #include <cmath>
+ #include <memory>
+ #include <string>
+@@ -12,6 +13,7 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "third_party/blink/public/common/lds_api_platform.h"
+ #include "base/compiler_specific.h"
+ #include "base/feature_list.h"
+ #include "base/functional/bind.h"
+@@ -607,6 +609,15 @@
+           media::MFAudioEncoder::ClampAccCodecBitrate(audio_bits_per_second_);
+       recorder_->UpdateAudioBitrate(audio_bits_per_second_);
+     }
++#else
++    if (lds::GetApiPlatform() == lds::ApiPlatform::kWin &&
++        audio_bits_per_second_ != 0u) {
++      // Match MFAudioEncoder::ClampAccCodecBitrate before starting the track.
++      constexpr std::array<uint32_t, 4> rates = {96000, 128000, 160000, 192000};
++      auto rate = std::ranges::lower_bound(rates, audio_bits_per_second_);
++      audio_bits_per_second_ = rate == rates.end() ? rates.back() : *rate;
++      recorder_->UpdateAudioBitrate(audio_bits_per_second_);
++    }
+ #endif
+   } else if (timeslice_.is_max() &&
+              base::FeatureList::IsEnabled(kMediaRecorderSeekableWebm)) {
+--- a/third_party/blink/renderer/modules/webcodecs/audio_encoder.cc
++++ b/third_party/blink/renderer/modules/webcodecs/audio_encoder.cc
+@@ -20,6 +20,7 @@
+ #include "media/base/offloading_audio_encoder.h"
+ #include "media/mojo/clients/mojo_audio_encoder.h"
+ #include "media/mojo/mojom/interface_factory.mojom.h"
++#include "third_party/blink/public/common/lds_api_platform.h"
+ #include "third_party/blink/public/common/thread_safe_browser_interface_broker_proxy.h"
+ #include "third_party/blink/public/mojom/use_counter/metrics/web_feature.mojom-blink.h"
+ #include "third_party/blink/public/platform/platform.h"
+@@ -53,6 +54,10 @@
+ constexpr uint32_t kDefaultOpusComplexity = 9;
+ #endif
+ 
++uint32_t DefaultOpusComplexity() {
++  return lds::ApiPlatformIsAndroid() ? 5u : kDefaultOpusComplexity;
++}
++
+ template <typename T>
+ bool VerifyParameterValues(const T& value,
+                            String error_message_base_base,
+@@ -113,7 +118,7 @@
+     AudioEncoderTraits::ParsedConfig* result,
+     ExceptionState& exception_state) {
+   constexpr uint32_t kComplexityUpperBound = 10;
+-  uint32_t complexity = opus_config->getComplexityOr(kDefaultOpusComplexity);
++  uint32_t complexity = opus_config->getComplexityOr(DefaultOpusComplexity());
+   if (complexity > kComplexityUpperBound) {
+     exception_state.ThrowTypeError(
+         ExceptionMessages::IndexExceedsMaximumBound<uint32_t>(
+@@ -333,18 +338,15 @@
+                                    js_error_message)) {
+           return false;
+         }
+-#if BUILDFLAG(IS_WIN)
+-        if (config->options.bitrate.has_value()) {
+-          if (!VerifyParameterValues(
+-                  config->options.bitrate.value(), "Unsupported bitrate.",
+-                  {96000, 128000, 160000, 192000}, js_error_message)) {
+-            return false;
+-          }
++        if ((BUILDFLAG(IS_WIN) ||
++             lds::GetApiPlatform() == lds::ApiPlatform::kWin) &&
++            config->options.bitrate.has_value() &&
++            !VerifyParameterValues(config->options.bitrate.value(),
++                                   "Unsupported bitrate.",
++                                   {96000, 128000, 160000, 192000},
++                                   js_error_message)) {
++          return false;
+         }
+-#else
+-        // Other platforms vary in their bitrate support, so we can't provide
+-        // an accurate answer here.
+-#endif
+         if (!VerifyParameterValues(config->options.sample_rate,
+                                    "Unsupported sample rate.", {44100, 48000},
+                                    js_error_message)) {
+@@ -372,7 +374,7 @@
+   opus_result->setSignal(config.signal());
+   opus_result->setApplication(config.application());
+   opus_result->setFrameDuration(config.frameDuration());
+-  opus_result->setComplexity(config.getComplexityOr(kDefaultOpusComplexity));
++  opus_result->setComplexity(config.getComplexityOr(DefaultOpusComplexity()));
+   opus_result->setPacketlossperc(config.packetlossperc());
+   opus_result->setUseinbandfec(config.useinbandfec());
+   opus_result->setUsedtx(config.usedtx());

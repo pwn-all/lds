@@ -1201,7 +1201,10 @@ BUILD_ONLY_FEATURES = frozenset(
         "arm_wasm",  # patch 0141, --lds-arm-default-nan also selects ARM Wasm operations
         "webrtc_high",  # patch 0142, --lds-webrtc-codecs with a High profile
         "webrtc_hevc",  # patch 0150: HEVC reception and captured levels with --lds-webrtc-codecs
+        "windows_audio_period",  # patch 0170
+        "audio_encoder_defaults",  # patch 0171
         "offline_hyphenation",  # patch 0173
+        "hevc_configuration",  # patch 0175
         "android_audio_period",  # patch 0149: Android's interactive and RTC output periods
         "mac_audio_period",  # patch 0143, --lds-api-platform=mac uses CoreAudio's buffer limit
         "profile_hyphenation",  # patch 0151: Mac dictionaries and Android Polish via --lds-api-platform

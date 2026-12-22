@@ -938,6 +938,74 @@ async def test_svg_path_distances(api, container, page, platform):
         await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})
 
 
+PLATFORM_MEDIA = r"""(async () => {
+  const audio = {sampleRate:48000,numberOfChannels:2}
+  const opus = {...audio,codec:'opus',bitrate:96000}
+  async function packets(options) {
+    const result = []
+    const encoder = new AudioEncoder({output(chunk) {
+      const bytes = new Uint8Array(chunk.byteLength)
+      chunk.copyTo(bytes)
+      result.push(...bytes)
+    }, error(e) {throw e}})
+    encoder.configure({...opus,...options})
+    const data = Float32Array.from({length:19200}, (_,i) => .5*Math.sin(i*.071) + .25*Math.sin(i*i*.00001))
+    const sample = new AudioData({...audio,format:'f32',timestamp:0,numberOfFrames:data.length/2,data})
+    encoder.encode(sample)
+    sample.close()
+    await encoder.flush()
+    encoder.close()
+    if (!result.length) throw Error('empty Opus output')
+    return result.join()
+  }
+  const complexity = (await AudioEncoder.isConfigSupported({...opus,opus:{}})).config.opus.complexity
+  const normal = await packets({})
+  const encoded = [normal === await packets({opus:{complexity:5}}),normal === await packets({opus:{complexity:9}})]
+  const aac = await Promise.all([64000,96000,110000,128000,160000,192000,256000].map(async bitrate =>
+      (await AudioEncoder.isConfigSupported({...audio,codec:'mp4a.40.2',bitrate})).supported))
+  const ctx = new AudioContext({sampleRate:48000})
+  const dest = ctx.createMediaStreamDestination()
+  const rec = new MediaRecorder(dest.stream,{mimeType:'audio/mp4; codecs="mp4a.40.2"',audioBitsPerSecond:110000})
+  rec.start()
+  const rate = rec.audioBitsPerSecond
+  rec.stop()
+  await ctx.close()
+  const periods = []
+  for (const latencyHint of ['playback','balanced',.05]) {
+    const c = new AudioContext({sampleRate:48000,latencyHint})
+    periods.push(Math.round(c.baseLatency*c.sampleRate))
+    await c.close()
+  }
+  const contentType = 'audio/mp4; codecs="mp4a.40.42"'
+  const xhe = [new Audio().canPlayType(contentType),MediaSource.isTypeSupported(contentType),
+      (await navigator.mediaCapabilities.decodingInfo({type:'file',audio:{contentType}})).supported,
+      (await AudioDecoder.isConfigSupported({...audio,codec:'mp4a.40.42'})).supported]
+  const codec = 'hvc1.1.6.L93.B0', mimeType = 'video/mp4; codecs="'+codec+'"'
+  const record = [MediaRecorder.isTypeSupported(mimeType)]
+  try {
+    new MediaRecorder(document.createElement('canvas').captureStream(),{mimeType})
+    record.push('created')
+  } catch (e) {record.push(e.name)}
+  const hevc = []
+  for (const hardwareAcceleration of ['prefer-software','prefer-hardware']) {
+    const config = {codec,hardwareAcceleration,width:1280,height:720,framerate:30}
+    const {supported} = await VideoEncoder.isConfigSupported(config)
+    const error = await new Promise(resolve => {
+      const e = new VideoEncoder({output:()=>resolve(['unexpected output']),error:x=>resolve([x.name,x.message])})
+      e.configure(config)
+      const canvas = new OffscreenCanvas(1280,720)
+      canvas.getContext('2d').fillRect(0,0,10,10)
+      const frame = new VideoFrame(canvas,{timestamp:0})
+      e.encode(frame)
+      frame.close()
+      e.flush().catch(()=>{})
+    })
+    hevc.push([supported,...error])
+  }
+  return {complexity,encoded,aac,rate,periods,xhe,record,hevc}
+})()"""
+
+
 PLATFORM_APIS = r"""(async () => {
   let option = false
   const position = await new Promise((ok,fail) => navigator.geolocation.getCurrentPosition(
@@ -958,6 +1026,37 @@ PLATFORM_APIS = r"""(async () => {
   const eye = 'EyeDropper' in window
   return {option,position,payment,connected,installation,hyphen,eye}
 })()"""
+
+
+@pytest.mark.skipif("audio_encoder_defaults" not in MANIFEST.get("features", []), reason="needs platform encoders")
+@pytest.mark.parametrize("platform", ["android", "macos", "windows"])
+async def test_platform_audio_packets_and_video_errors(api, container, page, platform):
+    android, windows = platform == "android", platform == "windows"
+    period = {"android": 240, "macos": 256, "windows": 480}[platform]
+    env = {
+        **identity(platform),
+        "audio_output": {"sample_rate": 48000, "channels": 2, "buffer_frames": period},
+        "media_grid": {"hw_encode/hevc": "11111100"},
+    }
+    p, sock = await start(api, container, env)
+    try:
+        assert (await control.call(sock, "navigate", {"url": page}))["ok"]
+        result = await run(sock, PLATFORM_MEDIA)
+        assert (
+            result["periods"]
+            == {"android": [1024, 960, 2432], "macos": [1024, 480, 2432], "windows": [960, 480, 2400]}[platform]
+        )
+        assert result["complexity"] == (5 if android else 9)
+        assert result["encoded"] == [android, not android]
+        assert result["aac"] == ([False, True, False, True, True, True, False] if windows else [True] * 7)
+        assert result["rate"] == (128000 if windows else 110000)
+        assert result["xhe"] == ["", False, False, False]
+        assert result["record"] == [False, "NotSupportedError"]
+        for (supported, error, message), available in zip(result["hevc"], [platform == "macos", True], strict=True):
+            assert not supported and error == "OperationError"
+            assert message == ("Encoder initialization error." if available else "Encoder creation error.")
+    finally:
+        await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})
 
 
 @pytest.mark.skipif("offline_hyphenation" not in MANIFEST.get("features", []), reason="needs offline dictionaries")

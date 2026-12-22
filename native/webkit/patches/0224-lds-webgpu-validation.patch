@@ -1,0 +1,346 @@
+Subject: [PATCH] LDS: validate Safari texture dimensions, layout limits and map state
+
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUBufferImpl.cpp
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUBufferImpl.cpp
+@@ -29,6 +29,9 @@
+ #if HAVE(WEBGPU_IMPLEMENTATION)
+ 
+ #include "WebGPUConvertToBackingContext.h"
++#if USE(DAWN) && PLATFORM(GTK)
++#include "WebGPUDeviceImpl.h"
++#endif
+ #if !USE(DAWN)
+ #include <WebGPU/WebGPUExt.h>
+ #include <wtf/BlockPtr.h>
+@@ -113,8 +116,10 @@ void BufferImpl::destroy()
+ 
+ void BufferImpl::generateAValidationError()
+ {
+-    // shortcut: the buffer does not know its device here (wgpuDeviceInjectError); its mappedAtCreation of a size over
+-    // the limit is refused by the DOM as before, without the device's validation error
++#if PLATFORM(GTK)
++    if (m_validationDevice)
++        reportValidation(m_validationDevice.get(), "Buffer state was not unmapped"_s);
++#endif
+ }
+ 
+ void BufferImpl::setLabelInternal(const String& label)
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUBufferImpl.h
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUBufferImpl.h
+@@ -48,6 +48,9 @@ public:
+     }
+ 
+     virtual ~BufferImpl();
++#if USE(DAWN) && PLATFORM(GTK)
++    void setValidationDevice(WebGPUPtr<WGPUDevice>&& device) { m_validationDevice = WTF::move(device); }
++#endif
+ 
+ private:
+     friend class DowncastConvertToBackingContext;
+@@ -73,6 +76,9 @@ private:
+ 
+     void setLabelInternal(const String&) final;
+ 
++#if USE(DAWN) && PLATFORM(GTK)
++    WebGPUPtr<WGPUDevice> m_validationDevice;
++#endif
+     const WebGPUPtr<WGPUBuffer> m_backing;
+     const Ref<ConvertToBackingContext> m_convertToBackingContext;
+ };
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUDeviceImpl.cpp
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUDeviceImpl.cpp
+@@ -109,6 +109,156 @@ static WGPUStringView dawnStringView(const std::optional<CString>& string)
+     return string ? dawnStringView(*string) : WGPUStringView { nullptr, WGPU_STRLEN };
+ }
+ 
++#if PLATFORM(GTK)
++// Pass local errors through the device's own scope stack. Dawn adds its
++// backtrace even to injected validation errors without an API context.
++static constexpr auto validationPrefix = "WebKit validation\n"_s;
++static constexpr auto validationEnd = "\nEnd WebKit validation"_s;
++
++void reportValidation(WGPUDevice device, const String& message)
++{
++    auto text = makeString(validationPrefix, message, validationEnd).utf8();
++    wgpuDeviceInjectError(device, WGPUErrorType_Validation, dawnStringView(text));
++}
++
++String safariGPUMessage(String&& message)
++{
++    if (message.startsWith(validationPrefix)) {
++        auto end = message.reverseFind(validationEnd);
++        if (end != notFound && end >= validationPrefix.length())
++            return message.substring(validationPrefix.length(), end - validationPrefix.length());
++    }
++    return SafariErrors::validation(message);
++}
++
++static ASCIILiteral safariTextureError(const WGPUTextureDescriptor& descriptor, const SupportedLimits& limits)
++{
++    const auto& size = descriptor.size;
++    if (!descriptor.usage)
++        return "createTexture: descriptor.usage is zero"_s;
++    if (descriptor.usage & ~0x1FULL)
++        return "createTexture: descriptor.usage contains a usage bit that is not defined"_s;
++    if (!size.width || !size.height || !size.depthOrArrayLayers)
++        return "createTexture: descriptor.size.width/height/depth is zero"_s;
++    if (!descriptor.mipLevelCount)
++        return "createTexture: descriptor.mipLevelCount is zero"_s;
++    if (descriptor.sampleCount != 1 && descriptor.sampleCount != 4)
++        return "createTexture: descriptor.sampleCount is neither 1 nor 4"_s;
++    auto largest = size.width;
++    if (descriptor.dimension == WGPUTextureDimension_1D) {
++        if (size.width > limits.maxTextureDimension1D())
++            return "createTexture: descriptor.size.width is greater than limits().maxTextureDimension1D"_s;
++        if (size.height != 1)
++            return "createTexture: descriptor.size.height != 1"_s;
++        if (size.depthOrArrayLayers != 1)
++            return "createTexture: descriptor.size.depthOrArrayLayers != 1"_s;
++        if (descriptor.sampleCount != 1)
++            return "createTexture: descriptor.sampleCount != 1"_s;
++    } else if (descriptor.dimension == WGPUTextureDimension_2D) {
++        largest = std::max(largest, size.height);
++        if (size.width > limits.maxTextureDimension2D())
++            return "createTexture: descriptor.size.width is greater than limits().maxTextureDimension2D"_s;
++        if (size.height > limits.maxTextureDimension2D())
++            return "createTexture: descriptor.size.height is greater than limits().maxTextureDimension2D"_s;
++        if (size.depthOrArrayLayers > limits.maxTextureArrayLayers())
++            return "createTexture: descriptor.size.depthOrArrayLayers > limits().maxTextureArrayLayers"_s;
++    } else {
++        largest = std::max({ largest, size.height, size.depthOrArrayLayers });
++        if (size.width > limits.maxTextureDimension3D())
++            return "createTexture: descriptor.size.width > limits().maxTextureDimension3D"_s;
++        if (size.height > limits.maxTextureDimension3D())
++            return "createTexture: descriptor.size.height > limits().maxTextureDimension3D"_s;
++        if (size.depthOrArrayLayers > limits.maxTextureDimension3D())
++            return "createTexture: descriptor.size.depthOrArrayLayers > limits().maxTextureDimension3D"_s;
++        if (descriptor.sampleCount != 1)
++            return "createTexture: descriptor.sampleCount != 1"_s;
++    }
++    if (descriptor.sampleCount > 1) {
++        if (descriptor.mipLevelCount != 1)
++            return "createTexture: descriptor.sampleCount > 1 and descriptor.mipLevelCount != 1"_s;
++        if (size.depthOrArrayLayers != 1)
++            return "createTexture: descriptor.sampleCount > 1 and descriptor.size.depthOrArrayLayers != 1"_s;
++        if (descriptor.usage & WGPUTextureUsage_StorageBinding || !(descriptor.usage & WGPUTextureUsage_RenderAttachment))
++            return "createTexture: descriptor.sampleCount > 1 and (descriptor.usage & WGPUTextureUsage_StorageBinding) || !(descriptor.usage & WGPUTextureUsage_RenderAttachment)"_s;
++    }
++    if (descriptor.mipLevelCount > static_cast<uint32_t>(std::bit_width(largest)))
++        return "createTexture: descriptor.mipLevelCount > maximumMiplevelCount(descriptor.dimension, descriptor.size)"_s;
++    if (descriptor.dimension == WGPUTextureDimension_1D && descriptor.usage & WGPUTextureUsage_RenderAttachment)
++        return "createTexture: descriptor.usage & WGPUTextureUsage_RenderAttachment && descriptor.dimension == WGPUTextureDimension_1D"_s;
++    return { };
++}
++
++static String safariLayoutError(Vector<WGPUBindGroupLayoutEntry>& entries, const SupportedLimits& limits)
++{
++    // BindGroupLayout.mm processes bindings in index order.
++    std::ranges::sort(entries, { }, &WGPUBindGroupLayoutEntry::binding);
++    std::optional<uint32_t> previous;
++    uint32_t dynamicUniform = 0;
++    uint32_t dynamicStorage = 0;
++    struct Counts {
++        uint32_t uniform { 0 };
++        uint32_t storage { 0 };
++        uint32_t samplers { 0 };
++        uint32_t textures { 0 };
++        uint32_t storageTextures { 0 };
++    };
++    std::array<Counts, 3> counts;
++    for (auto& entry : entries) {
++        auto binding = entry.binding;
++        auto max = limits.maxBindingsPerBindGroup();
++        if (binding >= max || previous == binding)
++            return makeString("Binding index is invalid: entry.binding("_s, binding, ") >= maxBindingIndex("_s, max, ") || entry binding "_s, previous == binding ? "is"_s : "is not"_s, " duplicated"_s);
++        previous = binding;
++        bool uniform = entry.buffer.type == WGPUBufferBindingType_Uniform;
++        bool storage = entry.buffer.type == WGPUBufferBindingType_Storage || entry.buffer.type == WGPUBufferBindingType_ReadOnlyStorage;
++        if (entry.buffer.hasDynamicOffset) {
++            if (uniform && ++dynamicUniform > limits.maxDynamicUniformBuffersPerPipelineLayout())
++                return makeString("Too many dynamic uniform buffers: used("_s, dynamicUniform, "), limit("_s, limits.maxDynamicUniformBuffersPerPipelineLayout(), ')');
++            if (storage && ++dynamicStorage > limits.maxDynamicStorageBuffersPerPipelineLayout())
++                return makeString("Too many dynamic storage buffers: used("_s, dynamicStorage, "), limit("_s, limits.maxDynamicStorageBuffersPerPipelineLayout(), ')');
++        }
++        for (size_t i = 0; i < counts.size(); ++i) {
++            if (!(entry.visibility & (1u << i)))
++                continue;
++            auto& c = counts[i];
++            auto exceeded = [](ASCIILiteral kind, uint32_t used, uint32_t limit) {
++                return makeString(kind, " count("_s, used, ") exceeded max count per stage("_s, limit, ')');
++            };
++            auto maxStorage = !i ? limits.maxStorageBuffersInVertexStage() : i == 1 ? limits.maxStorageBuffersInFragmentStage() : limits.maxStorageBuffersPerShaderStage();
++            auto maxStorageTextures = !i ? limits.maxStorageTexturesInVertexStage() : i == 1 ? limits.maxStorageTexturesInFragmentStage() : limits.maxStorageTexturesPerShaderStage();
++            if (uniform && ++c.uniform > limits.maxUniformBuffersPerShaderStage())
++                return exceeded("Uniform buffers"_s, c.uniform, limits.maxUniformBuffersPerShaderStage());
++            if (storage && ++c.storage > maxStorage)
++                return exceeded("Storage buffers"_s, c.storage, maxStorage);
++            if (entry.sampler.type != WGPUSamplerBindingType_BindingNotUsed && ++c.samplers > limits.maxSamplersPerShaderStage())
++                return exceeded("Sampler"_s, c.samplers, limits.maxSamplersPerShaderStage());
++            if (entry.storageTexture.access != WGPUStorageTextureAccess_BindingNotUsed && ++c.storageTextures > maxStorageTextures)
++                return exceeded("Storage texture"_s, c.storageTextures, maxStorageTextures);
++            if (entry.texture.sampleType != WGPUTextureSampleType_BindingNotUsed && ++c.textures > limits.maxSampledTexturesPerShaderStage())
++                return exceeded("Texture"_s, c.textures, limits.maxSampledTexturesPerShaderStage());
++        }
++    }
++    return { };
++}
++
++// Let Dawn construct its own error handle. Consume only the duplicate
++// validation error, leaving OOM and internal errors on the original stack.
++template<typename Create>
++static auto createWithoutValidation(WGPUDevice device, Create&& create)
++{
++    wgpuDevicePushErrorScope(device, WGPUErrorFilter_Validation);
++    auto result = create();
++    wgpuDevicePopErrorScope(device, WGPUPopErrorScopeCallbackInfo {
++        .nextInChain = nullptr,
++        .mode = WGPUCallbackMode_AllowSpontaneous,
++        .callback = [](WGPUPopErrorScopeStatus, WGPUErrorType, WGPUStringView, void*, void*) { },
++        .userdata1 = nullptr,
++        .userdata2 = nullptr,
++    });
++    return result;
++}
++#endif
++
+ DeviceImpl::DeviceImpl(WebGPUPtr<WGPUDevice>&& device, Ref<SupportedFeatures>&& features, Ref<SupportedLimits>&& limits, ConvertToBackingContext& convertToBackingContext)
+     : Device(WTF::move(features), WTF::move(limits))
+     , m_backing(device.copyRef())
+@@ -149,7 +299,12 @@ RefPtr<Buffer> DeviceImpl::createBuffer(const BufferDescriptor& descriptor)
+         .size = descriptor.size,
+         .mappedAtCreation = descriptor.mappedAtCreation,
+     };
+-    return BufferImpl::create(adoptWebGPU(wgpuDeviceCreateBuffer(m_backing.get(), &backingDescriptor)), convertToBackingContext);
++    Ref buffer = BufferImpl::create(adoptWebGPU(wgpuDeviceCreateBuffer(m_backing.get(), &backingDescriptor)), convertToBackingContext);
++#if PLATFORM(GTK)
++    if (ldsSafari())
++        buffer->setValidationDevice(m_backing.copyRef());
++#endif
++    return buffer;
+ }
+ 
+ RefPtr<Texture> DeviceImpl::createTexture(const TextureDescriptor& descriptor)
+@@ -171,6 +326,14 @@ RefPtr<Texture> DeviceImpl::createTexture(const TextureDescriptor& descriptor)
+         .viewFormatCount = backingTextureFormats.size(),
+         .viewFormats = backingTextureFormats.size() ? backingTextureFormats.span().data() : nullptr,
+     };
++#if PLATFORM(GTK)
++    if (ldsSafari()) {
++        if (auto error = safariTextureError(backingDescriptor, limits()); error.length()) {
++            reportValidation(m_backing.get(), error);
++            return TextureImpl::create(adoptWebGPU(wgpuDeviceCreateErrorTexture(m_backing.get(), &backingDescriptor)), descriptor.format, descriptor.dimension, convertToBackingContext);
++        }
++    }
++#endif
+     return TextureImpl::create(adoptWebGPU(wgpuDeviceCreateTexture(m_backing.get(), &backingDescriptor)), descriptor.format, descriptor.dimension, convertToBackingContext);
+ }
+ 
+@@ -233,7 +396,17 @@ RefPtr<BindGroupLayout> DeviceImpl::createBindGroupLayout(const BindGroupLayoutD
+         .entryCount = backingEntries.size(),
+         .entries = backingEntries.size() ? backingEntries.span().data() : nullptr,
+     };
+-    return BindGroupLayoutImpl::create(adoptWebGPU(wgpuDeviceCreateBindGroupLayout(m_backing.get(), &backingDescriptor)), convertToBackingContext);
++    auto create = [&] { return adoptWebGPU(wgpuDeviceCreateBindGroupLayout(m_backing.get(), &backingDescriptor)); };
++#if PLATFORM(GTK)
++    if (ldsSafari()) {
++        auto error = safariLayoutError(backingEntries, limits());
++        if (!error.isNull()) {
++            reportValidation(m_backing.get(), error);
++            return BindGroupLayoutImpl::create(createWithoutValidation(m_backing.get(), create), convertToBackingContext);
++        }
++    }
++#endif
++    return BindGroupLayoutImpl::create(create(), convertToBackingContext);
+ }
+ 
+ RefPtr<PipelineLayout> DeviceImpl::createPipelineLayout(const PipelineLayoutDescriptor& descriptor)
+@@ -255,7 +428,17 @@ RefPtr<PipelineLayout> DeviceImpl::createPipelineLayout(const PipelineLayoutDesc
+         .bindGroupLayouts = backingBindGroupLayouts.size() ? backingBindGroupLayouts.span().data() : nullptr,
+         .immediateSize = 0,
+     };
+-    return PipelineLayoutImpl::create(adoptWebGPU(wgpuDeviceCreatePipelineLayout(m_backing.get(), &backingDescriptor)), m_convertToBackingContext);
++    auto create = [&] { return adoptWebGPU(wgpuDeviceCreatePipelineLayout(m_backing.get(), &backingDescriptor)); };
++#if PLATFORM(GTK)
++    if (ldsSafari()) {
++        auto error = backingBindGroupLayouts.size() > limits().maxBindGroups() ? makeString("Too many bind groups("_s, backingBindGroupLayouts.size(), "), limit("_s, limits().maxBindGroups(), ')') : String { };
++        if (!error.isNull()) {
++            reportValidation(m_backing.get(), error);
++            return PipelineLayoutImpl::create(createWithoutValidation(m_backing.get(), create), m_convertToBackingContext);
++        }
++    }
++#endif
++    return PipelineLayoutImpl::create(create(), m_convertToBackingContext);
+ }
+ 
+ RefPtr<BindGroup> DeviceImpl::createBindGroup(const BindGroupDescriptor& descriptor)
+@@ -292,27 +475,6 @@ RefPtr<BindGroup> DeviceImpl::createBindGroup(const BindGroupDescriptor& descrip
+ }
+ 
+ #if PLATFORM(GTK)
+-// Pass local errors through the device's own scope stack. Dawn adds its
+-// backtrace even to injected validation errors without an API context.
+-static constexpr auto validationPrefix = "WebKit validation\n"_s;
+-static constexpr auto validationEnd = "\nEnd WebKit validation"_s;
+-
+-static void reportValidation(WGPUDevice device, const String& message)
+-{
+-    auto text = makeString(validationPrefix, message, validationEnd).utf8();
+-    wgpuDeviceInjectError(device, WGPUErrorType_Validation, dawnStringView(text));
+-}
+-
+-String safariGPUMessage(String&& message)
+-{
+-    if (message.startsWith(validationPrefix)) {
+-        auto end = message.reverseFind(validationEnd);
+-        if (end != notFound && end >= validationPrefix.length())
+-            return message.substring(validationPrefix.length(), end - validationPrefix.length());
+-    }
+-    return SafariErrors::validation(message);
+-}
+-
+ static Ref<CompilationInfo> checkShader(DeviceImpl& device, const String& source, String& validation)
+ {
+     HashSet<String> enabled;
+@@ -375,26 +537,17 @@ RefPtr<ShaderModule> DeviceImpl::createShaderModule(const ShaderModuleDescriptor
+         .nextInChain = &wgsl.chain,
+         .label = dawnStringView(label),
+     };
++    auto create = [&] { return adoptWebGPU(wgpuDeviceCreateShaderModule(m_backing.get(), &backingDescriptor)); };
+ #if PLATFORM(GTK)
+-    // A disagreement with Tint leaves an error module for later pipeline
+-    // validation. Only WebKit's diagnostics belong to createShaderModule.
+-    if (info)
+-        wgpuDevicePushErrorScope(m_backing.get(), WGPUErrorFilter_Validation);
+-#endif
+-    Ref module = ShaderModuleImpl::create(adoptWebGPU(wgpuDeviceCreateShaderModule(m_backing.get(), &backingDescriptor)), m_convertToBackingContext);
+-#if PLATFORM(GTK)
++    // Let pipeline creation report a Tint disagreement. Only WebKit's
++    // diagnostics belong to createShaderModule.
+     if (info) {
+-        wgpuDevicePopErrorScope(m_backing.get(), WGPUPopErrorScopeCallbackInfo {
+-            .nextInChain = nullptr,
+-            .mode = WGPUCallbackMode_AllowSpontaneous,
+-            .callback = [](WGPUPopErrorScopeStatus, WGPUErrorType, WGPUStringView, void*, void*) { },
+-            .userdata1 = nullptr,
+-            .userdata2 = nullptr,
+-        });
++        Ref module = ShaderModuleImpl::create(createWithoutValidation(m_backing.get(), create), m_convertToBackingContext);
+         module->setCompilationInfo(info.releaseNonNull());
++        return module;
+     }
+ #endif
+-    return module;
++    return ShaderModuleImpl::create(create(), m_convertToBackingContext);
+ }
+ 
+ static std::optional<CString> dawnEntryPoint(const String& entryPoint)
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUDeviceImpl.h
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUDeviceImpl.h
+@@ -48,6 +48,7 @@ enum class DeviceLostReason : uint8_t;
+ 
+ #if USE(DAWN)
+ #if PLATFORM(GTK)
++void reportValidation(WGPUDevice, const String&);
+ String safariGPUMessage(String&&);
+ #endif
+ 

@@ -1,0 +1,300 @@
+Subject: [PATCH] LDS: check Safari pipeline overrides at pipeline creation
+
+--- a/Source/WebCore/Modules/WebGPU/Implementation/LDSSafariGPUErrors.h
++++ b/Source/WebCore/Modules/WebGPU/Implementation/LDSSafariGPUErrors.h
+@@ -21,6 +21,10 @@ inline std::optional<uint32_t> numberAfter(StringView text, ASCIILiteral prefix)
+ 
+ inline String pipeline(StringView message, bool compute, bool async)
+ {
++    if (message.startsWith("The buffer type in the shader ("_s))
++        return message.contains("BufferBindingType::Uniform"_s)
++            ? "Shader is incompatible with layout pipeline: variableAddressSpace != entryAddressSpace"_s
++            : "Shader is incompatible with layout pipeline: variableAccessMode != entryAccessMode"_s;
+     if (message.contains("BindGroupLayout"_s) || message.contains("bind group layout"_s) || message.contains("binding layout"_s)
+         || message.contains("not present in the pipeline layout"_s) || message.contains("not visible"_s))
+         return "Shader is incompatible with layout pipeline"_s;
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUDeviceImpl.cpp
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUDeviceImpl.cpp
+@@ -475,19 +475,26 @@ RefPtr<BindGroup> DeviceImpl::createBindGroup(const BindGroupDescriptor& descrip
+ }
+ 
+ #if PLATFORM(GTK)
+-static Ref<CompilationInfo> checkShader(DeviceImpl& device, const String& source, String& validation)
++static WGSL::Configuration shaderConfiguration(DeviceImpl& device)
+ {
+     HashSet<String> enabled;
+     for (auto& name : device.features().features())
+         enabled.add(name);
+     auto& limits = device.limits();
+-    auto result = WGSL::staticCheck(source, std::nullopt, WGSL::Configuration {
++    return {
+         .maxBuffersPlusVertexBuffersForVertexStage = limits.maxBindGroupsPlusVertexBuffers(),
+         .maxBuffersForFragmentStage = limits.maxBindGroups(),
+         .maxBuffersForComputeStage = limits.maxBindGroups(),
+         .maximumCombinedWorkgroupVariablesSize = limits.maxComputeWorkgroupStorageSize(),
+         .supportedFeatures = WTF::move(enabled)
+-    });
++    };
++}
++
++static Ref<CompilationInfo> checkShader(DeviceImpl& device, const String& source, String& validation, bool& needsSpecialization)
++{
++    auto result = WGSL::staticCheck(source, std::nullopt, shaderConfiguration(device));
++    if (auto* check = std::get_if<WGSL::SuccessfulCheck>(&result))
++        needsSpecialization = check->needsSpecialization();
+ 
+     // ShaderModule.mm reports errors before warnings. Cocoa's WebCore
+     // adds one to the column only. Release the AST before starting Tint.
+@@ -516,9 +523,10 @@ RefPtr<ShaderModule> DeviceImpl::createShaderModule(const ShaderModuleDescriptor
+ {
+ #if PLATFORM(GTK)
+     RefPtr<CompilationInfo> info;
++    bool needsSpecialization = false;
+     if (ldsSafari()) {
+         String validation;
+-        info = checkShader(*this, descriptor.code, validation);
++        info = checkShader(*this, descriptor.code, validation, needsSpecialization);
+         if (!validation.isNull()) {
+             reportValidation(m_backing.get(), validation);
+             Ref module = ShaderModuleImpl::create(nullptr, m_convertToBackingContext);
+@@ -544,6 +552,8 @@ RefPtr<ShaderModule> DeviceImpl::createShaderModule(const ShaderModuleDescriptor
+     if (info) {
+         Ref module = ShaderModuleImpl::create(createWithoutValidation(m_backing.get(), create), m_convertToBackingContext);
+         module->setCompilationInfo(info.releaseNonNull());
++        if (needsSpecialization)
++            module->setSpecializationSource(descriptor.code);
+         return module;
+     }
+ #endif
+@@ -597,8 +607,40 @@ static auto convertToBacking(const ComputePipelineDescriptor& descriptor, Conver
+     return callback(backingDescriptor);
+ }
+ 
++#if PLATFORM(GTK)
++static String specializationError(DeviceImpl& device, const ProgrammableStage& stage, WGSL::Stage kind, ASCIILiteral failure)
++{
++    auto& source = downcast<ShaderModuleImpl>(stage.module.get()).specializationSource();
++    if (source.isNull())
++        return { };
++    return WGSL::checkSpecialization(source, shaderConfiguration(device), kind, stage.entryPoint, stage.constants, failure);
++}
++
++static String specializationError(DeviceImpl& device, const ComputePipelineDescriptor& descriptor)
++{
++    return specializationError(device, descriptor.compute, WGSL::Stage::Compute, "Compute library failed creation"_s);
++}
++
++static String specializationError(DeviceImpl& device, const RenderPipelineDescriptor& descriptor)
++{
++    auto error = specializationError(device, descriptor.vertex, WGSL::Stage::Vertex, "Vertex library failed creation"_s);
++    if (!error.isNull() || !descriptor.fragment)
++        return error;
++    return specializationError(device, *descriptor.fragment, WGSL::Stage::Fragment, "Fragment library could not be created"_s);
++}
++#endif
++
+ RefPtr<ComputePipeline> DeviceImpl::createComputePipeline(const ComputePipelineDescriptor& descriptor)
+ {
++#if PLATFORM(GTK)
++    if (ldsSafari()) {
++        if (auto error = specializationError(*this, descriptor); !error.isNull()) {
++            reportValidation(m_backing.get(), error);
++            auto label = descriptor.label.utf8();
++            return ComputePipelineImpl::create(adoptWebGPU(wgpuDeviceCreateErrorComputePipeline(m_backing.get(), dawnStringView(label))), m_convertToBackingContext);
++        }
++    }
++#endif
+     return convertToBacking(descriptor, m_convertToBackingContext, [backing = m_backing, &convertToBackingContext = m_convertToBackingContext.get()](const WGPUComputePipelineDescriptor& backingDescriptor) {
+ #if PLATFORM(GTK)
+         if (!backingDescriptor.compute.module) {
+@@ -746,6 +788,15 @@ static auto convertToBacking(const RenderPipelineDescriptor& descriptor, Convert
+ 
+ RefPtr<RenderPipeline> DeviceImpl::createRenderPipeline(const RenderPipelineDescriptor& descriptor)
+ {
++#if PLATFORM(GTK)
++    if (ldsSafari()) {
++        if (auto error = specializationError(*this, descriptor); !error.isNull()) {
++            reportValidation(m_backing.get(), error);
++            auto label = descriptor.label.utf8();
++            return RenderPipelineImpl::create(adoptWebGPU(wgpuDeviceCreateErrorRenderPipeline(m_backing.get(), dawnStringView(label))), m_convertToBackingContext);
++        }
++    }
++#endif
+     return convertToBacking(descriptor, m_convertToBackingContext, [backing = m_backing.copyRef(), &convertToBackingContext = m_convertToBackingContext.get()](const WGPURenderPipelineDescriptor& backingDescriptor) {
+ #if PLATFORM(GTK)
+         if (!backingDescriptor.vertex.module || (backingDescriptor.fragment && !backingDescriptor.fragment->module)) {
+@@ -759,6 +810,14 @@ RefPtr<RenderPipeline> DeviceImpl::createRenderPipeline(const RenderPipelineDesc
+ 
+ void DeviceImpl::createComputePipelineAsync(const ComputePipelineDescriptor& descriptor, CompletionHandler<void(RefPtr<ComputePipeline>&&, String&&)>&& callback)
+ {
++#if PLATFORM(GTK)
++    if (ldsSafari()) {
++        if (auto error = specializationError(*this, descriptor); !error.isNull()) {
++            callback(nullptr, WTF::move(error));
++            return;
++        }
++    }
++#endif
+     convertToBacking(descriptor, m_convertToBackingContext, [backing = m_backing.copyRef(), convertToBackingContext = m_convertToBackingContext.copyRef(), callback = WTF::move(callback)](const WGPUComputePipelineDescriptor& backingDescriptor) mutable {
+ #if PLATFORM(GTK)
+         if (!backingDescriptor.compute.module) {
+@@ -795,6 +854,14 @@ void DeviceImpl::createComputePipelineAsync(const ComputePipelineDescriptor& des
+ 
+ void DeviceImpl::createRenderPipelineAsync(const RenderPipelineDescriptor& descriptor, CompletionHandler<void(RefPtr<RenderPipeline>&&, String&&)>&& callback)
+ {
++#if PLATFORM(GTK)
++    if (ldsSafari()) {
++        if (auto error = specializationError(*this, descriptor); !error.isNull()) {
++            callback(nullptr, WTF::move(error));
++            return;
++        }
++    }
++#endif
+     convertToBacking(descriptor, m_convertToBackingContext, [backing = m_backing.copyRef(), convertToBackingContext = m_convertToBackingContext.copyRef(), callback = WTF::move(callback)](const WGPURenderPipelineDescriptor& backingDescriptor) mutable {
+ #if PLATFORM(GTK)
+         if (!backingDescriptor.vertex.module || (backingDescriptor.fragment && !backingDescriptor.fragment->module)) {
+--- a/Source/WebCore/Modules/WebGPU/Implementation/WebGPUShaderModuleImpl.h
++++ b/Source/WebCore/Modules/WebGPU/Implementation/WebGPUShaderModuleImpl.h
+@@ -50,6 +50,8 @@ public:
+ 
+ #if USE(DAWN) && PLATFORM(GTK)
+     void setCompilationInfo(Ref<CompilationInfo>&&);
++    void setSpecializationSource(const String& source) { m_specializationSource = source; }
++    const String& specializationSource() const { return m_specializationSource; }
+ #endif
+ 
+ private:
+@@ -71,6 +73,7 @@ private:
+ 
+ #if USE(DAWN) && PLATFORM(GTK)
+     RefPtr<CompilationInfo> m_compilationInfo;
++    String m_specializationSource;
+ #endif
+     WebGPUPtr<WGPUShaderModule> m_backing;
+     const Ref<ConvertToBackingContext> m_convertToBackingContext;
+--- a/Source/WebGPU/WGSL/WGSL.cpp
++++ b/Source/WebGPU/WGSL/WGSL.cpp
+@@ -181,6 +181,83 @@ Variant<PrepareResult, Error> prepare(ShaderModule& ast, const String& entryPoin
+     return prepareImpl(ast, pipelineLayouts);
+ }
+ 
++#if PLATFORM(GTK) && USE(DAWN)
++bool SuccessfulCheck::needsSpecialization() const
++{
++    return ast->hasOverrides();
++}
++
++// Pipeline.mm specializes the module after prepare, before Metal code
++// generation. Prepare mutates the AST. Build a private one only for
++// shaders with overrides, so modules need not keep the compiler alive.
++String checkSpecialization(const String& source, const Configuration& configuration, Stage stage, const String& requestedName, const Vector<KeyValuePair<String, double>>& constants, ASCIILiteral failure)
++{
++    auto check = staticCheck(source, std::nullopt, configuration);
++    auto* success = std::get_if<SuccessfulCheck>(&check);
++    if (!success)
++        return failure;
++    auto& module = success->ast.get();
++    String name;
++    auto shaderStage = stage == Stage::Compute ? ShaderStage::Compute : stage == Stage::Vertex ? ShaderStage::Vertex : ShaderStage::Fragment;
++    for (auto& entry : module.callGraph().entrypoints()) {
++        if (entry.stage != shaderStage || (!requestedName.isNull() && requestedName != entry.originalName))
++            continue;
++        if (!name.isNull())
++            return failure;
++        name = entry.originalName;
++    }
++    if (name.isNull())
++        return failure;
++    auto prepared = prepare(module, name, nullptr);
++    if (auto* error = std::get_if<Error>(&prepared))
++        return error->message();
++    auto& result = std::get<PrepareResult>(prepared);
++    auto entry = result.entryPoints.find(name);
++    if (entry == result.entryPoints.end())
++        return failure;
++    auto& overrides = entry->value.specializationConstants;
++    HashMap<String, ConstantValue> values;
++    for (auto& [key, value] : constants) {
++        auto it = overrides.find(key);
++        if (it == overrides.end()) {
++            if (module.containsOverride(key))
++                continue;
++            return failure;
++        }
++        if (!std::isfinite(value))
++            return failure;
++        switch (it->value.type) {
++        case Reflection::SpecializationConstantType::Boolean:
++            values.set(key, static_cast<bool>(value));
++            break;
++        case Reflection::SpecializationConstantType::Int:
++            if (value < std::numeric_limits<int32_t>::min() || value > std::numeric_limits<int32_t>::max())
++                return failure;
++            values.set(key, static_cast<int32_t>(value));
++            break;
++        case Reflection::SpecializationConstantType::Unsigned:
++            if (value < 0 || value > std::numeric_limits<uint32_t>::max())
++                return failure;
++            values.set(key, static_cast<uint32_t>(value));
++            break;
++        case Reflection::SpecializationConstantType::Float:
++            if (std::abs(value) > std::numeric_limits<float>::max())
++                return failure;
++            values.set(key, static_cast<float>(value));
++            break;
++        case Reflection::SpecializationConstantType::Half:
++            if (std::abs(value) > 0x1.ffcp15)
++                return failure;
++            values.set(key, static_cast<half>(value));
++            break;
++        }
++    }
++    if (auto error = module.validateOverrides(result, values))
++        return error->message();
++    return { };
++}
++#endif
++
+ std::optional<ConstantValue> evaluate(const ShaderModule& module, const AST::Expression& expression, const HashMap<String, ConstantValue>& overrideValues)
+ {
+     std::optional<ConstantValue> result;
+--- a/Source/WebGPU/WGSL/WGSLCheck.h
++++ b/Source/WebGPU/WGSL/WGSLCheck.h
+@@ -27,6 +27,7 @@
+ 
+ #include "CompilationMessage.h"
+ #include <wtf/HashSet.h>
++#include <wtf/KeyValuePair.h>
+ #include <wtf/UniqueRef.h>
+ #include <wtf/Variant.h>
+ #include <wtf/Vector.h>
+@@ -50,6 +51,9 @@ struct SuccessfulCheck {
+     SuccessfulCheck(SuccessfulCheck&&);
+     SuccessfulCheck(Vector<Warning>&&, UniqueRef<ShaderModule>&&);
+     ~SuccessfulCheck();
++#if PLATFORM(GTK) && USE(DAWN)
++    bool needsSpecialization() const;
++#endif
+     Vector<Warning> warnings;
+     UniqueRef<ShaderModule> ast;
+ };
+@@ -74,4 +78,9 @@ struct Configuration {
+ 
+ Variant<SuccessfulCheck, FailedCheck> staticCheck(const String& wgsl, const std::optional<SourceMap>&, const Configuration&);
+ 
++#if PLATFORM(GTK) && USE(DAWN)
++enum class Stage : uint8_t { Compute, Vertex, Fragment };
++String checkSpecialization(const String&, const Configuration&, Stage, const String&, const Vector<KeyValuePair<String, double>>&, ASCIILiteral);
++#endif
++
+ } // namespace WGSL
+--- a/Source/WebGPU/WGSL/WGSLShaderModule.h
++++ b/Source/WebGPU/WGSL/WGSLShaderModule.h
+@@ -303,6 +303,7 @@ public:
+     const OverloadedDeclaration* lookupOverload(const String&) const;
+ 
+     void addOverride(AST::Variable& variable) { m_overrides.append(&variable); }
++    bool hasOverrides() const { return !m_overrides.isEmpty(); }
+     bool containsOverride(const String& key) const;
+ 
+     Result<ConstantValue> ensureOverrideValue(const AST::Expression&, const HashMap<String, ConstantValue>&) const;

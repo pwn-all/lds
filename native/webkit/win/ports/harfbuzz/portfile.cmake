@@ -3,7 +3,7 @@
 # (LDS_CORETEXT=mac); fix-win32-build.patch is vcpkg's /bigobj, moved to 15.2.0's meson.build. The patch is pinned
 # here, so a changed patch changes this port's ABI hash (vcpkg's binary cache keys on the port's own files).
 set(LDS_HB_PATCH "${CMAKE_CURRENT_LIST_DIR}/../../../harfbuzz/0001-lds-coretext-marks.patch")
-set(LDS_HB_PATCH_SHA256 81bf17baba4cd98d47df6a11081985689ba2a4dac26d44fda83be73c4aeafb81)
+set(LDS_HB_PATCH_SHA256 9b2227edfad3129b4f802dea8288198ed21cab928cb9b6a4b535d8b2f54a19b8)
 file(SHA256 "${LDS_HB_PATCH}" lds_hb_patch_sha256)
 if(NOT lds_hb_patch_sha256 STREQUAL LDS_HB_PATCH_SHA256)
     message(FATAL_ERROR "${LDS_HB_PATCH}: SHA-256 ${lds_hb_patch_sha256}, not the pinned ${LDS_HB_PATCH_SHA256}")

@@ -1,0 +1,235 @@
+Subject: [PATCH] LDS: Follow CoreText on iPhones and iPads and Safari's system font sizes
+
+LDS-Features: coretext_ios
+--- a/Source/ThirdParty/skia/src/ports/SkFontHost_FreeType.cpp
++++ b/Source/ThirdParty/skia/src/ports/SkFontHost_FreeType.cpp
+@@ -441,7 +441,7 @@ SkTypeface_FreeType::FaceRec::Make(const SkTypeface_FreeType* typeface) {
+     // HVAR's advances and the outlines then agree with CoreText's)
+     static const bool ldsMac = [] {
+         const char* v = getenv("LDS_CORETEXT");
+-        return v && !strcmp(v, "mac");
++        return v && (!strcmp(v, "mac") || !strcmp(v, "ios")); // LDS (0183)
+     }();
+     lds_hvgl::FaceTables hvgl;
+     if (ldsMac && memoryBase &&
+--- a/Source/WebCore/platform/graphics/glib/SystemFontDatabaseGLib.cpp
++++ b/Source/WebCore/platform/graphics/glib/SystemFontDatabaseGLib.cpp
+@@ -30,20 +30,21 @@ namespace WebCore {
+ // LDS device-lab: Safari's system font keywords with LDS_APPLE_CSS (SystemFontDatabaseCoreText): the family it names
+ // (system-ui, -apple-menu, -apple-status-bar, a text style's UICTFontTextStyle* name; the session's fontconfig maps them
+ // to the device's system font) and Apple's default sizes and weights: the iOS text styles at the default content size
+-// category (Large), the macOS ones and both platforms' UI font sizes, instead of this host's GTK font.
++// category (Large), the macOS ones and both platforms' UI font sizes, instead of this host's GTK font. LDS (0183): sizes and
++// weights as Safari 27.3 on a Mac and 27.2 on an iPhone compute them (getComputedStyle of font: caption, -apple-system-*).
+ auto SystemFontDatabase::platformSystemFontShorthandInfo(FontShorthand fontShorthand) -> SystemFontShorthandInfo
+ {
+     if (auto platform = ldsAppleCSS(); platform != LDSApplePlatform::None) {
+         bool ios = platform == LDSApplePlatform::IOS;
+         switch (fontShorthand) {
+         case FontShorthand::Caption:
+-            return { AtomString { "system-ui"_s }, ios ? 14.f : 13.f, FontSelectionValue(400) };
++            return { AtomString { "system-ui"_s }, 13.f, FontSelectionValue(400) };
+         case FontShorthand::Icon:
+-            return { AtomString { "system-ui"_s }, ios ? 14.f : 13.f, FontSelectionValue(400) };
++            return { AtomString { "system-ui"_s }, 13.f, FontSelectionValue(400) };
+         case FontShorthand::Menu:
+             return { AtomString { "-apple-menu"_s }, ios ? 14.f : 13.f, FontSelectionValue(400) };
+         case FontShorthand::MessageBox:
+-            return { AtomString { "system-ui"_s }, ios ? 14.f : 13.f, FontSelectionValue(400) };
++            return { AtomString { "system-ui"_s }, 13.f, FontSelectionValue(400) };
+         case FontShorthand::SmallCaption:
+             return { AtomString { "system-ui"_s }, ios ? 12.f : 11.f, FontSelectionValue(400) };
+         case FontShorthand::WebkitMiniControl:
+@@ -53,7 +54,7 @@ auto SystemFontDatabase::platformSystemFontShorthandInfo(FontShorthand fontShort
+         case FontShorthand::WebkitControl:
+             return { AtomString { "system-ui"_s }, ios ? 13.f : 13.f, FontSelectionValue(400) };
+         case FontShorthand::AppleSystemHeadline:
+-            return { AtomString { "UICTFontTextStyleHeadline"_s }, ios ? 17.f : 13.f, FontSelectionValue(600) };
++            return { AtomString { "UICTFontTextStyleHeadline"_s }, ios ? 17.f : 13.f, FontSelectionValue(ios ? 590 : 700) };
+         case FontShorthand::AppleSystemBody:
+             return { AtomString { "UICTFontTextStyleBody"_s }, ios ? 17.f : 13.f, FontSelectionValue(400) };
+         case FontShorthand::AppleSystemSubheadline:
+@@ -63,9 +64,9 @@ auto SystemFontDatabase::platformSystemFontShorthandInfo(FontShorthand fontShort
+         case FontShorthand::AppleSystemCaption1:
+             return { AtomString { "UICTFontTextStyleCaption1"_s }, ios ? 12.f : 10.f, FontSelectionValue(400) };
+         case FontShorthand::AppleSystemCaption2:
+-            return { AtomString { "UICTFontTextStyleCaption2"_s }, ios ? 11.f : 10.f, FontSelectionValue(400) };
++            return { AtomString { "UICTFontTextStyleCaption2"_s }, ios ? 11.f : 10.f, FontSelectionValue(ios ? 400 : 510) };
+         case FontShorthand::AppleSystemShortHeadline:
+-            return { AtomString { "UICTFontTextStyleShortHeadline"_s }, ios ? 17.f : 13.f, FontSelectionValue(600) };
++            return { AtomString { "UICTFontTextStyleShortHeadline"_s }, ios ? 17.f : 13.f, FontSelectionValue(ios ? 590 : 700) };
+         case FontShorthand::AppleSystemShortBody:
+             return { AtomString { "UICTFontTextStyleShortBody"_s }, ios ? 17.f : 13.f, FontSelectionValue(400) };
+         case FontShorthand::AppleSystemShortSubheadline:
+@@ -85,9 +86,9 @@ auto SystemFontDatabase::platformSystemFontShorthandInfo(FontShorthand fontShort
+         case FontShorthand::AppleSystemTitle3:
+             return { AtomString { "UICTFontTextStyleTitle3"_s }, ios ? 20.f : 15.f, FontSelectionValue(400) };
+         case FontShorthand::AppleSystemTitle4:
+-            return { AtomString { "UICTFontTextStyleTitle4"_s }, ios ? 17.f : 13.f, FontSelectionValue(400) };
++            return { AtomString { "UICTFontTextStyleTitle4"_s }, 38.f, FontSelectionValue(860) };
+         case FontShorthand::StatusBar:
+-            return { AtomString { "-apple-status-bar"_s }, ios ? 12.f : 12.f, FontSelectionValue(400) };
++            return { AtomString { "-apple-status-bar"_s }, ios ? 17.f : 10.f, FontSelectionValue(400) };
+         }
+     }
+     auto& systemSettings = SystemSettings::singleton();
+--- a/Source/WebCore/platform/graphics/skia/LDSCoreText.h
++++ b/Source/WebCore/platform/graphics/skia/LDSCoreText.h
+@@ -1,6 +1,7 @@
+ /*
+  * Local Device Studio (patch 0084, feature coretext_text): CoreText's text rules for a Safari identity of a Mac on
+- * WebKit's Skia port, from LDS_CORETEXT=mac in the web process's environment (unset or another value: stock). Safari
++ * WebKit's Skia port, from LDS_CORETEXT=mac in the web process's environment (LDS (0183): or =ios, an iPhone's or iPad's; unset or another
++ * value: stock). Safari
+  * measures text with CoreText (FontCoreText.cpp, FontCacheCoreText.cpp); here FreeType and fontconfig did, so a page
+  * saw other widths, boxes and fallback faces with the same font files (a MacBook Air M4,
+  * Safari 27.2, collector 1.13.3's per-script text runs):
+@@ -56,7 +57,16 @@ namespace WebCore::LDSCoreText {
+ 
+ inline bool enabled()
+ {
+-    static const bool on = ldsApplePlatformFrom("LDS_CORETEXT") == LDSApplePlatform::Mac;
++    static const bool on = ldsApplePlatformFrom("LDS_CORETEXT") != LDSApplePlatform::None;
++    return on;
++}
++
++// LDS (0183): an iPhone's or iPad's CoreText (LDS_CORETEXT=ios): the Mac's advances, boxes, shaping and cascade (widths
++// and boxes of 38 of 39 scripts, 9 weights and 13 sizes equal between a Mac on macOS 27.3 and an iPhone on iOS 27.2),
++// with whole-pixel line metrics, an emoji image 0.15 em below the baseline and iOS' own families in the lists
++inline bool ios()
++{
++    static const bool on = ldsApplePlatformFrom("LDS_CORETEXT") == LDSApplePlatform::IOS;
+     return on;
+ }
+ 
+@@ -714,20 +724,24 @@ inline CGBox emojiBox(double size, const SkRect& unit, double trackUnits, double
+ {
+     double x0 = unit.left(), y0 = -unit.bottom(), w0 = unit.width(), h0 = unit.height();
+     double wide = emojiWidth(size), x, y, w, h;
++    // LDS (0183): iOS 27.2: 27.2 above and 4.8 below the baseline at 32 px, 34 and 6 at 40 px, 15.6 and 4.4 at 16 px
++    double lowered = ios() ? 0.15 : 0.125;
+     if (wide > size) {
+-        double k = wide / size;
++        double k = wide / size, middle = (0.5 - lowered) * size;
+         x = k * x0 * size;
+-        y = 3 * size / 8 + k * ((y0 - 0.125) * size - 3 * size / 8);
++        y = middle + k * ((y0 - lowered) * size - middle);
+         w = k * w0 * size;
+         h = k * h0 * size;
+     } else {
+         double t = size + 0.0001;
+         x = x0 * t;
+-        y = y0 * t - size / 8;
++        y = y0 * t - lowered * size;
+         w = w0 * t;
+         h = h0 * t;
+     }
+     x += (wide > size ? wide : size + 0.0001) * trackUnits / (2.5 * upem);
++    if (ios())
++        x += 0.5; // right edge 32.5 at 32 px, 40.5 at 40 px
+     return { x, y, w, h };
+ }
+ 
+@@ -921,8 +935,20 @@ inline std::optional<VerticalMetrics> verticalMetrics(const SkFont& font, bool l
+     // system-ui keep the system font's line (18 at 16 px, not 22)
+     if (family == ".Hiragino Kaku Gothic Interface") {
+         double a = coreTextMetric(1980, size, 2048, true), d = coreTextMetric(432, size, 2048, true);
++        if (ios()) // LDS (0183)
++            return VerticalMetrics { std::ceil(static_cast<float>(a)), std::ceil(static_cast<float>(d)), 0, static_cast<float>(std::ceil(a) + std::ceil(d)) };
+         return VerticalMetrics { static_cast<float>(a), static_cast<float>(d), 0, static_cast<float>(std::lround(a) + std::lround(d)) };
+     }
++    if (ios()) {
++        // LDS (0183): FontCoreText.cpp's PLATFORM(IOS_FAMILY) branch: whole pixels, rounded up (Arial at 40 px 37 and 9,
++        // a Mac's 36.2 and 8.5), the 15% for Times and Helvetica only (a web font of the name too), rounded up as well
++        if (family == ".SF Arabic")
++            lineGap = 0;
++        double adjustment = family == "Times" || family == "Helvetica" || family == ".Helvetica NeueUI" ? std::ceil((ascent + descent) * 0.15f) : 0;
++        float gap = std::ceil(static_cast<float>(lineGap));
++        return VerticalMetrics { std::ceil(static_cast<float>(ascent + adjustment)), std::ceil(static_cast<float>(descent)), gap,
++            static_cast<float>(std::ceil(ascent) + adjustment + std::ceil(descent) + gap) };
++    }
+     if (local && (family == "Times" || family == "Helvetica" || family == "Courier"))
+         ascent += std::round((ascent + descent) * 0.15f);
+     // LDS (0089): .SF Arabic, which only CoreText's fallback after the system font reaches, has no line gap there
+@@ -1127,6 +1153,45 @@ inline std::span<const std::string_view> cjkFirst(std::string_view locale)
+         : pingFang == "PingFang MO" ? std::span<const std::string_view>(mo) : std::span<const std::string_view>();
+ }
+ 
++// LDS (0183): the families of iOS that stand where the Mac's lists name one iOS has not (an iPhone's 97 families on iOS
++// 27.2; after Times New Roman its Han in PingFang and Hangul in Apple SD Gothic Neo; Hebrew after Helvetica in Arial
++// Hebrew); nullopt for one it has, an empty span where nothing stands for it
++inline std::optional<std::span<const std::string_view>> iosFamilies(std::string_view entry)
++{
++    struct Stand {
++        std::string_view mac;
++        std::string_view ios[3];
++    };
++    static constexpr Stand table[] = {
++        { "Lucida Grande", { "Arial Hebrew" } },
++        { "Songti SC", { "PingFang SC" } },
++        { "Songti TC", { "PingFang TC", "PingFang HK", "PingFang MO" } },
++        { "AppleMyungjo", { "Apple SD Gothic Neo" } },
++        { "Kokonor", { "Kailasa" } },
++        { "Noto Serif Myanmar", { "Noto Sans Myanmar" } },
++        { "ITF Devanagari", { "Kohinoor Devanagari" } },
++        { "Kannada MN", { "Noto Sans Kannada" } },
++        { "Khmer MN", { "Khmer Sangam MN" } },
++        { "Lao MN", { "Lao Sangam MN" } },
++        { "Malayalam MN", { "Malayalam Sangam MN" } },
++        { "Oriya MN", { "Noto Sans Oriya" } },
++        { "Sinhala MN", { "Sinhala Sangam MN" } },
++        { "Apple Chancery", { "Snell Roundhand" } },
++        { "Ayuthaya", { "Thonburi" } },
++        { "Hiragino Sans GB", { } },
++        { "Monaco", { } },
++    };
++    for (auto& row : table) {
++        if (row.mac == entry) {
++            std::span<const std::string_view> names(row.ios);
++            while (!names.empty() && names.back().empty())
++                names = names.first(names.size() - 1);
++            return names;
++        }
++    }
++    return std::nullopt;
++}
++
+ // The class's cascade list for a content language: its CJK faces led by the language's (cjkFirst)
+ inline std::vector<std::string_view> cascade(Class k, std::string_view locale)
+ {
+@@ -1147,7 +1212,21 @@ inline std::vector<std::string_view> cascade(Class k, std::string_view locale)
+         if (!cjk || std::ranges::find(first, entry) == first.end())
+             ordered.push_back(entry);
+     }
+-    return ordered;
++    if (!ios())
++        return ordered;
++    std::vector<std::string_view> names; // LDS (0183)
++    auto add = [&](std::string_view name) {
++        if (std::ranges::find(names, name) == names.end())
++            names.push_back(name);
++    };
++    for (auto entry : ordered) {
++        if (auto stand = iosFamilies(entry)) {
++            for (auto name : *stand)
++                add(name);
++        } else
++            add(entry);
++    }
++    return names;
+ }
+ 
+ // The family of generic `index` (0 serif .. 4 monospace) for a BCP 47 `locale`, as Safari takes it ("" for a reserved
+@@ -1176,6 +1255,12 @@ inline std::string_view cssFamily(std::string_view locale, unsigned index)
+         if (language == "pa" && tag.find("-arab") != std::string_view::npos)
+             name = index == 4 ? std::string_view("Menlo") : std::string_view("Geeza Pro");
+     }
++    if (ios()) { // LDS (0183): serif in Chinese is the region's PingFang; monospace Menlo as on a Mac
++        if (auto sans = pingFangFor(tag); name.starts_with("Songti"))
++            name = sans;
++        else if (auto stand = iosFamilies(name))
++            name = stand->empty() ? std::string_view() : stand->front();
++    }
+     return name.starts_with('.') ? std::string_view() : name;
+ }
+ 

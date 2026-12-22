@@ -442,6 +442,8 @@ APPLE_MATH = "apple"  # lds-math/libapple.so: with Apple silicon's acosh, asinh 
 # coretext_marks: the prefix's HarfBuzz (native/webkit/harfbuzz, build.sh; win/ports/harfbuzz) shapes Arabic marks as
 # CoreText with LDS_CORETEXT=mac (UAX #53 under morx, no optional ligature through a reordered cluster, morx machines
 # that skip deleted glyphs, an Arabic morx font's own mark advances, no AAT pair kerning across a mark).
+# 0183's coretext_ios: 0084's LDS_CORETEXT=ios is an iPhone's or iPad's CoreText (whole-pixel line metrics, its emoji
+# boxes and families); with LDS_APPLE_CSS the system font keywords have the sizes and weights Safari 27 computes.
 # 0182's safari_paths: with LDS_SAFARI_PLATFORM an ellipse is CoreGraphics' four cubics and a stroke hit test is exact.
 # 0180's math_library_apple: 0028's ldsMathLibrary=apple, Math.hypot and CSS hypot() as Apple silicon computes them.
 MANIFEST_FEATURES = frozenset({"apple_icu", "math_library_apple", "form_control_metrics", "capture_speakers",
@@ -457,7 +459,7 @@ MANIFEST_FEATURES = frozenset({"apple_icu", "math_library_apple", "form_control_
                                "coretext_fallback_variations", "coretext_pingfang_ui",
                                "coretext_weight_fallback", "coretext_cjk_language",
                                "media_source_containers", "coretext_system_wght", "audio_vdsp_apple",
-                               "canvas_color_space", "safari_paths"})  # fmt: skip
+                               "canvas_color_space", "safari_paths", "coretext_ios"})  # fmt: skip
 SAFARI_HYPHENATION_LOCALES = "en,en-gb,de,fr,es,it,pt,nl,sv,nb,da,fi,pl,cs,hu,ru,uk,el,hr,sk,ca"
 SPEAKERS = ("ExposeSpeakers", "ExposeSpeakersWithoutMicrophone")  # Safari's (Cocoa's) default: on
 # The family names Safari's system fonts have on the page (patch 0036: system-ui, the font shorthands' families);
@@ -909,6 +911,8 @@ def device_env(device: dict[str, Any], features: Collection[str] = ()) -> dict[s
         for key, (on, feature, value) in DEVICE_PATCHES.items()
         if device.get(key) == on and feature in features
     }
+    if device.get("coretext") == "ios" and "coretext_ios" in features:  # 0183
+        out["LDS_CORETEXT"] = "ios"
     if (library := device.get("math_library")) in (MATH_LIBRARY, APPLE_MATH) and "math_library" in features:
         out["JSC_ldsMathLibrary"] = library if "math_library_apple" in features else MATH_LIBRARY
     if "safari272" in features:

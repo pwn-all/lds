@@ -2051,8 +2051,8 @@ def engine_output(docs: dict[str, DeviceSnapshotDoc]) -> dict[str, Any]:
         out["webrtc_vp9_profile2"] = True
     if grid := safari_media_grid(docs):  # 0123: the device's MediaCapabilities answers
         out["media_grid"] = grid
-    if v("platform", "os_family") == "macos":  # 0084: CoreText's text rules (macOS 27.2's cascade lists)
-        out["coretext"] = "mac"
+    if (family := v("platform", "os_family")) in ("macos", "ios", "ipados"):  # 0084, 0183: CoreText's text rules
+        out["coretext"] = "mac" if family == "macos" else "ios"
     if afp := safari_protection(docs):  # 0087, 0103: Safari's own fingerprinting protection, which the capture shows
         out["fingerprinting_protections"] = True if afp == "mac" else afp
     nan = v("cpu", "nan_sign")
@@ -2094,7 +2094,7 @@ APPLE_MATH_NOTE = (
     "acos, atan, atan2 and cbrt differ from Apple's in the last bit on some inputs"
 )
 CORETEXT_NOTE = (
-    "LDS_CORETEXT=mac of the LDS WebKitGTK (native/webkit 0084): CoreText's text rules over the profile's font set "
+    "LDS_CORETEXT of the LDS WebKitGTK (native/webkit 0084, 0183): CoreText's text rules over the profile's font set "
     "(advances in floating point, Apple Color Emoji's tracked advance, box and metrics, Safari's ascent rules, exact "
     "glyph boxes, macOS 27.2's cascade lists for fallback); plausible: CoreText's rasteriser and its hidden faces "
     "(.SF, .PingFang UI) do not run here, nor does PingFang (hvgl outlines) where this host cannot draw it"
@@ -2150,7 +2150,8 @@ def engine_output_patches(
     if device.get("audio_dsp") == "apple" and "audio_dsp_apple" in features:
         note = VDSP_NOTE if "audio_vdsp_apple" in features else DSP_NOTE  # 0108: Accelerate's FFT and vdbcon
         out["audio.offline_render_hash"] = (PATCHED, "plausible", note)
-    if device.get("coretext") == "mac" and "coretext_text" in features and "text" not in host_classes:
+    coretext = {"mac": "coretext_text", "ios": "coretext_ios"}.get(str(device.get("coretext")))
+    if coretext in features and "text" not in host_classes:
         out.update(dict.fromkeys(CORETEXT_ROWS, (PATCHED, "plausible", CORETEXT_NOTE)))
     if device.get("path_coverage") == "apple" and "path_coverage_apple" in features and "raster" not in host_classes:
         out["render.canvas_geometry"] = (PATCHED, "plausible", PATH_NOTE)

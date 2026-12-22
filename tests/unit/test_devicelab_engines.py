@@ -1249,7 +1249,7 @@ IPHONE_SAFARI = {
     "notifications": False, "push": False, "speech_recognition": True, "managed_media_source": True,
     "media_source": "managed", "web_page_namespace": True, "airplay": True, "video_presentation_mode": True,
     "gamepad": True, "speech_synthesis": True, "ios_css": True, "picture_in_picture": True, "apple_pay": "can-pay",
-    "audio_dsp": "apple", "nan": "arm", "math_library": "apple", "path_coverage": "apple",
+    "audio_dsp": "apple", "nan": "arm", "math_library": "apple", "path_coverage": "apple", "coretext": "ios",
 }  # fmt: skip
 # Safari's on every Apple device since 17: the fixture is Safari 17.1's
 SAFARI_17 = {
@@ -1422,7 +1422,7 @@ def test_safari_api_set_and_engine_output_reach_the_engine_only_with_the_prefixs
     # 0051: CriOS; 0068: WebGPU's (engine_env, webgpu_env); 0071: WebGL on SwiftShader; 0074: noise per surface
     others = {"LDS_AUDIO_SAMPLE_RATE", "LDS_CRIOS_SCRIPTS", "LDS_WEBGPU_FEATURES", "LDS_WEBGL_SWIFTSHADER",
               "LDS_NOISE_SURFACES", "LDS_AUDIO_OUTPUT_LATENCY",  # 0076: engine_env's audio output
-              "LDS_CORETEXT",  # 0084: a Mac's Safari only (test_a_macs_safari_gets_coretexts_text_rules)
+              "LDS_CORETEXT",  # 0084, 0183: Safari's text rules
               "LDS_FINGERPRINTING_PROTECTIONS",  # 0087: a Mac's Safari captured with it (test_device_accuracy)
               # the prefix's dictionaries, the locale, the ports, the captured codecs and the release's names
               # (test_webkit_safari_b, test_rtc_identity, test_webkit_safari27)
@@ -1528,8 +1528,7 @@ def test_an_apple_devices_api_switches_follow_its_captured_global_names():
 
 def test_a_macs_safari_gets_coretexts_text_rules_where_the_prefix_has_them():
     """WebKit 0084: a Mac's Safari gets LDS_CORETEXT=mac where the prefix has coretext_text, and its four
-    text rows are the patch's (plausible: INFO where they differ, APPLIED where equal); an iPhone's not (macOS 27.2's
-    cascade lists); this host's own text stack (font_render system) none; the Cocoa port's text is CoreText itself."""
+    text rows are the patch's (plausible: INFO where they differ, APPLIED where equal); this host's own text stack (font_render system) none; the Cocoa port's text is CoreText itself."""
     mac = docs_of(safari_doc())
     device = engines.webkit_device(mac)
     assert device["coretext"] == "mac"
@@ -1540,8 +1539,21 @@ def test_a_macs_safari_gets_coretexts_text_rules_where_the_prefix_has_them():
     assert not set(engines.CORETEXT_ROWS) & set(engines.engine_output_patches(mac, EVERYTHING, ["text"]))
     assert engines.host_classes({"font_render": "system", "host_classes": ["audio"]}) == ["audio", "text"]
     assert "coretext" not in engines.session_device(mac, {"font_render": "system"})
-    assert "coretext" not in engines.webkit_device(docs_of(iphone_doc()))
     assert "LDS_CORETEXT" in webkit.MAC_ABSENT
+
+
+def test_an_iphone_gets_coretexts_text_rules_of_ios():
+    """WebKit 0183: LDS_CORETEXT=ios where the prefix has coretext_ios, never the Mac's rules in a prefix without it."""
+    for extra in ({}, {"platform.os_family": "ipados"}):
+        docs = docs_of(iphone_doc(**extra))
+        device = engines.webkit_device(docs)
+        assert device["coretext"] == "ios"
+        assert webkit.device_env(device, {"coretext_text", "coretext_ios"})["LDS_CORETEXT"] == "ios"
+        assert "LDS_CORETEXT" not in webkit.device_env(device, {"coretext_text"})
+        patched = engines.engine_output_patches(docs, EVERYTHING | {"coretext_ios"})
+        assert all(patched[p][:2] == (PATCHED, "plausible") for p in engines.CORETEXT_ROWS)
+        assert not set(engines.CORETEXT_ROWS) & set(engines.engine_output_patches(docs, {"coretext_text"}))
+        assert "coretext" not in engines.session_device(docs, {"font_render": "system"})
 
 
 def test_a_safari_identity_fills_paths_as_coregraphics_where_the_prefix_has_it():

@@ -335,7 +335,7 @@ fi
 
 # HarfBuzz 15.2.0 (the Old MIT licence) with native/webkit/harfbuzz's patches: the shaper of every page's text, in lib/
 # ahead of the host's libharfbuzz.so.0 (Ubuntu 26.04 has 12.3.2, Fedora its own), the Windows port's (win/ports/harfbuzz).
-# Its LDS patch is CoreText's Arabic marks for a Safari identity (LDS_CORETEXT=mac, manifest feature coretext_marks):
+# Its LDS patch is CoreText's Arabic marks for a Safari identity (LDS_CORETEXT=mac or ios, manifest feature coretext_marks):
 # off that parameter it is the release. FreeType, GLib and Graphite2 as the host's library, which GTK loads beside it.
 HB_VERSION=15.2.0
 HB_SHA256=e2ec49090744383cdbe7df808c1cedaafba06a97be8dc4211fe546ba585f12cb  # the release's harfbuzz-15.2.0.tar.xz

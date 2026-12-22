@@ -341,3 +341,29 @@ async def test_smooth_scroll_direction(url, natural):
         assert [natural, 1] in await read(live, "JSON.stringify(wheels)")
     finally:
         await live.close()
+
+
+@pytest.mark.parametrize(
+    ("platform", "metrics", "line", "fonts"),
+    [
+        ("mac", [36, 8], 46, ["13px", "13px", "13px", "13px", "11px", "10px", "13px/700", "10px/510", "38px/860"]),
+        ("iphone", [37, 9], 48, ["13px", "13px", "14px", "13px", "12px", "17px", "17px/590", "11px/400", "38px/860"]),
+        ("ipad", [37, 9], 48, ["13px", "13px", "14px", "13px", "12px", "17px", "17px/590", "11px/400", "38px/860"]),
+    ],
+)
+def test_line_metrics_and_system_fonts(url, platform, metrics, line, fonts):
+    """An iPhone's CoreText metrics are whole pixels, rounded up; font keywords as Safari computes them."""
+    needs("coretext_ios", "0183")
+    script = """
+    const g = document.createElement("canvas").getContext("2d");
+    g.font = '40px "Liberation Sans"';
+    const m = g.measureText("Hamburgefonstiv"), d = document.body.appendChild(document.createElement("span"));
+    d.style.cssText = 'position:absolute;white-space:nowrap;font:40px "Liberation Sans"'; d.textContent = "Hamburgefonstiv";
+    const line = d.getBoundingClientRect(), of = (f, weight) => {
+        d.style.font = f; const s = getComputedStyle(d); return s.fontSize + (weight ? "/" + s.fontWeight : ""); };
+    return JSON.stringify([[m.fontBoundingBoxAscent, m.fontBoundingBoxDescent], line.height,
+        m.actualBoundingBoxRight === m.width && Math.abs(line.width - m.width) < 1 / 32,
+        [...["caption", "icon", "menu", "message-box", "small-caption", "status-bar"].map((f) => of(f)),
+            ...["headline", "caption2", "title4"].map((f) => of("-apple-system-" + f, true))]]);
+    """
+    assert page(url, script, device=identity(platform)) == [metrics, line, True, fonts]

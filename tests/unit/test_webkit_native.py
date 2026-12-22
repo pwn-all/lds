@@ -619,7 +619,7 @@ def test_a_safari_identitys_arabic_marks_are_shaped_by_the_prefixs_harfbuzz_as_c
     files = {"src/hb-buffer.hh", "src/hb-ot-shape-normalize.cc", "src/hb-ot-shape.cc", "src/hb-ot-shape.hh", "CMakeLists.txt",
              "src/hb-aat-layout-common.hh", "src/hb-aat-layout-morx-table.hh", "src/hb-aat-layout-kerx-table.hh", "src/hb-kern.hh"}
     assert set(re.findall(r"^\+\+\+ b/(\S+)", patch, re.M)) == files
-    assert 'getenv ("LDS_CORETEXT"); return v && !strcmp (v, "mac")' in patch  # keyed: off it is the release
+    assert 'getenv ("LDS_CORETEXT"); return v && (!strcmp (v, "mac") || !strcmp (v, "ios"))' in patch  # keyed: off it is the release
     assert "hvgl" not in patch.lower()  # clean room: no part of HarfBuzz's reverted hvgl
     assert "_hb_ot_shaper_arabic.reorder_marks (plan, buffer, i, end)" in patch and "setting >= 3 && setting <= 21" in patch
     assert "set_target_properties(harfbuzz PROPERTIES SOVERSION 0)" in patch  # libharfbuzz.so.0, as the host's

@@ -578,6 +578,7 @@ USES = {
     "user_agent": lambda r: r.params["user_agent"] == "NATIVE (LDS patch)",
     "client_hints": _has("lds-ua-metadata"),
     "xhe_aac": _has("lds-xhe-aac"),
+    "ai_models": _has("lds-ai-models"),
     "ch_brand": lambda r: r.ua and r.ua.get("brand") == "Google Chrome",  # its lists as Google Chrome sends them
     "ch_full_version": lambda r: r.ua.get("fullVersion") == "157.0.8103.42",  # the lists' full version (0060)
     "timezone_live": _has("lds-timezone-file"),  # patch 0091: the runtime's zone file, a new exit's zone mid-session
@@ -785,7 +786,9 @@ async def test_launch_uses_every_feature_of_the_rm_build(api, container, tmp_pat
         (None, {"webgl_identity": {"mode": "device", "unmasked_renderer": MAC_RENDERER}}, no_gpu),
         (None, {"webgl_identity": {"mode": "device", "unmasked_renderer": MAC_RENDERER,  # Metal translations
                                    "power": {"high-performance": {"unmasked_renderer": AMD_RENDERER}}}}, None),
-        (None, {"client_hints": {"platform": "macOS", "architecture": "arm"}}, None),  # an Apple Silicon Mac: its wheel too
+        # an Apple Silicon Mac: its wheel too, and memory for Chrome's built-in model
+        (None, {"client_hints": {"platform": "macOS", "architecture": "arm", "brand": "Google Chrome"},
+                "device_memory": 16}, None),
         (None, WINDOWS_TWO_SCREENS, no_gpu),  # Windows' system fonts, two screens, turned; SwiftShader's bucket
     ]:
         monkeypatch.setattr(container.browsers, "host_gpu", lambda _b, *_where, seen=baseline: asyncio.sleep(0, seen))
@@ -819,6 +822,28 @@ async def test_launch_uses_every_feature_of_the_rm_build(api, container, tmp_pat
     )
     unused = sorted(f for f in features if f in USES and not USES[f](run))
     assert unused == [], (unused, sorted(found), run.ident)
+
+
+@pytest.mark.parametrize(
+    ("platform", "brand", "memory", "cores", "on"),
+    [
+        ("macOS", "Google Chrome", 16, 8, True),
+        ("Windows", "Google Chrome", 32, 4, True),
+        ("Windows", "Google Chrome", 8, 8, False),  # below Chrome's requirement
+        ("Windows", "Google Chrome", 16, 2, False),
+        ("Windows", "Google Chrome", None, 8, False),  # not told
+        ("macOS", "Microsoft Edge", 16, 8, False),  # another browser's own model
+        ("Android", "Google Chrome", 16, 8, False),
+        ("Linux", "Google Chrome", 16, 8, False),
+    ],
+)
+def test_built_in_model_needs_a_capable_desktop_chrome(platform, brand, memory, cores, on):
+    from lds.runtime.browser import emulation
+
+    env = BrowserEnvironmentConfig(client_hints={"platform": platform, "brand": brand}, device_memory=memory,
+                                   hardware_concurrency=cores)  # fmt: skip
+    for features in (frozenset({"ai_models"}), frozenset()):
+        assert ("--lds-ai-models" in emulation.native_flags(env, features)) is (on and bool(features))
 
 
 def test_every_profile_launches_without_the_field_trial_testing_config():

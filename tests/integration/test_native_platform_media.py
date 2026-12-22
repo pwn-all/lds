@@ -1044,6 +1044,33 @@ PLATFORM_APIS = r"""(async () => {
 })()"""
 
 
+@pytest.mark.skipif("ai_models" not in MANIFEST.get("features", []), reason="needs the built-in model's answer")
+@pytest.mark.parametrize(
+    ("platform", "memory", "model"),
+    [
+        ("macos", 16, "downloadable"),
+        ("windows", 16, "downloadable"),
+        ("windows", 8, "unavailable"),
+        ("android", 8, None),
+    ],
+)
+async def test_built_in_model_waits_to_be_downloaded(api, container, page, platform, memory, model):
+    env = {**identity(platform), "device_memory": memory}
+    p, sock = await start(api, container, env)
+    try:
+        assert (await control.call(sock, "navigate", {"url": page}))["ok"]
+        answers = await run(
+            sock,
+            """(async () => [
+              ...await Promise.all(['LanguageModel', 'Summarizer'].map(n => globalThis[n]?.availability() ?? null)),
+              await (globalThis.SpeechRecognition ?? webkitSpeechRecognition).available({langs: ['en-US'], processLocally: true}),
+            ])()""",
+        )
+        assert answers == [model, model, "unavailable" if platform == "android" else "downloadable"]
+    finally:
+        await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})
+
+
 @pytest.mark.skipif("audio_encoder_defaults" not in MANIFEST.get("features", []), reason="needs platform encoders")
 @pytest.mark.parametrize("platform", ["android", "macos", "windows"])
 async def test_platform_audio_packets_and_video_errors(api, container, page, platform):

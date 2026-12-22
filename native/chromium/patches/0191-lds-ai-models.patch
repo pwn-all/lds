@@ -1,0 +1,108 @@
+LDS-Features: ai_models
+--- a/chrome/browser/ai/ai_manager.cc
++++ b/chrome/browser/ai/ai_manager.cc
+@@ -12,6 +12,7 @@
+ #include <vector>
+ 
+ #include "base/check.h"
++#include "base/command_line.h"
+ #include "base/containers/fixed_flat_set.h"
+ #include "base/containers/flat_set.h"
+ #include "base/feature_list.h"
+@@ -140,6 +141,15 @@
+ // Eagerly initializes other downloadable APIs when any session type is created.
+ BASE_FEATURE(kBuiltInAIEagerInit, base::FEATURE_ENABLED_BY_DEFAULT);
+ 
++// Local Device Studio (--lds-ai-models, patch 0191). The presented device can run
++// Chrome's built-in model and has not fetched it: what a Chrome nobody asked for it
++// answers. This build has neither the model nor the service that delivers it.
++bool LdsModelsDownloadable() {
++  static const bool on =
++      base::CommandLine::ForCurrentProcess()->HasSwitch("lds-ai-models");
++  return on;
++}
++
+ blink::mojom::ModelAvailabilityCheckResult
+ ConvertModelNotSupportedReasonToModelAvailabilityCheckResult(
+     std::optional<optimization_guide::mojom::ModelNotSupportedDetailedReason>
+@@ -1644,6 +1654,11 @@
+     optimization_guide::mojom::OnDeviceFeature capability,
+     on_device_model::Capabilities capabilities,
+     CanCreateLanguageModelCallback callback) {
++  if (LdsModelsDownloadable()) {
++    std::move(callback).Run(
++        blink::mojom::ModelAvailabilityCheckResult::kDownloadable);
++    return;
++  }
+   if (!model_broker_client_) {
+     std::move(callback).Run(blink::mojom::ModelAvailabilityCheckResult::
+                                 kUnavailableServiceNotRunning);
+@@ -1660,6 +1675,11 @@
+ void AIManager::CanCreateSession(const std::string& use_case_string,
+                                  on_device_model::Capabilities capabilities,
+                                  CanCreateLanguageModelCallback callback) {
++  if (LdsModelsDownloadable()) {
++    std::move(callback).Run(
++        blink::mojom::ModelAvailabilityCheckResult::kDownloadable);
++    return;
++  }
+   if (!model_broker_client_) {
+     std::move(callback).Run(blink::mojom::ModelAvailabilityCheckResult::
+                                 kUnavailableServiceNotRunning);
+@@ -1696,6 +1716,11 @@
+     on_device_model::Capabilities capabilities,
+     CanCreateLanguageModelCallback callback,
+     UseCaseResolver resolver) {
++  if (LdsModelsDownloadable()) {
++    std::move(callback).Run(
++        blink::mojom::ModelAvailabilityCheckResult::kDownloadable);
++    return;
++  }
+   if (!model_broker_client_) {
+     std::move(callback).Run(blink::mojom::ModelAvailabilityCheckResult::
+                                 kUnavailableServiceNotRunning);
+--- a/chrome/browser/speech/on_device_speech_recognition_impl.cc
++++ b/chrome/browser/speech/on_device_speech_recognition_impl.cc
+@@ -32,6 +32,7 @@
+ #include "media/mojo/mojom/speech_recognizer.mojom.h"
+ #include "mojo/public/cpp/bindings/receiver_set.h"
+ #include "mojo/public/cpp/bindings/self_owned_receiver.h"
++#include "third_party/blink/public/common/lds_api_platform.h"
+ #include "third_party/blink/public/common/permissions/permission_utils.h"
+ 
+ #if !BUILDFLAG(IS_ANDROID)
+@@ -161,6 +162,11 @@
+ #if BUILDFLAG(IS_ANDROID)
+   std::move(callback).Run(media::mojom::AvailabilityStatus::kUnavailable);
+ #else
++  if (blink::lds::ApiPlatformIsAndroid()) {  // Local Device Studio (patch 0191)
++    std::move(callback).Run(media::mojom::AvailabilityStatus::kUnavailable);
++    return;
++  }
++
+   if (!CanRenderFrameHostUseOnDeviceSpeechRecognition()) {
+     std::move(callback).Run(media::mojom::AvailabilityStatus::kUnavailable);
+     return;
+@@ -249,6 +255,11 @@
+ #if BUILDFLAG(IS_ANDROID)
+   std::move(callback).Run(false);
+ #else
++  if (blink::lds::ApiPlatformIsAndroid()) {  // Local Device Studio (patch 0191)
++    std::move(callback).Run(false);
++    return;
++  }
++
+   if (!CanRenderFrameHostUseOnDeviceSpeechRecognition()) {
+     std::move(callback).Run(false);
+     return;
+--- a/content/app/lds_switches_c.inc
++++ b/content/app/lds_switches_c.inc
+@@ -415,6 +415,8 @@
+      }},
+     // patch 0190 (xhe_aac): the device's Chrome plays xHE-AAC (media/base/lds_media.h)
+     {.name = "lds-xhe-aac", .problem = NoValue},
++    // patch 0191 (ai_models): the device can run Chrome's built-in language model
++    {.name = "lds-ai-models", .problem = NoValue},
+ };
+ 
+ }  // namespace content::lds

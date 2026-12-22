@@ -574,6 +574,8 @@ def platform_media_flags(env: BrowserEnvironmentConfig, features: frozenset[str]
         flags.append(f"--lds-codecs-deny={','.join(env.codecs_deny)}")
     if "xhe_aac" in features and xhe_aac(env):
         flags.append("--lds-xhe-aac")
+    if "ai_models" in features and ai_models(env):
+        flags.append("--lds-ai-models")
     if env.media_containers and "media_containers" in features:
         flags.append(f"--lds-media-containers={','.join(env.media_containers)}")
     if hevc_software(env) and "hevc_software" in features:
@@ -758,6 +760,7 @@ NATIVE_FEATURES = frozenset(
         "webauthn_answers",  # patch 0048: --lds-webauthn
         # patch 0049
         "codecs_deny",  # --lds-codecs-deny: the codecs the device lacks
+        "ai_models",  # patch 0191, --lds-ai-models: the built-in model waits to be downloaded, as on a capable device
         "xhe_aac",  # patch 0190, --lds-xhe-aac: xHE-AAC on FFmpeg where the presented system has a decoder
         "media_containers",  # patch 0134: --lds-media-containers, extra MimeUtil containers (audio/3gpp)
         "media_caps",  # --lds-media-caps: MediaCapabilities and WebCodecs hardware answers
@@ -879,6 +882,13 @@ def xhe_aac(env: BrowserEnvironmentConfig) -> bool:
     major = (env.client_hints.platform_version if env.client_hints else "").split(".")[0]
     least = {"windows": 15, "android": 9}.get(os_name or "")
     return os_name == "macos" or (least is not None and major.isdigit() and int(major) >= least)
+
+
+def ai_models(env: BrowserEnvironmentConfig) -> bool:
+    """Whether the presented Google Chrome can fetch its built-in language model (LanguageModel and Summarizer answer
+    "downloadable"): macOS and Windows with 16 GB of memory and four cores, Chrome's own requirement."""
+    enough = (env.device_memory or 0) >= 16 and (env.hardware_concurrency or 4) >= 4
+    return google_chrome(env) and api_platform(env) in ("macos", "windows") and enough
 
 
 def sends_gpc(env: BrowserEnvironmentConfig) -> bool:

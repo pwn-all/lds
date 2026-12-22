@@ -109,6 +109,18 @@ if [ "$(cat "$ZXING_DIR/.lds-sha256" 2>/dev/null)" != "$ZXING_SHA256" ]; then
   tar -xzf "$DL/zxing-cpp.tar.gz" -C "$ZXING_DIR" --strip-components=1
   echo "$ZXING_SHA256" > "$ZXING_DIR/.lds-sha256"
 fi
+# kvazaar, the HEVC encoder of patch 0196 (third_party/lds_kvazaar/BUILD.gn), the same way.
+KVAZAAR_VERSION=2.3.2
+KVAZAAR_SHA256=b95d2e20f2b0d8d7ed320055740be2e7a730abe28b153b5a788cfca371cc38b2
+KVAZAAR_DIR=third_party/lds_kvazaar/src
+if [ "$(cat "$KVAZAAR_DIR/.lds-sha256" 2>/dev/null)" != "$KVAZAAR_SHA256" ]; then
+  curl -fL -o "$DL/kvazaar.tar.gz" \
+    "https://github.com/ultravideo/kvazaar/releases/download/v$KVAZAAR_VERSION/kvazaar-$KVAZAAR_VERSION.tar.gz"
+  echo "$KVAZAAR_SHA256  $DL/kvazaar.tar.gz" | sha256sum -c -
+  rm -rf "$KVAZAAR_DIR" && mkdir -p "$KVAZAAR_DIR"
+  tar -xzf "$DL/kvazaar.tar.gz" -C "$KVAZAAR_DIR" --strip-components=1
+  echo "$KVAZAAR_SHA256" > "$KVAZAAR_DIR/.lds-sha256"
+fi
 LLVM="$PWD/third_party/llvm-build/Release+Asserts/bin"
 if [ ! -x out/gn-bin/gn ]; then
   CC="$LLVM/clang" CXX="$LLVM/clang++" AR="$LLVM/llvm-ar" \

@@ -1,0 +1,931 @@
+LDS-Features: hevc_encoder
+--- a/media/base/lds_media_grid.h
++++ b/media/base/lds_media_grid.h
+@@ -8,6 +8,7 @@
+ #include <string>
+ #include <string_view>
+ 
++#include "build/build_config.h"
+ #include "media/base/lds_media.h"
+ #include "media/base/media_types.h"
+ 
+@@ -129,5 +130,18 @@
+   return cap && cap->hardware;
+ }
+ 
++// Patch 0196. Whether the device encodes HEVC Main and this build does it for
++// the device (media/video/lds_hardware_video.h).
++inline bool EncodesHevc() {
++  if (!(BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)) ||
++      !base::CommandLine::InitializedForCurrentProcess() ||
++      !base::CommandLine::ForCurrentProcess()->HasSwitch("lds-hardware-video")) {
++    return false;
++  }
++  const auto& grid = GetMediaGrid();
++  const auto row = grid.find("hw_encode/hevc");
++  return row != grid.end() && row->second.contains('1');
++}
++
+ }  // namespace media::lds
+ #endif  // MEDIA_BASE_LDS_MEDIA_GRID_H_
+--- a/media/base/supported_types.cc
++++ b/media/base/supported_types.cc
+@@ -472,6 +472,10 @@
+   if (lds::CodecDenied(GetCodecName(type.codec))) {  // Local Device Studio, as above
+     return false;
+   }
++  if (type.codec == VideoCodec::kHEVC && type.profile == HEVCPROFILE_MAIN &&
++      lds::EncodesHevc()) {  // patch 0196
++    return true;
++  }
+   if (auto* media_client = GetMediaClient()) {
+     return media_client->IsEncoderSupportedVideoType(type);
+   }
+--- a/media/video/BUILD.gn
++++ b/media/video/BUILD.gn
+@@ -78,6 +78,15 @@
+     ]
+     public_deps += [ "//third_party/openh264:encoder" ]
+     deps += [ "//media/parsers" ]
++
++    # Local Device Studio (patch 0196): HEVC of a device's hardware encoder.
++    if (is_linux || is_chromeos) {
++      sources += [
++        "lds_hevc_video_encoder.cc",
++        "lds_hevc_video_encoder.h",
++      ]
++      deps += [ "//third_party/lds_kvazaar" ]
++    }
+   }
+ 
+   if (is_apple) {
+--- a/media/video/lds_hardware_video.cc
++++ b/media/video/lds_hardware_video.cc
+@@ -24,6 +24,9 @@
+ #if BUILDFLAG(ENABLE_LIBVPX)
+ #include "media/video/vpx_video_encoder.h"
+ #endif
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#include "media/video/lds_hevc_video_encoder.h"
++#endif
+ 
+ namespace media::lds {
+ 
+@@ -331,7 +334,7 @@
+   // Hardware encoders of a camera pipeline stay below the target. The other
+   // software encoders only have to differ from themselves.
+   double factor = 1.1;
+-  if (codec == VideoCodec::kH264) {
++  if (codec == VideoCodec::kH264 || codec == VideoCodec::kHEVC) {
+     const auto* device = GetHardwareVideo();
+     factor = device && device->platform == HardwareVideo::Platform::kMac ? 0.8
+                                                                          : 0.95;
+@@ -488,7 +491,11 @@
+        device->platform == HardwareVideo::Platform::kWindows)) {
+     return false;
+   }
+-  return codec != VideoCodec::kHEVC && options.bit_depth.value_or(8) == 8 &&
++  // Patch 0196: HEVC Main.
++  constexpr bool kHevc = BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS);
++  return (codec != VideoCodec::kHEVC ||
++          (kHevc && profile == HEVCPROFILE_MAIN)) &&
++         options.bit_depth.value_or(8) == 8 &&
+          options.subsampling.value_or(VideoChromaSampling::k420) ==
+              VideoChromaSampling::k420 &&
+          HardwareTakes(codec, options) &&
+@@ -514,12 +521,32 @@
+       encoder = std::make_unique<Av1VideoEncoder>();
+       break;
+ #endif
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++    case VideoCodec::kHEVC:
++      encoder = std::make_unique<HevcVideoEncoder>(/*hardware=*/true);
++      break;
++#endif
+     default:
+       return nullptr;
+   }
+   return std::make_unique<HardwareVideoEncoder>(codec, std::move(encoder));
+ }
+ 
++bool HasSystemHevcEncoder(VideoCodecProfile profile) {
++  const auto* device = GetHardwareVideo();
++  return (BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)) && device &&
++         device->platform == HardwareVideo::Platform::kMac &&
++         profile == HEVCPROFILE_MAIN;
++}
++
++std::unique_ptr<VideoEncoder> CreateSystemHevcEncoder() {
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++  return std::make_unique<HevcVideoEncoder>(/*hardware=*/false);
++#else
++  return nullptr;
++#endif
++}
++
+ HardwareAvcStream::HardwareAvcStream(const HardwareVideo& device)
+     : device_(device) {}
+ HardwareAvcStream::~HardwareAvcStream() = default;
+--- a/media/video/lds_hardware_video.h
++++ b/media/video/lds_hardware_video.h
+@@ -50,10 +50,14 @@
+ // Whether the device gives this to its hardware encoder.
+ MEDIA_EXPORT bool EncodesInHardware(VideoCodecProfile profile,
+                                     const VideoEncoder::Options& options);
++// Patch 0196. Whether the device's system encodes HEVC in software too.
++MEDIA_EXPORT bool HasSystemHevcEncoder(VideoCodecProfile profile);
+ // A software encoder with the stream of such an encoder. Null for a codec that
+ // is not in this build.
+ MEDIA_EXPORT std::unique_ptr<VideoEncoder> CreateHardwareVideoEncoder(
+     VideoCodec codec);
++// Patch 0196. The device's own HEVC encoder in software: VideoToolbox's.
++MEDIA_EXPORT std::unique_ptr<VideoEncoder> CreateSystemHevcEncoder();
+ 
+ // OpenH264's stream in the syntax of the device's encoder.
+ class MEDIA_EXPORT HardwareAvcStream {
+--- /dev/null
++++ b/media/video/lds_hevc_video_encoder.cc
+@@ -0,0 +1,397 @@
++#include "media/video/lds_hevc_video_encoder.h"
++
++#include <algorithm>
++#include <array>
++#include <utility>
++
++#include "base/compiler_specific.h"
++#include "base/no_destructor.h"
++#include "base/numerics/safe_conversions.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/synchronization/lock.h"
++#include "base/system/sys_info.h"
++#include "base/trace_event/trace_event.h"
++#include "media/base/bitrate.h"
++#include "media/base/svc_scalability_mode.h"
++#include "media/base/video_frame.h"
++#include "media/base/video_util.h"
++#include "media/formats/mp4/h265_annex_b_to_hevc_bitstream_converter.h"
++#include "media/video/lds_hardware_video.h"
++#include "media/video/video_encoder_info.h"
++#include "third_party/lds_kvazaar/lds_kvazaar.h"
++
++namespace media::lds {
++
++namespace {
++
++const kvz_api& Api() {
++  static const kvz_api* const api = kvz_api_get(8);
++  return *api;
++}
++
++// kvazaar picks its functions for the processor in global tables when an
++// encoder opens.
++base::Lock& OpenLock() {
++  static base::NoDestructor<base::Lock> lock;
++  return *lock;
++}
++
++double FrameRate(const VideoEncoder::Options& options) {
++  return std::clamp(options.framerate.value_or(30.0), 1.0, 480.0);
++}
++
++int32_t BitrateOf(const VideoEncoder::Options& options) {
++  const uint32_t target =
++      options.bitrate && options.bitrate->target_bps()
++          ? options.bitrate->target_bps()
++          : GetDefaultVideoEncodeBitrate(options.frame_size,
++                                         options.framerate.value_or(30));
++  return std::clamp(base::saturated_cast<int32_t>(target), 10'000, 240'000'000);
++}
++
++// Rec. ITU-T H.265, tables A.8 and A.9: the lowest level of the Main tier.
++const char* LevelFor(const gfx::Size& size, double fps, int32_t bitrate) {
++  struct Level {
++    const char* name;
++    double picture;
++    double rate;
++    double bitrate;
++  };
++  static constexpr std::array<Level, 13> kLevels = {{
++      {"1", 36864, 552960, 128e3},
++      {"2", 122880, 3686400, 1500e3},
++      {"2.1", 245760, 7372800, 3000e3},
++      {"3", 552960, 16588800, 6000e3},
++      {"3.1", 983040, 33177600, 10000e3},
++      {"4", 2228224, 66846720, 12000e3},
++      {"4.1", 2228224, 133693440, 20000e3},
++      {"5", 8912896, 267386880, 25000e3},
++      {"5.1", 8912896, 534773760, 40000e3},
++      {"5.2", 8912896, 1069547520, 60000e3},
++      {"6", 35651584, 1069547520, 60000e3},
++      {"6.1", 35651584, 2139095040, 120000e3},
++      {"6.2", 35651584, 4278190080, 240000e3},
++  }};
++  const double picture = size.Area64();
++  const double side = std::max(size.width(), size.height());
++  for (const auto& level : kLevels) {
++    if (picture <= level.picture && side * side <= 8 * level.picture &&
++        picture * fps <= level.rate && bitrate <= level.bitrate) {
++      return level.name;
++    }
++  }
++  return "6.2";
++}
++
++// `row` has `width` samples; the encoder's rows end on whole blocks of 8.
++void CopyPlane(const VideoFrame& frame,
++               VideoFrame::Plane plane,
++               const gfx::Size& size,
++               uint8_t* data,
++               size_t stride,
++               const gfx::Size& padded) {
++  const uint8_t* source = frame.visible_data(plane);
++  const size_t source_stride = frame.stride(plane);
++  const size_t width = size.width();
++  const size_t height = size.height();
++  // SAFETY: a mapped I420 frame has `height` rows of `width` samples, and
++  // picture_alloc() gave the picture `padded.height()` rows of `stride`.
++  UNSAFE_BUFFERS({
++    for (size_t y = 0; y < static_cast<size_t>(padded.height()); ++y) {
++      const uint8_t* from = source + std::min(y, height - 1) * source_stride;
++      uint8_t* to = data + y * stride;
++      memcpy(to, from, width);
++      memset(to + width, from[width - 1], padded.width() - width);
++    }
++  });
++}
++
++}  // namespace
++
++void HevcVideoEncoder::Closer::operator()(kvz_encoder* encoder) const {
++  Api().encoder_close(encoder);
++}
++
++HevcVideoEncoder::HevcVideoEncoder(bool hardware) : hardware_(hardware) {}
++HevcVideoEncoder::~HevcVideoEncoder() = default;
++
++HevcVideoEncoder::Encoder HevcVideoEncoder::Open() const {
++  kvz_config* config = Api().config_alloc();
++  if (!config) {
++    return nullptr;
++  }
++  Api().config_init(config);
++  const int32_t bitrate = BitrateOf(options_);
++  const double fps = FrameRate(options_);
++  const int threads = std::clamp(base::SysInfo::NumberOfProcessors() - 1, 0, 4);
++  bool valid = true;
++  auto set = [&](const char* name, const std::string& value) {
++    valid = valid && Api().config_parse(config, name, value.c_str());
++  };
++  set("enable-logging", "0");
++  set("preset", "ultrafast");
++  set("gop", "0");
++  set("bipred", "0");
++  set("period", "0");  // key frames only where the caller wants them
++  set("owf", "0");     // each picture is complete when encoder_encode() returns
++  set("threads", base::NumberToString(threads));
++  set("bitrate", base::NumberToString(bitrate));
++  set("rc-algorithm", "lambda");
++  set("force-level", LevelFor(options_.frame_size, fps, bitrate));
++  set("info", "0");
++  set("hash", "none");
++  set("psnr", "0");
++  config->width = options_.frame_size.width();
++  config->height = options_.frame_size.height();
++  config->framerate = fps;
++  // The parameter sets then say that no picture is reordered.
++  config->gop_lowdelay = 1;
++  config->vui.fullrange =
++      color_space_.range() == gfx::ColorSpace::RangeID::FULL;
++  if (color_space_.IsSpecified()) {
++    const auto* device = GetHardwareVideo();
++    config->vui.colorprim = static_cast<int8_t>(color_space_.primaries());
++    config->vui.colormatrix = static_cast<int8_t>(color_space_.matrix());
++    // MediaCodec has one name for the transfer functions of sRGB and BT.709.
++    config->vui.transfer = static_cast<int8_t>(
++        device && device->platform == HardwareVideo::Platform::kAndroid &&
++                color_space_.transfer() ==
++                    VideoColorSpace::TransferID::IEC61966_2_1
++            ? VideoColorSpace::TransferID::BT709
++            : color_space_.transfer());
++  }
++  Encoder encoder;
++  if (valid) {
++    base::AutoLock lock(OpenLock());
++    encoder.reset(Api().encoder_open(config));
++  }
++  Api().config_destroy(config);
++  return encoder;
++}
++
++void HevcVideoEncoder::Initialize(VideoCodecProfile profile,
++                                  const Options& options,
++                                  EncoderInfoCB info_cb,
++                                  OutputCB output_cb,
++                                  EncoderStatusCB done_cb) {
++  done_cb = BindCallbackToCurrentLoopIfNeeded(std::move(done_cb));
++  if (encoder_) {
++    std::move(done_cb).Run(EncoderStatus::Codes::kEncoderInitializeTwice);
++    return;
++  }
++  if (profile != HEVCPROFILE_MAIN) {
++    std::move(done_cb).Run(EncoderStatus::Codes::kEncoderUnsupportedProfile);
++    return;
++  }
++  const auto& size = options.frame_size;
++  if (options.subsampling.value_or(VideoChromaSampling::k420) !=
++          VideoChromaSampling::k420 ||
++      options.bit_depth.value_or(8) != 8 || size.width() < 16 ||
++      size.height() < 16 || size.width() > 8192 || size.height() > 8192 ||
++      size.width() % 2 || size.height() % 2 ||
++      options.scalability_mode.value_or(SVCScalabilityMode::kL1T1) !=
++          SVCScalabilityMode::kL1T1 ||
++      options.manual_reference_buffer_control ||
++      (options.bitrate &&
++       options.bitrate->mode() == Bitrate::Mode::kExternal)) {
++    std::move(done_cb).Run(EncoderStatus::Codes::kEncoderUnsupportedConfig);
++    return;
++  }
++  options_ = options;
++  encoder_ = Open();
++  if (!encoder_) {
++    std::move(done_cb).Run(EncoderStatus::Codes::kEncoderInitializationError);
++    return;
++  }
++  if (!options.hevc.produce_annexb) {
++    converter_ = std::make_unique<H265AnnexBToHevcBitstreamConverter>(
++        /*add_parameter_sets_in_bitstream=*/false);
++  }
++  output_cb_ = BindCallbackToCurrentLoopIfNeeded(std::move(output_cb));
++  if (info_cb) {
++    VideoEncoderInfo info;
++    info.implementation_name = "HevcVideoEncoder";
++    BindCallbackToCurrentLoopIfNeeded(std::move(info_cb)).Run(info);
++  }
++  std::move(done_cb).Run(EncoderStatus::Codes::kOk);
++}
++
++void HevcVideoEncoder::Encode(scoped_refptr<VideoFrame> frame,
++                              const EncodeOptions& encode_options,
++                              EncoderStatusCB done_cb) {
++  done_cb = BindCallbackToCurrentLoopIfNeeded(std::move(done_cb));
++  if (!encoder_) {
++    std::move(done_cb).Run(
++        EncoderStatus::Codes::kEncoderInitializeNeverCompleted);
++    return;
++  }
++  if (!frame) {
++    std::move(done_cb).Run(EncoderStatus::Codes::kInvalidInputFrame);
++    return;
++  }
++  TRACE_EVENT1("media", "HevcVideoEncoder::Encode", "timestamp",
++               frame->timestamp());
++  if (frame->HasMappableSharedImage()) {
++    frame = ConvertToMemoryMappedFrame(frame);
++  }
++  if (!frame || !frame->HasDirectCpuAccess()) {
++    std::move(done_cb).Run(EncoderStatus::Codes::kUnsupportedFrameFormat);
++    return;
++  }
++  if (frame->format() != PIXEL_FORMAT_I420 ||
++      frame->visible_rect().size() != options_.frame_size) {
++    auto i420 = frame_pool_.CreateFrame(
++        PIXEL_FORMAT_I420, options_.frame_size, gfx::Rect(options_.frame_size),
++        options_.frame_size, frame->timestamp());
++    if (!i420) {
++      std::move(done_cb).Run(EncoderStatus::Codes::kOutOfMemoryError);
++      return;
++    }
++    auto status = frame_converter_.ConvertAndScale(*frame, *i420);
++    if (!status.is_ok()) {
++      std::move(done_cb).Run(std::move(status));
++      return;
++    }
++    frame = std::move(i420);
++  }
++
++  const auto color_space =
++      VideoColorSpace::FromGfxColorSpace(frame->ColorSpace());
++  if (encode_options.key_frame || color_space_ != color_space) {
++    color_space_ = color_space;
++    encoder_ = Open();
++    if (!encoder_) {
++      std::move(done_cb).Run(EncoderStatus::Codes::kEncoderFailedEncode);
++      return;
++    }
++  }
++  std::move(done_cb).Run(EncodePicture(*frame));
++}
++
++EncoderStatus HevcVideoEncoder::EncodePicture(const VideoFrame& frame) {
++  const gfx::Size& size = options_.frame_size;
++  const gfx::Size half(size.width() / 2, size.height() / 2);
++  const gfx::Size padded((size.width() + 7) & ~7, (size.height() + 7) & ~7);
++  const gfx::Size padded_half(padded.width() / 2, padded.height() / 2);
++  kvz_picture* picture = Api().picture_alloc(padded.width(), padded.height());
++  if (!picture) {
++    return EncoderStatus::Codes::kOutOfMemoryError;
++  }
++  CopyPlane(frame, VideoFrame::Plane::kY, size, picture->y, picture->stride,
++            padded);
++  CopyPlane(frame, VideoFrame::Plane::kU, half, picture->u, picture->stride / 2,
++            padded_half);
++  CopyPlane(frame, VideoFrame::Plane::kV, half, picture->v, picture->stride / 2,
++            padded_half);
++
++  kvz_data_chunk* chunks = nullptr;
++  uint32_t length = 0;
++  kvz_frame_info info = {};
++  const int encoded = Api().encoder_encode(encoder_.get(), picture, &chunks,
++                                           &length, nullptr, nullptr, &info);
++  Api().picture_free(picture);
++  stream_.clear();
++  stream_.reserve(length);
++  for (const kvz_data_chunk* chunk = chunks; chunk; chunk = chunk->next) {
++    const auto data = base::span(chunk->data).first(chunk->len);
++    stream_.insert(stream_.end(), data.begin(), data.end());
++  }
++  Api().chunk_free(chunks);
++  if (!encoded || stream_.empty()) {
++    return EncoderStatus::Codes::kEncoderFailedEncode;
++  }
++
++  VideoEncoderOutput result;
++  result.timestamp = frame.timestamp();
++  result.color_space = frame.ColorSpace();
++  result.key_frame = info.nal_unit_type == KVZ_NAL_IDR_W_RADL;
++  result.temporal_id = 0;
++  result.qp = std::clamp(info.qp / 51.0, 0.0, 1.0);
++  if (result.key_frame && hardware_) {
++    // No leading pictures follow, and the devices' hardware says so.
++    auto stream = base::span(stream_);
++    for (size_t i = 0; i + 3 < stream.size(); ++i) {
++      if (!stream[i] && !stream[i + 1] && stream[i + 2] == 1 &&
++          stream[i + 3] >> 1 == KVZ_NAL_IDR_W_RADL) {
++        stream[i + 3] = KVZ_NAL_IDR_N_LP << 1;
++      }
++    }
++  }
++
++  std::optional<CodecDescription> description;
++  if (!converter_) {
++    result.data = base::HeapArray<uint8_t>::CopiedFrom(stream_);
++  } else {
++    result.data = base::HeapArray<uint8_t>::Uninit(stream_.size() + 64);
++    size_t size_out = 0;
++    bool config_changed = false;
++    auto status = converter_->ConvertChunk(stream_, result.data,
++                                           &config_changed, &size_out);
++    if (status.code() == MP4Status::Codes::kBufferTooSmall) {
++      result.data = base::HeapArray<uint8_t>::Uninit(size_out);
++      status = converter_->ConvertChunk(stream_, result.data, &config_changed,
++                                        &size_out);
++    }
++    if (!status.is_ok()) {
++      return EncoderStatus(EncoderStatus::Codes::kBitstreamConversionError)
++          .AddCause(std::move(status));
++    }
++    result.data = std::move(result.data).take_first(size_out);
++    if (config_changed) {
++      description.emplace();
++      if (!converter_->GetCurrentConfig().Serialize(*description)) {
++        return EncoderStatus::Codes::kBitstreamConversionError;
++      }
++    }
++  }
++  output_cb_.Run(std::move(result), std::move(description));
++  return EncoderStatus::Codes::kOk;
++}
++
++void HevcVideoEncoder::ChangeOptions(const Options& options,
++                                     OutputCB output_cb,
++                                     EncoderStatusCB done_cb) {
++  done_cb = BindCallbackToCurrentLoopIfNeeded(std::move(done_cb));
++  if (!encoder_) {
++    std::move(done_cb).Run(
++        EncoderStatus::Codes::kEncoderInitializeNeverCompleted);
++    return;
++  }
++  const auto& size = options.frame_size;
++  if (size.width() < 16 || size.height() < 16 || size.width() > 8192 ||
++      size.height() > 8192 || size.width() % 2 || size.height() % 2) {
++    std::move(done_cb).Run(EncoderStatus::Codes::kEncoderUnsupportedConfig);
++    return;
++  }
++  const bool reopen =
++      size != options_.frame_size || FrameRate(options) != FrameRate(options_);
++  options_ = options;
++  if (reopen) {
++    encoder_ = Open();
++    if (!encoder_) {
++      std::move(done_cb).Run(EncoderStatus::Codes::kEncoderInitializationError);
++      return;
++    }
++  } else {
++    lds_kvz_set_bitrate(encoder_.get(), BitrateOf(options_));
++  }
++  if (options.hevc.produce_annexb) {
++    converter_.reset();
++  } else if (!converter_) {
++    converter_ = std::make_unique<H265AnnexBToHevcBitstreamConverter>(
++        /*add_parameter_sets_in_bitstream=*/false);
++  }
++  if (output_cb) {
++    output_cb_ = BindCallbackToCurrentLoopIfNeeded(std::move(output_cb));
++  }
++  std::move(done_cb).Run(EncoderStatus::Codes::kOk);
++}
++
++void HevcVideoEncoder::Flush(EncoderStatusCB done_cb) {
++  done_cb = BindCallbackToCurrentLoopIfNeeded(std::move(done_cb));
++  std::move(done_cb).Run(
++      encoder_ ? EncoderStatus::Codes::kOk
++               : EncoderStatus::Codes::kEncoderInitializeNeverCompleted);
++}
++
++}  // namespace media::lds
+--- /dev/null
++++ b/media/video/lds_hevc_video_encoder.h
+@@ -0,0 +1,66 @@
++// Local Device Studio, patch 0196: HEVC Main from kvazaar.
++#ifndef MEDIA_VIDEO_LDS_HEVC_VIDEO_ENCODER_H_
++#define MEDIA_VIDEO_LDS_HEVC_VIDEO_ENCODER_H_
++
++#include <memory>
++#include <vector>
++
++#include "media/base/media_export.h"
++#include "media/base/video_color_space.h"
++#include "media/base/video_encoder.h"
++#include "media/base/video_frame_converter.h"
++#include "media/base/video_frame_pool.h"
++
++struct kvz_encoder;
++
++namespace media {
++class H265AnnexBToHevcBitstreamConverter;
++}
++
++namespace media::lds {
++
++class MEDIA_EXPORT HevcVideoEncoder : public VideoEncoder {
++ public:
++  // `hardware`: the key frames of a hardware encoder; otherwise those of
++  // VideoToolbox in software, which do not rule out leading pictures.
++  explicit HevcVideoEncoder(bool hardware);
++  ~HevcVideoEncoder() override;
++
++  void Initialize(VideoCodecProfile profile,
++                  const Options& options,
++                  EncoderInfoCB info_cb,
++                  OutputCB output_cb,
++                  EncoderStatusCB done_cb) override;
++  void Encode(scoped_refptr<VideoFrame> frame,
++              const EncodeOptions& encode_options,
++              EncoderStatusCB done_cb) override;
++  void ChangeOptions(const Options& options,
++                     OutputCB output_cb,
++                     EncoderStatusCB done_cb) override;
++  void Flush(EncoderStatusCB done_cb) override;
++
++ private:
++  struct Closer {
++    void operator()(kvz_encoder* encoder) const;
++  };
++  using Encoder = std::unique_ptr<kvz_encoder, Closer>;
++
++  // The next picture of a new encoder is a key frame with parameter sets.
++  Encoder Open() const;
++  EncoderStatus EncodePicture(const VideoFrame& frame);
++
++  const bool hardware_;
++  Options options_;
++  OutputCB output_cb_;
++  Encoder encoder_;
++  VideoColorSpace color_space_;
++  VideoFramePool frame_pool_;
++  VideoFrameConverter frame_converter_;
++  // Null for Annex B.
++  std::unique_ptr<H265AnnexBToHevcBitstreamConverter> converter_;
++  std::vector<uint8_t> stream_;
++};
++
++}  // namespace media::lds
++
++#endif  // MEDIA_VIDEO_LDS_HEVC_VIDEO_ENCODER_H_
+--- a/third_party/blink/renderer/modules/mediarecorder/video_track_recorder.cc
++++ b/third_party/blink/renderer/modules/mediarecorder/video_track_recorder.cc
+@@ -23,6 +23,7 @@
+ #include "cc/paint/skia_paint_canvas.h"
+ #include "media/base/async_destroy_video_encoder.h"
+ #include "media/base/decoder_buffer.h"
++#include "media/base/lds_media_grid.h"
+ #include "media/base/media_switches.h"
+ #include "media/base/media_util.h"
+ #include "media/base/supported_types.h"
+@@ -287,6 +288,9 @@
+     // with a hardware encoder.
+     CHECK(codec_profile.profile.has_value());
+     return codec_profile.profile;
++  } else if (codec_profile.codec == media::VideoCodec::kHEVC &&
++             media::lds::EncodesHevc()) {  // patch 0196
++    return codec_profile.profile.value_or(media::HEVCPROFILE_MAIN);
+   } else if (!IsSoftwareEncoderAvailable(codec_profile.codec)) {
+     LOG(ERROR) << "Can't use VEA, but must be able to use VEA, codec="
+                << static_cast<int>(codec_profile.codec);
+@@ -1025,10 +1029,13 @@
+       device && device->platform == media::lds::HardwareVideo::Platform::kAndroid
+           ? gfx::Size(176, 144)
+           : gfx::Size(kVEAEncoderMinResolutionWidth, kVEAEncoderMinResolutionHeight);
++  // HEVC has no other encoder, so there is no least size for it (patch 0196).
+   const bool device_hardware =
+-      !create_vea_encoder && input_size.width() >= min_size.width() &&
+-      input_size.height() >= min_size.height() &&
+-      media::lds::EncodesInHardware(*profile, device_options);
++      !create_vea_encoder &&
++      (codec_profile.codec == media::VideoCodec::kHEVC ||
++       (input_size.width() >= min_size.width() &&
++        input_size.height() >= min_size.height() &&
++        media::lds::EncodesInHardware(*profile, device_options)));
+   CreateMediaVideoEncoder(encoding_task_runner, codec_profile, is_screencast,
+                           create_vea_encoder, device_hardware);
+   CHECK(encoder_);
+--- a/third_party/blink/renderer/modules/webcodecs/video_encoder.cc
++++ b/third_party/blink/renderer/modules/webcodecs/video_encoder.cc
+@@ -429,7 +429,8 @@
+     // by CreateMediaVideoEncoder().
+     const bool takes = !media::lds::GetHardwareVideo() ||
+                        media::lds::HardwareTakes(parse_result->codec, result->options);
+-    if (cell == '1' && takes && parse_result->codec != media::VideoCodec::kHEVC) {
++    if (cell == '1' && takes &&
++        (parse_result->codec != media::VideoCodec::kHEVC || media::lds::EncodesHevc())) {
+       result->hw_pref = HardwarePreference::kNoPreference;
+     } else if (cell == '0' || (cell == '1' && !takes)) {
+       result->not_supported_error_message = "No hardware encoder for this configuration.";
+@@ -870,6 +871,13 @@
+                                                           callback_runner_));
+     }
+   }
++  // Patch 0196. What the device's system encodes in software.
++  if (config.hw_pref != HardwarePreference::kPreferHardware &&
++      media::lds::HasSystemHevcEncoder(config.profile)) {
++    return std::unique_ptr<media::VideoEncoder>(
++        std::make_unique<media::OffloadingVideoEncoder>(
++            media::lds::CreateSystemHevcEncoder(), callback_runner_));
++  }
+   if (config.hw_pref == HardwarePreference::kPreferHardware ||
+       config.hw_pref == HardwarePreference::kNoPreference ||
+       media::MayHaveAndAllowSelectOSSoftwareEncoder(config.codec)) {
+@@ -1896,6 +1904,11 @@
+     case media::VideoCodec::kH264:
+       software_encoder = CreateOpenH264VideoEncoder();
+       break;
++    case media::VideoCodec::kHEVC:  // patch 0196
++      if (media::lds::HasSystemHevcEncoder(config->profile)) {
++        software_encoder = media::lds::CreateSystemHevcEncoder();
++      }
++      break;
+     default:
+       break;
+   }
+--- /dev/null
++++ b/third_party/lds_kvazaar/BUILD.gn
+@@ -0,0 +1,142 @@
++# Local Device Studio (see native/chromium in LDS), patch 0196 (feature
++# hevc_encoder): kvazaar (BSD-3-Clause), the HEVC encoder behind the devices
++# that encode HEVC in hardware (media/video/lds_hevc_video_encoder.cc).
++# native/chromium/build.sh unpacks the pinned release (kvazaar-2.3.2.tar.gz,
++# checked by its SHA-256) into src/; this file lists what its own build
++# compiles into the library, and version.h stands for the header CMake
++# generates.
++
++config("lds_kvazaar_config") {
++  visibility = [ ":*" ]
++  include_dirs = [
++    ".",
++    "src/src",
++    "src/src/extras",
++  ]
++  defines = [
++    "CMAKE_BUILD",  # as its CMake build: no config.h
++    "asm=__asm__",  # this build's C has no extensions
++  ]
++  cflags = [ "-Wno-everything" ]
++}
++
++template("kvazaar_part") {
++  source_set(target_name) {
++    visibility = [ ":*" ]
++    forward_variables_from(invoker, "*", [ "configs" ])
++    configs -= [ "//build/config/compiler:chromium_code" ]
++    configs += [
++      "//build/config/compiler:no_chromium_code",
++      ":lds_kvazaar_config",
++    ]
++  }
++}
++
++if (current_cpu == "x64") {
++  kvazaar_part("sse2") {
++    sources = [ "src/src/strategies/sse2/picture-sse2.c" ]
++  }
++
++  kvazaar_part("sse41") {
++    sources = [ "src/src/strategies/sse41/picture-sse41.c" ]
++    cflags = [ "-msse4.1" ]
++  }
++
++  kvazaar_part("avx2") {
++    sources = [
++      "src/src/strategies/avx2/dct-avx2.c",
++      "src/src/strategies/avx2/encode_coding_tree-avx2.c",
++      "src/src/strategies/avx2/intra-avx2.c",
++      "src/src/strategies/avx2/ipol-avx2.c",
++      "src/src/strategies/avx2/picture-avx2.c",
++      "src/src/strategies/avx2/quant-avx2.c",
++      "src/src/strategies/avx2/sao-avx2.c",
++    ]
++    cflags = [
++      "-mavx2",
++      "-mbmi",
++      "-mbmi2",
++      "-mlzcnt",
++      "-mpopcnt",
++      "-include",
++      rebase_path("lds_avx2.h", root_build_dir),
++    ]
++    inputs = [ "lds_avx2.h" ]
++  }
++}
++
++static_library("lds_kvazaar") {
++  public = [
++    "lds_kvazaar.h",
++    "src/src/kvazaar.h",
++  ]
++  sources = [
++    "lds_kvazaar.c",
++    "src/src/bitstream.c",
++    "src/src/cabac.c",
++    "src/src/cfg.c",
++    "src/src/checkpoint.c",
++    "src/src/constraint.c",
++    "src/src/context.c",
++    "src/src/cu.c",
++    "src/src/encode_coding_tree.c",
++    "src/src/encoder.c",
++    "src/src/encoder_state-bitstream.c",
++    "src/src/encoder_state-ctors_dtors.c",
++    "src/src/encoder_state-geometry.c",
++    "src/src/encoderstate.c",
++    "src/src/extras/libmd5.c",
++    "src/src/fast_coeff_cost.c",
++    "src/src/filter.c",
++    "src/src/image.c",
++    "src/src/imagelist.c",
++    "src/src/input_frame_buffer.c",
++    "src/src/inter.c",
++    "src/src/intra.c",
++    "src/src/kvazaar.c",
++    "src/src/ml_intra_cu_depth_pred.c",
++    "src/src/nal.c",
++    "src/src/rate_control.c",
++    "src/src/rdo.c",
++    "src/src/sao.c",
++    "src/src/scalinglist.c",
++    "src/src/search.c",
++    "src/src/search_inter.c",
++    "src/src/search_intra.c",
++    "src/src/strategies/altivec/picture-altivec.c",
++    "src/src/strategies/generic/dct-generic.c",
++    "src/src/strategies/generic/encode_coding_tree-generic.c",
++    "src/src/strategies/generic/intra-generic.c",
++    "src/src/strategies/generic/ipol-generic.c",
++    "src/src/strategies/generic/nal-generic.c",
++    "src/src/strategies/generic/picture-generic.c",
++    "src/src/strategies/generic/quant-generic.c",
++    "src/src/strategies/generic/sao-generic.c",
++    "src/src/strategies/strategies-dct.c",
++    "src/src/strategies/strategies-encode.c",
++    "src/src/strategies/strategies-intra.c",
++    "src/src/strategies/strategies-ipol.c",
++    "src/src/strategies/strategies-nal.c",
++    "src/src/strategies/strategies-picture.c",
++    "src/src/strategies/strategies-quant.c",
++    "src/src/strategies/strategies-sao.c",
++    "src/src/strategyselector.c",
++    "src/src/tables.c",
++    "src/src/threadqueue.c",
++    "src/src/transform.c",
++    "src/src/videoframe.c",
++    "version.h",
++  ]
++  configs -= [ "//build/config/compiler:chromium_code" ]
++  configs += [
++    "//build/config/compiler:no_chromium_code",
++    ":lds_kvazaar_config",
++  ]
++  if (current_cpu == "x64") {
++    deps = [
++      ":avx2",
++      ":sse2",
++      ":sse41",
++    ]
++  }
++}
+--- /dev/null
++++ b/third_party/lds_kvazaar/lds_avx2.h
+@@ -0,0 +1,12 @@
++// Local Device Studio (see native/chromium in LDS), patch 0196. Comes before
++// the sources of kvazaar for AVX2: encode_coeff_nxn takes the upper half of a
++// widened vector for zeros, which _mm256_castsi128_si256() leaves undefined
++// and this build's compiler does not zero.
++#ifndef THIRD_PARTY_LDS_KVAZAAR_LDS_AVX2_H_
++#define THIRD_PARTY_LDS_KVAZAAR_LDS_AVX2_H_
++
++#include <immintrin.h>
++
++#define _mm256_castsi128_si256 _mm256_zextsi128_si256
++
++#endif  // THIRD_PARTY_LDS_KVAZAAR_LDS_AVX2_H_
+--- /dev/null
++++ b/third_party/lds_kvazaar/lds_kvazaar.c
+@@ -0,0 +1,21 @@
++#include "third_party/lds_kvazaar/lds_kvazaar.h"
++
++#include "encoder.h"
++#include "encoderstate.h"
++#include "kvazaar_internal.h"
++
++void lds_kvz_set_bitrate(kvz_encoder* encoder, int32_t bitrate) {
++  // kvazaar allocates it and only reads it through this pointer.
++  encoder_control_t* control = (encoder_control_t*)encoder->control;
++  const double before = control->target_avg_bppic;
++  control->cfg.target_bitrate = bitrate;
++  control->target_avg_bppic = bitrate / control->cfg.framerate;
++  control->target_avg_bpp =
++      control->target_avg_bppic / control->in.pixels_per_pic;
++  // The pictures so far were on their own target: the rate control compares
++  // all of them with the new one.
++  encoder_state_t* state = &encoder->states[encoder->cur_state_num];
++  if (before > 0) {
++    state->frame->total_bits_coded *= control->target_avg_bppic / before;
++  }
++}
+--- /dev/null
++++ b/third_party/lds_kvazaar/lds_kvazaar.h
+@@ -0,0 +1,21 @@
++// What kvazaar has no function for.
++#ifndef THIRD_PARTY_LDS_KVAZAAR_LDS_KVAZAAR_H_
++#define THIRD_PARTY_LDS_KVAZAAR_LDS_KVAZAAR_H_
++
++#include <stdint.h>
++
++#include "third_party/lds_kvazaar/src/src/kvazaar.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++// Changes the bitrate between two pictures. The encoder has to be open with a
++// bitrate and without frame-level parallelism (owf 0).
++void lds_kvz_set_bitrate(kvz_encoder* encoder, int32_t bitrate);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif  // THIRD_PARTY_LDS_KVAZAAR_LDS_KVAZAAR_H_
+--- /dev/null
++++ b/third_party/lds_kvazaar/README.chromium
+@@ -0,0 +1,18 @@
++Name: kvazaar
++Short Name: kvazaar
++URL: https://github.com/ultravideo/kvazaar
++Version: 2.3.2
++Date: 2025-09-17
++License: BSD-3-Clause
++License File: src/LICENSE
++Security Critical: yes
++Shipped: yes
++
++Description:
++Local Device Studio (see native/chromium in LDS), patch 0196: an HEVC encoder for the devices that
++encode HEVC in hardware (--lds-hardware-video). native/chromium/build.sh unpacks the release archive
++kvazaar-2.3.2.tar.gz (checked by its SHA-256) into src/.
++
++Local Modifications:
++None to the sources. BUILD.gn lists the library's files, version.h stands for the header kvazaar's
++CMake build generates, lds_kvazaar.c/.h change the bitrate of an open encoder.
+--- /dev/null
++++ b/third_party/lds_kvazaar/version.h
+@@ -0,0 +1,10 @@
++// Stands for the version.h that kvazaar's CMake build generates.
++#ifndef THIRD_PARTY_LDS_KVAZAAR_VERSION_H_
++#define THIRD_PARTY_LDS_KVAZAAR_VERSION_H_
++
++#define KVZ_VERSION 2.3.2
++#define KVZ_COMPILER_STRING "clang"
++#define KVZ_COMPILE_DATE ""
++#define VERSION_STRING QUOTE_EXPAND(KVZ_VERSION)
++
++#endif  // THIRD_PARTY_LDS_KVAZAAR_VERSION_H_

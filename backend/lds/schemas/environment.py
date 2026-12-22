@@ -828,7 +828,8 @@ class BrowserEnvironmentConfig(Strict):
     scrollbars: Literal["overlay", "classic"] | None = None
     wheel_delta: int | None = Field(default=None, ge=1, le=1000)
     editing: Literal["mac", "win", "unix", "android", "chromeos"] | None = None
-    barcode_formats: list[BarcodeFormat] | None = Field(default=None, max_length=14)
+    barcode_formats: list[BarcodeFormat] | None = Field(default=None, max_length=14)  # []: a detector that knows none
+    chrome_app: bool | None = None  # an Android browser whose pages have chrome.app, which Chrome's there have not
     xr_modes: list[Literal["immersive-vr", "immersive-ar"]] | None = Field(default=None, max_length=2)
     physical_memory: int | None = Field(default=None, ge=256, le=1048576)
     icu_data: Literal["android", "common", "edge"] | None = None
@@ -846,6 +847,11 @@ class BrowserEnvironmentConfig(Strict):
         ]
         | None
     ) = Field(default=None, min_length=1, max_length=64)
+    # The configurations (AVCDecoderConfigurationRecord, hexadecimal) that the device's hardware gives H.264 in the
+    # Baseline and the High profile. None: another device's of the system, where media_grid has a hardware encoder.
+    hardware_video: list[Annotated[str, Field(pattern=r"^(?:[0-9a-f]{2}){16,256}$")]] | None = Field(
+        default=None, min_length=2, max_length=2
+    )
     media_caps: dict[str, MediaCap] | None = Field(default=None, max_length=16)
     # The device's WebRTC video codecs (a capture's RTCRtpSender/RTCRtpReceiver.getCapabilities('video') without RTX,
     # RED and FEC): {"send": [[name, fmtp], ...], "receive": [...]}. Patch 0087 (--lds-webrtc-codecs) offers only this

@@ -1,0 +1,35 @@
+LDS-Features: gzip_header
+--- a/third_party/blink/renderer/modules/compression/deflate_transformer.cc
++++ b/third_party/blink/renderer/modules/compression/deflate_transformer.cc
+@@ -10,6 +10,7 @@
+ 
+ #include "base/compiler_specific.h"
+ #include "base/trace_event/typed_macros.h"
++#include "third_party/blink/public/common/lds_api_platform.h"  // Local Device Studio
+ #include "third_party/blink/renderer/bindings/core/v8/script_promise.h"
+ #include "third_party/blink/renderer/bindings/core/v8/to_v8_traits.h"
+ #include "third_party/blink/renderer/bindings/core/v8/v8_binding_for_core.h"
+@@ -44,6 +45,13 @@
+     case CompressionFormat::kGzip:
+       err = deflateInit2(&stream_, level, Z_DEFLATED, kWindowBits + kUseGzip, 8,
+                          Z_DEFAULT_STRATEGY);
++      // Local Device Studio: the header names the system zlib was built for (zutil.h's OS_CODE).
++      if (const auto platform = lds::GetApiPlatform();
++          err == Z_OK && (platform == lds::ApiPlatform::kWin ||
++                          platform == lds::ApiPlatform::kMac)) {
++        lds_gzip_header_.os = platform == lds::ApiPlatform::kWin ? 10 : 19;
++        err = deflateSetHeader(&stream_, &lds_gzip_header_);
++      }
+       break;
+     case CompressionFormat::kDeflateRaw:
+       err = deflateInit2(&stream_, level, Z_DEFLATED, -kWindowBits, 8,
+--- a/third_party/blink/renderer/modules/compression/deflate_transformer.h
++++ b/third_party/blink/renderer/modules/compression/deflate_transformer.h
+@@ -49,6 +49,7 @@
+   Vector<uint8_t> out_buffer_;
+ 
+   z_stream stream_;
++  gz_header lds_gzip_header_ = {};  // Local Device Studio: zlib keeps a pointer to it
+ 
+   bool was_flush_called_ = false;
+ 

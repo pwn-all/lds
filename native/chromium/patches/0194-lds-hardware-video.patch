@@ -1,0 +1,1218 @@
+LDS-Features: hardware_video
+--- a/content/app/lds_switches_c.inc
++++ b/content/app/lds_switches_c.inc
+@@ -17,6 +17,7 @@
+ #include "content/browser/webauth/lds_webauthn.h"  // patch 0048
+ #include "media/base/lds_media.h"  // patch 0049
+ #include "media/base/lds_media_grid.h"  // patch 0140
++#include "media/video/lds_hardware_video.h"  // patch 0194
+ #include "media/base/lds_webrtc_codecs.h"  // patch 0087
+ #include "services/shape_detection/lds_barcode_formats.h"  // patch 0049
+ #include "third_party/blink/public/common/lds_system_colors.h"  // patch 0049
+@@ -402,6 +403,15 @@
+      .problem = [](std::string_view v) -> const char* {
+        return media::lds::ParseMediaGrid(v) ? nullptr : "not a base64 video capability grid";
+      }, .in_file = true},
++    // patch 0194 (hardware_video): the H.264 configurations of the device's hardware encoder,
++    // mac|android|win[:BASELINE,HIGH] (media/video/lds_hardware_video.h)
++    {.name = "lds-hardware-video",
++     .problem = [](std::string_view v) -> const char* {
++       return media::lds::IsHardwareVideo(v)
++                  ? nullptr
++                  : "not mac|android|win[:BASELINE,HIGH] in hexadecimal";
++     },
++     .needs = "lds-media-grid"},
+     // patch 0134 (media_containers): extra MimeUtil containers the device's browser registers,
+     // MIME[,MIME...] (media/base/lds_media.h, media/base/mime_util_internal.cc)
+     {.name = "lds-media-containers",
+--- a/media/base/lds_media_grid.h
++++ b/media/base/lds_media_grid.h
+@@ -3,6 +3,7 @@
+ #ifndef MEDIA_BASE_LDS_MEDIA_GRID_H_
+ #define MEDIA_BASE_LDS_MEDIA_GRID_H_
+ 
++#include <algorithm>
+ #include <array>
+ #include <string>
+ #include <string_view>
+@@ -104,11 +105,15 @@
+       }
+     }
+   }
+-  // A smaller encode can use the same encoder as 720p. WebCodecs
+-  // still has to initialize it with the requested dimensions and profile.
+-  if (query == "hw_encode" && width <= 1280 && height <= 720 && fps <= 30 &&
+-      it->second.front() == '1') {
+-    return '1';
++  // An encoder that takes a size takes the smaller ones, on their side too.
++  if (query == "hw_encode" && answer == 'x') {
++    const auto [shorter, longer] = std::minmax(width, height);
++    for (size_t i = 0; i < sizes.size(); ++i) {
++      if (it->second[i] == '1' && longer <= sizes[i].width &&
++          shorter <= sizes[i].height && fps <= sizes[i].fps) {
++        return '1';
++      }
++    }
+   }
+   return answer;
+ }
+--- a/media/video/BUILD.gn
++++ b/media/video/BUILD.gn
+@@ -71,6 +71,8 @@
+ 
+   if (proprietary_codecs && media_use_openh264) {
+     sources += [
++      "lds_hardware_video.cc",
++      "lds_hardware_video.h",
+       "openh264_video_encoder.cc",
+       "openh264_video_encoder.h",
+     ]
+--- /dev/null
++++ b/media/video/lds_hardware_video.cc
+@@ -0,0 +1,701 @@
++#include "media/video/lds_hardware_video.h"
++
++#include <algorithm>
++#include <array>
++#include <bit>
++#include <utility>
++
++#include "base/command_line.h"
++#include "base/functional/bind.h"
++#include "base/no_destructor.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_split.h"
++#include "build/build_config.h"
++#include "media/base/lds_media_grid.h"
++#include "media/base/svc_scalability_mode.h"
++#include "media/media_buildflags.h"
++#include "media/parsers/h264_level_limits.h"
++#include "media/video/openh264_video_encoder.h"
++#include "media/video/video_encoder_info.h"
++
++#if BUILDFLAG(ENABLE_LIBAOM)
++#include "media/video/av1_video_encoder.h"
++#endif
++#if BUILDFLAG(ENABLE_LIBVPX)
++#include "media/video/vpx_video_encoder.h"
++#endif
++
++namespace media::lds {
++
++namespace {
++
++class NalWriter {
++ public:
++  NalWriter(int ref_idc, int type) { Bits(ref_idc << 5 | type, 8); }
++
++  void Bits(uint32_t value, unsigned count) {
++    for (unsigned i = count; i--;) {
++      if (!bits_left_) {
++        bytes_.push_back(0);
++        bits_left_ = 8;
++      }
++      bytes_.back() |= (value >> i & 1) << --bits_left_;
++    }
++  }
++  void Bit(bool value) { Bits(value, 1); }
++  void UE(unsigned value) {
++    Bits(value + 1, 2 * std::bit_width(value + 1) - 1);
++  }
++  void SE(int value) { UE(value > 0 ? 2 * value - 1 : -2 * value); }
++  void Align(bool value) {
++    while (bits_left_) {
++      Bit(value);
++    }
++  }
++  // Appends the bits of `payload` from `position` up to `end`.
++  void Copy(base::span<const uint8_t> payload, size_t position, size_t end) {
++    for (; position < end && position % 8; ++position) {
++      Bit(payload[position / 8] >> (7 - position % 8) & 1);
++    }
++    for (; position + 8 <= end; position += 8) {
++      const uint8_t byte = payload[position / 8];
++      if (bits_left_) {
++        bytes_.back() |= byte >> (8 - bits_left_);
++        bytes_.push_back(byte << bits_left_);
++      } else {
++        bytes_.push_back(byte);
++      }
++    }
++    for (; position < end; ++position) {
++      Bit(payload[position / 8] >> (7 - position % 8) & 1);
++    }
++  }
++
++  // Ends the payload and appends the unit with a start code.
++  void Finish(std::vector<uint8_t>& out) {
++    Bit(true);
++    Align(false);
++    static constexpr std::array<uint8_t, 4> kStartCode = {0, 0, 0, 1};
++    out.insert(out.end(), kStartCode.begin(), kStartCode.end());
++    unsigned zeros = 0;
++    for (uint8_t byte : bytes_) {
++      if (zeros == 2 && byte <= 3) {
++        out.push_back(3);
++        zeros = 0;
++      }
++      out.push_back(byte);
++      zeros = byte ? 0 : zeros + 1;
++    }
++  }
++
++ private:
++  std::vector<uint8_t> bytes_;
++  unsigned bits_left_ = 0;
++};
++
++std::vector<uint8_t> WithoutEmulationPrevention(
++    base::span<const uint8_t> nalu) {
++  std::vector<uint8_t> payload;
++  payload.reserve(nalu.size());
++  unsigned zeros = 0;
++  for (uint8_t byte : nalu) {
++    if (zeros == 2 && byte == 3) {
++      zeros = 0;
++      continue;
++    }
++    payload.push_back(byte);
++    zeros = byte ? 0 : std::min(zeros + 1, 2u);
++  }
++  return payload;
++}
++
++unsigned PictureBuffer(const H264SPS& sps) {
++  const unsigned size = (sps.pic_width_in_mbs_minus1 + 1) *
++                        (sps.pic_height_in_map_units_minus1 + 1);
++  return std::min(16u, H264LevelToMaxDpbMbs(sps.GetIndicatedLevel()) / size);
++}
++
++bool IsHigh(const H264SPS& sps) {
++  return sps.profile_idc == H264SPS::kProfileIDCHigh;
++}
++
++// `source` gives the picture and its color.
++void WriteSPS(const HardwareVideo::Avc& avc,
++              const H264SPS& source,
++              std::vector<uint8_t>& out) {
++  const H264SPS& sps = avc.sps;
++  NalWriter writer(avc.nal_ref_idc, H264NALU::kSPS);
++  writer.Bits(source.profile_idc, 8);
++  writer.Bit(sps.constraint_set0_flag);
++  writer.Bit(sps.constraint_set1_flag);
++  writer.Bit(sps.constraint_set2_flag);
++  writer.Bit(sps.constraint_set3_flag);
++  writer.Bit(sps.constraint_set4_flag);
++  writer.Bit(sps.constraint_set5_flag);
++  writer.Bits(0, 2);
++  writer.Bits(source.level_idc, 8);
++  writer.UE(0);
++  if (IsHigh(source)) {
++    writer.UE(1);  // 4:2:0
++    writer.UE(0);
++    writer.UE(0);
++    writer.Bits(0, 2);
++  }
++  writer.UE(sps.log2_max_frame_num_minus4);
++  writer.UE(sps.pic_order_cnt_type);
++  if (!sps.pic_order_cnt_type) {
++    writer.UE(sps.log2_max_pic_order_cnt_lsb_minus4);
++  }
++  // Some encoders ask for the whole decoded picture buffer of the level.
++  const bool whole_buffer =
++      sps.max_num_ref_frames == static_cast<int>(PictureBuffer(sps));
++  const int references =
++      std::max(source.max_num_ref_frames,
++               whole_buffer ? static_cast<int>(PictureBuffer(source))
++                            : sps.max_num_ref_frames);
++  writer.UE(references);
++  writer.Bit(sps.gaps_in_frame_num_value_allowed_flag ||
++             source.gaps_in_frame_num_value_allowed_flag);
++  writer.UE(source.pic_width_in_mbs_minus1);
++  writer.UE(source.pic_height_in_map_units_minus1);
++  writer.Bit(true);  // frame_mbs_only_flag
++  writer.Bit(sps.direct_8x8_inference_flag);
++  writer.Bit(source.frame_cropping_flag);
++  if (source.frame_cropping_flag) {
++    writer.UE(source.frame_crop_left_offset);
++    writer.UE(source.frame_crop_right_offset);
++    writer.UE(source.frame_crop_top_offset);
++    writer.UE(source.frame_crop_bottom_offset);
++  }
++  writer.Bit(sps.vui_parameters_present_flag);
++  if (sps.vui_parameters_present_flag) {
++    writer.Bits(0, 2);  // aspect ratio and overscan
++    const bool has_color = sps.video_signal_type_present_flag &&
++                           source.video_signal_type_present_flag;
++    writer.Bit(has_color);
++    if (has_color) {
++      writer.Bits(sps.video_format, 3);
++      writer.Bit(source.video_full_range_flag);
++      writer.Bit(source.colour_description_present_flag);
++      if (source.colour_description_present_flag) {
++        // Android has a single transfer for BT.709 and sRGB.
++        constexpr int kSRGB = 13;
++        writer.Bits(source.colour_primaries, 8);
++        writer.Bits(source.transfer_characteristics == kSRGB
++                        ? sps.transfer_characteristics
++                        : source.transfer_characteristics,
++                    8);
++        writer.Bits(source.matrix_coefficients, 8);
++      }
++    }
++    writer.Bit(false);  // chroma location
++    writer.Bit(sps.timing_info_present_flag);
++    if (sps.timing_info_present_flag) {
++      writer.Bits(sps.num_units_in_tick, 32);
++      writer.Bits(sps.time_scale, 32);
++      writer.Bit(sps.fixed_frame_rate_flag);
++    }
++    writer.Bits(0, 3);  // HRD and pic_struct
++    writer.Bit(sps.bitstream_restriction_flag);
++    if (sps.bitstream_restriction_flag) {
++      writer.Bit(true);  // motion vectors over the boundaries
++      writer.UE(0);
++      writer.UE(0);
++      writer.UE(avc.log2_max_mv_length);
++      writer.UE(avc.log2_max_mv_length);
++      writer.UE(0);  // no reordering
++      writer.UE(references);
++    }
++  }
++  writer.Finish(out);
++}
++
++void WritePPS(const HardwareVideo::Avc& avc,
++              const H264SPS& source,
++              std::vector<uint8_t>& out) {
++  const H264PPS& pps = avc.pps;
++  NalWriter writer(avc.nal_ref_idc, H264NALU::kPPS);
++  writer.UE(0);
++  writer.UE(0);
++  writer.Bit(pps.entropy_coding_mode_flag);
++  writer.Bit(false);
++  writer.UE(0);  // one slice group
++  writer.UE(pps.num_ref_idx_l0_default_active_minus1);
++  writer.UE(pps.num_ref_idx_l1_default_active_minus1);
++  writer.Bits(0, 3);  // no weighted prediction
++  writer.SE(pps.pic_init_qp_minus26);
++  writer.SE(pps.pic_init_qs_minus26);
++  writer.SE(0);  // chroma offset
++  writer.Bit(pps.deblocking_filter_control_present_flag);
++  writer.Bits(0, 2);
++  if (pps.transform_8x8_mode_flag && IsHigh(source)) {
++    writer.Bits(2, 2);  // no scaling matrix
++    writer.SE(0);
++  }
++  writer.Finish(out);
++}
++
++std::optional<HardwareVideo::Avc> ParseAvc(std::string_view text) {
++  std::vector<uint8_t> record;
++  if (!base::HexStringToBytes(text, &record) || record.size() < 16) {
++    return std::nullopt;
++  }
++  // One SPS and one PPS, with their start codes for the parser.
++  std::array<std::vector<uint8_t>, 2> units;
++  auto rest = base::span(record).subspan<5>();
++  for (size_t i = 0; i < 2; ++i) {
++    if (rest.size() < 3 || (rest[0] & 31) != 1) {
++      return std::nullopt;
++    }
++    const size_t size = rest[1] << 8 | rest[2];
++    rest = rest.subspan<3>();
++    if (size < 4 || size > rest.size() || (rest[0] & 31) != 7 + i) {
++      return std::nullopt;
++    }
++    units[i] = {0, 0, 0, 1};
++    units[i].insert(units[i].end(), rest.begin(), rest.begin() + size);
++    rest = rest.subspan(size);
++  }
++
++  HardwareVideo::Avc avc;
++  avc.nal_ref_idc = units[0][4] >> 5;
++  H264Parser parser;
++  H264NALU nalu;
++  int id = 0;
++  parser.SetStream(base::span(units[0]));
++  if (parser.AdvanceToNextNALU(&nalu) != H264Parser::kOk ||
++      parser.ParseSPS(&id) != H264Parser::kOk || id) {
++    return std::nullopt;
++  }
++  avc.sps = *parser.GetSPS(id);
++  parser.SetStream(base::span(units[1]));
++  if (parser.AdvanceToNextNALU(&nalu) != H264Parser::kOk ||
++      parser.ParsePPS(&id) != H264Parser::kOk || id) {
++    return std::nullopt;
++  }
++  avc.pps = *parser.GetPPS(id);
++
++  // Whatever the writers can't express is not a stream they can imitate.
++  std::vector<uint8_t> written;
++  WritePPS(avc, avc.sps, written);
++  if (written != units[1]) {
++    return std::nullopt;
++  }
++  for (; avc.log2_max_mv_length <= 16; ++avc.log2_max_mv_length) {
++    written.clear();
++    WriteSPS(avc, avc.sps, written);
++    if (written == units[0]) {
++      return avc;
++    }
++  }
++  return std::nullopt;
++}
++
++struct HardwareVideoParts {
++  HardwareVideo::Platform platform;
++  std::vector<std::string_view> records;  // none or two
++};
++
++std::optional<HardwareVideoParts> SplitHardwareVideo(std::string_view value) {
++  HardwareVideoParts parts;
++  const size_t colon = value.find(':');
++  const auto platform = value.substr(0, colon);
++  if (platform == "mac") {
++    parts.platform = HardwareVideo::Platform::kMac;
++  } else if (platform == "android") {
++    parts.platform = HardwareVideo::Platform::kAndroid;
++  } else if (platform == "win") {
++    parts.platform = HardwareVideo::Platform::kWindows;
++  } else {
++    return std::nullopt;
++  }
++  if (colon != std::string_view::npos) {
++    parts.records =
++        base::SplitStringPiece(value.substr(colon + 1), ",",
++                               base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL);
++    std::vector<uint8_t> bytes;
++    if (parts.records.size() != 2 ||
++        !base::HexStringToBytes(parts.records[0], &bytes) ||
++        !base::HexStringToBytes(parts.records[1], &bytes)) {
++      return std::nullopt;
++    }
++  }
++  return parts;
++}
++
++VideoEncoder::Options HardwareOptions(VideoCodec codec,
++                                      VideoEncoder::Options options) {
++  if (options.bitrate && options.bitrate->mode() == Bitrate::Mode::kExternal) {
++    return options;
++  }
++  // Hardware encoders of a camera pipeline stay below the target. The other
++  // software encoders only have to differ from themselves.
++  double factor = 1.1;
++  if (codec == VideoCodec::kH264) {
++    const auto* device = GetHardwareVideo();
++    factor = device && device->platform == HardwareVideo::Platform::kMac ? 0.8
++                                                                         : 0.95;
++  }
++  const uint32_t target =
++      options.bitrate && options.bitrate->target_bps()
++          ? options.bitrate->target_bps()
++          : GetDefaultVideoEncodeBitrate(options.frame_size,
++                                         options.framerate.value_or(30));
++  const uint32_t bitrate = std::max(1.0, target * factor);
++  if (options.bitrate && options.bitrate->mode() == Bitrate::Mode::kVariable) {
++    options.bitrate = Bitrate::VariableBitrate(
++        bitrate, std::max(bitrate, options.bitrate->peak_bps()));
++  } else {
++    options.bitrate = Bitrate::ConstantBitrate(bitrate);
++  }
++  return options;
++}
++
++class HardwareVideoEncoder : public VideoEncoder {
++ public:
++  HardwareVideoEncoder(VideoCodec codec, std::unique_ptr<VideoEncoder> encoder)
++      : codec_(codec), encoder_(std::move(encoder)) {}
++  ~HardwareVideoEncoder() override = default;
++
++  void Initialize(VideoCodecProfile profile,
++                  const Options& options,
++                  EncoderInfoCB info_cb,
++                  OutputCB output_cb,
++                  EncoderStatusCB done_cb) override {
++    if (info_cb) {
++      info_cb = base::BindRepeating(
++          [](EncoderInfoCB callback, const VideoEncoderInfo& software) {
++            VideoEncoderInfo info = software;
++            info.is_hardware_accelerated = true;
++            callback.Run(info);
++          },
++          std::move(info_cb));
++    }
++    encoder_->Initialize(profile, HardwareOptions(codec_, options),
++                         std::move(info_cb), std::move(output_cb),
++                         std::move(done_cb));
++  }
++  void Encode(scoped_refptr<VideoFrame> frame,
++              const EncodeOptions& encode_options,
++              EncoderStatusCB done_cb) override {
++    encoder_->Encode(std::move(frame), encode_options, std::move(done_cb));
++  }
++  void ChangeOptions(const Options& options,
++                     OutputCB output_cb,
++                     EncoderStatusCB done_cb) override {
++    encoder_->ChangeOptions(HardwareOptions(codec_, options),
++                            std::move(output_cb), std::move(done_cb));
++  }
++  void Flush(EncoderStatusCB done_cb) override {
++    encoder_->Flush(std::move(done_cb));
++  }
++  void DisablePostedCallbacks() override { encoder_->DisablePostedCallbacks(); }
++
++ private:
++  const VideoCodec codec_;
++  const std::unique_ptr<VideoEncoder> encoder_;
++};
++
++}  // namespace
++
++HardwareVideo::Avc::Avc() = default;
++HardwareVideo::Avc::Avc(const Avc&) = default;
++HardwareVideo::Avc::~Avc() = default;
++
++bool IsHardwareVideo(std::string_view value) {
++  return SplitHardwareVideo(value).has_value();
++}
++
++std::optional<HardwareVideo> ParseHardwareVideo(std::string_view value) {
++  // VideoToolbox's on Apple silicon and Google Tensor's: what stands in for a
++  // device whose own were not measured or are of a kind HardwareAvcStream does
++  // not write.
++  static constexpr std::array<std::string_view, 2> kApple = {
++      "0142001effe100132742001e898a1205017d37010d01078402113001000428ce3c80",
++      "0164001effe100142764001eac1314240a02fa6e021a020f0804226001000428ee3cb0fd"
++      "f8f800"};
++  static constexpr std::array<std::string_view, 2> kTensor = {
++      "0142001effe100106742001eda0280be9b80808083c50aa801000468ce0d88",
++      "0164001effe100116764001eacb405017d37010101078a155001000468ee0d8bfdf8f80"
++      "0"};
++  const auto parts = SplitHardwareVideo(value);
++  if (!parts) {
++    return std::nullopt;
++  }
++  HardwareVideo device;
++  device.platform = parts->platform;
++  std::optional<HardwareVideo::Avc> baseline;
++  std::optional<HardwareVideo::Avc> high;
++  if (!parts->records.empty()) {
++    baseline = ParseAvc(parts->records[0]);
++    high = ParseAvc(parts->records[1]);
++  }
++  if (!baseline || !high || IsHigh(baseline->sps) || !IsHigh(high->sps)) {
++    const auto& records =
++        device.platform == HardwareVideo::Platform::kMac ? kApple : kTensor;
++    baseline = ParseAvc(records[0]);
++    high = ParseAvc(records[1]);
++  }
++  if (!baseline || !high) {
++    return std::nullopt;
++  }
++  device.baseline = *baseline;
++  device.high = *high;
++  return device;
++}
++
++const HardwareVideo* GetHardwareVideo() {
++  static const base::NoDestructor<std::optional<HardwareVideo>> device([] {
++    return base::CommandLine::InitializedForCurrentProcess()
++               ? ParseHardwareVideo(
++                     base::CommandLine::ForCurrentProcess()
++                         ->GetSwitchValueASCII("lds-hardware-video"))
++               : std::nullopt;
++  }());
++  return *device ? &**device : nullptr;
++}
++
++bool HardwareTakes(VideoCodec codec, const VideoEncoder::Options& options) {
++  const auto* device = GetHardwareVideo();
++  if (options.manual_reference_buffer_control ||
++      (options.bitrate && options.bitrate->mode() == Bitrate::Mode::kExternal &&
++       !(device && device->platform == HardwareVideo::Platform::kMac &&
++         codec == VideoCodec::kH264))) {
++    return false;
++  }
++  switch (options.scalability_mode.value_or(SVCScalabilityMode::kL1T1)) {
++    case SVCScalabilityMode::kL1T1:
++      return true;
++    case SVCScalabilityMode::kL1T2:
++      return device && codec == VideoCodec::kH264;
++    case SVCScalabilityMode::kL1T3:
++      return device && codec == VideoCodec::kH264 &&
++             device->platform != HardwareVideo::Platform::kMac;
++    default:
++      return false;
++  }
++}
++
++bool EncodesInHardware(VideoCodecProfile profile,
++                       const VideoEncoder::Options& options) {
++  const VideoCodec codec = VideoCodecProfileToVideoCodec(profile);
++  const auto* device = GetHardwareVideo();
++  // The device's system is this one: its own encoder is better.
++  if (!device ||
++      (BUILDFLAG(IS_MAC) &&
++       device->platform == HardwareVideo::Platform::kMac) ||
++      (BUILDFLAG(IS_WIN) &&
++       device->platform == HardwareVideo::Platform::kWindows)) {
++    return false;
++  }
++  return codec != VideoCodec::kHEVC && options.bit_depth.value_or(8) == 8 &&
++         options.subsampling.value_or(VideoChromaSampling::k420) ==
++             VideoChromaSampling::k420 &&
++         HardwareTakes(codec, options) &&
++         GridCell("hw_encode", GridProfile({codec, profile}),
++                  options.frame_size.width(), options.frame_size.height(),
++                  options.framerate.value_or(0)) == '1';
++}
++
++std::unique_ptr<VideoEncoder> CreateHardwareVideoEncoder(VideoCodec codec) {
++  std::unique_ptr<VideoEncoder> encoder;
++  switch (codec) {
++    case VideoCodec::kH264:
++      encoder = std::make_unique<OpenH264VideoEncoder>(GetHardwareVideo());
++      break;
++#if BUILDFLAG(ENABLE_LIBVPX)
++    case VideoCodec::kVP8:
++    case VideoCodec::kVP9:
++      encoder = std::make_unique<VpxVideoEncoder>();
++      break;
++#endif
++#if BUILDFLAG(ENABLE_LIBAOM)
++    case VideoCodec::kAV1:
++      encoder = std::make_unique<Av1VideoEncoder>();
++      break;
++#endif
++    default:
++      return nullptr;
++  }
++  return std::make_unique<HardwareVideoEncoder>(codec, std::move(encoder));
++}
++
++HardwareAvcStream::HardwareAvcStream(const HardwareVideo& device)
++    : device_(device) {}
++HardwareAvcStream::~HardwareAvcStream() = default;
++
++const HardwareVideo::Avc& HardwareAvcStream::AvcFor(const H264SPS& sps) const {
++  return sps.profile_idc == H264SPS::kProfileIDCBaseline ? device_.baseline
++                                                         : device_.high;
++}
++
++std::vector<uint8_t> HardwareAvcStream::Rewrite(
++    base::span<const uint8_t> access_unit) {
++  std::vector<uint8_t> out;
++  out.reserve(access_unit.size() + 64);
++  parser_.SetStream(access_unit);
++  H264NALU nalu;
++  while (true) {
++    const auto result = parser_.AdvanceToNextNALU(&nalu);
++    if (result == H264Parser::kEOStream) {
++      return out;
++    }
++    if (result != H264Parser::kOk) {
++      return {};
++    }
++    int id = 0;
++    switch (nalu.nal_unit_type) {
++      case H264NALU::kSPS: {
++        if (parser_.ParseSPS(&id) != H264Parser::kOk) {
++          return {};
++        }
++        const auto* sps = parser_.GetSPS(id);
++        WriteSPS(AvcFor(*sps), *sps, out);
++        break;
++      }
++      case H264NALU::kPPS: {
++        if (parser_.ParsePPS(&id) != H264Parser::kOk) {
++          return {};
++        }
++        const auto* sps =
++            parser_.GetSPS(parser_.GetPPS(id)->seq_parameter_set_id);
++        WritePPS(AvcFor(*sps), *sps, out);
++        break;
++      }
++      case H264NALU::kIDRSlice:
++      case H264NALU::kNonIDRSlice:
++        if (!RewriteSlice(nalu, out)) {
++          return {};
++        }
++        break;
++      default:
++        break;
++    }
++  }
++}
++
++bool HardwareAvcStream::RewriteSlice(const H264NALU& nalu,
++                                     std::vector<uint8_t>& out) {
++  H264SliceHeader header;
++  if (parser_.ParseSliceHeader(nalu, &header) != H264Parser::kOk ||
++      (!header.IsPSlice() && !header.IsISlice()) ||
++      header.adaptive_ref_pic_marking_mode_flag) {
++    return false;
++  }
++  const H264PPS& source = *parser_.GetPPS(header.pic_parameter_set_id);
++  const H264SPS& source_sps = *parser_.GetSPS(source.seq_parameter_set_id);
++  const HardwareVideo::Avc& avc = AvcFor(source_sps);
++  if (source.entropy_coding_mode_flag != avc.pps.entropy_coding_mode_flag) {
++    return false;
++  }
++
++  if (header.idr_pic_flag) {
++    references_ = pictures_ = 0;
++  } else if (!header.first_mb_in_slice) {
++    const int mask = (16 << source_sps.log2_max_frame_num_minus4) - 1;
++    references_ += (header.frame_num - frame_num_) & mask;
++    ++pictures_;
++  }
++  frame_num_ = header.frame_num;
++
++  NalWriter writer(header.nal_ref_idc ? avc.nal_ref_idc : 0,
++                   nalu.nal_unit_type);
++  writer.UE(header.first_mb_in_slice);
++  writer.UE(header.slice_type % 5);
++  writer.UE(0);
++  const unsigned frame_num_bits = avc.sps.log2_max_frame_num_minus4 + 4;
++  writer.Bits(references_, frame_num_bits);
++  if (header.idr_pic_flag) {
++    // OpenH264 begins at one, as MediaCodec's encoders do and VideoToolbox does
++    // not.
++    writer.UE(device_.platform == HardwareVideo::Platform::kAndroid
++                  ? header.idr_pic_id
++                  : (header.idr_pic_id - 1) & 0xffff);
++  }
++  if (!avc.sps.pic_order_cnt_type) {
++    writer.Bits(2 * pictures_, avc.sps.log2_max_pic_order_cnt_lsb_minus4 + 4);
++  }
++
++  // VideoToolbox keeps the key frame as a long-term reference.
++  const bool long_term_key = device_.platform == HardwareVideo::Platform::kMac;
++  if (header.IsPSlice()) {
++    const int active = header.num_ref_idx_l0_active_minus1;
++    const bool overrides =
++        active != avc.pps.num_ref_idx_l0_default_active_minus1;
++    writer.Bit(overrides);
++    if (overrides) {
++      writer.UE(active);
++    }
++    // OpenH264 always names the reference it uses, which is mostly the one that
++    // stands first anyway. The highest of three layers has two of them.
++    const auto& first = header.ref_list_l0_modifications[0];
++    if (!header.ref_pic_list_modification_flag_l0) {
++      writer.Bit(false);
++    } else if ((active && long_term_key) ||
++               first.modification_of_pic_nums_idc ||
++               header.ref_list_l0_modifications[1]
++                       .modification_of_pic_nums_idc != 3) {
++      return false;
++    } else {
++      const int distance = first.abs_diff_pic_num_minus1 + 1;
++      if (distance == 1 || (long_term_key && references_ == 1)) {
++        writer.Bit(false);
++      } else if (long_term_key && distance == references_) {
++        writer.Bit(true);
++        writer.UE(2);
++        writer.UE(0);
++        writer.UE(3);
++      } else {
++        writer.Bit(true);
++        writer.UE(0);
++        writer.UE(distance - 1);
++        writer.UE(3);
++      }
++    }
++  }
++  if (header.nal_ref_idc) {
++    writer.Bit(false);
++    if (header.idr_pic_flag) {
++      writer.Bit(long_term_key);
++    }
++  }
++  const bool cabac = source.entropy_coding_mode_flag;
++  if (cabac && header.IsPSlice()) {
++    writer.UE(header.cabac_init_idc);
++  }
++  writer.SE(header.slice_qp_delta + source.pic_init_qp_minus26 -
++            avc.pps.pic_init_qp_minus26);
++  if (avc.pps.deblocking_filter_control_present_flag) {
++    writer.UE(header.disable_deblocking_filter_idc);
++    if (header.disable_deblocking_filter_idc != 1) {
++      writer.SE(header.slice_alpha_c0_offset_div2);
++      writer.SE(header.slice_beta_offset_div2);
++    }
++  } else if (header.disable_deblocking_filter_idc ||
++             header.slice_alpha_c0_offset_div2 ||
++             header.slice_beta_offset_div2) {
++    return false;
++  }
++
++  const auto payload = WithoutEmulationPrevention(nalu.data);
++  size_t position = header.header_bit_size;
++  if (cabac) {
++    writer.Align(true);
++    position = (position + 7) / 8 * 8;
++  }
++  size_t size = payload.size();
++  while (size && !payload[size - 1]) {
++    --size;
++  }
++  // The stop bit is the last one that is set.
++  const size_t end =
++      size ? size * 8 - std::countr_zero(payload[size - 1]) - 1 : 0;
++  if (position > end) {
++    return false;
++  }
++  writer.Copy(payload, position, end);
++  writer.Finish(out);
++  return true;
++}
++
++}  // namespace media::lds
+--- /dev/null
++++ b/media/video/lds_hardware_video.h
+@@ -0,0 +1,81 @@
++// The streams of a device's hardware video encoder (--lds-hardware-video).
++#ifndef MEDIA_VIDEO_LDS_HARDWARE_VIDEO_H_
++#define MEDIA_VIDEO_LDS_HARDWARE_VIDEO_H_
++
++#include <stdint.h>
++
++#include <memory>
++#include <optional>
++#include <string_view>
++#include <vector>
++
++#include "base/containers/span.h"
++#include "media/base/media_export.h"
++#include "media/base/video_codecs.h"
++#include "media/base/video_encoder.h"
++#include "media/parsers/h264_parser.h"
++
++namespace media::lds {
++
++// mac|android|win[:BASELINE,HIGH]. The last two are the decoder configuration
++// records (AVCDecoderConfigurationRecord, hexadecimal) that WebCodecs gives for
++// a canvas encoded by the device's hardware.
++struct MEDIA_EXPORT HardwareVideo {
++  enum class Platform { kMac, kAndroid, kWindows };
++  struct MEDIA_EXPORT Avc {
++    Avc();
++    Avc(const Avc&);
++    ~Avc();
++    H264SPS sps;
++    H264PPS pps;
++    int nal_ref_idc = 0;
++    int log2_max_mv_length = 0;  // H264Parser skips it
++  };
++  Platform platform = Platform::kMac;
++  Avc baseline;
++  Avc high;
++};
++
++// Whether the switch has the form ParseHardwareVideo() reads. The check at
++// startup comes before the feature list, which H264Parser asks.
++MEDIA_EXPORT bool IsHardwareVideo(std::string_view value);
++MEDIA_EXPORT std::optional<HardwareVideo> ParseHardwareVideo(
++    std::string_view value);
++MEDIA_EXPORT const HardwareVideo* GetHardwareVideo();
++
++// Whether the device's hardware has this scalability mode and rate control for
++// the codec.
++MEDIA_EXPORT bool HardwareTakes(VideoCodec codec,
++                                const VideoEncoder::Options& options);
++// Whether the device gives this to its hardware encoder.
++MEDIA_EXPORT bool EncodesInHardware(VideoCodecProfile profile,
++                                    const VideoEncoder::Options& options);
++// A software encoder with the stream of such an encoder. Null for a codec that
++// is not in this build.
++MEDIA_EXPORT std::unique_ptr<VideoEncoder> CreateHardwareVideoEncoder(
++    VideoCodec codec);
++
++// OpenH264's stream in the syntax of the device's encoder.
++class MEDIA_EXPORT HardwareAvcStream {
++ public:
++  explicit HardwareAvcStream(const HardwareVideo& device);
++  ~HardwareAvcStream();
++
++  // Takes and returns an access unit in Annex B. Nothing if it can't be
++  // expressed.
++  std::vector<uint8_t> Rewrite(base::span<const uint8_t> access_unit);
++
++ private:
++  bool RewriteSlice(const H264NALU& nalu, std::vector<uint8_t>& out);
++  const HardwareVideo::Avc& AvcFor(const H264SPS& sps) const;
++
++  const HardwareVideo device_;
++  H264Parser parser_;
++  int frame_num_ = 0;   // as OpenH264 writes it
++  int references_ = 0;  // reference pictures since the key frame
++  int pictures_ = 0;    // pictures since the key frame
++};
++
++}  // namespace media::lds
++
++#endif  // MEDIA_VIDEO_LDS_HARDWARE_VIDEO_H_
+--- a/media/video/openh264_video_encoder.cc
++++ b/media/video/openh264_video_encoder.cc
+@@ -51,8 +51,18 @@
+ void SetUpOpenH264Params(VideoCodecProfile profile,
+                          const VideoEncoder::Options& options,
+                          const VideoColorSpace& itu_cs,
++                         bool hardware,
++                         int quantizer,
+                          SEncParamExt* params) {
+-  int threads = GetNumberOfThreadsForSoftwareEncoding(options.frame_size);
++  // Hardware writes a picture as one slice.
++  int threads =
++      hardware ? 1 : GetNumberOfThreadsForSoftwareEncoding(options.frame_size);
++#ifndef RUST_OPENH264_BUILD
++  if (hardware && profile != H264PROFILE_BASELINE) {
++    params->iEntropyCodingModeFlag = 1;
++    params->bTransform8x8Mode = profile == H264PROFILE_HIGH;
++  }
++#endif
+   params->bEnableFrameSkip =
+       base::FeatureList::IsEnabled(kWebCodecsVideoEncoderFrameDrop) &&
+       options.latency_mode == VideoEncoder::LatencyMode::Realtime;
+@@ -72,7 +82,10 @@
+   if (options.keyframe_interval.has_value())
+     params->uiIntraPeriod = options.keyframe_interval.value();
+ 
+-  if (options.bitrate.has_value()) {
++  if (options.bitrate.has_value() &&
++      options.bitrate->mode() == Bitrate::Mode::kExternal) {
++    params->iRCMode = RC_OFF_MODE;
++  } else if (options.bitrate.has_value()) {
+     auto& bitrate = options.bitrate.value();
+     params->iRCMode = RC_BITRATE_MODE;
+     if (bitrate.target_bps() != 0) {
+@@ -119,6 +132,9 @@
+   params->iTemporalLayerNum = num_temporal_layers;
+   params->iSpatialLayerNum = 1;
+   auto& layer = params->sSpatialLayers[0];
++  if (hardware && params->iRCMode == RC_OFF_MODE) {
++    layer.iDLayerQp = quantizer;
++  }
+   layer.fFrameRate = params->fMaxFrameRate;
+   layer.uiProfileIdc = ToOpenH264Profile(profile);
+   layer.iMaxSpatialBitrate = params->iTargetBitrate;
+@@ -243,6 +259,14 @@
+ }
+ 
+ OpenH264VideoEncoder::OpenH264VideoEncoder() : codec_() {}
++#ifndef RUST_OPENH264_BUILD
++OpenH264VideoEncoder::OpenH264VideoEncoder(const lds::HardwareVideo* device)
++    : codec_(), hardware_(!!device) {
++  if (device) {
++    hardware_stream_ = std::make_unique<lds::HardwareAvcStream>(*device);
++  }
++}
++#endif
+ OpenH264VideoEncoder::~OpenH264VideoEncoder() = default;
+ 
+ void OpenH264VideoEncoder::Initialize(VideoCodecProfile profile,
+@@ -273,7 +297,7 @@
+   }
+   profile_ = profile;
+ 
+-  if (options.bitrate.has_value() &&
++  if (!hardware_ && options.bitrate.has_value() &&
+       options.bitrate->mode() == Bitrate::Mode::kExternal) {
+     std::move(done_cb).Run(
+         EncoderStatus(EncoderStatus::Codes::kEncoderUnsupportedConfig,
+@@ -322,7 +346,8 @@
+ 
+   SetUpOpenH264Params(
+       profile_, options,
+-      VideoColorSpace::FromGfxColorSpace(last_frame_color_space_), &params);
++      VideoColorSpace::FromGfxColorSpace(last_frame_color_space_), hardware_,
++      quantizer_, &params);
+ 
+   if (int err = codec->InitializeExt(&params)) {
+     std::move(done_cb).Run(
+@@ -426,6 +451,20 @@
+   }
+   DCHECK_EQ(written_size, total_chunk_size);
+ 
++#ifndef RUST_OPENH264_BUILD
++  if (hardware_stream_) {
++    auto rewritten = hardware_stream_->Rewrite(gather_buffer);
++    if (rewritten.empty()) {
++      return EncoderStatus::Codes::kBitstreamConversionError;
++    }
++    if (h264_converter_) {
++      conversion_buffer_ = std::move(rewritten);
++    } else {
++      result.data = base::HeapArray<uint8_t>::CopiedFrom(rewritten);
++    }
++  }
++#endif
++
+   if (!h264_converter_) {
+     output_cb_.Run(std::move(result), std::optional<CodecDescription>());
+     return EncoderStatus::Codes::kOk;
+@@ -533,6 +572,25 @@
+     frame = std::move(i420_frame);
+   }
+ 
++  // Patch 0194. VideoToolbox takes a quantizer for each picture.
++  if (hardware_ && encode_options.quantizer.value_or(quantizer_) != quantizer_) {
++    quantizer_ = *encode_options.quantizer;
++    SEncParamExt params = {};
++    if (codec_->GetDefaultParams(&params)) {
++      std::move(done_cb).Run(EncoderStatus::Codes::kEncoderFailedEncode);
++      return;
++    }
++    SetUpOpenH264Params(
++        profile_, options_,
++        VideoColorSpace::FromGfxColorSpace(last_frame_color_space_), hardware_,
++        quantizer_, &params);
++    if (codec_->SetOption(ENCODER_OPTION_SVC_ENCODE_PARAM_EXT,
++                          reinterpret_cast<c_void*>(&params))) {
++      std::move(done_cb).Run(EncoderStatus::Codes::kEncoderFailedEncode);
++      return;
++    }
++  }
++
+   bool key_frame = encode_options.key_frame;
+   if (last_frame_color_space_ != frame->ColorSpace()) {
+     last_frame_color_space_ = frame->ColorSpace();
+@@ -622,7 +680,8 @@
+ 
+   SetUpOpenH264Params(
+       profile_, options,
+-      VideoColorSpace::FromGfxColorSpace(last_frame_color_space_), &params);
++      VideoColorSpace::FromGfxColorSpace(last_frame_color_space_), hardware_,
++      quantizer_, &params);
+ 
+   if (int err = codec_->SetOption(ENCODER_OPTION_SVC_ENCODE_PARAM_EXT,
+                                   reinterpret_cast<c_void*>(&params))) {
+@@ -669,7 +728,8 @@
+     return;
+   }
+ 
+-  SetUpOpenH264Params(profile_, options_, itu_cs, &params);
++  SetUpOpenH264Params(profile_, options_, itu_cs, hardware_, quantizer_,
++                      &params);
+ 
+   // It'd be nice if SetOption(ENCODER_OPTION_SVC_ENCODE_PARAM_EXT) worked, but
+   // alas it doesn't seem to, so we must reinitialize.
+--- a/media/video/openh264_video_encoder.h
++++ b/media/video/openh264_video_encoder.h
+@@ -19,6 +19,7 @@
+ #include "third_party/openh264rs/codec_api.h"  // nogncheck
+ #define OpenH264VideoEncoder OpenH264RsVideoEncoder
+ #else
++#include "media/video/lds_hardware_video.h"
+ #include "third_party/openh264/src/codec/api/wels/codec_api.h"
+ #endif
+ 
+@@ -27,6 +28,10 @@
+ class MEDIA_EXPORT OpenH264VideoEncoder : public VideoEncoder {
+  public:
+   OpenH264VideoEncoder();
++#ifndef RUST_OPENH264_BUILD
++  // Patch 0194. Writes the stream of the device's hardware encoder.
++  explicit OpenH264VideoEncoder(const lds::HardwareVideo* device);
++#endif
+   ~OpenH264VideoEncoder() override;
+ 
+   // VideoDecoder implementation.
+@@ -76,6 +81,12 @@
+   // output in avc format and `conversion_buffer_` is used for temporary space.
+   std::vector<uint8_t> conversion_buffer_;
+   std::unique_ptr<H264AnnexBToAvcBitstreamConverter> h264_converter_;
++
++  bool hardware_ = false;
++  int quantizer_ = 26;
++#ifndef RUST_OPENH264_BUILD
++  std::unique_ptr<lds::HardwareAvcStream> hardware_stream_;
++#endif
+ };
+ 
+ MEDIA_EXPORT std::unique_ptr<VideoEncoder> CreateOpenH264VideoEncoder();
+--- a/third_party/blink/renderer/modules/mediarecorder/video_track_recorder.cc
++++ b/third_party/blink/renderer/modules/mediarecorder/video_track_recorder.cc
+@@ -35,6 +35,7 @@
+ #include "media/muxers/muxer.h"
+ #include "media/muxers/webm_muxer.h"
+ #include "media/video/gpu_video_accelerator_factories.h"
++#include "media/video/lds_hardware_video.h"
+ #include "media/video/video_encode_accelerator_adapter.h"
+ #include "media/video/video_encoder_info.h"
+ #include "media/video/vpx_video_encoder.h"
+@@ -940,7 +941,8 @@
+     scoped_refptr<base::SequencedTaskRunner> encoding_task_runner,
+     CodecProfile codec_profile,
+     bool is_screencast,
+-    bool create_vea_encoder) {
++    bool create_vea_encoder,
++    bool device_hardware) {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(main_sequence_checker_);
+   CHECK(codec_profile.profile.has_value());
+ 
+@@ -969,6 +971,9 @@
+       create_vea_encoder
+           ? GetCreateHardwareVideoEncoderCallback(
+                 codec_profile.codec, Platform::Current()->GetGpuFactories())
++      : device_hardware
++          ? CrossThreadBindRepeating(&media::lds::CreateHardwareVideoEncoder,
++                                     codec_profile.codec)
+           : GetCreateSoftwareVideoEncoderCallback(codec_profile.codec),
+       BindPostTask(main_thread_task_runner_,
+                    CrossThreadBindRepeating(
+@@ -1012,8 +1017,20 @@
+   CHECK(encoding_task_runner);
+   UmaHistogramForCodecImpl(create_vea_encoder, codec_profile.codec);
+ 
++  // Patch 0194. What the device records with its hardware encoder.
++  media::VideoEncoder::Options device_options;
++  device_options.frame_size = input_size;
++  const auto* device = media::lds::GetHardwareVideo();
++  const gfx::Size min_size =
++      device && device->platform == media::lds::HardwareVideo::Platform::kAndroid
++          ? gfx::Size(176, 144)
++          : gfx::Size(kVEAEncoderMinResolutionWidth, kVEAEncoderMinResolutionHeight);
++  const bool device_hardware =
++      !create_vea_encoder && input_size.width() >= min_size.width() &&
++      input_size.height() >= min_size.height() &&
++      media::lds::EncodesInHardware(*profile, device_options);
+   CreateMediaVideoEncoder(encoding_task_runner, codec_profile, is_screencast,
+-                          create_vea_encoder);
++                          create_vea_encoder, device_hardware);
+   CHECK(encoder_);
+ 
+   auto metrics_provider =
+--- a/third_party/blink/renderer/modules/mediarecorder/video_track_recorder.h
++++ b/third_party/blink/renderer/modules/mediarecorder/video_track_recorder.h
+@@ -374,7 +374,8 @@
+       scoped_refptr<base::SequencedTaskRunner> encoding_task_runner,
+       CodecProfile codec_profile,
+       bool is_screencast,
+-      bool create_vea_encoder);
++      bool create_vea_encoder,
++      bool device_hardware);
+   void OnHardwareEncoderError(media::EncoderStatus error_status);
+ 
+   void ConnectToTrack(const VideoCaptureDeliverFrameCB& callback);
+--- a/third_party/blink/renderer/modules/webcodecs/video_encoder.cc
++++ b/third_party/blink/renderer/modules/webcodecs/video_encoder.cc
+@@ -44,6 +44,7 @@
+ #include "media/mojo/clients/mojo_video_encoder_metrics_provider.h"
+ #include "media/parsers/h264_level_limits.h"
+ #include "media/video/gpu_video_accelerator_factories.h"
++#include "media/video/lds_hardware_video.h"
+ #include "media/video/offloading_video_encoder.h"
+ #include "media/video/video_encode_accelerator_adapter.h"
+ #include "media/video/video_encoder_fallback.h"
+@@ -424,9 +425,13 @@
+     char cell = media::lds::GridCell("hw_encode", media::lds::GridProfile(*parse_result),
+                                     config->width(), config->height(),
+                                     config->hasFramerate() ? config->framerate() : 0);
+-    if (cell == '1' && parse_result->codec != media::VideoCodec::kHEVC) {
++    // Patch 0194: the hardware's layers and rate control. Its stream is written
++    // by CreateMediaVideoEncoder().
++    const bool takes = !media::lds::GetHardwareVideo() ||
++                       media::lds::HardwareTakes(parse_result->codec, result->options);
++    if (cell == '1' && takes && parse_result->codec != media::VideoCodec::kHEVC) {
+       result->hw_pref = HardwarePreference::kNoPreference;
+-    } else if (cell == '0') {
++    } else if (cell == '0' || (cell == '1' && !takes)) {
+       result->not_supported_error_message = "No hardware encoder for this configuration.";
+     }
+   }
+@@ -856,6 +861,15 @@
+     media::GpuVideoAcceleratorFactories* gpu_factories,
+     bool& is_platform_encoder) {
+   is_platform_encoder = true;
++  // Patch 0194. What the device encodes in hardware.
++  if (config.hw_pref != HardwarePreference::kPreferSoftware &&
++      media::lds::EncodesInHardware(config.profile, config.options)) {
++    if (auto encoder = media::lds::CreateHardwareVideoEncoder(config.codec)) {
++      return std::unique_ptr<media::VideoEncoder>(
++          std::make_unique<media::OffloadingVideoEncoder>(std::move(encoder),
++                                                          callback_runner_));
++    }
++  }
+   if (config.hw_pref == HardwarePreference::kPreferHardware ||
+       config.hw_pref == HardwarePreference::kNoPreference ||
+       media::MayHaveAndAllowSelectOSSoftwareEncoder(config.codec)) {
+@@ -1916,7 +1930,9 @@
+   bool supported =
+       IsAcceleratedConfigurationSupported(config->profile, config->options,
+                                           gpu_factories, required_encoder_type)
+-          .is_ok();
++          .is_ok() ||
++      (config->hw_pref != HardwarePreference::kPreferSoftware &&
++       media::lds::EncodesInHardware(config->profile, config->options));
+   support->setSupported(supported);
+   std::move(callback).Run(support);
+ }
+--- a/third_party/openh264/src/codec/api/wels/codec_app_def.h
++++ b/third_party/openh264/src/codec/api/wels/codec_app_def.h
+@@ -595,6 +595,7 @@
+   bool    bPsnrY;                      ///< get Y PSNR stats for the whole video sequence
+   bool    bPsnrU;                      ///< get U PSNR stats for the whole video sequence
+   bool    bPsnrV;                      ///< get V PSNR stats for the whole video sequence
++  bool    bTransform8x8Mode;           ///< LDS 0194: the caller's PPS has transform_8x8_mode_flag, no block uses it (CABAC only)
+ } SEncParamExt;
+ 
+ /**
+--- a/third_party/openh264/src/codec/encoder/core/inc/param_svc.h
++++ b/third_party/openh264/src/codec/encoder/core/inc/param_svc.h
+@@ -183,6 +183,7 @@
+     param.bPsnrY = false;
+     param.bPsnrU = false;
+     param.bPsnrV = false;
++    param.bTransform8x8Mode = false;
+     for (int32_t iLayer = 0; iLayer < MAX_SPATIAL_LAYER_NUM; iLayer++) {
+       param.sSpatialLayers[iLayer].uiProfileIdc = PRO_UNKNOWN;
+       param.sSpatialLayers[iLayer].uiLevelIdc = LEVEL_UNKNOWN;
+@@ -351,6 +352,7 @@
+     bPsnrY = pCodingParam.bPsnrY;
+     bPsnrU = pCodingParam.bPsnrU;
+     bPsnrV = pCodingParam.bPsnrV;
++    bTransform8x8Mode = pCodingParam.bTransform8x8Mode;
+     if (iUsageType == SCREEN_CONTENT_REAL_TIME && !bIsLosslessLink && bEnableLongTermReference) {
+       bEnableLongTermReference = false;
+     }
+--- a/third_party/openh264/src/codec/encoder/core/src/svc_set_mb_syn_cabac.cpp
++++ b/third_party/openh264/src/codec/encoder/core/src/svc_set_mb_syn_cabac.cpp
+@@ -645,6 +645,9 @@
+   uint32_t uiChromaQpIndexOffset = pEncCtx->pCurDqLayer->sLayerInfo.pPpsP->uiChromaQpIndexOffset;
+   SMVUnitXY sMvd;
+   int32_t iRet = 0;
++  // LDS 0194. transform_size_8x8_flag: no block has it, so neither have its neighbors.
++  const bool bTransform8x8Mode = pEncCtx->pSvcParam->bTransform8x8Mode;
++  const int32_t kiTransform8x8FlagCtx = 399;
+   if (pCurMb->iMbXY > iSliceFirstMbXY)
+     WelsCabacEncodeTerminate (&pSlice->sCabacCtx, 0);
+ 
+@@ -663,6 +666,8 @@
+ 
+     if (IS_INTRA (uiMbType)) {
+       if (uiMbType == MB_TYPE_INTRA4x4) {
++        if (bTransform8x8Mode)
++          WelsCabacEncodeDecision (pCabacCtx, kiTransform8x8FlagCtx, 0);
+         WelsCabacMbIntra4x4PredMode (pCabacCtx, pMbCache);
+       }
+       WelsCabacMbIntraChromaPredMode (pCabacCtx, pCurMb, pMbCache, iMbWidth);
+@@ -725,6 +730,15 @@
+     }
+     if (uiMbType != MB_TYPE_INTRA16x16) {
+       WelsCabacMbCbp (pCurMb, iMbWidth, pCabacCtx);
++      if (bTransform8x8Mode && !IS_INTRA (uiMbType) && (pCurMb->uiCbp & 15)) {
++        bool bHasFlag = true;
++        if ((uiMbType == MB_TYPE_8x8) || (uiMbType == MB_TYPE_8x8_REF0)) {
++          for (i = 0; i < 4; ++i)
++            bHasFlag = bHasFlag && pCurMb->uiSubMbType[i] == SUB_MB_TYPE_8x8;
++        }
++        if (bHasFlag)
++          WelsCabacEncodeDecision (pCabacCtx, kiTransform8x8FlagCtx, 0);
++      }
+     }
+     iRet = WelsWriteMbResidualCabac (pEncCtx->pFuncList, pSlice, pMbCache, pCurMb, pCabacCtx, iMbWidth,
+                                      uiChromaQpIndexOffset);

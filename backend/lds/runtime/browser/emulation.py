@@ -582,6 +582,8 @@ def platform_media_flags(env: BrowserEnvironmentConfig, features: frozenset[str]
         flags.append("--lds-hevc-decoder=software")
     if env.media_grid and "media_grid" in features:
         flags.append(f"--lds-media-grid={b64(env.media_grid)}")
+        if "hardware_video" in features and (hardware := hardware_video(env)):
+            flags.append(f"--lds-hardware-video={hardware}")
     if env.webrtc_codecs is not None and "webrtc_codecs" in features:  # patch 0087
         flags.append(f"--lds-webrtc-codecs={b64({k: [list(c) for c in env.webrtc_codecs.get(k, [])]
                                                  for k in ('send', 'receive')})}")  # fmt: skip
@@ -593,8 +595,10 @@ def platform_media_flags(env: BrowserEnvironmentConfig, features: frozenset[str]
         flags.append(f"--lds-system-colors={b64(colors)}")
     if (w := wheel_delta(env)) and ("wheel_mac" if w == "mac" else "wheel") in features:
         flags.append(f"--lds-wheel={w}")
-    if (b := barcode_formats(env)) and "barcode_formats" in features:
-        flags.append(f"--lds-barcode-formats={','.join(b)}")
+    if (b := barcode_formats(env)) is not None and ("barcode_formats" if b else "barcode_none") in features:
+        flags.append(f"--lds-barcode-formats={','.join(b) or 'none'}")
+    if env.chrome_app and api_platform(env) == "android" and "chrome_app" in features:
+        flags.append("--lds-chrome-app")
     if (x := xr_modes(env)) is not None and "webxr" in features:
         flags.append(f"--lds-xr={','.join(x) or 'none'}")
     if (m := physical_memory(env)) and "physical_memory" in features:
@@ -765,12 +769,15 @@ NATIVE_FEATURES = frozenset(
         "media_containers",  # patch 0134: --lds-media-containers, extra MimeUtil containers (audio/3gpp)
         "media_caps",  # --lds-media-caps: MediaCapabilities and WebCodecs hardware answers
         "media_grid",  # patch 0140: --lds-media-grid, measured video profiles by size and frame rate
+        "hardware_video",  # patch 0194: --lds-hardware-video, the streams of the device's hardware encoder
         "webrtc_codecs",  # patch 0087: --lds-webrtc-codecs, WebRTC's video codecs lowered to the device's
         "hevc_software",  # patch 0058: --lds-hevc-decoder=software (FFmpeg's HEVC decoder in the build)
         "display_color",  # --lds-display-color: color-gamut, dynamic-range
         "system_colors",  # --lds-system-colors: CSS system colors
         "wheel",  # --lds-wheel: pixels per wheel notch
         "barcode_formats",  # --lds-barcode-formats: BarcodeDetector.getSupportedFormats()
+        "barcode_none",  # patch 0193, --lds-barcode-formats=none: a detector that supports no format
+        "chrome_app",  # patch 0193, --lds-chrome-app: an Android browser with chrome.app
         "webxr",  # --lds-xr: navigator.xr.isSessionSupported() for immersive modes
         "physical_memory",  # --lds-physical-memory: V8's heap from the device's memory
         "icu_android",  # --lds-icu-data=android: Chrome on Android's ICU data
@@ -882,6 +889,15 @@ def xhe_aac(env: BrowserEnvironmentConfig) -> bool:
     major = (env.client_hints.platform_version if env.client_hints else "").split(".")[0]
     least = {"windows": 15, "android": 9}.get(os_name or "")
     return os_name == "macos" or (least is not None and major.isdigit() and int(major) >= least)
+
+
+def hardware_video(env: BrowserEnvironmentConfig) -> str | None:
+    """--lds-hardware-video for a device whose media_grid has a hardware encoder: the system, and its encoder's own
+    configurations where they were measured."""
+    if not any("1" in cells for row, cells in (env.media_grid or {}).items() if row.startswith("hw_encode/")):
+        return None
+    system = {"macos": "mac", "android": "android", "windows": "win"}.get(api_platform(env) or "")
+    return system and ":".join([system, *([",".join(env.hardware_video)] if env.hardware_video else [])])
 
 
 def ai_models(env: BrowserEnvironmentConfig) -> bool:
@@ -1153,6 +1169,9 @@ WIDEVINE = frozenset({"widevine", "widevine_switch"})
 BUILD_ONLY_FEATURES = frozenset(
     {
         "webgpu_masked",  # patch 0006's masked rule, now behind webgpu_adapter_masked's switch
+        "hardware_frames",  # patch 0195: decoded frames as the hardware decoders of --lds-media-grid give them
+        "hevc_encoder",  # patch 0196: HEVC Main encoded where --lds-media-grid says the device's hardware does
+        "gzip_header",  # patch 0192: CompressionStream's gzip names the OS of --lds-api-platform (Windows 10, macOS 19)
         # patch 0127 with --lds-font-fallback: an Android identity's generic families as Chrome on Android resolves
         # them (FontFallbackList's -webkit-standard is the text's own generic: cursive's Cyrillic via fonts.xml)
         "android_generic_families",

@@ -1,0 +1,85 @@
+LDS-Features: barcode_none chrome_app
+--- a/content/app/lds_switches_c.inc
++++ b/content/app/lds_switches_c.inc
+@@ -200,13 +200,14 @@
+      .problem = [](std::string_view v) -> const char* {
+        return Int(v, 1, 1000) || v == "mac" ? nullptr : "not an integer 1..1000 or mac";
+      }},
+-    // patch 0049 (barcode_formats): BarcodeDetector.getSupportedFormats(), FORMAT[,FORMAT]
++    // patch 0049 (barcode_formats): BarcodeDetector.getSupportedFormats(), FORMAT[,FORMAT];
++    // patch 0193 (barcode_none): none
+     // (services/shape_detection/lds_barcode_formats.h)
+     {.name = "lds-barcode-formats",
+      .problem = [](std::string_view v) -> const char* {
+        return shape_detection::lds::LdsParseBarcodeFormats(v)
+                   ? nullptr
+-                  : "not 1..14 distinct barcode format names";
++                  : "not none or 1..14 distinct barcode format names";
+      }},
+     // patch 0049 (webxr): the immersive XR modes, none or MODE[,MODE]
+     // (content/browser/xr/service/vr_service_impl.cc)
+@@ -417,6 +418,9 @@
+     {.name = "lds-xhe-aac", .problem = NoValue},
+     // patch 0191 (ai_models): the device can run Chrome's built-in language model
+     {.name = "lds-ai-models", .problem = NoValue},
++    // patch 0193 (chrome_app): pages have chrome.app with --lds-api-platform=android too
++    // (extensions/renderer/native_extension_bindings_system.cc)
++    {.name = "lds-chrome-app", .problem = NoValue, .needs = "lds-api-platform"},
+ };
+ 
+ }  // namespace content::lds
+--- a/extensions/renderer/native_extension_bindings_system.cc
++++ b/extensions/renderer/native_extension_bindings_system.cc
+@@ -733,6 +733,12 @@
+     // Local Device Studio (patch 0161). Android has no extension
+     // bindings for pages, including externally connectable extensions.
+     if (lds_android) {
++      // Patch 0193: some Android browsers built from Chromium keep chrome.app alone.
++      static const bool lds_app =
++          base::CommandLine::ForCurrentProcess()->HasSwitch("lds-chrome-app");
++      if (lds_app && context->GetAvailability("app").is_available() && !set_accessor("app")) {
++        LOG(ERROR) << "Failed to create API on Chrome object.";
++      }
+       return;
+     }
+     for (std::string_view feature_name : kWebAvailableFeatures) {
+--- a/lds/platform_media_unittest.cc
++++ b/lds/platform_media_unittest.cc
+@@ -73,7 +73,10 @@
+   ASSERT_TRUE(f);
+   EXPECT_EQ(*f, (std::vector<int>{10, 0, 13}));
+   EXPECT_TRUE(Ok("lds-barcode-formats", "code_128"));
+-  for (const char* v : {"", "qr", "qr_code,qr_code", "qr_code,"}) {
++  const auto none = shape_detection::lds::LdsParseBarcodeFormats("none");
++  ASSERT_TRUE(none);
++  EXPECT_TRUE(none->empty());
++  for (const char* v : {"", "qr", "qr_code,qr_code", "qr_code,", "none,qr_code"}) {
+     EXPECT_FALSE(shape_detection::lds::LdsParseBarcodeFormats(v)) << v;
+     EXPECT_FALSE(Ok("lds-barcode-formats", v)) << v;
+   }
+--- a/services/shape_detection/lds_barcode_formats.h
++++ b/services/shape_detection/lds_barcode_formats.h
+@@ -2,7 +2,8 @@
+ // --lds-barcode-formats=FORMAT[,FORMAT...], the formats the profile's device's BarcodeDetector
+ // supports, in its order (BarcodeDetector.getSupportedFormats(): Google Play services on Android,
+ // the Vision framework on a Mac), by the Shape Detection API's names (aztec, code_128, code_39,
+-// code_93, codabar, data_matrix, ean_13, ean_8, itf, pdf417, qr_code, unknown, upc_a, upc_e).
++// code_93, codabar, data_matrix, ean_13, ean_8, itf, pdf417, qr_code, unknown, upc_a, upc_e);
++// none (patch 0193): a detector that supports no format (Android without Google Play services).
+ // detect() decodes those formats with zxing-cpp (patch 0061, feature barcode_decoder); without it
+ // it resolves with no barcodes, as for an image without one. Header-only: the startup check
+ // (content/app/lds_switches_c.inc) refuses what LdsParseBarcodeFormats does not accept.
+@@ -28,9 +29,12 @@
+     "aztec",  "code_128", "code_39", "code_93", "codabar", "data_matrix", "ean_13",
+     "ean_8",  "itf",      "pdf417",  "qr_code", "unknown", "upc_a",       "upc_e"};
+ 
+-// Indexes into kBarcodeFormatNames; 1..14 distinct names.
++// Indexes into kBarcodeFormatNames; 1..14 distinct names, or none.
+ inline std::optional<std::vector<int>> LdsParseBarcodeFormats(std::string_view v) {
+   std::vector<int> formats;
++  if (v == "none") {
++    return formats;
++  }
+   for (std::string_view s :
+        base::SplitStringPiece(v, ",", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL)) {
+     const auto it = std::ranges::find(kBarcodeFormatNames, s);

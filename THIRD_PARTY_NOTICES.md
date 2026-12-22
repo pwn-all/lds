@@ -114,7 +114,8 @@ Installed or supplied separately, under their own licenses:
 - What the engine recipes download and check against pinned checksums: Chromium's release tarball or tag and its
   toolchain, Debian's `webkit2gtk` source package or WebKit's tag, HarfBuzz 15.2.0 (Old MIT), Dawn and SwiftShader
   (BSD-3-Clause, Apache-2.0), CORE-MATH (MIT), Apple's open-source ICU (`apple-oss-distributions/ICU`, Unicode License
-  V3), zlib (zlib license), libpng (libpng license), zxing-cpp (Apache-2.0), Flite (BSD-style), the librice crates
+  V3), zlib (zlib license), libpng (libpng license), zxing-cpp (Apache-2.0),
+  kvazaar (BSD-3-Clause), Flite (BSD-style), the librice crates
   (MIT OR Apache-2.0), gst-plugin-rtp (MPL-2.0), VulkanMemoryAllocator (MIT) and ICU's time-zone data (Unicode License V3). Each keeps its
   licence; whoever distributes a build owes their notices.
 - Hyphenation dictionaries in the installed engines. WebKitGTK's `share/hyphen` has 18 of Debian's `hyphen-*` packages

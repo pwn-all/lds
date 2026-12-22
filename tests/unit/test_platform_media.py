@@ -222,6 +222,20 @@ def test_a_1_5_capture_plans_the_devices_own_values():
     assert rows["capabilities.editing"].requested == EDITING_PROBE["android"]
     assert rows["capabilities.window_chrome"].requested == ["loadTimes", "csi"]
     assert "zxing-cpp" in rows["capabilities.barcode_formats"].reason  # patch 0061 decodes them
+    # a browser on Android that is not Chrome: its pages have chrome.app, its detector knows no format (patch 0193)
+    other = fixture("android_chrome")
+    for o in other["observations"]:
+        if (new := {"window_chrome": ["loadTimes", "csi", "app"], "barcode_formats": []}.get(o["name"])) is not None:
+            o["value"] = new
+    o_, orows = plan(other)
+    assert o_.env.chrome_app is True and o_.env.barcode_formats == []
+    assert orows["capabilities.window_chrome"].requested == ["loadTimes", "csi", "app"]
+    assert orows["capabilities.barcode_formats"].requested == []
+    flags = emulation.native_flags(o_.env, ALL)
+    assert "--lds-chrome-app" in flags and "--lds-barcode-formats=none" in flags
+    o_, orows = plan(other, ALL - {"chrome_app", "barcode_none"})  # an older build: Chrome's
+    assert o_.env.chrome_app is None and orows["capabilities.window_chrome"].requested == ["loadTimes", "csi"]
+    assert not {"--lds-chrome-app", "--lds-barcode-formats=none"} & set(emulation.native_flags(o_.env, ALL))
     _, old_rows = plan(fixture("android_chrome"), ALL - {"barcode_decoder"})
     barcodes = old_rows["capabilities.barcode_formats"]
     assert barcodes.accuracy == "plausible" and "finds no barcode" in barcodes.reason
@@ -506,6 +520,30 @@ def test_measured_media_grid_is_sparse_and_keeps_the_older_codec_fallback():
     for invalid in ({"hw_encode/h264": "SSSSSSSS"}, {"decode/h264": "01"}, {"other": "xxxxxxxx"}):
         with pytest.raises(ValidationError):
             env(media_grid=invalid)
+
+
+def test_a_hardware_encoder_writes_the_devices_own_configurations():
+    from lds.devicelab.resolve import hardware_video
+
+    baseline, high = "0142001effe10010" + "67" * 16, "0164001effe10011" + "67" * 16
+    value = {
+        "avc1.42001f prefer-hardware": {"description": baseline},
+        "avc1.42001f prefer-software": {"description": "0142c01e"},
+        "avc1.640028 prefer-hardware": {"description": high},
+        "vp8 prefer-hardware": None,
+    }
+    assert hardware_video(value) == [baseline, high]
+    for lacking in (None, {}, dict(value, **{"avc1.640028 prefer-hardware": None}), dict(value, **{"avc1.42001f prefer-hardware": {"description": "x"}})):
+        assert hardware_video(lacking) is None
+
+    grid = {"media_grid": {"hw_encode/h264": "11111xxx"}}
+    flag = "lds-hardware-video"
+    assert switches(env(**MAC, **grid))[flag] == "mac"
+    assert switches(env(**MAC, **grid, hardware_video=[baseline, high]))[flag] == f"mac:{baseline},{high}"
+    assert flag not in switches(env(**MAC, **grid), ALL - {"hardware_video"})
+    assert flag not in switches(env(**MAC, media_grid={"hw_encode/h264": "00000xxx", "hw_decode/h264": "11111xxx"}))
+    with pytest.raises(ValidationError):
+        env(hardware_video=[baseline])
 
 
 def test_wasm_nan_is_an_architecture_fallback_for_the_device_class():

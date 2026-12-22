@@ -89,3 +89,16 @@ reductions and shuffles use the active lanes of the current loop iteration. Wide
 elect the lowest active lane, fold in ascending lane order and return zero for a shuffle from
 a missing or inactive source. Fragment shaders report the selected width with one active quad,
 including helpers. Quad operations use the original four-lane vector.
+
+## Video of hardware encoders and decoders
+
+An identity whose measured media grid has hardware encoders gets their streams from encoders in software.
+
+| Build feature | What it does |
+|---|---|
+| `hardware_video` (0194) | `--lds-hardware-video=mac\|android\|win[:BASELINE,HIGH]` with the two H.264 decoder configurations of the device, in hexadecimal. OpenH264's output is rewritten in the syntax of that encoder: parameter sets, slice headers, NAL types and CABAC of the High profile. Applies to WebCodecs and `MediaRecorder`. Without the configurations those of Apple silicon and of Google Tensor stand in. |
+| `hardware_frames` (0195) | Decoded frames have the pixel format, range and visible size of the device's decoder. |
+| `hevc_encoder` (0196) | HEVC Main from kvazaar, in WebCodecs and `MediaRecorder`, where the grid has the encoder. `build.sh` takes the pinned release and checks its SHA-256. |
+
+The pixels and the sizes of the packets are those of the software encoders. kvazaar's coding tree blocks are 64
+pixels wide, those of VideoToolbox 32.

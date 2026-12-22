@@ -1007,7 +1007,7 @@ PLATFORM_MEDIA = r"""(async () => {
     const config = {codec,hardwareAcceleration,width:1280,height:720,framerate:30}
     const {supported} = await VideoEncoder.isConfigSupported(config)
     const error = await new Promise(resolve => {
-      const e = new VideoEncoder({output:()=>resolve(['unexpected output']),error:x=>resolve([x.name,x.message])})
+      const e = new VideoEncoder({output:()=>resolve(['output']),error:x=>resolve([x.name,x.message])})
       e.configure(config)
       const canvas = new OffscreenCanvas(1280,720)
       canvas.getContext('2d').fillRect(0,0,10,10)
@@ -1104,10 +1104,13 @@ async def test_platform_audio_packets_and_video_errors(api, container, page, pla
         assert result["rate"] == (128000 if windows else 110000)
         xhe = "xhe_aac" in MANIFEST.get("features", []) and emulation.xhe_aac(BrowserEnvironmentConfig(**env))
         assert result["xhe"] == (["probably", True, True, True] if xhe else ["", False, False, False])
-        assert result["record"] == [False, "NotSupportedError"]
-        for (supported, error, message), available in zip(result["hevc"], [platform == "macos", True], strict=True):
-            assert not supported and error == "OperationError"
-            assert message == ("Encoder initialization error." if available else "Encoder creation error.")
+        # HEVC Main of the device's hardware, and of a Mac's system in software, comes from patch 0196's encoder
+        built = "hevc_encoder" in MANIFEST.get("features", [])
+        assert result["record"] == ([True, "created"] if built else [False, "NotSupportedError"])
+        for (supported, *said), available in zip(result["hevc"], [platform == "macos", True], strict=True):
+            assert supported is (built and available)
+            error = "Encoder initialization error." if available else "Encoder creation error."
+            assert said == (["output"] if supported else ["OperationError", error])
     finally:
         await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})
 

@@ -1,0 +1,348 @@
+LDS-Features: hardware_frames
+--- a/media/base/lds_media_grid.h
++++ b/media/base/lds_media_grid.h
+@@ -105,8 +105,8 @@
+       }
+     }
+   }
+-  // An encoder that takes a size takes the smaller ones, on their side too.
+-  if (query == "hw_encode" && answer == 'x') {
++  // What takes a size takes the smaller ones, on their side too.
++  if ((query == "hw_encode" || query == "hw_decode") && answer == 'x') {
+     const auto [shorter, longer] = std::minmax(width, height);
+     for (size_t i = 0; i < sizes.size(); ++i) {
+       if (it->second[i] == '1' && longer <= sizes[i].width &&
+@@ -118,5 +118,16 @@
+   return answer;
+ }
+ 
++// Patch 0195. Whether the device has a hardware decoder for this.
++inline bool DecodesInHardware(VideoCodec codec, VideoCodecProfile profile,
++                              unsigned width, unsigned height) {
++  const char cell = GridCell("hw_decode", GridProfile({codec, profile}), width, height, 0);
++  if (cell != 'x') {
++    return cell == '1';
++  }
++  const auto* cap = GetMediaCap(GetCodecName(codec));
++  return cap && cap->hardware;
++}
++
+ }  // namespace media::lds
+ #endif  // MEDIA_BASE_LDS_MEDIA_GRID_H_
+--- a/media/filters/decoder_stream_traits.cc
++++ b/media/filters/decoder_stream_traits.cc
+@@ -12,6 +12,7 @@
+ #include "media/base/audio_buffer.h"
+ #include "media/base/audio_decoder.h"
+ #include "media/base/audio_decoder_config.h"
++#include "media/base/lds_media_grid.h"
+ #include "media/base/video_decoder.h"
+ #include "media/base/video_frame.h"
+ 
+@@ -217,6 +218,10 @@
+   DCHECK(config.IsValidConfig());
+   stats_.video_pipeline_info.decoder_type = VideoDecoderType::kUnknown;
+   transform_ = config.video_transformation();
++  // Patch 0195. The device's decoder, not this build's.
++  hardware_ = lds::DecodesInHardware(config.codec(), config.profile(),
++                                     config.visible_rect().width(),
++                                     config.visible_rect().height());
+   // |decoder| is owned by a DecoderSelector and will stay
+   // alive at least until |init_cb| is finished executing.
+   decoder->Initialize(
+@@ -278,6 +283,9 @@
+ 
+ PostDecodeAction DecoderStreamTraits<DemuxerStream::VIDEO>::OnDecodeDone(
+     OutputType* buffer) {
++  if (hardware_) {
++    buffer->metadata().power_efficient = true;
++  }
+   auto it = frame_metadata_.find(buffer->timestamp());
+ 
+   // If the frame isn't in |frame_metadata_| it probably was erased below on a
+--- a/media/filters/decoder_stream_traits.h
++++ b/media/filters/decoder_stream_traits.h
+@@ -158,6 +158,7 @@
+   PipelineStatistics stats_;
+ 
+   VideoTransformation transform_ = kNoTransformation;
++  bool hardware_ = false;  // patch 0195
+ 
+   base::WeakPtr<DecoderStreamTraits<DemuxerStream::VIDEO>> weak_this_;
+   base::WeakPtrFactory<DecoderStreamTraits<DemuxerStream::VIDEO>> weak_factory_{
+--- a/third_party/blink/renderer/modules/webcodecs/BUILD.gn
++++ b/third_party/blink/renderer/modules/webcodecs/BUILD.gn
+@@ -65,6 +65,8 @@
+     "image_track.h",
+     "image_track_list.cc",
+     "image_track_list.h",
++    "lds_decoded_frame.cc",
++    "lds_decoded_frame.h",
+     "reclaimable_codec.cc",
+     "reclaimable_codec.h",
+     "video_color_space.cc",
+--- a/third_party/blink/renderer/modules/webcodecs/hardware_preference.cc
++++ b/third_party/blink/renderer/modules/webcodecs/hardware_preference.cc
+@@ -24,6 +24,7 @@
+     case HardwarePreference::kNoPreference:
+       return V8HardwarePreference(V8HardwarePreference::Enum::kNoPreference);
+     case HardwarePreference::kPreferHardware:
++    case HardwarePreference::kPresentedHardware:
+       return V8HardwarePreference(V8HardwarePreference::Enum::kPreferHardware);
+     case HardwarePreference::kPreferSoftware:
+       return V8HardwarePreference(V8HardwarePreference::Enum::kPreferSoftware);
+--- a/third_party/blink/renderer/modules/webcodecs/hardware_preference.h
++++ b/third_party/blink/renderer/modules/webcodecs/hardware_preference.h
+@@ -13,7 +13,10 @@
+ enum class HardwarePreference {
+   kNoPreference,
+   kPreferSoftware,
+-  kPreferHardware
++  kPreferHardware,
++  // Patch 0195. The page prefers hardware and the presented device has it: the
++  // decoders of this build stand in, as for kNoPreference.
++  kPresentedHardware
+ };
+ 
+ HardwarePreference IdlEnumToHardwarePreference(V8HardwarePreference value);
+--- /dev/null
++++ b/third_party/blink/renderer/modules/webcodecs/lds_decoded_frame.cc
+@@ -0,0 +1,128 @@
++#include "third_party/blink/renderer/modules/webcodecs/lds_decoded_frame.h"
++
++#include "gpu/command_buffer/client/client_shared_image.h"
++#include "media/base/lds_media_grid.h"
++#include "media/gfx/paint_canvas_video_renderer.h"
++#include "third_party/blink/public/common/lds_api_platform.h"
++#include "third_party/libyuv/include/libyuv.h"
++
++namespace blink::lds {
++
++bool DecodesInHardware(const media::VideoDecoderConfig& config,
++                       bool prefers_hardware) {
++  // DecoderSelector's kSoftwareDecoderHeightCutoff.
++  constexpr int kSoftwareHeight = 360;
++  const gfx::Rect& rect = config.visible_rect();
++  return (prefers_hardware || rect.height() >= kSoftwareHeight) &&
++         media::lds::DecodesInHardware(config.codec(), config.profile(),
++                                       rect.width(), rect.height());
++}
++
++scoped_refptr<media::VideoFrame> HardwareDecodedFrame(
++    scoped_refptr<media::VideoFrame> frame) {
++  const ApiPlatform platform = GetApiPlatform();
++  if (platform != ApiPlatform::kMac && platform != ApiPlatform::kWin &&
++      platform != ApiPlatform::kAndroid) {
++    return frame;
++  }
++  using Plane = media::VideoFrame::Plane;
++  const auto stride = [](const media::VideoFrame& f, Plane plane) {
++    return static_cast<int>(f.stride(plane));
++  };
++  // A <video> has its frames copied into NV12 buffers for the compositor.
++  if (frame->format() == media::PIXEL_FORMAT_NV12 && frame->HasSharedImage() &&
++      (platform == ApiPlatform::kAndroid ||
++       (platform == ApiPlatform::kMac &&
++        frame->ColorSpace().GetRangeID() == gfx::ColorSpace::RangeID::FULL))) {
++    const auto mapping = frame->shared_image()->Map();
++    const gfx::Rect& visible = frame->visible_rect();
++    auto planes = mapping ? media::VideoFrame::CreateFrame(
++                                media::PIXEL_FORMAT_I420, visible.size(),
++                                gfx::Rect(visible.size()),
++                                frame->natural_size(), frame->timestamp())
++                          : nullptr;
++    if (!planes) {
++      return frame;
++    }
++    const size_t y_stride = mapping->Stride(0);
++    const size_t uv_stride = mapping->Stride(1);
++    libyuv::NV12ToI420(
++        mapping->GetMemoryForPlane(0)
++            .subspan(visible.y() * y_stride + visible.x())
++            .data(),
++        static_cast<int>(y_stride),
++        mapping->GetMemoryForPlane(1)
++            .subspan(visible.y() / 2 * uv_stride + visible.x() / 2 * 2)
++            .data(),
++        static_cast<int>(uv_stride), planes->writable_data(Plane::kY),
++        stride(*planes, Plane::kY), planes->writable_data(Plane::kU),
++        stride(*planes, Plane::kU), planes->writable_data(Plane::kV),
++        stride(*planes, Plane::kV), visible.width(), visible.height());
++    planes->metadata().MergeMetadataFrom(frame->metadata());
++    planes->set_color_space(frame->ColorSpace());
++    frame = std::move(planes);
++  }
++  if (!frame->HasDirectCpuAccess() ||
++      frame->format() != media::PIXEL_FORMAT_I420) {
++    return frame;
++  }
++  // The buffers of these decoders have no margins.
++  const gfx::Size size = frame->visible_rect().size();
++  const bool rgb = platform == ApiPlatform::kAndroid;
++  gfx::ColorSpace color_space = frame->ColorSpace();
++  auto output = media::VideoFrame::CreateFrame(
++      rgb ? media::PIXEL_FORMAT_ABGR : media::PIXEL_FORMAT_NV12, size,
++      gfx::Rect(size), frame->natural_size(), frame->timestamp());
++  if (!output) {
++    return frame;
++  }
++  if (rgb) {
++    // It takes no other type for planes.
++    media::PaintCanvasVideoRenderer::ConvertVideoFrameToRGBPixels(
++        frame.get(), output->GetWritableVisiblePlaneData(Plane::kARGB),
++        output->stride(Plane::kARGB), kN32_SkColorType,
++        /*premultiply_alpha=*/true,
++        media::PaintCanvasVideoRenderer::kFilterNone,
++        /*disable_threading=*/true);
++    if constexpr (kN32_SkColorType == kBGRA_8888_SkColorType) {
++      libyuv::ARGBToABGR(
++          output->visible_data(Plane::kARGB), stride(*output, Plane::kARGB),
++          output->writable_data(Plane::kARGB), stride(*output, Plane::kARGB),
++          size.width(), size.height());
++    }
++  } else {
++    scoped_refptr<media::VideoFrame> planes = frame;
++    if (platform == ApiPlatform::kMac &&
++        color_space.GetRangeID() == gfx::ColorSpace::RangeID::FULL) {
++      planes = media::VideoFrame::CreateFrame(media::PIXEL_FORMAT_I420, size,
++                                              gfx::Rect(size), size,
++                                              frame->timestamp());
++      if (!planes) {
++        return frame;
++      }
++      libyuv::J420ToI420(
++          frame->visible_data(Plane::kY), stride(*frame, Plane::kY),
++          frame->visible_data(Plane::kU), stride(*frame, Plane::kU),
++          frame->visible_data(Plane::kV), stride(*frame, Plane::kV),
++          planes->writable_data(Plane::kY), stride(*planes, Plane::kY),
++          planes->writable_data(Plane::kU), stride(*planes, Plane::kU),
++          planes->writable_data(Plane::kV), stride(*planes, Plane::kV),
++          size.width(), size.height());
++      color_space = color_space.GetWithMatrixAndRange(
++          color_space.GetMatrixID(), gfx::ColorSpace::RangeID::LIMITED);
++    }
++    libyuv::I420ToNV12(
++        planes->visible_data(Plane::kY), stride(*planes, Plane::kY),
++        planes->visible_data(Plane::kU), stride(*planes, Plane::kU),
++        planes->visible_data(Plane::kV), stride(*planes, Plane::kV),
++        output->writable_data(Plane::kY), stride(*output, Plane::kY),
++        output->writable_data(Plane::kUV), stride(*output, Plane::kUV),
++        size.width(), size.height());
++  }
++  output->metadata().MergeMetadataFrom(frame->metadata());
++  output->metadata().power_efficient = true;
++  output->set_color_space(color_space);
++  return output;
++}
++
++}  // namespace blink::lds
+--- /dev/null
++++ b/third_party/blink/renderer/modules/webcodecs/lds_decoded_frame.h
+@@ -0,0 +1,25 @@
++// Local Device Studio (patch 0195). The frames of a device's hardware video
++// decoder: this build decodes in software, into I420.
++#ifndef THIRD_PARTY_BLINK_RENDERER_MODULES_WEBCODECS_LDS_DECODED_FRAME_H_
++#define THIRD_PARTY_BLINK_RENDERER_MODULES_WEBCODECS_LDS_DECODED_FRAME_H_
++
++#include "base/memory/scoped_refptr.h"
++#include "media/base/video_decoder_config.h"
++#include "media/base/video_frame.h"
++
++namespace blink::lds {
++
++// Whether the device decodes this in hardware when a page leaves the choice to
++// the browser. `prefers_hardware` when the page asked for it.
++bool DecodesInHardware(const media::VideoDecoderConfig& config,
++                       bool prefers_hardware);
++
++// `frame` in the format of the device's hardware decoder: NV12 in the limited
++// range on a Mac, NV12 on Windows, RGBA on Android. A frame of another kind is
++// returned as it is.
++scoped_refptr<media::VideoFrame> HardwareDecodedFrame(
++    scoped_refptr<media::VideoFrame> frame);
++
++}  // namespace blink::lds
++
++#endif  // THIRD_PARTY_BLINK_RENDERER_MODULES_WEBCODECS_LDS_DECODED_FRAME_H_
+--- a/third_party/blink/renderer/modules/webcodecs/video_decoder_broker.cc
++++ b/third_party/blink/renderer/modules/webcodecs/video_decoder_broker.cc
+@@ -30,6 +30,7 @@
+ #include "third_party/blink/renderer/core/page/chrome_client.h"
+ #include "third_party/blink/renderer/core/page/page.h"
+ #include "third_party/blink/renderer/modules/webcodecs/decoder_selector.h"
++#include "third_party/blink/renderer/modules/webcodecs/lds_decoded_frame.h"
+ #include "third_party/blink/renderer/platform/scheduler/public/post_cross_thread_task.h"
+ #include "third_party/blink/renderer/platform/scheduler/public/thread.h"
+ #include "third_party/blink/renderer/platform/scheduler/public/worker_pool.h"
+@@ -114,6 +115,12 @@
+     DVLOG(2) << __func__;
+     DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+ 
++    // Patch 0195.
++    hardware_frames_ =
++        hardware_preference_ != HardwarePreference::kPreferSoftware &&
++        lds::DecodesInHardware(
++            config, hardware_preference_ != HardwarePreference::kNoPreference);
++
+     selector_ = std::make_unique<WebCodecsVideoDecoderSelector>(
+         media_task_runner_,
+         // TODO(chcunningham): Its ugly that we don't use a WeakPtr here, but
+@@ -281,6 +288,10 @@
+     DVLOG(2) << __func__;
+     DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+ 
++    if (hardware_frames_) {
++      frame = lds::HardwareDecodedFrame(std::move(frame));
++    }
++
+     PostCrossThreadTask(
+         *main_task_runner_, FROM_HERE,
+         CrossThreadBindOnce(&CrossThreadVideoDecoderClient::OnDecodeOutput,
+@@ -320,6 +331,7 @@
+   gfx::ColorSpace target_color_space_;
+   HardwarePreference hardware_preference_ = HardwarePreference::kNoPreference;
+   bool decoder_factory_needs_update_ = true;
++  bool hardware_frames_ = false;
+ 
+ #if BUILDFLAG(IS_FUCHSIA)
+   mojo::PendingRemote<media::mojom::FuchsiaMediaCodecProvider>
+--- a/third_party/blink/renderer/modules/webcodecs/video_decoder.cc
++++ b/third_party/blink/renderer/modules/webcodecs/video_decoder.cc
+@@ -386,13 +386,14 @@
+     String unused;
+     std::optional<media::VideoType> type = IsValidVideoDecoderConfig(config, &unused);
+     if (type && DeviceHardware(config, *type) == true) {
+-      config_pref = HardwarePreference::kNoPreference;
++      config_pref = HardwarePreference::kPresentedHardware;
+     }
+   }
+   if (decoder_specific_data_.decoder_helper &&
+       decoder_specific_data_.decoder_helper->RequiresSoftwareDecoder()) {
+     // This should have already been verified by isConfigSupported().
+     DCHECK(config_pref == HardwarePreference::kNoPreference ||
++           config_pref == HardwarePreference::kPresentedHardware ||
+            config_pref == HardwarePreference::kPreferSoftware);
+     return HardwarePreference::kPreferSoftware;
+   }
+--- a/third_party/blink/renderer/modules/webcodecs/video_frame.cc
++++ b/third_party/blink/renderer/modules/webcodecs/video_frame.cc
+@@ -64,6 +64,7 @@
+ #include "third_party/blink/renderer/modules/canvas/imagebitmap/image_bitmap_factories.h"
+ #include "third_party/blink/renderer/modules/webcodecs/array_buffer_util.h"
+ #include "third_party/blink/renderer/modules/webcodecs/background_readback.h"
++#include "third_party/blink/renderer/modules/webcodecs/lds_decoded_frame.h"
+ #include "third_party/blink/renderer/modules/webcodecs/video_color_space.h"
+ #include "third_party/blink/renderer/modules/webcodecs/video_frame_init_util.h"
+ #include "third_party/blink/renderer/modules/webcodecs/video_frame_layout.h"
+@@ -686,6 +687,11 @@
+       case V8CanvasImageSource::ContentType::kHTMLVideoElement:
+         if (auto* wmp = source->GetAsHTMLVideoElement()->GetWebMediaPlayer())
+           source_frame = wmp->GetCurrentFrameThenUpdate();
++        // Patch 0195. DecoderStreamTraits marks what the device's hardware
++        // decodes.
++        if (source_frame && source_frame->metadata().power_efficient) {
++          source_frame = lds::HardwareDecodedFrame(std::move(source_frame));
++        }
+         break;
+       default:
+         NOTREACHED();

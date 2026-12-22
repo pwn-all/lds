@@ -330,3 +330,29 @@ async def test_a_device_lab_session_of_an_android_device_applies_and_checks_the_
         assert (row["result"], row["mechanism"], row["accuracy"]) == ("APPLIED", PATCHED, acc), row
         assert row["observed"] == row["requested"] == row["source"], row
     await stop_session(api, s)
+
+
+@pytest.mark.skipif("gzip_header" not in MANIFEST.get("features", []), reason="no LDS Chromium build with patch 0192")
+@pytest.mark.parametrize(("os_name", "system"), [("windows", 10), ("macos", 19), ("android", 3), ("linux", 3)])
+async def test_gzip_names_the_profiles_system(api, container, page, os_name, system):
+    """The tenth byte of the gzip header CompressionStream writes is the system Chrome's zlib was built for (10 NTFS,
+    19 Darwin, 3 Unix), in a page and in a worker; the rest is the same on every system."""
+    p, sock = await start(api, container, os_name)
+    try:
+        assert (await control.call(sock, "navigate", {"url": page}))["ok"]
+        pack = """async () => { const out = {}
+          for (const format of ['gzip', 'deflate']) {
+            const s = new Blob(['abc'.repeat(99)]).stream().pipeThrough(new CompressionStream(format))
+            out[format] = [...new Uint8Array(await new Response(s).arrayBuffer())]
+          }
+          const back = new Blob([new Uint8Array(out.gzip)]).stream().pipeThrough(new DecompressionStream('gzip'))
+          return [out.gzip.slice(0, 10), out.deflate.slice(0, 2), (await new Response(back).text()).length]
+        }"""
+        worker = f"""new Promise((resolve, reject) => {{
+          const w = new Worker(URL.createObjectURL(new Blob([`({pack})().then(postMessage)`])))
+          w.onmessage = (e) => resolve(e.data); w.onerror = () => reject(new Error('worker')) }})"""
+        expected_bytes = [[31, 139, 8, 0, 0, 0, 0, 0, 0, system], [120, 156], 297]
+        assert await run(sock, f"({pack})()") == expected_bytes
+        assert await run(sock, worker) == expected_bytes
+    finally:
+        await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})

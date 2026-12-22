@@ -71,3 +71,13 @@ def test_gtk_cookie_backup_keeps_the_two_jars_separate(tmp_path):
     assert json.loads(webkit_cookies.export_profile(tmp_path))["cookies"] == []
     assert webkit_cookies.import_profile(tmp_path, saved) == 3
     assert json.loads(webkit_cookies.export_profile(tmp_path)) == json.loads(saved)
+    stale = json.loads(saved)
+    ordinary = next(c for c in stale["cookies"] if not c["partitioned"])
+    ordinary["expires"] = int(time.time()) - 5
+    webkit_cookies.clear_profile(tmp_path)
+    assert webkit_cookies.import_profile(tmp_path, json.dumps(stale)) == 2  # expired since the export
+    kept = json.loads(webkit_cookies.export_profile(tmp_path))["cookies"]
+    assert [c["partitioned"] for c in kept] == [True, True]
+    del stale["cookies"][-1]["partitionKey"]  # still refused as a whole
+    with pytest.raises(ValueError, match="partition"):
+        webkit_cookies.import_profile(tmp_path, json.dumps(stale))

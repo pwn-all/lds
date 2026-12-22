@@ -77,7 +77,8 @@ def _site(soup: ctypes.CDLL, domain: str) -> str:
 
 
 def import_profile(profile: Path, data: str) -> int:
-    """Merge an export into a stopped profile. Reject the whole file on any ambiguous scope."""
+    """Merge an export into a stopped profile: how many cookies it took. The ones that have expired since the export are
+    left out; any ambiguous scope rejects the whole file."""
     doc = json.loads(data)
     if not isinstance(doc, dict) or doc.get("format") != _FORMAT or not isinstance(doc.get("cookies"), list):
         raise ValueError("expected a WebKit cookie backup")
@@ -85,11 +86,11 @@ def import_profile(profile: Path, data: str) -> int:
     soup.soup_tld_get_base_domain.argtypes = [ctypes.c_char_p, ctypes.c_void_p]
     soup.soup_tld_get_base_domain.restype = ctypes.c_char_p
     soup.soup_tld_domain_is_public_suffix.argtypes = [ctypes.c_char_p]
-    now = int(time.time())
+    now, taken = int(time.time()), 0
     with _jars(profile) as db:
         db.execute("DELETE FROM partitions.chips WHERE expires<=?", (now,))
         for row in doc["cookies"]:
-            cookie = cookie_param(row, now)
+            cookie = cookie_param(row, 0)
             partition = cookie.get("partitionKey")
             if row.get("partitioned") is not (partition is not None) or row.get("partitionKeyOpaque"):
                 raise ValueError("ambiguous cookie partition")
@@ -113,6 +114,9 @@ def import_profile(profile: Path, data: str) -> int:
                 or (prefix.startswith(("__http-", "__host-http-")) and not http)
             ):
                 raise ValueError("invalid cookie in WebKit backup")
+            if cookie["expires"] <= now:
+                continue
+            taken += 1
             policy = _SAME_SITE.index(cookie.get("sameSite", ""))
             script = row["script"]
             expiry = min(int(cookie["expires"]), now + (7 if script else 400) * 86400)
@@ -150,4 +154,4 @@ def import_profile(profile: Path, data: str) -> int:
             ).fetchone()
         ):
             raise ValueError("WebKit partitioned cookie quota exceeded")
-    return len(doc["cookies"])
+    return taken

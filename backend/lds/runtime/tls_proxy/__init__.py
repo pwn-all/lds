@@ -732,26 +732,35 @@ def _serve_websocket(
     skip = _HOP_BY_HOP | {"host", "upgrade"}
     extra = {k: v for k, v in headers if k.lower() not in skip and not k.lower().startswith("sec-websocket")}
     response = io.BytesIO()
-    options: dict[str, Any] = {}
+    # What the site answers, without the CONNECT answer of a proxy before it
+    options: dict[str, Any] = {"curl_options": {CurlOpt.HEADERDATA: response, CurlOpt.SUPPRESS_CONNECT_HEADERS: 1}}
     if proxy.partitioned_cookies:
         # Only WebKit can select the cookies and top site for each hop.
-        options.update(allow_redirects=False, curl_options={CurlOpt.HEADERDATA: response})
+        options["allow_redirects"] = False
+
+    def answer() -> tuple[list[bytes], bytes]:
+        """The status line's parts and the cookies of the final answer, after early hints.
+
+        The Set-Cookie fields stay separate: an Expires date has a comma.
+        """
+        status, *fields = response.getvalue().rstrip(b"\r\n").rsplit(b"\r\n\r\n", 1)[-1].split(b"\r\n")
+        cookies = [
+            f + b"\r\n" for f in fields if f.lower().startswith(b"set-cookie:") and not re.search(rb"[\r\n\0]", f)
+        ]
+        return status.split(None, 2), b"".join(cookies) if proxy.partitioned_cookies else b""
+
     try:
         upstream = session.ws_connect(ws_url, headers=extra, autoclose=False, **options)  # relay() closes it
     except Exception as exc:  # noqa: BLE001 - upstream WS refused
-        _bad_gateway(conn, proxy, exc)
+        status, cookies = answer()
+        if len(status) < 2 or not re.fullmatch(rb"[2-5]\d\d", status[1]):
+            _bad_gateway(conn, proxy, exc)
+            return
+        # The site answered, but not with a WebSocket: its status and cookies go to the browser
+        line = b" ".join([b"HTTP/1.1", *status[1:]])
+        conn.sendall(line + b"\r\nConnection: close\r\nContent-Length: 0\r\n" + cookies + b"\r\n")
         return
-    # Ignore proxy CONNECT headers and early hints. Preserve separate fields,
-    # including Expires dates with a comma, from the final 101 only.
-    cookies = b""
-    if proxy.partitioned_cookies:
-        final = response.getvalue().rstrip(b"\r\n").rsplit(b"\r\n\r\n", 1)[-1].split(b"\r\n")
-        if final[0].split()[1:2] == [b"101"]:
-            cookies = b"".join(
-                line + b"\r\n"
-                for line in final[1:]
-                if line.lower().startswith(b"set-cookie:") and not re.search(rb"[\r\n\x00]", line)
-            )
+    _, cookies = answer()
     accept = websocket.accept_key(_get(headers, "sec-websocket-key") or "")
     conn.sendall(
         b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"

@@ -1,5 +1,6 @@
 """A third-party frame under two TLS sites, through the session's TLS proxy."""
 
+import contextlib
 import json
 import socket
 import ssl
@@ -69,8 +70,54 @@ onmessage = async ({data, origin}) => {
 </script><body></body>"""
 
 
+# In a frame whose path has a separator of the change listeners' keys
+EVENTS = b"""<script>
+onmessage = async () => {
+  try {
+    const sleep = ms => new Promise(r => setTimeout(r, ms)), changes = [];
+    cookieStore.onchange = e => changes.push(...e.changed.map(c => ['+', c.name]), ...e.deleted.map(c => ['-', c.name]));
+    document.cookie = 'plain=1; Secure; Partitioned; Path=/';
+    const stored = document.cookie;
+    await sleep(300);
+    await cookieStore.delete({name:'plain', partitioned:true});
+    document.cookie = 'plain=2; Secure; Partitioned; Path=/';
+    await sleep(300);
+    await fetch('/drop', {credentials:'include'});
+    await sleep(300);
+    const xhr = new XMLHttpRequest();
+    xhr.open('GET', '/login', true, 'user', 'secret'); xhr.withCredentials = true;
+    const login = await new Promise(r => {xhr.onloadend = () => r([xhr.status, xhr.responseText]); xhr.send()});
+    const socket = new WebSocket('wss://' + location.host + '/refused');
+    await new Promise(r => socket.onclose = r);
+    parent.postMessage({stored, changes, login, after:document.cookie}, '*');
+  } catch (e) { parent.postMessage({error:String(e)}, '*'); }
+};
+</script>"""
+
+
 class Site(BaseHTTPRequestHandler):
+    def answer(self, status, body=b"", **headers):
+        self.send_response(status)
+        for name, value in headers.items():
+            self.send_header(name.replace("_", "-"), value)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self):
+        sent = self.headers.get("Cookie", "").encode()
+        if self.path.startswith("/events"):
+            return self.answer(200, EVENTS, Content_Type="text/html")
+        if self.path == "/drop":
+            return self.answer(200, Set_Cookie="plain=; Secure; Partitioned; Path=/; Max-Age=0")
+        if self.path == "/login" and not self.headers.get("Authorization"):
+            return self.answer(
+                401, WWW_Authenticate='Basic realm="frame"', Set_Cookie="step=1; Secure; Partitioned; Path=/"
+            )
+        if self.path == "/login":
+            return self.answer(200, sent)
+        if self.path == "/refused":
+            return self.answer(403, Set_Cookie="refused=1; Secure; Partitioned; Path=/")
         if self.path == "/upgrade":
             self.protocol_version = "HTTP/1.1"
             self.send_response(101)
@@ -110,10 +157,9 @@ class Site(BaseHTTPRequestHandler):
         pass
 
 
-@pytest.mark.skipif(not tls_proxy.available(), reason="needs curl_cffi")
-@pytest.mark.usefixtures("webkit_engine")
-def test_top_site_cookie_jar(tmp_path, monkeypatch):
-    needs("partitioned_cookies", "0230")
+@contextlib.contextmanager
+def sites(tmp_path, monkeypatch):
+    """The proxy and the port at which it finds the three hosts."""
     from curl_cffi.const import CurlOpt
 
     with (
@@ -138,6 +184,44 @@ def test_top_site_cookie_jar(tmp_path, monkeypatch):
             return client
 
         monkeypatch.setattr(tls_proxy, "_session", local)
+        try:
+            yield proxy, port
+        finally:
+            server.shutdown()
+
+
+@pytest.mark.skipif(not tls_proxy.available(), reason="needs curl_cffi")
+@pytest.mark.usefixtures("webkit_engine")
+def test_cookies_of_a_frame_follow_events_and_answers(tmp_path, monkeypatch):
+    """A cookie without SameSite is stored, its deletion is announced, a request that is sent again has the cookies of
+    the refusal, and a refused WebSocket handshake stores its cookies."""
+    needs("partitioned_cookies", "0230")
+    with sites(tmp_path, monkeypatch) as (proxy, port):
+        result = webkit.run(
+            {},
+            f"https://first.test:{port}/",
+            action="call_async",
+            timeout_ms=45000,
+            device={"partitioned_cookies": True},
+            proxy=proxy.url,
+            trust={host: proxy.leaf_pem(host) for host in HOSTS},
+            script=f"""const f = document.createElement('iframe'); f.src = 'https://frame.test:{port}/events|x';
+                const p = new Promise(r => onmessage = e => r(e.data));
+                f.onload = () => f.contentWindow.postMessage(1, '*'); document.body.append(f);
+                return JSON.stringify(await p);""",
+        )
+    got = json.loads(result["result"])
+    assert got.get("stored") == "plain=1", got
+    assert got["changes"][:4] == [["+", "plain"], ["-", "plain"], ["+", "plain"], ["-", "plain"]]
+    assert got["login"] == [200, "step=1"]
+    assert set(got["after"].split("; ")) == {"step=1", "refused=1"}
+
+
+@pytest.mark.skipif(not tls_proxy.available(), reason="needs curl_cffi")
+@pytest.mark.usefixtures("webkit_engine")
+def test_top_site_cookie_jar(tmp_path, monkeypatch):
+    needs("partitioned_cookies", "0230")
+    with sites(tmp_path, monkeypatch) as (proxy, port):
 
         def run(top, value="", profile=tmp_path / "profile"):
             result = webkit.run(
@@ -155,41 +239,43 @@ def test_top_site_cookie_jar(tmp_path, monkeypatch):
                 f.src='https://frame.test:{port}/frame';
                 const p=new Promise(r=>onmessage=e=>r(e.data));
                 f.onload=()=>f.contentWindow.postMessage('{value}','*'); document.body.append(f);
-                return JSON.stringify({{own,...await p}});""",
+                const got = await p, own_frame = document.createElement('iframe');
+                own_frame.srcdoc = '<p>own</p>';
+                await new Promise(r => {{own_frame.onload = r; document.body.append(own_frame)}});
+                return JSON.stringify({{own, enabled: own_frame.contentWindow.navigator.cookieEnabled, ...got}});""",
             )
             got = json.loads(result["result"])
             assert "error" not in got, got
-            assert got["own"]["partitioned"] and got["first"] == "top=yes"
+            # Safari 27's CookieStore items have no `partitioned` member
+            assert got["own"] == {"name": "top", "value": "yes"} and got["first"] == "top=yes" and got["enabled"], got
             assert got["opaque"] == "SecurityError"
             assert got["before"] == got["inherited"]
             return got
 
-        try:
-            for top, value in (("first", "A"), ("second", "B"), ("first", "")):
-                got = run(top, value)
-                expected = value or "A"
-                names = {f"dom={expected}", f"server={expected}"}
-                assert (got["before"] == "") if value else (set(got["before"].split("; ")) == names)
-                assert set(got["after"].split("; ")) == set(got["nested"].split("; ")) == names
-                assert set(got["sent"].split("; ")) == set(got["x"].split("; ")) == names | {f"hidden={expected}"}
-                assert got["w"] == got["ws"] == got["sent"]
-                assert set(got["upgraded"].split("; ")) == names | {"upgrade=yes"}
-                assert got["omitted"] == "" and got["h"] is None
-                assert {c["name"] for c in got["list"]} == {"dom", "server"}
-                assert all(c["partitioned"] for c in got["list"])
-                if value:
-                    assert [c.get("value") for c in got["changes"] if c["name"] == "api"] == [value, None]
-            profile = tmp_path / "profile"
-            backup = webkit_cookies.export_profile(profile)
-            assert len(json.loads(backup)["cookies"]) == 6
-            webkit_cookies.clear_profile(profile)
-            assert run("first")["sent"] == ""
-            assert webkit_cookies.import_profile(profile, backup) == 6
-            assert set(run("second")["sent"].split("; ")) == {"dom=B", "server=B", "hidden=B"}
-            private = run("first", profile=None)
-            assert private["sent"] == private["before"] == private["after"] == ""
-        finally:
-            server.shutdown()
+        for top, value in (("first", "A"), ("second", "B"), ("first", "")):
+            got = run(top, value)
+            expected = value or "A"
+            names = {f"dom={expected}", f"server={expected}"}
+            assert (got["before"] == "") if value else (set(got["before"].split("; ")) == names)
+            assert set(got["after"].split("; ")) == names
+            # A srcdoc frame, as the empty one ("inherited"), has the cookies of the frame that made it
+            assert set(got["nested"].split("; ")) == names
+            assert set(got["sent"].split("; ")) == set(got["x"].split("; ")) == names | {f"hidden={expected}"}
+            assert got["w"] == got["ws"] == got["sent"]
+            assert set(got["upgraded"].split("; ")) == names | {"upgrade=yes"}
+            assert got["omitted"] == "" and got["h"] is None
+            assert {c["name"] for c in got["list"]} == {"dom", "server"}
+            if value:
+                assert [c.get("value") for c in got["changes"] if c["name"] == "api"] == [value, None]
+        profile = tmp_path / "profile"
+        backup = webkit_cookies.export_profile(profile)
+        assert len(json.loads(backup)["cookies"]) == 6
+        webkit_cookies.clear_profile(profile)
+        assert run("first")["sent"] == ""
+        assert webkit_cookies.import_profile(profile, backup) == 6
+        assert set(run("second")["sent"].split("; ")) == {"dom=B", "server=B", "hidden=B"}
+        private = run("first", profile=None)
+        assert private["sent"] == private["before"] == private["after"] == ""
 
 
 @pytest.mark.skipif(not tls_proxy.available(), reason="needs curl_cffi")

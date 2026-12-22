@@ -365,6 +365,8 @@ def main() -> None:
         ctx.set_sandbox_enabled(True)
         for path, read_only in req["sandbox"]:
             ctx.add_path_to_sandbox(str(path), bool(read_only))
+    if req.get("cookie_db"):
+        ctx.get_cookie_manager().set_persistent_storage(req["cookie_db"], WebKit2.CookiePersistentStorage.SQLITE)
     # "trust_proxy" (an interactive session on its TLS proxy, which a person browses anywhere): the proxy is WebKit's
     # only TLS peer (every request goes to it, the bypass is LDS's own http pages) and verifies each origin's real
     # certificate itself (502 otherwise), so the leaf certificates it presents need no per-host "trust"

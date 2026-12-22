@@ -1848,6 +1848,8 @@ def webkit_device(docs: dict[str, DeviceSnapshotDoc], env: dict[str, Any] | None
             modern = "DisposableStack" in lists["window"]
         elif "DisposableStack" in lists.get("constructors", ()):
             modern = True
+        if version >= (26, 2) or (modern and version == (0, 0)):
+            out["partitioned_cookies"] = True
         if modern:
             out["safari27"] = plat
         if wasm := wasm_preferences((docs.get("cpu") or doc).value("cpu", "wasm_features")):

@@ -158,3 +158,23 @@ On GTK the `safari_messages` feature uses the platform selected by `LDS_SAFARI_P
 Patches 0220–0221 link WGSLCore into WebKit and validate shaders in the GPU process before
 passing accepted code to Dawn. Run `tests/integration/test_webkit_safari_messages.py`
 against the installed build for page and worker diagnostics.
+
+## Partitioned cookies on Linux
+
+`0230-lds-partitioned-cookies.patch` adds `partitioned_cookies`. The runner sets
+`LDS_PARTITIONED_COOKIES` for WebKit identities from 26.2. Device Lab sessions
+keep their private, temporary stores. For persistent use pass the same private
+directory as `cookie_profile` to successive `webkit.run` or `webkit.Live.start`
+calls. Keep `cookies.sqlite` and `cookies.sqlite.chips` together when moving
+or clearing that stopped profile. Only the network process uses the second
+database. The Chromium CDP cookie service cannot open a WebKit session.
+
+To test the store without building WebKit, set `SRC` to a patched tree and run
+the following from the repository root.
+
+```sh
+tmp=$(mktemp -d)
+c++ -std=c++23 -I"$SRC/Source/WebCore/platform/network/soup" native/webkit/tests/partitioned-cookies.cpp \
+    -o "$tmp/test" $(pkg-config --cflags --libs libsoup-3.0 sqlite3)
+"$tmp/test" "$tmp/cookies"
+```

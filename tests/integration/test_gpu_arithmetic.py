@@ -12,6 +12,7 @@ from tests.integration.test_webkit_safari_apis import needs, page, url  # noqa: 
 SOURCE = (Path(__file__).parents[2] / "capture/src/core/collect/deep/gpu.js").read_text()
 FLOAT = SOURCE[SOURCE.index("async function floatBits()") : SOURCE.index("/** WebGPU:")]
 COMPUTE = SOURCE[SOURCE.index("async function computeBits()") :]
+COMPUTE = COMPUTE[: COMPUTE.index("\n}\n") + 3]  # the function alone
 EXTRA = r"""
 function unequal(gl) {
     const p = gl.createProgram();

@@ -1,0 +1,73 @@
+Subject: [PATCH] LDS: Expose decoded 8-bit WebCodecs frames as NV12
+
+--- a/Source/WebCore/Modules/webcodecs/WebCodecsVideoFrame.cpp
++++ b/Source/WebCore/Modules/webcodecs/WebCodecsVideoFrame.cpp
+@@ -58,6 +58,7 @@
+ #endif
+ 
+ #if USE(GSTREAMER)
++#include "LDSSafari.h"
+ #include "VideoFrameGStreamer.h"
+ #endif
+ 
+@@ -208,6 +209,10 @@ ExceptionOr<Ref<WebCodecsVideoFrame>> WebCodecsVideoFrame::create(ScriptExecutio
+             RefPtr videoFrame = video->player() ? protect(video->player())->videoFrameForCurrentTime() : nullptr;
+             if (!videoFrame)
+                 return Exception { ExceptionCode::InvalidStateError,  "Video element has no video frame"_s };
++#if USE(GSTREAMER)
++            if (ldsSafari() && is<VideoFrameGStreamer>(*videoFrame))
++                videoFrame = downcast<VideoFrameGStreamer>(*videoFrame).asSafariDecodedFrame();
++#endif
+             return initializeFrameFromOtherFrame(context, videoFrame.releaseNonNull(), WTF::move(init), VideoFrame::ShouldCloneWithDifferentTimestamp::No);
+         },
+ #endif
+--- a/Source/WebCore/platform/graphics/gstreamer/VideoDecoderGStreamer.cpp
++++ b/Source/WebCore/platform/graphics/gstreamer/VideoDecoderGStreamer.cpp
+@@ -318,6 +318,8 @@ GStreamerInternalVideoDecoder::GStreamerInternalVideoDecoder(const String& codec
+         options.contentHint = VideoFrameContentHint::WebCodecs;
+         PlatformVideoColorSpace colorSpace = m_colorSpaceOverride;
+         auto videoFrame = VideoFrameGStreamer::create(WTF::move(sample), options, WTF::move(colorSpace));
++        if (ldsSafari())
++            videoFrame = videoFrame->asSafariDecodedFrame();
+         m_outputCallback(VideoDecoder::DecodedFrame { WTF::move(videoFrame), timestamp, duration });
+     }, std::nullopt, WTF::move(allowedSinkCaps));
+ 
+--- a/Source/WebCore/platform/graphics/gstreamer/VideoFrameGStreamer.cpp
++++ b/Source/WebCore/platform/graphics/gstreamer/VideoFrameGStreamer.cpp
+@@ -775,6 +775,25 @@ GRefPtr<GstSample> VideoFrameGStreamer::downloadSample(std::optional<GstVideoFor
+     return convert(destinationFormat.value_or(static_cast<GstVideoFormat>(pixelFormat())), presentationSize());
+ }
+ 
++// LDS 0206. Convert decoded 8-bit 4:2:0 at the WebCodecs boundary.
++// Explicit raw VideoFrame constructors keep their requested plane layout.
++// The same backing sample serves copyTo(), painting and re-encoding.
++Ref<VideoFrameGStreamer> VideoFrameGStreamer::asSafariDecodedFrame()
++{
++    if (pixelFormat() != GST_VIDEO_FORMAT_I420 && pixelFormat() != GST_VIDEO_FORMAT_YV12 && pixelFormat() != GST_VIDEO_FORMAT_NV21)
++        return *this;
++    auto color = colorSpace();
++    auto sample = convert(GST_VIDEO_FORMAT_NV12, presentationSize(), color);
++    if (!sample)
++        return *this;
++    CreateOptions options { presentationSize() };
++    options.presentationTime = presentationTime();
++    options.rotation = rotation();
++    options.isMirrored = isMirrored();
++    options.contentHint = VideoFrameContentHint::WebCodecs;
++    return create(WTF::move(sample), options, WTF::move(color));
++}
++
+ RefPtr<VideoFrameGStreamer> VideoFrameGStreamer::resizeTo(const IntSize& destinationSize)
+ {
+     CreateOptions options { IntSize(destinationSize) };
+--- a/Source/WebCore/platform/graphics/gstreamer/VideoFrameGStreamer.h
++++ b/Source/WebCore/platform/graphics/gstreamer/VideoFrameGStreamer.h
+@@ -78,6 +78,8 @@ public:
+     void setPresentationTime(const MediaTime&);
+     void setMetadata(std::optional<VideoFrameTimeMetadata>, VideoFrameContentHint, std::optional<PlatformVideoColorSpace>);
+ 
++    Ref<VideoFrameGStreamer> asSafariDecodedFrame();
++
+     RefPtr<VideoFrameGStreamer> resizeTo(const IntSize&);
+ 
+     GRefPtr<GstSample> resizedSample(const IntSize&);

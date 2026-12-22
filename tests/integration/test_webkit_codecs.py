@@ -1,5 +1,8 @@
 """WebCodecs in a Safari session on WebKitGTK."""
 
+import base64
+import subprocess
+
 import pytest
 
 from lds.runtime import webkit
@@ -144,7 +147,9 @@ return JSON.stringify(out);
 """
 
 
-@pytest.mark.parametrize("codec", ["avc1.42001f", "avc1.640028", "hvc1.1.6.L93.B0", "vp8", "vp09.00.31.08", "av01.0.05M.08"])
+@pytest.mark.parametrize(
+    "codec", ["avc1.42001f", "avc1.640028", "hvc1.1.6.L93.B0", "vp8", "vp09.00.31.08", "av01.0.05M.08"]
+)
 def test_video_round_trip(url, device, codec):
     result = page(url, VIDEO.replace("CODEC", repr(codec)).replace("FORMAT", "'avc'"), device=device)
     chunks = [bytes(b) for b in result.pop("bytes")]
@@ -160,6 +165,13 @@ def test_video_round_trip(url, device, codec):
         "matrix": "bt709",
         "fullRange": full,
     }
+    assert result["format"] == "NV12"
+    assert result["size"] == 640 * 368 * 3 // 2
+    assert result["layout"] == [{"offset": 0, "stride": 640}, {"offset": 640 * 368, "stride": 640}]
+    assert result["space"] == result["color"]
+    assert result["mae"] < 9, result
+    # RGB(0,255,128) converted to Rec.709 at full and video range.
+    assert [result["y"], *result["uv"]] == pytest.approx([192, 94, 6] if full else [181, 98, 21], abs=8)
     if codec == "vp8":
         assert result["desc"] is None
     if codec.startswith("vp09"):
@@ -179,12 +191,13 @@ def test_video_round_trip(url, device, codec):
         desc = bytes(result["desc"])
         assert desc[:23].hex() == (
             "012160000000b000000000003ff000fcfdf8f800000f03"
-            if mac else "010160000000b000000000003ff000fcfdf8f800000b03"
+            if mac
+            else "010160000000b000000000003ff000fcfdf8f800000b03"
         )
         offset = 23
         for tag in (0xA0, 0xA1, 0xA2):
-            assert desc[offset:offset+3] == bytes([tag, 0, 1])
-            offset += 5 + int.from_bytes(desc[offset+3:offset+5], "big")
+            assert desc[offset : offset + 3] == bytes([tag, 0, 1])
+            offset += 5 + int.from_bytes(desc[offset + 3 : offset + 5], "big")
         assert offset == len(desc)
         assert result["types"] == ["key"] + ["delta"] * 17
         for i, chunk in enumerate(chunks):
@@ -194,7 +207,7 @@ def test_video_round_trip(url, device, codec):
                 length = int.from_bytes(chunk[:4], "big")
                 assert 2 <= length <= len(chunk) - 4
                 types.append((chunk[4] >> 1) & 63)
-                chunk = chunk[length+4:]
+                chunk = chunk[length + 4 :]
             if i:
                 assert len(types) == 1 and types[0] < 16
             else:
@@ -210,3 +223,48 @@ def test_annex_b_parameter_sets(url, device):
         prefix, *nals = chunk.split(b"\0\0\0\1")
         assert not prefix
         assert [nal[0] for nal in nals] == ([0x27, 0x28, 0x25] if not i else [0x21])
+
+
+def test_video_element_and_explicit_planes(url, device):
+    clip = subprocess.check_output(
+        [
+            "ffmpeg",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=red:s=64x48:d=0.3",
+            "-c:v",
+            "libx264",
+            "-threads",
+            "1",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "frag_keyframe+empty_moov",
+            "-f",
+            "mp4",
+            "pipe:1",
+        ]
+    )
+    script = """
+    const v = document.querySelector("video");
+    v.muted = true;
+    await new Promise((resolve,reject) => {
+        v.onloadeddata=resolve; v.onerror=()=>reject(v.error.message);
+        v.src="data:video/mp4;base64,CLIP"; v.load();
+    });
+    const frame = new VideoFrame(v);
+    async function inspect(f) {
+        const buf = new Uint8Array(f.allocationSize());
+        const planes = await f.copyTo(buf);
+        const info = [f.format, buf.length, planes.map(p=>p.stride)];
+        f.close();
+        return info;
+    }
+    const raw = new VideoFrame(new Uint8Array(4608),{format:"I420",codedWidth:64,codedHeight:48,timestamp:0});
+    return JSON.stringify([await inspect(frame), await inspect(raw)]);
+    """
+    result = page(url, script.replace("CLIP", base64.b64encode(clip).decode()), device=device)
+    assert result == [["NV12", 4608, [64, 64]], ["I420", 4608, [64, 32, 32]]]

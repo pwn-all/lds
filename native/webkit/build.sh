@@ -145,6 +145,26 @@ touch "$RICE/.done"
 export PKG_CONFIG_PATH="$RICE/root/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 export LD_LIBRARY_PATH="$RICE/root/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
+# WebRTC's AV1 (most Apple devices offer it): rtpav1pay and rtpav1depay are only in GStreamer's Rust
+# plugins (gst-plugin-rtp, MPL-2.0), which Debian and Ubuntu do not package. The pinned crate with those two elements
+# alone registered: its other payloaders would compete with gst-plugins-good's. 0.14 is the last for Rust 1.85.
+RSRTP_VERSION=0.14.5
+RSRTP_SHA256=ea0b5775d49e2f58b43e2fab9154273a8848a467cbf0d9573ec97c4dc2d51401
+RSRTP="$DEPS/rsrtp"
+if [ "$(cat "$RSRTP/.done" 2>/dev/null)" != "$RSRTP_VERSION $RSRTP_SHA256" ]; then
+  [ -d "$HOME/.cargo/bin" ] && PATH="$HOME/.cargo/bin:$PATH"
+  rm -rf "$RSRTP" && mkdir -p "$RSRTP/src"
+  curl -fsSL -A lds-build -o "$RSRTP/rsrtp.crate" "https://crates.io/api/v1/crates/gst-plugin-rtp/$RSRTP_VERSION/download"
+  echo "$RSRTP_SHA256  $RSRTP/rsrtp.crate" | sha256sum -c --quiet
+  tar -C "$RSRTP/src" --strip-components=1 -xzf "$RSRTP/rsrtp.crate"
+  sed -i '/::register(plugin)?;/{/av1::/!d}' "$RSRTP/src/src/lib.rs"
+  [ "$(grep -c '::register(plugin)?;' "$RSRTP/src/src/lib.rs")" = 2 ] || { echo "gst-plugin-rtp: unexpected plugin_init" >&2; exit 1; }
+  (cd "$RSRTP/src" && TMPDIR="$RSRTP" CARGO_TARGET_DIR="$RSRTP/target" RUSTFLAGS="-Awarnings" \
+    nice -n 10 cargo cinstall --release --locked -j "$JOBS" --prefix="$RSRTP/root" --libdir=lib)
+  rm -rf "$RSRTP/target"
+  echo "$RSRTP_VERSION $RSRTP_SHA256" > "$RSRTP/.done"
+fi
+
 # GStreamer's WebRTC elements (webrtcbin, DTLS, SRTP, SCTP: gst-plugins-bad; webrtcbin also wants libnice's elements,
 # even with WebKit's own ICE agent) and what they load (libnice with UPnP, libsrtp2) are not installed on the host: the
 # Ubuntu packages are unpacked and these plugins and libraries go into the prefix (lib/gstreamer-1.0, found through
@@ -533,6 +553,8 @@ cp -a "$RICE"/root/lib/librice-{proto,io}.so.0* "$ROOT/lib/"
 RT_LIB="$(ls -d "$RUNTIME"/root/usr/lib/*-linux-gnu)"
 mkdir -p "$ROOT/lib/gstreamer-1.0"
 for p in "${RUNTIME_PLUGINS[@]}"; do cp -a "$RT_LIB/gstreamer-1.0/libgst$p.so" "$ROOT/lib/gstreamer-1.0/"; done
+install -m 644 "$RSRTP/root/lib/gstreamer-1.0/libgstrsrtp.so" "$ROOT/lib/gstreamer-1.0/"
+mkdir -p "$ROOT/share/gst-plugin-rtp" && cp "$RSRTP/src/LICENSE-MPL-2.0" "$ROOT/share/gst-plugin-rtp/LICENSE"
 for l in "${RUNTIME_LIBS[@]}"; do cp -a "$RT_LIB/$l.so".[0-9]* "$ROOT/lib/"; done
 mkdir -p "$ROOT/lib/lds-math"  # next to libjavascriptcoregtk, where patch 0028 looks (JSC_ldsMathLibrary)
 cp "$CORE_MATH/libcr.so" "$ROOT/lib/lds-math/libcr.so"
@@ -585,6 +607,7 @@ while read -r sum name; do PATCHES+="{\"name\": \"$name\", \"sha256\": \"$sum\"}
 BUNDLED=("librice $RICE_VERSION (rice-proto, rice-io)" "CORE-MATH $CORE_MATH_COMMIT (lib/lds-math/libcr.so)")
 for d in "$RUNTIME"/debs/*.deb; do BUNDLED+=("$(dpkg-deb -f "$d" Package) $(dpkg-deb -f "$d" Version)"); done
 BUNDLED+=("zlib $ZLIB_VERSION (madler's; lib/libz.so.1, share/zlib/LICENSE: every host's canvas PNG bytes the same)")
+BUNDLED+=("gst-plugin-rtp $RSRTP_VERSION (MPL-2.0, AV1 elements only; lib/gstreamer-1.0/libgstrsrtp.so, share/gst-plugin-rtp/LICENSE)")
 BUNDLED+=("libpng $PNG_VERSION (lib/libpng16.so.16, share/libpng/LICENSE: the Windows port's, win/ports/libpng)")
 BUNDLED+=("HarfBuzz $HB_VERSION with native/webkit/harfbuzz $HB_PATCHES_SHA (lib/libharfbuzz.so.0, share/harfbuzz/COPYING: the Windows port's, win/ports/harfbuzz)")
 BUNDLED+=("Apple ICU $APPLE_ICU_TAG ($APPLE_ICU_COMMIT; tz $ICU_TZ_VERSION; lib/libicu{uc,i18n,data}apple.so, share/icuapple)")

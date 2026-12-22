@@ -115,7 +115,7 @@ Installed or supplied separately, under their own licenses:
   toolchain, Debian's `webkit2gtk` source package or WebKit's tag, HarfBuzz 15.2.0 (Old MIT), Dawn and SwiftShader
   (BSD-3-Clause, Apache-2.0), CORE-MATH (MIT), Apple's open-source ICU (`apple-oss-distributions/ICU`, Unicode License
   V3), zlib (zlib license), libpng (libpng license), zxing-cpp (Apache-2.0), Flite (BSD-style), the librice crates
-  (MIT OR Apache-2.0), VulkanMemoryAllocator (MIT) and ICU's time-zone data (Unicode License V3). Each keeps its
+  (MIT OR Apache-2.0), gst-plugin-rtp (MPL-2.0), VulkanMemoryAllocator (MIT) and ICU's time-zone data (Unicode License V3). Each keeps its
   licence; whoever distributes a build owes their notices.
 - Fonts (the font library holds files the user uploads), GeoIP databases (`.mmdb`), tracker block lists, Android SDK
   and system images: chosen and installed by the user. The repository contains no font files.

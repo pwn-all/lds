@@ -2,7 +2,7 @@ Subject: [PATCH] LDS: iterator zip
 
 --- a/Source/JavaScriptCore/builtins/JSIteratorConstructor.js
 +++ b/Source/JavaScriptCore/builtins/JSIteratorConstructor.js
-@@ -117,3 +117,138 @@
+@@ -117,3 +117,151 @@
  
      return @iteratorHelperCreate(generator, null);
  }
@@ -59,12 +59,22 @@ Subject: [PATCH] LDS: iterator zip
 +            for (var i = 0; i < keys.length; ++i) {
 +                var key = keys[i];
 +                var descriptor = @Object.@getOwnPropertyDescriptor(inputs, key);
-+                if (descriptor && descriptor.enumerable)
-+                    append(inputs[key], key);
++                if (descriptor && descriptor.enumerable) {
++                    var input = inputs[key];
++                    if (input !== @undefined)
++                        append(input, key);
++                }
 +            }
 +        } else {
-+            for (var item of inputs)
-+                append(item, records.length);
++            for (var item of inputs) {
++                try {
++                    append(item, records.length);
++                } catch (error) {
++                    // Close the collected iterators before for-of closes inputs.
++                    close(true);
++                    throw error;
++                }
++            }
 +        }
 +        if (padding !== @undefined) {
 +            if (keyed) {
@@ -109,10 +119,13 @@ Subject: [PATCH] LDS: iterator zip
 +                            if (mode === "strict" && active !== records.length - i - 1)
 +                                @throwTypeError("Iterator.zip inputs have different lengths");
 +                        } else {
++                            if (mode === "strict" && active !== records.length) {
++                                // A mismatch check steps without reading value.
++                                record.iterator = iterator;
++                                @throwTypeError("Iterator.zip inputs have different lengths");
++                            }
 +                            value = result.value;
 +                            record.iterator = iterator;
-+                            if (mode === "strict" && active !== records.length)
-+                                @throwTypeError("Iterator.zip inputs have different lengths");
 +                        }
 +                    }
 +                    @putByValDirect(row, record.key, value);

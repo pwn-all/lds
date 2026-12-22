@@ -14,7 +14,7 @@ diff --git a/Source/WebCore/platform/image-decoders/LDSExtraImageDecoders.h b/So
 new file mode 100644
 --- /dev/null
 +++ b/Source/WebCore/platform/image-decoders/LDSExtraImageDecoders.h
-@@ -0,0 +1,740 @@
+@@ -0,0 +1,844 @@
 +/*
 + * Copyright (C) 2026 LDS contributors.
 + *
@@ -93,7 +93,6 @@ new file mode 100644
 +struct HeifDecodingOptions;
 +
 +static constexpr int HeifErrorOk = 0;
-+static constexpr int HeifErrorEndOfSequence = 13;
 +static constexpr int HeifCompressionHEVC = 1;
 +static constexpr int HeifColorspaceRGB = 1;
 +static constexpr int HeifChromaInterleavedRGBA = 11;
@@ -122,13 +121,11 @@ new file mode 100644
 +
 +    // Optional sequence track APIs (libheif >= 1.20)
 +    int (*contextHasSequence)(const HeifContext*) { nullptr };
-+    uint32_t (*contextGetSequenceTimescale)(const HeifContext*) { nullptr };
-+    uint64_t (*contextGetSequenceDuration)(const HeifContext*) { nullptr };
 +    HeifTrack* (*contextGetTrack)(const HeifContext*, uint32_t) { nullptr };
 +    HeifError (*trackGetImageResolution)(const HeifTrack*, uint16_t*, uint16_t*) { nullptr };
++    uint32_t (*trackGetID)(const HeifTrack*) { nullptr };
 +    uint32_t (*trackGetTimescale)(const HeifTrack*) { nullptr };
 +    HeifError (*trackDecodeNextImage)(HeifTrack*, HeifImage**, int, int, const HeifDecodingOptions*) { nullptr };
-+    uint32_t (*imageGetDuration)(const HeifImage*) { nullptr };
 +    void (*trackRelease)(HeifTrack*) { nullptr };
 +};
 +
@@ -177,17 +174,15 @@ new file mode 100644
 +        api.available = true;
 +
 +        api.contextHasSequence = reinterpret_cast<decltype(api.contextHasSequence)>(sym(api.handle, "heif_context_has_sequence"));
-+        api.contextGetSequenceTimescale = reinterpret_cast<decltype(api.contextGetSequenceTimescale)>(sym(api.handle, "heif_context_get_sequence_timescale"));
-+        api.contextGetSequenceDuration = reinterpret_cast<decltype(api.contextGetSequenceDuration)>(sym(api.handle, "heif_context_get_sequence_duration"));
 +        api.contextGetTrack = reinterpret_cast<decltype(api.contextGetTrack)>(sym(api.handle, "heif_context_get_track"));
 +        api.trackGetImageResolution = reinterpret_cast<decltype(api.trackGetImageResolution)>(sym(api.handle, "heif_track_get_image_resolution"));
++        api.trackGetID = reinterpret_cast<decltype(api.trackGetID)>(sym(api.handle, "heif_track_get_id"));
 +        api.trackGetTimescale = reinterpret_cast<decltype(api.trackGetTimescale)>(sym(api.handle, "heif_track_get_timescale"));
 +        api.trackDecodeNextImage = reinterpret_cast<decltype(api.trackDecodeNextImage)>(sym(api.handle, "heif_track_decode_next_image"));
-+        api.imageGetDuration = reinterpret_cast<decltype(api.imageGetDuration)>(sym(api.handle, "heif_image_get_duration"));
 +        api.trackRelease = reinterpret_cast<decltype(api.trackRelease)>(sym(api.handle, "heif_track_release"));
 +
 +        if (api.contextHasSequence && api.contextGetTrack && api.trackGetImageResolution
-+            && api.trackGetTimescale && api.trackDecodeNextImage && api.imageGetDuration
++            && api.trackGetTimescale && api.trackDecodeNextImage && api.trackGetID
 +            && api.trackRelease)
 +            api.sequenceAvailable = true;
 +    });
@@ -335,6 +330,76 @@ new file mode 100644
 +
 +WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 +
++// libheif exposes a sequential reader but no sample count. Match the
++// selected track by ID and read its ISO BMFF time-to-sample table.
++inline uint32_t heifUInt32(std::span<const uint8_t> data)
++{
++    return (uint32_t(data[0]) << 24) | (uint32_t(data[1]) << 16) | (uint32_t(data[2]) << 8) | data[3];
++}
++
++inline std::span<const uint8_t> takeHeifBox(std::span<const uint8_t>& data, std::string_view type)
++{
++    while (data.size() >= 8) {
++        uint64_t size = heifUInt32(data);
++        size_t header = 8;
++        if (size == 1) {
++            if (data.size() < 16)
++                return { };
++            size = (uint64_t(heifUInt32(data.subspan(8))) << 32) | heifUInt32(data.subspan(12));
++            header = 16;
++        } else if (!size)
++            size = data.size();
++        if (size < header || size > data.size())
++            return { };
++        auto box = data.first(size);
++        data = data.subspan(size);
++        if (isBrand(box.subspan(4), type))
++            return box.subspan(header);
++    }
++    return { };
++}
++
++inline std::span<const uint8_t> heifSampleTable(std::span<const uint8_t> data, uint32_t trackID)
++{
++    auto movie = takeHeifBox(data, "moov");
++    while (!movie.empty()) {
++        auto track = takeHeifBox(movie, "trak");
++        if (track.empty())
++            break;
++        auto header = takeHeifBox(track, "tkhd");
++        if (header.empty() || header[0] > 1)
++            continue;
++        size_t idOffset = header[0] ? 20 : 12;
++        if (header.size() < idOffset + 4 || heifUInt32(header.subspan(idOffset)) != trackID)
++            continue;
++        auto media = takeHeifBox(track, "mdia");
++        auto info = takeHeifBox(media, "minf");
++        auto table = takeHeifBox(info, "stbl");
++        return takeHeifBox(table, "stts");
++    }
++    return { };
++}
++
++inline size_t heifSampleCount(std::span<const uint8_t> table)
++{
++    if (table.size() < 8)
++        return 0;
++    size_t entries = heifUInt32(table.subspan(4));
++    table = table.subspan(8);
++    if (entries > table.size() / 8)
++        return 0;
++    // Bound allocations even for a very short run-length encoded table.
++    constexpr size_t maxSamples = 65536;
++    size_t count = 0;
++    for (size_t i = 0; i < entries; ++i) {
++        size_t run = heifUInt32(table.subspan(i * 8));
++        if (!run || run > maxSamples - count)
++            return 0;
++        count += run;
++    }
++    return count;
++}
++
 +class LDSHEIFImageDecoder final : public ScalableImageDecoder {
 +public:
 +    static Ref<ScalableImageDecoder> create(AlphaOption alphaOption, GammaAndColorProfileOption gammaAndColorProfileOption)
@@ -356,18 +421,44 @@ new file mode 100644
 +        return RepetitionCountInfinite;
 +    }
 +
++    ~LDSHEIFImageDecoder() final { releaseTrack(); }
++
++    Seconds frameDurationAtIndex(size_t index) const final
++    {
++        Locker locker { m_lock };
++        return index < m_durations.size() ? m_durations[index] : 0_s;
++    }
++
 +    ScalableImageDecoderFrame* frameBufferAtIndex(size_t index) final WTF_REQUIRES_LOCK(m_lock)
 +    {
-+        if (failed() || !isSizeAvailable())
-+            return nullptr;
-+        if (!isAllDataReceived())
++        if (failed() || !isAllDataReceived() || index >= m_frameCount)
 +            return nullptr;
 +
-+        if (!m_decoded)
-+            decodeAllFrames();
-+        if (failed() || index >= m_frameBufferCache.size())
-+            return nullptr;
++        if (m_frameBufferCache.isEmpty())
++            m_frameBufferCache.resize(m_frameCount);
++        if (!m_frameBufferCache[index].isComplete()) {
++            // Keep at most one RGBA backing store, even for random access.
++            if (m_cachedIndex)
++                m_frameBufferCache[*m_cachedIndex].clear();
++            if (m_durations.isEmpty())
++                decodeStill();
++            else if (!decodeSequenceFrame(index)) {
++                releaseTrack();
++                setFailed();
++            }
++            if (failed())
++                return nullptr;
++            m_cachedIndex = index;
++        }
 +        return &m_frameBufferCache[index];
++    }
++
++    void clearDecodedPixelDataIfNeeded(size_t before) final WTF_REQUIRES_LOCK(m_lock)
++    {
++        if (m_cachedIndex && *m_cachedIndex < before) {
++            m_frameBufferCache[*m_cachedIndex].clear();
++            m_cachedIndex.reset();
++        }
 +    }
 +
 +private:
@@ -444,9 +535,19 @@ new file mode 100644
 +            if (HeifTrack* track = api.contextGetTrack(ctx, 0)) {
 +                uint16_t tw = 0, th = 0;
 +                if (api.trackGetImageResolution(track, &tw, &th).code == HeifErrorOk && tw > 0 && th > 0) {
-+                    m_isSequence = true;
-+                    m_frameCount = 1;
-+                    setSize(IntSize(tw, th));
++                    auto table = heifSampleTable(bytes, api.trackGetID(track));
++                    m_frameCount = heifSampleCount(table);
++                    if (!m_frameCount || !api.trackGetTimescale(track))
++                        setFailed();
++                    else {
++                        double timescale = api.trackGetTimescale(track);
++                        for (auto runs = table.subspan(8); m_durations.size() < m_frameCount; runs = runs.subspan(8)) {
++                            Seconds duration(heifUInt32(runs.subspan(4)) / timescale);
++                            for (auto count = heifUInt32(runs); count; --count)
++                                m_durations.append(duration < 11_ms ? 100_ms : duration);
++                        }
++                        setSize(IntSize(tw, th));
++                    }
 +                    api.trackRelease(track);
 +                    api.contextFree(ctx);
 +                    return;
@@ -476,9 +577,53 @@ new file mode 100644
 +        setSize(IntSize(w, h));
 +    }
 +
-+    void decodeAllFrames() WTF_REQUIRES_LOCK(m_lock)
++    void releaseTrack()
 +    {
-+        m_decoded = true;
++        if (m_track)
++            libHeif().trackRelease(std::exchange(m_track, nullptr));
++        if (m_context)
++            libHeif().contextFree(std::exchange(m_context, nullptr));
++        m_trackData = nullptr;
++        m_nextFrame = 0;
++    }
++
++    bool decodeSequenceFrame(size_t index) WTF_REQUIRES_LOCK(m_lock)
++    {
++        const auto& api = libHeif();
++        if (index < m_nextFrame)
++            releaseTrack();
++        if (!m_track) {
++            m_context = api.contextAlloc();
++            m_trackData = m_data;
++            auto bytes = m_trackData->span();
++            if (!m_context || api.readFromMemoryWithoutCopy(m_context, bytes.data(), bytes.size(), nullptr).code != HeifErrorOk)
++                return false;
++            m_track = api.contextGetTrack(m_context, 0);
++            if (!m_track)
++                return false;
++        }
++
++        // libheif must consume intervening coded samples in order. Discard
++        // each intermediate image immediately, without copying its pixels.
++        while (m_nextFrame <= index) {
++            HeifImage* image = nullptr;
++            auto err = api.trackDecodeNextImage(m_track, &image, HeifColorspaceRGB, HeifChromaInterleavedRGBA, nullptr);
++            bool ok = err.code == HeifErrorOk && image;
++            if (ok && m_nextFrame == index)
++                ok = copyHeifImageToFrame(api, image, size(), m_premultiplyAlpha, false, m_durations[index], m_frameBufferCache[index]);
++            if (image)
++                api.imageRelease(image);
++            if (!ok)
++                return false;
++            ++m_nextFrame;
++        }
++        if (m_nextFrame == m_frameCount)
++            releaseTrack();
++        return true;
++    }
++
++    void decodeStill() WTF_REQUIRES_LOCK(m_lock)
++    {
 +        const auto& api = libHeif();
 +        if (!api.available || !m_data) {
 +            setFailed();
@@ -499,56 +644,6 @@ new file mode 100644
 +        }
 +
 +        IntSize expectedSize = size();
-+        if (m_isSequence && api.sequenceAvailable && api.contextHasSequence(ctx)) {
-+            HeifTrack* track = api.contextGetTrack(ctx, 0);
-+            if (!track) {
-+                api.contextFree(ctx);
-+                setFailed();
-+                return;
-+            }
-+            uint32_t timescale = api.trackGetTimescale(track);
-+            if (!timescale)
-+                timescale = 1000;
-+            uint64_t seqDuration = api.contextGetSequenceDuration ? api.contextGetSequenceDuration(ctx) : 0;
-+            uint32_t seqTimescale = api.contextGetSequenceTimescale ? api.contextGetSequenceTimescale(ctx) : timescale;
-+            double maxSeconds = (seqDuration && seqDuration != UINT64_MAX && seqTimescale)
-+                ? static_cast<double>(seqDuration) / static_cast<double>(seqTimescale)
-+                : 0.0;
-+
-+            static constexpr size_t maxFrames = 256;
-+            double elapsedSeconds = 0.0;
-+            m_frameBufferCache.clear();
-+            for (size_t i = 0; i < maxFrames; ++i) {
-+                HeifImage* img = nullptr;
-+                HeifError err = api.trackDecodeNextImage(track, &img, HeifColorspaceRGB, HeifChromaInterleavedRGBA, nullptr);
-+                if (err.code == HeifErrorEndOfSequence || !img)
-+                    break;
-+                if (err.code != HeifErrorOk) {
-+                    api.imageRelease(img);
-+                    break;
-+                }
-+                uint32_t ticks = api.imageGetDuration(img);
-+                double durSec = ticks ? static_cast<double>(ticks) / static_cast<double>(timescale) : 0.1;
-+                ScalableImageDecoderFrame frame;
-+                bool ok = copyHeifImageToFrame(api, img, expectedSize, m_premultiplyAlpha, false, Seconds(durSec), frame);
-+                api.imageRelease(img);
-+                if (!ok)
-+                    break;
-+                m_frameBufferCache.append(WTF::move(frame));
-+                elapsedSeconds += durSec;
-+                if (maxSeconds > 0.0 && elapsedSeconds >= maxSeconds - 1e-6)
-+                    break;
-+            }
-+            api.trackRelease(track);
-+            api.contextFree(ctx);
-+            if (m_frameBufferCache.isEmpty()) {
-+                setFailed();
-+                return;
-+            }
-+            m_frameCount = m_frameBufferCache.size();
-+            return;
-+        }
-+
 +        HeifImageHandle* imgHandle = nullptr;
 +        if (api.getPrimaryImageHandle(ctx, &imgHandle).code != HeifErrorOk || !imgHandle) {
 +            api.contextFree(ctx);
@@ -575,8 +670,12 @@ new file mode 100644
 +    }
 +
 +    size_t m_frameCount { 0 };
-+    bool m_isSequence { false };
-+    bool m_decoded { false };
++    Vector<Seconds> m_durations;
++    std::optional<size_t> m_cachedIndex;
++    size_t m_nextFrame { 0 };
++    RefPtr<const SharedBuffer> m_trackData;
++    HeifContext* m_context { nullptr };
++    HeifTrack* m_track { nullptr };
 +};
 +
 +class LDSTIFFImageDecoder final : public ScalableImageDecoder {
@@ -742,7 +841,12 @@ new file mode 100644
 +                uint8_t a = static_cast<uint8_t>((p >> 24) & 0xFF);
 +                if (a != 255)
 +                    hasAlpha = true;
-+                backingStore->setPixel(static_cast<int>(x), static_cast<int>(y), r, g, b, a);
++                // TIFFReadRGBAImageOriented returns associated components
++                // even for images tagged as unassociated alpha.
++                auto pixel = SRGBA<uint8_t> { std::min(r, a), std::min(g, a), std::min(b, a), a };
++                if (!m_premultiplyAlpha)
++                    pixel = unpremultiplied(pixel);
++                backingStore->pixelAt(x, y) = PackedColor::ARGB { pixel }.value;
 +            }
 +        }
 +        frame.setHasAlpha(hasAlpha);

@@ -15,7 +15,7 @@ LDS-Features: safari_image_decoder
      Modules/webcodecs/WebCodecsVideoDecoderSupport.idl
 --- /dev/null
 +++ b/Source/WebCore/Modules/webcodecs/WebCodecsImageDecoder.cpp
-@@ -0,0 +1,291 @@
+@@ -0,0 +1,342 @@
 +#include "config.h"
 +#include "WebCodecsImageDecoder.h"
 +
@@ -168,10 +168,13 @@ LDS-Features: safari_image_decoder
 +{
 +    if (!MIMETypeRegistry::isSupportedImageMIMEType(m_type))
 +        return fail(ExceptionCode::NotSupportedError);
-+    if (!m_decoder && !m_input.isEmpty()) {
-+        m_decoder = ImageDecoder::create(*m_input.buffer(), m_type,
++    auto createDecoder = [&] {
++        return ImageDecoder::create(*m_input.buffer(), m_type,
 +            m_alpha == Alpha::Premultiply ? AlphaOption::Premultiplied : AlphaOption::NotPremultiplied,
 +            m_conversion == Conversion::None ? GammaAndColorProfileOption::Ignored : GammaAndColorProfileOption::Applied);
++    };
++    if (!m_decoder && !m_input.isEmpty()) {
++        m_decoder = createDecoder();
 +        if (m_decoder) {
 +            auto extension = m_decoder->filenameExtension();
 +            auto subtype = StringView(m_type).substring(6);
@@ -181,7 +184,7 @@ LDS-Features: safari_image_decoder
 +                && !(extension == "heic"_s && (subtype == "heif"_s || subtype == "heic-sequence"_s || subtype == "heif-sequence"_s))
 +                && !(extension == "tiff"_s && subtype == "tif"_s))
 +                return fail(ExceptionCode::EncodingError);
-+            m_decoder->setPreferAnimation(m_preferAnimation);
++            m_decoder->configureForWebCodecs(m_preferAnimation);
 +        }
 +    }
 +    if (!m_decoder) {
@@ -205,13 +208,13 @@ LDS-Features: safari_image_decoder
 +    bool icon = m_type == "image/x-icon"_s || m_type == "image/vnd.microsoft.icon"_s;
 +    if (icon)
 +        count = 1;
-+    if (m_complete && decoder->filenameExtension() == "heic"_s && !m_tracks->length()) {
-+        // The HEIF decoder discovers sequence length while reading the first frame.
-+        decoder->createNativeImageAtIndex(0, SubsamplingLevel::Default, DecodingOptions(DecodingMode::Synchronous));
-+        count = decoder->frameCount();
-+    }
 +    m_tracks->update(*this, count, decoder->repetitionCount());
++    // Resolving a dictionary can run a then getter. Keep outstanding promises
++    // visible to reset(), but leave any new batch to its own scheduled task.
++    auto resetCount = m_resetCount;
 +    for (size_t remaining = m_requests.size(); remaining; --remaining) {
++        if (m_closed || resetCount != m_resetCount || m_requests.isEmpty() || !m_decoder || !m_tracks->selectedTrack())
++            return;
 +        auto request = m_requests.takeFirst();
 +        auto index = request.options.frameIndex;
 +        if (index >= count) {
@@ -223,7 +226,52 @@ LDS-Features: safari_image_decoder
 +        }
 +        if (icon)
 +            index = decoder->primaryFrameIndex();
-+        auto decoded = decoder->createNativeImageAtIndex(index, SubsamplingLevel::Default, DecodingOptions(DecodingMode::Synchronous));
++        // Independent samples expose their durations from the container.
++        // For composited formats, advance one frame at a time and release
++        // obsolete pixels while building the timeline, even on a long seek.
++        bool ready = true;
++        if (m_tracks->selectedTrack()->animated()) {
++            // Compositing decoders only evict frames before their cursor.
++            // Start a fresh pass on rewind to release later frames and rebuild
++            // dependencies one at a time. HEIF and AVIF manage a single slot.
++            if (index < m_frameEndTimes.size() && decoder->filenameExtension() != "heic"_s && decoder->filenameExtension() != "avif"_s) {
++                auto replacement = createDecoder();
++                if (!replacement || replacement->filenameExtension() != decoder->filenameExtension()) {
++                    request.promise->reject(ExceptionCode::EncodingError);
++                    return fail(ExceptionCode::EncodingError);
++                }
++                replacement->configureForWebCodecs(m_preferAnimation);
++                replacement->setData(*m_input.buffer(), m_complete);
++                if (!replacement->isSizeAvailable() || replacement->frameCount() <= index || replacement->encodedDataStatus() == EncodedDataStatus::Error) {
++                    request.promise->reject(ExceptionCode::EncodingError);
++                    return fail(ExceptionCode::EncodingError);
++                }
++                m_decoder = WTF::move(replacement);
++                decoder = *m_decoder;
++                m_frameEndTimes.clear();
++            }
++            while (m_frameEndTimes.size() < index) {
++                auto i = m_frameEndTimes.size();
++                auto duration = decoder->frameDurationAtIndex(i);
++                if (!duration) {
++                    decoder->createNativeImageAtIndex(i, SubsamplingLevel::Default, DecodingOptions(DecodingMode::Synchronous));
++                    duration = decoder->frameDurationAtIndex(i);
++                    decoder->clearFrameBufferCache(i);
++                    if (!duration) {
++                        ready = false;
++                        break;
++                    }
++                }
++                auto previous = i ? m_frameEndTimes.last() : 0;
++                auto delta = duration.microsecondsAs<int64_t>();
++                if (delta < 0 || delta > std::numeric_limits<int64_t>::max() - previous) {
++                    request.promise->reject(ExceptionCode::EncodingError);
++                    return fail(ExceptionCode::EncodingError);
++                }
++                m_frameEndTimes.append(previous + delta);
++            }
++        }
++        auto decoded = ready ? decoder->createNativeImageAtIndex(index, SubsamplingLevel::Default, DecodingOptions(DecodingMode::Synchronous)) : std::nullopt;
 +        bool complete = decoder->frameIsCompleteAtIndex(index);
 +        if (!decoded || (!complete && request.options.completeFramesOnly)) {
 +            if (!m_complete && decoder->encodedDataStatus() != EncodedDataStatus::Error) {
@@ -234,6 +282,7 @@ LDS-Features: safari_image_decoder
 +            return fail(ExceptionCode::EncodingError);
 +        }
 +        auto frame = makeFrame(WTF::move(std::get<0>(*decoded)), index);
++        decoder->clearFrameBufferCache(index);
 +        if (frame.hasException())
 +            request.promise->reject(frame.releaseException());
 +        else
@@ -244,13 +293,13 @@ LDS-Features: safari_image_decoder
 +ExceptionOr<Ref<WebCodecsVideoFrame>> WebCodecsImageDecoder::makeFrame(Ref<NativeImage>&& image, unsigned index)
 +{
 +    RefPtr context = scriptExecutionContext();
-+    if (!context)
++    if (!context || !m_decoder || !m_tracks->selectedTrack())
 +        return Exception { ExceptionCode::InvalidStateError };
 +    WebCodecsVideoFrame::Init init;
 +    init.timestamp = 0;
 +    if (m_tracks->selectedTrack()->animated()) {
-+        for (unsigned i = 0; i < index; ++i)
-+            *init.timestamp += m_decoder->frameDurationAtIndex(i).microsecondsAs<int64_t>();
++        if (index)
++            init.timestamp = m_frameEndTimes[index - 1];
 +        init.duration = m_decoder->frameDurationAtIndex(index).microsecondsAs<uint64_t>();
 +    }
 +    if (m_size && *m_size != image->size()) {
@@ -265,6 +314,7 @@ LDS-Features: safari_image_decoder
 +
 +void WebCodecsImageDecoder::reset()
 +{
++    ++m_resetCount;
 +    while (!m_requests.isEmpty())
 +        m_requests.takeFirst().promise->reject(ExceptionCode::AbortError);
 +}
@@ -300,6 +350,7 @@ LDS-Features: safari_image_decoder
 +    m_stream = nullptr;
 +    m_decoder = nullptr;
 +    m_input.reset();
++    m_frameEndTimes.clear();
 +    m_tracks->clear();
 +    m_requests.clear();
 +    m_type = { };
@@ -309,7 +360,7 @@ LDS-Features: safari_image_decoder
 +#endif
 --- /dev/null
 +++ b/Source/WebCore/Modules/webcodecs/WebCodecsImageDecoder.h
-@@ -0,0 +1,83 @@
+@@ -0,0 +1,85 @@
 +#pragma once
 +
 +#if ENABLE(WEB_CODECS)
@@ -384,11 +435,13 @@ LDS-Features: safari_image_decoder
 +    RefPtr<ReadableStreamToSharedBufferSink> m_sink;
 +    SharedBufferBuilder m_input;
 +    RefPtr<ImageDecoder> m_decoder;
++    Vector<int64_t> m_frameEndTimes;
 +    struct Request {
 +        Options options;
 +        Ref<DeferredPromise> promise;
 +    };
 +    Deque<Request> m_requests;
++    uint64_t m_resetCount { 0 };
 +};
 +
 +}
@@ -591,28 +644,34 @@ LDS-Features: safari_image_decoder
      static bool ldsPayErrorEnabled();
 --- a/Source/WebCore/platform/graphics/ImageDecoder.h
 +++ b/Source/WebCore/platform/graphics/ImageDecoder.h
-@@ -84,6 +84,8 @@
+@@ -84,6 +84,13 @@
      WEBCORE_EXPORT static void clearFactories();
  #endif
  
-+    void setPreferAnimation(bool prefer) { m_preferAnimation = prefer; }
++    void configureForWebCodecs(bool preferAnimation)
++    {
++        m_forWebCodecs = true;
++        m_preferAnimation = preferAnimation;
++    }
++    bool isForWebCodecs() const { return m_forWebCodecs; }
 +    bool preferAnimation() const { return m_preferAnimation; }
      virtual size_t bytesDecodedToDetermineProperties() const = 0;
  
      virtual EncodedDataStatus encodedDataStatus() const = 0;
-@@ -137,6 +139,9 @@
+@@ -137,6 +144,10 @@
  
  protected:
      WEBCORE_EXPORT ImageDecoder();
 +
 +private:
 +    bool m_preferAnimation { true };
++    bool m_forWebCodecs { false };
  };
  
  } // namespace WebCore
 --- a/Source/WebCore/platform/image-decoders/LDSExtraImageDecoders.h
 +++ b/Source/WebCore/platform/image-decoders/LDSExtraImageDecoders.h
-@@ -423,7 +423,10 @@
+@@ -514,7 +514,10 @@
              return;
          }
  
@@ -624,7 +683,7 @@ LDS-Features: safari_image_decoder
              if (HeifTrack* track = api.contextGetTrack(ctx, 0)) {
                  uint16_t tw = 0, th = 0;
                  if (api.trackGetImageResolution(track, &tw, &th).code == HeifErrorOk && tw > 0 && th > 0) {
-@@ -438,8 +441,8 @@
+@@ -539,8 +542,8 @@
              }
          }
  
@@ -637,7 +696,17 @@ LDS-Features: safari_image_decoder
              setFailed();
 --- a/Source/WebCore/platform/image-decoders/avif/AVIFImageReader.cpp
 +++ b/Source/WebCore/platform/image-decoders/avif/AVIFImageReader.cpp
-@@ -55,8 +55,18 @@
+@@ -37,7 +37,8 @@
+ WTF_MAKE_TZONE_ALLOCATED_IMPL(AVIFImageReader);
+ 
+ AVIFImageReader::AVIFImageReader(RefPtr<AVIFImageDecoder>&& decoder)
+-    : m_decoder(WTF::move(decoder))
++    : m_decoder(decoder.get())
++    , m_protectedDecoder(decoder->isForWebCodecs() ? nullptr : WTF::move(decoder))
+     , m_avifDecoder(avifDecoderCreate())
+ {
+     // Allow the PixelInformationProperty ('pixi') to be missing in AV1 image
+@@ -55,8 +56,18 @@
      if (avifDecoderSetIOMemory(m_avifDecoder.get(), dataSpan.data(), dataSpan.size()) != AVIF_RESULT_OK)
          return allDataReceived ? m_decoder->setFailed() : false;
  
@@ -658,3 +727,150 @@ LDS-Features: safari_image_decoder
          return allDataReceived ? m_decoder->setFailed() : false;
  
      if (!m_dataParsed && allDataReceived)
+@@ -125,6 +136,14 @@
+     buffer.setDecodingStatus(DecodingStatus::Complete);
+ }
+ 
++Seconds AVIFImageReader::sampleDuration(size_t index) const
++{
++    avifImageTiming timing;
++    if (avifDecoderNthImageTiming(m_avifDecoder.get(), index, &timing) != AVIF_RESULT_OK)
++        return 0_s;
++    return Seconds(timing.duration);
++}
++
+ size_t AVIFImageReader::imageCount() const
+ {
+     return m_avifDecoder->imageCount;
+--- a/Source/WebCore/platform/image-decoders/ScalableImageDecoder.cpp
++++ b/Source/WebCore/platform/image-decoders/ScalableImageDecoder.cpp
+@@ -213,6 +213,8 @@
+ Seconds ScalableImageDecoder::frameDurationAtIndex(size_t index) const
+ {
+     Locker locker { m_lock };
++    if (index < m_sampleDurations.size())
++        return m_sampleDurations[index] < 11_ms ? 100_ms : m_sampleDurations[index];
+     if (index >= m_frameBufferCache.size())
+         return 0_s;
+ 
+--- a/Source/WebCore/platform/image-decoders/ScalableImageDecoder.h
++++ b/Source/WebCore/platform/image-decoders/ScalableImageDecoder.h
+@@ -131,7 +131,7 @@
+     // Make the best effort guess to check if the requested frame has alpha channel.
+     bool frameHasAlphaAtIndex(size_t) const override;
+ 
+-    Seconds frameDurationAtIndex(size_t) const final;
++    Seconds frameDurationAtIndex(size_t) const override;
+ 
+     PlatformImagePtr createFrameImageAtIndex(size_t, SubsamplingLevel = SubsamplingLevel::Default, const DecodingOptions& = DecodingOptions(DecodingMode::Synchronous)) override;
+ 
+@@ -181,6 +181,8 @@
+     // compositing).
+     virtual void clearDecodedPixelDataIfNeeded(size_t) WTF_REQUIRES_LOCK(m_lock) { }
+ 
++    // Container timing is independent of decoded pixel lifetimes.
++    Vector<Seconds> m_sampleDurations;
+     RefPtr<const SharedBuffer> m_data;
+     Vector<ScalableImageDecoderFrame, 1> m_frameBufferCache WTF_GUARDED_BY_LOCK(m_lock);
+     mutable Lock m_lock;
+--- a/Source/WebCore/platform/image-decoders/avif/AVIFImageDecoder.cpp
++++ b/Source/WebCore/platform/image-decoders/avif/AVIFImageDecoder.cpp
+@@ -78,6 +78,17 @@
+     if (imageCount && m_frameBufferCache.size() != imageCount)
+         m_frameBufferCache.resize(imageCount);
+ 
++    if (isForWebCodecs()) {
++        // libavif handles inter-frame prediction in avifDecoderNthImage.
++        if (failed() || !m_reader)
++            return nullptr;
++        if (m_lastFrame)
++            m_frameBufferCache[*m_lastFrame].clear();
++        m_lastFrame = index;
++        m_reader->decodeFrame(index, m_frameBufferCache[index], *m_data);
++        return failed() ? nullptr : &m_frameBufferCache[index];
++    }
++
+     for (size_t i = findFirstRequiredFrameToDecode(index); i <= index; ++i) {
+         if (m_frameBufferCache[i].isComplete())
+             continue;
+@@ -115,6 +126,10 @@
+         return;
+ 
+     m_frameCount = m_reader->imageCount();
++    if (isForWebCodecs()) {
++        for (size_t i = 0; i < m_frameCount; ++i)
++            m_sampleDurations.append(m_reader->sampleDuration(i));
++    }
+ 
+     m_repetitionCount = m_frameCount > 1 ? RepetitionCountInfinite : RepetitionCountNone;
+ }
+--- a/Source/WebCore/platform/image-decoders/avif/AVIFImageDecoder.h
++++ b/Source/WebCore/platform/image-decoders/avif/AVIFImageDecoder.h
+@@ -59,6 +59,7 @@
+ 
+     std::unique_ptr<AVIFImageReader> m_reader { nullptr };
+ 
++    std::optional<size_t> m_lastFrame;
+     size_t m_frameCount { 0 };
+     int m_repetitionCount { 0 };
+ };
+--- a/Source/WebCore/platform/image-decoders/avif/AVIFImageReader.h
++++ b/Source/WebCore/platform/image-decoders/avif/AVIFImageReader.h
+@@ -43,9 +43,13 @@
+     bool parseHeader(const SharedBuffer&, bool allDataReceived);
+     void decodeFrame(size_t index, ScalableImageDecoderFrame&, const SharedBuffer&);
+     size_t imageCount() const;
++    Seconds sampleDuration(size_t) const;
+ 
+ private:
+-    RefPtr<WebCore::AVIFImageDecoder> m_decoder;
++    // The WebCodecs owner keeps the reader for random access, including
++    // after the last sample. Avoid a cycle with its unique_ptr.
++    AVIFImageDecoder* m_decoder;
++    RefPtr<AVIFImageDecoder> m_protectedDecoder;
+     AVIFUniquePtr<avifDecoder> m_avifDecoder;
+ 
+     bool m_dataParsed { false };
+--- a/Source/WebCore/platform/image-decoders/png/PNGImageDecoder.cpp
++++ b/Source/WebCore/platform/image-decoders/png/PNGImageDecoder.cpp
+@@ -833,7 +833,7 @@
+     // Now |i| holds the last frame we need to preserve; clear prior frames.
+     for (Vector<ScalableImageDecoderFrame>::iterator j(m_frameBufferCache.begin()); j != i; ++j) {
+         ASSERT(!j->isPartial());
+-        if (j->isInvalid())
++        if (isForWebCodecs() ? j->isComplete() : j->isInvalid())
+             j->clear();
+     }
+ }
+--- a/Source/WebCore/platform/image-decoders/webp/WEBPImageDecoder.cpp
++++ b/Source/WebCore/platform/image-decoders/webp/WEBPImageDecoder.cpp
+@@ -157,8 +157,11 @@
+         return;
+     }
+ 
+-    for (size_t i = findFirstRequiredFrameToDecode(frameIndex, demuxer); i <= frameIndex; i++)
++    for (size_t i = findFirstRequiredFrameToDecode(frameIndex, demuxer); i <= frameIndex; i++) {
+         decodeFrame(i, demuxer);
++        if (isForWebCodecs() && i != frameIndex && m_frameBufferCache[i].isComplete())
++            clearDecodedPixelDataIfNeeded(i);
++    }
+ 
+     WebPDemuxDelete(demuxer);
+ }
+@@ -333,6 +336,16 @@
+         return;
+     }
+ 
++    if (isForWebCodecs()) {
++        m_sampleDurations.clear();
++        WebPIterator sample;
++        if (WebPDemuxGetFrame(demuxer, 1, &sample)) {
++            do {
++                m_sampleDurations.append(Seconds::fromMilliseconds(sample.duration));
++            } while (WebPDemuxNextFrame(&sample));
++            WebPDemuxReleaseIterator(&sample);
++        }
++    }
+     m_formatFlags = WebPDemuxGetI(demuxer, WEBP_FF_FORMAT_FLAGS);
+     if (!(m_formatFlags & ANIMATION_FLAG))
+         m_repetitionCount = WebCore::RepetitionCountNone;

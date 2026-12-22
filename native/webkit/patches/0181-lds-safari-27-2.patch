@@ -14,8 +14,8 @@ LDS-Features: safari272
 -        if (Options::ldsSafari27() && impl->m_timeStyle == DateTimeStyle::Short
 +        if ((Options::ldsSafari() || Options::ldsSafari27()) && impl->m_timeStyle == DateTimeStyle::Short
              && (impl->m_dataLocale == "hi"_s || impl->m_dataLocale.startsWith("hi-"_s))) {
-             for (auto& character : patternBuffer) {
-                 if (character == 'a')
+             for (unsigned i = 0, length = patternBuffer.size(); i < length; ++i) {
+                 if (patternBuffer[i] == '\'')
 --- a/Source/JavaScriptCore/runtime/OptionsList.h
 +++ b/Source/JavaScriptCore/runtime/OptionsList.h
 @@ -672,7 +672,8 @@
@@ -137,15 +137,20 @@ LDS-Features: safari272
  #include "Settings.h"
  #include <JavaScriptCore/ConsoleTypes.h>
  #include <JavaScriptCore/JSONObject.h>
-@@ -143,7 +143,7 @@
+@@ -143,10 +143,9 @@
      if (equalIgnoringASCIICase(params.returnValue().name, "RSAES-PKCS1-v1_5"_s))
          return Exception { ExceptionCode::NotSupportedError, RSAESPKCS1Deprecation };
  
 -    if (DeprecatedGlobalSettings::ldsSafari27Enabled() && equalIgnoringASCIICase(params.returnValue().name, "AES-CFB-8"_s))
-+    if (ldsSafari() && equalIgnoringASCIICase(params.returnValue().name, "AES-CFB-8"_s))
-         return Exception { ExceptionCode::NotSupportedError, AESCFBDeprecation };
+-        return Exception { ExceptionCode::NotSupportedError, AESCFBDeprecation };
+-
+-    auto identifier = CryptoAlgorithmRegistry::singleton().identifier(params.returnValue().name);
++    auto identifier = ldsSafari() && equalIgnoringASCIICase(params.returnValue().name, "AES-CFB-8"_s)
++        ? std::optional { CryptoAlgorithmIdentifier::AES_CFB }
++        : CryptoAlgorithmRegistry::singleton().identifier(params.returnValue().name);
+     if (!identifier) [[unlikely]]
+         return Exception { ExceptionCode::NotSupportedError };
  
-     auto identifier = CryptoAlgorithmRegistry::singleton().identifier(params.returnValue().name);
 --- a/Source/WebCore/crypto/algorithms/CryptoAlgorithmRSASSA_PKCS1_v1_5.cpp
 +++ b/Source/WebCore/crypto/algorithms/CryptoAlgorithmRSASSA_PKCS1_v1_5.cpp
 @@ -24,7 +24,6 @@

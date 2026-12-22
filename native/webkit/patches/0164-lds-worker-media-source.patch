@@ -11,23 +11,6 @@ Subject: [PATCH] LDS: build worker MediaSource handles and dispatch GStreamer pi
  #endif
  
      ASSERT(context.isDocument());
-@@ -1561,7 +1561,15 @@
- 
- bool MediaSource::canConstructInDedicatedWorker(ScriptExecutionContext& context)
- {
--    return context.settingsValues().mediaSourceInWorkerEnabled && platformStrategies()->mediaStrategy()->hasThreadSafeMediaSourceSupport();
-+    if (!context.settingsValues().mediaSourceInWorkerEnabled)
-+        return false;
-+#if PLATFORM(GTK) && USE(GSTREAMER)
-+    // The handle dispatches DOM work to the worker. The GStreamer backend
-+    // performs pipeline changes on the main thread.
-+    return true;
-+#else
-+    return platformStrategies()->mediaStrategy()->hasThreadSafeMediaSourceSupport();
-+#endif
- }
- 
- #endif
 --- a/Source/WebCore/Modules/mediasource/MediaSource.idl
 +++ b/Source/WebCore/Modules/mediasource/MediaSource.idl
 @@ -67,7 +67,7 @@
@@ -48,83 +31,4 @@ Subject: [PATCH] LDS: build worker MediaSource handles and dispatch GStreamer pi
 +#include <wtf/Ref.h>
  #include <wtf/RefCounted.h>
  #include <wtf/TZoneMalloc.h>
- 
---- a/Source/WebCore/platform/graphics/gstreamer/mse/MediaSourcePrivateGStreamer.cpp
-+++ b/Source/WebCore/platform/graphics/gstreamer/mse/MediaSourcePrivateGStreamer.cpp
-@@ -34,6 +34,7 @@
- 
- #include "config.h"
- #include "MediaSourcePrivateGStreamer.h"
-+#include <wtf/MainThread.h>
- 
- #if ENABLE(MEDIA_SOURCE) && USE(GSTREAMER)
- 
-@@ -148,8 +149,13 @@
- }
- #endif // !RELEASE_LOG_DISABLED && !defined(GST_DISABLE_GST_DEBUG)
- 
--MediaSourcePrivateGStreamer::AddStatus MediaSourcePrivateGStreamer::addSourceBuffer(const ContentType& contentType, const MediaSourceConfiguration&, RefPtr<SourceBufferPrivate>& sourceBufferPrivate)
-+MediaSourcePrivateGStreamer::AddStatus MediaSourcePrivateGStreamer::addSourceBuffer(const ContentType& contentType, const MediaSourceConfiguration& configuration, RefPtr<SourceBufferPrivate>& sourceBufferPrivate)
- {
-+    if (!isMainThread()) {
-+        AddStatus status { AddStatus::NotSupported };
-+        callOnMainThreadAndWait([&] { status = addSourceBuffer(contentType, configuration, sourceBufferPrivate); });
-+        return status;
-+    }
-     DEBUG_LOG(LOGIDENTIFIER, contentType);
- 
-     // Once every SourceBuffer has had an initialization segment appended playback starts and it's too late to add new SourceBuffers.
-@@ -185,6 +191,10 @@
- 
- void MediaSourcePrivateGStreamer::durationChanged(const MediaTime& duration)
- {
-+    if (!isMainThread()) {
-+        callOnMainThreadAndWait([&] { durationChanged(duration); });
-+        return;
-+    }
-     ASSERT(isMainThread());
- 
-     RefPtr player = platformPlayer();
-@@ -200,6 +210,10 @@
- 
- void MediaSourcePrivateGStreamer::markEndOfStream(EndOfStreamStatus endOfStreamStatus)
- {
-+    if (!isMainThread()) {
-+        callOnMainThreadAndWait([&] { markEndOfStream(endOfStreamStatus); });
-+        return;
-+    }
-     ASSERT(isMainThread());
- 
-     MediaSourcePrivate::markEndOfStream(endOfStreamStatus);
-@@ -227,6 +241,10 @@
- 
- void MediaSourcePrivateGStreamer::unmarkEndOfStream()
- {
-+    if (!isMainThread()) {
-+        callOnMainThreadAndWait([&] { unmarkEndOfStream(); });
-+        return;
-+    }
-     ASSERT(isMainThread());
-     RefPtr player = platformPlayer();
-     if (!player)
-@@ -313,12 +331,20 @@
- 
- void MediaSourcePrivateGStreamer::notifyActiveSourceBuffersChanged()
- {
-+    if (!isMainThread()) {
-+        callOnMainThreadAndWait([&] { notifyActiveSourceBuffersChanged(); });
-+        return;
-+    }
-     if (RefPtr player = platformPlayer())
-         player->notifyActiveSourceBuffersChanged();
- }
- 
- void MediaSourcePrivateGStreamer::detach()
- {
-+    if (!isMainThread()) {
-+        callOnMainThreadAndWait([&] { detach(); });
-+        return;
-+    }
-     m_hasAllTracks = false;
- }
  

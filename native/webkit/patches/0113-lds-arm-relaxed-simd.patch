@@ -17,56 +17,61 @@ Subject: [PATCH] LDS: arm relaxed simd
  
 --- a/Source/JavaScriptCore/wasm/WasmFunctionParser.h
 +++ b/Source/JavaScriptCore/wasm/WasmFunctionParser.h
-@@ -272,6 +272,32 @@
+@@ -272,6 +272,31 @@
      } while (0)
  
      using UnaryOperationHandler = PartialResult (Context::*)(ExpressionType, ExpressionType&);
-+    // Match only the x86 default NaN immediately after arithmetic. This also
-+    // changes a propagated operand with exactly those bits. Other payloads,
-+    // loads, bitcasts and constants never pass through this conversion.
-+    void ldsArithmeticNaN(OpType op, ExpressionType& result)
++    bool tryLDSArithmetic(OpType op, ExpressionType a, ExpressionType b, ExpressionType& result)
 +    {
 +#if CPU(X86_64)
++        if (!Options::ldsArmRelaxedSIMD())
++            return false;
++        if (!(op >= F32Sqrt && op <= F32Max) && !(op >= F64Sqrt && op <= F64Max))
++            return false;
++        if constexpr (requires { m_context.ldsScalar(op, a, b, result); }) {
++            m_context.ldsScalar(op, a, b, result);
++            return true;
++        }
 +        if constexpr (requires { m_context.ldsArithmeticNaN(result, false); }) {
-+            if (!Options::ldsArmRelaxedSIMD())
-+                return;
-+            switch (op) {
-+            case F32Sqrt: case F32Add: case F32Sub: case F32Mul: case F32Div:
-+                m_context.ldsArithmeticNaN(result, false);
-+                break;
-+            case F64Sqrt: case F64Add: case F64Sub: case F64Mul: case F64Div:
-+                m_context.ldsArithmeticNaN(result, true);
-+                break;
-+            default:
-+                break;
-+            }
++            // IPInt still needs its normal stack and metadata processing.
++            if (op != F32Min && op != F32Max && op != F64Min && op != F64Max)
++                m_context.ldsArithmeticNaN(result, op >= F64Sqrt);
 +        }
 +#else
 +        UNUSED_PARAM(op);
++        UNUSED_PARAM(a);
++        UNUSED_PARAM(b);
 +        UNUSED_PARAM(result);
 +#endif
++        return false;
 +    }
 +
      [[nodiscard]] PartialResult unaryCase(OpType, UnaryOperationHandler, Type returnType, Type operandType);
      [[nodiscard]] PartialResult unaryCompareCase(OpType, UnaryOperationHandler, Type returnType, Type operandType);
      using BinaryOperationHandler = PartialResult (Context::*)(ExpressionType, ExpressionType, ExpressionType&);
-@@ -608,6 +634,7 @@
+@@ -607,7 +632,9 @@
+     WASM_VALIDATOR_FAIL_IF(right.type() != rhsType, op, " right value type mismatch"_s);
  
      ExpressionType result;
-     WASM_FAIL_IF_HELPER_FAILS((m_context.*handler)(left, right, result));
-+    ldsArithmeticNaN(op, result);
+-    WASM_FAIL_IF_HELPER_FAILS((m_context.*handler)(left, right, result));
++    if (!tryLDSArithmetic(op, left, right, result)) {
++        WASM_FAIL_IF_HELPER_FAILS((m_context.*handler)(left, right, result));
++    }
      m_expressionStack.constructAndAppend(returnType, result);
      return { };
  }
-@@ -686,6 +713,7 @@
+@@ -685,7 +712,9 @@
+     WASM_VALIDATOR_FAIL_IF(value.type() != operandType, op, " value type mismatch"_s);
  
      ExpressionType result;
-     WASM_FAIL_IF_HELPER_FAILS((m_context.*handler)(value, result));
-+    ldsArithmeticNaN(op, result);
+-    WASM_FAIL_IF_HELPER_FAILS((m_context.*handler)(value, result));
++    if (!tryLDSArithmetic(op, value, value, result)) {
++        WASM_FAIL_IF_HELPER_FAILS((m_context.*handler)(value, result));
++    }
      m_expressionStack.constructAndAppend(returnType, result);
      return { };
  }
-@@ -1105,6 +1133,19 @@
+@@ -1105,6 +1134,19 @@
      if (isRelaxedSIMDOperation(op))
          WASM_PARSER_FAIL_IF(!Options::useWasmRelaxedSIMD(), "relaxed simd instructions not supported"_s);
  
@@ -88,16 +93,39 @@ Subject: [PATCH] LDS: arm relaxed simd
          v128_t constant;
 --- a/Source/JavaScriptCore/assembler/X86Assembler.h
 +++ b/Source/JavaScriptCore/assembler/X86Assembler.h
-@@ -419,6 +419,8 @@
+@@ -418,7 +418,10 @@
+     
      typedef enum {
          OP3_PSHUFB_VdqWdq       = 0x00,
++        OP3_PHADDD_VdqWdq       = 0x02,
          OP3_PMADDUBSW_VpdWpd    = 0x04,
 +        OP3_VFMADD213P          = 0xA8,
 +        OP3_VFNMADD213P         = 0xAC,
          OP3_ROUNDPD_MbVdqIb     = 0x09,
          OP3_ROUNDSS_VssWssIb    = 0x0A,
          OP3_ROUNDSD_VsdWsdIb    = 0x0B,
-@@ -5839,6 +5841,12 @@
+@@ -446,6 +449,7 @@
+         OP3_VPMOVZXBW_VxUx      = 0x30,
+         OP3_VPMOVZXWD_VxUx      = 0x33,
+         OP3_VPMOVZXDQ_VxUx      = 0x35,
++        OP3_BLENDVPS_VpsWpsXMM0 = 0x4A,
+         OP3_BLENDVPD_VpdWpdXMM0 = 0x4B,
+         OP3_VPBROADCASTD_VxUx   = 0x58,
+         OP3_VPBROADCASTQ_VxUx   = 0x59,
+@@ -4921,6 +4925,12 @@
+         m_formatter.vexNdsLigWigTwoByteOp(PRE_SSE_66, OP2_PSUBQ_VdqWdq, (RegisterID)vd, (RegisterID)left, (RegisterID)right);
+     }
+ 
++    void vblendvps_rrrr(XMMRegisterID mask, XMMRegisterID right, XMMRegisterID left, XMMRegisterID dest)
++    {
++        m_formatter.vexNdsLigWigThreeByteOp(PRE_SSE_66, VexImpliedBytes::ThreeBytesOp3A, OP3_BLENDVPS_VpsWpsXMM0, (RegisterID)dest, (RegisterID)left, (RegisterID)right);
++        m_formatter.immediate8(static_cast<uint8_t>(mask) << 4);
++    }
++
+     void vblendvpd_rrrr(XMMRegisterID xmm4, XMMRegisterID xmm3, XMMRegisterID xmm2, XMMRegisterID xmm1)
+     {
+         // https://www.felixcloutier.com/x86/blendvpd
+@@ -5839,6 +5849,17 @@
          m_formatter.vexNdsLigWigTwoByteOp(PRE_SSE_66, OP2_MOVDQA_VdqWdq, (RegisterID)vd, (RegisterID)0, (RegisterID)vn);
      }
  
@@ -107,12 +135,75 @@ Subject: [PATCH] LDS: arm relaxed simd
 +            negate ? OP3_VFNMADD213P : OP3_VFMADD213P, (RegisterID)dest, (RegisterID)multiplier, (RegisterID)addend);
 +    }
 +
++    void vphaddd_rrr(XMMRegisterID right, XMMRegisterID left, XMMRegisterID dest)
++    {
++        m_formatter.vexNdsLigWigThreeByteOp(PRE_SSE_66, VexImpliedBytes::ThreeBytesOp38, OP3_PHADDD_VdqWdq, (RegisterID)dest, (RegisterID)left, (RegisterID)right);
++    }
++
      void vpmaddubsw_rrr(XMMRegisterID xmm3, XMMRegisterID xmm2, XMMRegisterID xmm1)
      {
          // https://www.felixcloutier.com/x86/pmaddubsw
 --- a/Source/JavaScriptCore/assembler/MacroAssemblerX86_64.h
 +++ b/Source/JavaScriptCore/assembler/MacroAssemblerX86_64.h
-@@ -8329,6 +8329,12 @@
+@@ -8326,9 +8326,70 @@
+         }
+     }
+ 
++    // dest and both scratches must be distinct from every operand. The
++    // first pass selects the first NaN, the second gives signaling NaNs
++    // precedence. ARM considers the accumulator before either factor.
++    void ldsVectorNaN(SIMDInfo info, FPRegisterID a, FPRegisterID b, FPRegisterID c, FPRegisterID dest, FPRegisterID mask, FPRegisterID temp, unsigned arity, bool extremum = false)
++    {
++        ASSERT(dest != a && dest != b && dest != c);
++        bool wide = info.lane == SIMDLane::f64x2;
++        auto blend = [&](FPRegisterID src) {
++            if (wide)
++                m_assembler.vblendvpd_rrrr(mask, src, dest, dest);
++            else
++                m_assembler.vblendvps_rrrr(mask, src, dest, dest);
++        };
++        // Only generated NaNs survive this substitution. x86 arithmetic
++        // produces the negative default in precisely those lanes.
++        if (!extremum) {
++            if (wide) {
++                m_assembler.vpsrlq_i8rr(52, mask, temp);
++                m_assembler.vpsllq_i8rr(51, temp, temp);
++            } else {
++                m_assembler.vpsrld_i8rr(23, mask, temp);
++                m_assembler.vpslld_i8rr(22, temp, temp);
++            }
++            blend(temp);
++        }
++        auto select = [&](FPRegisterID src, bool signaling) {
++            compareFloatingPointVectorUnordered(info, src, src, mask);
++            if (signaling) {
++                // Move the quiet bit into the lane sign bit for VBLENDV.
++                if (wide)
++                    m_assembler.vpsllq_i8rr(12, src, temp);
++                else
++                    m_assembler.vpslld_i8rr(9, src, temp);
++                m_assembler.vandnps_rrr(mask, temp, mask);
++            }
++            blend(src);
++        };
++        for (bool signaling : { false, true }) {
++            if (arity >= 2)
++                select(b, signaling);
++            select(a, signaling);
++            if (arity == 3)
++                select(c, signaling);
++        }
++        compareFloatingPointVectorUnordered(info, dest, dest, mask);
++        if (wide) {
++            m_assembler.vpsrlq_i8rr(63, mask, temp);
++            m_assembler.vpsllq_i8rr(51, temp, temp);
++        } else {
++            m_assembler.vpsrld_i8rr(31, mask, temp);
++            m_assembler.vpslld_i8rr(22, temp, temp);
++        }
++        m_assembler.vorps_rrr(temp, dest, dest);
++    }
++
      void vectorFusedMulAdd(SIMDInfo simdInfo, FPRegisterID mul1, FPRegisterID mul2, FPRegisterID addend, FPRegisterID dest, FPRegisterID scratch)
      {
          ASSERT(scalarTypeIsFloatingPoint(simdInfo.lane));
@@ -125,7 +216,7 @@ Subject: [PATCH] LDS: arm relaxed simd
          vectorMul(simdInfo, mul1, mul2, scratch);
          vectorAdd(simdInfo, addend, scratch, dest);
      }
-@@ -8336,14 +8342,65 @@
+@@ -8336,10 +8397,31 @@
      void vectorFusedNegMulAdd(SIMDInfo simdInfo, FPRegisterID mul1, FPRegisterID mul2, FPRegisterID addend, FPRegisterID dest, FPRegisterID scratch)
      {
          ASSERT(scalarTypeIsFloatingPoint(simdInfo.lane));
@@ -139,34 +230,6 @@ Subject: [PATCH] LDS: arm relaxed simd
          vectorSub(simdInfo, addend, scratch, dest);
      }
  
-+    // Combine both operand orders for signed zero. An unordered result
-+    // gets the positive quiet NaN in each affected lane.
-+    void ldsArmExtremum(SIMDInfo info, FPRegisterID left, FPRegisterID right, FPRegisterID dest, bool minimum)
-+    {
-+        auto temp = fpTempRegister;
-+        if (minimum) {
-+            vectorPmin(info, right, left, temp);
-+            vectorPmin(info, left, right, dest);
-+            m_assembler.vorps_rrr(temp, dest, dest);
-+        } else {
-+            vectorPmax(info, right, left, temp);
-+            vectorPmax(info, left, right, dest);
-+            m_assembler.vxorps_rrr(temp, dest, dest);
-+            m_assembler.vorps_rrr(temp, dest, temp);
-+            vectorSub(info, temp, dest, dest);
-+        }
-+        compareFloatingPointVectorUnordered(info, dest, dest, temp);
-+        m_assembler.vandnps_rrr(dest, temp, dest);
-+        if (info.lane == SIMDLane::f32x4) {
-+            m_assembler.vpsrld_i8rr(23, temp, temp);
-+            m_assembler.vpslld_i8rr(22, temp, temp);
-+        } else {
-+            m_assembler.vpsrlq_i8rr(52, temp, temp);
-+            m_assembler.vpsllq_i8rr(51, temp, temp);
-+        }
-+        m_assembler.vorps_rrr(temp, dest, dest);
-+    }
-+
 +    // Signed byte b = (b & 127) - (b & 128). Both pairwise sums fit
 +    // signed words, so PMADDUBSW never saturates. Subtract modulo 2^16.
 +    void ldsArmDot(FPRegisterID a, FPRegisterID b, FPRegisterID dest, FPRegisterID scratch)
@@ -185,22 +248,7 @@ Subject: [PATCH] LDS: arm relaxed simd
      void vectorRelaxedMin(SIMDInfo simdInfo, FPRegisterID left, FPRegisterID right, FPRegisterID dest)
      {
          RELEASE_ASSERT(supportsAVX());
-         ASSERT(scalarTypeIsFloatingPoint(simdInfo.lane));
-+        if (Options::ldsArmRelaxedSIMD())
-+            return ldsArmExtremum(simdInfo, left, right, dest, true);
-         // Relaxed min allows implementation-defined behavior for NaN and -0/+0
-         // On x86, vminps/vminpd returns the second operand if either is NaN
-         if (simdInfo.lane == SIMDLane::f32x4)
-@@ -8356,6 +8413,8 @@
-     {
-         RELEASE_ASSERT(supportsAVX());
-         ASSERT(scalarTypeIsFloatingPoint(simdInfo.lane));
-+        if (Options::ldsArmRelaxedSIMD())
-+            return ldsArmExtremum(simdInfo, left, right, dest, false);
-         // Relaxed max allows implementation-defined behavior for NaN and -0/+0
-         // On x86, vmaxps/vmaxpd returns the second operand if either is NaN
-         if (simdInfo.lane == SIMDLane::f32x4)
-@@ -8371,8 +8430,10 @@
+@@ -8371,8 +8453,10 @@
          m_assembler.vpmulhrsw_rrr(b, a, dest);
      }
  
@@ -212,21 +260,83 @@ Subject: [PATCH] LDS: arm relaxed simd
          // Dot product of i8x16 producing i16x8
          // vpmaddubsw treats first source (VEX.vvvv) as unsigned, second (ModRM) as signed
          // b is i7x16 (0-127) → unsigned, a is i8x16 → signed
-@@ -8396,7 +8457,10 @@
+@@ -8396,6 +8480,22 @@
          ASSERT(scratch2 != b);
          ASSERT(scratch2 != addend);
          ASSERT(scratch2 != dest);
--        m_assembler.vpmaddubsw_rrr(a, b, scratch1);
-+        if (Options::ldsArmRelaxedSIMD())
-+            ldsArmDot(a, b, scratch1, scratch2);
-+        else
-+            m_assembler.vpmaddubsw_rrr(a, b, scratch1);
++        if (Options::ldsArmRelaxedSIMD()) {
++            // SDOT accumulates four signed byte products without an
++            // intermediate narrowing. dest may alias any input.
++            auto high = fpTempRegister;
++            m_assembler.vpmovsxbw_rr(a, scratch1);
++            m_assembler.vpmovsxbw_rr(b, scratch2);
++            m_assembler.vpmaddwd_rrr(scratch2, scratch1, scratch1);
++            m_assembler.vpunpckhqdq_rrr(a, a, high);
++            m_assembler.vpunpckhqdq_rrr(b, b, scratch2);
++            m_assembler.vpmovsxbw_rr(high, high);
++            m_assembler.vpmovsxbw_rr(scratch2, scratch2);
++            m_assembler.vpmaddwd_rrr(scratch2, high, high);
++            m_assembler.vphaddd_rrr(high, scratch1, scratch1);
++            m_assembler.vpaddd_rrr(addend, scratch1, dest);
++            return;
++        }
+         m_assembler.vpmaddubsw_rrr(a, b, scratch1);
          // Create i16x8 vector of all 1s: vpcmpeqd sets all bits, then shift right by 15
          m_assembler.vpcmpeqd_rrr(scratch2, scratch2, scratch2);
-         m_assembler.vpsrlw_i8rr(15, scratch2, scratch2);
 --- a/Source/JavaScriptCore/wasm/WasmBBQJIT64.cpp
 +++ b/Source/JavaScriptCore/wasm/WasmBBQJIT64.cpp
-@@ -4711,19 +4711,9 @@
+@@ -56,6 +56,7 @@
+ #include "WasmFunctionParser.h"
+ #include "WasmIRGeneratorHelpers.h"
+ #include "WasmMemoryInformation.h"
++#include "WasmLDSArithmetic.h"
+ #include "WasmModule.h"
+ #include "WasmModuleInformation.h"
+ #include "WasmOMGIRGenerator.h"
+@@ -4215,6 +4216,14 @@
+     consume(value);
+ 
+     result = topValue(TypeKind::V128);
++#if CPU(X86_64)
++    if (ldsVectorArithmetic(op, info)) {
++        ScratchScope<0, 1> scratches(*this, valueLocation);
++        auto dest = allocate(result).asFPR();
++        emitLDSVectorArithmetic(*this, m_jit, op, info, valueLocation.asFPR(), valueLocation.asFPR(), valueLocation.asFPR(), dest, wasmScratchFPR, scratches.fpr(0));
++        return { };
++    }
++#endif
+     Location resultLocation = allocate(result);
+ 
+     LOG_INSTRUCTION("Vector", op, value, valueLocation, RESULT(result));
+@@ -4542,6 +4551,14 @@
+     consume(right);
+ 
+     result = topValue(TypeKind::V128);
++#if CPU(X86_64)
++    if (ldsVectorArithmetic(op, info)) {
++        ScratchScope<0, 1> scratches(*this, leftLocation, rightLocation);
++        auto dest = allocate(result).asFPR();
++        emitLDSVectorArithmetic(*this, m_jit, op, info, leftLocation.asFPR(), rightLocation.asFPR(), leftLocation.asFPR(), dest, wasmScratchFPR, scratches.fpr(0));
++        return { };
++    }
++#endif
+     Location resultLocation = allocate(result);
+ 
+     LOG_INSTRUCTION("Vector", op, left, leftLocation, right, rightLocation, RESULT(result));
+@@ -4706,24 +4723,22 @@
+     consume(addend);
+ 
+     result = topValue(TypeKind::V128);
++#if CPU(X86_64)
++    if (ldsVectorArithmetic(op, info)) {
++        ScratchScope<0, 1> scratches(*this, mul1Location, mul2Location, addendLocation);
++        auto dest = allocate(result).asFPR();
++        emitLDSVectorArithmetic(*this, m_jit, op, info, mul1Location.asFPR(), mul2Location.asFPR(), addendLocation.asFPR(), dest, wasmScratchFPR, scratches.fpr(0));
++        return { };
++    }
++#endif
+     Location resultLocation = allocate(result);
+ 
      LOG_INSTRUCTION("VectorRelaxedMAdd", mul1, mul1Location, mul2, mul2Location, addend, addendLocation, RESULT(result));
  
      if (op == SIMDLaneOperation::RelaxedMAdd) {
@@ -248,7 +358,51 @@ Subject: [PATCH] LDS: arm relaxed simd
          m_jit.vectorRelaxedDotI8x16I7x16Add(mul1Location.asFPR(), mul2Location.asFPR(), addendLocation.asFPR(), resultLocation.asFPR(), wasmScratchFPR, scratches.fpr(0));
 --- a/Source/JavaScriptCore/llint/InPlaceInterpreter64.asm
 +++ b/Source/JavaScriptCore/llint/InPlaceInterpreter64.asm
-@@ -2945,16 +2945,159 @@
+@@ -2333,6 +2333,10 @@
+     bfgt ft0, ft1, .ipint_f32_min_return
+ 
+ .ipint_f32_min_NaN:
++    if X86_64
++        loadBoolJSCOption(ldsArmRelaxedSIMD, t0)
++        btbnz t0, _ipint_lds_f32_nan
++    end
+     addf ft0, ft1
+     pushFloat32(ft1)
+     advancePC(1)
+@@ -2366,6 +2370,10 @@
+     bfgt ft1, ft0, .ipint_f32_max_return
+ 
+ .ipint_f32_max_NaN:
++    if X86_64
++        loadBoolJSCOption(ldsArmRelaxedSIMD, t0)
++        btbnz t0, _ipint_lds_f32_nan
++    end
+     addf ft0, ft1
+     pushFloat32(ft1)
+     advancePC(1)
+@@ -2538,6 +2546,10 @@
+     bdgt ft0, ft1, .ipint_f64_min_return
+ 
+ .ipint_f64_min_NaN:
++    if X86_64
++        loadBoolJSCOption(ldsArmRelaxedSIMD, t0)
++        btbnz t0, _ipint_lds_f64_nan
++    end
+     addd ft0, ft1
+     pushFloat64(ft1)
+     advancePC(1)
+@@ -2571,6 +2583,10 @@
+     bdgt ft1, ft0, .ipint_f64_max_return
+ 
+ .ipint_f64_max_NaN:
++    if X86_64
++        loadBoolJSCOption(ldsArmRelaxedSIMD, t0)
++        btbnz t0, _ipint_lds_f64_nan
++    end
+     addd ft0, ft1
+     pushFloat64(ft1)
+     advancePC(1)
+@@ -2945,16 +2961,134 @@
      nextIPIntInstruction()
  end)
  
@@ -265,14 +419,12 @@ Subject: [PATCH] LDS: arm relaxed simd
 +ipintOp(_reserved_0xc5, macro()
 +    # f32.sqrt
 +    popFloat32(ft0)
-+    sqrtf ft0, ft1
-+    ff2i ft1, t0
-+    bineq t0, -4194304, .keep
-+    move 0x7fc00000, t0
-+    fi2f t0, ft1
++    sqrtf ft0, ft2
++    bfeq ft2, ft2, .keep
++    moved ft0, ft1
++    jmp _ipint_lds_f32_nan
 +.keep:
-+    pushFloat32(ft1)
-+
++    pushFloat32(ft2)
 +    advancePC(1)
 +    nextIPIntInstruction()
 +end)
@@ -280,14 +432,12 @@ Subject: [PATCH] LDS: arm relaxed simd
 +    # f32.add
 +    popFloat32(ft1)
 +    popFloat32(ft0)
-+    addf ft1, ft0
-+    ff2i ft0, t0
-+    bineq t0, -4194304, .keep
-+    move 0x7fc00000, t0
-+    fi2f t0, ft0
++    moved ft0, ft2
++    addf ft1, ft2
++    bfeq ft2, ft2, .keep
++    jmp _ipint_lds_f32_nan
 +.keep:
-+    pushFloat32(ft0)
-+
++    pushFloat32(ft2)
 +    advancePC(1)
 +    nextIPIntInstruction()
 +end)
@@ -295,14 +445,12 @@ Subject: [PATCH] LDS: arm relaxed simd
 +    # f32.sub
 +    popFloat32(ft1)
 +    popFloat32(ft0)
-+    subf ft1, ft0
-+    ff2i ft0, t0
-+    bineq t0, -4194304, .keep
-+    move 0x7fc00000, t0
-+    fi2f t0, ft0
++    moved ft0, ft2
++    subf ft1, ft2
++    bfeq ft2, ft2, .keep
++    jmp _ipint_lds_f32_nan
 +.keep:
-+    pushFloat32(ft0)
-+
++    pushFloat32(ft2)
 +    advancePC(1)
 +    nextIPIntInstruction()
 +end)
@@ -310,14 +458,12 @@ Subject: [PATCH] LDS: arm relaxed simd
 +    # f32.mul
 +    popFloat32(ft1)
 +    popFloat32(ft0)
-+    mulf ft1, ft0
-+    ff2i ft0, t0
-+    bineq t0, -4194304, .keep
-+    move 0x7fc00000, t0
-+    fi2f t0, ft0
++    moved ft0, ft2
++    mulf ft1, ft2
++    bfeq ft2, ft2, .keep
++    jmp _ipint_lds_f32_nan
 +.keep:
-+    pushFloat32(ft0)
-+
++    pushFloat32(ft2)
 +    advancePC(1)
 +    nextIPIntInstruction()
 +end)
@@ -325,29 +471,24 @@ Subject: [PATCH] LDS: arm relaxed simd
 +    # f32.div
 +    popFloat32(ft1)
 +    popFloat32(ft0)
-+    divf ft1, ft0
-+    ff2i ft0, t0
-+    bineq t0, -4194304, .keep
-+    move 0x7fc00000, t0
-+    fi2f t0, ft0
++    moved ft0, ft2
++    divf ft1, ft2
++    bfeq ft2, ft2, .keep
++    jmp _ipint_lds_f32_nan
 +.keep:
-+    pushFloat32(ft0)
-+
++    pushFloat32(ft2)
 +    advancePC(1)
 +    nextIPIntInstruction()
 +end)
 +ipintOp(_reserved_0xca, macro()
 +    # f64.sqrt
 +    popFloat64(ft0)
-+    sqrtd ft0, ft1
-+    fd2q ft1, t0
-+    move 0xfff8000000000000, t1
-+    bqneq t0, t1, .keep
-+    move 0x7ff8000000000000, t0
-+    fq2d t0, ft1
++    sqrtd ft0, ft2
++    bdeq ft2, ft2, .keep
++    moved ft0, ft1
++    jmp _ipint_lds_f64_nan
 +.keep:
-+    pushFloat64(ft1)
-+
++    pushFloat64(ft2)
 +    advancePC(1)
 +    nextIPIntInstruction()
 +end)
@@ -355,15 +496,12 @@ Subject: [PATCH] LDS: arm relaxed simd
 +    # f64.add
 +    popFloat64(ft1)
 +    popFloat64(ft0)
-+    addd ft1, ft0
-+    fd2q ft0, t0
-+    move 0xfff8000000000000, t1
-+    bqneq t0, t1, .keep
-+    move 0x7ff8000000000000, t0
-+    fq2d t0, ft0
++    moved ft0, ft2
++    addd ft1, ft2
++    bdeq ft2, ft2, .keep
++    jmp _ipint_lds_f64_nan
 +.keep:
-+    pushFloat64(ft0)
-+
++    pushFloat64(ft2)
 +    advancePC(1)
 +    nextIPIntInstruction()
 +end)
@@ -371,15 +509,12 @@ Subject: [PATCH] LDS: arm relaxed simd
 +    # f64.sub
 +    popFloat64(ft1)
 +    popFloat64(ft0)
-+    subd ft1, ft0
-+    fd2q ft0, t0
-+    move 0xfff8000000000000, t1
-+    bqneq t0, t1, .keep
-+    move 0x7ff8000000000000, t0
-+    fq2d t0, ft0
++    moved ft0, ft2
++    subd ft1, ft2
++    bdeq ft2, ft2, .keep
++    jmp _ipint_lds_f64_nan
 +.keep:
-+    pushFloat64(ft0)
-+
++    pushFloat64(ft2)
 +    advancePC(1)
 +    nextIPIntInstruction()
 +end)
@@ -387,15 +522,12 @@ Subject: [PATCH] LDS: arm relaxed simd
 +    # f64.mul
 +    popFloat64(ft1)
 +    popFloat64(ft0)
-+    muld ft1, ft0
-+    fd2q ft0, t0
-+    move 0xfff8000000000000, t1
-+    bqneq t0, t1, .keep
-+    move 0x7ff8000000000000, t0
-+    fq2d t0, ft0
++    moved ft0, ft2
++    muld ft1, ft2
++    bdeq ft2, ft2, .keep
++    jmp _ipint_lds_f64_nan
 +.keep:
-+    pushFloat64(ft0)
-+
++    pushFloat64(ft2)
 +    advancePC(1)
 +    nextIPIntInstruction()
 +end)
@@ -403,22 +535,253 @@ Subject: [PATCH] LDS: arm relaxed simd
 +    # f64.div
 +    popFloat64(ft1)
 +    popFloat64(ft0)
-+    divd ft1, ft0
-+    fd2q ft0, t0
-+    move 0xfff8000000000000, t1
-+    bqneq t0, t1, .keep
-+    move 0x7ff8000000000000, t0
-+    fq2d t0, ft0
++    moved ft0, ft2
++    divd ft1, ft2
++    bdeq ft2, ft2, .keep
++    jmp _ipint_lds_f64_nan
 +.keep:
-+    pushFloat64(ft0)
-+
++    pushFloat64(ft2)
 +    advancePC(1)
 +    nextIPIntInstruction()
 +end)
  reservedOpcode(0xcf)
  
      #####################
-@@ -8558,6 +8701,10 @@
+@@ -7938,7 +8072,11 @@
+     if ARM64 or ARM64E
+         emit "fsqrt v16.4s, v16.4s"
+     elsif X86_64
+-        emit "vsqrtps %xmm0, %xmm0"
++        emit "vsqrtps %xmm0, %xmm3"
++        emit "vcmpunordps %xmm3, %xmm3, %xmm4"
++        emit "vmovmskps %xmm4, %eax"
++        btinz t0, _ipint_lds_f32x4_sqrt
++        emit "vmovaps %xmm3, %xmm0"
+     else
+         break # Not implemented
+     end
+@@ -7954,7 +8092,11 @@
+     if ARM64 or ARM64E
+         emit "fadd v16.4s, v16.4s, v17.4s"
+     elsif X86_64
+-        emit "vaddps %xmm1, %xmm0, %xmm0"
++        emit "vaddps %xmm1, %xmm0, %xmm3"
++        emit "vcmpunordps %xmm3, %xmm3, %xmm4"
++        emit "vmovmskps %xmm4, %eax"
++        btinz t0, _ipint_lds_f32x4_binary
++        emit "vmovaps %xmm3, %xmm0"
+     else
+         break # Not implemented
+     end
+@@ -7970,7 +8112,11 @@
+     if ARM64 or ARM64E
+         emit "fsub v16.4s, v16.4s, v17.4s"
+     elsif X86_64
+-        emit "vsubps %xmm1, %xmm0, %xmm0"
++        emit "vsubps %xmm1, %xmm0, %xmm3"
++        emit "vcmpunordps %xmm3, %xmm3, %xmm4"
++        emit "vmovmskps %xmm4, %eax"
++        btinz t0, _ipint_lds_f32x4_binary
++        emit "vmovaps %xmm3, %xmm0"
+     else
+         break # Not implemented
+     end
+@@ -7986,7 +8132,11 @@
+     if ARM64 or ARM64E
+         emit "fmul v16.4s, v16.4s, v17.4s"
+     elsif X86_64
+-        emit "vmulps %xmm1, %xmm0, %xmm0"
++        emit "vmulps %xmm1, %xmm0, %xmm3"
++        emit "vcmpunordps %xmm3, %xmm3, %xmm4"
++        emit "vmovmskps %xmm4, %eax"
++        btinz t0, _ipint_lds_f32x4_binary
++        emit "vmovaps %xmm3, %xmm0"
+     else
+         break # Not implemented
+     end
+@@ -8002,7 +8152,11 @@
+     if ARM64 or ARM64E
+         emit "fdiv v16.4s, v16.4s, v17.4s"
+     elsif X86_64
+-        emit "vdivps %xmm1, %xmm0, %xmm0"
++        emit "vdivps %xmm1, %xmm0, %xmm3"
++        emit "vcmpunordps %xmm3, %xmm3, %xmm4"
++        emit "vmovmskps %xmm4, %eax"
++        btinz t0, _ipint_lds_f32x4_binary
++        emit "vmovaps %xmm3, %xmm0"
+     else
+         break # Not implemented
+     end
+@@ -8018,6 +8172,17 @@
+     if ARM64 or ARM64E
+         emit "fmin v16.4s, v16.4s, v17.4s"
+     elsif X86_64
++        loadBoolJSCOption(ldsArmRelaxedSIMD, t0)
++        btbz t0, .stock
++        emit "vminps %xmm1, %xmm0, %xmm2"
++        emit "vminps %xmm0, %xmm1, %xmm3"
++        emit "vorps %xmm2, %xmm3, %xmm3"
++        emit "vcmpunordps %xmm0, %xmm1, %xmm4"
++        emit "vmovmskps %xmm4, %eax"
++        btinz t0, _ipint_lds_f32x4_binary
++        emit "vmovaps %xmm3, %xmm0"
++        jmp .done
++    .stock:
+         # Wasm differs from X86_64 in terms of signed zero values and propagating NaNs
+         # so some special handling of those cases are needed.
+         # Compute result in both directions to handle NaN asymmetry
+@@ -8032,6 +8197,7 @@
+         emit "vorps %xmm0, %xmm2, %xmm2"        # xmm2 |= NaN mask
+         emit "vpsrld $10, %xmm0, %xmm0"         # Shift mask to clear mantissa bits (f32 uses 10)
+         emit "vpandn %xmm2, %xmm0, %xmm0"       # Clear mantissa to canonicalize NaN
++    .done:
+     else
+         break # Not implemented
+     end
+@@ -8047,6 +8213,17 @@
+     if ARM64 or ARM64E
+         emit "fmax v16.4s, v16.4s, v17.4s"
+     elsif X86_64
++        loadBoolJSCOption(ldsArmRelaxedSIMD, t0)
++        btbz t0, .stock
++        emit "vmaxps %xmm1, %xmm0, %xmm2"
++        emit "vmaxps %xmm0, %xmm1, %xmm3"
++        emit "vandps %xmm2, %xmm3, %xmm3"
++        emit "vcmpunordps %xmm0, %xmm1, %xmm4"
++        emit "vmovmskps %xmm4, %eax"
++        btinz t0, _ipint_lds_f32x4_binary
++        emit "vmovaps %xmm3, %xmm0"
++        jmp .done
++    .stock:
+         # Wasm differs from X86_64 in terms of signed zero values and propagating NaNs
+         # so some special handling of those cases are needed.
+         # Compute result in both directions to handle NaN asymmetry
+@@ -8066,6 +8243,7 @@
+         emit "vcmpunordps %xmm2, %xmm0, %xmm0" # xmm0 = NaN mask (all 1's where NaN)
+         emit "vpsrld $10, %xmm0, %xmm0"         # Shift mask to clear mantissa bits (f32 uses 10)
+         emit "vpandn %xmm2, %xmm0, %xmm0"       # Clear mantissa to canonicalize NaN
++    .done:
+     else
+         break # Not implemented
+     end
+@@ -8162,7 +8340,11 @@
+     if ARM64 or ARM64E
+         emit "fsqrt v16.2d, v16.2d"
+     elsif X86_64
+-        emit "vsqrtpd %xmm0, %xmm0"
++        emit "vsqrtpd %xmm0, %xmm3"
++        emit "vcmpunordpd %xmm3, %xmm3, %xmm4"
++        emit "vmovmskpd %xmm4, %eax"
++        btinz t0, _ipint_lds_f64x2_sqrt
++        emit "vmovaps %xmm3, %xmm0"
+     else
+         break # Not implemented
+     end
+@@ -8178,7 +8360,11 @@
+     if ARM64 or ARM64E
+         emit "fadd v16.2d, v16.2d, v17.2d"
+     elsif X86_64
+-        emit "vaddpd %xmm1, %xmm0, %xmm0"
++        emit "vaddpd %xmm1, %xmm0, %xmm3"
++        emit "vcmpunordpd %xmm3, %xmm3, %xmm4"
++        emit "vmovmskpd %xmm4, %eax"
++        btinz t0, _ipint_lds_f64x2_binary
++        emit "vmovaps %xmm3, %xmm0"
+     else
+         break # Not implemented
+     end
+@@ -8194,7 +8380,11 @@
+     if ARM64 or ARM64E
+         emit "fsub v16.2d, v16.2d, v17.2d"
+     elsif X86_64
+-        emit "vsubpd %xmm1, %xmm0, %xmm0"
++        emit "vsubpd %xmm1, %xmm0, %xmm3"
++        emit "vcmpunordpd %xmm3, %xmm3, %xmm4"
++        emit "vmovmskpd %xmm4, %eax"
++        btinz t0, _ipint_lds_f64x2_binary
++        emit "vmovaps %xmm3, %xmm0"
+     else
+         break # Not implemented
+     end
+@@ -8210,7 +8400,11 @@
+     if ARM64 or ARM64E
+         emit "fmul v16.2d, v16.2d, v17.2d"
+     elsif X86_64
+-        emit "vmulpd %xmm1, %xmm0, %xmm0"
++        emit "vmulpd %xmm1, %xmm0, %xmm3"
++        emit "vcmpunordpd %xmm3, %xmm3, %xmm4"
++        emit "vmovmskpd %xmm4, %eax"
++        btinz t0, _ipint_lds_f64x2_binary
++        emit "vmovaps %xmm3, %xmm0"
+     else
+         break # Not implemented
+     end
+@@ -8226,7 +8420,11 @@
+     if ARM64 or ARM64E
+         emit "fdiv v16.2d, v16.2d, v17.2d"
+     elsif X86_64
+-        emit "vdivpd %xmm1, %xmm0, %xmm0"
++        emit "vdivpd %xmm1, %xmm0, %xmm3"
++        emit "vcmpunordpd %xmm3, %xmm3, %xmm4"
++        emit "vmovmskpd %xmm4, %eax"
++        btinz t0, _ipint_lds_f64x2_binary
++        emit "vmovaps %xmm3, %xmm0"
+     else
+         break # Not implemented
+     end
+@@ -8242,6 +8440,17 @@
+     if ARM64 or ARM64E
+         emit "fmin v16.2d, v16.2d, v17.2d"
+     elsif X86_64
++        loadBoolJSCOption(ldsArmRelaxedSIMD, t0)
++        btbz t0, .stock
++        emit "vminpd %xmm1, %xmm0, %xmm2"
++        emit "vminpd %xmm0, %xmm1, %xmm3"
++        emit "vorps %xmm2, %xmm3, %xmm3"
++        emit "vcmpunordpd %xmm0, %xmm1, %xmm4"
++        emit "vmovmskpd %xmm4, %eax"
++        btinz t0, _ipint_lds_f64x2_binary
++        emit "vmovaps %xmm3, %xmm0"
++        jmp .done
++    .stock:
+         # Wasm differs from X86_64 in terms of signed zero values and propagating NaNs
+         # so some special handling of those cases are needed.
+         # Compute result in both directions to handle NaN asymmetry
+@@ -8256,6 +8465,7 @@
+         emit "vorpd %xmm0, %xmm2, %xmm2"        # xmm2 |= NaN mask
+         emit "vpsrlq $13, %xmm0, %xmm0"         # Shift mask to clear mantissa bits
+         emit "vpandn %xmm2, %xmm0, %xmm0"       # Clear mantissa to canonicalize NaN
++    .done:
+     else
+         break # Not implemented
+     end
+@@ -8271,6 +8481,17 @@
+     if ARM64 or ARM64E
+         emit "fmax v16.2d, v16.2d, v17.2d"
+     elsif X86_64
++        loadBoolJSCOption(ldsArmRelaxedSIMD, t0)
++        btbz t0, .stock
++        emit "vmaxpd %xmm1, %xmm0, %xmm2"
++        emit "vmaxpd %xmm0, %xmm1, %xmm3"
++        emit "vandps %xmm2, %xmm3, %xmm3"
++        emit "vcmpunordpd %xmm0, %xmm1, %xmm4"
++        emit "vmovmskpd %xmm4, %eax"
++        btinz t0, _ipint_lds_f64x2_binary
++        emit "vmovaps %xmm3, %xmm0"
++        jmp .done
++    .stock:
+         # Wasm differs from X86_64 in terms of signed zero values and propagating NaNs
+         # so some special handling of those cases are needed.
+         # Compute result in both directions to handle NaN asymmetry
+@@ -8290,6 +8511,7 @@
+         emit "vcmpunordpd %xmm2, %xmm0, %xmm0" # xmm0 = NaN mask (all 1's where NaN)
+         emit "vpsrlq $13, %xmm0, %xmm0"         # Shift mask to clear mantissa bits
+         emit "vpandn %xmm2, %xmm0, %xmm0"       # Clear mantissa to canonicalize NaN
++    .done:
+     else
+         break # Not implemented
+     end
+@@ -8558,6 +8780,10 @@
      ###################################
  
  ipintOp(_simd_i8x16_relaxed_swizzle, macro()
@@ -429,7 +792,7 @@ Subject: [PATCH] LDS: arm relaxed simd
      # i8x16.relaxed_swizzle - swizzle bytes (relaxed semantics: out-of-range indices are implementation defined)
      popVec(v1)  # indices
      popVec(v0)  # table
-@@ -8577,6 +8724,10 @@
+@@ -8577,6 +8803,10 @@
  end)
  
  ipintOp(_simd_i32x4_relaxed_trunc_f32x4_s, macro()
@@ -440,7 +803,7 @@ Subject: [PATCH] LDS: arm relaxed simd
      # i32x4.relaxed_trunc_f32x4_s - truncate f32 to signed i32 (relaxed: NaN/overflow is implementation defined)
      popVec(v0)
      if ARM64 or ARM64E
-@@ -8592,6 +8743,10 @@
+@@ -8592,6 +8822,10 @@
  end)
  
  ipintOp(_simd_i32x4_relaxed_trunc_f32x4_u, macro()
@@ -451,7 +814,7 @@ Subject: [PATCH] LDS: arm relaxed simd
      # i32x4.relaxed_trunc_f32x4_u - truncate f32 to unsigned i32 (relaxed semantics)
      popVec(v0)
      if ARM64 or ARM64E
-@@ -8616,6 +8771,10 @@
+@@ -8616,6 +8850,10 @@
  end)
  
  ipintOp(_simd_i32x4_relaxed_trunc_f64x2_s_zero, macro()
@@ -462,7 +825,7 @@ Subject: [PATCH] LDS: arm relaxed simd
      # i32x4.relaxed_trunc_f64x2_s_zero - truncate 2 f64 to signed i32, zero upper lanes
      popVec(v0)
      if ARM64 or ARM64E
-@@ -8632,6 +8791,10 @@
+@@ -8632,6 +8870,10 @@
  end)
  
  ipintOp(_simd_i32x4_relaxed_trunc_f64x2_u_zero, macro()
@@ -473,13 +836,36 @@ Subject: [PATCH] LDS: arm relaxed simd
      # i32x4.relaxed_trunc_f64x2_u_zero - truncate 2 f64 to unsigned i32, zero upper lanes
      popVec(v0)
      if ARM64 or ARM64E
-@@ -8667,11 +8830,17 @@
+@@ -8667,11 +8909,40 @@
          emit "fmla v18.4s, v16.4s, v17.4s"
          emit "mov v16.16b, v18.16b"
      elsif X86_64
 +        loadBoolJSCOption(ldsArmFMA, t0)
++        btbnz t0, .hardware
++        loadBoolJSCOption(ldsArmRelaxedSIMD, t0)
 +        btbz t0, .stock
-+        emit "vfmadd213ps %xmm2, %xmm1, %xmm0"
++        move t4, PC
++        subp 16, sp
++        pushVec(v2)
++        pushVec(v1)
++        pushVec(v0)
++        move sp, a0
++        move 0, a1
++        cCall2Void(_slow_path_wasm_lds_fma)
++        popVec(v0)
++        popVec(v1)
++        popVec(v2)
++        popVec(v3)
++        move PC, t4
++        jmp .check
++    .hardware:
++        emit "vmovaps %xmm0, %xmm3"
++        emit "vfmadd213ps %xmm2, %xmm1, %xmm3"
++    .check:
++        emit "vcmpunordps %xmm3, %xmm3, %xmm4"
++        emit "vmovmskps %xmm4, %eax"
++        btinz t0, _ipint_lds_f32x4_fma
++        emit "vmovaps %xmm3, %xmm0"
 +        jmp .done
 +    .stock:
          # Use FMA if available, otherwise mul+add
@@ -491,13 +877,36 @@ Subject: [PATCH] LDS: arm relaxed simd
      else
          break # Not implemented
      end
-@@ -8691,9 +8860,15 @@
+@@ -8691,9 +8962,38 @@
          emit "fmls v18.4s, v16.4s, v17.4s"
          emit "mov v16.16b, v18.16b"
      elsif X86_64
 +        loadBoolJSCOption(ldsArmFMA, t0)
++        btbnz t0, .hardware
++        loadBoolJSCOption(ldsArmRelaxedSIMD, t0)
 +        btbz t0, .stock
-+        emit "vfnmadd213ps %xmm2, %xmm1, %xmm0"
++        move t4, PC
++        subp 16, sp
++        pushVec(v2)
++        pushVec(v1)
++        pushVec(v0)
++        move sp, a0
++        move 1, a1
++        cCall2Void(_slow_path_wasm_lds_fma)
++        popVec(v0)
++        popVec(v1)
++        popVec(v2)
++        popVec(v3)
++        move PC, t4
++        jmp .check
++    .hardware:
++        emit "vmovaps %xmm0, %xmm3"
++        emit "vfnmadd213ps %xmm2, %xmm1, %xmm3"
++    .check:
++        emit "vcmpunordps %xmm3, %xmm3, %xmm4"
++        emit "vmovmskps %xmm4, %eax"
++        btinz t0, _ipint_lds_f32x4_fma
++        emit "vmovaps %xmm3, %xmm0"
 +        jmp .done
 +    .stock:
          # vfnmadd213ps does: dest = -(dest * src1) + src2
@@ -507,13 +916,36 @@ Subject: [PATCH] LDS: arm relaxed simd
      else
          break # Not implemented
      end
-@@ -8711,8 +8886,14 @@
+@@ -8711,8 +9011,37 @@
          emit "fmla v18.2d, v16.2d, v17.2d"
          emit "mov v16.16b, v18.16b"
      elsif X86_64
 +        loadBoolJSCOption(ldsArmFMA, t0)
++        btbnz t0, .hardware
++        loadBoolJSCOption(ldsArmRelaxedSIMD, t0)
 +        btbz t0, .stock
-+        emit "vfmadd213pd %xmm2, %xmm1, %xmm0"
++        move t4, PC
++        subp 16, sp
++        pushVec(v2)
++        pushVec(v1)
++        pushVec(v0)
++        move sp, a0
++        move 2, a1
++        cCall2Void(_slow_path_wasm_lds_fma)
++        popVec(v0)
++        popVec(v1)
++        popVec(v2)
++        popVec(v3)
++        move PC, t4
++        jmp .check
++    .hardware:
++        emit "vmovaps %xmm0, %xmm3"
++        emit "vfmadd213pd %xmm2, %xmm1, %xmm3"
++    .check:
++        emit "vcmpunordpd %xmm3, %xmm3, %xmm4"
++        emit "vmovmskpd %xmm4, %eax"
++        btinz t0, _ipint_lds_f64x2_fma
++        emit "vmovaps %xmm3, %xmm0"
 +        jmp .done
 +    .stock:
          emit "vmulpd %xmm1, %xmm0, %xmm0"
@@ -522,13 +954,36 @@ Subject: [PATCH] LDS: arm relaxed simd
      else
          break # Not implemented
      end
-@@ -8730,8 +8911,14 @@
+@@ -8730,8 +9059,37 @@
          emit "fmls v18.2d, v16.2d, v17.2d"
          emit "mov v16.16b, v18.16b"
      elsif X86_64
 +        loadBoolJSCOption(ldsArmFMA, t0)
++        btbnz t0, .hardware
++        loadBoolJSCOption(ldsArmRelaxedSIMD, t0)
 +        btbz t0, .stock
-+        emit "vfnmadd213pd %xmm2, %xmm1, %xmm0"
++        move t4, PC
++        subp 16, sp
++        pushVec(v2)
++        pushVec(v1)
++        pushVec(v0)
++        move sp, a0
++        move 3, a1
++        cCall2Void(_slow_path_wasm_lds_fma)
++        popVec(v0)
++        popVec(v1)
++        popVec(v2)
++        popVec(v3)
++        move PC, t4
++        jmp .check
++    .hardware:
++        emit "vmovaps %xmm0, %xmm3"
++        emit "vfnmadd213pd %xmm2, %xmm1, %xmm3"
++    .check:
++        emit "vcmpunordpd %xmm3, %xmm3, %xmm4"
++        emit "vmovmskpd %xmm4, %eax"
++        btinz t0, _ipint_lds_f64x2_fma
++        emit "vmovaps %xmm3, %xmm0"
 +        jmp .done
 +    .stock:
          emit "vmulpd %xmm1, %xmm0, %xmm0"
@@ -537,7 +992,7 @@ Subject: [PATCH] LDS: arm relaxed simd
      else
          break # Not implemented
      end
-@@ -8741,6 +8928,10 @@
+@@ -8741,6 +9099,10 @@
  end)
  
  ipintOp(_simd_i8x16_relaxed_laneselect, macro()
@@ -548,7 +1003,7 @@ Subject: [PATCH] LDS: arm relaxed simd
      # i8x16.relaxed_laneselect - select lanes based on mask (relaxed: may use top bit only)
      popVec(v2)  # mask (c)
      popVec(v1)  # b (false lanes)
-@@ -8763,6 +8954,10 @@
+@@ -8763,6 +9125,10 @@
  end)
  
  ipintOp(_simd_i16x8_relaxed_laneselect, macro()
@@ -559,7 +1014,7 @@ Subject: [PATCH] LDS: arm relaxed simd
      # i16x8.relaxed_laneselect - same as i8x16 (works on bits)
      popVec(v2)  # mask
      popVec(v1)  # b
-@@ -8781,6 +8976,10 @@
+@@ -8781,6 +9147,10 @@
  end)
  
  ipintOp(_simd_i32x4_relaxed_laneselect, macro()
@@ -570,7 +1025,7 @@ Subject: [PATCH] LDS: arm relaxed simd
      # i32x4.relaxed_laneselect - same as i8x16 (works on bits)
      popVec(v2)  # mask
      popVec(v1)  # b
-@@ -8799,6 +8998,10 @@
+@@ -8799,6 +9169,10 @@
  end)
  
  ipintOp(_simd_i64x2_relaxed_laneselect, macro()
@@ -581,7 +1036,7 @@ Subject: [PATCH] LDS: arm relaxed simd
      # i64x2.relaxed_laneselect - same as i8x16 (works on bits)
      popVec(v2)  # mask
      popVec(v1)  # b
-@@ -8823,7 +9026,20 @@
+@@ -8823,7 +9197,19 @@
      if ARM64 or ARM64E
          emit "fmin v16.4s, v16.4s, v17.4s"
      elsif X86_64
@@ -589,12 +1044,11 @@ Subject: [PATCH] LDS: arm relaxed simd
 +        btbz t0, .stock
 +        emit "vminps %xmm1, %xmm0, %xmm2"
 +        emit "vminps %xmm0, %xmm1, %xmm3"
-+        emit "vorps %xmm2, %xmm3, %xmm2"
-+        emit "vcmpunordps %xmm0, %xmm1, %xmm3"
-+        emit "vaddps %xmm0, %xmm1, %xmm0"
-+        emit "vandps %xmm3, %xmm0, %xmm0"
-+        emit "vandnps %xmm2, %xmm3, %xmm2"
-+        emit "vorps %xmm0, %xmm2, %xmm0"
++        emit "vorps %xmm2, %xmm3, %xmm3"
++        emit "vcmpunordps %xmm0, %xmm1, %xmm4"
++        emit "vmovmskps %xmm4, %eax"
++        btinz t0, _ipint_lds_f32x4_binary
++        emit "vmovaps %xmm3, %xmm0"
 +        jmp .done
 +    .stock:
          emit "vminps %xmm1, %xmm0, %xmm0"
@@ -602,7 +1056,7 @@ Subject: [PATCH] LDS: arm relaxed simd
      else
          break # Not implemented
      end
-@@ -8839,7 +9055,20 @@
+@@ -8839,7 +9225,19 @@
      if ARM64 or ARM64E
          emit "fmax v16.4s, v16.4s, v17.4s"
      elsif X86_64
@@ -610,12 +1064,11 @@ Subject: [PATCH] LDS: arm relaxed simd
 +        btbz t0, .stock
 +        emit "vmaxps %xmm1, %xmm0, %xmm2"
 +        emit "vmaxps %xmm0, %xmm1, %xmm3"
-+        emit "vandps %xmm2, %xmm3, %xmm2"
-+        emit "vcmpunordps %xmm0, %xmm1, %xmm3"
-+        emit "vaddps %xmm0, %xmm1, %xmm0"
-+        emit "vandps %xmm3, %xmm0, %xmm0"
-+        emit "vandnps %xmm2, %xmm3, %xmm2"
-+        emit "vorps %xmm0, %xmm2, %xmm0"
++        emit "vandps %xmm2, %xmm3, %xmm3"
++        emit "vcmpunordps %xmm0, %xmm1, %xmm4"
++        emit "vmovmskps %xmm4, %eax"
++        btinz t0, _ipint_lds_f32x4_binary
++        emit "vmovaps %xmm3, %xmm0"
 +        jmp .done
 +    .stock:
          emit "vmaxps %xmm1, %xmm0, %xmm0"
@@ -623,7 +1076,7 @@ Subject: [PATCH] LDS: arm relaxed simd
      else
          break # Not implemented
      end
-@@ -8855,7 +9084,20 @@
+@@ -8855,7 +9253,19 @@
      if ARM64 or ARM64E
          emit "fmin v16.2d, v16.2d, v17.2d"
      elsif X86_64
@@ -631,12 +1084,11 @@ Subject: [PATCH] LDS: arm relaxed simd
 +        btbz t0, .stock
 +        emit "vminpd %xmm1, %xmm0, %xmm2"
 +        emit "vminpd %xmm0, %xmm1, %xmm3"
-+        emit "vorps %xmm2, %xmm3, %xmm2"
-+        emit "vcmpunordpd %xmm0, %xmm1, %xmm3"
-+        emit "vaddpd %xmm0, %xmm1, %xmm0"
-+        emit "vandps %xmm3, %xmm0, %xmm0"
-+        emit "vandnps %xmm2, %xmm3, %xmm2"
-+        emit "vorps %xmm0, %xmm2, %xmm0"
++        emit "vorps %xmm2, %xmm3, %xmm3"
++        emit "vcmpunordpd %xmm0, %xmm1, %xmm4"
++        emit "vmovmskpd %xmm4, %eax"
++        btinz t0, _ipint_lds_f64x2_binary
++        emit "vmovaps %xmm3, %xmm0"
 +        jmp .done
 +    .stock:
          emit "vminpd %xmm1, %xmm0, %xmm0"
@@ -644,7 +1096,7 @@ Subject: [PATCH] LDS: arm relaxed simd
      else
          break # Not implemented
      end
-@@ -8871,7 +9113,20 @@
+@@ -8871,7 +9281,19 @@
      if ARM64 or ARM64E
          emit "fmax v16.2d, v16.2d, v17.2d"
      elsif X86_64
@@ -652,12 +1104,11 @@ Subject: [PATCH] LDS: arm relaxed simd
 +        btbz t0, .stock
 +        emit "vmaxpd %xmm1, %xmm0, %xmm2"
 +        emit "vmaxpd %xmm0, %xmm1, %xmm3"
-+        emit "vandps %xmm2, %xmm3, %xmm2"
-+        emit "vcmpunordpd %xmm0, %xmm1, %xmm3"
-+        emit "vaddpd %xmm0, %xmm1, %xmm0"
-+        emit "vandps %xmm3, %xmm0, %xmm0"
-+        emit "vandnps %xmm2, %xmm3, %xmm2"
-+        emit "vorps %xmm0, %xmm2, %xmm0"
++        emit "vandps %xmm2, %xmm3, %xmm3"
++        emit "vcmpunordpd %xmm0, %xmm1, %xmm4"
++        emit "vmovmskpd %xmm4, %eax"
++        btinz t0, _ipint_lds_f64x2_binary
++        emit "vmovaps %xmm3, %xmm0"
 +        jmp .done
 +    .stock:
          emit "vmaxpd %xmm1, %xmm0, %xmm0"
@@ -665,7 +1116,7 @@ Subject: [PATCH] LDS: arm relaxed simd
      else
          break # Not implemented
      end
-@@ -8881,6 +9136,10 @@
+@@ -8881,6 +9303,10 @@
  end)
  
  ipintOp(_simd_i16x8_relaxed_q15mulr_s, macro()
@@ -676,7 +1127,7 @@ Subject: [PATCH] LDS: arm relaxed simd
      # i16x8.relaxed_q15mulr_s - Q15 multiply with rounding (relaxed: saturation behavior is implementation defined)
      popVec(v1)
      popVec(v0)
-@@ -8909,9 +9168,23 @@
+@@ -8909,9 +9335,23 @@
          emit "smull2 v19.8h, v16.16b, v17.16b"
          emit "addp v16.8h, v18.8h, v19.8h"
      elsif X86_64
@@ -700,7 +1151,7 @@ Subject: [PATCH] LDS: arm relaxed simd
      else
          break # Not implemented
      end
-@@ -8934,6 +9207,23 @@
+@@ -8934,6 +9374,23 @@
          emit "saddlp v19.4s, v19.8h"
          emit "add v16.4s, v19.4s, v18.4s"
      elsif X86_64
@@ -724,7 +1175,7 @@ Subject: [PATCH] LDS: arm relaxed simd
          # vpmaddubsw + vpmaddwd + vpaddd
          emit "vpmaddubsw %xmm0, %xmm1, %xmm0"
          # vpmaddwd to extend i16 pairs to i32
-@@ -8941,6 +9231,7 @@
+@@ -8941,6 +9398,7 @@
          emit "vpsrlw $15, %xmm3, %xmm3"
          emit "vpmaddwd %xmm3, %xmm0, %xmm0"
          emit "vpaddd %xmm2, %xmm0, %xmm0"
@@ -732,47 +1183,236 @@ Subject: [PATCH] LDS: arm relaxed simd
      else
          break # Not implemented
      end
+@@ -12946,3 +13404,177 @@
+     loadp [cfr], cfr
+     jmp ws1
+ end
++
++if X86_64
++    # xmm0/1/2 hold the original operands, xmm3 the result and xmm4
++    # the unordered mask. Only NaN results need the profile check.
++_ipint_lds_f32x4_sqrt:
++        loadBoolJSCOption(ldsArmRelaxedSIMD, t0)
++        btbz t0, _ipint_lds_vector_done
++        emit "vpsrld $23, %xmm4, %xmm5"
++        emit "vpslld $22, %xmm5, %xmm5"
++        emit "vblendvps %xmm4, %xmm5, %xmm3, %xmm3"
++        emit "vcmpunordps %xmm0, %xmm0, %xmm5"
++        emit "vblendvps %xmm5, %xmm0, %xmm3, %xmm3"
++        jmp _ipint_lds_f32x4_quiet
++_ipint_lds_f32x4_binary:
++        loadBoolJSCOption(ldsArmRelaxedSIMD, t0)
++        btbz t0, _ipint_lds_vector_done
++        emit "vpsrld $23, %xmm4, %xmm5"
++        emit "vpslld $22, %xmm5, %xmm5"
++        emit "vblendvps %xmm4, %xmm5, %xmm3, %xmm3"
++        emit "vcmpunordps %xmm1, %xmm1, %xmm5"
++        emit "vblendvps %xmm5, %xmm1, %xmm3, %xmm3"
++        emit "vcmpunordps %xmm0, %xmm0, %xmm5"
++        emit "vblendvps %xmm5, %xmm0, %xmm3, %xmm3"
++        emit "vcmpunordps %xmm1, %xmm1, %xmm5"
++        emit "vpslld $9, %xmm1, %xmm6"
++        emit "vandnps %xmm5, %xmm6, %xmm5"
++        emit "vblendvps %xmm5, %xmm1, %xmm3, %xmm3"
++        emit "vcmpunordps %xmm0, %xmm0, %xmm5"
++        emit "vpslld $9, %xmm0, %xmm6"
++        emit "vandnps %xmm5, %xmm6, %xmm5"
++        emit "vblendvps %xmm5, %xmm0, %xmm3, %xmm3"
++        jmp _ipint_lds_f32x4_quiet
++_ipint_lds_f32x4_fma:
++        loadBoolJSCOption(ldsArmRelaxedSIMD, t0)
++        btbz t0, _ipint_lds_vector_done
++        emit "vpsrld $23, %xmm4, %xmm5"
++        emit "vpslld $22, %xmm5, %xmm5"
++        emit "vblendvps %xmm4, %xmm5, %xmm3, %xmm3"
++        emit "vcmpunordps %xmm1, %xmm1, %xmm5"
++        emit "vblendvps %xmm5, %xmm1, %xmm3, %xmm3"
++        emit "vcmpunordps %xmm0, %xmm0, %xmm5"
++        emit "vblendvps %xmm5, %xmm0, %xmm3, %xmm3"
++        emit "vcmpunordps %xmm2, %xmm2, %xmm5"
++        emit "vblendvps %xmm5, %xmm2, %xmm3, %xmm3"
++        emit "vcmpunordps %xmm1, %xmm1, %xmm5"
++        emit "vpslld $9, %xmm1, %xmm6"
++        emit "vandnps %xmm5, %xmm6, %xmm5"
++        emit "vblendvps %xmm5, %xmm1, %xmm3, %xmm3"
++        emit "vcmpunordps %xmm0, %xmm0, %xmm5"
++        emit "vpslld $9, %xmm0, %xmm6"
++        emit "vandnps %xmm5, %xmm6, %xmm5"
++        emit "vblendvps %xmm5, %xmm0, %xmm3, %xmm3"
++        emit "vcmpunordps %xmm2, %xmm2, %xmm5"
++        emit "vpslld $9, %xmm2, %xmm6"
++        emit "vandnps %xmm5, %xmm6, %xmm5"
++        emit "vblendvps %xmm5, %xmm2, %xmm3, %xmm3"
++_ipint_lds_f32x4_quiet:
++        emit "vpsrld $31, %xmm4, %xmm4"
++        emit "vpslld $22, %xmm4, %xmm4"
++        emit "vorps %xmm4, %xmm3, %xmm3"
++        jmp _ipint_lds_vector_done
++_ipint_lds_f64x2_sqrt:
++        loadBoolJSCOption(ldsArmRelaxedSIMD, t0)
++        btbz t0, _ipint_lds_vector_done
++        emit "vpsrlq $52, %xmm4, %xmm5"
++        emit "vpsllq $51, %xmm5, %xmm5"
++        emit "vblendvpd %xmm4, %xmm5, %xmm3, %xmm3"
++        emit "vcmpunordpd %xmm0, %xmm0, %xmm5"
++        emit "vblendvpd %xmm5, %xmm0, %xmm3, %xmm3"
++        jmp _ipint_lds_f64x2_quiet
++_ipint_lds_f64x2_binary:
++        loadBoolJSCOption(ldsArmRelaxedSIMD, t0)
++        btbz t0, _ipint_lds_vector_done
++        emit "vpsrlq $52, %xmm4, %xmm5"
++        emit "vpsllq $51, %xmm5, %xmm5"
++        emit "vblendvpd %xmm4, %xmm5, %xmm3, %xmm3"
++        emit "vcmpunordpd %xmm1, %xmm1, %xmm5"
++        emit "vblendvpd %xmm5, %xmm1, %xmm3, %xmm3"
++        emit "vcmpunordpd %xmm0, %xmm0, %xmm5"
++        emit "vblendvpd %xmm5, %xmm0, %xmm3, %xmm3"
++        emit "vcmpunordpd %xmm1, %xmm1, %xmm5"
++        emit "vpsllq $12, %xmm1, %xmm6"
++        emit "vandnps %xmm5, %xmm6, %xmm5"
++        emit "vblendvpd %xmm5, %xmm1, %xmm3, %xmm3"
++        emit "vcmpunordpd %xmm0, %xmm0, %xmm5"
++        emit "vpsllq $12, %xmm0, %xmm6"
++        emit "vandnps %xmm5, %xmm6, %xmm5"
++        emit "vblendvpd %xmm5, %xmm0, %xmm3, %xmm3"
++        jmp _ipint_lds_f64x2_quiet
++_ipint_lds_f64x2_fma:
++        loadBoolJSCOption(ldsArmRelaxedSIMD, t0)
++        btbz t0, _ipint_lds_vector_done
++        emit "vpsrlq $52, %xmm4, %xmm5"
++        emit "vpsllq $51, %xmm5, %xmm5"
++        emit "vblendvpd %xmm4, %xmm5, %xmm3, %xmm3"
++        emit "vcmpunordpd %xmm1, %xmm1, %xmm5"
++        emit "vblendvpd %xmm5, %xmm1, %xmm3, %xmm3"
++        emit "vcmpunordpd %xmm0, %xmm0, %xmm5"
++        emit "vblendvpd %xmm5, %xmm0, %xmm3, %xmm3"
++        emit "vcmpunordpd %xmm2, %xmm2, %xmm5"
++        emit "vblendvpd %xmm5, %xmm2, %xmm3, %xmm3"
++        emit "vcmpunordpd %xmm1, %xmm1, %xmm5"
++        emit "vpsllq $12, %xmm1, %xmm6"
++        emit "vandnps %xmm5, %xmm6, %xmm5"
++        emit "vblendvpd %xmm5, %xmm1, %xmm3, %xmm3"
++        emit "vcmpunordpd %xmm0, %xmm0, %xmm5"
++        emit "vpsllq $12, %xmm0, %xmm6"
++        emit "vandnps %xmm5, %xmm6, %xmm5"
++        emit "vblendvpd %xmm5, %xmm0, %xmm3, %xmm3"
++        emit "vcmpunordpd %xmm2, %xmm2, %xmm5"
++        emit "vpsllq $12, %xmm2, %xmm6"
++        emit "vandnps %xmm5, %xmm6, %xmm5"
++        emit "vblendvpd %xmm5, %xmm2, %xmm3, %xmm3"
++_ipint_lds_f64x2_quiet:
++        emit "vpsrlq $63, %xmm4, %xmm4"
++        emit "vpsllq $51, %xmm4, %xmm4"
++        emit "vorps %xmm4, %xmm3, %xmm3"
++        jmp _ipint_lds_vector_done
++_ipint_lds_vector_done:
++        pushVec(v3)
++        move t4, PC
++        nextIPIntInstruction()
++end
++
++if X86_64
++_ipint_lds_f32_nan:
++    bfeq ft0, ft0, .firstOrdered32
++    ff2i ft0, t0
++    btiz t0, 4194304, .left32
++    bfeq ft1, ft1, .left32
++    ff2i ft1, t0
++    btiz t0, 4194304, .right32
++.left32:
++    addf ft0, ft0
++    jmp .done32
++.firstOrdered32:
++    bfeq ft1, ft1, .generated32
++.right32:
++    moved ft1, ft0
++    addf ft0, ft0
++    jmp .done32
++.generated32:
++    move 0x7fc00000, t0
++    fi2f t0, ft0
++.done32:
++    pushFloat32(ft0)
++    advancePC(1)
++    nextIPIntInstruction()
++_ipint_lds_f64_nan:
++    bdeq ft0, ft0, .firstOrdered64
++    fd2q ft0, t0
++    rshiftq 51, t0
++    btiz t0, 1, .left64
++    bdeq ft1, ft1, .left64
++    fd2q ft1, t0
++    rshiftq 51, t0
++    btiz t0, 1, .right64
++.left64:
++    addd ft0, ft0
++    jmp .done64
++.firstOrdered64:
++    bdeq ft1, ft1, .generated64
++.right64:
++    moved ft1, ft0
++    addd ft0, ft0
++    jmp .done64
++.generated64:
++    move 0x7ff8000000000000, t0
++    fq2d t0, ft0
++.done64:
++    pushFloat64(ft0)
++    advancePC(1)
++    nextIPIntInstruction()
++end
 --- a/Source/JavaScriptCore/wasm/WasmBBQJIT.h
 +++ b/Source/JavaScriptCore/wasm/WasmBBQJIT.h
-@@ -1649,6 +1649,9 @@
+@@ -1649,6 +1649,13 @@
  
      [[nodiscard]] PartialResult addI64Add(Value lhs, Value rhs, Value& result);
  
 +#if CPU(X86_64)
-+    void ldsArithmeticNaN(Value&, bool);
++    void addLatePath(Function<void(CCallHelpers&)>&& emit)
++    {
++        m_latePaths.append({ origin(), [emit = WTF::move(emit)](BBQJIT&, CCallHelpers& jit) { emit(jit); } });
++    }
++    void ldsScalar(OpType, Value, Value, Value&);
 +#endif
      [[nodiscard]] PartialResult addF32Add(Value lhs, Value rhs, Value& result);
  
      [[nodiscard]] PartialResult addF64Add(Value lhs, Value rhs, Value& result);
 --- a/Source/JavaScriptCore/wasm/WasmBBQJIT.cpp
 +++ b/Source/JavaScriptCore/wasm/WasmBBQJIT.cpp
-@@ -1958,6 +1958,32 @@
+@@ -54,6 +54,7 @@
+ #include "WasmIRGeneratorHelpers.h"
+ #include "WasmMemoryInformation.h"
+ #include "WasmMergedProfile.h"
++#include "WasmLDSArithmetic.h"
+ #include "WasmModule.h"
+ #include "WasmModuleInformation.h"
+ #include "WasmOMGIRGenerator.h"
+@@ -1958,6 +1959,31 @@
      );
  }
  
 +#if CPU(X86_64)
-+void BBQJIT::ldsArithmeticNaN(Value& result, bool isDouble)
++void BBQJIT::ldsScalar(OpType op, Value a, Value b, Value& result)
 +{
-+    if (result.isConst()) {
-+        if (isDouble) {
-+            if (std::bit_cast<uint64_t>(result.asF64()) == 0xfff8000000000000ULL)
-+                result = Value::fromF64(std::bit_cast<double>(0x7ff8000000000000ULL));
-+        } else if (std::bit_cast<uint32_t>(result.asF32()) == 0xffc00000U)
-+            result = Value::fromF32(std::bit_cast<float>(0x7fc00000U));
-+        return;
++    bool unary = op == F32Sqrt || op == F64Sqrt;
++    auto left = a.isConst() ? Location::none() : loadIfNecessary(a);
++    auto right = unary || b.isConst() ? Location::none() : loadIfNecessary(b);
++    consume(a);
++    if (!unary)
++        consume(b);
++    ScratchScope<0, 1> scope(*this, left, right);
++    if (a.isConst()) {
++        left = Location::fromFPR(wasmScratchFPR);
++        emitMoveConst(a, left);
 +    }
-+    auto fp = locationOf(result).asFPR();
-+    if (isDouble) {
-+        m_jit.moveDoubleTo64(fp, wasmScratchGPR);
-+        auto keep = m_jit.branch64(MacroAssembler::NotEqual, wasmScratchGPR, TrustedImm64(-0x8000000000000LL));
-+        m_jit.move64ToDouble(TrustedImm64(0x7ff8000000000000LL), fp);
-+        keep.link(&m_jit);
-+    } else {
-+        m_jit.moveFloatTo32(fp, wasmScratchGPR);
-+        auto keep = m_jit.branch32(MacroAssembler::NotEqual, wasmScratchGPR, TrustedImm32(-0x400000));
-+        m_jit.move32ToFloat(TrustedImm32(0x7fc00000), fp);
-+        keep.link(&m_jit);
++    if (unary)
++        right = left;
++    else if (b.isConst()) {
++        right = Location::fromFPR(scope.fpr(0));
++        emitMoveConst(b, right);
 +    }
++    result = topValue(a.type());
++    emitLDSScalarArithmetic(*this, m_jit, op, left.asFPR(), right.asFPR(), allocate(result).asFPR(), wasmScratchGPR);
 +}
 +#endif
 +
@@ -781,19 +1421,96 @@ Subject: [PATCH] LDS: arm relaxed simd
      EMIT_BINARY(
 --- a/Source/JavaScriptCore/wasm/WasmOMGIRGenerator.cpp
 +++ b/Source/JavaScriptCore/wasm/WasmOMGIRGenerator.cpp
-@@ -811,6 +811,16 @@
+@@ -83,6 +83,7 @@
+ #include "WasmOSREntryData.h"
+ #include "WasmOpcodeOrigin.h"
+ #include "WasmOperations.h"
++#include "WasmLDSArithmetic.h"
+ #include "WasmSIMDOpcodes.h"
+ #include "WasmThunks.h"
+ #include "WasmTypeDefinitionInlines.h"
+@@ -546,8 +547,34 @@
+         return { };
+     }
+ 
++#if CPU(X86_64)
++    // Keep operands and operation together through B3. Folding, reassociation
++    // and reductions such as x * 1 must not lose a payload or a quieting step.
++    void ldsVector(SIMDLaneOperation op, SIMDInfo info, ExpressionType a, ExpressionType b, ExpressionType c, ExpressionType& result)
++    {
++        auto inputs = std::array { get(a), get(b), get(c) };
++        auto* patch = m_currentBlock->appendNew<PatchpointValue>(m_proc, B3::V128, origin());
++        patch->resultConstraints = { ValueRep::SomeEarlyRegister };
++        for (auto* input : inputs)
++            patch->append(input, ValueRep::SomeRegister);
++        patch->numFPScratchRegisters = 2;
++        patch->effects = Effects::none();
++        patch->setGenerator([op, info](CCallHelpers& jit, const StackmapGenerationParams& p) {
++            AllowMacroScratchRegisterUsage allowScratch(jit);
++            emitLDSVectorArithmetic(p, jit, op, info, p[1].fpr(), p[2].fpr(), p[3].fpr(), p[0].fpr(), p.fpScratch(0), p.fpScratch(1));
++        });
++        result = push(patch);
++    }
++#endif
++
+     auto addSIMDV_V(SIMDLaneOperation op, SIMDInfo info, ExpressionType v, ExpressionType& result) -> PartialResult
+     {
++#if CPU(X86_64)
++        if (ldsVectorArithmetic(op, info)) {
++            ldsVector(op, info, v, v, v, result);
++            return { };
++        }
++#endif
+         B3_OP_CASES()
+         B3_OP_CASE(Demote)
+         B3_OP_CASE(Promote)
+@@ -667,6 +694,12 @@
+ 
+     auto addSIMDV_VV(SIMDLaneOperation op, SIMDInfo info, ExpressionType a, ExpressionType b, ExpressionType& result) -> PartialResult
+     {
++#if CPU(X86_64)
++        if (ldsVectorArithmetic(op, info)) {
++            ldsVector(op, info, a, b, a, result);
++            return { };
++        }
++#endif
+         B3_OP_CASES()
+         B3_OP_CASE(And)
+         B3_OP_CASE(Andnot)
+@@ -705,6 +738,12 @@
+ 
+     auto addSIMDRelaxedFMA(SIMDLaneOperation op, SIMDInfo info, ExpressionType m1, ExpressionType m2, ExpressionType add, ExpressionType& result) -> PartialResult
+     {
++#if CPU(X86_64)
++        if (ldsVectorArithmetic(op, info)) {
++            ldsVector(op, info, m1, m2, add, result);
++            return { };
++        }
++#endif
+         B3_OP_CASES()
+         B3_OP_CASE(RelaxedMAdd)
+         B3_OP_CASE(RelaxedNMAdd)
+@@ -811,6 +850,24 @@
      FOR_EACH_WASM_BINARY_OP(X)
  #undef X
  
-+    void ldsArithmeticNaN(ExpressionType& result, bool isDouble)
++#if CPU(X86_64)
++    void ldsScalar(OpType op, ExpressionType a, ExpressionType b, ExpressionType& result)
 +    {
-+        auto* bits = m_currentBlock->appendNew<Value>(m_proc, B3::BitwiseCast, origin(), get(result));
-+        auto* negative = isDouble ? constant(Int64, 0xfff8000000000000ULL) : constant(Int32, 0xffc00000U);
-+        auto* positive = isDouble ? constant(Int64, 0x7ff8000000000000ULL) : constant(Int32, 0x7fc00000U);
-+        auto* match = m_currentBlock->appendNew<Value>(m_proc, B3::Equal, origin(), bits, negative);
-+        auto* selected = m_currentBlock->appendNew<Value>(m_proc, B3::Select, origin(), match, positive, bits);
-+        result = push(m_currentBlock->appendNew<Value>(m_proc, B3::BitwiseCast, origin(), selected));
++        auto* left = get(a);
++        auto* right = get(b);
++        auto* patch = m_currentBlock->appendNew<PatchpointValue>(m_proc, left->type(), origin());
++        patch->resultConstraints = { ValueRep::SomeEarlyRegister };
++        patch->append(left, ValueRep::SomeRegister);
++        patch->append(right, ValueRep::SomeRegister);
++        patch->numGPScratchRegisters = 1;
++        patch->effects = Effects::none();
++        patch->setGenerator([op](CCallHelpers& jit, const StackmapGenerationParams& p) {
++            emitLDSScalarArithmetic(p, jit, op, p[1].fpr(), p[2].fpr(), p[0].fpr(), p.gpScratch(0));
++        });
++        result = push(patch);
 +    }
++#endif
 +
      [[nodiscard]] PartialResult addSelect(ExpressionType condition, ExpressionType nonZero, ExpressionType zero, ExpressionType& result);
  
@@ -855,3 +1572,236 @@ Subject: [PATCH] LDS: arm relaxed simd
      void NODELETE didFinishParsingLocals()
      {
          m_metadata->m_bytecodeOffset = m_parser->offset();
+--- a/Source/JavaScriptCore/wasm/WasmIPIntSlowPaths.cpp
++++ b/Source/JavaScriptCore/wasm/WasmIPIntSlowPaths.cpp
+@@ -1436,6 +1436,27 @@
+     return reinterpret_cast<UCPURegister>(vm.targetMachinePCForThrow);
+ }
+ 
++#if CPU(X86_64)
++// The first three slots are preserved for the common NaN-selection path.
++// Bit 0 negates the product, bit 1 selects two doubles instead of four floats.
++extern "C" void SYSV_ABI slow_path_wasm_lds_fma(void* slots, unsigned mode)
++{
++    auto compute = [=]<typename T>() {
++        constexpr size_t lanes = 16 / sizeof(T);
++        std::array<T, 3 * lanes> inputs;
++        std::array<T, lanes> result;
++        memcpy(inputs.data(), slots, sizeof(inputs));
++        for (size_t i = 0; i < lanes; ++i)
++            result[i] = std::fma(mode & 1 ? -inputs[i] : inputs[i], inputs[lanes + i], inputs[2 * lanes + i]);
++        memcpy(static_cast<uint8_t*>(slots) + sizeof(inputs), result.data(), sizeof(result));
++    };
++    if (mode & 2)
++        compute.template operator()<double>();
++    else
++        compute.template operator()<float>();
++}
++#endif
++
+ extern "C" UGPRPair SYSV_ABI slow_path_wasm_popcount(const void* pc, uint32_t x)
+ {
+     void* result = std::bit_cast<void*>(static_cast<size_t>(std::popcount(x)));
+--- a/Source/JavaScriptCore/wasm/WasmIPIntSlowPaths.h
++++ b/Source/JavaScriptCore/wasm/WasmIPIntSlowPaths.h
+@@ -44,6 +44,10 @@
+ 
+ namespace IPInt {
+ 
++#if CPU(X86_64)
++extern "C" void SYSV_ABI slow_path_wasm_lds_fma(void*, unsigned) REFERENCED_FROM_ASM WTF_INTERNAL;
++#endif
++
+ extern "C" [[noreturn]] void SYSV_ABI wasm_log_crash(CallFrame*, JSWebAssemblyInstance* instance) REFERENCED_FROM_ASM WTF_INTERNAL;
+ extern "C" UGPRPair SYSV_ABI slow_path_wasm_throw_exception(CallFrame*, JSWebAssemblyInstance* instance, Wasm::ExceptionType) REFERENCED_FROM_ASM WTF_INTERNAL;
+ extern "C" UCPURegister SYSV_ABI slow_path_wasm_unwind_exception(CallFrame* callFrame, JSWebAssemblyInstance* instance) REFERENCED_FROM_ASM WTF_INTERNAL;
+--- /dev/null
++++ b/Source/JavaScriptCore/wasm/WasmLDSArithmetic.h
+@@ -0,0 +1,187 @@
++#pragma once
++
++#if CPU(X86_64)
++
++#include "CCallHelpers.h"
++#include "ScratchRegisterAllocator.h"
++#include "WasmIPIntSlowPaths.h"
++#include "WasmOps.h"
++#include "WasmSIMDOpcodes.h"
++
++namespace JSC::Wasm {
++
++inline void emitLDSScalarArithmetic(auto& paths, CCallHelpers& jit, OpType op, FPRReg a, FPRReg b, FPRReg dest, GPRReg bits)
++{
++    using M = MacroAssembler;
++    ASSERT(dest != a && dest != b);
++    bool wide = op >= F64Sqrt;
++    auto branch = [&](M::DoubleCondition cond, FPRReg x, FPRReg y) {
++        return wide ? jit.branchDouble(cond, x, y) : jit.branchFloat(cond, x, y);
++    };
++    M::JumpList done;
++    M::Jump unordered;
++    switch (op) {
++    case F32Sqrt: jit.sqrtFloat(a, dest); break;
++    case F64Sqrt: jit.sqrtDouble(a, dest); break;
++    case F32Add: jit.addFloat(a, b, dest); break;
++    case F64Add: jit.addDouble(a, b, dest); break;
++    case F32Sub: jit.subFloat(a, b, dest); break;
++    case F64Sub: jit.subDouble(a, b, dest); break;
++    case F32Mul: jit.mulFloat(a, b, dest); break;
++    case F64Mul: jit.mulDouble(a, b, dest); break;
++    case F32Div: jit.divFloat(a, b, dest); break;
++    case F64Div: jit.divDouble(a, b, dest); break;
++    case F32Min: case F64Min: case F32Max: case F64Max: {
++        bool minimum = op == F32Min || op == F64Min;
++        jit.moveDouble(a, dest);
++        done.append(branch(minimum ? M::DoubleLessThanAndOrdered : M::DoubleGreaterThanAndOrdered, a, b));
++        jit.moveDouble(b, dest);
++        done.append(branch(minimum ? M::DoubleGreaterThanAndOrdered : M::DoubleLessThanAndOrdered, a, b));
++        unordered = branch(M::DoubleNotEqualOrUnordered, a, b);
++        if (minimum)
++            jit.orDouble(a, dest);
++        else
++            jit.andDouble(a, dest);
++        break;
++    }
++    default:
++        RELEASE_ASSERT_NOT_REACHED();
++    }
++    if (!unordered.isSet())
++        unordered = branch(M::DoubleNotEqualOrUnordered, dest, dest);
++    done.link(&jit);
++    auto resume = jit.label();
++    paths.addLatePath([=](CCallHelpers& jit) {
++        unordered.link(&jit);
++        auto ordered = [&](FPRReg x) {
++            return wide ? jit.branchDouble(M::DoubleEqualAndOrdered, x, x) : jit.branchFloat(M::DoubleEqualAndOrdered, x, x);
++        };
++        // Select the first signaling NaN, then the first quiet NaN. Adding
++        // the selected value to itself sets only its quiet bit.
++        auto quiet = [&](FPRReg value) {
++            if (wide)
++                jit.addDouble(value, value, dest);
++            else
++                jit.addFloat(value, value, dest);
++            jit.jump(resume);
++        };
++        auto isSignaling = [&](FPRReg value) {
++            if (wide) {
++                jit.moveDoubleTo64(value, bits);
++                return jit.branchTestBit64(M::Zero, bits, M::TrustedImm32(51));
++            }
++            jit.moveFloatTo32(value, bits);
++            return jit.branchTestBit32(M::Zero, bits, M::TrustedImm32(22));
++        };
++        auto firstOrdered = ordered(a);
++        if (a != b) {
++            auto firstSignaling = isSignaling(a);
++            auto secondOrdered = ordered(b);
++            auto secondSignaling = isSignaling(b);
++            firstSignaling.link(&jit);
++            secondOrdered.link(&jit);
++            quiet(a);
++            secondSignaling.link(&jit);
++            firstOrdered.link(&jit);
++            auto neither = ordered(b);
++            quiet(b);
++            neither.link(&jit);
++        } else {
++            quiet(a);
++            firstOrdered.link(&jit);
++        }
++        // With ordered inputs the only possible NaN is x86's indefinite.
++        if (wide)
++            jit.move64ToDouble(M::TrustedImm64(0x7ff8000000000000LL), dest);
++        else
++            jit.move32ToFloat(M::TrustedImm32(0x7fc00000), dest);
++        jit.jump(resume);
++    });
++}
++
++inline bool ldsVectorArithmetic(SIMDLaneOperation op, SIMDInfo info)
++{
++    if (!Options::ldsArmRelaxedSIMD() || !scalarTypeIsFloatingPoint(info.lane))
++        return false;
++    using enum SIMDLaneOperation;
++    return op == Sqrt || op == Add || op == Sub || op == Mul || op == Div || op == RelaxedMAdd || op == RelaxedNMAdd
++        || op == Min || op == Max || op == RelaxedMin || op == RelaxedMax;
++}
++
++inline void emitLDSVectorArithmetic(auto& paths, CCallHelpers& jit, SIMDLaneOperation op, SIMDInfo info, FPRReg a, FPRReg b, FPRReg c, FPRReg dest, FPRReg mask, FPRReg temp)
++{
++    unsigned arity = 2;
++    bool extremum = false;
++    SIMDInfo bits { SIMDLane::v128, SIMDSignMode::None };
++    switch (op) {
++    case SIMDLaneOperation::Sqrt:
++        jit.vectorSqrt(info, a, dest);
++        arity = 1;
++        break;
++    case SIMDLaneOperation::Add:
++        jit.vectorAdd(info, a, b, dest);
++        break;
++    case SIMDLaneOperation::Sub:
++        jit.vectorSub(info, a, b, dest);
++        break;
++    case SIMDLaneOperation::Mul:
++        jit.vectorMul(info, a, b, dest);
++        break;
++    case SIMDLaneOperation::Div:
++        jit.vectorDiv(info, a, b, dest);
++        break;
++    case SIMDLaneOperation::Min:
++    case SIMDLaneOperation::RelaxedMin:
++        jit.vectorPmin(info, a, b, dest);
++        jit.vectorPmin(info, b, a, temp);
++        jit.vectorOr(bits, dest, temp, dest);
++        extremum = true;
++        break;
++    case SIMDLaneOperation::Max:
++    case SIMDLaneOperation::RelaxedMax:
++        jit.vectorPmax(info, a, b, dest);
++        jit.vectorPmax(info, b, a, temp);
++        jit.vectorAnd(bits, dest, temp, dest);
++        extremum = true;
++        break;
++    case SIMDLaneOperation::RelaxedMAdd:
++    case SIMDLaneOperation::RelaxedNMAdd: {
++        bool negative = op == SIMDLaneOperation::RelaxedNMAdd;
++        if (!Options::ldsArmFMA()) {
++            // The leaf helper cannot allocate or enter JS. Keep live Wasm
++            // registers (including full-width vectors) across the C call.
++            constexpr unsigned slots = 4 * 16;
++            auto saved = RegisterSet::registersToSaveForCCall(RegisterSet::allRegisters());
++            saved.remove(dest);
++            auto bytes = ScratchRegisterAllocator::preserveRegistersToStackForCall(jit, saved, slots);
++            auto sp = MacroAssembler::stackPointerRegister;
++            jit.storeVector(a, MacroAssembler::Address(sp, 0));
++            jit.storeVector(b, MacroAssembler::Address(sp, 16));
++            jit.storeVector(c, MacroAssembler::Address(sp, 32));
++            jit.move(sp, GPRInfo::argumentGPR0);
++            jit.move(MacroAssembler::TrustedImm32((info.lane == SIMDLane::f64x2 ? 2 : 0) | negative), GPRInfo::argumentGPR1);
++            jit.callOperation(CodePtr<CFunctionPtrTag> { IPInt::slow_path_wasm_lds_fma });
++            jit.loadVector(MacroAssembler::Address(sp, 48), dest);
++            ScratchRegisterAllocator::restoreRegistersFromStackForCall(jit, saved, { }, bytes, slots);
++        } else if (negative)
++            jit.vectorFusedNegMulAdd(info, a, b, c, dest, temp);
++        else
++            jit.vectorFusedMulAdd(info, a, b, c, dest, temp);
++        arity = 3;
++        break;
++    }
++    default:
++        RELEASE_ASSERT_NOT_REACHED();
++    }
++    jit.compareFloatingPointVectorUnordered(info, extremum ? a : dest, extremum ? b : dest, mask);
++    auto unordered = jit.branchTest128(MacroAssembler::NonZero, mask);
++    auto resume = jit.label();
++    paths.addLatePath([=](CCallHelpers& jit) {
++        unordered.link(&jit);
++        jit.ldsVectorNaN(info, a, b, c, dest, mask, temp, arity, extremum);
++        jit.jump(resume);
++    });
++}
++
++} // namespace JSC::Wasm
++#endif

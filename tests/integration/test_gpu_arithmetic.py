@@ -96,6 +96,7 @@ async def test_chromium_apple_arithmetic():
         "--lds-webgpu-software",
         "--use-webgpu-adapter=swiftshader",
         "--unsafely-treat-insecure-origin-as-secure=http://lds.test",
+        env={"LDS_SAFARI_GPU": "ios"},
     )
     check_apple(json.loads(out), False)
 

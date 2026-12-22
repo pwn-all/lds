@@ -164,3 +164,24 @@ def test_video_round_trip(url, device, codec):
         assert result["desc"] is None
     if codec.startswith("vp09"):
         assert chunks[0][:9].hex() == "824983424027f016f4"
+    if codec.startswith("avc"):
+        desc = bytes(result["desc"])
+        high = codec == "avc1.640028"
+        assert desc[:6].hex() == ("0164001effe1" if high else "0142c01effe1")
+        assert desc[8] == 0x27
+        assert desc.endswith(bytes.fromhex("01000428ee3cb0fdf8f800" if high else "01000428ce3c80"))
+        assert result["types"] == ["key"] + ["delta"] * 17
+        for i, chunk in enumerate(chunks):
+            assert int.from_bytes(chunk[:4], "big") == len(chunk) - 4
+            assert chunk[4] == (0x25 if not i else 0x21)
+
+
+def test_annex_b_parameter_sets(url, device):
+    result = page(url, VIDEO.replace("CODEC", "'avc1.640028'").replace("FORMAT", "'annexb'"), device=device)
+    chunks = [bytes(b) for b in result.pop("bytes")]
+    assert result["desc"] is None and not result["errors"]
+    assert result["decoded"] == 18
+    for i, chunk in enumerate(chunks):
+        prefix, *nals = chunk.split(b"\0\0\0\1")
+        assert not prefix
+        assert [nal[0] for nal in nals] == ([0x27, 0x28, 0x25] if not i else [0x21])

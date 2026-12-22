@@ -1,0 +1,290 @@
+Subject: [PATCH] LDS: Encode Safari AVC profiles and package access units
+
+--- a/Source/WebCore/platform/graphics/gstreamer/VideoDecoderGStreamer.cpp
++++ b/Source/WebCore/platform/graphics/gstreamer/VideoDecoderGStreamer.cpp
+@@ -27,6 +27,7 @@
+ #include "GStreamerRegistryScanner.h"
+ #include "PlatformVideoColorSpace.h"
+ #include "VideoFrameContentHint.h"
++#include "LDSSafari.h"
+ #include "VideoFrameGStreamer.h"
+ #include <wtf/TZoneMallocInlines.h>
+ #include <wtf/WorkQueue.h>
+@@ -202,6 +203,8 @@ GStreamerInternalVideoDecoder::GStreamerInternalVideoDecoder(const String& codec
+         m_inputCaps = adoptGRef(gst_caps_new_simple("video/x-h264", "stream-format", G_TYPE_STRING, "avc", "alignment", G_TYPE_STRING, "au", nullptr));
+         if (auto codecData = wrapSpanData(config.description))
+             gst_caps_set_simple(m_inputCaps.get(), "codec_data", GST_TYPE_BUFFER, codecData.get(), nullptr);
++        else if (ldsSafari())
++            gst_caps_set_simple(m_inputCaps.get(), "stream-format", G_TYPE_STRING, "byte-stream", nullptr);
+         if (!gst_element_factory_can_sink_all_caps(factory, m_inputCaps.get()))
+             parser = "h264parse"_s;
+     } else if (codecName.startsWith("av01"_s)) {
+--- a/Source/WebCore/platform/graphics/gstreamer/VideoEncoderGStreamer.cpp
++++ b/Source/WebCore/platform/graphics/gstreamer/VideoEncoderGStreamer.cpp
+@@ -27,13 +27,14 @@
+ #include "GStreamerRegistryScanner.h"
+ #include "GUniquePtrGStreamer.h"
+ #include "LDSSafari.h"
+-#include <wtf/glib/GMallocString.h>
+ #include "VideoEncoderPrivateGStreamer.h"
+ #include "VideoFrameGStreamer.h"
++#include <gst/base/gstbitreader.h>
+ #include <wtf/NeverDestroyed.h>
+ #include <wtf/TZoneMallocInlines.h>
+ #include <wtf/ThreadSafeRefCounted.h>
+ #include <wtf/WorkQueue.h>
++#include <wtf/glib/GMallocString.h>
+ #include <wtf/text/MakeString.h>
+ 
+ #if USE(GSTREAMER_GL)
+@@ -95,6 +96,9 @@ private:
+     String m_orientation;
+     bool m_safariWebCodecs { false };
+     bool m_isH26x { false };
++    bool m_safariAVC { false };
++    Vector<uint8_t> m_parameterSets;
++    std::optional<int64_t> m_lastKeyTimestamp;
+     std::optional<PlatformVideoColorSpace> m_encoderColor;
+     void setInputColor(const VideoFrameGStreamer&);
+ };
+@@ -233,6 +237,169 @@ static std::optional<unsigned> retrieveTemporalIndex(const GRefPtr<GstSample>& s
+     return { };
+ }
+ 
++// LDS 0204. Keep the encoder's frame number and POC syntax intact. For
++// progressive 8-bit AVC from RGB, VideoToolbox puts color in the sample
++// description and signals unspecified color and no clock in the SPS.
++static Vector<uint8_t> ldsAVCSPS(std::span<const uint8_t> nal)
++{
++    if (nal.size() < 6 || (nal[1] != 66 && nal[1] != 77 && nal[1] != 100))
++        return nal;
++    Vector<uint8_t> rbsp;
++    for (size_t i = 0; i < nal.size(); ++i) {
++        if (i >= 2 && !nal[i - 2] && !nal[i - 1] && nal[i] == 3)
++            continue;
++        rbsp.append(nal[i]);
++    }
++
++    GstBitReader bits;
++    gst_bit_reader_init(&bits, rbsp.span().data(), rbsp.size());
++    bool valid = true;
++    auto read = [&](unsigned count) -> unsigned {
++        uint32_t n = 0;
++        if (!gst_bit_reader_get_bits_uint32(&bits, &n, count))
++            valid = false;
++        return n;
++    };
++    auto ue = [&]() -> unsigned {
++        unsigned zeros = 0;
++        while (valid && !read(1)) {
++            if (++zeros > 16) {
++                valid = false;
++                return 0;
++            }
++        }
++        return zeros ? (1u << zeros) - 1 + read(zeros) : 0;
++    };
++    read(32);
++    ue(); // seq_parameter_set_id
++    if (nal[1] == 100 && (ue() != 1 || ue() || ue() || read(2)))
++        return nal;
++    ue(); // log2_max_frame_num_minus4
++    if (ue() != 2) // x264 with no reordering
++        return nal;
++    unsigned references = ue();
++    read(1);
++    unsigned width = ue() + 1;
++    unsigned height = ue() + 1;
++    if (!read(1))
++        return nal;
++    read(1);
++    if (read(1)) {
++        for (unsigned i = 0; i < 4; ++i)
++            ue();
++    }
++    if (!read(1) || !valid || !references || references > 16)
++        return nal;
++
++    unsigned pos = gst_bit_reader_get_pos(&bits);
++    rbsp.resize(rbsp.size() + 16);
++    auto put = [&](unsigned value, unsigned count) {
++        while (count--) {
++            auto mask = 0x80 >> (pos % 8);
++            auto& byte = rbsp[pos / 8];
++            if (!(pos % 8))
++                byte = 0;
++            byte = (byte & ~mask) | ((value >> count & 1) ? mask : 0);
++            ++pos;
++        }
++    };
++    auto putUE = [&](unsigned value) {
++        put(value + 1, 2 * std::bit_width(value + 1) - 1);
++    };
++    put(0, 2); // aspect ratio and overscan
++    put(1, 1);
++    put(5, 3); // unspecified video format
++    put(0, 1);
++    put(1, 1);
++    for (unsigned i = 0; i < 3; ++i)
++        put(2, 8);
++    put(0, 5); // chroma location, timing, HRD and pic_struct
++    put(3, 2); // bitstream restriction, motion vectors over boundaries
++    putUE(0);
++    putUE(0);
++    putUE(15);
++    putUE(15);
++    putUE(0); // no frame reordering
++    unsigned buffering = references;
++    if (nal[3] == 30)
++        buffering = std::max(references, std::min(8u, 8100 / width / height));
++    putUE(buffering);
++    put(1, 1);
++    while (pos % 8)
++        put(0, 1);
++
++    Vector<uint8_t> result;
++    unsigned zeros = 0;
++    for (auto byte : rbsp.span().first(pos / 8)) {
++        if (zeros == 2 && byte <= 3) {
++            result.append(3);
++            zeros = 0;
++        }
++        result.append(byte);
++        zeros = byte ? 0 : zeros + 1;
++    }
++    return result;
++}
++
++static Vector<uint8_t> ldsAVCConfiguration(std::span<const uint8_t> data, bool canvasColor, Vector<uint8_t>& parameterSets)
++{
++    parameterSets.clear();
++    if (data.size() < 7 || data[4] != 0xff || data[5] != 0xe1)
++        return data;
++    Vector<uint8_t> result { data.first(6) };
++    auto rest = data.subspan(6);
++    for (unsigned type : { 7, 8 }) {
++        if (type == 8) {
++            if (rest.empty() || rest[0] != 1)
++                return data;
++            result.append(1);
++            rest = rest.subspan(1);
++        }
++        if (rest.size() < 2)
++            return data;
++        size_t size = (rest[0] << 8) | rest[1];
++        rest = rest.subspan(2);
++        if (!size || size > rest.size() || (rest[0] & 31u) != type)
++            return data;
++        auto nal = rest.first(size);
++        auto bytes = type == 7 && canvasColor ? ldsAVCSPS(nal) : Vector<uint8_t> { nal };
++        bytes[0] = 0x20 | type;
++        result.append(bytes.size() >> 8);
++        result.append(bytes.size() & 255);
++        result.append(bytes.span());
++        parameterSets.append(std::span<const uint8_t> { std::array<uint8_t, 4> { 0, 0, 0, 1 } });
++        parameterSets.append(bytes.span());
++        rest = rest.subspan(size);
++    }
++    result.append(rest);
++    if (data[1] == 100 && rest.empty())
++        result.append(std::span<const uint8_t> { std::array<uint8_t, 4> { 0xfd, 0xf8, 0xf8, 0 } });
++    return result;
++}
++
++static Vector<uint8_t> ldsAVCAccessUnit(std::span<const uint8_t> data, bool annexB, bool key, const Vector<uint8_t>& parameterSets)
++{
++    Vector<uint8_t> result;
++    if (key && annexB)
++        result.append(parameterSets.span());
++    while (data.size() >= 5) {
++        size_t size = (static_cast<uint32_t>(data[0]) << 24) | (data[1] << 16) | (data[2] << 8) | data[3];
++        if (!size || size > data.size() - 4)
++            break;
++        auto type = data[4] & 31;
++        if (type >= 1 && type <= 5) {
++            if (annexB)
++                result.append(std::span<const uint8_t> { std::array<uint8_t, 4> { 0, 0, 0, 1 } });
++            else
++                result.append(data.first(4));
++            result.append(data[4] & 0x60 ? 0x20 | type : type);
++            result.append(data.subspan(5, size - 1));
++        }
++        data = data.subspan(size + 4);
++    }
++    return result;
++}
++
+ GStreamerInternalVideoEncoder::GStreamerInternalVideoEncoder(const VideoEncoder::Config& config, VideoEncoder::DescriptionCallback&& descriptionCallback, VideoEncoder::OutputCallback&& outputCallback)
+     : m_config(config)
+     , m_descriptionCallback(WTF::move(descriptionCallback))
+@@ -269,7 +436,12 @@ GStreamerInternalVideoEncoder::GStreamerInternalVideoEncoder(const VideoEncoder:
+ 
+         if (header) {
+             GstMappedBuffer buffer(header, GST_MAP_READ);
+-            configuration.description = buffer.createVector();
++            if (encoder->m_safariAVC) {
++                auto avc = ldsAVCConfiguration(buffer.span<uint8_t>(), configuration.colorSpace->transfer == PlatformVideoTransferCharacteristics::Iec6196621 && configuration.colorSpace->fullRange.value_or(false), encoder->m_parameterSets);
++                if (!encoder->m_config.useAnnexB)
++                    configuration.description = WTF::move(avc);
++            } else
++                configuration.description = buffer.createVector();
+         }
+         encoder->m_descriptionCallback(WTF::move(configuration));
+     }), new ThreadSafeWeakPtr { *this }, [](void* data, GClosure*) {
+@@ -298,6 +470,10 @@ GStreamerInternalVideoEncoder::GStreamerInternalVideoEncoder(const VideoEncoder:
+         GstMappedBuffer encodedImage(outputBuffer, GST_MAP_READ);
+ 
+         VideoEncoder::EncodedFrame encodedFrame { encodedImage.createVector(), isKeyFrame, m_timestamp, m_duration, temporalIndex };
++        if (m_safariAVC)
++            encodedFrame.data = ldsAVCAccessUnit(encodedImage.span<uint8_t>(), m_config.useAnnexB, isKeyFrame, m_parameterSets);
++        if (m_safariWebCodecs && m_isH26x && isKeyFrame)
++            m_lastKeyTimestamp = m_timestamp;
+         m_outputCallback({ WTF::move(encodedFrame) });
+     });
+ }
+@@ -314,10 +490,11 @@ GStreamerInternalVideoEncoder::~GStreamerInternalVideoEncoder()
+ String GStreamerInternalVideoEncoder::initialize(const String& codecName, bool safariWebCodecs)
+ {
+     m_safariWebCodecs = safariWebCodecs;
++    m_safariAVC = safariWebCodecs && codecName.startsWith("avc1."_s);
+     m_isH26x = codecName.startsWith("avc1."_s) || codecName.startsWith("hvc1."_s) || codecName.startsWith("hev1."_s);
+     GST_DEBUG_OBJECT(m_harness->element(), "Initializing encoder for codec %s", codecName.ascii().data());
+     IntSize size { static_cast<int>(m_config.width), static_cast<int>(m_config.height) };
+-    if (!videoEncoderSetCodec(WEBKIT_VIDEO_ENCODER(m_harness->element()), { codecName, m_config.useAnnexB, m_safariWebCodecs }, size, { }, true))
++    if (!videoEncoderSetCodec(WEBKIT_VIDEO_ENCODER(m_harness->element()), { codecName, m_config.useAnnexB && !m_safariAVC, m_safariWebCodecs }, size, { }, true))
+         return "Unable to set encoder format"_s;
+ 
+     applyRates();
+@@ -368,6 +545,8 @@ bool GStreamerInternalVideoEncoder::encode(VideoEncoder::RawFrame&& rawFrame, bo
+     m_timestamp = rawFrame.timestamp;
+     m_duration = rawFrame.duration;
+ 
++    if (m_lastKeyTimestamp && m_timestamp >= *m_lastKeyTimestamp && static_cast<uint64_t>(m_timestamp) - *m_lastKeyTimestamp >= 240 * G_USEC_PER_SEC)
++        shouldGenerateKeyFrame = true;
+     if (shouldGenerateKeyFrame) {
+         GST_INFO_OBJECT(m_harness->element(), "Requesting key-frame!");
+         m_harness->pushEvent(gst_video_event_new_downstream_force_key_unit(GST_CLOCK_TIME_NONE, GST_CLOCK_TIME_NONE, GST_CLOCK_TIME_NONE, FALSE, 1));
+--- a/Source/WebCore/platform/gstreamer/VideoEncoderPrivateGStreamer.cpp
++++ b/Source/WebCore/platform/gstreamer/VideoEncoderPrivateGStreamer.cpp
+@@ -370,6 +370,21 @@ static bool videoEncoderSetEncoder(WebKitVideoEncoder* self, EncoderId encoderId
+     encoderDefinition->setBitrateMode(priv->encoder.get(), priv->bitrateMode);
+     encoderDefinition->setLatencyMode(priv->encoder.get(), priv->latencyMode);
+ 
++    if (safariWebCodecs && encoderId == X264) {
++        // Disable frame threading as well as slice threading. The harness
++        // delivers output with the current input timestamp.
++        auto* structure = gst_caps_get_structure(priv->encodedCaps.get(), 0);
++        auto profile = gstStructureGetString(structure, "profile"_s);
++        bool high = containsIgnoringASCIICase(profile.span(), "high"_s);
++        bool main = containsIgnoringASCIICase(profile.span(), "main"_s);
++        g_object_set(priv->encoder.get(), "threads", 1, "sliced-threads", FALSE, "aud", FALSE,
++            "bframes", 0, "sync-lookahead", 0, "rc-lookahead", 0, "key-int-max", 7200,
++            "cabac", high || main, "dct8x8", high, "option-string", "slices=1:scenecut=0", nullptr);
++        GRefPtr outputCaps = adoptGRef(gst_caps_new_simple("video/x-h264", "stream-format", G_TYPE_STRING, "avc",
++            "profile", G_TYPE_STRING, high ? "high" : main ? "main" : "constrained-baseline", nullptr));
++        g_object_set(priv->outputCapsFilter.get(), "caps", outputCaps.get(), nullptr);
++        g_object_set(priv->parser.get(), "config-interval", 0, nullptr);
++    }
+     if (safariWebCodecs && encoderId == Vp9)
+         g_object_set(priv->encoder.get(), "error-resilient", 0, "frame-parallel-decoding", FALSE, nullptr);
+ 

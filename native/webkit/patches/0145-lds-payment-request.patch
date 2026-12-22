@@ -1,0 +1,169 @@
+Subject: [PATCH] LDS: Convert required payment members and dispatch cancellation details
+
+--- a/Source/WebCore/Modules/applepay/lds/ApplePaySession.idl
++++ b/Source/WebCore/Modules/applepay/lds/ApplePaySession.idl
+@@ -26,14 +26,14 @@
+ // LDS device-lab: Safari's ApplePaySession (WebKit's Modules/applepay/ApplePaySession.idl, Apple Pay JS version 15,
+ // applePayCapabilities of Safari 18+) on a port without PassKit, present only with LDS_APPLE_PAY (native/webkit 0043).
+ // Answer-only: canMakePayments() is the device's answer, and a session that begins is cancelled, as Safari's is when
+-// the person dismisses the payment sheet. The request and update arguments are not converted (any/object).
++// the person dismisses the payment sheet. The constructor converts the required request members before checking activation.
+ [
+     ActiveDOMObject,
+     EnabledByDeprecatedGlobalSetting=LdsApplePayEnabled,
+     Exposed=Window,
+     SkipVTableValidation
+ ] interface ApplePaySession : EventTarget {
+-    [CallWith=CurrentDocument] constructor(unsigned long version, object paymentRequest);
++    [CallWith=CurrentDocument] constructor(unsigned long version, ApplePayPaymentRequest paymentRequest);
+ 
+     const unsigned short STATUS_SUCCESS = 0;
+     const unsigned short STATUS_FAILURE = 1;
+@@ -75,3 +75,19 @@
+ ] dictionary ApplePayPaymentCredentialStatusResponse {
+     required DOMString paymentCredentialStatus;
+ };
++
++dictionary ApplePayRequestBase {
++    required DOMString countryCode;
++    required sequence<DOMString> merchantCapabilities;
++    required sequence<DOMString> supportedNetworks;
++};
++
++dictionary ApplePayLineItem {
++    DOMString amount;
++    DOMString label;
++};
++
++dictionary ApplePayPaymentRequest : ApplePayRequestBase {
++    required DOMString currencyCode;
++    required ApplePayLineItem total;
++};
+--- a/Source/WebCore/Modules/applepay/lds/LDSApplePay.h
++++ b/Source/WebCore/Modules/applepay/lds/LDSApplePay.h
+@@ -60,7 +60,20 @@
+ class ApplePaySession final : public ActiveDOMObject, public EventTarget, public RefCounted<ApplePaySession> {
+     WTF_MAKE_TZONE_ALLOCATED(ApplePaySession);
+ public:
+-    static ExceptionOr<Ref<ApplePaySession>> create(Document&, unsigned version, JSC::Strong<JSC::JSObject>&& paymentRequest);
++    struct RequestBase {
++        String countryCode;
++        Vector<String> merchantCapabilities;
++        Vector<String> supportedNetworks;
++    };
++    struct LineItem {
++        String amount;
++        String label;
++    };
++    struct PaymentRequest : RequestBase {
++        String currencyCode;
++        LineItem total;
++    };
++    static ExceptionOr<Ref<ApplePaySession>> create(Document&, unsigned version, PaymentRequest&&);
+     virtual ~ApplePaySession();
+ 
+     // ContextDestructionObserver.
+--- a/Source/WebCore/Modules/applepay/lds/LDSApplePay.cpp
++++ b/Source/WebCore/Modules/applepay/lds/LDSApplePay.cpp
+@@ -28,6 +28,7 @@
+ 
+ #if !ENABLE(APPLE_PAY)
+ 
++#include "ApplePayCancelEvent.h"
+ #include "ContextDestructionObserverInlines.h"
+ #include "DeprecatedGlobalSettings.h"
+ #include "Document.h"
+@@ -102,9 +103,10 @@
+     return { };
+ }
+ 
++WTF_MAKE_TZONE_ALLOCATED_IMPL(ApplePayCancelEvent);
+ WTF_MAKE_TZONE_ALLOCATED_IMPL(ApplePaySession);
+ 
+-ExceptionOr<Ref<ApplePaySession>> ApplePaySession::create(Document& document, unsigned version, JSC::Strong<JSC::JSObject>&&)
++ExceptionOr<Ref<ApplePaySession>> ApplePaySession::create(Document& document, unsigned version, PaymentRequest&&)
+ {
+     auto canCall = ldsApplePayCanCreateSession(document);
+     if (canCall.hasException())
+@@ -216,13 +218,11 @@
+ 
+     m_state = State::Active;
+     // No payment sheet here: the session is cancelled, as Safari's is when the person dismisses the sheet.
+-    // shortcut: a plain Event, not Safari's ApplePayCancelEvent (sessionError {code: "unknown"}); add that interface
+-    // if a page reads it.
+     queueTaskKeepingObjectAlive(*this, TaskSource::Payment, [](auto& session) {
+         if (session.m_state != State::Active)
+             return;
+         session.m_state = State::Canceled;
+-        session.dispatchEvent(Event::create(eventNames().cancelEvent, Event::CanBubble::No, Event::IsCancelable::No));
++        session.dispatchEvent(ApplePayCancelEvent::create());
+     });
+     return { };
+ }
+--- a/Source/WebCore/Modules/applepay/ApplePayCancelEvent.h
++++ b/Source/WebCore/Modules/applepay/ApplePayCancelEvent.h
+@@ -52,4 +52,30 @@
+ 
+ } // namespace WebCore
+ 
++#else
++
++#include "Event.h"
++
++namespace WebCore {
++
++class ApplePayCancelEvent final : public Event {
++    WTF_MAKE_TZONE_ALLOCATED(ApplePayCancelEvent);
++public:
++    static Ref<ApplePayCancelEvent> create() { return adoptRef(*new ApplePayCancelEvent); }
++
++    struct SessionError {
++        String code;
++        Vector<KeyValuePair<String, String>> info;
++    };
++    SessionError sessionError() const { return { "unknown"_s, { } }; }
++
++private:
++    ApplePayCancelEvent()
++        : Event(EventInterfaceType::ApplePayCancelEvent, "cancel"_s, CanBubble::No, IsCancelable::No)
++    {
++    }
++};
++
++}
++
+ #endif // ENABLE(APPLE_PAY)
+--- a/Source/WebCore/dom/EventInterfaces.in
++++ b/Source/WebCore/dom/EventInterfaces.in
+@@ -56,7 +56,7 @@
+ UIEvents interfaceName=UIEvent
+ WheelEvent
+ XMLHttpRequestProgressEvent
+-ApplePayCancelEvent conditional=APPLE_PAY
++ApplePayCancelEvent
+ ApplePayCouponCodeChangedEvent conditional=APPLE_PAY_COUPON_CODE
+ ApplePayPaymentAuthorizedEvent conditional=APPLE_PAY
+ ApplePayPaymentMethodSelectedEvent conditional=APPLE_PAY
+--- a/Source/WebCore/CMakeLists.txt
++++ b/Source/WebCore/CMakeLists.txt
+@@ -355,6 +355,7 @@
+     Modules/airplay/WebKitPlaybackTargetAvailabilityEvent.idl
+ 
+     Modules/applepay/lds/ApplePaySession.idl
++    Modules/applepay/lds/ApplePayCancelEvent.idl
+     dom/QuotaExceededError.idl
+     Modules/applepay/ApplePayError.idl
+     Modules/applepay/ApplePayErrorCode.idl
+--- /dev/null
++++ b/Source/WebCore/Modules/applepay/lds/ApplePayCancelEvent.idl
+@@ -0,0 +1,10 @@
++[
++    LegacyNoInterfaceObject,
++] interface ApplePayCancelEvent : Event {
++    [CachedAttribute] readonly attribute ApplePaySessionError sessionError;
++};
++
++[JSGenerateToJSObject] dictionary ApplePaySessionError {
++    DOMString code;
++    record<DOMString, DOMString> info;
++};

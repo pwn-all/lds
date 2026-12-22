@@ -1201,10 +1201,15 @@ def device_switches(device: dict[str, Any], have: Collection[str] = ()) -> tuple
             CoreMathML=False,
             TextAreasAreResizable=platform == "mac",
             ServiceWorkerInstallEvent=True,
+            FileSystem=True,
+            AccessHandle=True,
             FileSystemHandleSerialization=True,
             InlineMediaPlaybackRequiresPlaysInlineAttribute=platform == "iphone",
             MediaDataLoadsAutomatically=platform != "iphone",
         )
+        if platform == "iphone" and sys.platform == "linux":
+            # Allow the video presentation path even when the document API is hidden.
+            prefs["VideoFullscreenRequiresElementFullscreen"] = True
     if device.get("device_orientation") in ("ios", "w3c"):
         features.add("device_orientation")
         if device["device_orientation"] == "ios":

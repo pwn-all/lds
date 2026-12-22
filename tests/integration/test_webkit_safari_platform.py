@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+import threading
+from http.server import ThreadingHTTPServer
 
 import pytest
 
@@ -164,3 +166,164 @@ async def test_finger_geometry_and_displacement(url):
         assert [20, 0] in await read(live, "JSON.stringify(moves)")
     finally:
         await live.close()
+
+
+def test_payment_request_conversion_and_cancel(url):
+    script = """
+    const errors = [];
+    for (const value of [{}, {countryCode:"US", supportedNetworks:["visa"], merchantCapabilities:["supports3DS"],
+        currencyCode:"USD"}]) {
+        try { new ApplePaySession(3, value); } catch(e) { errors.push(e.name); }
+    }
+    const s = new ApplePaySession(3, {countryCode:"US",currencyCode:"USD",supportedNetworks:["visa"],
+        merchantCapabilities:["supports3DS"],total:{label:"test",amount:"1.00"}});
+    const event = await new Promise(resolve => { s.oncancel=resolve; s.begin(); });
+    return JSON.stringify([errors,event.type,event.sessionError,event.sessionError === event.sessionError]);
+    """
+    assert test_webkit_safari_apis.apple_pay_page(script, identity("mac")) == [
+        ["TypeError", "TypeError"], "cancel", {"code": "unknown", "info": {}}, True,
+    ]
+
+
+def test_brotli_round_trip_and_invalid_input(url):
+    script = """
+    async function probe(w) {
+        const bytes = Uint8Array.from({length:75000}, (_,i) => i%251);
+        const stream = new w.ReadableStream({start(c) {
+            c.enqueue(bytes.slice(0,100)); c.enqueue(bytes.slice(100)); c.close();
+        }});
+        const encoded = await new w.Response(stream.pipeThrough(new w.CompressionStream("brotli"))).arrayBuffer();
+        const decode = async data => {
+            const chunks = new w.ReadableStream({start(c) {
+                c.enqueue(data.slice(0,1)); c.enqueue(data.slice(1)); c.close();
+            }});
+            return new w.Response(chunks.pipeThrough(new w.DecompressionStream("brotli"))).arrayBuffer();
+        };
+        const result = new Uint8Array(await decode(new Uint8Array(encoded)));
+        return [result.length, result.every((v,i) => v === bytes[i]),
+            await decode(new Uint8Array(encoded.slice(0,-1))).then(()=>false,e=>e.name),
+            await decode(new Uint8Array([...new Uint8Array(encoded),1])).then(()=>false,e=>e.name)];
+    }
+    const code = "(" + probe.toString() + ")(self).then(postMessage.bind(self))";
+    const worker = new Worker(URL.createObjectURL(new Blob([code],{type:"text/javascript"})));
+    const answer = await new Promise((resolve,reject)=>{worker.onmessage=e=>resolve(e.data);worker.onerror=reject;});
+    return JSON.stringify([await probe(window),answer]);
+    """
+    expected = [75000, True, "TypeError", "TypeError"]
+    assert page(url, script, device=identity("mac")) == [expected, expected]
+
+
+class PlatformPage(test_webkit_safari_apis.Page):
+    def do_GET(self):
+        if self.path == "/sw.js":
+            content = b"""let answer;
+                oninstall = e => {answer=[typeof InstallEvent,e.constructor.name,typeof e.addRoutes];self.skipWaiting()};
+                onmessage = e => e.ports[0].postMessage(answer);"""
+            mime = "text/javascript"
+        else:
+            content = b"""<!doctype html><script>
+                const i = document.createElement('input');
+                i.value='ab';i.setSelectionRange(0,1,'none');window.early=i.selectionDirection;
+                </script><input id=field value=abc autofocus>"""
+            mime = "text/html"
+        self.send_response(200)
+        self.send_header("Content-Type", mime)
+        self.send_header("Last-Modified", "Thu, 01 Jan 1970 00:00:00 GMT")
+        self.send_header("Content-Length", str(len(content)))
+        self.end_headers()
+        self.wfile.write(content)
+
+
+@pytest.mark.parametrize("platform", ["mac", "iphone"])
+def test_first_script_autofocus_epoch_and_worker_settings(platform):
+    device = identity(platform)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), PlatformPage)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    script = """
+    const field = document.getElementById("field");
+    const focus = [document.activeElement === field,field.selectionStart,field.selectionEnd];
+    const reg = await navigator.serviceWorker.register("/sw.js");
+    const sw = (await navigator.serviceWorker.ready).active;
+    const ch = new MessageChannel();
+    const install = await new Promise(r => {ch.port1.onmessage=e=>r(e.data); sw.postMessage(1,[ch.port2])});
+    await reg.unregister();
+    const worker = new Worker(URL.createObjectURL(new Blob([
+        'onmessage=e=>postMessage(structuredClone(e.data).kind)'],{type:"text/javascript"})));
+    const root = await navigator.storage.getDirectory();
+    const kind = await new Promise(r=>{worker.onmessage=e=>r(e.data); worker.postMessage(root)});
+    return JSON.stringify([early,focus,Math.abs(Date.parse(document.lastModified)-Date.now()) < 60000,install,kind]);
+    """
+    caret = 0 if platform == "mac" else 3
+    try:
+        assert page(f"http://127.0.0.1:{server.server_port}/", script, device=device) == [
+            "none", [True, caret, caret], True, ["function", "InstallEvent", "function"], "directory",
+        ]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+async def test_mac_click_and_tab_focus(url):
+    live = await webkit.Live.start({}, url, device=identity("mac"))
+    try:
+        await read(live, """document.body.innerHTML = '<input id=a><button style="position:fixed;left:0;top:40px;width:120px;height:40px" id=b>click</button><input id=c>';
+            a.focus(); b.onclick=()=>window.clicked=document.activeElement===b; 1""")
+        for event in ("mouseMoved", "mousePressed", "mouseReleased"):
+            await live.send({"type": "mouse", "event": event, "x": 60, "y": 60, "button": "left"})
+        await asyncio.sleep(0.4)
+        assert await read(live, "JSON.stringify(clicked)") is False
+        await read(live, "a.focus(); 1")
+        for event in ("keyDown", "keyUp"):
+            await live.send({"type": "key", "event": event, "key": "Tab"})
+        await asyncio.sleep(0.4)
+        assert await read(live, "JSON.stringify(document.activeElement.id)") == "c"
+    finally:
+        await live.close()
+
+
+# A synthetic 1000-unit font with 900 ascent, a 500-unit zero and distinct mask glyph
+# advances of 200 (white bullet), 300 (bullet), 400 (square) and 500 (black circle).
+PROBE_WOFF = (
+    "d09GRgABAAAAAAKsAAoAAAAAA9gAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAABPUy8yAAABZAAAADMAAABghRDqH2NtYXAAAAG0AAAARAAA"
+    "AGRGkFJ+Z2x5ZgAAAgwAAAAgAAAAwFAlC8hoZWFkAAAA9AAAADYAAAA2LhnJKmhoZWEAAAEsAAAAHQAAACQD6gNbaG10eAAAAZgAAAAb"
+    "AAAAIA6mAABsb2NhAAAB+AAAABIAAAASAPAAwG1heHAAAAFMAAAAGAAAACAACgAGbmFtZQAAAiwAAABzAAAA2IKD+8hwb3N0AAACoAAA"
+    "AAwAAAAgAAMAAAABAAAAAQAA5bZ1X18PPPUAAwPoAAAAAOdPwysAAAAA50/DKwAAAAAAZAH0AAAAAwACAAAAAAAAeJxjYGRgYG75PwdI"
+    "BjEwMKQAIVAEBXAAAFg6A0oAAAB4nGNgZGBg4GBgYQDRDAxMDGgAAAG0ABF4nGNgZrzKOIGBlYGFgQBoYFBgZGBQgPPtgQBIGag+Y275"
+    "P4eBgbmFIQVNC1AxAEAJB5kAeJxj/MLAwAjEDCeAtA4QT4DwmYMgNABlMgWwAHicY2BgYGJgYGAGYhEgyQimWRgCgLQAEILEDRgq2DQU"
+    "lFQXqJ5Xffb/P6bI/4v/+3/eu//wVsots1syYDNQAABeYxaXAAAADAAYACQAMAA8AEgAVABgAAB4nGNgZACBFMYvDMwMDIaCxoJA5j8e"
+    "BoYhIg4AUawiMXicdcmxDkRQEIXh/3JZBL2tVNtJPME+g6i0JJdGIrmJ99/BFBQ7yUy+MwdImDEcY4jOe0zAS9JlS0GujsUVIcam8sn4"
+    "qANKWrXlzVcdi4fOb5Pr3bKvoz9d30OjgQ7PxoSjl13YWRm5/+u/TfNsfg5fH68AeJxjYGbACwAAfQAE"
+)
+
+
+@pytest.mark.parametrize("platform", ["mac", "ipad"])
+def test_text_controls_with_probe_font(url, platform):
+    script = """
+    const face = new FontFace("Probe","url(data:font/woff;base64,FONT)");
+    document.fonts.add(await face.load());
+    const s = document.body.appendChild(document.createElement("span"));
+    s.textContent = "x"; s.style.cssText = "display:inline-block;font:20px Probe";
+    const masks = ["circle","disc","square"].map(m => (s.style.webkitTextSecurity=m,s.offsetWidth));
+    const i = document.body.appendChild(document.createElement("input"));
+    i.style.cssText = "appearance:none;padding:0;border:0;font:20px Probe";
+    i.size=10; const first=i.offsetWidth; i.size=20;
+    return JSON.stringify([masks,2*first-i.offsetWidth]);
+    """.replace("FONT", PROBE_WOFF)
+    masks, extra = page(url, script, device=identity(platform))
+    assert masks == ([4, 6, 8] if platform == "mac" else [10, 10, 10])
+    assert extra == pytest.approx(10 if platform == "mac" else 2, abs=1)
+
+
+@pytest.mark.parametrize("platform", ["mac", "iphone"])
+def test_source_buffer_initial_budget(url, platform):
+    script = """
+    const video = document.body.appendChild(document.createElement("video"));
+    video.disableRemotePlayback = true;
+    const source = new ManagedMediaSource();
+    const open = new Promise(resolve => source.onsourceopen=resolve);
+    video.src = URL.createObjectURL(source); await open;
+    const sb = source.addSourceBuffer('video/mp4; codecs="avc1.42E01E"');
+    try {sb.appendBuffer(new Uint8Array(8*1024*1024));return JSON.stringify("accepted");}
+    catch(e) {return JSON.stringify(e.name);}
+    """
+    assert page(url, script, device=identity(platform)) == ("accepted" if platform == "mac" else "QuotaExceededError")

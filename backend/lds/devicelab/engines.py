@@ -1819,11 +1819,11 @@ def webkit_device(docs: dict[str, DeviceSnapshotDoc], env: dict[str, Any] | None
         if modern:
             out["safari27"] = plat
         if version >= (27, 0) or modern:
-            caps = docs.get("capabilities") or doc
-            wheel = caps.value("capabilities", "wheel")
+            surface_doc = docs.get("capabilities") or doc
+            wheel = surface_doc.value("capabilities", "wheel")
             if isinstance(wheel, dict) and isinstance(wheel.get("direction_inverted_from_device"), bool):
                 out["natural_scroll"] = wheel["direction_inverted_from_device"]
-            colors = caps.value("capabilities", "apple_system_colors")
+            colors = surface_doc.value("capabilities", "apple_system_colors")
             if isinstance(colors, dict):
                 out["focus_colors"] = {
                     scheme: palette["-webkit-focus-ring-color"]

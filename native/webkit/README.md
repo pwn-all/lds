@@ -11,7 +11,7 @@ About 10 CPU hours and 30 GB of disk. Enable the `deb-src` entries of your APT s
 
 ```sh
 sudo apt build-dep webkit2gtk
-sudo apt install cargo libssl-dev python3-jinja2 python3-cairo python3-gi-cairo ninja-build
+sudo apt install cargo libssl-dev libbrotli-dev python3-jinja2 python3-cairo python3-gi-cairo ninja-build
 cargo install cargo-c --version 0.10.13 --locked --bin cargo-cinstall
 sudo install -m 0755 "${CARGO_HOME:-$HOME/.cargo}/bin/cargo-cinstall" /usr/local/bin/
 sudo native/webkit/build.sh
@@ -126,3 +126,7 @@ Patches 0139–0144 apply Cocoa focus and editing conventions, iOS input and med
 cache limits, and CJK and Arabic font choices. The GTK touch sequence uses `touch_input` radius and force
 when supplied and otherwise uses 12 CSS pixels and 0.45. Mac smooth scrolling assumes natural scrolling
 unless disabled by the device. The input deltas already describe the requested motion.
+
+Patch 0145 converts the required Apple Pay request fields and reports the error of a dismissed session.
+Patch 0146 links the GTK build to libbrotlienc and libbrotlidec for Safari 27 compression streams.
+Run `tests/integration/test_webkit_safari_platform.py` against the new installation.

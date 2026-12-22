@@ -27,6 +27,7 @@ def test_safari_platform(base, values, expected):
     assert prefs["TextAreasAreResizable"] is (expected == "mac")
     assert prefs["InlineMediaPlaybackRequiresPlaysInlineAttribute"] is (expected == "iphone")
     assert prefs["MediaDataLoadsAutomatically"] is (expected != "iphone")
+    assert prefs["FileSystem"] and prefs["AccessHandle"]
     assert prefs["ServiceWorkerInstallEvent"] and prefs["FileSystemHandleSerialization"]
     assert not prefs["CoreMathML"] and not prefs["CSSTextTransformMathAuto"] and not prefs["LegacyWebRTCOfferOptions"]
 
@@ -66,3 +67,11 @@ def test_pointer_settings_follow_the_identity():
     assert webkit.engine_env(env, device=mac, features=have)["LDS_NATURAL_SCROLL"] == "1"
     assert "LDS_NATURAL_SCROLL" not in webkit.engine_env(env, device=dict(mac, natural_scroll=False), features=have)
     assert not webkit.device_switches(mac)[1]["TabsToLinks"]
+
+
+def test_phone_video_presentation_preserves_hidden_document_api(monkeypatch):
+    monkeypatch.setattr(webkit.sys, "platform", "linux")
+    device = {"safari_platform": "iphone", "key_features": {"FullScreen": False, "FileSystem": False}}
+    prefs = webkit.device_switches(device, {"safari27"})[1]
+    assert not prefs["FullScreen"] and prefs["VideoFullscreenRequiresElementFullscreen"]
+    assert not prefs["FileSystem"]

@@ -446,6 +446,7 @@ APPLE_MATH = "apple"  # lds-math/libapple.so: with Apple silicon's acosh, asinh 
 # 0180's math_library_apple: 0028's ldsMathLibrary=apple, Math.hypot and CSS hypot() as Apple silicon computes them.
 MANIFEST_FEATURES = frozenset({"apple_icu", "math_library_apple", "form_control_metrics", "capture_speakers",
                                "webgpu_swiftshader",
+                               "safari_webcodecs",
                                "safari_push", "webgpu_gpu_process", "webgl_gpu_process", "capture_groups",
                                "noise_audio_realtime", "profile_noise_v3", "profile_noise_v4", "noise_webgl_export",
                                "webgpu_external_video", "camera_controls", "noise_readback_webgl",

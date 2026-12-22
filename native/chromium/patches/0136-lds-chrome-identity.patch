@@ -78,31 +78,14 @@ LDS-Features: href_translate ice_ports
  #include "net/base/net_errors.h"
  
  namespace net {
-@@ -46,6 +48,36 @@
+@@ -46,6 +48,19 @@
      }
    }
  
-+  // The P2P factory alone requests a range. A specific port (including
-+  // enterprise WebRTC port policy) still wins over ephemeral allocation.
++  // The P2P factory alone requests a range. A specific port (enterprise WebRTC
++  // port policy) still wins. The kernel's own choice (IP_LOCAL_PORT_RANGE too)
++  // never leaves ip_local_port_range, whose top may be below the range's.
 +  if (ice_low_ && !address.port()) {
-+#if BUILDFLAG(IS_LINUX)
-+    if (socket_.SetLocalPortRange(ice_low_, ice_high_)) {
-+      rv = socket_.Bind(address);
-+      if (rv == OK) {
-+        // The kernel may ignore bounds outside its namespace's range.
-+        IPEndPoint local;
-+        if (socket_.GetLocalAddress(&local) == OK &&
-+            local.port() >= ice_low_ && local.port() <= ice_high_) {
-+          return OK;
-+        }
-+        socket_.Close();
-+        rv = socket_.Open(address.GetFamily());
-+        if (rv != OK) {
-+          return rv;
-+        }
-+      }
-+    }
-+#endif
 +    for (int attempt = 0; attempt < 64; ++attempt) {
 +      rv = socket_.Bind(IPEndPoint(
 +          address.address(), base::RandIntInclusive(ice_low_, ice_high_)));
@@ -115,34 +98,3 @@ LDS-Features: href_translate ice_ports
    return socket_.Bind(address);
  }
  
---- a/net/socket/udp_socket_posix.h
-+++ b/net/socket/udp_socket_posix.h
-@@ -86,6 +86,9 @@
-   // only used on a server. Should be called after Open().
-   // Returns a net error code.
-   int Bind(const IPEndPoint& address);
-+#if BUILDFLAG(IS_LINUX)
-+  bool SetLocalPortRange(uint16_t low, uint16_t high);
-+#endif
- 
-   // Closes the socket.
-   void Close();
---- a/net/socket/udp_socket_posix.cc
-+++ b/net/socket/udp_socket_posix.cc
-@@ -686,6 +686,16 @@
-   remote_address_ = std::make_unique<IPEndPoint>(target_address);
-   return rv;
- }
-+
-+#if BUILDFLAG(IS_LINUX)
-+bool UDPSocketPosix::SetLocalPortRange(uint16_t low, uint16_t high) {
-+  // IP_LOCAL_PORT_RANGE (Linux 6.3), also with older sysroot headers.
-+  constexpr int kLocalPortRange = 51;
-+  const uint32_t range = (static_cast<uint32_t>(high) << 16) | low;
-+  return setsockopt(socket_, IPPROTO_IP, kLocalPortRange, &range,
-+                    sizeof(range)) == 0;
-+}
-+#endif
- 
- int UDPSocketPosix::Bind(const IPEndPoint& address) {
-   DCHECK_NE(socket_, kInvalidSocket);

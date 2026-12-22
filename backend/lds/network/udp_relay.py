@@ -46,7 +46,6 @@ import secrets
 import socket
 import ssl
 import struct
-import sys
 import time
 import urllib.parse
 from collections.abc import Awaitable, Callable
@@ -139,18 +138,8 @@ class _PlainProto(asyncio.DatagramProtocol):
 
 
 def _bind_apple_udp(sock: socket.socket) -> None:
-    """Bind a WebKit relay's direct socket in the Apple ephemeral range, including in a network namespace."""
-    if hasattr(socket, "SOL_IP") and sys.platform.startswith("linux"):
-        try:
-            # Linux 6.3 IP_LOCAL_PORT_RANGE. The option only narrows the namespace's range.
-            sock.setsockopt(socket.SOL_IP, getattr(socket, "IP_LOCAL_PORT_RANGE", 51), struct.pack("=HH", 49152, 65535))
-            sock.bind(("", 0))
-        except OSError:
-            pass
-        else:
-            if sock.getsockname()[1] < 49152:
-                raise OSError(errno.EADDRNOTAVAIL, "UDP port outside the requested range")
-            return
+    """Bind a WebKit relay's direct socket to a random port of the Apple ephemeral range, also in a network namespace:
+    the kernel's own choice (IP_LOCAL_PORT_RANGE too) never leaves ip_local_port_range, whose top may be 60999."""
     for _ in range(64):
         try:
             sock.bind(("", 49152 + secrets.randbelow(16384)))

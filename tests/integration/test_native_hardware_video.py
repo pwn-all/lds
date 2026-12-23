@@ -500,7 +500,8 @@ async def test_a_small_file_is_decoded_in_software(browser):
               const b = m.addSourceBuffer(TYPE); b.appendBuffer(await blob.arrayBuffer());
               await new Promise(f => b.onupdateend = f); m.endOfStream(); }
             else v.src = URL.createObjectURL(blob);
-            await v.play(); const f = new VideoFrame(v), out = [f.format, f.colorSpace.fullRange]; f.close(); v.remove(); return out };
+            const shown = new Promise(f => v.requestVideoFrameCallback(f)); await v.play(); await shown;
+            const f = new VideoFrame(v), out = [f.format, f.colorSpace.fullRange]; f.close(); v.remove(); return out };
           const small = await record(320, 240), big = await record(640, 480);
           return [await format(small), await format(small, true), await format(big)];
         })()""".replace("TYPE", json.dumps('video/mp4; codecs="avc1.42001f"')),

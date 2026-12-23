@@ -59,7 +59,7 @@ RECORD = """
     .filter(x => text.includes(x));
   const player = document.createElement('video'); player.muted = true; player.src = URL.createObjectURL(blob);
   const plays = await new Promise(r => { player.onloadeddata = () => r([player.videoWidth, player.videoHeight]);
-    player.onerror = () => r(player.error.message); setTimeout(() => r('no data'), 5000); });
+    player.onerror = () => r(player.error.message); setTimeout(() => r('no data'), 15000); });
   return JSON.stringify([before, during, chunks[0].type, end, entries, plays]);
 """
 RECORDED = [

@@ -106,10 +106,12 @@ def tiny_tree(src):
         (src / f).chmod(0o755)
     for d in ("third_party/rust-toolchain", "build/linux/debian_bullseye_amd64-sysroot"):
         (src / d).mkdir(parents=True)
-    # zxing-cpp counts as unpacked when its marker holds build.sh's pin (else a 46 MB+ download from GitHub per test)
-    zxing_pin = re.search(r"^ZXING_SHA256=(\w+)$", (REPO / "native/chromium/build.sh").read_text(), re.M).group(1)
-    (src / "third_party/lds_zxing/src").mkdir(parents=True)
-    (src / "third_party/lds_zxing/src/.lds-sha256").write_text(zxing_pin + "\n")
+    # zxing-cpp and kvazaar count as unpacked when their markers hold build.sh's pins (else downloads from GitHub)
+    script = (REPO / "native/chromium/build.sh").read_text()
+    for name in ("zxing", "kvazaar"):
+        pin = re.search(rf"^{name.upper()}_SHA256=(\w+)$", script, re.M).group(1)
+        (src / f"third_party/lds_{name}/src").mkdir(parents=True)
+        (src / f"third_party/lds_{name}/src/.lds-sha256").write_text(pin + "\n")
     (src / "a.txt").write_text("one\ntwo\nthree\n")
     (src / "b.txt").write_text(B_TXT)
 

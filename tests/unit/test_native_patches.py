@@ -372,6 +372,22 @@ def test_the_barcode_decoder_is_the_pinned_zxing_cpp_release():
     assert not [f for f in sources if re.search(r"Writer|Encoder|libzint|ZXingC\.cpp", f)]  # readers only
 
 
+def test_the_hevc_encoder_is_the_pinned_kvazaar_release():
+    """Patch 0196 builds kvazaar from the archive build.sh pins: one version in build.sh, version.h and
+    README.chromium, its license named, and a source list only of that archive's src and the patch's own file."""
+    script = (NATIVE / "build.sh").read_text(encoding="utf-8")
+    version = re.search(r"\nKVAZAAR_VERSION=(\d+\.\d+\.\d+)\n", script)[1]
+    assert re.search(r"\nKVAZAAR_SHA256=[0-9a-f]{64}\n", script)
+    assert 'echo "$KVAZAAR_SHA256  $DL/kvazaar.tar.gz" | sha256sum -c -' in script
+    files = DIFFS[patch_with("hevc_encoder")]
+    assert f"#define KVZ_VERSION {version}" in files["third_party/lds_kvazaar/version.h"][1]
+    assert f"Version: {version}" in files["third_party/lds_kvazaar/README.chromium"][1]
+    assert "kvazaar (BSD-3-Clause)" in (REPO / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
+    build = "\n".join(files["third_party/lds_kvazaar/BUILD.gn"][1])
+    sources = re.findall(r'"([^"]+\.c)"', build)
+    assert sources and all(f.startswith("src/src/") or f == "lds_kvazaar.c" for f in sources)
+
+
 READBACK = "lds-farbling-readback"  # the opt-in: getImageData noised too
 
 

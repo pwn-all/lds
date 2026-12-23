@@ -260,9 +260,9 @@ def checkout(tmp_path, monkeypatch):
     (src / "out/gn-bin/gn").write_text('#!/bin/sh\ntouch "$2/build.ninja"\n')
     for d in ("third_party/rust-toolchain", "build/linux/debian_bullseye_amd64-sysroot"):
         (src / d).mkdir(parents=True)
-    zxing = src / "third_party/lds_zxing/src"  # patch 0061's zxing-cpp, already unpacked at the pinned archive
-    zxing.mkdir(parents=True)
-    (zxing / ".lds-sha256").write_text(ZXING_SHA256 + "\n")
+    for name, pin in PINS.items():  # patch 0061's zxing-cpp and 0196's kvazaar, already unpacked at the pinned archives
+        (src / f"third_party/lds_{name}/src").mkdir(parents=True)
+        (src / f"third_party/lds_{name}/src/.lds-sha256").write_text(pin + "\n")
     (src / "third_party/hyphenation-patterns/hyb").mkdir(parents=True)  # patch 0144's, copied next to the browser
     for f in ("hyb/hyph-en-us.hyb", "LICENSE"):
         (src / "third_party/hyphenation-patterns" / f).write_text("x")
@@ -289,7 +289,10 @@ def checkout(tmp_path, monkeypatch):
     return here, src, bin_dir
 
 
-ZXING_SHA256 = (REPO / "native/chromium/build.sh").read_text().split("ZXING_SHA256=")[1].split()[0]
+PINS = {
+    name: (REPO / "native/chromium/build.sh").read_text().split(f"{name.upper()}_SHA256=")[1].split()[0]
+    for name in ("zxing", "kvazaar")
+}
 
 
 def build(here: Path, *, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
@@ -337,11 +340,12 @@ def test_build_sh_rebuilds_a_changed_patch_without_extracting_the_tree_again(che
     assert (here.parents[2] / "ninja.log").read_text() == "built\nbuilt\n"
 
 
-def test_zxing_cpp_comes_from_its_pinned_archive_or_not_at_all(checkout):
-    """Patch 0061's decoder: a tree without the pinned zxing-cpp downloads the release archive and stops before any
-    patch or ninja when its SHA-256 is not the pinned one, keeping what it had."""
+@pytest.mark.parametrize("name", PINS)
+def test_a_library_comes_from_its_pinned_archive_or_not_at_all(checkout, name):
+    """zxing-cpp and kvazaar: a tree without the pinned release downloads its archive and stops before any patch or
+    ninja when its SHA-256 is not the pinned one, keeping what it had."""
     here, src, bin_dir = checkout
-    stamp = src / "third_party/lds_zxing/src/.lds-sha256"
+    stamp = src / f"third_party/lds_{name}/src/.lds-sha256"
     stamp.write_text("an older pin\n")
     (bin_dir / "curl").write_text('#!/bin/sh\nwhile [ "$1" != -o ]; do shift; done\necho tampered > "$2"\n')
     r = build(here)

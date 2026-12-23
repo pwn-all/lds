@@ -161,6 +161,18 @@ def test_description_names_each_sender_as_libwebrtc_does(signalling):
     assert "a=setup:actpass" in offer and "a=setup:active" in answer
 
 
+def test_a_later_fingerprint_is_compared_too(signalling):
+    """The certificate the peer has shown is not that of the new description: the call ends."""
+    scenario = """a.addTrack(t, stream); await negotiate(a, b); await flows(1, 0); const before = b.connectionState;
+        await a.setLocalDescription(); await b.setRemoteDescription(a.localDescription); await b.setLocalDescription();
+        const sdp = b.localDescription.sdp.replace(/a=fingerprint:sha-256 (..)/g, (_, x) => `a=fingerprint:sha-256 ${x === '00' ? '01' : '00'}`);
+        await a.setRemoteDescription({type: 'answer', sdp}).catch(e => out.refused = e.name);
+        for (let i = 0; i < 50 && a.connectionState === 'connected'; ++i) await sleep(100);
+        out.states = [before, a.connectionState, a.getSenders()[0].transport.state];"""
+    got = loopback(signalling, scenario)
+    assert got["states"] == ["connected", "failed", "failed"] and "refused" not in got
+
+
 STATS = """
 const ac = new AudioContext(), d = ac.createMediaStreamDestination(), o = ac.createOscillator();
 o.connect(d); o.start(); ac.resume();

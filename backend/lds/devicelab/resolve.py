@@ -2623,6 +2623,20 @@ class _Builder:
         self._identity()
         self._media_hw()
         self._apis()
+        # Another host's WebKit takes its own (engines.NOT_APPLIED).
+        if not self.webkit_session or sys.platform == "linux":
+            self._appearance()
+        if not self.webkit_session:
+            self._inputs()
+            if self.val("browser", "engine") == "blink":
+                self._surfaces()
+                self._platform()
+                self._webrtc_ice()
+                self._trust_anchor_ids()
+                self._privacy_defaults()
+        self.compared("browser")
+
+    def _appearance(self):
         # prefers-reduced-motion: the device's, else a device's default; never this host's (an RDP session: reduce)
         motion = self.val("browser", "reduced_motion")
         known = isinstance(motion, bool)
@@ -2638,15 +2652,6 @@ class _Builder:
         self.setenv(
             "browser", "browser.color_scheme", "color_scheme", scheme, look, COLOR_SCHEME_REASON.format(how=how)
         )
-        if not self.webkit_session:
-            self._inputs()
-            if self.val("browser", "engine") == "blink":
-                self._surfaces()
-                self._platform()
-                self._webrtc_ice()
-                self._trust_anchor_ids()
-                self._privacy_defaults()
-        self.compared("browser")
 
     def _privacy_defaults(self) -> None:
         """What the device's browser sets by default where stock Chrome does not (Vanadium's patches): Do Not Track

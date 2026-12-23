@@ -7,25 +7,31 @@ description: a connection with another one fails on both sides.
 
 --- a/ext/dtls/gstdtlsagent.c
 +++ b/ext/dtls/gstdtlsagent.c
-@@ -198,8 +198,20 @@
+@@ -198,8 +198,25 @@
  
    SSL_CTX_set_verify_depth (priv->ssl_context, 2);
    SSL_CTX_set_tlsext_use_srtp (priv->ssl_context, "SRTP_AES128_CM_SHA1_80");
-+  /* LDS: what libwebrtc asks BoringSSL for */
-+  SSL_CTX_set_min_proto_version (priv->ssl_context, DTLS1_2_VERSION);
-+  SSL_CTX_set_options (priv->ssl_context, SSL_OP_NO_ENCRYPT_THEN_MAC);
-   SSL_CTX_set_cipher_list (priv->ssl_context,
+-  SSL_CTX_set_cipher_list (priv->ssl_context,
 -      "ALL:!ADH:!LOW:!EXP:!MD5:@STRENGTH");
-+      "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:"
-+      "ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:"
-+      "ECDHE-ECDSA-AES128-SHA:ECDHE-RSA-AES128-SHA:"
-+      "ECDHE-ECDSA-AES256-SHA:ECDHE-RSA-AES256-SHA:"
-+      "AES128-GCM-SHA256:AES128-SHA:AES256-SHA:@SECLEVEL=0");
-+  SSL_CTX_set1_groups_list (priv->ssl_context, "X25519:P-256:P-384");
-+  SSL_CTX_set1_sigalgs_list (priv->ssl_context,
-+      "ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256:rsa_pkcs1_sha256:"
-+      "ecdsa_secp384r1_sha384:rsa_pss_rsae_sha384:rsa_pkcs1_sha384:"
-+      "rsa_pss_rsae_sha512:rsa_pkcs1_sha512:rsa_pkcs1_sha1");
++  if (g_getenv ("LDS_SAFARI_RTC")) {
++    /* LDS: what libwebrtc asks BoringSSL for */
++    SSL_CTX_set_min_proto_version (priv->ssl_context, DTLS1_2_VERSION);
++    SSL_CTX_set_options (priv->ssl_context, SSL_OP_NO_ENCRYPT_THEN_MAC);
++    SSL_CTX_set_cipher_list (priv->ssl_context,
++        "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:"
++        "ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:"
++        "ECDHE-ECDSA-AES128-SHA:ECDHE-RSA-AES128-SHA:"
++        "ECDHE-ECDSA-AES256-SHA:ECDHE-RSA-AES256-SHA:"
++        "AES128-GCM-SHA256:AES128-SHA:AES256-SHA:@SECLEVEL=0");
++    SSL_CTX_set1_groups_list (priv->ssl_context, "X25519:P-256:P-384");
++    SSL_CTX_set1_sigalgs_list (priv->ssl_context,
++        "ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256:rsa_pkcs1_sha256:"
++        "ecdsa_secp384r1_sha384:rsa_pss_rsae_sha384:rsa_pkcs1_sha384:"
++        "rsa_pss_rsae_sha512:rsa_pkcs1_sha512:rsa_pkcs1_sha1");
++  } else {
++    SSL_CTX_set_cipher_list (priv->ssl_context,
++        "ALL:!ADH:!LOW:!EXP:!MD5:@STRENGTH");
++  }
    SSL_CTX_set_read_ahead (priv->ssl_context, 1);
  #if (OPENSSL_VERSION_NUMBER >= 0x1000200fL) && (OPENSSL_VERSION_NUMBER < 0x10100000L)
    SSL_CTX_set_ecdh_auto (priv->ssl_context, 1);
@@ -63,17 +69,20 @@ description: a connection with another one fails on both sides.
  gst_dtls_certificate_set_property (GObject * object, guint prop_id,
      const GValue * value, GParamSpec * pspec)
  {
-@@ -156,7 +181,8 @@
+@@ -156,7 +181,11 @@
        if (pem) {
          init_from_pem_string (self, pem);
        } else {
 -        init_generated (self);
 +        /* LDS: before the caller's certificate comes; an RSA key takes long */
-+        init_generated_ec (self);
++        if (g_getenv ("LDS_SAFARI_RTC"))
++          init_generated_ec (self);
++        else
++          init_generated (self);
        }
        break;
      default:
-@@ -343,7 +369,9 @@
+@@ -343,7 +372,9 @@
      return;
    }
  
@@ -84,6 +93,52 @@ description: a connection with another one fails on both sides.
  }
  
  gchar *
+--- a/ext/dtls/gstdtlsconnection.c
++++ b/ext/dtls/gstdtlsconnection.c
+@@ -577,6 +577,29 @@
+ }
+ 
+ void
++gst_dtls_connection_fail (GstDtlsConnection * self)
++{
++  gboolean notify_state;
++
++  g_return_if_fail (GST_IS_DTLS_CONNECTION (self));
++
++  g_mutex_lock (&self->priv->mutex);
++  self->priv->is_alive = FALSE;
++  g_cond_signal (&self->priv->condition);
++  notify_state =
++      self->priv->connection_state != GST_DTLS_CONNECTION_STATE_CLOSED
++      && self->priv->connection_state != GST_DTLS_CONNECTION_STATE_FAILED;
++  if (notify_state)
++    self->priv->connection_state = GST_DTLS_CONNECTION_STATE_FAILED;
++  g_mutex_unlock (&self->priv->mutex);
++
++  if (notify_state) {
++    g_object_notify_by_pspec (G_OBJECT (self),
++        properties[PROP_CONNECTION_STATE]);
++  }
++}
++
++void
+ gst_dtls_connection_set_send_callback (GstDtlsConnection * self,
+     GstDtlsConnectionSendCallback callback, gpointer user_data,
+     GDestroyNotify destroy_notify)
+--- a/ext/dtls/gstdtlsconnection.h
++++ b/ext/dtls/gstdtlsconnection.h
+@@ -110,6 +110,11 @@
+  */
+ void gst_dtls_connection_close(GstDtlsConnection *);
+ 
++/*
++ * LDS: ends the connection as failed.
++ */
++void gst_dtls_connection_fail(GstDtlsConnection *);
++
+ 
+ typedef gboolean (*GstDtlsConnectionSendCallback) (GstDtlsConnection * connection, gconstpointer data, gsize length, gpointer user_data);
+ 
 --- a/ext/dtls/gstdtlsdec.c
 +++ b/ext/dtls/gstdtlsdec.c
 @@ -27,6 +27,9 @@
@@ -104,7 +159,15 @@ description: a connection with another one fails on both sides.
    NUM_PROPERTIES
  };
  
-@@ -181,6 +185,12 @@
+@@ -99,6 +103,7 @@
+ 
+ static void on_key_received (GstDtlsConnection *, gpointer key, guint cipher,
+     guint auth, GstDtlsDec *);
++static void set_peer_fingerprint (GstDtlsDec * self, const gchar *);
+ static gboolean on_peer_certificate_received (GstDtlsConnection *, gchar * pem,
+     GstDtlsDec *);
+ static GstFlowReturn sink_chain (GstPad *, GstObject * parent, GstBuffer *);
+@@ -181,6 +186,12 @@
        GST_DTLS_TYPE_CONNECTION_STATE,
        GST_DTLS_CONNECTION_STATE_NEW, G_PARAM_READABLE | G_PARAM_STATIC_STRINGS);
  
@@ -117,7 +180,7 @@ description: a connection with another one fails on both sides.
    g_object_class_install_properties (gobject_class, NUM_PROPERTIES, properties);
  
    gst_element_class_add_static_pad_template (element_class, &src_template);
-@@ -232,6 +242,7 @@
+@@ -232,6 +243,7 @@
  
    g_free (self->peer_pem);
    self->peer_pem = NULL;
@@ -125,20 +188,17 @@ description: a connection with another one fails on both sides.
  
    g_mutex_clear (&self->src_mutex);
  
-@@ -280,6 +291,12 @@
+@@ -280,6 +292,9 @@
          create_connection (self, self->connection_id);
        }
        break;
 +    case PROP_PEER_FINGERPRINT:
-+      GST_OBJECT_LOCK (self);
-+      g_free (self->peer_fingerprint);
-+      self->peer_fingerprint = g_value_dup_string (value);
-+      GST_OBJECT_UNLOCK (self);
++      set_peer_fingerprint (self, g_value_get_string (value));
 +      break;
      default:
        G_OBJECT_WARN_INVALID_PROPERTY_ID (self, prop_id, pspec);
    }
-@@ -448,12 +465,60 @@
+@@ -448,19 +463,84 @@
    g_signal_emit (self, signals[SIGNAL_ON_KEY_RECEIVED], 0);
  }
  
@@ -179,26 +239,55 @@ description: a connection with another one fails on both sides.
 +  return ret;
 +}
 +
++/* LDS: a value that comes after the handshake, the first or another one, is
++ * compared with the certificate the peer has shown */
++static void
++set_peer_fingerprint (GstDtlsDec * self, const gchar * fingerprint)
++{
++  gboolean accepted;
++
++  GST_OBJECT_LOCK (self);
++  g_free (self->peer_fingerprint);
++  self->peer_fingerprint = g_strdup (fingerprint);
++  accepted = !fingerprint || !self->peer_pem
++      || has_fingerprint (self->peer_pem, fingerprint);
++  GST_OBJECT_UNLOCK (self);
++  if (!accepted && self->connection) {
++    GST_WARNING_OBJECT (self, "The peer has another certificate than it said");
++    gst_dtls_connection_fail (self->connection);
++  }
++}
++
  static gboolean
  on_peer_certificate_received (GstDtlsConnection * connection, gchar * pem,
      GstDtlsDec * self)
  {
+-  g_return_val_if_fail (GST_IS_DTLS_DEC (self), TRUE);
 +  gboolean accepted;
-+
-   g_return_val_if_fail (GST_IS_DTLS_DEC (self), TRUE);
  
+-  GST_DEBUG_OBJECT (self, "Received peer certificate PEM: \n%s", pem);
++  g_return_val_if_fail (GST_IS_DTLS_DEC (self), TRUE);
+ 
+-  if (self->peer_pem != NULL) {
 +  GST_OBJECT_LOCK (self);
 +  accepted = !self->peer_fingerprint
 +      || has_fingerprint (pem, self->peer_fingerprint);
++  if (accepted) {
+     g_free (self->peer_pem);
+-    self->peer_pem = NULL;
++    self->peer_pem = g_strdup (pem);
++  }
 +  GST_OBJECT_UNLOCK (self);
 +  if (!accepted) {
 +    GST_WARNING_OBJECT (self, "The peer has another certificate than it said");
 +    return FALSE;
-+  }
+   }
+-  self->peer_pem = g_strdup (pem);
 +
-   GST_DEBUG_OBJECT (self, "Received peer certificate PEM: \n%s", pem);
++  GST_DEBUG_OBJECT (self, "Received peer certificate PEM: \n%s", pem);
  
-   if (self->peer_pem != NULL) {
+   g_object_notify_by_pspec (G_OBJECT (self), properties[PROP_PEER_PEM]);
+ 
 --- a/ext/dtls/gstdtlsdec.h
 +++ b/ext/dtls/gstdtlsdec.h
 @@ -59,6 +59,7 @@

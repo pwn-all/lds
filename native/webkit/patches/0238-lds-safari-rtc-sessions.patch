@@ -8489,7 +8489,7 @@ Subject: [PATCH] LDS: hold a call's sessions, descriptions and statistics as Saf
  platform/graphics/gstreamer/PlatformDisplayGStreamer.cpp
 --- /dev/null
 +++ b/Source/WebCore/platform/graphics/gstreamer/LDSLibaomEncoder.cpp
-@@ -0,0 +1,395 @@
+@@ -0,0 +1,399 @@
 +// LDS (0243): Safari's AV1 encoder of WebCodecs. See LDSLibaomEncoder.h.
 +#include "config.h"
 +#include "LDSLibaomEncoder.h"
@@ -8580,6 +8580,7 @@ Subject: [PATCH] LDS: hold a call's sessions, descriptions and statistics as Saf
 +    bool m_isInitialized { false };
 +    bool m_hasEncoded { false };
 +    bool m_shouldDescribe { true };
++    bool m_hasRates { false };
 +    std::atomic<bool> m_isClosed { false };
 +    std::optional<PlatformVideoColorSpace> m_colorSpace;
 +};
@@ -8694,6 +8695,7 @@ Subject: [PATCH] LDS: hold a call's sessions, descriptions and statistics as Saf
 +    auto sum = std::accumulate(rates.begin(), rates.end(), static_cast<uint64_t>(0));
 +    if (!sum || (m_config.frameRate && m_config.frameRate < 1))
 +        return;
++    m_hasRates = true;
 +    m_settings.rc_target_bitrate = sum / 1000;
 +    if (auto layers = layerCount(); layers > 1) {
 +        uint64_t rate = 0;
@@ -8766,6 +8768,8 @@ Subject: [PATCH] LDS: hold a call's sessions, descriptions and statistics as Saf
 +
 +ASCIILiteral LDSLibaomContext::encode(VideoEncoder::RawFrame&& rawFrame, bool shouldGenerateKeyFrame)
 +{
++    if (!m_hasRates)
++        return "Encoder task failed"_s;
 +    PlatformVideoColorSpace colorSpace;
 +    auto sample = picture(downcast<VideoFrameGStreamer>(rawFrame.frame.get()), colorSpace);
 +    if (!sample)

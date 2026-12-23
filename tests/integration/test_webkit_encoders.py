@@ -41,6 +41,22 @@ ENCODE = """
 """
 
 
+# The numbers in some of those pictures: [timestamp's, picture's]
+DECODE = """
+  const chunks = %s, frames = [], seen = []; let failed = null;
+  const canvas = document.createElement('canvas'); canvas.width = 640; canvas.height = 368;
+  const g = canvas.getContext('2d', {willReadFrequently: true});
+  const read = () => { let n = 0; for (let b = 0; b < 7; b++) n |= (g.getImageData(b * 40 + 20, 60, 1, 1).data[1] > 128) << b; return n; };
+  const d = new VideoDecoder({error: e => failed = String(e), output: f => frames.push(f)});
+  d.configure({codec: 'av01.0.05M.08', codedWidth: 640, codedHeight: 368});
+  for (const [i, type, data] of chunks)
+    d.decode(new EncodedVideoChunk({type, timestamp: i * 33333, data: Uint8Array.from(atob(data), c => c.charCodeAt(0))}));
+  await d.flush(); d.close();
+  for (const f of frames) { g.drawImage(f, 0, 0); seen.push([Math.round(f.timestamp / 33333), read()]); f.close(); }
+  return JSON.stringify([failed, seen]);
+"""
+
+
 def encoded(address, config, count=40, keys=(), device=None):
     script = ENCODE % (json.dumps(config), count, json.dumps(list(keys)))
     failed, description, color, chunks, seen = page(address, script, device=device or IPHONE)
@@ -138,6 +154,22 @@ def test_av1_has_temporal_layers(url, mode, layers):  # noqa: F811
     config = {"codec": "av01.0.05M.08", "width": 640, "height": 368, "bitrate": 1_000_000, "scalabilityMode": mode}
     _, _, chunks = encoded(url, config, 16)
     assert [layer for _, _, layer in chunks] == layers * (16 // len(layers))
+    for kept in range(max(layers)):
+        part = [[i, kind, base64.b64encode(data).decode()] for i, (kind, data, layer) in enumerate(chunks) if layer <= kept]
+        failed, seen = page(url, DECODE % json.dumps(part), device=IPHONE)
+        assert (failed, seen) == (None, [[i, i] for i, *_ in part]), f"layers up to {kept}"
+
+
+@pytest.mark.parametrize("more", [{"framerate": 0.5}, {"framerate": 0.5, "scalabilityMode": "L1T3"}, {"bitrate": 2**32}])
+def test_av1_needs_a_rate(url, more):  # noqa: F811
+    """libwebrtc's encoder has none below a picture a second or at 0 bit/s, and refuses each picture."""
+    needs("safari_platform", "0243")
+    config = {"codec": "av01.0.05M.08", "width": 320, "height": 240, "bitrate": 1_000_000, **more}
+    script = """let failed = null, count = 0; const e = new VideoEncoder({error: x => failed = x.name, output: () => count++});
+      e.configure(CONFIG); const c = new OffscreenCanvas(320, 240); c.getContext('2d').fillRect(0, 0, 9, 9);
+      const f = new VideoFrame(c, {timestamp: 0}); e.encode(f); f.close(); await e.flush().catch(() => 0);
+      return JSON.stringify([failed, count]);"""
+    assert page(url, script.replace("CONFIG", json.dumps(config)), device=IPHONE) == ["EncodingError", 0]
 
 
 RECORD = """

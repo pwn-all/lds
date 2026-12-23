@@ -105,6 +105,46 @@ Subject: [PATCH] LDS: maths, colours, texts, touch and option values of Safari
  double ldsAppleHypot(double, double);
  double ldsAppleHypot(double, double, double);
  
+--- a/Source/JavaScriptCore/runtime/StructuredCloneTags.cpp
++++ b/Source/JavaScriptCore/runtime/StructuredCloneTags.cpp
+@@ -32,11 +32,19 @@
+ #include "JSCJSValuePropertyInlines.h"
+ #include "JSGlobalObject.h"
+ #include "JSObjectInlines.h"
++#include "Options.h"
+ #include "PropertyDescriptor.h"
+ #include "ThrowScope.h"
++#include <wtf/MathExtras.h>
+ 
+ namespace JSC {
+ 
++// A number the page wrote that no unsigned holds: Arm's conversion, Safari's, stops at the nearest one, x86's wraps.
++static unsigned position(double value)
++{
++    return Options::ldsSafari() ? clampTo<unsigned>(std::isnan(value) ? 0 : value) : static_cast<unsigned>(value);
++}
++
+ std::optional<ErrorInformation> extractErrorInformationFromErrorInstance(JSGlobalObject* lexicalGlobalObject, ErrorInstance& errorInstance)
+ {
+     ASSERT(lexicalGlobalObject);
+@@ -59,7 +67,7 @@
+     unsigned line = 0;
+     if (errorInstance.getOwnPropertyDescriptor(lexicalGlobalObject, vm.propertyNames->line, lineDescriptor) && lineDescriptor.isDataDescriptor()) {
+         EXCEPTION_ASSERT(!scope.exception());
+-        line = lineDescriptor.value().toNumber(lexicalGlobalObject);
++        line = position(lineDescriptor.value().toNumber(lexicalGlobalObject));
+     }
+     RETURN_IF_EXCEPTION(scope, std::nullopt);
+ 
+@@ -67,7 +75,7 @@
+     unsigned column = 0;
+     if (errorInstance.getOwnPropertyDescriptor(lexicalGlobalObject, vm.propertyNames->column, columnDescriptor) && columnDescriptor.isDataDescriptor()) {
+         EXCEPTION_ASSERT(!scope.exception());
+-        column = columnDescriptor.value().toNumber(lexicalGlobalObject);
++        column = position(columnDescriptor.value().toNumber(lexicalGlobalObject));
+     }
+     RETURN_IF_EXCEPTION(scope, std::nullopt);
+ 
 --- a/Source/WebCore/Modules/WebGPU/GPU.cpp
 +++ b/Source/WebCore/Modules/WebGPU/GPU.cpp
 @@ -61,6 +61,11 @@
@@ -376,10 +416,10 @@ Subject: [PATCH] LDS: maths, colours, texts, touch and option values of Safari
 +                if (!decoder)
 +                    return;
 +                WTF::switchOn(WTF::move(result),
-+                    [&](std::nullptr_t) { decoder->setData(*decoder->m_input.buffer(), true); },
++                    [&](std::nullptr_t) { decoder->setData(decoder->m_input.copyBuffer().get(), true); },
 +                    [&](std::span<const uint8_t>&& chunk) {
 +                        decoder->m_input.append(chunk);
-+                        decoder->setData(*decoder->m_input.buffer(), false);
++                        decoder->setData(SharedBuffer::create().get(), false);
 +                    },
 +                    [&](JSC::JSValue) { decoder->closeWith(Exception { ExceptionCode::AbortError, "ReadableStream cancelled"_s }); },
 +                    [&](Exception&& exception) { decoder->closeWith(exception); });
@@ -461,8 +501,8 @@ Subject: [PATCH] LDS: maths, colours, texts, touch and option values of Safari
 +    m_tracks->establish(WebCodecsImageTrack::create(repetitions, count));
 +    m_configured = true;
 +    m_completed.resolve();
-+    for (auto index : copyToVector(m_requests.keys()))
-+        queueDecode(index);
++    for (auto key : copyToVector(m_requests.keys()))
++        queueDecode(key - 1);
  }
  
  void WebCodecsImageDecoder::decode(Options&& options, Ref<DeferredPromise>&& promise)
@@ -476,7 +516,7 @@ Subject: [PATCH] LDS: maths, colours, texts, touch and option values of Safari
 +    if (m_closed)
 +        return promise->reject(Exception { ExceptionCode::InvalidStateError, "ImageDecoder is closed"_s });
 +
-+    auto request = m_requests.ensure(options.frameIndex, [] { return Vector<Ref<DeferredPromise>> { }; });
++    auto request = m_requests.ensure(static_cast<uint64_t>(options.frameIndex) + 1, [] { return Vector<Ref<DeferredPromise>> { }; });
 +    request.iterator->value.append(WTF::move(promise));
 +    if (request.isNewEntry && m_configured)
 +        queueDecode(options.frameIndex);
@@ -549,7 +589,7 @@ Subject: [PATCH] LDS: maths, colours, texts, touch and option values of Safari
          return;
 -    }
 +    auto fail = [&](const Exception& exception) {
-+        for (auto& promise : m_requests.take(index))
++        for (auto& promise : m_requests.take(static_cast<uint64_t>(index) + 1))
 +            promise->reject(exception);
 +    };
 +    if (!image || !m_decoder)
@@ -690,7 +730,7 @@ Subject: [PATCH] LDS: maths, colours, texts, touch and option values of Safari
 +    if (frame.hasException())
 +        return fail(frame.releaseException());
 +    Result result { frame.releaseReturnValue(), true };
-+    for (auto& promise : m_requests.take(index))
++    for (auto& promise : m_requests.take(static_cast<uint64_t>(index) + 1))
 +        promise->resolve<IDLDictionary<Result>>(result);
  }
  
@@ -884,7 +924,7 @@ Subject: [PATCH] LDS: maths, colours, texts, touch and option values of Safari
 -    };
 -    Deque<Request> m_requests;
 -    uint64_t m_resetCount { 0 };
-+    HashMap<unsigned, Vector<Ref<DeferredPromise>>, DefaultHash<unsigned>, WTF::UnsignedWithZeroKeyHashTraits<unsigned>> m_requests;
++    HashMap<uint64_t, Vector<Ref<DeferredPromise>>> m_requests; // By the frame's index plus one.
  };
  
  }
@@ -986,6 +1026,25 @@ Subject: [PATCH] LDS: maths, colours, texts, touch and option values of Safari
  
  private:
      DOMPromiseProxy<IDLUndefined> m_ready;
+--- a/Source/WebCore/css/StyleProperties.cpp
++++ b/Source/WebCore/css/StyleProperties.cpp
+@@ -37,6 +37,7 @@
+ #include "CSSValueKeywords.h"
+ #include "CSSValueList.h"
+ #include "Color.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "ShorthandSerializer.h"
+ #include "StylePropertiesInlines.h"
+ #include "StylePropertyShorthand.h"
+@@ -269,6 +270,8 @@
+             shorthands.append(substitutionValue->shorthandPropertyId());
+         else {
+             for (auto& shorthand : matchingShorthandsForLonghand(propertyID)) {
++                if (shorthand.id() == CSSPropertyHyphenateLimitChars && !DeprecatedGlobalSettings::ldsSafari273Enabled())
++                    continue;
+                 if (canUseShorthandForLonghand(shorthand.id(), propertyID))
+                     shorthands.append(shorthand.id());
+             }
 --- a/Source/WebCore/css/calc/CSSCalcExecutor.h
 +++ b/Source/WebCore/css/calc/CSSCalcExecutor.h
 @@ -333,14 +333,14 @@
@@ -1170,16 +1229,20 @@ Subject: [PATCH] LDS: maths, colours, texts, touch and option values of Safari
  
 --- a/Source/WebCore/dom/Touch.idl
 +++ b/Source/WebCore/dom/Touch.idl
-@@ -31,6 +31,8 @@
+@@ -29,8 +29,11 @@
+ [
+     Conditional=TOUCH_EVENTS,
      EnabledByDeprecatedGlobalSetting=LdsTouchEventsEnabled,
-     Exposed=Window
+-    Exposed=Window
++    Exposed=Window,
++    LdsConstructor=LdsTouchGeometryEnabled
  ] interface Touch {
 +    constructor(TouchInit touchInitDict);
 +
      readonly attribute double              clientX;
      readonly attribute double              clientY;
      readonly attribute double              screenX;
-@@ -52,3 +54,18 @@
+@@ -52,3 +55,18 @@
      [EnabledByDeprecatedGlobalSetting=LdsNoTouchGeometryEnabled] readonly attribute unrestricted float webkitRotationAngle;
      [EnabledByDeprecatedGlobalSetting=LdsNoTouchGeometryEnabled] readonly attribute unrestricted float webkitForce;
  };
@@ -1260,9 +1323,9 @@ Subject: [PATCH] LDS: maths, colours, texts, touch and option values of Safari
 -    TouchList? changedTouches = null;
 -    [EnabledByDeprecatedGlobalSetting=LdsTouchGestureEnabled] unrestricted float scale = 1;
 -    [EnabledByDeprecatedGlobalSetting=LdsTouchGestureEnabled] unrestricted float rotation = 0;
-+    (TouchList or sequence<Touch>)? touches = null;
-+    (TouchList or sequence<Touch>)? targetTouches = null;
-+    (TouchList or sequence<Touch>)? changedTouches = null;
++    [LdsUnion=LdsTouchGeometryEnabled] (TouchList or sequence<Touch>)? touches = null;
++    [LdsUnion=LdsTouchGeometryEnabled] (TouchList or sequence<Touch>)? targetTouches = null;
++    [LdsUnion=LdsTouchGeometryEnabled] (TouchList or sequence<Touch>)? changedTouches = null;
  };
 --- a/Source/WebCore/platform/LDSAppleColors.h
 +++ b/Source/WebCore/platform/LDSAppleColors.h
@@ -1522,6 +1585,93 @@ Subject: [PATCH] LDS: maths, colours, texts, touch and option values of Safari
          return;
      auto zoom = style().usedZoomForLength().value;
      auto smaller = std::min(borderBoxWidth(), borderBoxHeight()) / zoom;
+--- a/Source/WebCore/rendering/TextBoxPainter.cpp
++++ b/Source/WebCore/rendering/TextBoxPainter.cpp
+@@ -27,6 +27,7 @@
+ 
+ #include "CaretRectComputation.h"
+ #include "CompositionHighlight.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "DocumentMarkerController.h"
+ #include "Editor.h"
+ #include "EventRegion.h"
+@@ -923,6 +924,23 @@
+     return style.computedFontSize() / 8;
+ }
+ 
++struct DecoratingBoxFragmentInlineSizes {
++    float preceding { 0.f };
++    float current { 0.f };
++    float following { 0.f };
++
++    float total() const { return preceding + current + following; }
++};
++static DecoratingBoxFragmentInlineSizes decoratingBoxFragmentInlineSizes(const InlineIterator::InlineBox& decoratingInlineBox)
++{
++    auto inlineSizes = DecoratingBoxFragmentInlineSizes { .current = decoratingInlineBox.logicalWidth() };
++    for (auto fragment = decoratingInlineBox.nextInlineBoxLineLeftward(); fragment; fragment.traverseInlineBoxLineLeftward())
++        inlineSizes.preceding += fragment->logicalWidth();
++    for (auto fragment = decoratingInlineBox.nextInlineBoxLineRightward(); fragment; fragment.traverseInlineBoxLineRightward())
++        inlineSizes.following += fragment->logicalWidth();
++    return inlineSizes;
++}
++
+ std::pair<FloatPoint, float> TextBoxPainter::insetAdjustedDecorationLocationAndWidth(const DecoratingBox& decoratingBox, const StyledMarkedText& markedText) const
+ {
+     auto boxOrigin = decoratingBox.location;
+@@ -939,13 +957,15 @@
+ 
+     auto& style = decoratingBox.style.get();
+     auto autoValue = inset.isAuto() ? autoTextDecorationInset(style) : 0.f;
+-    auto startInset = inset.resolvedStart(style, autoValue);
+-    auto endInset = inset.resolvedEnd(style, autoValue);
+-    if (!startInset && !endInset)
+-        return { boxOrigin, width };
+-
+     auto writingMode = style.writingMode();
+     auto decoratingInlineBox = decoratingBox.inlineBox;
++    auto fragmentInlineSizes = DecoratingBoxFragmentInlineSizes { };
++    if (decoratingInlineBox)
++        fragmentInlineSizes = insetStyles.boxDecorationBreak == BoxDecorationBreak::Clone ? DecoratingBoxFragmentInlineSizes { .current = decoratingInlineBox->logicalWidth() } : decoratingBoxFragmentInlineSizes(*decoratingInlineBox);
++    auto startInset = inset.resolvedStart(style, autoValue, fragmentInlineSizes.total());
++    auto endInset = inset.resolvedEnd(style, autoValue, fragmentInlineSizes.total());
++    if (!startInset && !endInset)
++        return { boxOrigin, width };
+ 
+     // box-decoration-break: the start inset applies only to the first fragment's start edge and the
+     // end inset only to the last fragment's end edge; for box-decoration-break: clone every fragment is
+@@ -957,6 +977,20 @@
+             return { true };
+         return decoratingInlineBox->closedEdges();
+     }();
++    bool hasStartEdge = closedEdges.start(writingMode);
++    bool hasEndEdge = closedEdges.end(writingMode);
++    // Safari 27.3: an inset longer than the fragment at the box's edge goes on into the next one.
++    if (DeprecatedGlobalSettings::ldsSafari273Enabled()) {
++        auto insetForFragment = [](float inset, float inlineSizeToBoxEdge, bool ownsEdge) {
++            if (inset > 0)
++                return std::max(0.f, inset - inlineSizeToBoxEdge);
++            return ownsEdge ? inset : 0.f;
++        };
++        startInset = insetForFragment(startInset, fragmentInlineSizes.preceding, hasStartEdge);
++        endInset = insetForFragment(endInset, fragmentInlineSizes.following, hasEndEdge);
++        hasStartEdge |= startInset > 0;
++        hasEndEdge |= endInset > 0;
++    }
+ 
+     bool isLTR = writingMode.isBidiLTR();
+ 
+@@ -974,8 +1008,8 @@
+ 
+     float visualLeftInset = isLTR ? startInset : endInset;
+     float visualRightInset = isLTR ? endInset : startInset;
+-    bool leftEdgeOnFragment = isLTR ? closedEdges.start(writingMode) : closedEdges.end(writingMode);
+-    bool rightEdgeOnFragment = isLTR ? closedEdges.end(writingMode) : closedEdges.start(writingMode);
++    bool leftEdgeOnFragment = isLTR ? hasStartEdge : hasEndEdge;
++    bool rightEdgeOnFragment = isLTR ? hasEndEdge : hasStartEdge;
+     float leftEdgeMove = leftEdgeOnFragment ? visualLeftInset : 0.f;
+     float rightEdgeMove = rightEdgeOnFragment ? -visualRightInset : 0.f;
+ 
 --- a/Source/WebCore/rendering/adwaita/RenderThemeAdwaita.cpp
 +++ b/Source/WebCore/rendering/adwaita/RenderThemeAdwaita.cpp
 @@ -209,7 +209,7 @@
@@ -1533,3 +1683,186 @@ Subject: [PATCH] LDS: maths, colours, texts, touch and option values of Safari
          return { dark ? SRGBA<uint8_t> { 26, 169, 255 } : SRGBA<uint8_t> { 0, 103, 244 }, Color::Flags::Semantic };
      }
      return systemFocusRingColor();
+--- a/Source/WebCore/style/InlineTextBoxStyle.cpp
++++ b/Source/WebCore/style/InlineTextBoxStyle.cpp
+@@ -231,7 +231,7 @@
+     // or it gets clipped / left unrepainted. A positive inset (and 'auto', which only trims inward)
+     // needs no expansion. We expand both inline edges by the largest outward amount, which is a safe
+     // superset regardless of writing mode / direction.
+-    auto outwardInset = std::max<float>({ 0.f, -lineStyle.textDecorationInset().resolvedStart(lineStyle, 0.f), -lineStyle.textDecorationInset().resolvedEnd(lineStyle, 0.f) });
++    auto outwardInset = lineStyle.textDecorationInset().outwardExtent(lineStyle, 0.f);
+     if (outwardInset) {
+         overflowResult.left() = std::max(overflowResult.left(), LayoutUnit(ceilf(outwardInset)));
+         overflowResult.right() = std::max(overflowResult.right(), LayoutUnit(ceilf(outwardInset)));
+--- a/Source/WebCore/style/UserAgentStyle.cpp
++++ b/Source/WebCore/style/UserAgentStyle.cpp
+@@ -36,6 +36,7 @@
+ #include "CSSValuePool.h"
+ #include "Chrome.h"
+ #include "ChromeClient.h"
++#include "DeprecatedGlobalSettings.h"
+ #include "Document.h"
+ #include "DocumentFullscreen.h"
+ #include "ElementInlines.h"
+@@ -193,6 +194,11 @@
+         defaultRules = StringImpl::createWithoutCopying(htmlStyleSheet);
+     else
+         defaultRules = makeString(htmlStyleSheet, extraDefaultStyleSheet);
++#if PLATFORM(GTK) || PLATFORM(WIN)
++    // Safari 27.2's only difference in it that a page can read.
++    if (ldsRenderTheme() != LDSApplePlatform::None && !DeprecatedGlobalSettings::ldsSafari273Enabled())
++        defaultRules = makeStringByReplacingAll(defaultRules, "optgroup:not(:first-child)"_s, "optgroup:not(:first-of-type)"_s);
++#endif
+     defaultStyleSheet = parseUASheet(defaultRules);
+     addToDefaultStyle(protect(*defaultStyleSheet));
+ 
+--- a/Source/WebCore/style/values/text-decoration/StyleTextDecorationInset.cpp
++++ b/Source/WebCore/style/values/text-decoration/StyleTextDecorationInset.cpp
+@@ -36,28 +36,57 @@
+ 
+ using namespace CSS::Literals;
+ 
+-float TextDecorationInset::resolvedStart(const Style::ComputedStyle& style, float autoValue) const
++bool TextDecorationInset::hasPercentage() const
++{
++    auto pair = tryValue();
++    return pair && (pair->first().isPercentOrCalculated() || pair->second().isPercentOrCalculated());
++}
++
++bool TextDecorationInset::hasNegativePercentage() const
++{
++    auto pair = tryValue();
++    if (!pair)
++        return false;
++    auto isNegativePercentage = [](const auto& endpoint) {
++        return endpoint.isPercentOrCalculated() && endpoint.isPossiblyNegative();
++    };
++    return isNegativePercentage(pair->first()) || isNegativePercentage(pair->second());
++}
++
++float TextDecorationInset::resolvedStart(const Style::ComputedStyle& style, float autoValue, float percentageBasis) const
+ {
+     if (auto pair = tryValue())
+-        return Style::evaluate<float>(pair->first(), style.usedZoomForLength());
++        return Style::evaluate<float>(pair->first(), percentageBasis, style.usedZoomForLength());
+     return autoValue;
+ }
+ 
+-float TextDecorationInset::resolvedEnd(const Style::ComputedStyle& style, float autoValue) const
++float TextDecorationInset::resolvedEnd(const Style::ComputedStyle& style, float autoValue, float percentageBasis) const
+ {
+     if (auto pair = tryValue())
+-        return Style::evaluate<float>(pair->second(), style.usedZoomForLength());
++        return Style::evaluate<float>(pair->second(), percentageBasis, style.usedZoomForLength());
+     return autoValue;
+ }
+ 
++float TextDecorationInset::outwardExtent(const Style::ComputedStyle& style, float percentageBasis) const
++{
++    auto pair = tryValue();
++    if (!pair)
++        return 0.f; // 'auto' only ever trims inward.
++
++    auto outwardExtent = [&](const auto& endpoint) {
++        return std::max(0.f, -Style::evaluate<float>(endpoint, percentageBasis, style.usedZoomForLength()));
++    };
++    return std::max(outwardExtent(pair->first()), outwardExtent(pair->second()));
++}
++
+ // MARK: - Conversion
+ 
+ auto CSSValueConversion<TextDecorationInsetPair>::operator()(BuilderState& state, const CSSValue& value) -> TextDecorationInsetPair
+ {
+-    using Length = Style::Length<CSS::AllUnzoomed>;
++    using LengthPercentage = Style::LengthPercentage<CSS::AllUnzoomed>;
+ 
+     if (RefPtr primitiveValue = dynamicDowncast<CSSPrimitiveValue>(value)) {
+-        auto length = toStyleFromCSSValue<Length>(state, *primitiveValue);
++        auto length = toStyleFromCSSValue<LengthPercentage>(state, *primitiveValue);
+         return { length, length };
+     }
+ 
+@@ -66,8 +95,8 @@
+         return { 0_css_px, 0_css_px };
+ 
+     return {
+-        toStyleFromCSSValue<Length>(state, pair->first),
+-        toStyleFromCSSValue<Length>(state, pair->second),
++        toStyleFromCSSValue<LengthPercentage>(state, pair->first),
++        toStyleFromCSSValue<LengthPercentage>(state, pair->second),
+     };
+ }
+ 
+--- a/Source/WebCore/style/values/text-decoration/StyleTextDecorationInset.h
++++ b/Source/WebCore/style/values/text-decoration/StyleTextDecorationInset.h
+@@ -29,25 +29,35 @@
+ 
+ namespace WebCore {
+ namespace Style {
+-using TextDecorationInsetPair = MinimallySerializingSpaceSeparatedPair<Length<CSS::AllUnzoomed>>;
++using TextDecorationInsetPair = MinimallySerializingSpaceSeparatedPair<LengthPercentage<CSS::AllUnzoomed>>;
+ }
+ }
+ 
+-// text-decoration-inset stores 'auto' or a length pair, so ValueOrKeyword needs a Markable
+-// representation of the pair; the pair is empty exactly when its first length is empty.
++// text-decoration-inset stores 'auto' or a length-percentage pair, so ValueOrKeyword needs a Markable
++// representation of the pair; the pair is empty exactly when its first component holds the empty
++// <length> sentinel.
+ namespace WTF {
+ template<> struct MarkableTraits<WebCore::Style::TextDecorationInsetPair> {
+     using Pair = WebCore::Style::TextDecorationInsetPair;
++    using LengthPercentage = WebCore::Style::LengthPercentage<WebCore::CSS::AllUnzoomed>;
+     using Length = WebCore::Style::Length<WebCore::CSS::AllUnzoomed>;
+-    static bool isEmptyValue(const Pair& value) { return MarkableTraits<Length>::isEmptyValue(value.first()); }
+-    static Pair emptyValue() { return { MarkableTraits<Length>::emptyValue(), MarkableTraits<Length>::emptyValue() }; }
++
++    static bool isEmptyValue(const Pair& value)
++    {
++        auto length = value.first().tryDimension();
++        return length && MarkableTraits<Length>::isEmptyValue(*length);
++    }
++    static Pair emptyValue()
++    {
++        return { LengthPercentage { MarkableTraits<Length>::emptyValue() }, LengthPercentage { MarkableTraits<Length>::emptyValue() } };
++    }
+ };
+ }
+ 
+ namespace WebCore {
+ namespace Style {
+ 
+-// <'text-decoration-inset'> = auto | <length>{1,2}
++// <'text-decoration-inset'> = auto | <length-percentage>{1,2}
+ // The first value applies to the start endpoint, the second to the end endpoint of the line
+ // decorations; a single value applies to both. Positive values move an endpoint inward (trimming
+ // the decoration), negative values move it outward (extending it). 'auto' lets the UA choose an
+@@ -58,16 +68,24 @@
+     using Base::Base;
+ 
+     TextDecorationInset(CSS::ValueLiteral<CSS::LengthUnit::Px> literal)
+-        : Base(Value { Length<CSS::AllUnzoomed> { literal }, Length<CSS::AllUnzoomed> { literal } })
++        : Base(Value { LengthPercentage<CSS::AllUnzoomed> { literal }, LengthPercentage<CSS::AllUnzoomed> { literal } })
+     {
+     }
+ 
+     bool isAuto() const { return isKeyword(); }
++    bool hasPercentage() const;
++    bool hasNegativePercentage() const;
+ 
+     // Resolves the start/end inset to used CSS pixels. For 'auto', returns the UA-chosen autoValue
+-    // supplied by the caller (which depends on the decorating box's font).
+-    float resolvedStart(const Style::ComputedStyle&, float autoValue) const;
+-    float resolvedEnd(const Style::ComputedStyle&, float autoValue) const;
++    // supplied by the caller (which depends on the decorating box's font). Percentages resolve
++    // against percentageBasis, the inline size of the decorating box (for box-decoration-break: slice)
++    // or of the individual box fragment (for clone).
++    float resolvedStart(const Style::ComputedStyle&, float autoValue, float percentageBasis) const;
++    float resolvedEnd(const Style::ComputedStyle&, float autoValue, float percentageBasis) const;
++
++    // How far a negative (extending) inset pushes the decoration past the text box, i.e. the outward
++    // overhang that has to be included in ink overflow. Returns 0 for 'auto' and for insets that only trim inward.
++    float outwardExtent(const Style::ComputedStyle&, float percentageBasis) const;
+ };
+ 
+ // MARK: - Conversion

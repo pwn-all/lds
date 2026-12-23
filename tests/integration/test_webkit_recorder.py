@@ -72,6 +72,8 @@ RECORDED = [
     ("video/mp4; codecs=av01.0.04M.08", "v", "video/mp4; codecs=av01.0.01M.08", ["av01"]),
     ("video/mp4; codecs=opus", "va", "video/mp4; codecs=avc1.42000a,opus", ["avc1", "Opus"]),
     ("audio/mp4; codecs=alac", "a", "audio/mp4; codecs=alac", ["alac"]),
+    ("audio/mp4; codecs=mp4a.40.23", "a", "audio/mp4; codecs=mp4a.40.2", ["mp4a"]),
+    ("audio/mp4; codecs=mp4a.40.29", "a", "audio/mp4; codecs=mp4a.40.2", ["mp4a"]),
     ("video/webm", "va", "video/webm; codecs=vp8,opus", ["V_VP8", "A_OPUS"]),
     ("video/webm; codecs=vp9", "va", "video/webm; codecs=vp09.00.10.08,opus", ["V_VP9", "A_OPUS"]),
     ("audio/webm", "a", "audio/webm; codecs=opus", ["A_OPUS"]),

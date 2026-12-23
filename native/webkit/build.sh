@@ -339,12 +339,18 @@ if [ ! -e "$CORE_MATH/.done-$CORE_MATH_COMMIT" ]; then
   "${CC:-cc}" -shared -Wl,-soname,libcr.so -o "$CORE_MATH/libcr.so" "$CORE_MATH"/obj/*.o -lm
   touch "$CORE_MATH/.done-$CORE_MATH_COMMIT"
 fi
-# The library "apple" (JSC_ldsMathLibrary=apple, patch 0180): the same functions, with Apple's own acos, atan, tan and
-# inverse hyperbolic ones (math/apple.c; without contraction: each fused multiply-add is written out there).
+# The library "apple" (JSC_ldsMathLibrary=apple, patch 0180): the same functions, with Apple's own sin, cos, tan, acos,
+# atan and inverse hyperbolic ones (math/apple.c; without contraction: each fused multiply-add is written out there),
+# which call CORE-MATH's under the names core_* where Apple's are not known.
 nice -n 10 "${CC:-cc}" -O2 -fPIC -std=gnu11 -ffp-contract=off -Wall -c "$HERE/math/apple.c" -o "$CORE_MATH/apple.o"
-"${CC:-cc}" -shared -Wl,-soname,libapple.so -Wl,-z,defs -o "$CORE_MATH/libapple.so" "$CORE_MATH/apple.o" \
-  $(find "$CORE_MATH/obj" -name '*.o' ! -name acos.o ! -name acosh.o ! -name asinh.o ! -name atan.o ! -name atanh.o \
-    ! -name tan.o | sort) -lm
+apple_core=()
+for f in acos atan cos sin; do
+  objcopy --redefine-sym "cr_$f=core_$f" "$CORE_MATH/obj/$f.o" "$CORE_MATH/core_$f.o"
+  apple_core+=("$CORE_MATH/core_$f.o")
+done
+"${CC:-cc}" -shared -Wl,-soname,libapple.so -Wl,-z,defs -o "$CORE_MATH/libapple.so" \
+  "$CORE_MATH/apple.o" "${apple_core[@]}" $(find "$CORE_MATH/obj" -name '*.o' ! -name acos.o ! -name acosh.o \
+    ! -name asinh.o ! -name atan.o ! -name atanh.o ! -name cos.o ! -name sin.o ! -name tan.o | sort) -lm
 
 # GitHub's archive of a commit (its SHA-256 pinned) unpacked into a directory: archive URL DIR SHA256
 github_archive() {

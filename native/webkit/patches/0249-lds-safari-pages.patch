@@ -694,14 +694,10 @@ Subject: [PATCH] LDS: documents, navigation, storage and workers per Safari rele
  #include "CSSSubstitutionValue.h"
  #include "CSSTokenizer.h"
  #include "ExceptionOr.h"
-@@ -69,10 +70,17 @@
-                     segmentStack.last().append(builder.toString());
-                     builder.clear();
-                 }
--                tokens.consumeWhitespace();
--                auto identToken = tokens.consumeIncludingWhitespace();
--                // Token after whitespace consumption must be variable reference identifier
--                ASSERT(identToken.type() == IdentToken);
+@@ -65,14 +66,21 @@
+         
+         if (currentToken.type() == FunctionToken || currentToken.type() == LeftParenthesisToken) {
+             if (currentToken.functionId() == CSSValueVar) {
 +                auto argumentsRange = tokens;
 +                argumentsRange.consumeWhitespace();
 +                auto& identToken = argumentsRange.consumeIncludingWhitespace();
@@ -712,6 +708,14 @@ Subject: [PATCH] LDS: documents, navigation, storage and workers per Safari rele
 +                    identifiers.append(std::nullopt);
 +                    continue;
 +                }
+                 if (!builder.isEmpty()) {
+                     segmentStack.last().append(builder.toString());
+                     builder.clear();
+                 }
+-                tokens.consumeWhitespace();
+-                auto identToken = tokens.consumeIncludingWhitespace();
+-                // Token after whitespace consumption must be variable reference identifier
+-                ASSERT(identToken.type() == IdentToken);
 +                tokens = argumentsRange;
                  if (tokens.peek().type() == CommaToken) {
                      // Fallback present
@@ -2236,8 +2240,24 @@ Subject: [PATCH] LDS: documents, navigation, storage and workers per Safari rele
              };
              PromiseSettlementObserver::waitForAll(*document, promises, WTF::move(success), WTF::move(failure));
              return navigationType == NavigationNavigationType::Traverse ? DispatchResult::Deferred : DispatchResult::Intercepted;
-@@ -1607,8 +1643,25 @@
+@@ -1605,10 +1641,41 @@
+ }
+ 
  // https://html.spec.whatwg.org/multipage/nav-history-apis.html#inform-the-navigation-api-about-aborting-navigation
++// Safari 27.3: the page restored later has no navigation under way.
++void Navigation::discardOngoingNavigationForBackForwardCache()
++{
++    if (hasInterceptedOngoingNavigateEvent())
++        return;
++
++    m_ongoingNavigateEvent = nullptr;
++    m_focusChangedDuringOngoingNavigation = FocusDidChange::No;
++    m_suppressNormalScrollRestorationDuringOngoingNavigation = false;
++
++    if (RefPtr ongoingAPIMethodTracker = m_methodTrackers.ongoing())
++        m_methodTrackers.unregister(*ongoingAPIMethodTracker);
++}
++
  void Navigation::abortOngoingNavigationIfNeeded()
  {
 -    if (RefPtr ongoingNavigateEvent = m_ongoingNavigateEvent)
@@ -2265,15 +2285,16 @@ Subject: [PATCH] LDS: documents, navigation, storage and workers per Safari rele
  // https://html.spec.whatwg.org/multipage/browsing-the-web.html#getting-session-history-entries-for-the-navigation-api
 --- a/Source/WebCore/page/Navigation.h
 +++ b/Source/WebCore/page/Navigation.h
-@@ -180,6 +180,7 @@
+@@ -180,6 +180,8 @@
      RefPtr<NavigationActivation> createForPageswapEvent(HistoryItem* newItem, DocumentLoader*, bool fromBackForwardCache);
  
      void abortOngoingNavigationIfNeeded();
++    void discardOngoingNavigationForBackForwardCache();
 +    void informAboutChildNavigableDestruction();
  
      NavigationHistoryEntry* findEntryByKey(const String&) const;
      bool suppressNormalScrollRestoration() const { return m_suppressNormalScrollRestorationDuringOngoingNavigation; }
-@@ -298,6 +299,7 @@
+@@ -298,6 +300,7 @@
          void setUpcomingNonTraverse(Ref<NavigationAPIMethodTracker>&&) WTF_EXCLUDES_LOCK(m_lock);
          void addUpcomingTraverse(const String& key, Ref<NavigationAPIMethodTracker>&&) WTF_EXCLUDES_LOCK(m_lock);
          NavigationAPIMethodTracker* upcomingTraverse(const String& key) const WTF_EXCLUDES_LOCK(m_lock);

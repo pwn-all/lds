@@ -296,11 +296,16 @@ Subject: [PATCH] LDS: layout per Safari release
          }
      }
  }
-@@ -422,11 +510,14 @@
+@@ -422,11 +510,19 @@
      // This property declares the scope of the specified timeline names to extend across this element’s subtree. This allows a named timeline
      // (such as a named scroll progress timeline or named view progress timeline) to be referenced by elements outside the timeline-defining element’s
      // subtree—​for example, by siblings, cousins, or ancestors.
 +    bool isSafari273 = DeprecatedGlobalSettings::ldsSafari273Enabled();
++    auto appendEntryIfNew = [&] {
++        std::pair<Style::NameScope, WeakStyleable> entry { scope, styleable };
++        if (!m_timelineScopeEntries.contains(entry))
++            m_timelineScopeEntries.append(WTF::move(entry));
++    };
      switch (scope.type) {
      case Style::NameScope::Type::None: {
          HashSet<Ref<ScrollTimeline>> namedTimelinesToUnregister;
@@ -311,7 +316,7 @@ Subject: [PATCH] LDS: layout per Safari release
                  if (timeline->timelineScopeDeclaredElement() == &styleable.element) {
                      timeline->clearTimelineScopeDeclaredElement();
                      // Make sure to track this time to be unregistered in a separate
-@@ -440,6 +531,14 @@
+@@ -440,6 +536,14 @@
          });
          // We need to unregister all timelines that are no longer within this scope.
          for (auto& timeline : namedTimelinesToUnregister) {
@@ -326,13 +331,14 @@ Subject: [PATCH] LDS: layout per Safari release
              if (auto associatedElement = originatingElement(timeline).styleable())
                  unregisterNamedTimeline(timeline->name(), *associatedElement);
          }
-@@ -447,14 +546,14 @@
+@@ -447,16 +551,16 @@
      }
      case Style::NameScope::Type::All:
          for (auto& entry : m_nameToTimelineMap)
 -            updateTimelinesForTimelineScope(entry.value, styleable);
+-        m_timelineScopeEntries.append(std::make_pair(scope, styleable));
 +            updateTimelinesForTimelineScope(*this, entry.value, styleable);
-         m_timelineScopeEntries.append(std::make_pair(scope, styleable));
++        appendEntryIfNew();
          break;
      case Style::NameScope::Type::Ident:
          for (auto& name : scope.names) {
@@ -341,9 +347,12 @@ Subject: [PATCH] LDS: layout per Safari release
 -                updateTimelinesForTimelineScope(it->value, styleable);
 +                updateTimelinesForTimelineScope(*this, it->value, styleable);
          }
-         m_timelineScopeEntries.append(std::make_pair(scope, styleable));
+-        m_timelineScopeEntries.append(std::make_pair(scope, styleable));
++        appendEntryIfNew();
          break;
-@@ -496,6 +595,12 @@
+     }
+ }
+@@ -496,6 +600,12 @@
  
  void StyleOriginatedTimelinesController::styleableWasRemoved(const Styleable& styleable)
  {

@@ -279,7 +279,8 @@ def windows_web_process_maps_the_prefix(where: Path, monkeypatch) -> None:
 @needs_webkit
 def test_build_features_are_off_unless_asked_and_each_switch_shows_its_own(url):
     """Without build features a session shows none of them (the stock package's surface); each one asked for shows
-    exactly its own surface: the switches are independent."""
+    exactly its own surface: the switches are independent. Media sources in workers are a Safari session's (patch 0247):
+    test_webkit_interfaces.py."""
     off = surfaces(url)
     assert off.pop("secure") is True, off  # the device orientation interfaces are [SecureContext]
     assert off == dict.fromkeys(webkit.BUILD_SWITCHES, False), off
@@ -287,7 +288,7 @@ def test_build_features_are_off_unless_asked_and_each_switch_shows_its_own(url):
     for name in [n for n in webkit.BUILD_SWITCHES if n in webkit.features()] if webkit.MAC else webkit.BUILD_SWITCHES:
         seen = surfaces(url, {name})
         seen.pop("secure")
-        assert seen == {k: k == name for k in webkit.BUILD_SWITCHES}, (name, seen)
+        assert seen == {k: k == name != "media_source_workers" for k in webkit.BUILD_SWITCHES}, (name, seen)
 
 
 # The features at work, all switched on: what each compiled-in backend gives on this host (no audio device, no

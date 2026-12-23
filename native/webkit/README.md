@@ -122,8 +122,9 @@ their own, and offers to receive video name `flexfec-03`. When a later descripti
 changes its encoder and keeps the `ssrc`, the sequence numbers and the clock.
 
 The build changes three libraries for this. `rice/` lets WebKit set the ICE role. `gstreamer/` delivers data
-messages up to 256 KiB whole, gives the DTLS handshake libwebrtc's cipher suites, groups and signature algorithms,
-and lets webrtcbin make an offer from the applied description instead of from the last offer it made.
+messages up to 256 KiB whole, gives the DTLS handshake of a Safari session libwebrtc's cipher suites, groups,
+signature algorithms and kind of certificate, ends a call whose later description has another fingerprint, and lets
+webrtcbin make an offer from the applied description instead of from the last offer it made.
 
 What still differs from Safari:
 

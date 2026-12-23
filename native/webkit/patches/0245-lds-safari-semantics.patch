@@ -2783,14 +2783,19 @@ Subject: [PATCH] LDS: interfaces and language behaviour per Safari release
  
 --- a/Source/WebCore/bindings/js/SerializedScriptValue.cpp
 +++ b/Source/WebCore/bindings/js/SerializedScriptValue.cpp
-@@ -1174,6 +1174,14 @@
+@@ -1174,6 +1174,19 @@
              write(DOMExceptionTag);
              write(exception->message());
              write(exception->name());
 +            // Safari 27.3: a clone reports the stack of its original.
 +            std::optional<ErrorInformation> information;
-+            if (obj->isErrorInstance())
++            if (obj->isErrorInstance()) {
 +                information = extractErrorInformationFromErrorInstance(m_lexicalGlobalObject, *uncheckedDowncast<ErrorInstance>(obj));
++                if (!information) {
++                    code = SerializationReturnCode::DataCloneError;
++                    return;
++                }
++            }
 +            write(information ? static_cast<uint32_t>(information->line) : 0u);
 +            write(information ? static_cast<uint32_t>(information->column) : 0u);
 +            writeNullableString(information ? information->sourceURL : String());
@@ -2798,7 +2803,7 @@ Subject: [PATCH] LDS: interfaces and language behaviour per Safari release
              return;
          }
  
-@@ -3473,8 +3481,18 @@
+@@ -3473,8 +3486,18 @@
          CachedStringRef name;
          if (!readStringData(name))
              return JSValue();
@@ -2914,7 +2919,7 @@ Subject: [PATCH] LDS: interfaces and language behaviour per Safari release
      return "JSDOMEmbedderArrayLikeWrapper<" . GetImplClassName($interface) . ">" if $interface->extendedAttributes->{EmbedderArrayLike};
      return "JSDOMWrapper<" . GetImplClassName($interface) . ", SignedPtrTraits<" . GetImplClassName($interface) . ", " . GetImplClassPtrTag($interface) . ">>" if HasTaggedWrapperForInterface($interface);
      return "JSDOMWrapper<" . GetImplClassName($interface) . ">";
-@@ -2939,8 +2940,12 @@
+@@ -2939,13 +2940,29 @@
      # But we are going to handle step 4.5 first.
  
      # 4.5. [...] if value is undefined and the dictionary member is a required dictionary member, then throw a TypeError.
@@ -2929,7 +2934,24 @@ Subject: [PATCH] LDS: interfaces and language behaviour per Safari release
          $memberConversion .= "${indent}        throwRequiredMemberTypeError(lexicalGlobalObject, throwScope, \"". $member->name ."\"_s, \"$name\"_s, \"". GetTypeNameForDisplayInException($type) ."\"_s);\n";
          $memberConversion .= "${indent}        return ConversionResultException { };\n";
          $memberConversion .= "${indent}    }\n";
-@@ -3400,7 +3405,8 @@
+     }
+ 
++    # [LdsUnion=Setting] on a nullable union: without the setting the member is the union's first type.
++    if (my $setting = $member->extendedAttributes->{LdsUnion}) {
++        AddToImplIncludes("DeprecatedGlobalSettings.h", $conditional);
++        my ($first) = GetFlattenedMemberTypes($type);
++        AddToImplIncludes("JSDOMConvertNullable.h", $conditional);
++        AddToImplIncludes("JSDOMConvertInterface.h", $conditional);
++        $memberConversion .= "${indent}    if (!DeprecatedGlobalSettings::" . ToMethodName($setting) . "() && !${key}Value.isUndefinedOrNull()) {\n";
++        $memberConversion .= "${indent}        convert<IDLNullable<" . GetIDLType($typeScope, $first) . ">>(lexicalGlobalObject, ${key}Value);\n";
++        $memberConversion .= "${indent}        RETURN_IF_EXCEPTION(throwScope, ConversionResultException { });\n";
++        $memberConversion .= "${indent}    }\n";
++    }
++
+     my $defaultValueFunctor = GetDictionaryMemberDefaultValueFunctor($typeScope, $member);
+     my $optional = !$member->isRequired && ((defined($member->default) && !WillConvertUndefinedToDefaultParameterValue($member->type, $member->default)) || !defined($member->default));
+ 
+@@ -3400,7 +3417,8 @@
          push(@headerContent, "    static size_t estimatedSize(JSCell*, JSC::VM&);\n");
      }
      
@@ -2939,7 +2961,7 @@ Subject: [PATCH] LDS: interfaces and language behaviour per Safari release
          push(@headerContent, "    static void destroy(JSC::JSCell*);\n");
      }
  
-@@ -4041,6 +4047,14 @@
+@@ -4041,6 +4059,14 @@
  {
      my ($operation, $interface, $overloadFunctionPrefix, $overloadFunctionSuffix, $parametersToForward) = @_;
      
@@ -2954,7 +2976,7 @@ Subject: [PATCH] LDS: interfaces and language behaviour per Safari release
      my %allSets = ComputeEffectiveOverloadSet($operation->{overloads});
  
      my $generateOverloadCallIfNecessary = sub {
-@@ -4228,6 +4242,7 @@
+@@ -4228,6 +4254,7 @@
      };
  
      my $length = &$getOverloadLength($operation);
@@ -2962,7 +2984,7 @@ Subject: [PATCH] LDS: interfaces and language behaviour per Safari release
      foreach my $overload (@{$operation->{overloads}}) {
          my $newLength = &$getOverloadLength($overload);
          $length = $newLength if $newLength < $length;
-@@ -5047,6 +5062,16 @@
+@@ -5047,6 +5074,16 @@
              push(@implContent, "#endif\n") if $conditionalString;
          }
  
@@ -2979,7 +3001,7 @@ Subject: [PATCH] LDS: interfaces and language behaviour per Safari release
          foreach my $attribute (@runtimeEnabledAttributes) {
              if (NeedsRuntimeReadWriteCheck($interface, $attribute)) {
                  AddToImplIncludes("WebCoreJSClientData.h");
-@@ -5350,6 +5375,8 @@
+@@ -5350,6 +5387,8 @@
          push(@implContent, "    return JSC::Structure::create(vm, globalObject, prototype, JSC::TypeInfo(JSC::JSType($type), StructureFlags), info(), $indexingModeIncludingHistory);\n");
      } elsif ($codeGenerator->InheritsInterface($interface, "Event")) {
          push(@implContent, "    return JSC::Structure::create(vm, globalObject, prototype, JSC::TypeInfo(JSC::JSType(JSEventType), StructureFlags), info(), $indexingModeIncludingHistory);\n");
@@ -2988,7 +3010,7 @@ Subject: [PATCH] LDS: interfaces and language behaviour per Safari release
      } elsif ($interface->extendedAttributes->{EmbedderArrayLike}) {
          push(@implContent, "    return JSC::Structure::create(vm, globalObject, prototype, JSC::TypeInfo(JSC::JSType(JSEmbedderArrayLikeType), StructureFlags), info(), $indexingModeIncludingHistory);\n");
      } else {
-@@ -5399,7 +5426,7 @@
+@@ -5399,7 +5438,7 @@
          }
      }
  
@@ -2997,7 +3019,7 @@ Subject: [PATCH] LDS: interfaces and language behaviour per Safari release
          push(@implContent, "void ${className}::destroy(JSC::JSCell* cell)\n");
          push(@implContent, "{\n");
          push(@implContent, "    SUPPRESS_MEMORY_UNSAFE_CAST ${className}* thisObject = static_cast<${className}*>(cell);\n");
-@@ -5472,12 +5499,13 @@
+@@ -5472,12 +5511,13 @@
      push(@implContent, "{\n");
  
      my $isGlobal = IsDOMGlobalObject($interface);
@@ -3014,7 +3036,7 @@ Subject: [PATCH] LDS: interfaces and language behaviour per Safari release
      push(@implContent, "    );\n");
      push(@implContent, "}\n\n");
  
-@@ -6862,13 +6890,33 @@
+@@ -6862,13 +6902,33 @@
      return @callWithArgs;
  }
  
@@ -3049,10 +3071,27 @@ Subject: [PATCH] LDS: interfaces and language behaviour per Safari release
  
      my $numMandatoryArguments = @{$operation->arguments};
      foreach my $argument (reverse(@{$operation->arguments})) {
-@@ -8954,6 +9002,10 @@
+@@ -8838,6 +8898,12 @@
+             push(@$outputArray, "    auto throwScope = DECLARE_THROW_SCOPE(vm);\n");
+             push(@$outputArray, "    auto* castedThis = uncheckedDowncast<${constructorClassName}>(callFrame->jsCallee());\n");
+             push(@$outputArray, "    ASSERT(castedThis);\n");
++            # [LdsConstructor=Setting]: without the setting the interface has no constructor.
++            if (my $setting = $interface->extendedAttributes->{LdsConstructor}) {
++                AddToImplIncludes("DeprecatedGlobalSettings.h");
++                push(@$outputArray, "    if (!DeprecatedGlobalSettings::" . ToMethodName($setting) . "())\n");
++                push(@$outputArray, "        return throwVMTypeError(lexicalGlobalObject, throwScope, \"Illegal constructor\"_s);\n");
++            }
+ 
+              if ($operation->extendedAttributes->{EnabledBySetting}) {
+                  my $runtimeEnableConditionalString = GenerateRuntimeEnableConditionalString($interface, $operation, "lexicalGlobalObject");
+@@ -8954,6 +9020,14 @@
              my $constructorLength = GetFunctionLength($constructor);
              $leastConstructorLength = $constructorLength if ($constructorLength < $leastConstructorLength);
          }
++        if (my $setting = $interface->extendedAttributes->{LdsConstructor}) {
++            AddToImplIncludes("DeprecatedGlobalSettings.h");
++            $leastConstructorLength = "DeprecatedGlobalSettings::" . ToMethodName($setting) . "() ? $leastConstructorLength : 0";
++        }
 +        if (my $variant = GetLdsVariant($interface->constructors->[0])) {
 +            AddToImplIncludes("DeprecatedGlobalSettings.h");
 +            $leastConstructorLength = "DeprecatedGlobalSettings::" . ToMethodName($variant->extendedAttributes->{LdsVariant}) . "() ? " . LdsVariantLength($variant) . " : " . GetFunctionLength($interface->constructors->[0]);
@@ -3062,12 +3101,20 @@ Subject: [PATCH] LDS: interfaces and language behaviour per Safari release
      }
 --- a/Source/WebCore/bindings/scripts/IDLAttributes.json
 +++ b/Source/WebCore/bindings/scripts/IDLAttributes.json
-@@ -187,6 +187,14 @@
+@@ -187,6 +187,22 @@
              "values": ["*"],
              "supportsConjunction": true
          },
 +        "LdsVariant": {
 +            "contextsAllowed": ["operation"],
++            "values": ["*"]
++        },
++        "LdsConstructor": {
++            "contextsAllowed": ["interface"],
++            "values": ["*"]
++        },
++        "LdsUnion": {
++            "contextsAllowed": ["dictionary-member"],
 +            "values": ["*"]
 +        },
 +        "LdsRequired": {
@@ -3885,7 +3932,17 @@ Subject: [PATCH] LDS: interfaces and language behaviour per Safari release
  #include "DeviceMotionController.h"
  #include "DeviceMotionData.h"
  #include "DeviceMotionEvent.h"
-@@ -2933,6 +2934,9 @@
+@@ -644,6 +645,9 @@
+     SetForScope isSuspendingObservers(m_isSuspendingObservers, true);
+     RELEASE_ASSERT(frame());
+ 
++    if (RefPtr navigation = m_navigation; navigation && DeprecatedGlobalSettings::ldsSafari273Enabled())
++        navigation->discardOngoingNavigationForBackForwardCache();
++
+     m_observers.forEach([](auto& observer) {
+         Ref { observer }->suspendForBackForwardCache();
+     });
+@@ -2933,6 +2937,9 @@
      if (created == CreatedNewPage::Yes)
          activeWindow.consumeTransientActivation();
  
@@ -3895,7 +3952,7 @@ Subject: [PATCH] LDS: interfaces and language behaviour per Safari release
      if (!noopener) {
          ASSERT(!newFrame->opener() || newFrame->opener() == &openerFrame);
          if (auto* page = newFrame->page())
-@@ -2949,7 +2953,7 @@
+@@ -2949,7 +2956,7 @@
  
      RefPtr window = newFrame->window();
      if (window && window->isInsecureScriptAccess(activeWindow, completedURL))
@@ -3904,7 +3961,7 @@ Subject: [PATCH] LDS: interfaces and language behaviour per Safari release
  
      RefPtr localNewFrame = dynamicDowncast<LocalFrame>(newFrame);
      if (prepareDialogFunction && localNewFrame)
-@@ -2970,7 +2974,7 @@
+@@ -2970,7 +2977,7 @@
      if (!newFrame->page())
          return RefPtr<Frame> { nullptr };
  

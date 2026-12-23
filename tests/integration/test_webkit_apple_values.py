@@ -39,6 +39,27 @@ for (const name of [...F, 'pow', 'atan2', 'hypot']) {
 return JSON.stringify(out);"""
 
 
+# A Mac's results where the correctly rounded one is another double
+APPLE_ROUNDS = {
+    "sin(0.77)": 0.6961352386273568,
+    "sin(-0.78)": -0.7032794192004103,
+    "sin(73.1241)": -0.7626944135856811,
+    "cos(-0.77)": 0.7179106696109434,
+    "cos(-0.64)": 0.8020957578842925,
+    "cos(75.9066)": 0.8735360035017622,
+    "tan(-0.76)": -0.9504514606088029,
+    "tan(75.9437)": 0.6068982551747719,
+    "atan(-0.618)": -0.5535497640327317,
+    "atan(31.476)": 1.5390367717600566,
+}
+
+
+def test_math_errs_where_apples_library_does(url):  # noqa: F811
+    needs("math_library", "0028")
+    script = f"return JSON.stringify([{', '.join('Math.' + call for call in APPLE_ROUNDS)}])"
+    assert dict(zip(APPLE_ROUNDS, page(url, script, device=APPLE_MATH), strict=True)) == APPLE_ROUNDS
+
+
 @pytest.mark.parametrize("library", ["cr", webkit.APPLE_MATH])
 def test_maths_does_not_change_when_it_gets_hot(url, library):  # noqa: F811
     """The interpreter, the thunks of a hot call site and compiled code give one result for one number."""

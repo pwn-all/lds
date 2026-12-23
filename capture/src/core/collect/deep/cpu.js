@@ -560,7 +560,7 @@ export async function engineLimits() {
     let error = null
     while (!error && pieces.length < 34) {
       try {
-        pieces.push(pieces.at(-1) + pieces.at(-1))
+        pieces.push(pieces[pieces.length - 1] + pieces[pieces.length - 1])
       } catch (e) {
         error = errText(e)
       }

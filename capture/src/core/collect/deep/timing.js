@@ -23,7 +23,7 @@ export async function framePacing(frames = 90) {
   const dt = ts.slice(1).map((t, i) => Math.round((t - ts[i]) * 1000) / 1000)
   const steady = dt.slice(2) // the first callbacks can come mid-frame
   const median = [...steady].sort((a, b) => a - b)[steady.length >> 1]
-  const span = ts.at(-1) - ts[2]
+  const span = ts[ts.length - 1] - ts[2]
   let slots = steady.length
   let period = median || 16.7
   for (let i = 0; i < 4; i++) {

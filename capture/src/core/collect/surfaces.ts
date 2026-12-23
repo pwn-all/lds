@@ -46,10 +46,10 @@ async function sensors(): Promise<unknown> {
   const permission = typeof (w.DeviceMotionEvent as Any).requestPermission === 'function'
   const [motion, orientation, absolute] = await Promise.all([
     listen('devicemotion', 1000), listen('deviceorientation', 1000), listen('deviceorientationabsolute', 1000)])
-  const m = motion.at(-1) as DeviceMotionEvent | undefined
+  const m = motion[motion.length - 1] as DeviceMotionEvent | undefined
   const g = m?.accelerationIncludingGravity
-  const o = orientation.at(-1) as DeviceOrientationEvent | undefined
-  const a = absolute.at(-1) as DeviceOrientationEvent | undefined
+  const o = orientation[orientation.length - 1] as DeviceOrientationEvent | undefined
+  const a = absolute[absolute.length - 1] as DeviceOrientationEvent | undefined
   const generic: Record<string, string> = {}
   for (const name of GENERIC) generic[name] = await genericSensor(name)
   return ok({

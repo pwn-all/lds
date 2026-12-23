@@ -67,7 +67,7 @@ export async function audioBuffers() {
     }
     const s = c.getOutputTimestamp ? c.getOutputTimestamp() : null
     const a = pairs[0],
-      b = pairs.at(-1)
+      b = pairs[pairs.length - 1]
     return {
       steps,
       ppm: a && b && b !== a ? Math.round(((((b[1] - a[1]) / c.sampleRate) * 1000) / (b[0] - a[0]) - 1) * 1e6) : null,

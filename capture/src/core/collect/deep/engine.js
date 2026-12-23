@@ -61,8 +61,9 @@ function scopeNames() {
 export async function scopeInterfaces() {
   const urls = []
   const script = (body) => {
-    urls.push(URL.createObjectURL(new Blob([`const scopeNames = ${scopeNames}\n${body}`], { type: 'text/javascript' })))
-    return urls.at(-1)
+    const url = URL.createObjectURL(new Blob([`const scopeNames = ${scopeNames}\n${body}`], { type: 'text/javascript' }))
+    urls.push(url)
+    return url
   }
   const answer = (port, failed) =>
     limit(

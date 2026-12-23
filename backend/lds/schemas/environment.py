@@ -833,6 +833,8 @@ class BrowserEnvironmentConfig(Strict):
     editing: Literal["mac", "win", "unix", "android", "chromeos"] | None = None
     barcode_formats: list[BarcodeFormat] | None = Field(default=None, max_length=14)  # []: a detector that knows none
     chrome_app: bool | None = None  # an Android browser whose pages have chrome.app, which Chrome's there have not
+    # Permissions policy features the device's browser itself allows no page (patch 0199, --lds-policy-denied)
+    policy_denied: list[Annotated[str, Field(pattern=r"^[a-z0-9-]{1,64}$")]] | None = Field(default=None, max_length=64)
     xr_modes: list[Literal["immersive-vr", "immersive-ar"]] | None = Field(default=None, max_length=2)
     physical_memory: int | None = Field(default=None, ge=256, le=1048576)
     icu_data: Literal["android", "common", "edge"] | None = None

@@ -1,0 +1,177 @@
+LDS-Features: device_color_order policy_denied
+--- a/content/app/lds_switches_c.inc
++++ b/content/app/lds_switches_c.inc
+@@ -431,6 +431,19 @@
+     // patch 0193 (chrome_app): pages have chrome.app with --lds-api-platform=android too
+     // (extensions/renderer/native_extension_bindings_system.cc)
+     {.name = "lds-chrome-app", .problem = NoValue, .needs = "lds-api-platform"},
++    // patch 0199 (policy_denied): permissions policy features the device's browser itself allows no
++    // page, NAME[,NAME] (blink's dom_feature_policy.cc)
++    {.name = "lds-policy-denied",
++     .problem = [](std::string_view v) -> const char* {
++       const std::vector<std::string_view> list =
++           base::SplitStringPiece(v, ",", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL);
++       return std::ranges::all_of(list, [](std::string_view s) {
++                return !s.empty() && s.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") ==
++                                         std::string_view::npos;
++              })
++                  ? nullptr
++                  : "not a comma-separated list of permissions policy features";
++     }},
+ };
+ 
+ }  // namespace content::lds
+--- a/third_party/blink/renderer/core/permissions_policy/dom_feature_policy.cc
++++ b/third_party/blink/renderer/core/permissions_policy/dom_feature_policy.cc
+@@ -5,7 +5,12 @@
+ #include "third_party/blink/renderer/core/permissions_policy/dom_feature_policy.h"
+ 
+ #include <algorithm>
++#include <string>
++#include <vector>
+ 
++#include "base/command_line.h"
++#include "base/no_destructor.h"
++#include "base/strings/string_split.h"
+ #include "services/network/public/cpp/permissions_policy/permissions_policy.h"
+ #include "third_party/blink/renderer/core/dom/document.h"
+ #include "third_party/blink/renderer/core/execution_context/execution_context.h"
+@@ -49,6 +54,15 @@
+   UseCounter::Count(execution_context, specific_feature);
+ }
+ 
++// Local Device Studio (patch 0199, --lds-policy-denied): the features the device's browser itself
++// allows no page, whatever the page's policy says.
++bool LdsDenied(const String& feature) {
++  static const base::NoDestructor<std::vector<std::string>> denied(base::SplitString(
++      base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII("lds-policy-denied"), ",",
++      base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY));
++  return !denied->empty() && std::ranges::find(*denied, feature.Utf8()) != denied->end();
++}
++
+ }  // namespace
+ 
+ bool FeatureAvailable(const String& feature, ExecutionContext* ec) {
+@@ -76,7 +90,7 @@
+         execution_context && execution_context->IsIsolatedContext();
+     auto feature_name =
+         GetDefaultFeatureNameMap(is_isolated_context).at(feature);
+-    return GetPolicy()->IsFeatureEnabled(feature_name);
++    return !LdsDenied(feature) && GetPolicy()->IsFeatureEnabled(feature_name);
+   }
+ 
+   AddWarningForUnrecognizedFeature(feature);
+@@ -112,7 +126,8 @@
+   bool is_isolated_context =
+       execution_context && execution_context->IsIsolatedContext();
+   auto feature_name = GetDefaultFeatureNameMap(is_isolated_context).at(feature);
+-  return GetPolicy()->IsFeatureEnabledForOrigin(feature_name,
++  return !LdsDenied(feature) &&
++         GetPolicy()->IsFeatureEnabledForOrigin(feature_name,
+                                                 origin->ToUrlOrigin());
+ }
+ 
+@@ -141,7 +156,7 @@
+   for (const String& feature : GetAvailableFeatures(execution_context)) {
+     auto feature_name =
+         GetDefaultFeatureNameMap(is_isolated_context).at(feature);
+-    if (GetPolicy()->IsFeatureEnabled(feature_name))
++    if (!LdsDenied(feature) && GetPolicy()->IsFeatureEnabled(feature_name))
+       allowed_features.push_back(feature);
+   }
+   return allowed_features;
+@@ -159,6 +174,9 @@
+   bool is_isolated_context =
+       execution_context && execution_context->IsIsolatedContext();
+   if (FeatureAvailable(feature, execution_context)) {
++    if (LdsDenied(feature)) {
++      return Vector<String>();
++    }
+     auto feature_name =
+         GetDefaultFeatureNameMap(is_isolated_context).at(feature);
+ 
+--- a/third_party/blink/renderer/modules/webcodecs/image_decoder_core.cc
++++ b/third_party/blink/renderer/modules/webcodecs/image_decoder_core.cc
+@@ -13,6 +13,7 @@
+ #include "media/base/video_frame.h"
+ #include "media/base/video_util.h"
+ #include "third_party/blink/public/platform/platform.h"
++#include "third_party/blink/renderer/modules/webcodecs/lds_decoded_frame.h"
+ #include "third_party/blink/renderer/platform/graphics/bitmap_image_metrics.h"
+ #include "third_party/blink/renderer/platform/graphics/video_frame_image_util.h"
+ #include "third_party/blink/renderer/platform/image-decoders/segment_reader.h"
+@@ -397,6 +398,9 @@
+     incomplete_frames_.erase(frame_index);
+   }
+ 
++  // Local Device Studio (patch 0199): the device's byte order.
++  sk_image = lds::DeviceColorOrder(std::move(sk_image));
++
+   // This is zero copy; the VideoFrame points into the SkBitmap.
+   const gfx::Size coded_size(sk_image->width(), sk_image->height());
+   auto frame =
+--- a/third_party/blink/renderer/modules/webcodecs/lds_decoded_frame.cc
++++ b/third_party/blink/renderer/modules/webcodecs/lds_decoded_frame.cc
+@@ -6,6 +6,9 @@
+ #include "media/video/lds_hardware_video.h"
+ #include "third_party/blink/public/common/lds_api_platform.h"
+ #include "third_party/libyuv/include/libyuv.h"
++#include "third_party/skia/include/core/SkBitmap.h"
++#include "third_party/skia/include/core/SkImageInfo.h"
++#include "third_party/skia/include/core/SkPixmap.h"
+ 
+ namespace blink::lds {
+ 
+@@ -126,4 +129,19 @@
+   return output;
+ }
+ 
++sk_sp<SkImage> DeviceColorOrder(sk_sp<SkImage> image) {
++  if (GetApiPlatform() != ApiPlatform::kAndroid || !image ||
++      image->colorType() != kBGRA_8888_SkColorType) {
++    return image;
++  }
++  SkBitmap rgba;
++  if (!rgba.tryAllocPixels(
++          image->imageInfo().makeColorType(kRGBA_8888_SkColorType)) ||
++      !image->readPixels(nullptr, rgba.pixmap(), 0, 0)) {
++    return image;
++  }
++  rgba.setImmutable();
++  return rgba.asImage();
++}
++
+ }  // namespace blink::lds
+--- a/third_party/blink/renderer/modules/webcodecs/lds_decoded_frame.h
++++ b/third_party/blink/renderer/modules/webcodecs/lds_decoded_frame.h
+@@ -6,6 +6,8 @@
+ #include "base/memory/scoped_refptr.h"
+ #include "media/base/video_decoder_config.h"
+ #include "media/base/video_frame.h"
++#include "third_party/skia/include/core/SkImage.h"
++#include "third_party/skia/include/core/SkRefCnt.h"
+ 
+ namespace blink::lds {
+ 
+@@ -20,6 +22,10 @@
+ scoped_refptr<media::VideoFrame> HardwareDecodedFrame(
+     scoped_refptr<media::VideoFrame> frame);
+ 
++// `image`, a raster image, with its bytes in the order of the device's N32
++// (patch 0199): RGBA on Android, where Skia's N32 is BGRA elsewhere.
++sk_sp<SkImage> DeviceColorOrder(sk_sp<SkImage> image);
++
+ }  // namespace blink::lds
+ 
+ #endif  // THIRD_PARTY_BLINK_RENDERER_MODULES_WEBCODECS_LDS_DECODED_FRAME_H_
+--- a/third_party/blink/renderer/modules/webcodecs/video_frame.cc
++++ b/third_party/blink/renderer/modules/webcodecs/video_frame.cc
+@@ -942,6 +942,8 @@
+                                         "Failed to create video frame");
+       return nullptr;
+     }
++    // Local Device Studio (patch 0199): the device's byte order.
++    sk_image = lds::DeviceColorOrder(std::move(sk_image));
+ 
+     const bool force_opaque = init &&
+                               init->alpha() == V8AlphaOption::Enum::kDiscard &&

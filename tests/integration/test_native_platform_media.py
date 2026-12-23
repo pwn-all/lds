@@ -883,6 +883,30 @@ async def test_rtc_profiles_offer_and_first_available_encoder(api, container, pa
         await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})
 
 
+# The last two hyphenation points of a long word, from the longest first line each width leaves
+LAST_BREAKS = r"""(() => {
+  const words = {it: 'precipitevolissimevolmente', pt: 'inconstitucionalissimamente',
+                 da: 'arbejdsmarkedsuddannelserne', el: 'ηλεκτροεγκεφαλογράφημα'}
+  const out = {}
+  for (const [lang, word] of Object.entries(words)) {
+    const d = document.createElement('div'); d.lang = lang; d.textContent = word
+    d.style.cssText = 'position:absolute;font:16px/20px monospace;hyphens:auto'
+    document.body.append(d)
+    const seen = new Set(), range = document.createRange()
+    for (let w = word.length - 6; w < word.length; w++) {
+      d.style.width = w + 0.5 + 'ch'
+      const top = i => { range.setStart(d.firstChild, i); range.setEnd(d.firstChild, i + 1)
+                         return range.getBoundingClientRect().top }
+      const first = top(0)
+      for (let i = 1; i < word.length; i++) if (top(i) > first) { seen.add(i); break }
+    }
+    out[lang] = [...seen].sort((a, b) => a - b).slice(-2)
+    d.remove()
+  }
+  return out
+})()"""
+
+
 @pytest.mark.skipif("profile_hyphenation" not in MANIFEST.get("features", []), reason="needs profile dictionaries")
 @pytest.mark.parametrize("platform", ["macos", "android"])
 async def test_profile_dictionary_breaks(api, container, page, platform):
@@ -923,6 +947,9 @@ async def test_profile_dictionary_breaks(api, container, page, platform):
             "bg": [],
         }
         assert {k: result[k] for k in expected} == expected
+        if "arm_resampler" in MANIFEST["features"]:  # the same series: macOS breaks two letters before the end too
+            ends = await run(sock, LAST_BREAKS)
+            assert ends == {"it": [22, 25], "pt": [23, 26], "da": [23, 26], "el": [19, 21]}
     finally:
         await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})
 
@@ -1357,3 +1384,49 @@ async def test_platform_input_and_manifest(tmp_path, platform):
                     server.shutdown()
         finally:
             await context.close()
+
+
+FRAME_FORMATS = """(async () => {
+  const c = new OffscreenCanvas(4, 4), g = c.getContext('2d', {willReadFrequently: true})
+  g.fillStyle = 'rgb(200, 100, 50)'; g.fillRect(0, 0, 4, 4)
+  const decoded = async type => {
+    const data = await (await c.convertToBlob({type})).arrayBuffer()
+    return (await new ImageDecoder({data, type}).decode()).image
+  }
+  const read = async frame => {
+    const bytes = new Uint8Array(frame.allocationSize()); await frame.copyTo(bytes)
+    const g2 = new OffscreenCanvas(4, 4).getContext('2d'); g2.drawImage(frame, 0, 0)
+    return [frame.format, [...bytes.slice(0, 3)], [...g2.getImageData(1, 1, 1, 1).data]]
+  }
+  const policy = document.featurePolicy
+  return {png: await read(await decoded('image/png')), canvas: await read(new VideoFrame(c, {timestamp: 0})),
+          allowed: ['idle-detection', 'fullscreen'].map(f => policy.allowsFeature(f)),
+          listed: ['idle-detection', 'fullscreen'].map(f => policy.allowedFeatures().includes(f)),
+          known: policy.features().includes('idle-detection'),
+          origins: policy.getAllowlistForFeature('idle-detection').length}
+})()"""
+
+
+@pytest.mark.skipif(
+    not {"device_color_order", "policy_denied"} <= set(MANIFEST.get("features", [])), reason="needs patch 0199"
+)
+@pytest.mark.parametrize("platform", ["android", "macos"])
+async def test_frames_and_policies_are_the_devices(api, container, page, platform):
+    """Patch 0199: a phone's frames of pictures are RGBA, a desktop's BGRA, with the same colors; a feature the
+    device's own browser denies stays a known one that no page is allowed."""
+    env = identity(platform)
+    if platform == "android":
+        env.update(PHONE, policy_denied=["idle-detection"])
+    p, sock = await start(api, container, env)
+    try:
+        assert (await control.call(sock, "navigate", {"url": page}))["ok"]
+        seen = await run(sock, FRAME_FORMATS)
+        phone = platform == "android"
+        for name in ("png", "canvas"):
+            layout, raw, drawn = seen[name]
+            assert layout[:3] == ("RGB" if phone else "BGR"), (name, seen)
+            assert raw == ([200, 100, 50] if phone else [50, 100, 200]) and drawn == [200, 100, 50, 255], (name, seen)
+        assert seen["allowed"] == seen["listed"] == [not phone, True] and seen["known"], seen
+        assert (seen["origins"] == 0) is phone, seen
+    finally:
+        await api.post(f"/profiles/{p['id']}/stop", params={"wait": True})

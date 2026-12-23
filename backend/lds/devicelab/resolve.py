@@ -1623,6 +1623,9 @@ CHROME_REASON = (
     "window.chrome as the platform's Chrome has it (Chrome on Android: no chrome.app, patch 0049; other browsers there "
     "as captured, patch 0193)"
 )
+# Permissions policy features the capture page's own header may deny (capture/server/server.py), and `unload`, which
+# Chrome itself is taking away from every page.
+PAGE_DENIED = frozenset(("camera", "geolocation", "hid", "microphone", "payment", "serial", "unload", "usb"))
 BARCODE_REASON = (
     "BarcodeDetector.getSupportedFormats() as the device answers (patch 0049); detect() decodes those formats with "
     "zxing-cpp and answers as the device's detector, class (patch 0061)"
@@ -3669,6 +3672,13 @@ class _Builder:
         want_c = ["loadTimes", "csi"] if android else ["loadTimes", "csi", "app"]
         why = CHROME_REASON if isinstance(chrome, list) else f"{CHROME_REASON}; {NOT_CAPTURED_SC8}"
         self.row("browser", "capabilities.window_chrome", chrome, want_c, key="window_chrome", reason=why)
+        # permissions policy: what the browser itself allows no page (patch 0199), without what the page's header denied
+        surface = self.val("browser", "engine_surface")
+        denied = surface.get("policy_denied") if isinstance(surface, dict) else None
+        if isinstance(denied, list) and "policy_denied" in feats:
+            own = sorted({f for f in denied if isinstance(f, str)} - PAGE_DENIED)
+            if own and env_error("policy_denied", own) is None:
+                self.env["policy_denied"] = own
         # BarcodeDetector's formats and WebXR's modes
         bf = v("barcode_formats")
         barcodes = BARCODE_REASON if "barcode_decoder" in feats else NO_BARCODE_DECODER

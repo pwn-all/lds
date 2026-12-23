@@ -1,0 +1,32 @@
+LDS-Features: arm_resampler
+--- a/media/base/sinc_resampler.cc
++++ b/media/base/sinc_resampler.cc
+@@ -79,8 +79,10 @@
+ #include <limits>
+ #include <numbers>
+ #include <numeric>
++#include <string>
+ 
+ #include "base/check_op.h"
++#include "base/command_line.h"
+ #include "base/containers/auto_spanification_helper.h"
+ #include "base/containers/span.h"
+ #include "base/cpu.h"
+@@ -132,8 +134,16 @@
+   convolve_proc_ = Convolve_NEON;
+ #elif defined(ARCH_CPU_X86_FAMILY)
+   base::CPU cpu;
++  // Local Device Studio (patch 0198): an arm64 device (--lds-audio-arch) runs Convolve_NEON: four
++  // lanes, vmlaq_f32 a multiply and an add each rounded (-ffp-contract=off), summed as Convolve_SSE
++  // sums them, bit for bit. So does an x64 device without AVX.
++  static const bool lds_four_lanes = [] {
++    const std::string arch = base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
++        "lds-audio-arch");
++    return arch == "arm64" || arch == "arm64-apple" || arch == "x64-sse41";
++  }();
+   // Using AVX2 instead of SSE2 when AVX2/FMA3 supported.
+-  if (cpu.has_avx2() && cpu.has_fma3()) {
++  if (!lds_four_lanes && cpu.has_avx2() && cpu.has_fma3()) {
+     convolve_proc_ = Convolve_AVX2;
+   } else if (cpu.has_sse2()) {
+     convolve_proc_ = Convolve_SSE;

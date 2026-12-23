@@ -715,6 +715,7 @@ USES = {
     "barcode_formats": lambda r: r.switches.get("lds-barcode-formats", "").startswith("aztec,"),
     "barcode_none": lambda r: "--lds-barcode-formats=none" in r.args,
     "chrome_app": _has("lds-chrome-app"),  # patch 0193: an Android browser that is not Chrome
+    "policy_denied": lambda r: r.switches.get("lds-policy-denied") == "idle-detection,keyboard-map",  # the same one
     "webxr": lambda r: r.switches.get("lds-xr") == "immersive-ar",
     "physical_memory": lambda r: r.switches.get("lds-physical-memory") == "8192",
     "icu_android": lambda r: r.switches.get("lds-icu-data") == "android",
@@ -792,7 +793,8 @@ async def test_launch_uses_every_feature_of_the_rm_build(api, container, tmp_pat
         # an Apple Silicon Mac: its wheel too, and memory for Chrome's built-in model
         (None, {"client_hints": {"platform": "macOS", "architecture": "arm", "brand": "Google Chrome"},
                 "device_memory": 16}, None),
-        (None, {"client_hints": {"platform": "Android"}, "mobile": True, "barcode_formats": [], "chrome_app": True}, None),
+        (None, {"client_hints": {"platform": "Android"}, "mobile": True, "barcode_formats": [], "chrome_app": True,
+                "policy_denied": ["idle-detection", "keyboard-map"]}, None),
         (None, WINDOWS_TWO_SCREENS, no_gpu),  # Windows' system fonts, two screens, turned; SwiftShader's bucket
     ]:
         monkeypatch.setattr(container.browsers, "host_gpu", lambda _b, *_where, seen=baseline: asyncio.sleep(0, seen))

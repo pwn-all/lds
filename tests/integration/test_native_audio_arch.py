@@ -214,3 +214,26 @@ async def test_arm64_apple_is_no_longer_the_pixels_output(port):  # noqa: F811
     apple = await evaluate(port, GRAPH, "--lds-audio-arch=arm64-apple")
     neon = await evaluate(port, GRAPH, "--lds-audio-arch=arm64")
     assert apple["sum"] == neon["sum"] and apple["hash"] != neon["hash"]
+
+
+# A second of a WAV file at 44.1 kHz (a chirp in 16 bits) decoded for a context at 48 kHz: SincResampler's sums
+RESAMPLED = r"""(async () => {
+  const n = 44100, b = new DataView(new ArrayBuffer(44 + 2 * n)), s = (at, t) => [...t].forEach((c, i) => b.setUint8(at + i, c.charCodeAt(0)))
+  s(0, 'RIFF'); b.setUint32(4, 36 + 2 * n, true); s(8, 'WAVEfmt '); b.setUint32(16, 16, true); b.setUint16(20, 1, true)
+  b.setUint16(22, 1, true); b.setUint32(24, n, true); b.setUint32(28, 2 * n, true); b.setUint16(32, 2, true)
+  b.setUint16(34, 16, true); s(36, 'data'); b.setUint32(40, 2 * n, true)
+  for (let i = 0; i < n; i++) b.setInt16(44 + 2 * i, Math.round(20000 * Math.sin(i * i / 9000)), true)
+  const sound = await new OfflineAudioContext(1, 1, 48000).decodeAudioData(b.buffer)
+  const h = await crypto.subtle.digest('SHA-256', sound.getChannelData(0))
+  return {length: sound.length, hash: [...new Uint8Array(h)].map((v) => v.toString(16).padStart(2, '0')).join('')}
+})()"""
+
+
+async def test_an_arm_device_converts_a_sound_in_four_lanes(port):  # noqa: F811
+    """Patch 0198: a sound converted between sample rates has the sums of four lanes on an arm64 device and with
+    SSE4.1, which differ from the eight lanes with fused operations of an AVX2 host."""
+    needs("arm_resampler")
+    results = {a: await evaluate(port, RESAMPLED, f"--lds-audio-arch={a}") for a in ("arm64", "arm64-apple", "x64-sse41")}
+    assert results["arm64"] == results["arm64-apple"] == results["x64-sse41"]
+    wide = await evaluate(port, RESAMPLED, "--lds-audio-arch=x64-avx")
+    assert wide["length"] == results["arm64"]["length"] and wide["hash"] != results["arm64"]["hash"]

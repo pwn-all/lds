@@ -227,13 +227,20 @@ def test_a_1_5_capture_plans_the_devices_own_values():
     for o in other["observations"]:
         if (new := {"window_chrome": ["loadTimes", "csi", "app"], "barcode_formats": []}.get(o["name"])) is not None:
             o["value"] = new
+    # and allows no page some features, whatever the page's own header says (patch 0199)
+    surface = {"policy_denied": ["geolocation", "hid", "idle-detection", "keyboard-map", "payment", "unload"]}
+    other["observations"].append({"category": "browser", "name": "engine_surface", "status": "available",
+                                  "source": "document.featurePolicy", "method": "api", "value": surface})  # fmt: skip
     o_, orows = plan(other)
+    assert o_.env.policy_denied == ["idle-detection", "keyboard-map"]
     assert o_.env.chrome_app is True and o_.env.barcode_formats == []
     assert orows["capabilities.window_chrome"].requested == ["loadTimes", "csi", "app"]
     assert orows["capabilities.barcode_formats"].requested == []
     flags = emulation.native_flags(o_.env, ALL)
     assert "--lds-chrome-app" in flags and "--lds-barcode-formats=none" in flags
-    o_, orows = plan(other, ALL - {"chrome_app", "barcode_none"})  # an older build: Chrome's
+    assert "--lds-policy-denied=idle-detection,keyboard-map" in flags
+    o_, orows = plan(other, ALL - {"chrome_app", "barcode_none", "policy_denied"})  # an older build: Chrome's
+    assert o_.env.policy_denied is None
     assert o_.env.chrome_app is None and orows["capabilities.window_chrome"].requested == ["loadTimes", "csi"]
     assert not {"--lds-chrome-app", "--lds-barcode-formats=none"} & set(emulation.native_flags(o_.env, ALL))
     _, old_rows = plan(fixture("android_chrome"), ALL - {"barcode_decoder"})

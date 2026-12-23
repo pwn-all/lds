@@ -100,6 +100,9 @@ An identity whose measured media grid has hardware encoders gets their streams f
 | `hardware_frames` (0195) | Decoded frames have the pixel format, range and visible size of the device's decoder. Files below 360 lines are decoded in software, as Chrome does. |
 | `hevc_encoder` (0196) | HEVC Main from kvazaar, in WebCodecs and `MediaRecorder`, where the grid has the encoder. A Mac's has two temporal layers and a quantizer for each picture, as on Apple silicon. `build.sh` takes the pinned release and checks its SHA-256. |
 | `fonts_unlisted` (0197) | `queryLocalFonts()` leaves out the families the profile's fontconfig hides from it, as a device's own list leaves out names that still work in CSS and `local()`: a Mac lists neither Courier nor Times. |
+| `arm_resampler` (0198) | `decodeAudioData()` and the context's own conversion between sample rates give an arm64 device's samples (`--lds-audio-arch`): four lanes, without fused operations. |
+| `device_color_order` (0199) | WebCodecs gives the frames of pictures and canvases in the byte order of an Android device (`--lds-api-platform=android`): `RGBA` and `RGBX`, where a desktop's are `BGRA` and `BGRX`. |
+| `policy_denied` (0199) | `document.featurePolicy` names the features the device's browser itself allows no page, whatever the page's header says (`--lds-policy-denied`). |
 
 The pixels and the sizes of the packets are those of the software encoders. kvazaar's coding tree blocks are 64
 pixels wide, those of VideoToolbox 32.

@@ -602,6 +602,8 @@ def platform_media_flags(env: BrowserEnvironmentConfig, features: frozenset[str]
         flags.append(f"--lds-barcode-formats={','.join(b) or 'none'}")
     if env.chrome_app and api_platform(env) == "android" and "chrome_app" in features:
         flags.append("--lds-chrome-app")
+    if env.policy_denied and "policy_denied" in features:
+        flags.append(f"--lds-policy-denied={','.join(env.policy_denied)}")
     if (x := xr_modes(env)) is not None and "webxr" in features:
         flags.append(f"--lds-xr={','.join(x) or 'none'}")
     if (m := physical_memory(env)) and "physical_memory" in features:
@@ -781,6 +783,7 @@ NATIVE_FEATURES = frozenset(
         "barcode_formats",  # --lds-barcode-formats: BarcodeDetector.getSupportedFormats()
         "barcode_none",  # patch 0193, --lds-barcode-formats=none: a detector that supports no format
         "chrome_app",  # patch 0193, --lds-chrome-app: an Android browser with chrome.app
+        "policy_denied",  # patch 0199, --lds-policy-denied: what the device's browser itself allows no page
         "webxr",  # --lds-xr: navigator.xr.isSessionSupported() for immersive modes
         "physical_memory",  # --lds-physical-memory: V8's heap from the device's memory
         "icu_android",  # --lds-icu-data=android: Chrome on Android's ICU data
@@ -1175,6 +1178,8 @@ BUILD_ONLY_FEATURES = frozenset(
         "hardware_frames",  # patch 0195: decoded frames as the hardware decoders of --lds-media-grid give them
         "hevc_encoder",  # patch 0196: HEVC Main encoded where --lds-media-grid says the device's hardware does
         "fonts_unlisted",  # patch 0197: queryLocalFonts() leaves out what the profile's fontconfig says (UNLISTED_RULE)
+        "arm_resampler",  # patch 0198: sounds converted between sample rates as the CPU of --lds-audio-arch does
+        "device_color_order",  # patch 0199: WebCodecs' frames of pictures in an Android device's byte order
         "gzip_header",  # patch 0192: CompressionStream's gzip names the OS of --lds-api-platform (Windows 10, macOS 19)
         # patch 0127 with --lds-font-fallback: an Android identity's generic families as Chrome on Android resolves
         # them (FontFallbackList's -webkit-standard is the text's own generic: cursive's Cyrillic via fonts.xml)

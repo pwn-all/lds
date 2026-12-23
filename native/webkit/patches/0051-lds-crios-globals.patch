@@ -1,33 +1,27 @@
 Subject: [PATCH] LDS: crios globals
 
 LDS-Features: crios_globals
---- a/Source/WebCore/loader/FrameLoader.cpp
-+++ b/Source/WebCore/loader/FrameLoader.cpp
-@@ -152,6 +152,7 @@
- #include <ranges>
- #include <wtf/CheckedPtr.h>
- #include <wtf/CompletionHandler.h>
+--- a/Source/WebCore/page/LocalFrame.cpp
++++ b/Source/WebCore/page/LocalFrame.cpp
+@@ -135,6 +135,7 @@
+ #include <JavaScriptCore/JSGlobalObject.h>
+ #include <JavaScriptCore/RegularExpression.h>
+ #include <wtf/HexNumber.h>
 +#include <wtf/NeverDestroyed.h>
- #include <wtf/Ref.h>
- #include <wtf/SetForScope.h>
  #include <wtf/StdLibExtras.h>
-@@ -159,6 +160,7 @@
- #include <wtf/URL.h>
- #include <wtf/text/CString.h>
+ #include <wtf/SystemTracing.h>
  #include <wtf/text/MakeString.h>
-+#include <wtf/text/StringBuilder.h>
- #include <wtf/text/WTFString.h>
- #include "FrameDestructionObserverInlines.h"
- 
-@@ -4902,6 +4904,201 @@
-         dispatchDidClearWindowObjectInWorld(world);
+@@ -797,11 +798,214 @@
+     return userContentProvider() == &provider;
  }
  
 +// Local Device Studio (0051): Chrome for iOS's page-world scripts, LDS_CRIOS_SCRIPTS (its feature ids, comma-separated,
-+// in injection order: the device's _injected_<id> globals). Chrome injects each as a WKUserScript at document start,
-+// wrapped by MakeScriptInjectableOnce (ios/web/js_messaging/page_script_util.mm): `if (typeof _injected_<id> ===
-+// 'undefined') { var _injected_<id> = true; <script> }`. gcrweb is its bundle of gcrweb.ts (window.__gCrWeb, a CrWeb,
-+// and the module's global gcrweb), setup_frame registers the frame; the other features' own code is not reproduced.
++// in injection order: the device's _injected_<id> globals). Chrome injects each as a WKUserScript, wrapped by
++// MakeScriptInjectableOnce (ios/web/js_messaging/page_script_util.mm): `if (typeof _injected_<id> === 'undefined') {
++// var _injected_<id> = true; <script> }`. They run where a user script does: at document start or end as each feature
++// asks (JavaScriptFeature::FeatureScript), never in the initial empty document of a frame. gcrweb is its bundle of
++// gcrweb.ts (window.__gCrWeb, a CrWeb, and the module's global gcrweb), setup_frame registers the frame (its message to
++// the browser leaves window.webkit a property of the page's own); the other features' own code is not reproduced.
 +static const char ldsGCrWebScript[] = R"LDSJS(var gcrweb = (function (exports) {
 +  'use strict';
 +  function generateRandomId() {
@@ -196,41 +190,39 @@ LDS-Features: crios_globals
 +    return true;
 +}
 +
-+static const String& ldsCriOSPageScripts()
++static String ldsCriOSPageScripts(UserScriptInjectionTime time, bool isMainFrame)
 +{
-+    static NeverDestroyed<String> source = [] {
++    static NeverDestroyed<Vector<String>> ids = [] {
 +        const char* value = getenv("LDS_CRIOS_SCRIPTS");
-+        if (!value || !*value)
-+            return String();
-+        StringBuilder out;
-+        for (auto& id : String::fromUTF8(value).split(',')) {
-+            if (!ldsIsCriOSScriptId(id))
-+                continue;
-+            String body;
-+            if (id == "gcrweb"_s)
-+                body = String::fromUTF8(ldsGCrWebScript);
-+            else if (id == "setup_frame"_s)
-+                body = "(function (gcrweb_js) { 'use strict'; gcrweb_js.gCrWeb.registerFrame(); })(gcrweb);"_s;
-+            out.append("if (typeof _injected_"_s, id, " === 'undefined') { var _injected_"_s, id, " = true; "_s, body, " }\n"_s);
-+        }
-+        return out.toString();
++        return value ? String::fromUTF8(value).split(',') : Vector<String> { };
 +    }();
-+    return source;
++    StringBuilder out;
++    for (auto& id : ids.get()) {
++        if (!ldsIsCriOSScriptId(id))
++            continue;
++        // the features Chrome 159 injects at document end, and the ones it leaves out of subframes
++        bool atEnd = id == "choose_file"_s || id == "setup_frame"_s;
++        bool mainFrameOnly = id == "navigation"_s || id == "scroll_helper"_s;
++        if (atEnd != (time == UserScriptInjectionTime::DocumentEnd) || (mainFrameOnly && !isMainFrame))
++            continue;
++        String body;
++        if (id == "gcrweb"_s)
++            body = String::fromUTF8(ldsGCrWebScript);
++        else if (id == "setup_frame"_s)
++            body = "(function (gcrweb_js) { 'use strict'; gcrweb_js.gCrWeb.registerFrame(); })(gcrweb);"_s;
++        out.append("if (typeof _injected_"_s, id, " === 'undefined') { var _injected_"_s, id, " = true; "_s, body, " }\n"_s);
++    }
++    return out.toString();
 +}
 +
- void FrameLoader::dispatchDidClearWindowObjectInWorld(DOMWrapperWorld& world)
+ void LocalFrame::injectUserScripts(UserScriptInjectionTime injectionTime)
  {
-     Ref frame = m_frame.get();
-@@ -4910,6 +5107,12 @@
+     if (loader().stateMachine().creatingInitialEmptyDocument() && !settings().shouldInjectUserScriptsInInitialEmptyDocument())
+         return;
  
-     m_client->dispatchDidClearWindowObjectInWorld(world);
- 
-+    // LDS (0051): Chrome for iOS's page-world globals, in every frame's page world, before the page's own scripts
-+    if (&world == &mainThreadNormalWorldSingleton()) {
-+        if (auto& source = ldsCriOSPageScripts(); !source.isEmpty())
-+            protect(frame->script())->evaluateIgnoringException(ScriptSourceCode(source, JSC::SourceTaintedOrigin::Untainted));
-+    }
++    if (auto source = ldsCriOSPageScripts(injectionTime, isMainFrame()); !source.isEmpty()) // LDS (0051)
++        protect(script())->evaluateIgnoringException(ScriptSourceCode(source, JSC::SourceTaintedOrigin::Untainted));
 +
-     if (RefPtr page = frame->page())
-         page->inspectorController().didClearWindowObjectInWorld(frame, world);
- 
+     RefPtr userContentProvider = this->userContentProvider();
+     if (!userContentProvider)
+         return;

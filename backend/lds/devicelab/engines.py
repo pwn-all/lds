@@ -233,7 +233,7 @@ PROBE = (
   try { acceptLanguage = (await (await fetch('/headers', {cache: 'no-store'})).json()).accept_language; }
   catch (e) { acceptLanguage = null; }
   const permissions = {};
-  for (const name of ['geolocation', 'camera', 'microphone']) {
+  for (const name of ['geolocation', 'camera', 'microphone', 'notifications', 'push']) {
     try { permissions[name] = (await navigator.permissions.query({name})).state; }
     catch (e) { permissions[name] = e.name; } }
   let kinds = null;
@@ -1176,6 +1176,20 @@ def captured_devices(doc: DeviceSnapshotDoc | None, kind: str) -> list[dict[str,
 
 
 UNDECIDED = {"geolocation": "prompt", "camera": "prompt", "microphone": "prompt"}  # a site the user has not decided on
+
+
+def permission_states(docs: dict[str, DeviceSnapshotDoc]) -> dict[str, str]:
+    """navigator.permissions' answers for a site the user has not decided on: UNDECIDED, notifications and push "denied"
+    in a tab on iOS (only a home-screen web app can ask there) and as the capture has them elsewhere, and a geolocation
+    the device denies to every site. A state the user granted to the capture page is no device's state: "prompt"."""
+    doc = _source(docs)
+    seen = doc.value("capabilities", "permissions") if doc else None
+    seen = seen if isinstance(seen, dict) else {}
+    ios = str(doc.value("platform", "os_family") if doc else "") in ("ios", "ipados")
+    asked = {k: "denied" if ios or seen.get(k) == "denied" else "prompt" for k in ("notifications", "push")}
+    return {**UNDECIDED, **asked, **({"geolocation": "denied"} if seen.get("geolocation") == "denied" else {})}
+
+
 # Without a capture (collector before 1.4.0): the system voices Safari lists on an English Mac or iPhone, every one
 # default as WebKit's Cocoa list makes them (patch 0041; safari_voices.json). One default voice alone in English beside
 # an exit's other language is a mismatch a page can read (the default voice's language is not the locale's). WebKit's
@@ -1616,8 +1630,8 @@ def device_plan(
     )
     add(
         "capabilities.permission_states",
-        None,
-        UNDECIDED,
+        v("capabilities", "permissions"),
+        permission_states(docs),
         "class",
         "Safari's state for a site the user has not decided on (the profile's permissions where it sets them)",
     )

@@ -711,7 +711,10 @@ class Sessions:
                 env = {**env, "timezone": tz}
             if not env.get("geolocation") and (where := await self._exit_position(network_id)):
                 env = {**env, "geolocation": where}
-        permissions = dict((ctx.params.get("browser") or {}).get("permissions") or {})
+        # the device's own denials (notifications in a tab on iOS), under what the profile grants or denies
+        denied = {k: state for k, state in engines.permission_states(docs).items() if state == "denied"}
+        chosen = (ctx.params.get("browser") or {}).get("permissions") or {}
+        permissions = {**denied, **{k: state for k, state in chosen.items() if state != "prompt" or k not in denied}}
         plan = [ExpectedRow.model_validate(r) for r in rows]
         tls_plan = next((r for r in plan if r.parameter == tls.PARAMETER and r.plan == "APPLY"), None)
         route: tls.Route | str | None = None

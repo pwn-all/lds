@@ -383,6 +383,28 @@ def test_chrome_for_ios_page_world_globals(url):
 
 
 @needs_webkit
+def test_chrome_for_ios_scripts_run_where_its_user_scripts_do(url):
+    """Patch 0051: a frame has the scripts Chrome gives every frame, only the page the others; each document registers at
+    its end (window.webkit its own property), also in a window that ran scripts before."""
+    info = webkit.build_info() or {}
+    if "0051-lds-crios-globals.patch" not in info.get("patches", []):
+        pytest.skip("this prefix was built before patch 0051: rebuild it")
+    script = """const ids = ['gcrweb', 'navigation', 'scroll_helper', 'choose_file', 'setup_frame'];
+      const seen = (w) => ({ids: ids.filter((id) => w['_injected_' + id] === true).join(), own: Object.hasOwn(w, 'webkit'),
+        handlers: typeof w.webkit?.messageHandlers?.FrameBecameAvailable?.postMessage});
+      const f = document.createElement('iframe'); document.body.append(f);
+      const out = {page: seen(window), blank: seen(f.contentWindow)};
+      const go = (src) => new Promise((done) => { f.onload = () => done(seen(f.contentWindow)); f.src = src; });
+      out.loaded = await go(location.pathname + '?1'); out.again = await go(location.pathname + '?2');
+      return JSON.stringify(out);"""
+    device = {"crios_scripts": ["choose_file", "gcrweb", "navigation", "scroll_helper", "setup_frame"]}
+    out = json.loads(webkit.run({}, url, action="call_async", script=script, device=device)["result"])
+    frame = {"ids": "gcrweb,choose_file,setup_frame", "own": True, "handlers": "function"}
+    assert out == {"page": {**frame, "ids": "gcrweb,navigation,scroll_helper,choose_file,setup_frame"},
+                   "blank": frame, "loaded": frame, "again": frame}, out  # fmt: skip
+
+
+@needs_webkit
 def test_an_apple_devices_api_switches_and_audio_gesture(url):
     """KEY_FEATURES' stock switches follow the device's global names
     (an iPhone: no element fullscreen, pointer lock, CloseWatcher or Temporal; WebTransport, navigator.share and OPFS

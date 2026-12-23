@@ -1872,7 +1872,8 @@ def test_platform_rows_need_their_optional_patches():
             if how == "UNSUPPORTED":
                 assert rows[p].plan == "UNSUPPORTED" and "needs LDS WebKit patch 00" in rows[p].reason, rows[p]
         perms = rows["capabilities.permission_states"]  # the stock WebKitGTK answers: no patch
-        assert (perms.mechanism, perms.requested) == (engines.PERMISSIONS, engines.UNDECIDED)
+        assert (perms.mechanism, perms.requested) == (
+            engines.PERMISSIONS, {**engines.UNDECIDED, "notifications": "denied", "push": "denied"})  # fmt: skip
         raster, intl = rows[engines.RASTER], rows[engines.INTL]
         if features:
             accuracy = (rows["capabilities.video_codecs"].accuracy, rows["browser.storage_quota_mb"].accuracy)
@@ -1928,6 +1929,17 @@ def test_apple_system_font_names_alias_the_devices_system_font(monkeypatch, tmp_
     assert "system-ui" not in plain
 
 
+def test_permission_answers_are_the_devices():
+    """A tab on iOS cannot ask for notifications: every iPhone answers "denied". A Mac answers "prompt". What the user
+    granted to the capture page is no state of the device; what the device denies to every page is."""
+    states = lambda doc: engines.permission_states(docs_of(doc))  # noqa: E731
+    phone, mac = platform_iphone(), safari_doc()
+    assert states(phone) == {**engines.UNDECIDED, "notifications": "denied", "push": "denied"}
+    assert states(mac) == {**engines.UNDECIDED, "notifications": "prompt", "push": "prompt"}
+    seen = {"geolocation": "denied", "camera": "denied", "notifications": "granted", "push": "denied", "midi": "error"}
+    assert states(iphone_doc(**{"capabilities.permissions": seen})) == {**engines.UNDECIDED, "geolocation": "denied", "notifications": "denied", "push": "denied"}
+
+
 def test_the_report_compares_the_platform_rows_with_the_device():
     """The probe's answers against the plan: the device's entries of each dict (the probe asks for more), the profile's
     own permission states, and the engine build's INFO rows."""
@@ -1941,7 +1953,8 @@ def test_the_report_compares_the_platform_rows_with_the_device():
         "capabilities.video_codecs": {**planned["capabilities.video_codecs"], 'video/webm; codecs="vp9"': True},
         "capabilities.eme": engines.SAFARI_EME, "browser.storage_quota_mb": 1000,
         "browser.accept_language": "en-US,en;q=0.9", "capabilities.media_device_kinds": ["audioinput", "videoinput"],
-        "capabilities.permission_states": {"geolocation": "granted", "camera": "prompt", "microphone": "prompt"},
+        "capabilities.permission_states": {"geolocation": "granted", "camera": "prompt", "microphone": "prompt",
+                                           "notifications": "denied", "push": "denied"},
         "css.apple_keywords": engines.apple_keywords(True), "css.system_colors": engines.APPLE_COLORS["ios"],
         "fonts.system_font_sizes": {**engines.APPLE_FONT_SIZES["ios"], "menu": "14px"},
         "css.form_controls": {**engines.APPLE_FORM["ios"], "checkbox_width": 13},

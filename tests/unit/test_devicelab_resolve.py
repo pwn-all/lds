@@ -1166,6 +1166,32 @@ def test_pingfang_ui_tc_and_hk_join_a_mac_identitys_set_only_with_webkit_0105_or
     assert set(ui) <= chrome and not {".SF NS Rounded", ".SF NS Mono"} & chrome
 
 
+def test_an_iphones_set_has_the_hidden_and_cascade_faces_of_a_macs_files():
+    """iOS draws ui-serif, Arabic after system-ui, Mongolian and Ethiopic in the faces a Mac has: with the user's
+    own Mac files an iPhone Safari session has them, no page can name them, and Ethiopic is Kefa III's, not that of
+    another installed family of the script. A Chromium session's set stays without them."""
+    named = {"Helvetica", "Times"}
+    hidden = {".New York", ".SF Arabic", ".SF NS Rounded", ".SF NS Mono", ".PingFang UI SC"}
+    cascade = {"Kefa III", "Noto Sans Mongolian", "Noto Sans Yi"}
+    lib = {*named, *hidden, *cascade, "Noto Sans Ethiopic"}
+    features = {"coretext_text", "coretext_hidden", "coretext_pingfang_ui", "coretext_ios"}
+
+    def fonts(features):
+        build = {"id": "b1", "version": "157.0.8103.78", "major": 157, "features": STOCK}
+        h = HostInfo("linux", build, True, set(lib), None, library_families=set(lib), webkit=True,
+                     library_scripts={"ethiopic": ["Noto Sans Ethiopic", "Kefa III"]},
+                     webkit_features=frozenset(features))  # fmt: skip
+        phone = {("browser", "version"): "27.2", ("platform", "os_family"): "ios", ("platform", "mobile"): True,
+                 ("fonts", "families"): sorted(named), ("fonts", "coverage"): {"ethiopic": True}}  # fmt: skip
+        return resolve(profile(), {"s1": doc("macos_safari_m1", phone)}, h).env.fonts
+
+    drawn = fonts(features)
+    assert hidden <= set(drawn.families) and not cascade & set(drawn.families), drawn
+    assert set(drawn.fallback) == cascade, drawn
+    without = fonts(features - {"coretext_ios"})
+    assert not hidden & set(without.families) and set(without.fallback) == {"Noto Sans Ethiopic"}, without
+
+
 def test_a_macs_safari_finds_system_font_by_name_only_with_a_webkit_that_falls_back_as_safari():
     """WebKit 0099: Safari 27.2 finds "System Font", SF's own family, by name, with Helvetica's fallback.
     A Mac Safari identity's set shows the library's "System Font" only where the prefix has 0099

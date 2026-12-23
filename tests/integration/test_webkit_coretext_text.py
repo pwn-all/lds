@@ -7,6 +7,7 @@ Safari's weight, CJK faces by the content language; stock WebKitGTK gives none o
 import json
 import os
 import threading
+import unicodedata
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -51,6 +52,12 @@ class Page(BaseHTTPRequestHandler):
 
     def log_message(self, *a):
         pass
+
+
+def library_has(files: list[str]) -> bool:
+    """A library copied from a Mac has its Japanese file names decomposed (NFD)."""
+    names = {unicodedata.normalize("NFC", p.name) for p in FONTS.iterdir()} if FONTS.is_dir() else set()
+    return names.issuperset(files)
 
 
 def run(device: dict, probe: str = PROBE, families: list[str] = FAMILIES) -> dict:
@@ -160,7 +167,7 @@ def test_kerning_advances_and_boxes_follow_coretexts_arithmetic():
         pytest.skip("the LDS WebKit prefix here has no coretext_precision (patch 0092)")
     files = ["Optima.ttc", "AmericanTypewriter.ttc", "Impact.ttf", "ヒラギノ角ゴシック W8.ttc", "ヒラギノ角ゴシック W9.ttc",
              "SFNS.ttf", "ThonburiUI.ttc"]
-    if not all((FONTS / f).is_file() for f in files):
+    if not library_has(files):
         pytest.skip("LDS_TEST_MAC_FONTS names no font library with Optima, Impact, Hiragino Sans and the system fonts")
     faces = ["Optima", "American Typewriter", "Impact", "Hiragino Sans", "System Font", ".ThonburiUI"]
     out = run({"apple_css": "mac", "coretext": "mac"}, PRECISION_PROBE, faces)
@@ -196,7 +203,7 @@ def test_line_boxes_and_simple_texts_boxes_follow_coretext_and_width_iterator():
     if "coretext_metrics" not in webkit.features():
         pytest.skip("the LDS WebKit prefix here has no coretext_metrics (patch 0093)")
     files = ["Optima.ttc", "ヒラギノ角ゴシック W3.ttc", "Didot.ttc", "Zapfino.ttf", "Skia.ttf", "KefaIII.ttf"]
-    if not all((FONTS / f).is_file() for f in files):
+    if not library_has(files):
         pytest.skip("LDS_TEST_MAC_FONTS names no font library with Optima, Hiragino Sans, Didot, Zapfino, Skia, Kefa")
     faces = ["Optima", "Hiragino Sans", "Didot", "Zapfino", "Skia", "Kefa III"]
     out = run({"apple_css": "mac", "coretext": "mac", "raster": "apple"}, METRICS_PROBE, faces)
@@ -230,9 +237,54 @@ def test_gx_instances_cross_stream_boxes_and_right_to_left_kerning_follow_corete
     if "coretext_gx_arithmetic" not in webkit.features():
         pytest.skip("the LDS WebKit prefix here has no coretext_gx_arithmetic (patch 0094)")
     files = ["Skia.ttf", "Mishafi.ttf", "Baghdad.ttc", "ArialHB.ttc", "GeezaPro.ttc", "SFIndia.ttc"]
-    if not all((FONTS / f).is_file() for f in files):
+    if not library_has(files):
         pytest.skip("LDS_TEST_MAC_FONTS names no font library with Skia, Mishafi, Baghdad, Arial Hebrew, Geeza Pro, SF")
     faces = ["System Font", ".SF Bangla", "Skia", "Mishafi", "Baghdad", "Arial Hebrew", "Geeza Pro"]
     out = run({"apple_css": "mac", "coretext": "mac"}, GX_PROBE, faces)
     assert out == {"b900": 1206, "ef": 1995, "mishafi": [24.953125, 10.9375], "baghdad": 173.0390625,
                    "arialHebrew": 211.9190216064453, "bangla": 9.168000221252441}, out  # fmt: skip
+
+
+# 0250: what Safari 27.3 on macOS 27.3 and Safari 27.2 and 27.3.1 on iPhones measure, canvas values at 40 px
+TEXT_27_PROBE = """
+  const c = document.createElement('canvas').getContext('2d');
+  const m = (font, s) => { c.font = font; const r = c.measureText(s);
+    return [r.width, r.actualBoundingBoxAscent, r.fontBoundingBoxAscent, r.fontBoundingBoxDescent]; };
+  const box = (s) => { const e = document.createElement('span');
+    e.style.cssText = 'position:absolute;font:32px sans-serif;line-height:normal;white-space:nowrap';
+    e.textContent = s; document.body.append(e); return e.getBoundingClientRect().height; };
+  const urdu = document.createElement('canvas'); urdu.lang = 'ur'; document.body.append(urdu);
+  const u = urdu.getContext('2d'); u.font = '100px system-ui';
+  return JSON.stringify({times: m('40px "Times New Roman"', 'Hamburgefonstiv 0123 AVToWa')[0], arial: m('40px Arial', 'A').slice(2),
+    tifinagh: m('40px sans-serif', '\\u2D30')[0], han: m('40px sans-serif', '\\u6F22')[1], hanUI: m('16px system-ui', '\\u6C38')[0],
+    kana: m('100px system-ui', '\\u3042')[0], urdu: u.measureText('\\u06AF\\u06BE\\u0691\\u06CC').width,
+    staff: m('40px sans-serif', '\\u2695')[0],
+    boxes: ['\\u2602\\uFE0F', '\\u26D1\\uFE0F', '\\u2764\\uFE0F', '\\u{1F30D}'].map(box)});
+"""
+
+
+def test_text_of_macos_and_ios_27():
+    """The first glyph of a pair takes a 'kern' table's value beside a GPOS without kerning (Times New Roman), Tifinagh
+    has advances, PingFang's box is rounded out from the exact outline, Han and Urdu after system-ui are the hidden
+    faces'. On iOS an emoji character is an emoji image before any text face has it, kana and Urdu are larger than the
+    Mac's, and the lines of Safari 27.3 have the Mac's boxes, those of 27.2 whole pixels rounded up."""
+    if not any(str(p).startswith("0250-") for p in (webkit.build_info() or {}).get("patches", [])):
+        pytest.skip("the LDS WebKit prefix here has no patch 0250")
+    files = ["Times New Roman.ttf", "NotoSansTifinagh-Regular.otf", "PingFangUI.ttc", "SFNS.ttf", "NotoNastaliq.ttc",
+             "Menlo.ttc", "Apple Color Emoji.ttc"]  # fmt: skip
+    if not library_has(files):
+        pytest.skip("LDS_TEST_MAC_FONTS names no font library with Apple's text, system and PingFang fonts")
+    faces = ["Times New Roman", "Arial", "Helvetica", "Menlo", "Noto Sans Tifinagh", "PingFang SC", "System Font",
+             "Zapf Dingbats", "Apple Symbols", "Hiragino Sans", "Apple Color Emoji", ".PingFang UI SC", ".SF Arabic",
+             ".Noto Nastaliq Urdu UI", ".Hiragino Kaku Gothic Interface"]  # fmt: skip
+    mac = run({"apple_css": "mac", "coretext": "mac"}, TEXT_27_PROBE, faces)
+    common = {"times": 525.78125, "tifinagh": 19.36, "han": 32.71875, "staff": 24.08203125}
+    assert {k: mac[k] for k in common} == pytest.approx(common, abs=1e-4), mac
+    assert mac["hanUI"] == 15.875486373901367 and mac["arial"] == [36, 8] and mac["boxes"][-1] == 42, mac
+    assert mac["urdu"] == pytest.approx(129.65, abs=0.01) and mac["kana"] == pytest.approx(92.336, abs=0.01), mac
+    for release, arial, height in (({}, [37, 9], 44), ({"safari27": "ios"}, [36, 8], 42)):
+        device = {"apple_css": "ios", "coretext": "ios", "safari_platform": "iphone", **release}
+        ios = run(device, TEXT_27_PROBE, faces)
+        assert {k: ios[k] for k in common} == pytest.approx(common, abs=1e-4), ios
+        assert ios["arial"] == arial and ios["boxes"] == [height] * 4, ios
+        assert ios["urdu"] == pytest.approx(155.58, abs=0.01) and ios["kana"] == pytest.approx(93.55, abs=0.01), ios

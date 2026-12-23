@@ -173,6 +173,7 @@ Run `tests/integration/test_webkit_safari_platform.py` against the new installat
 | 0247 | `MediaSource` and `ManagedMediaSource` in dedicated workers, with handles for media elements. |
 | 0248 | Layout: tables, columns, rounded clips, lists, form controls and scrolling. |
 | 0249 | Pages: navigation, history, frames, storage, workers, fetch and media elements. |
+| 0250 | CoreText on macOS and iOS 27: line boxes, `kern` tables beside GPOS, Tifinagh and runes, emoji and Urdu after system fonts. |
 
 Run `tests/integration/test_webkit_safari_releases.py`, `test_webkit_apple_values.py`, `test_webkit_recorder.py`,
 `test_webkit_encoders.py` and `test_webkit_worker_media.py` against the installed build.

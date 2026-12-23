@@ -1,0 +1,217 @@
+Subject: [PATCH] LDS: line boxes, kerning, script direction and fallback faces of CoreText on macOS and iOS 27
+
+--- a/Source/WebCore/platform/graphics/skia/ComplexTextControllerSkia.cpp
++++ b/Source/WebCore/platform/graphics/skia/ComplexTextControllerSkia.cpp
+@@ -54,6 +54,29 @@ struct LDSShaping {
+ };
+ static thread_local const LDSShaping* ldsShaping;
+ 
++// LDS (0084): a script HarfBuzz gives no direction (Runic, Old Italic and Tifinagh were written both ways) is laid out
++// with its run, as CoreText does; shaped without a direction every advance is 0
++static hb_direction_t ldsHorizontalDirection(hb_script_t script, bool rtl)
++{
++    auto direction = hb_script_get_horizontal_direction(script);
++    if (direction != HB_DIRECTION_INVALID || !LDSCoreText::enabled())
++        return direction;
++    return rtl ? HB_DIRECTION_RTL : HB_DIRECTION_LTR;
++}
++
++// LDS (0092): whether the face's GPOS kerns this script. Where it does not, HarfBuzz takes the 'kern' table beside it
++// (Times New Roman and Trebuchet MS: GPOS has only marks), as for a face without GPOS (hb-ot-shape.cc)
++static bool ldsPositionsKerning(hb_face_t* face, hb_script_t script, hb_language_t language)
++{
++    std::array<hb_tag_t, HB_OT_MAX_TAGS_PER_SCRIPT> scripts;
++    std::array<hb_tag_t, HB_OT_MAX_TAGS_PER_LANGUAGE> languages;
++    unsigned scriptCount = scripts.size(), languageCount = languages.size(), scriptIndex = 0, languageIndex = 0, feature = 0;
++    hb_ot_tags_from_script_and_language(script, language, &scriptCount, scripts.data(), &languageCount, languages.data());
++    hb_ot_layout_table_select_script(face, HB_OT_TAG_GPOS, scriptCount, scripts.data(), &scriptIndex, nullptr);
++    hb_ot_layout_script_select_language(face, HB_OT_TAG_GPOS, scriptIndex, languageCount, languages.data(), &languageIndex);
++    return hb_ot_layout_language_find_feature(face, HB_OT_TAG_GPOS, scriptIndex, languageIndex, HB_TAG('k', 'e', 'r', 'n'), &feature);
++}
++
+ ComplexTextController::ComplexTextRun::ComplexTextRun(hb_buffer_t* buffer, const Font& font, std::span<const char16_t> characters, unsigned stringLocation, unsigned indexBegin, unsigned indexEnd)
+     : m_initialAdvance(0, 0)
+     , m_font(font)
+@@ -278,6 +301,8 @@ void ComplexTextController::collectComplexTextRunsForCharacters(std::span<const
+     }
+     auto* hbFace = hb_font_get_face(hbFont);
+     bool ldsLegacyKerning = LDSCoreText::enabled() && !hb_ot_layout_has_positioning(hbFace);
++    auto* ldsFace = LDSCoreText::enabled() && !ldsLegacyKerning ? fontPlatformData.skFont().getTypeface() : nullptr;
++    bool ldsKernTable = ldsFace && ldsFace->getTableSize(SkSetFourByteTag('k', 'e', 'r', 'n')); // LDS (0092)
+     bool ldsComplex = LDSCoreText::enabled() && !lds.widthIterator; // LDS (0094)
+     bool ldsVariableKerning = LDSCoreText::enabled() && m_fontCascade->enableKerning() && hb_ot_var_has_data(hbFace)
+         && hb_ot_layout_has_positioning(hbFace) && fontPlatformData.orientation() == FontOrientation::Horizontal;
+@@ -291,7 +316,7 @@ void ComplexTextController::collectComplexTextRunsForCharacters(std::span<const
+         if (!m_mayUseNaturalWritingDirection || m_run->directionalOverride())
+             hb_buffer_set_direction(buffer.get(), m_run->rtl() ? HB_DIRECTION_RTL : HB_DIRECTION_LTR);
+         else
+-            hb_buffer_set_direction(buffer.get(), hb_script_get_horizontal_direction(hb_icu_script_to_script(run.script)));
++            hb_buffer_set_direction(buffer.get(), ldsHorizontalDirection(hb_icu_script_to_script(run.script), m_run->rtl()));
+ 
+         hb_buffer_add_utf16(buffer.get(), reinterpret_cast<const uint16_t*>(characters.data()), characters.size(), run.startIndex, run.endIndex - run.startIndex);
+ 
+@@ -300,7 +325,7 @@ void ComplexTextController::collectComplexTextRunsForCharacters(std::span<const
+         // CoreText's run has -1.3125 on the glyph to the left of the pair, HarfBuzz on the right one's advance and
+         // offset: Safari's box right 57.6796875, 57.9140625 so; Geeza Pro's 'مرحبا بالعالم' after Arial Hebrew, a
+         // float sum of other advances, 1 ulp off). Simple text (Hebrew without points) keeps its order (0091)
+-        if (ldsLegacyKerning && (HB_DIRECTION_IS_FORWARD(hb_buffer_get_direction(buffer.get())) || ldsComplex)) {
++        if ((ldsLegacyKerning || (ldsKernTable && !ldsPositionsKerning(hbFace, hb_buffer_get_script(buffer.get()), language))) && (HB_DIRECTION_IS_FORWARD(hb_buffer_get_direction(buffer.get())) || ldsComplex)) {
+             // LDS (0092): HarfBuzz's 'kern' and 'kerx' machine (hb-kern.hh) splits a pair's kerning, half on the first
+             // glyph's advance, the rest on the second's advance and offset (a state-table kerx adds a value to both
+             // too); CoreText puts it on the first glyph (Optima's 'iv' at 13 px: -18 units on 'i', Safari 95.84899139,
+--- a/Source/WebCore/platform/graphics/skia/FontCacheSkia.cpp
++++ b/Source/WebCore/platform/graphics/skia/FontCacheSkia.cpp
+@@ -260,7 +260,15 @@ static std::optional<std::pair<std::string, int>> ldsFaceByPostScriptName(const
+         FcFontSetDestroy(fonts);
+     FcObjectSetDestroy(objects);
+     FcPatternDestroy(pattern);
+-    return found;
++    if (found)
++        return found;
++    // LDS (0250): macOS 26's PingFangUI.ttc names the instances of its interface faces otherwise (PingFangUISC_400wght,
++    // Text's and Display's alike; 27's .PingFangUITextSC-Regular): the face itself, whose weight the caller sets
++    std::string_view face(name);
++    auto dash = face.rfind('-');
++    if (!face.starts_with(".PingFangUI") || dash == std::string_view::npos || face.substr(dash) == "-Default")
++        return std::nullopt;
++    return ldsFaceByPostScriptName((std::string(face.substr(0, dash)) + "-Default").c_str());
+ }
+ #endif
+ 
+@@ -293,6 +301,14 @@ static RefPtr<Font> ldsCoreTextFallback(FontCache& cache, const FontDescription&
+         return font->glyphForCharacter(character) ? RefPtr<Font> { WTF::move(font) } : nullptr;
+     };
+     bool system = LDSCoreText::isSystemFont(*face) && !ldsNamedSystemFaces().contains(face->uniqueID());
++    // LDS (0250): iOS's list has the emoji face early
++    if (!emoji && description.variantEmoji() != FontVariantEmoji::Text && LDSCoreText::iosEmojiFirst(character)
++        && (iterator == codePoints.end() || *iterator != textVariationSelector)) {
++        if (system)
++            return emojiUI();
++        if (RefPtr font = cache.fontForFamily(description, "Apple Color Emoji"_s); font && font->glyphForCharacter(character))
++            return font;
++    }
+     if (system && emoji)
+         return emojiUI();
+     if (emoji)
+@@ -362,6 +378,7 @@ static RefPtr<Font> ldsCoreTextFallback(FontCache& cache, const FontDescription&
+         if (description.opticalSizing() == FontOpticalSizing::Auto && !composite)
+             hidden = ldsWithOpticalSize(WTF::move(hidden), size, description);
+         hidden = ldsSharedFace(WTF::move(hidden), chosen->file + ' ' + std::to_string(chosen->index & 0xFFFF));
++        size *= LDSCoreText::iosFaceScale(family); // LDS (0250)
+         FontPlatformData data(WTF::move(hidden), size, false, false, description.orientation(), description.widthVariant(), description.textRenderingMode(), FontCache::computeFeatures(description, { }));
+         Ref font = cache.fontForPlatformData(data);
+         return font->glyphForCharacter(character) ? RefPtr<Font> { WTF::move(font) } : nullptr;
+@@ -380,7 +397,7 @@ static RefPtr<Font> ldsCoreTextFallback(FontCache& cache, const FontDescription&
+         if (!entry)
+             return nullptr;
+         bool composite = LDSCoreText::throughComposite(character);
+-        for (auto family : LDSCoreText::systemCJKFirst(entry->family, description.computedLocale().string().utf8().data())) {
++        for (auto family : LDSCoreText::systemLanguageFirst(entry->family, description.computedLocale().string().utf8().data())) {
+             if (RefPtr font = pick(family, composite))
+                 return font;
+         }
+--- a/Source/WebCore/platform/graphics/skia/LDSCoreText.h
++++ b/Source/WebCore/platform/graphics/skia/LDSCoreText.h
+@@ -31,6 +31,7 @@
+ #include <map>
+ #include <tuple>
+ #include <cmath>
++#include <cstdlib>
+ #include <optional>
+ #include <span>
+ #include <string>
+@@ -69,6 +70,34 @@ inline bool ios()
+     return on;
+ }
+ 
++// LDS (0183): whether lines have iOS's own boxes, rounded up; from Safari 27.3 on (LDS_SAFARI_27) FontCoreText.cpp has
++// the Mac's rule on iOS as well (Arial at 40 px 36 and 8 on iOS 27.3.1, 37 and 9 on 27.2)
++inline bool iosLineBoxes()
++{
++    static const bool on = ios() && !std::getenv("LDS_SAFARI_27");
++    return on;
++}
++
++// LDS (0250): how much larger iOS draws a hidden face than the Mac's file of it, whose em has more units: kana after
++// system-ui 1083 / 1069 of the Mac's (iOS 26.5 to 27.3.1), Urdu's Nastaliq 1440 / 1200 (27.2 and 27.3.1)
++inline double iosFaceScale(std::string_view family)
++{
++    if (!ios())
++        return 1;
++    return family == ".Hiragino Kaku Gothic Interface" ? 1083.0 / 1069 : family == ".Noto Nastaliq Urdu UI" ? 1440.0 / 1200 : 1;
++}
++
++// LDS (0250): whether iOS's fallback draws `c`, a text character with an emoji image, in Apple Color Emoji: there the
++// face stands before the text faces of CoreText's list (on a Mac last: Menlo's U+263A, Zapf Dingbats' U+2764), but not
++// for the characters Unicode made emoji later (Emoji 4.0's U+2695 is Menlo's on iOS 27 too)
++inline bool iosEmojiFirst(char32_t c)
++{
++    if (!ios() || c < 0x2000 || !u_hasBinaryProperty(c, UCHAR_EMOJI) || u_hasBinaryProperty(c, UCHAR_EMOJI_PRESENTATION))
++        return false;
++    static constexpr char32_t later[] = { 0x2122, 0x2640, 0x2642, 0x265F, 0x267E, 0x2695, 0x26A7 }; // U+2122: Helvetica's
++    return std::ranges::find(later, c) == std::end(later);
++}
++
+ inline std::optional<uint16_t> tableU16(const SkTypeface& face, SkFontTableTag tag, size_t offset)
+ {
+     uint8_t b[2];
+@@ -846,8 +875,9 @@ inline std::optional<CGBox> coreTextBox(const SkFont& font, uint16_t glyph, hb_f
+     SkRect b = path->getBounds(); // LDS (0093): all points, as above
+     if (face->getTableSize(tag('h', 'v', 'g', 'l'))) {
+         // LDS (0096): an hvgl outline's box rounded out to whole units, as CoreText's (PingFang SC's 永 at wght 400:
+-        // top 822.04, 823 units, 13.15625 px at 16 px); Skia's float points snapped to 1/1024 unit first
+-        auto snap = [](float v) { return std::round(v * 1024.0) / 1024.0; };
++        // top 822.04, 823 units, 13.15625 px at 16 px); Skia's float points snapped to 1/8192 unit first (LDS 0250:
++        // not 1/1024, PingFang SC's U+6F22 has its top at 817.0004: 818)
++        auto snap = [](float v) { return std::round(v * 8192.0) / 8192.0; };
+         b = SkRect::MakeLTRB(std::floor(snap(b.left())), std::floor(snap(b.top())), std::ceil(snap(b.right())), std::ceil(snap(b.bottom())));
+     }
+     double k = size / *upem;
+@@ -933,12 +963,13 @@ inline std::optional<VerticalMetrics> verticalMetrics(const SkFont& font, bool l
+     // and 432 of 2048, no line gap; the face's own: 13.0, 1.77 and 7.39 at 16 px), so kana, U+261D and U+2702 after
+     // system-ui keep the system font's line (18 at 16 px, not 22)
+     if (family == ".Hiragino Kaku Gothic Interface") {
++        size = std::round(size / iosFaceScale(family) * 4096) / 4096; // LDS (0250): the text's own size
+         double a = coreTextMetric(1980, size, 2048, true), d = coreTextMetric(432, size, 2048, true);
+-        if (ios()) // LDS (0183)
++        if (iosLineBoxes()) // LDS (0183)
+             return VerticalMetrics { std::ceil(static_cast<float>(a)), std::ceil(static_cast<float>(d)), 0, static_cast<float>(std::ceil(a) + std::ceil(d)) };
+         return VerticalMetrics { static_cast<float>(a), static_cast<float>(d), 0, static_cast<float>(std::lround(a) + std::lround(d)) };
+     }
+-    if (ios()) {
++    if (iosLineBoxes()) {
+         // LDS (0183): FontCoreText.cpp's PLATFORM(IOS_FAMILY) branch: whole pixels, rounded up (Arial at 40 px 37 and 9,
+         // a Mac's 36.2 and 8.5), the 15% for Times and Helvetica only (a web font of the name too), rounded up as well
+         if (family == ".SF Arabic")
+@@ -1632,22 +1663,27 @@ inline bool throughComposite(char32_t c)
+     return it != ranges.begin() && c <= std::prev(it)->last;
+ }
+ 
+-// The system font's CJK faces a content language puts first, where the table's face is one of them (macOS 27.2,
++// The system font's faces a content language puts first, where the table's face is one of them (macOS 27.2,
+ // CTFontCreateForStringWithLanguage after the system font: ja .Hiragino Kaku Gothic Interface; ko .Apple SD Gothic
+ // NeoI, each 48236 of 48236 CJK code points). LDS (0105): Safari 27.2 itself, each of 1462 code points at 9 weights:
+ // in ja what .Hiragino Kaku Gothic Interface lacks stays the table's face (Han in .PingFang UI, 15.88 px at 16 px), not
+ // .Hiragino Sans GB Interface's (14.77); traditional Chinese puts no face first (kana and symbols in .Hiragino Kaku
+ // Gothic Interface, not .CJK Symbols Fallback TC: its PingFang is TC's, pingFangUIText)
+-inline std::span<const std::string_view> systemCJKFirst(std::string_view family, std::string_view locale)
++inline std::span<const std::string_view> systemLanguageFirst(std::string_view family, std::string_view locale)
+ {
+     static constexpr std::string_view cjk[] = { ".PingFang", ".CJK Symbols Fallback SC", ".Hiragino Kaku Gothic Interface",
+         ".Apple SD Gothic NeoI", ".Hiragino Sans GB Interface" };
+     static constexpr std::string_view ja[] = { ".Hiragino Kaku Gothic Interface" };
+     static constexpr std::string_view ko[] = { ".Apple SD Gothic NeoI" };
+-    if (std::ranges::find(cjk, family) == std::end(cjk))
+-        return { };
++    // LDS (0250): and Arabic letters in Urdu in Nastaliq (macOS and iOS 27: U+06AF U+06BE U+0691 U+06CC at 100 px
++    // 129.65 px wide, .SF Arabic's 216.46)
++    static constexpr std::string_view nastaliq[] = { ".Noto Nastaliq Urdu UI" };
+     auto tag = lowerTag(locale);
+     auto language = std::string_view(tag).substr(0, tag.find('-'));
++    if (family == ".SF Arabic" && (language == "ur" || language == "ks"))
++        return nastaliq;
++    if (std::ranges::find(cjk, family) == std::end(cjk))
++        return { };
+     return language == "ja" ? std::span<const std::string_view>(ja) : language == "ko" ? std::span<const std::string_view>(ko)
+         : std::span<const std::string_view>();
+ }

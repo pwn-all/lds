@@ -849,6 +849,9 @@ MAC_UNPROBED_CASCADE = (
     "Kannada MN", "Kefa III", "Khmer MN", "Lao MN", "Malayalam MN", "Noto Sans Oriya",
     "Noto Sans Zawgyi", "Noto Serif Myanmar", "Oriya MN", "Sinhala MN",
 )  # fmt: skip
+# Those of them iOS draws too (iOS 27.2 and 27.3: Ethiopic in Kefa III); its lists take another family for the rest
+# (WebKit 0183's iosFamilies)
+IOS_CASCADE = ("Kefa III", "Noto Sans Oriya", "Noto Sans Zawgyi")
 # CoreText's hidden faces (a family beginning with a dot) of macOS 27.2's fallback (Chromium 0122, WebKit 0085, feature
 # coretext_hidden: the tables' faces and Safari's CJK faces of a content language): CoreText
 # draws text in them after the system font (.SF Hebrew, .ThonburiUI, ☝ in .Hiragino Kaku Gothic Interface) and after
@@ -5610,16 +5613,26 @@ class _Builder:
             return
         named = {font_key(f) for f in have}
         faces = [f for f in exact if font_key(f.family) in named]
-        fallback = self._coverage_fallback([*have, *subs.values()], only)
-        # CoreText's hidden faces (MAC_HIDDEN_FACES) where the build draws them and no page can name them
-        build = self.host.webkit_features if mac_safari else self.host.features
+        # CoreText's hidden faces (MAC_HIDDEN_FACES) where the build draws them and no page can name them; iOS has them
+        # too: an iPhone's New York, SF Rounded, SF Mono, .SF Arabic and .PingFang UI measure as a Mac's
+        ios = pdoc is not None and os_name(pdoc) == "ios" and self.webkit_session and not cocoa
+        ios = ios and {"coretext_text", "coretext_ios"} <= self.host.webkit_features
+        build = self.host.webkit_features if mac_safari or ios else self.host.features
         hidden = [installed[f.casefold()] for f in MAC_HIDDEN_FACES if f.casefold() in installed]
-        hidden = hidden if walks and not custom and "coretext_hidden" in build else []
+        hidden = hidden if (walks or ios) and not custom and "coretext_hidden" in build else []
         if hidden and "coretext_pingfang_ui" in build and MAC_PINGFANG_UI.casefold() in installed:
             hidden.append(installed[MAC_PINGFANG_UI.casefold()])
-        if hidden and mac_safari:  # Safari's ui-rounded and ui-monospace (webkit.APPLE_DESIGN_FAMILIES)
+        if hidden and (mac_safari or ios):  # Safari's ui-rounded and ui-monospace (webkit.APPLE_DESIGN_FAMILIES)
             hidden += [installed[f.casefold()] for f in MAC_SAFARI_DESIGN_FACES if f.casefold() in installed]
-        if hidden and ("coretext_cjk_language" if mac_safari else "coretext_pingfang_regions") in build:
+        cascade_only: list[str] = []
+        if hidden and ios:  # the fallback faces the capture page asks for by no name: not known to answer to theirs
+            keys = {font_key(f) for f in [*have, *subs]}
+            names = [f for f in emulation.coretext_names()["unprobed"] if f.startswith("Noto ")]
+            names = [f for f in (*names, *IOS_CASCADE) if font_key(f) not in keys]
+            cascade_only = [installed[f.casefold()] for f in names if f.casefold() in installed]
+        fallback = self._coverage_fallback([*have, *subs.values(), *cascade_only], only)
+        fallback = sorted({*fallback, *cascade_only})
+        if hidden and ("coretext_cjk_language" if mac_safari or ios else "coretext_pingfang_regions") in build:
             hidden += [installed[f.casefold()] for f in MAC_PINGFANG_UI_REGIONS if f.casefold() in installed]
         # The device probe finds script and symbol fonts by local() even when its text falls back for every
         # glyph. Keep the same regular face available under the captured name as under the CSS family alias.

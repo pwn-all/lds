@@ -155,6 +155,7 @@ LDS WebKit, with live view and agent control. You build both engines from this r
 
 Live runs of 2026-11-29 – 2026-12-02 on Windows and macOS hosts: each product's default identity for the device class,
 checked on four public detectors and with a lie probe. Full table, method and caveats: [docs/COMPARISON.md](docs/COMPARISON.md).
+The current engines, checked locally on 2026-12-23: all green.
 
 | Product | Engine | Windows identity | macOS identity | Android | iPhone | Lie probe | Source |
 |---|---|:---:|:---:|:---:|:---:|:---:|---|

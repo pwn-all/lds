@@ -264,12 +264,19 @@ HEVC = "hvc1.1.6.L93.B0"
 hevc_encoder = pytest.mark.skipif("hevc_encoder" not in MANIFEST.get("features", []), reason="needs patch 0196")
 
 
+def hevc_built():
+    return "hevc_encoder" in MANIFEST.get("features", [])
+
+
 def hevc_units(data):
     """[nal_unit_type, the unit] of a stream with four-byte lengths or with start codes"""
-    if data.startswith((b"\0\0\0\1", b"\0\0\1")):
-        parts = [p for p in data.replace(b"\0\0\0\1", b"\0\0\1").split(b"\0\0\1") if p]
-    else:
+    end = 0  # where the lengths lead: a unit's own may begin as a start code does
+    while end + 4 < len(data):
+        end += 4 + int.from_bytes(data[end : end + 4])
+    if end == len(data):
         parts = list(units(data))
+    else:
+        parts = [p for p in data.replace(b"\0\0\0\1", b"\0\0\1").split(b"\0\0\1") if p]
     return [(p[0] >> 1 & 63, p) for p in parts]
 
 
@@ -312,7 +319,8 @@ async def test_what_hevc_encoding_the_device_has(browser):
             out[name] = (await VideoEncoder.isConfigSupported({codec: CODEC, width: 640, height: 368, ...more})).supported };
           for (const hardwareAcceleration of ['prefer-hardware', 'no-preference', 'prefer-software'])
             await ask(hardwareAcceleration, {hardwareAcceleration});
-          await ask('layers', {scalabilityMode: 'L1T3'}); await ask('quantizer', {bitrateMode: 'quantizer'});
+          for (const scalabilityMode of ['L1T2', 'L1T3']) await ask(scalabilityMode, {scalabilityMode});
+          await ask('quantizer', {bitrateMode: 'quantizer'});
           await ask('main10', {codec: 'hvc1.2.4.L93.B0'});
           out.record = ['hvc1.1.6.L93.B0', 'hev1.1.6.L93.B0', 'hvc1', 'hvc1.2.4.L93.B0'].map(
             c => MediaRecorder.isTypeSupported(`video/mp4; codecs="${c}"`));
@@ -323,8 +331,9 @@ async def test_what_hevc_encoding_the_device_has(browser):
         "prefer-hardware": True,
         "no-preference": True,
         "prefer-software": platform == "macos",
-        "layers": False,
-        "quantizer": False,
+        "L1T2": platform == "macos",  # Apple silicon with macOS 14
+        "L1T3": False,
+        "quantizer": platform == "macos",
         "main10": False,
         "record": [True, True, False, False],
     }
@@ -364,3 +373,162 @@ async def test_a_recording_in_hevc_plays(browser, tmp_path):
     count, said = await ffmpeg(data, tmp_path, "mp4")
     assert count > 40 and said == ""
     assert frame[1:3] == [640, 480]
+
+
+@hevc_encoder
+@pytest.mark.parametrize("browser", ["macos"], indirect=True)
+async def test_hevc_has_the_two_layers_of_a_mac(browser, tmp_path):
+    """Layer 0 alone is a stream with the same pictures; nothing refers to those of layer 1."""
+    _, sock = browser
+    config = {**H264, "codec": HEVC, "scalabilityMode": "L1T2", "hevc": {"format": "annexb"}}
+    _, chunks = await encoded(sock, config, 30, [17])
+    count = [i if i < 17 else i - 17 for i in range(30)]
+    assert [layer for _, _, layer in chunks] == [i % 2 for i in count]
+    pictures = [[(t, unit[1] & 7) for t, unit in hevc_units(data) if t < 32] for _, data, _ in chunks]
+    assert pictures == [[(20, 1) if not i else (2, 2) if i % 2 else (1, 1)] for i in count]
+    both, base = [], []
+    for sums, data in ((both, chunks), (base, [c for c in chunks if not c[2]])):
+        (tmp_path / "layers.hevc").write_bytes(b"".join(c[1] for c in data))
+        command = ["ffmpeg", "-v", "warning", "-i", str(tmp_path / "layers.hevc"), "-f", "framemd5", "-"]
+        r = subprocess.run(command, capture_output=True, text=True, check=True)
+        assert r.stderr == ""
+        sums += [line.split(",")[-1].strip() for line in r.stdout.splitlines() if not line.startswith("#")]
+    assert len(both) == 30 and base == [s for s, i in zip(both, count, strict=True) if not i % 2]
+
+
+# Encodes `counts` pictures with each of the configurations in turn, on one encoder
+TURNS = """(async () => {
+  const c = document.createElement('canvas'), g = c.getContext('2d'), out = [], base = BASE;
+  let turn = 0, failed = null, n = 0;
+  const e = new VideoEncoder({error(x) { failed = String(x) }, output(k, m) {
+    (out[turn] ||= []).push([k.type, k.byteLength, m.svc?.temporalLayerId ?? null, m.decoderConfig?.codedWidth ?? null]) }});
+  for (const {count, quantizer, ...more} of TURNS) {
+    const config = {...base, ...more}; [c.width, c.height] = [config.width, config.height];
+    try { e.configure(config) } catch (x) { failed = String(x) }
+    for (let i = 0; i < count && !failed; i++, n++) {
+      for (let k = 0; k < 400; k++) { g.fillStyle = `hsl(${k * 31 + n * 7} 70% 50%)`; g.fillRect((k * 53 + n * 3) % c.width, k * 29 % c.height, 30, 20); }
+      const f = new VideoFrame(c, {timestamp: n * 33333});
+      e.encode(f, quantizer ? {[base.codec.startsWith('avc') ? 'avc' : 'hevc']: {quantizer}} : {}); f.close();
+      if (n % 8 === 7) await e.flush().catch(() => 0); }
+    await e.flush().catch(() => 0); turn++; }
+  return [out, failed];
+})()"""
+
+
+async def turns(sock, base, *configs):
+    base = {"width": 640, "height": 368, "framerate": 30, "bitrate": 1_000_000, **base}
+    return await run(sock, TURNS.replace("BASE", json.dumps(base)).replace("TURNS", json.dumps(configs)))
+
+
+@hevc_encoder
+@pytest.mark.parametrize("browser", ["macos"], indirect=True)
+@pytest.mark.parametrize("mode", ["L1T1", "L1T2"])
+async def test_hevc_on_a_mac_takes_a_quantizer_for_each_picture(browser, mode):
+    _, sock = browser
+    base = {"codec": HEVC, "bitrateMode": "quantizer", "scalabilityMode": mode}
+    (fine, coarse, again), failed = await turns(
+        sock, base, {"count": 8, "quantizer": 16}, {"count": 8, "quantizer": 45}, {"count": 8, "quantizer": 16}
+    )
+    assert failed is None and [k for k, *_ in fine + coarse + again] == ["key"] + ["delta"] * 23
+    assert min(s for _, s, *_ in fine[1:] + again) > 3 * max(s for _, s, *_ in coarse)
+
+
+@pytest.mark.parametrize("browser", ["macos", "android"], indirect=True)
+@pytest.mark.parametrize("codec", ["avc1.42001f", pytest.param(HEVC, marks=hevc_encoder)])
+async def test_what_a_running_hardware_encoder_changes(browser, codec):
+    """The layers stay as they began and a new bitrate or frame rate needs no key frame; for a new size and another
+    rate control the browser starts another encoder."""
+    _, sock = browser
+    (first, layers, rate, size, constant), failed = await turns(
+        sock,
+        {"codec": codec, "hardwareAcceleration": "no-preference"},
+        {"count": 6},
+        {"count": 6, "scalabilityMode": "L1T3"},
+        {"count": 6, "bitrate": 3_000_000, "framerate": 15},
+        {"count": 6, "width": 854, "height": 480},
+        {"count": 6, "width": 854, "height": 480, "bitrateMode": "constant"},
+    )
+    assert failed is None
+    kinds = [[k for k, *_ in part] for part in (first, layers, rate, size, constant)]
+    new, same = ["key"] + ["delta"] * 5, ["delta"] * 6
+    assert kinds == [new, same, same, new, new]
+    assert size[0][3] == 854
+
+
+@pytest.mark.parametrize("browser", ["macos", "android"], indirect=True)
+async def test_no_answer_is_other_than_what_configure_does(browser):
+    """The devices' encoders begin with 16 by 16; an odd size is even in HEVC's stream."""
+    _, sock = browser
+    seen = await run(
+        sock,
+        """(async () => {
+          const out = [];
+          for (const codec of CODECS) for (const [width, height] of [[8, 8], [14, 640], [16, 16], [641, 367], [642, 367]])
+            for (const hardwareAcceleration of ['prefer-hardware', 'no-preference']) {
+              const config = {codec, width, height, bitrate: 1e6, framerate: 30, hardwareAcceleration}; let failed = false, count = 0;
+              const {supported} = await VideoEncoder.isConfigSupported(config);
+              const e = new VideoEncoder({error() { failed = true }, output() { count++ }});
+              e.configure(config); await e.flush().catch(() => 0);
+              if (!failed) { const c = new OffscreenCanvas(width, height); c.getContext('2d').fillRect(0, 0, 9, 9);
+                const f = new VideoFrame(c, {timestamp: 0}); e.encode(f); f.close(); await e.flush().catch(() => 0); }
+              out.push([codec.slice(0, 4), width, height, supported, !failed && count === 1]); }
+          return out;
+        })()""".replace("CODECS", json.dumps(["avc1.42001f"] + ([HEVC] if hevc_built() else []))),
+    )
+    assert [s for s in seen if s[3] != s[4]] == []
+    # Chrome itself refuses H.264 in odd sizes.
+    odd = [["avc1", 641, 367], ["avc1", 642, 367]]
+    assert [s for s in seen if s[3] != (min(s[1:3]) >= 16 and s[:3] not in odd)] == []
+
+
+@pytest.mark.parametrize("browser", ["macos", "android"], indirect=True)
+async def test_a_small_file_is_decoded_in_software(browser):
+    """In a file below 360 lines the browser's own decoder comes first; Media Source has the device's."""
+    platform, sock = browser
+    seen = await run(
+        sock,
+        """(async () => {
+          const record = async (width, height) => {
+            const c = Object.assign(document.createElement('canvas'), {width, height}), g = c.getContext('2d'); let n = 0;
+            const timer = setInterval(() => { g.fillStyle = `hsl(${n++ * 7} 90% 50%)`; g.fillRect(0, 0, width, height) }, 33);
+            const r = new MediaRecorder(c.captureStream(30), {mimeType: TYPE}), chunks = [];
+            r.ondataavailable = e => chunks.push(e.data); r.start(); await new Promise(f => setTimeout(f, 1200));
+            await new Promise(f => { r.onstop = f; r.stop() }); clearInterval(timer); return new Blob(chunks) };
+          const format = async (blob, source) => {
+            const v = document.createElement('video'); v.muted = true;
+            if (source) { const m = new MediaSource(); v.src = URL.createObjectURL(m); await new Promise(f => m.onsourceopen = f);
+              const b = m.addSourceBuffer(TYPE); b.appendBuffer(await blob.arrayBuffer());
+              await new Promise(f => b.onupdateend = f); m.endOfStream(); }
+            else v.src = URL.createObjectURL(blob);
+            await v.play(); const f = new VideoFrame(v), out = [f.format, f.colorSpace.fullRange]; f.close(); v.remove(); return out };
+          const small = await record(320, 240), big = await record(640, 480);
+          return [await format(small), await format(small, true), await format(big)];
+        })()""".replace("TYPE", json.dumps('video/mp4; codecs="avc1.42001f"')),
+    )
+    hardware = ["NV12", False] if platform == "macos" else ["RGBA", True]
+    # A Mac has the pictures of its own decoder copied for the compositor.
+    assert seen == [["NV12" if platform == "macos" else "I420", True], hardware, hardware]
+
+
+@hevc_encoder
+@pytest.mark.parametrize("browser", ["macos", "android"], indirect=True)
+@pytest.mark.parametrize("rate", [15, 30, 60])
+async def test_hevc_keeps_to_its_bitrate_at_any_frame_rate(browser, rate):
+    platform, sock = browser
+    (sizes,), failed = await turns(sock, {"codec": HEVC, "framerate": rate, "bitrate": 1_500_000}, {"count": 72})
+    assert failed is None
+    got = sum(size for _, size, *_ in sizes[12:]) * 8 * rate / 60
+    assert got == pytest.approx(1_500_000 * (0.8 if platform == "macos" else 0.95), rel=0.15)
+
+
+@pytest.mark.parametrize("browser", ["macos"], indirect=True)
+async def test_the_software_encoder_keeps_its_rate_control(browser):
+    """It has no quantizers: asked for them while it runs, it goes on with the default bitrate."""
+    _, sock = browser
+    totals = []
+    for later in ({"bitrateMode": "quantizer"}, {"bitrate": 511_111}):
+        base = {"codec": "avc1.42001f", "bitrate": 100_000, "hardwareAcceleration": "prefer-software"}
+        (_, sizes), failed = await turns(sock, base, {"count": 16}, {"count": 40, **later})
+        assert failed is None
+        totals.append(sum(size for _, size, *_ in sizes))
+    assert totals[0] == pytest.approx(totals[1], rel=0.05)

@@ -544,6 +544,10 @@ def test_a_hardware_encoder_writes_the_devices_own_configurations():
     assert flag not in switches(env(**MAC, media_grid={"hw_encode/h264": "00000xxx", "hw_decode/h264": "11111xxx"}))
     with pytest.raises(ValidationError):
         env(hardware_video=[baseline])
+    phone = env(client_hints={"platform": "Android"})
+    copies = "disable-gpu-memory-buffer-video-frames"  # of decoded frames, for the compositor
+    assert copies in switches(phone) and copies not in switches(phone, ALL - {"hardware_frames"})
+    assert copies not in switches(env(**MAC))
 
 
 def test_wasm_nan_is_an_architecture_fallback_for_the_device_class():

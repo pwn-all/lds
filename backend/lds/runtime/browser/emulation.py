@@ -584,6 +584,9 @@ def platform_media_flags(env: BrowserEnvironmentConfig, features: frozenset[str]
         flags.append(f"--lds-media-grid={b64(env.media_grid)}")
         if "hardware_video" in features and (hardware := hardware_video(env)):
             flags.append(f"--lds-hardware-video={hardware}")
+    # An Android Chrome does not copy the pictures of its own decoders for the compositor.
+    if "hardware_frames" in features and api_platform(env) == "android":
+        flags.append("--disable-gpu-memory-buffer-video-frames")
     if env.webrtc_codecs is not None and "webrtc_codecs" in features:  # patch 0087
         flags.append(f"--lds-webrtc-codecs={b64({k: [list(c) for c in env.webrtc_codecs.get(k, [])]
                                                  for k in ('send', 'receive')})}")  # fmt: skip

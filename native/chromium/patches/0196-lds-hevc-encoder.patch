@@ -80,7 +80,27 @@ LDS-Features: hevc_encoder
      const auto* device = GetHardwareVideo();
      factor = device && device->platform == HardwareVideo::Platform::kMac ? 0.8
                                                                           : 0.95;
-@@ -488,7 +491,11 @@
+@@ -482,14 +485,17 @@
+   if (options.manual_reference_buffer_control ||
+       (options.bitrate && options.bitrate->mode() == Bitrate::Mode::kExternal &&
+        !(device && device->platform == HardwareVideo::Platform::kMac &&
+-         codec == VideoCodec::kH264))) {
++         (codec == VideoCodec::kH264 || codec == VideoCodec::kHEVC)))) {
+     return false;
+   }
+   switch (options.scalability_mode.value_or(SVCScalabilityMode::kL1T1)) {
+     case SVCScalabilityMode::kL1T1:
+       return true;
+     case SVCScalabilityMode::kL1T2:
+-      return device && codec == VideoCodec::kH264;
++      // VideoToolbox has HEVC in layers on Apple silicon (patch 0196).
++      return device && (codec == VideoCodec::kH264 ||
++                        (codec == VideoCodec::kHEVC &&
++                         device->platform == HardwareVideo::Platform::kMac));
+     case SVCScalabilityMode::kL1T3:
+       return device && codec == VideoCodec::kH264 &&
+              device->platform != HardwareVideo::Platform::kMac;
+@@ -510,7 +516,11 @@
         device->platform == HardwareVideo::Platform::kWindows)) {
      return false;
    }
@@ -92,8 +112,8 @@ LDS-Features: hevc_encoder
 +         options.bit_depth.value_or(8) == 8 &&
           options.subsampling.value_or(VideoChromaSampling::k420) ==
               VideoChromaSampling::k420 &&
-          HardwareTakes(codec, options) &&
-@@ -514,12 +521,32 @@
+          // What the devices' own and these encoders begin with.
+@@ -547,12 +557,32 @@
        encoder = std::make_unique<Av1VideoEncoder>();
        break;
  #endif
@@ -128,13 +148,16 @@ LDS-Features: hevc_encoder
  HardwareAvcStream::~HardwareAvcStream() = default;
 --- a/media/video/lds_hardware_video.h
 +++ b/media/video/lds_hardware_video.h
-@@ -50,10 +50,14 @@
+@@ -54,6 +54,8 @@
  // Whether the device gives this to its hardware encoder.
  MEDIA_EXPORT bool EncodesInHardware(VideoCodecProfile profile,
                                      const VideoEncoder::Options& options);
 +// Patch 0196. Whether the device's system encodes HEVC in software too.
 +MEDIA_EXPORT bool HasSystemHevcEncoder(VideoCodecProfile profile);
- // A software encoder with the stream of such an encoder. Null for a codec that
+ // Patch 0195. Whether the device decodes this in hardware when nobody asks for
+ // it. Below 360 lines Chrome's own decoders come first; it has none for HEVC.
+ MEDIA_EXPORT bool PicksHardwareDecoder(VideoCodec codec,
+@@ -63,6 +65,8 @@
  // is not in this build.
  MEDIA_EXPORT std::unique_ptr<VideoEncoder> CreateHardwareVideoEncoder(
      VideoCodec codec);
@@ -145,7 +168,7 @@ LDS-Features: hevc_encoder
  class MEDIA_EXPORT HardwareAvcStream {
 --- /dev/null
 +++ b/media/video/lds_hevc_video_encoder.cc
-@@ -0,0 +1,397 @@
+@@ -0,0 +1,430 @@
 +#include "media/video/lds_hevc_video_encoder.h"
 +
 +#include <algorithm>
@@ -182,6 +205,19 @@ LDS-Features: hevc_encoder
 +base::Lock& OpenLock() {
 +  static base::NoDestructor<base::Lock> lock;
 +  return *lock;
++}
++
++bool IsLayered(const VideoEncoder::Options& options) {
++  return options.scalability_mode == SVCScalabilityMode::kL1T2;
++}
++
++bool TakesQuantizers(const VideoEncoder::Options& options) {
++  return options.bitrate && options.bitrate->mode() == Bitrate::Mode::kExternal;
++}
++
++// 4:2:0 has no odd sizes: the last column and row come twice.
++gfx::Size EvenSize(const gfx::Size& size) {
++  return gfx::Size((size.width() + 1) & ~1, (size.height() + 1) & ~1);
 +}
 +
 +double FrameRate(const VideoEncoder::Options& options) {
@@ -278,20 +314,28 @@ LDS-Features: hevc_encoder
 +  };
 +  set("enable-logging", "0");
 +  set("preset", "ultrafast");
-+  set("gop", "0");
++  // Every other picture of two layers refers to the one before the last, and
++  // nothing to those between.
++  set("gop", IsLayered(options_) ? "lp-g2d2t2" : "0");
 +  set("bipred", "0");
 +  set("period", "0");  // key frames only where the caller wants them
 +  set("owf", "0");     // each picture is complete when encoder_encode() returns
 +  set("threads", base::NumberToString(threads));
-+  set("bitrate", base::NumberToString(bitrate));
-+  set("rc-algorithm", "lambda");
-+  set("force-level", LevelFor(options_.frame_size, fps, bitrate));
++  if (!TakesQuantizers(options_)) {
++    set("bitrate", base::NumberToString(bitrate));
++    set("rc-algorithm", "lambda");
++  }
++  const gfx::Size size = EvenSize(options_.frame_size);
++  set("force-level", LevelFor(size, fps, bitrate));
 +  set("info", "0");
 +  set("hash", "none");
 +  set("psnr", "0");
-+  config->width = options_.frame_size.width();
-+  config->height = options_.frame_size.height();
++  config->width = size.width();
++  config->height = size.height();
 +  config->framerate = fps;
++  // Otherwise 25 for the rate control and in the parameter sets, where the
++  // devices' encoders write none.
++  config->framerate_num = 0;
 +  // The parameter sets then say that no picture is reordered.
 +  config->gop_lowdelay = 1;
 +  config->vui.fullrange =
@@ -336,12 +380,11 @@ LDS-Features: hevc_encoder
 +          VideoChromaSampling::k420 ||
 +      options.bit_depth.value_or(8) != 8 || size.width() < 16 ||
 +      size.height() < 16 || size.width() > 8192 || size.height() > 8192 ||
-+      size.width() % 2 || size.height() % 2 ||
-+      options.scalability_mode.value_or(SVCScalabilityMode::kL1T1) !=
-+          SVCScalabilityMode::kL1T1 ||
++      (options.scalability_mode.value_or(SVCScalabilityMode::kL1T1) !=
++           SVCScalabilityMode::kL1T1 &&
++       !(hardware_ && IsLayered(options))) ||
 +      options.manual_reference_buffer_control ||
-+      (options.bitrate &&
-+       options.bitrate->mode() == Bitrate::Mode::kExternal)) {
++      (!hardware_ && TakesQuantizers(options))) {
 +    std::move(done_cb).Run(EncoderStatus::Codes::kEncoderUnsupportedConfig);
 +    return;
 +  }
@@ -412,13 +455,20 @@ LDS-Features: hevc_encoder
 +      std::move(done_cb).Run(EncoderStatus::Codes::kEncoderFailedEncode);
 +      return;
 +    }
++    pictures_ = 0;
++  }
++  if (TakesQuantizers(options_)) {
++    // VideoToolbox takes 1 to 51.
++    quantizer_ =
++        std::clamp(encode_options.quantizer.value_or(quantizer_), 1, 51);
++    lds_kvz_set_qp(encoder_.get(), quantizer_);
 +  }
 +  std::move(done_cb).Run(EncodePicture(*frame));
 +}
 +
 +EncoderStatus HevcVideoEncoder::EncodePicture(const VideoFrame& frame) {
 +  const gfx::Size& size = options_.frame_size;
-+  const gfx::Size half(size.width() / 2, size.height() / 2);
++  const gfx::Size half((size.width() + 1) / 2, (size.height() + 1) / 2);
 +  const gfx::Size padded((size.width() + 7) & ~7, (size.height() + 7) & ~7);
 +  const gfx::Size padded_half(padded.width() / 2, padded.height() / 2);
 +  kvz_picture* picture = Api().picture_alloc(padded.width(), padded.height());
@@ -453,7 +503,7 @@ LDS-Features: hevc_encoder
 +  result.timestamp = frame.timestamp();
 +  result.color_space = frame.ColorSpace();
 +  result.key_frame = info.nal_unit_type == KVZ_NAL_IDR_W_RADL;
-+  result.temporal_id = 0;
++  result.temporal_id = IsLayered(options_) ? pictures_++ % 2 : 0;
 +  result.qp = std::clamp(info.qp / 51.0, 0.0, 1.0);
 +  if (result.key_frame && hardware_) {
 +    // No leading pictures follow, and the devices' hardware says so.
@@ -462,6 +512,18 @@ LDS-Features: hevc_encoder
 +      if (!stream[i] && !stream[i + 1] && stream[i + 2] == 1 &&
 +          stream[i + 3] >> 1 == KVZ_NAL_IDR_W_RADL) {
 +        stream[i + 3] = KVZ_NAL_IDR_N_LP << 1;
++      }
++    }
++  }
++
++  if (result.temporal_id) {
++    // kvazaar marks no layers. Nothing in this one is referred to.
++    auto stream = base::span(stream_);
++    for (size_t i = 0; i + 4 < stream.size(); ++i) {
++      if (!stream[i] && !stream[i + 1] && stream[i + 2] == 1 &&
++          stream[i + 3] >> 1 <= KVZ_NAL_RASL_R) {
++        stream[i + 3] = KVZ_NAL_TSA_N << 1;
++        stream[i + 4] = result.temporal_id + 1;
 +      }
 +    }
 +  }
@@ -505,23 +567,17 @@ LDS-Features: hevc_encoder
 +        EncoderStatus::Codes::kEncoderInitializeNeverCompleted);
 +    return;
 +  }
-+  const auto& size = options.frame_size;
-+  if (size.width() < 16 || size.height() < 16 || size.width() > 8192 ||
-+      size.height() > 8192 || size.width() % 2 || size.height() % 2) {
++  // As VideoEncodeAcceleratorAdapter: a page's encoder follows with a new one.
++  if (options.frame_size != options_.frame_size ||
++      ChangesRateControl(options_, options)) {
 +    std::move(done_cb).Run(EncoderStatus::Codes::kEncoderUnsupportedConfig);
 +    return;
 +  }
-+  const bool reopen =
-+      size != options_.frame_size || FrameRate(options) != FrameRate(options_);
++  const auto scalability_mode = options_.scalability_mode;
 +  options_ = options;
-+  if (reopen) {
-+    encoder_ = Open();
-+    if (!encoder_) {
-+      std::move(done_cb).Run(EncoderStatus::Codes::kEncoderInitializationError);
-+      return;
-+    }
-+  } else {
-+    lds_kvz_set_bitrate(encoder_.get(), BitrateOf(options_));
++  options_.scalability_mode = scalability_mode;
++  if (!TakesQuantizers(options_)) {
++    lds_kvz_set_rate(encoder_.get(), BitrateOf(options_), FrameRate(options_));
 +  }
 +  if (options.hevc.produce_annexb) {
 +    converter_.reset();
@@ -545,7 +601,7 @@ LDS-Features: hevc_encoder
 +}  // namespace media::lds
 --- /dev/null
 +++ b/media/video/lds_hevc_video_encoder.h
-@@ -0,0 +1,66 @@
+@@ -0,0 +1,68 @@
 +// Local Device Studio, patch 0196: HEVC Main from kvazaar.
 +#ifndef MEDIA_VIDEO_LDS_HEVC_VIDEO_ENCODER_H_
 +#define MEDIA_VIDEO_LDS_HEVC_VIDEO_ENCODER_H_
@@ -607,6 +663,8 @@ LDS-Features: hevc_encoder
 +  // Null for Annex B.
 +  std::unique_ptr<H265AnnexBToHevcBitstreamConverter> converter_;
 +  std::vector<uint8_t> stream_;
++  size_t pictures_ = 0;  // since the key frame, with two layers
++  int quantizer_ = 26;
 +};
 +
 +}  // namespace media::lds
@@ -849,19 +907,20 @@ LDS-Features: hevc_encoder
 +#endif  // THIRD_PARTY_LDS_KVAZAAR_LDS_AVX2_H_
 --- /dev/null
 +++ b/third_party/lds_kvazaar/lds_kvazaar.c
-@@ -0,0 +1,21 @@
+@@ -0,0 +1,34 @@
 +#include "third_party/lds_kvazaar/lds_kvazaar.h"
 +
 +#include "encoder.h"
 +#include "encoderstate.h"
 +#include "kvazaar_internal.h"
 +
-+void lds_kvz_set_bitrate(kvz_encoder* encoder, int32_t bitrate) {
++void lds_kvz_set_rate(kvz_encoder* encoder, int32_t bitrate, double framerate) {
 +  // kvazaar allocates it and only reads it through this pointer.
 +  encoder_control_t* control = (encoder_control_t*)encoder->control;
 +  const double before = control->target_avg_bppic;
 +  control->cfg.target_bitrate = bitrate;
-+  control->target_avg_bppic = bitrate / control->cfg.framerate;
++  control->cfg.framerate = framerate;
++  control->target_avg_bppic = bitrate / framerate;
 +  control->target_avg_bpp =
 +      control->target_avg_bppic / control->in.pixels_per_pic;
 +  // The pictures so far were on their own target: the rate control compares
@@ -871,9 +930,21 @@ LDS-Features: hevc_encoder
 +    state->frame->total_bits_coded *= control->target_avg_bppic / before;
 +  }
 +}
++
++void lds_kvz_set_qp(kvz_encoder* encoder, int qp) {
++  encoder_control_t* control = (encoder_control_t*)encoder->control;
++  // cfg.qp stays: the picture parameter set has it.
++  const int offset = qp - control->cfg.qp;
++  control->cfg.intra_qp_offset = offset;
++  for (int i = 0; i < control->cfg.gop_len; ++i) {
++    control->cfg.gop[i].qp_offset = offset;
++    control->cfg.gop[i].qp_model_offset = 0;
++    control->cfg.gop[i].qp_model_scale = 0;
++  }
++}
 --- /dev/null
 +++ b/third_party/lds_kvazaar/lds_kvazaar.h
-@@ -0,0 +1,21 @@
+@@ -0,0 +1,27 @@
 +// What kvazaar has no function for.
 +#ifndef THIRD_PARTY_LDS_KVAZAAR_LDS_KVAZAAR_H_
 +#define THIRD_PARTY_LDS_KVAZAAR_LDS_KVAZAAR_H_
@@ -886,9 +957,15 @@ LDS-Features: hevc_encoder
 +extern "C" {
 +#endif
 +
-+// Changes the bitrate between two pictures. The encoder has to be open with a
-+// bitrate and without frame-level parallelism (owf 0).
-+void lds_kvz_set_bitrate(kvz_encoder* encoder, int32_t bitrate);
++// Both change an open encoder between two pictures, without frame-level
++// parallelism (owf 0).
++
++// The encoder has to be open with a bitrate.
++void lds_kvz_set_rate(kvz_encoder* encoder, int32_t bitrate, double framerate);
++
++// The encoder has to be open without a bitrate. `qp` is that of the next
++// pictures of every kind and layer.
++void lds_kvz_set_qp(kvz_encoder* encoder, int qp);
 +
 +#ifdef __cplusplus
 +}

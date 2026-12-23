@@ -31,7 +31,15 @@ LDS-Features: hardware_frames
  #endif  // MEDIA_BASE_LDS_MEDIA_GRID_H_
 --- a/media/filters/decoder_stream_traits.cc
 +++ b/media/filters/decoder_stream_traits.cc
-@@ -12,6 +12,7 @@
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "media/filters/decoder_stream_traits.h"
++#include "media/video/lds_hardware_video.h"
+ 
+ #include <limits>
+ #include <memory>
+@@ -12,6 +13,7 @@
  #include "media/base/audio_buffer.h"
  #include "media/base/audio_decoder.h"
  #include "media/base/audio_decoder_config.h"
@@ -39,18 +47,30 @@ LDS-Features: hardware_frames
  #include "media/base/video_decoder.h"
  #include "media/base/video_frame.h"
  
-@@ -217,6 +218,10 @@
+@@ -187,6 +189,7 @@
+ DecoderStreamTraits<DemuxerStream::VIDEO>::DecoderConfigType
+ DecoderStreamTraits<DemuxerStream::VIDEO>::GetDecoderConfig(
+     DemuxerStream* stream) {
++  config_changes_ = stream->SupportsConfigChanges();
+   return stream->video_decoder_config();
+ }
+ 
+@@ -217,6 +220,14 @@
    DCHECK(config.IsValidConfig());
    stats_.video_pipeline_info.decoder_type = VideoDecoderType::kUnknown;
    transform_ = config.video_transformation();
 +  // Patch 0195. The device's decoder, not this build's.
-+  hardware_ = lds::DecodesInHardware(config.codec(), config.profile(),
-+                                     config.visible_rect().width(),
-+                                     config.visible_rect().height());
++  // DecoderSelector asks for the size only in a file, not in Media Source.
++  const gfx::Size size = config.visible_rect().size();
++  hardware_ =
++      config_changes_
++          ? lds::DecodesInHardware(config.codec(), config.profile(),
++                                   size.width(), size.height())
++          : lds::PicksHardwareDecoder(config.codec(), config.profile(), size);
    // |decoder| is owned by a DecoderSelector and will stay
    // alive at least until |init_cb| is finished executing.
    decoder->Initialize(
-@@ -278,6 +283,9 @@
+@@ -278,6 +289,9 @@
  
  PostDecodeAction DecoderStreamTraits<DemuxerStream::VIDEO>::OnDecodeDone(
      OutputType* buffer) {
@@ -62,14 +82,48 @@ LDS-Features: hardware_frames
    // If the frame isn't in |frame_metadata_| it probably was erased below on a
 --- a/media/filters/decoder_stream_traits.h
 +++ b/media/filters/decoder_stream_traits.h
-@@ -158,6 +158,7 @@
+@@ -158,6 +158,9 @@
    PipelineStatistics stats_;
  
    VideoTransformation transform_ = kNoTransformation;
-+  bool hardware_ = false;  // patch 0195
++  // Patch 0195.
++  bool hardware_ = false;
++  bool config_changes_ = false;
  
    base::WeakPtr<DecoderStreamTraits<DemuxerStream::VIDEO>> weak_this_;
    base::WeakPtrFactory<DecoderStreamTraits<DemuxerStream::VIDEO>> weak_factory_{
+--- a/media/video/lds_hardware_video.cc
++++ b/media/video/lds_hardware_video.cc
+@@ -521,6 +521,15 @@
+                   options.framerate.value_or(0)) == '1';
+ }
+ 
++bool PicksHardwareDecoder(VideoCodec codec,
++                          VideoCodecProfile profile,
++                          const gfx::Size& size) {
++  // DecoderSelector's kSoftwareDecoderHeightCutoff.
++  constexpr int kSoftwareHeight = 360;
++  return (size.height() >= kSoftwareHeight || codec == VideoCodec::kHEVC) &&
++         DecodesInHardware(codec, profile, size.width(), size.height());
++}
++
+ std::unique_ptr<VideoEncoder> CreateHardwareVideoEncoder(VideoCodec codec) {
+   std::unique_ptr<VideoEncoder> encoder;
+   switch (codec) {
+--- a/media/video/lds_hardware_video.h
++++ b/media/video/lds_hardware_video.h
+@@ -54,6 +54,11 @@
+ // Whether the device gives this to its hardware encoder.
+ MEDIA_EXPORT bool EncodesInHardware(VideoCodecProfile profile,
+                                     const VideoEncoder::Options& options);
++// Patch 0195. Whether the device decodes this in hardware when nobody asks for
++// it. Below 360 lines Chrome's own decoders come first; it has none for HEVC.
++MEDIA_EXPORT bool PicksHardwareDecoder(VideoCodec codec,
++                                       VideoCodecProfile profile,
++                                       const gfx::Size& size);
+ // A software encoder with the stream of such an encoder. Null for a codec that
+ // is not in this build.
+ MEDIA_EXPORT std::unique_ptr<VideoEncoder> CreateHardwareVideoEncoder(
 --- a/third_party/blink/renderer/modules/webcodecs/BUILD.gn
 +++ b/third_party/blink/renderer/modules/webcodecs/BUILD.gn
 @@ -65,6 +65,8 @@
@@ -107,12 +161,13 @@ LDS-Features: hardware_frames
  HardwarePreference IdlEnumToHardwarePreference(V8HardwarePreference value);
 --- /dev/null
 +++ b/third_party/blink/renderer/modules/webcodecs/lds_decoded_frame.cc
-@@ -0,0 +1,128 @@
+@@ -0,0 +1,129 @@
 +#include "third_party/blink/renderer/modules/webcodecs/lds_decoded_frame.h"
 +
 +#include "gpu/command_buffer/client/client_shared_image.h"
 +#include "media/base/lds_media_grid.h"
 +#include "media/gfx/paint_canvas_video_renderer.h"
++#include "media/video/lds_hardware_video.h"
 +#include "third_party/blink/public/common/lds_api_platform.h"
 +#include "third_party/libyuv/include/libyuv.h"
 +
@@ -120,12 +175,12 @@ LDS-Features: hardware_frames
 +
 +bool DecodesInHardware(const media::VideoDecoderConfig& config,
 +                       bool prefers_hardware) {
-+  // DecoderSelector's kSoftwareDecoderHeightCutoff.
-+  constexpr int kSoftwareHeight = 360;
-+  const gfx::Rect& rect = config.visible_rect();
-+  return (prefers_hardware || rect.height() >= kSoftwareHeight) &&
-+         media::lds::DecodesInHardware(config.codec(), config.profile(),
-+                                       rect.width(), rect.height());
++  const gfx::Size size = config.visible_rect().size();
++  return prefers_hardware
++             ? media::lds::DecodesInHardware(config.codec(), config.profile(),
++                                             size.width(), size.height())
++             : media::lds::PicksHardwareDecoder(config.codec(),
++                                                config.profile(), size);
 +}
 +
 +scoped_refptr<media::VideoFrame> HardwareDecodedFrame(

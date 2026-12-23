@@ -69,7 +69,7 @@ LDS-Features: hardware_video
      ]
 --- /dev/null
 +++ b/media/video/lds_hardware_video.cc
-@@ -0,0 +1,701 @@
+@@ -0,0 +1,725 @@
 +#include "media/video/lds_hardware_video.h"
 +
 +#include <algorithm>
@@ -105,7 +105,7 @@ LDS-Features: hardware_video
 + public:
 +  NalWriter(int ref_idc, int type) { Bits(ref_idc << 5 | type, 8); }
 +
-+  void Bits(uint32_t value, unsigned count) {
++  void Bits(uint64_t value, unsigned count) {
 +    for (unsigned i = count; i--;) {
 +      if (!bits_left_) {
 +        bytes_.push_back(0);
@@ -443,6 +443,7 @@ LDS-Features: hardware_video
 +          },
 +          std::move(info_cb));
 +    }
++    options_ = options;
 +    encoder_->Initialize(profile, HardwareOptions(codec_, options),
 +                         std::move(info_cb), std::move(output_cb),
 +                         std::move(done_cb));
@@ -455,7 +456,21 @@ LDS-Features: hardware_video
 +  void ChangeOptions(const Options& options,
 +                     OutputCB output_cb,
 +                     EncoderStatusCB done_cb) override {
-+    encoder_->ChangeOptions(HardwareOptions(codec_, options),
++    // As VideoEncodeAcceleratorAdapter, which a page's encoder follows with a
++    // new one; the size changes only in Media Foundation's.
++    const auto* device = GetHardwareVideo();
++    if (ChangesRateControl(options_, options) ||
++        (options.frame_size != options_.frame_size &&
++         !(device && device->platform == HardwareVideo::Platform::kWindows))) {
++      BindCallbackToCurrentLoopIfNeeded(std::move(done_cb))
++          .Run(EncoderStatus::Codes::kEncoderUnsupportedConfig);
++      return;
++    }
++    // It keeps the layers it began with.
++    const auto scalability_mode = options_.scalability_mode;
++    options_ = options;
++    options_.scalability_mode = scalability_mode;
++    encoder_->ChangeOptions(HardwareOptions(codec_, options_),
 +                            std::move(output_cb), std::move(done_cb));
 +  }
 +  void Flush(EncoderStatusCB done_cb) override {
@@ -466,6 +481,7 @@ LDS-Features: hardware_video
 + private:
 +  const VideoCodec codec_;
 +  const std::unique_ptr<VideoEncoder> encoder_;
++  Options options_;
 +};
 +
 +}  // namespace
@@ -527,6 +543,12 @@ LDS-Features: hardware_video
 +  return *device ? &**device : nullptr;
 +}
 +
++bool ChangesRateControl(const VideoEncoder::Options& from,
++                        const VideoEncoder::Options& to) {
++  return from.bitrate && to.bitrate &&
++         from.bitrate->mode() != to.bitrate->mode();
++}
++
 +bool HardwareTakes(VideoCodec codec, const VideoEncoder::Options& options) {
 +  const auto* device = GetHardwareVideo();
 +  if (options.manual_reference_buffer_control ||
@@ -563,7 +585,9 @@ LDS-Features: hardware_video
 +  return codec != VideoCodec::kHEVC && options.bit_depth.value_or(8) == 8 &&
 +         options.subsampling.value_or(VideoChromaSampling::k420) ==
 +             VideoChromaSampling::k420 &&
-+         HardwareTakes(codec, options) &&
++         // What the devices' own and these encoders begin with.
++         options.frame_size.width() >= 16 &&
++         options.frame_size.height() >= 16 && HardwareTakes(codec, options) &&
 +         GridCell("hw_encode", GridProfile({codec, profile}),
 +                  options.frame_size.width(), options.frame_size.height(),
 +                  options.framerate.value_or(0)) == '1';
@@ -773,7 +797,7 @@ LDS-Features: hardware_video
 +}  // namespace media::lds
 --- /dev/null
 +++ b/media/video/lds_hardware_video.h
-@@ -0,0 +1,81 @@
+@@ -0,0 +1,85 @@
 +// The streams of a device's hardware video encoder (--lds-hardware-video).
 +#ifndef MEDIA_VIDEO_LDS_HARDWARE_VIDEO_H_
 +#define MEDIA_VIDEO_LDS_HARDWARE_VIDEO_H_
@@ -823,6 +847,10 @@ LDS-Features: hardware_video
 +// the codec.
 +MEDIA_EXPORT bool HardwareTakes(VideoCodec codec,
 +                                const VideoEncoder::Options& options);
++// Whether an encoder would have to change between a constant bitrate, a
++// variable one and quantizers, which no hardware encoder does.
++bool ChangesRateControl(const VideoEncoder::Options& from,
++                        const VideoEncoder::Options& to);
 +// Whether the device gives this to its hardware encoder.
 +MEDIA_EXPORT bool EncodesInHardware(VideoCodecProfile profile,
 +                                    const VideoEncoder::Options& options);
@@ -882,7 +910,7 @@ LDS-Features: hardware_video
      params->uiIntraPeriod = options.keyframe_interval.value();
  
 -  if (options.bitrate.has_value()) {
-+  if (options.bitrate.has_value() &&
++  if (hardware && options.bitrate.has_value() &&
 +      options.bitrate->mode() == Bitrate::Mode::kExternal) {
 +    params->iRCMode = RC_OFF_MODE;
 +  } else if (options.bitrate.has_value()) {
@@ -954,13 +982,15 @@ LDS-Features: hardware_video
    if (!h264_converter_) {
      output_cb_.Run(std::move(result), std::optional<CodecDescription>());
      return EncoderStatus::Codes::kOk;
-@@ -533,6 +572,25 @@
+@@ -533,6 +572,27 @@
      frame = std::move(i420_frame);
    }
  
-+  // Patch 0194. VideoToolbox takes a quantizer for each picture.
-+  if (hardware_ && encode_options.quantizer.value_or(quantizer_) != quantizer_) {
-+    quantizer_ = *encode_options.quantizer;
++  // Patch 0194. VideoToolbox takes a quantizer for each picture, 1 to 51.
++  const int quantizer =
++      std::clamp(encode_options.quantizer.value_or(quantizer_), 1, 51);
++  if (hardware_ && quantizer != quantizer_) {
++    quantizer_ = quantizer;
 +    SEncParamExt params = {};
 +    if (codec_->GetDefaultParams(&params)) {
 +      std::move(done_cb).Run(EncoderStatus::Codes::kEncoderFailedEncode);
@@ -980,7 +1010,7 @@ LDS-Features: hardware_video
    bool key_frame = encode_options.key_frame;
    if (last_frame_color_space_ != frame->ColorSpace()) {
      last_frame_color_space_ = frame->ColorSpace();
-@@ -622,7 +680,8 @@
+@@ -622,7 +682,8 @@
  
    SetUpOpenH264Params(
        profile_, options,
@@ -990,7 +1020,7 @@ LDS-Features: hardware_video
  
    if (int err = codec_->SetOption(ENCODER_OPTION_SVC_ENCODE_PARAM_EXT,
                                    reinterpret_cast<c_void*>(&params))) {
-@@ -669,7 +728,8 @@
+@@ -669,7 +730,8 @@
      return;
    }
  

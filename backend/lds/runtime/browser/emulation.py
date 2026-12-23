@@ -1174,6 +1174,7 @@ BUILD_ONLY_FEATURES = frozenset(
         "webgpu_masked",  # patch 0006's masked rule, now behind webgpu_adapter_masked's switch
         "hardware_frames",  # patch 0195: decoded frames as the hardware decoders of --lds-media-grid give them
         "hevc_encoder",  # patch 0196: HEVC Main encoded where --lds-media-grid says the device's hardware does
+        "fonts_unlisted",  # patch 0197: queryLocalFonts() leaves out what the profile's fontconfig says (UNLISTED_RULE)
         "gzip_header",  # patch 0192: CompressionStream's gzip names the OS of --lds-api-platform (Windows 10, macOS 19)
         # patch 0127 with --lds-font-fallback: an Android identity's generic families as Chrome on Android resolves
         # them (FontFallbackList's -webkit-standard is the text's own generic: cursive's Cyrillic via fonts.xml)
@@ -2356,6 +2357,30 @@ def fontconfig_hidden(
     )
 
 
+# Patch 0197 asks fontconfig for each family under this program name before queryLocalFonts() gives it, and leaves out
+# the ones the answer renames; every other lookup (CSS, local()) has another program name and finds them.
+UNLISTED_RULE = (
+    '  <match target="pattern"><test qual="first" name="prgname"><string>LDS font list</string></test>'
+    '<test qual="first" name="family" ignore-blanks="true"><string>{name}</string></test>'
+    '<edit name="family" mode="assign" binding="same"><string>{hidden}</string></edit></match>\n'
+)
+
+
+def unlisted_families(env: BrowserEnvironmentConfig) -> list[str]:
+    """The families of the profile's set that queryLocalFonts() leaves out: the set's own (a device's list), else for a
+    Mac identity a Mac's (font_presets.mac_unlisted)."""
+    fonts = env.fonts
+    if fonts is None or fonts.unlisted is not None:
+        return list(fonts.unlisted or []) if fonts else []
+    if font_platform(env) != "mac":
+        return []
+    from lds.services.font_presets import mac_unlisted  # not at the top: it imports the runtime
+
+    major = str((env.client_hints.platform_version if env.client_hints else None) or "").split(".")[0]
+    names = mac_unlisted(int(major) if major.isdigit() else None)
+    return [f for f in fonts.families if f in names]
+
+
 def fontconfig_select(families: list[str], faces: Sequence[Face] = ()) -> str:
     """<selectfont> of a per-profile fontconfig: every font rejected, then the `families` accepted (by pattern: a glob
     reject-all would also drop the font directories). A family with `faces` (face_files) is accepted face by face, by
@@ -2494,6 +2519,7 @@ def fontconfig_conf(
     default_family: str | None = None,
     reject: Sequence[Path] = (),
     local_aliases: Sequence[str] = (),
+    unlisted: Sequence[str] = (),
 ) -> str:
     """Per-profile fontconfig: only the given families (fontconfig_select; `faces` pin some to the device's files).
     `library_only` (a closed set, FontSet.library_only): the font library's directory alone, none of this host's.
@@ -2506,7 +2532,8 @@ def fontconfig_conf(
     `script_fallback` (a closed set of a macOS or Windows device): a character's fallback by its script
     (SCRIPT_FALLBACK). `default_family` (a closed set's): the face a request without a family gets
     (LAST_RESORT_FAMILY). `reject`: the font library's files of another OS than the identity's
-    (lds.devicelab.fonts.foreign_files), never loaded (reject_files)."""
+    (lds.devicelab.fonts.foreign_files), never loaded (reject_files). `unlisted`: families queryLocalFonts() leaves
+    out (UNLISTED_RULE)."""
     # accept the families and the fonts aliases resolve to (else a substitution would be rejected and fall back), and
     # the hidden fallback fonts
     accept_names = list(dict.fromkeys([*(families or []), *(aliases or {}).values(), *fallback]))
@@ -2542,6 +2569,7 @@ def fontconfig_conf(
         )
     selection = fontconfig_select(accept_names, faces) if families is not None else ""
     hidden = fontconfig_hidden(families, aliases or {}, fallback, others) if families is not None else ""
+    hidden += "".join(UNLISTED_RULE.format(name=escape(f), hidden=HIDDEN_FAMILY) for f in unlisted)
     return (
         '<?xml version="1.0"?>\n<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">\n<fontconfig>\n'
         f"{base}{library}{reject_files(reject)}{hidden}{alias}{selection}</fontconfig>\n"

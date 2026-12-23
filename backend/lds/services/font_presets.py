@@ -170,6 +170,26 @@ NEAREST: dict[str, tuple[str, ...]] = {
 # Names a device's CoreText answers with another family of its own (macOS 26: "Kefa" is Kefa III), which another
 # macOS answers with none (27.2): the Cocoa port's aliases (mac/0038's LDS_FONT_ALIASES), its only ones
 CORETEXT_NAMES: dict[str, str] = {"Kefa": "Kefa III"}
+# The families a page can use by name that the system's own list, and so queryLocalFonts(), lacks. macOS: read on one
+# Mac by both ways (26.7: Chrome's list and its probe; 27.3: Chrome's list and Safari's probe). Windows: the names it
+# substitutes itself; the faces it lists as another family's style (Segoe UI Semibold) are WINDOWS_NAME_GROUPS'.
+MAC_UNLISTED = ("Courier", "Hiragino Kaku Gothic ProN", "Kefa", "Noto Sans Adlam", "Noto Sans Armenian", "STIXGeneral",
+                "Times")  # fmt: skip
+MAC_UNLISTED_SINCE_27 = ("Noto Sans Myanmar", "Rockwell")
+# Those of a Mac's families outside the capture page's probe (coretext_names.json "unprobed") that its list has
+MAC_LISTED = frozenset((
+    "Al Bayan", "Bangla MN", "Devanagari MT", "GB18030 Bitmap", "Gujarati MT", "Gurmukhi MT", "Gurmukhi Sangam MN",
+    "ITF Devanagari Marathi", "Kannada MN", "Kefa III", "Khmer MN", "Lao MN", "Malayalam MN", "Mishafi Gold",
+    "Myanmar MN", "Noto Sans Oriya", "Noto Sans Sunuwar", "Noto Serif Myanmar", "Oriya MN", "Sinhala MN", "Tamil MN",
+    "Telugu MN",
+))  # fmt: skip
+MAC_LISTED_UNTIL_26 = frozenset(("Noto Sans Batak", "Noto Sans NKo", "Noto Sans Syriac", "Noto Sans Tagalog"))
+WINDOWS_UNLISTED = ("Courier", "Helvetica", "Times")
+LINUX_METRIC_NAMES = {
+    "Liberation Sans": ("Arial", "Arimo", "Helvetica"),
+    "Liberation Serif": ("Times New Roman", "Times", "Tinos"),
+    "Liberation Mono": ("Courier New", "Courier", "Cousine"),
+}
 FAMILY_KIND: dict[str, str] = {
     **dict.fromkeys(("Lucida Grande", "Geneva", "Verdana", "Tahoma", "Segoe UI", "Segoe UI Variable", "Trebuchet MS",
                      "Lucida Sans", "Lucida Sans Unicode", "Microsoft Sans Serif", "MS Reference Sans Serif",
@@ -458,6 +478,30 @@ def windows_names(families: Iterable[str]) -> list[str]:
     """The names of WINDOWS_NAME_GROUPS that `families` lack and a family of theirs shares files with."""
     have = {font_key(f) for f in families}
     return [n for g in WINDOWS_NAME_GROUPS if have & {font_key(x) for x in g} for n in g if font_key(n) not in have]
+
+
+def mac_unlisted(major: int | None) -> frozenset[str]:
+    """The names a page can use on a Mac of this macOS version (None: the newest) that its font list lacks."""
+    new = major is None or major >= 27
+    listed = MAC_LISTED if new else MAC_LISTED | MAC_LISTED_UNTIL_26
+    names = {*MAC_UNLISTED, *(MAC_UNLISTED_SINCE_27 if new else ())}
+    return frozenset(names | (set(emulation.coretext_names()["unprobed"]) - listed))
+
+
+def usable_names(os: str | None, version: str | None, listed: Iterable[str]) -> list[str]:
+    """The families of a device whose capture has only the system's list (collectors before 1.20.0 made no probe
+    beside Local Font Access): the listed ones and the names its OS answers besides."""
+    have = set(listed)
+    if os == "macos":
+        major = (version or "").split(".")[0]
+        extra = {*MAC_UNLISTED, *(MAC_UNLISTED_SINCE_27 if not major.isdigit() or int(major) >= 27 else ())}
+    elif os == "windows":
+        extra = {*WINDOWS_UNLISTED, *windows_names(have)}
+    elif os == "linux":  # fontconfig's 30-metric-aliases.conf
+        extra = {n for base, names in LINUX_METRIC_NAMES.items() if base in have for n in names}
+    else:
+        extra = set()
+    return sorted(have | extra)
 
 
 _MACOS = [

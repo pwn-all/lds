@@ -5483,6 +5483,17 @@ class _Builder:
             self._android_fonts(source, pdoc)
             return
         wanted = [f for f in custom or source or [] if isinstance(f, str)]
+        listed = self.val("fonts", "method") == "local_font_access" and not custom
+        if listed and wanted:  # the system's list leaves out names that work: the probe beside it, else its OS's own
+            from lds.services.font_presets import usable_names  # not at the top: it imports lds.devicelab
+
+            named = self.val("fonts", "by_name")
+            wanted = (
+                sorted({*wanted, *(f for f in named if isinstance(f, str))})
+                if isinstance(named, list)
+                else usable_names(os_name(pdoc) if pdoc else None, str(pdoc.value("platform", "os_version") or "")
+                                  if pdoc else None, wanted)
+            )  # fmt: skip
         if not wanted:
             self.row("fonts", "fonts.families", source, plan="NOT_REQUESTED", reason="not captured")
             return
@@ -5539,7 +5550,7 @@ class _Builder:
         if walks and not custom:  # patch 0111's faces, as on a Mac
             # A probed name missing on this Mac must not become visible through another release's cascade.
             candidates = self.val("fonts", "candidates")
-            probed = self.val("fonts", "method") == "probe" and isinstance(candidates, int) and candidates >= 554
+            probed = listed or (isinstance(candidates, int) and candidates >= 554)
             names = MAC_UNPROBED_CASCADE if probed else MAC_CASCADE_FAMILIES
             cascade = (installed[f.casefold()] for f in names if f.casefold() in installed)
             have = sorted({*have, *cascade})
@@ -5621,8 +5632,11 @@ class _Builder:
             if osn == "windows" and isinstance(candidates, int) and candidates >= 595:
                 exclusions = windows_suffix_exclusions(wanted)
             local_aliases = [n for n, (_, kind) in chosen.items() if kind not in LATIN_KINDS and kind != "metric"]
+        own_list = {f.casefold() for f in source or [] if isinstance(f, str)}
+        beyond = [f for f in have if f.casefold() not in own_list] if listed else None
         self.env["fonts"] = FontSet(
             families=sorted([*have, *subs, *hidden]),
+            unlisted=beyond,
             aliases=subs,
             local_aliases=local_aliases,
             windows_suffix_exclusions=exclusions,
@@ -5653,11 +5667,11 @@ class _Builder:
         # no capture's probe names them (SF's own family: WebKit 0099)
         unlisted |= {f for f in [*MAC_CASCADE_FAMILIES, *stock, APPLE_SYSTEM_FONT] if f not in wanted}
         requested = sorted({*have, *subs} - unlisted)
-        if not self.webkit_session and self.val("fonts", "method") == "local_font_access" and not custom:
+        if not self.webkit_session and listed:
             # queryLocalFonts lists files. With only hidden substitutes it returns an empty list and the
             # collector switches to a candidate probe, which cannot verify the device's enumeration.
-            listed = sorted(set(have) - unlisted)
-            if not listed:
+            files = sorted(f for f in have if f.casefold() in own_list)
+            if not files:
                 self.row(
                     "fonts",
                     "fonts.families",
@@ -5668,10 +5682,15 @@ class _Builder:
                     alternative="upload the device's font files to the font library",
                 )
                 return
-            if listed != requested:
-                requested = listed
+            if files != requested:
+                requested = files
                 reason += "; Local Font Access lists only the installed families, excluding rendering aliases"
         self.row("fonts", "fonts.families", source, requested, key="fonts", reason=reason)
+        named = self.val("fonts", "by_name")
+        if listed and isinstance(named, list) and not self.webkit_session:
+            found = {f.casefold() for f in [*have, *subs]}
+            self.row("fonts", "fonts.by_name", named, [f for f in named if f.casefold() in found], key="fonts",
+                     reason="the names a page can use, which the system's own list leaves out in part")  # fmt: skip
 
     def _closed_fonts(self) -> bool:
         """Whether this host's engine for the session takes the profile's font set: on Linux, else as HostInfo says;

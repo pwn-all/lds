@@ -126,3 +126,52 @@ async def test_a_missing_family_uses_the_selected_font_for_rendering(api, contai
             await browser.close()
         finally:
             await api.post(f"/profiles/{pid}/stop", params={"wait": True})
+
+
+async def test_an_unlisted_family_is_usable_by_name_but_not_listed(api, container, live_server):
+    """Patch 0197: a device's own list leaves out names that work in a page (a Mac's: Courier, Times)."""
+    from playwright.async_api import async_playwright
+
+    chromium_or_skip()
+    features = json.loads(lds_build_json(NATIVE_CHROME).read_text())["features"]
+    if "fonts_unlisted" not in features:
+        pytest.skip("needs a build with fonts_unlisted")
+    available = (await api.get("/profiles/font-presets")).json()["available"]
+    if not {"Liberation Sans", "Liberation Mono"} <= set(available):
+        pytest.skip("needs fonts-liberation")
+    fonts = {"families": ["Liberation Sans", "Liberation Mono"], "unlisted": ["Liberation Mono"]}
+    created = await api.post(
+        "/profiles",
+        json={"name": "Unlisted", "environment": {"fonts": fonts}, "automation": {"cdp_enabled": True}},
+    )
+    assert created.status_code == 201, created.text
+    pid = created.json()["id"]
+    started = await api.post(f"/profiles/{pid}/start", params={"wait": True})
+    assert started.json()["status"] == "RUNNING", started.text
+    origin = f"http://{live_server}"
+    try:
+        token = (container.settings.data_dir / "cli-token").read_text().strip()
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.connect_over_cdp(
+                f"ws://{live_server}/api/v1/profiles/{pid}/cdp?token={token}"
+            )
+            context = browser.contexts[0]
+            await context.grant_permissions(["local-fonts"], origin=origin)
+            page = await context.new_page()
+            await page.goto(f"{origin}/api/v1/health")
+            seen = await page.evaluate("""async () => {
+                const ctx = document.createElement('canvas').getContext('2d');
+                const width = (font) => { ctx.font = '24px ' + font; return ctx.measureText('Wide WWW, thin iii').width };
+                const local = new FontFace('By Local', 'local("Liberation Mono")');
+                document.fonts.add(await local.load());
+                return {
+                    listed: [...new Set((await queryLocalFonts()).map((f) => f.family))],
+                    sans: width('"Liberation Sans"'), mono: width('"Liberation Mono", "Liberation Sans"'),
+                    local: width('"By Local", "Liberation Sans"'),
+                };
+            }""")
+            await browser.close()
+        assert seen["listed"] == ["Liberation Sans"]
+        assert seen["mono"] == seen["local"] != seen["sans"]
+    finally:
+        await api.post(f"/profiles/{pid}/stop", params={"wait": True})

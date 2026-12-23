@@ -625,6 +625,9 @@ class FontSet(Strict):
     # Only the font library's files, none of this host's (Device Lab, a device of another OS than the host's): the
     # families, their substitutes and every fallback font, emoji too, are the same on every host with that library
     library_only: bool = False
+    # Families of the set that queryLocalFonts() leaves out though a page can use their names, as the device's own list
+    # does (patch 0197: a Mac lists neither Courier nor Times). None: the platform's own (emulation.unlisted_families).
+    unlisted: list[str] | None = Field(default=None, max_length=2000)
 
     @field_validator("families", "fallback", "local_aliases")
     @classmethod

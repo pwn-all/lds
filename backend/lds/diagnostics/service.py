@@ -458,6 +458,7 @@ def _fonts_match(env: BrowserEnvironmentConfig, r: dict[str, Any]) -> Any:
         }
         # a substitute the set does not name (an alias's target): unlisted with patch 0037's hidden_substitutes_listed
         optional = visible - wanted
+        visible -= {key(x) for x in emulation.unlisted_families(env)}  # patch 0197: usable by name, not in the list
     else:
         visible = names & {key(c) for c in f.get("candidates") or []}
     # CoreText's hidden faces (".SF Hebrew": a Mac identity's set where the build draws them) are no family a page
@@ -592,6 +593,7 @@ def noise_key(build: Any, env: BrowserEnvironmentConfig) -> list[Any]:
     fonts = env.fonts.model_dump(mode="json") if env.fonts else None
     if fonts:
         del fonts["auto_substitute"]  # the resolved aliases determine which fonts render
+        del fonts["unlisted"]  # only what queryLocalFonts() lists
         # Keep existing baselines for profiles without these settings. An empty Android probe differs
         # from no probe, since it excludes the measured weight aliases.
         if fonts["android_probe"] is None:

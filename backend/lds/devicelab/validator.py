@@ -156,6 +156,8 @@ CATALOG_1_13_3: dict[str, dict[str, str]] = {"render": {"text_scripts": "dict"}}
 CATALOG_1_14: dict[str, dict[str, str]] = {"gpu": {"webgpu.adapters": "dict", "webgl.power_preference": "dict"}}
 # Collector 1.18.0: the engine's default form controls (box and computed style per control, no page stylesheet)
 CATALOG_1_18: dict[str, dict[str, str]] = {"render": {"form_controls": "dict"}}
+# Collector 1.20.0: the font names a page can use, also beside a Local Font Access list (which leaves some out)
+CATALOG_1_20: dict[str, dict[str, str]] = {"fonts": {"by_name": "list"}}
 for _later in (
     CATALOG_1_11,
     CATALOG_1_11_2,
@@ -165,6 +167,7 @@ for _later in (
     CATALOG_1_13_3,
     CATALOG_1_14,
     CATALOG_1_18,
+    CATALOG_1_20,
 ):
     for _category, _names in _later.items():
         CATALOG[_category] |= _names
@@ -446,6 +449,7 @@ def _structure(doc: DeviceSnapshotDoc, issues: Issues) -> None:
             or (version < (1, 13, 3) and n in CATALOG_1_13_3.get(cat, {}))
             or (version < (1, 14) and n in CATALOG_1_14.get(cat, {}))
             or (version < (1, 18) and n in CATALOG_1_18.get(cat, {}))
+            or (version < (1, 20) and n in CATALOG_1_20.get(cat, {}))
         )
 
     for cat, names in CATALOG.items():

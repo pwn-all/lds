@@ -1392,6 +1392,7 @@ class BrowserRuntimeManager:
                 names, lib, aliases, cache, faces, env_fonts.fallback, scan_rules=instances,
                 local_aliases=env_fonts.local_aliases,
                 library_only=only, script_fallback=emulation.font_platform(env) in ("mac", "win"), reject=reject,
+                unlisted=emulation.unlisted_families(env),
                 # a Linux identity's: its sans-serif, as fontconfig's 49-sansserif.conf adds it
                 default_family=emulation.LAST_RESORT_FAMILY.get(emulation.font_platform(env) or "")
                 or aliases.get("sans-serif"),

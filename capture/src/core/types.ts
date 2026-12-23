@@ -54,7 +54,9 @@ export const SCHEMA_VERSION = 1
 //         docs/DEEP.md), once per capture. On a clock of 1 ms a benchmark sample is the mean of enough repeats to fill
 //         40 ms (its "repeats"). capabilities.webrtc_ice is read before the page asks for the camera (a granted camera
 //         makes browsers show local addresses). An iPad that asks for desktop sites is a tablet
-export const COLLECTOR_VERSION = '1.19.0'
+// 1.20.0: fonts.by_name (the names a page can use, also beside a Local Font Access list, which leaves some out);
+//         fonts.candidates is always there
+export const COLLECTOR_VERSION = '1.20.0'
 
 export type Category = 'platform' | 'cpu' | 'gpu' | 'display' | 'audio' | 'fonts' | 'browser' | 'capabilities' | 'render'
 export const CATEGORIES: Category[] = ['platform', 'cpu', 'gpu', 'display', 'audio', 'fonts', 'browser', 'capabilities', 'render']

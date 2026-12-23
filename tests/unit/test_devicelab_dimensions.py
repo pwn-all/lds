@@ -229,7 +229,8 @@ def test_font_set_and_rendering():
                           host()))["preset_platform"]  # fmt: skip
     saved = resolve(profile(sources={"fonts": "s2"}), {"s1": doc(WIN), "s2": doc(WIN, {("fonts", "families"): ["Arial"]})},
                     host())  # fmt: skip
-    assert saved.env.fonts.families == ["Arial"]
+    # Helvetica works by name on Windows; its stand-in here is not a listed family
+    assert saved.env.fonts.families == ["Arial", "Helvetica"] and saved.env.fonts.unlisted == []
     own = resolve(profile(fonts={"source": "host", "rendering": "system"}), {"s1": doc(LINUX)}, host())
     assert own.env.fonts is None and rows(own)["fonts.families"].plan == "INFO" and not errors(own)
     # Linux's system stack is FreeType's own: no switch, NATIVE

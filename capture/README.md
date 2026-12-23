@@ -147,7 +147,7 @@ browser.
 
 ## What it checks
 
-lds-capture 1.1.0 uses collector 1.19.0. The new `render.form_controls` measurement records the box size and
+lds-capture 1.1.0 uses collector 1.20.0. The new `render.form_controls` measurement records the box size and
 computed style of 18 default controls in a blank frame, isolated from the page's styles. You can inspect it under
 **Surfaces → render**. If it changes across runs, it drops out of the stable ID without a noise warning.
 

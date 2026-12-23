@@ -39,7 +39,8 @@ export const CATALOG = {
     'offline_rates', 'output_devices', 'compressor_sum', 'noise', 'offline_render_masked', 'buffer_integrity',
   ],
   // collector 1.12.0: system_keywords, the CSS system font keywords (font: menu ...)
-  fonts: ['method', 'complete', 'families', 'faces', 'candidates', 'coverage', 'preferences', 'system_keywords'],
+  // collector 1.20.0: by_name, the candidates found by name, also where Local Font Access gave the families
+  fonts: ['method', 'complete', 'families', 'faces', 'candidates', 'coverage', 'preferences', 'system_keywords', 'by_name'],
   browser: [
     'family', 'version', 'engine', 'languages', 'language', 'timezone', 'locale', 'cookie_enabled', 'pdf_viewer',
     'max_touch_points', 'touch', 'pointer', 'hover', 'color_scheme', 'reduced_motion', 'storage_quota_mb',

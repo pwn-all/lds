@@ -187,7 +187,9 @@ export function analyze(x: Inputs): Analysis {
     add('ua_gpu', 'consistency', status, 'GPU fits the OS', g === 'software' && ownSoftware ? `software rendering: a virtual machine, remote desktop or no GPU driver (${renderer})` : renderer,
       'WebGL names the graphics stack: Direct3D through ANGLE on Windows, Metal or "Apple GPU" on Apple devices, Adreno or Mali on Android phones, Mesa or Vulkan on Linux. A software renderer means no GPU at work: Windows\' WARP (Microsoft Basic Render Driver) in a virtual machine, over remote desktop or without a driver, SwiftShader or llvmpipe on a Windows or Linux desktop without one: information. WARP under another OS, or software rendering under a Mac or phone user agent, which always have a GPU, contradicts the user agent.')
   }
-  const fonts = Array.isArray(v('fonts.families')) ? (v('fonts.families') as string[]) : null
+  const listed = Array.isArray(v('fonts.families')) ? (v('fonts.families') as string[]) : null
+  const named = Array.isArray(v('fonts.by_name')) ? (v('fonts.by_name') as string[]) : null
+  const fonts = listed && [...new Set([...listed, ...(named ?? [])])] // a Local Font Access list leaves names out
   if (fonts) {
     const has = (f: string) => fonts.includes(f)
     const need: Partial<Record<Os, string>> = { windows: 'Segoe UI', macos: 'Helvetica Neue', ios: 'Helvetica Neue', android: 'Roboto' }
@@ -199,7 +201,7 @@ export function analyze(x: Inputs): Analysis {
     // fewest families real devices of each OS found with this page's candidate list (Windows 11 106, macOS 161-163,
     // iOS 97, Android 27-30): an empty or foreign font set finds far fewer
     const least: Partial<Record<Os, number>> = { windows: 60, macos: 100, ios: 60, android: 15 }
-    const few = fonts.length < (least[os] ?? 0) && v('fonts.method') !== 'local_font_access'
+    const few = fonts.length < (least[os] ?? 0) && (named !== null || v('fonts.method') !== 'local_font_access')
     const he = rec('platform.ua_data')?.high_entropy as Record<string, Json> | undefined
     const winMajor = os === 'windows' && typeof he?.platformVersion === 'string' ? Number(he.platformVersion.split('.')[0]) : NaN
     const win11 = has('Segoe UI Variable Display') || has('Segoe Fluent Icons')

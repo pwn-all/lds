@@ -149,7 +149,12 @@ def test_local_font_access_needs_files_under_the_captured_names():
     device = doc("windows_chrome_nvidia", changes)
     lib = ("Liberation Sans", "Liberation Mono")
     r = resolve(profile(), {"s1": device}, host(fonts=lib))
-    assert r.env.fonts.aliases == {"Arial": "Liberation Sans", "Courier New": "Liberation Mono"}
+    # Windows answers Helvetica, Times and Courier besides, and its list names none of them
+    # (and Arial Black is a style of Arial there)
+    aliases = dict(r.env.fonts.aliases)
+    assert aliases.pop("Times") and aliases == {"Arial": "Liberation Sans", "Arial Black": "Liberation Sans",
+                                                "Courier New": "Liberation Mono", "Courier": "Liberation Mono",
+                                                "Helvetica": "Liberation Sans"}  # fmt: skip
     row = rows(r)["fonts.families"]
     assert row.plan == "UNSUPPORTED" and "Local Font Access" in row.reason and "font library" in row.reason
     mixed = rows(resolve(profile(), {"s1": device}, host(fonts=(*lib, "Arial"))))["fonts.families"]
@@ -172,7 +177,8 @@ def test_fonts_intersection_and_empty_set_guard():
     assert "Segoe UI" in rows(r)["fonts.missing"].source and "font library" in rows(r)["fonts.missing"].alternative
 
     # an iPhone's set: script fonts only here; its core families render in metric-compatible ones, never in Adlam
-    ios = {("fonts", "families"): ["Helvetica", "Times New Roman", "Courier", "Noto Sans Adlam", "Menlo"]}
+    ios = {("fonts", "families"): ["Helvetica", "Times New Roman", "Courier", "Noto Sans Adlam", "Menlo"],
+           ("fonts", "method"): "probe", ("fonts", "complete"): False}  # fmt: skip
     r = resolve(profile(), {"s1": doc("windows_chrome_nvidia", ios)}, host(fonts=("Noto Sans Adlam", "Liberation Sans",
                                                                             "Liberation Serif", "Liberation Mono")))
     assert r.env.fonts.aliases == {"Courier": "Liberation Mono", "Helvetica": "Liberation Sans", "Menlo": "Liberation Mono",
@@ -1178,3 +1184,55 @@ def test_a_macs_safari_finds_system_font_by_name_only_with_a_webkit_that_falls_b
     r, fams = safari({"coretext_text", "coretext_system_font_family"})
     assert "System Font" in fams and "System Font" not in next(x for x in r.rows if x.parameter == "fonts.families").requested
     assert "System Font" not in safari({"coretext_text"})[1]
+
+
+def test_a_font_list_leaves_out_names_that_work():
+    """queryLocalFonts() lists a Mac's 178 families without Courier and Times, a PC's without Segoe UI Semibold, though
+    pages use them: the set has the names, and the session's list leaves out what the device's does (patch 0197)."""
+    from lds.runtime.browser import emulation
+
+    lib = ("Courier", "Geneva", "Helvetica", "Rockwell", "STIXGeneral", "Times", "Verdana")
+
+    def mac(method, families, by_name=None):
+        d = json.loads((FIXTURES / "windows_chrome_nvidia.json").read_text())
+        values = {("platform", "os_family"): "macos", ("platform", "os_version"): "26.7.3",
+                  ("fonts", "families"): families, ("fonts", "method"): method,
+                  ("fonts", "complete"): method != "probe"}  # fmt: skip
+        for o in d["observations"]:
+            o["value"] = values.get((o["category"], o["name"]), o["value"])
+        if by_name is not None:
+            of = next(o for o in d["observations"] if o["category"] == "fonts" and o["name"] == "families")
+            d["observations"].append({**of, "name": "by_name", "value": by_name})
+        return resolve(profile(), {"s1": DeviceSnapshotDoc.model_validate(d)}, host(fonts=lib))
+
+    r = mac("local_font_access", ["Geneva", "Helvetica", "Rockwell"])
+    fonts = r.env.fonts
+    assert {"Courier", "Times", "STIXGeneral", "Rockwell"} <= set(fonts.families) and "Verdana" not in fonts.families
+    assert fonts.unlisted == ["Courier", "STIXGeneral", "Times"] == emulation.unlisted_families(r.env)
+    assert rows(r)["fonts.families"].requested == ["Geneva", "Helvetica", "Rockwell"]
+    assert "fonts.by_name" not in rows(r)
+    # collector 1.20.0 probes the names beside the list: that probe decides, not the OS's rule
+    r = mac("local_font_access", ["Geneva", "Helvetica"], ["Geneva", "Helvetica", "Times", "Verdana"])
+    assert r.env.fonts.families == ["Geneva", "Helvetica", "Times", "Verdana"]
+    assert r.env.fonts.unlisted == ["Times", "Verdana"]
+    assert rows(r)["fonts.by_name"].requested == ["Geneva", "Helvetica", "Times", "Verdana"]
+    # a probe is the names already; the list then follows the OS's rule
+    r = mac("probe", ["Courier", "Geneva"])
+    assert r.env.fonts.unlisted is None and r.env.fonts.families == ["Courier", "Geneva"]
+    env = r.env.model_copy(update={"user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/159.0.0.0"})
+    assert emulation.unlisted_families(env) == ["Courier"]
+    rules = emulation.fontconfig_conf(["Courier", "Geneva"], None, unlisted=["Courier"])
+    assert rules.count("LDS font list") == 1 and "<string>Courier</string></test><edit" in rules
+
+
+def test_usable_names_per_system():
+    from lds.services.font_presets import usable_names
+
+    assert usable_names("macos", "27.3.0", ["Geneva"]) == sorted(
+        ["Geneva", "Courier", "Hiragino Kaku Gothic ProN", "Kefa", "Noto Sans Adlam", "Noto Sans Armenian",
+         "Noto Sans Myanmar", "Rockwell", "STIXGeneral", "Times"])  # fmt: skip
+    windows = usable_names("windows", "19.0.0", ["Arial", "Segoe UI"])
+    assert {"Arial Black", "Segoe UI Light", "Segoe UI Semibold", "Helvetica", "Times", "Courier"} <= set(windows)
+    assert "Courier New" in usable_names("linux", None, ["Liberation Mono"])
+    assert usable_names("linux", None, ["DejaVu Sans"]) == ["DejaVu Sans"]
+    assert usable_names("android", "17", ["Roboto"]) == ["Roboto"]

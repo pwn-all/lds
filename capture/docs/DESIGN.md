@@ -15,12 +15,15 @@ What the page collects, how it judges, and why. [SIGNALS.md](SIGNALS.md) catalog
 
 ## Collection
 
-lds-capture 1.1.0 uses collector 1.19.0 in `src/core`. It measures platform and UA-CH, CPU and math, GPU
+lds-capture 1.1.0 uses collector 1.20.0 in `src/core`. It measures platform and UA-CH, CPU and math, GPU
 (WebGL, WebGL2, WebGPU per power preference), display and media queries, audio (offline renders, noise, latency), fonts (probe or Local Font Access) and text metrics, browser
 (languages, time zone and its engine data, inputs, headless inputs, worker scopes, iframe parity, navigator extras),
 capabilities (APIs, codecs, MediaCapabilities, EME, WebRTC ICE and codecs, sensors, battery, connection, media
 devices, speech voices, permissions, Intl output, system colors, media type answers), render (canvas geometry
 and text, encoders, DOMRect, emoji, per-script text runs, canvas noise and default form controls).
+The system's own font list (Local Font Access) leaves out names that work in a page: Windows lists Segoe UI Semibold as
+a style of Segoe UI, a Mac lists neither Courier nor Times. `fonts.by_name` therefore has the names the probe finds, beside
+the list in `fonts.families`.
 Every name has a status, including when the browser cannot report a value. Benchmarks, camera and microphone
 modes and the full list of installed fonts are optional.
 

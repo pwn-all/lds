@@ -99,6 +99,7 @@ An identity whose measured media grid has hardware encoders gets their streams f
 | `hardware_video` (0194) | `--lds-hardware-video=mac\|android\|win[:BASELINE,HIGH]` with the two H.264 decoder configurations of the device, in hexadecimal. OpenH264's output is rewritten in the syntax of that encoder: parameter sets, slice headers, NAL types and CABAC of the High profile. Applies to WebCodecs and `MediaRecorder`. A running encoder changes its bitrate and frame rate; a new size or rate control starts another one. Without the configurations those of Apple silicon and of Google Tensor stand in. |
 | `hardware_frames` (0195) | Decoded frames have the pixel format, range and visible size of the device's decoder. Files below 360 lines are decoded in software, as Chrome does. |
 | `hevc_encoder` (0196) | HEVC Main from kvazaar, in WebCodecs and `MediaRecorder`, where the grid has the encoder. A Mac's has two temporal layers and a quantizer for each picture, as on Apple silicon. `build.sh` takes the pinned release and checks its SHA-256. |
+| `fonts_unlisted` (0197) | `queryLocalFonts()` leaves out the families the profile's fontconfig hides from it, as a device's own list leaves out names that still work in CSS and `local()`: a Mac lists neither Courier nor Times. |
 
 The pixels and the sizes of the packets are those of the software encoders. kvazaar's coding tree blocks are 64
 pixels wide, those of VideoToolbox 32.

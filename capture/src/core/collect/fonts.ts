@@ -8,6 +8,9 @@ interface FontScan {
   method: 'local_font_access' | 'probe'
   families: string[]
   faces: Json[] | null
+  /** The candidates a page finds by name. Beside a Local Font Access list too: a list leaves out names that work
+   *  (Windows lists Segoe UI Semibold as a style of Segoe UI; a Mac lists neither Courier nor Times). */
+  named: string[]
   lfa: 'used' | 'denied' | 'unavailable' | 'not_requested' | 'failed'
   note: string
 }
@@ -54,7 +57,7 @@ async function scan(opts: CollectOptions): Promise<FontScan> {
       const faces = fonts.map((f, i) => ({ family: f.family, style: f.style, postscript_name: f.postscriptName, sha256: sha[i] ?? null }))
       const families = [...new Set(fonts.map((f) => f.family))].sort()
       const left = sha.filter((h) => h === null).length
-      return { method: 'local_font_access', families, faces, lfa: 'used', note: left ? `${left} font files not hashed` : '' }
+      return { method: 'local_font_access', families, faces, named: await probeFonts(), lfa: 'used', note: left ? `${left} font files not hashed` : '' }
     } catch (e) {
       // SecurityError: no user activation and no granted permission; nobody refused anything.
       const name = e instanceof DOMException ? e.name : ''
@@ -64,7 +67,8 @@ async function scan(opts: CollectOptions): Promise<FontScan> {
         : `Local Font Access was not answered within ${LFA_WAIT_MS / 1000} s; fell back to the probe`
     }
   }
-  return { method: 'probe', families: await probeFonts(), faces: null, lfa, note }
+  const named = await probeFonts()
+  return { method: 'probe', families: named, faces: null, named, lfa, note }
 }
 
 // One letter of each script (and emoji): whether the browser has a font for it, in its default fonts and fallback.
@@ -173,7 +177,7 @@ export function probes(opts: CollectOptions): Probes<'fonts'> {
     families: probe('queryLocalFonts() / canvas probe', async () => {
       const r = await s()
       return r.method === 'local_font_access'
-        ? ok(r.families, 'every family the browser can use (Local Font Access)', 'queryLocalFonts()', 'api')
+        ? ok(r.families, 'the families Local Font Access lists; by_name has the names a page can use besides', 'queryLocalFonts()', 'api')
         : ok(r.families, PROBE_NOTE, 'measureText width probe + FontFace local()', 'probe')
     }, 'api', PROBE_TIMEOUT_MS),
     faces: probe('queryLocalFonts(), FontData.blob() → SHA-256', async () => {
@@ -184,11 +188,8 @@ export function probes(opts: CollectOptions): Probes<'fonts'> {
       if (r.lfa === 'unavailable') return none('unavailable', r.note)
       return none('unavailable', 'needs Local Font Access (Chromium, secure context, user permission)')
     }, 'api', PROBE_TIMEOUT_MS),
-    candidates: probe('FONT_CANDIDATES', async () =>
-      (await s()).method === 'probe'
-        ? FONT_CANDIDATES.length
-        : none('unavailable', 'no probe ran: Local Font Access listed the fonts'),
-    'probe', PROBE_TIMEOUT_MS),
+    candidates: probe('FONT_CANDIDATES', async () => (await s(), FONT_CANDIDATES.length), 'probe', PROBE_TIMEOUT_MS),
+    by_name: probe('measureText width probe + FontFace local()', async () => ok((await s()).named, PROBE_NOTE), 'probe', PROBE_TIMEOUT_MS),
     coverage: probe('canvas 2D: one letter per script and an emoji against the .notdef box', coverage, 'measurement'),
     preferences: probe("a text's width per default style", preferences, 'measurement'),
     system_keywords: probe('getComputedStyle of font: caption, icon, menu, message-box, small-caption, status-bar',

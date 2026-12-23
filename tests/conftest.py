@@ -3,6 +3,8 @@ from __future__ import annotations
 import functools
 import os
 import shutil
+import socket
+import socketserver
 import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -16,6 +18,23 @@ from lds.core.config import Settings
 from lds.core.container import Container
 from lds.diagnostics.testlab import TestLab
 from lds.runtime.browser.discovery import candidate_paths
+
+# The ports above 1023 that browsers refuse to load (the Fetch standard's list): a test server asking for any free port
+# never gets one of them
+BLOCKED_PORTS = {1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, *range(6665, 6670), 6679, 6697, 10080}
+_server_bind = socketserver.TCPServer.server_bind
+
+
+def _bind_to_a_loadable_port(self: socketserver.TCPServer) -> None:
+    wanted = self.server_address
+    _server_bind(self)
+    while wanted[1] == 0 and self.server_address[1] in BLOCKED_PORTS:
+        self.socket.close()
+        self.socket, self.server_address = socket.socket(self.address_family, self.socket_type), wanted
+        _server_bind(self)
+
+
+socketserver.TCPServer.server_bind = _bind_to_a_loadable_port
 
 # The runtime host and other `python -m lds...` children import the code under test, not whatever copy the venv's
 # editable install points at (a stale one made every host reject today's environment fields)
@@ -370,11 +389,12 @@ async def anon(container: Container) -> AsyncIterator[httpx.AsyncClient]:
 
 
 def free_port() -> int:
-    import socket
-
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
+    while True:
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = int(s.getsockname()[1])
+        if port not in BLOCKED_PORTS:
+            return port
 
 
 @pytest.fixture

@@ -383,6 +383,20 @@ def test_chrome_for_ios_page_world_globals(url):
 
 
 @needs_webkit
+def test_a_tab_on_ios_is_denied_notifications(url):
+    """Patch 0251: a page on an iPhone or iPad reads "denied", as only a home-screen app may ask there; on a Mac a denial
+    the page has not asked for reads "prompt", as in Safari."""
+    if "0251-lds-ios-notifications.patch" not in (webkit.build_info() or {}).get("patches", []):
+        pytest.skip("this prefix was built before patch 0251: rebuild it")
+    script = """const states = []; for (const name of ['notifications', 'push', 'geolocation'])
+      states.push((await navigator.permissions.query({name})).state); return JSON.stringify(states);"""
+    for platform, state in (("iphone", "denied"), ("ipad", "denied"), ("mac", "prompt")):
+        out = webkit.run({}, url, action="call_async", script=script, device={"safari_platform": platform},
+                         permissions={"notifications": "denied", "push": "denied"})  # fmt: skip
+        assert json.loads(out["result"]) == [state, state, "prompt"], platform
+
+
+@needs_webkit
 def test_chrome_for_ios_scripts_run_where_its_user_scripts_do(url):
     """Patch 0051: a frame has the scripts Chrome gives every frame, only the page the others; each document registers at
     its end (window.webkit its own property), also in a window that ran scripts before."""

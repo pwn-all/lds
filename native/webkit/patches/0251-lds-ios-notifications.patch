@@ -1,0 +1,21 @@
+Subject: [PATCH] LDS: a tab on iOS is denied notifications
+
+--- a/Source/WebKit/UIProcess/WebPageProxy.cpp
++++ b/Source/WebKit/UIProcess/WebPageProxy.cpp
+@@ -15039,7 +15039,15 @@ void WebPageProxy::queryPermission(const ClientOrigin& clientOrigin, const Permi
+         if (internals().notificationPermissionRequesters.contains(clientOrigin.topOrigin))
+             shouldChangeDeniedToPrompt = false;
+ 
+-        if (sessionID().isEphemeral()) {
++        // LDS (0251): a tab on iOS cannot ask for notifications, only a web app on the home screen can: Safari there
++        // answers "denied" at once, in a private tab too. The session's own answer, as it is.
++        static const bool ldsIOS = [] {
++            auto platform = StringView::fromLatin1(getenv("LDS_SAFARI_PLATFORM"));
++            return platform == "iphone"_s || platform == "ipad"_s;
++        }();
++        if (ldsIOS)
++            shouldChangeDeniedToPrompt = false;
++        else if (sessionID().isEphemeral()) {
+             completionHandler(shouldChangeDeniedToPrompt ? PermissionState::Prompt : PermissionState::Denied);
+             return;
+         }

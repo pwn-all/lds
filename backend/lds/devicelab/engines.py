@@ -1180,14 +1180,23 @@ UNDECIDED = {"geolocation": "prompt", "camera": "prompt", "microphone": "prompt"
 
 def permission_states(docs: dict[str, DeviceSnapshotDoc]) -> dict[str, str]:
     """navigator.permissions' answers for a site the user has not decided on: UNDECIDED, notifications and push "denied"
-    in a tab on iOS (only a home-screen web app can ask there) and as the capture has them elsewhere, and a geolocation
-    the device denies to every site. A state the user granted to the capture page is no device's state: "prompt"."""
+    in a tab on iOS 27 (only a home-screen web app can ask there; no capture shows an older release's answer, the engine
+    answers "prompt" for those) and a geolocation the device denies to every site. A state the user chose for the
+    capture page is no device's state: "prompt"."""
     doc = _source(docs)
     seen = doc.value("capabilities", "permissions") if doc else None
     seen = seen if isinstance(seen, dict) else {}
-    ios = str(doc.value("platform", "os_family") if doc else "") in ("ios", "ipados")
-    asked = {k: "denied" if ios or seen.get(k) == "denied" else "prompt" for k in ("notifications", "push")}
+    ios = doc is not None and doc.value("platform", "os_family") in ("ios", "ipados")
+    tab = "denied" if ios and doc is not None and _safari_version(doc) >= (27, 0) else "prompt"  # WebKit 0251
+    asked = {"notifications": tab, "push": tab}
     return {**UNDECIDED, **asked, **({"geolocation": "denied"} if seen.get("geolocation") == "denied" else {})}
+
+
+def session_permissions(docs: dict[str, DeviceSnapshotDoc], chosen: dict[str, str] | None = None) -> dict[str, str]:
+    """The states the runner answers: the device's own denials (notifications in a tab on iOS) under what the profile
+    grants or denies (`chosen`)."""
+    denied = {k: state for k, state in permission_states(docs).items() if state == "denied"}
+    return {**denied, **{k: state for k, state in (chosen or {}).items() if state != "prompt" or k not in denied}}
 
 
 # Without a capture (collector before 1.4.0): the system voices Safari lists on an English Mac or iPhone, every one
@@ -2723,9 +2732,10 @@ def webkit_verify(
     the resolver's plan (`rows`). `font_dir`: the Device Lab font library, added to the profile's font set as on
     Chromium; `perf`: the session's throttling measurement (webkit_control_set; report.throttle_row's shape); `route`:
     the session's TLS route (lds.devicelab.tls), `tls_row` its row; `network_rows`: the session's other network rows
-    by parameter (HTTP/3, WebRTC ICE); `permissions`: the profile's permission states, which the runner answers;
+    by parameter (HTTP/3, WebRTC ICE); `permissions`: session_permissions, the device's own when None;
     `echo`: the network echo the capture page reads (Settings → Diagnostics tls_echo_url) through the route."""
     features = webkit.features()
+    permissions = session_permissions(docs) if permissions is None else permissions
     surface = webkit_surface(docs, features)
     script = probe_script(env)
     rtc = webrtc_run(docs, route)

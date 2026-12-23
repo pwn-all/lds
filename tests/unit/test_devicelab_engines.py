@@ -1873,7 +1873,7 @@ def test_platform_rows_need_their_optional_patches():
                 assert rows[p].plan == "UNSUPPORTED" and "needs LDS WebKit patch 00" in rows[p].reason, rows[p]
         perms = rows["capabilities.permission_states"]  # the stock WebKitGTK answers: no patch
         assert (perms.mechanism, perms.requested) == (
-            engines.PERMISSIONS, {**engines.UNDECIDED, "notifications": "denied", "push": "denied"})  # fmt: skip
+            engines.PERMISSIONS, {**engines.UNDECIDED, "notifications": "prompt", "push": "prompt"})  # fmt: skip
         raster, intl = rows[engines.RASTER], rows[engines.INTL]
         if features:
             accuracy = (rows["capabilities.video_codecs"].accuracy, rows["browser.storage_quota_mb"].accuracy)
@@ -1930,14 +1930,21 @@ def test_apple_system_font_names_alias_the_devices_system_font(monkeypatch, tmp_
 
 
 def test_permission_answers_are_the_devices():
-    """A tab on iOS cannot ask for notifications: every iPhone answers "denied". A Mac answers "prompt". What the user
-    granted to the capture page is no state of the device; what the device denies to every page is."""
+    """A tab on iOS cannot ask for notifications: every iPhone on iOS 27 answers "denied". A Mac answers "prompt", and so
+    does the engine for an older iPhone. What the user chose for the capture page is no state of the device; a
+    geolocation denied to every page is. The profile's own choice stands over the device's, an undecided one does not."""
     states = lambda doc: engines.permission_states(docs_of(doc))  # noqa: E731
-    phone, mac = platform_iphone(), safari_doc()
-    assert states(phone) == {**engines.UNDECIDED, "notifications": "denied", "push": "denied"}
-    assert states(mac) == {**engines.UNDECIDED, "notifications": "prompt", "push": "prompt"}
+    asked = lambda state: {**engines.UNDECIDED, "notifications": state, "push": state}  # noqa: E731
+    phone = iphone_doc(**{"browser.version": "27.2"})
+    assert states(phone) == asked("denied")
+    assert states(safari_doc()) == states(platform_iphone()) == asked("prompt")
     seen = {"geolocation": "denied", "camera": "denied", "notifications": "granted", "push": "denied", "midi": "error"}
-    assert states(iphone_doc(**{"capabilities.permissions": seen})) == {**engines.UNDECIDED, "geolocation": "denied", "notifications": "denied", "push": "denied"}
+    denied = with_values(phone, **{"capabilities.permissions": seen})
+    assert states(denied) == {**asked("denied"), "geolocation": "denied"}
+    assert engines.session_permissions(docs_of(phone)) == {"notifications": "denied", "push": "denied"}
+    chosen = {"notifications": "granted", "push": "prompt", "camera": "denied"}
+    assert engines.session_permissions(docs_of(phone), chosen) == {"notifications": "granted", "push": "denied", "camera": "denied"}
+    assert engines.session_permissions(docs_of(safari_doc())) == {}
 
 
 def test_the_report_compares_the_platform_rows_with_the_device():
@@ -1954,7 +1961,7 @@ def test_the_report_compares_the_platform_rows_with_the_device():
         "capabilities.eme": engines.SAFARI_EME, "browser.storage_quota_mb": 1000,
         "browser.accept_language": "en-US,en;q=0.9", "capabilities.media_device_kinds": ["audioinput", "videoinput"],
         "capabilities.permission_states": {"geolocation": "granted", "camera": "prompt", "microphone": "prompt",
-                                           "notifications": "denied", "push": "denied"},
+                                           "notifications": "prompt", "push": "prompt"},
         "css.apple_keywords": engines.apple_keywords(True), "css.system_colors": engines.APPLE_COLORS["ios"],
         "fonts.system_font_sizes": {**engines.APPLE_FONT_SIZES["ios"], "menu": "14px"},
         "css.form_controls": {**engines.APPLE_FORM["ios"], "checkbox_width": 13},

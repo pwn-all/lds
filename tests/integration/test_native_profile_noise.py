@@ -1420,6 +1420,7 @@ def _avx512() -> bool:
 
 
 @pytest.mark.slow
+@pytest.mark.timing
 async def test_t14_performance(port):
     """The speed criteria; every value is a median of 15 runs.
 
@@ -1502,6 +1503,7 @@ async def test_t14_performance(port):
 LOOP = """() => { const s = performance.now(); let x = 0; for (let i = 0; i < 3e7; i++) x += Math.sqrt(i); return performance.now() - s; }"""
 
 
+@pytest.mark.timing
 async def test_t15_cpu_throttling_is_independent_of_the_noise(port):
     """The throttling itself, set here with Emulation.setCPUThrottlingRate over CDP as LDS does: its ratio, that it
     stays across reload and cross-site navigation, and that it changes no export or audio value. Not covered here:

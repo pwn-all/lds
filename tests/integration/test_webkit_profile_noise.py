@@ -1211,6 +1211,7 @@ SYNC_LIMIT = 1.2  # synchronous toBlob/convertToBlob on WebKit
 
 
 @pytest.mark.slow
+@pytest.mark.timing
 def test_t14_performance(port):
     """The speed criteria; every value but readPixels' is a median of the rounds, on a
     crossOriginIsolated page (WebKit's timer is 1 ms elsewhere, 20 µs there).

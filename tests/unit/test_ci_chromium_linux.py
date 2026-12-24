@@ -101,6 +101,8 @@ def test_workflow_and_action_correctness_and_docs():
     ):  # pulseaudio and fc-list: the Device Lab and audio tests skip without them
         assert pkg in test_run
     assert "xvfb-run" not in test_run
+    # speeds mean nothing on a shared runner; a failure is reported in annotations and still fails the job
+    assert '-m "chromium and not timing"' in test_run and test_run.rstrip().endswith('exit "$rc"')
 
     # Intermediate build tree has at least 2 days retention and overwrites the prior stage's artifact.
     save = next(s for s in action["runs"]["steps"] if s.get("name") == "Save the build tree")
@@ -113,6 +115,21 @@ def test_workflow_and_action_correctness_and_docs():
     # README documents verifying SHA256SUMS and unpacking into /opt (not /opt/lds-chromium-<version>).
     readme = README.read_text(encoding="utf-8")
     assert "sha256sum -c SHA256SUMS" in readme and "-C /opt" in readme
+
+
+def test_failed_tests_are_reported_as_annotations(tmp_path):
+    log = tmp_path / "tests.log"
+    log.write_text(
+        ".F.\n=========== FAILURES ===========\n______ test_a[x] ______\n\n>       assert 1 == 2\n"
+        "E       assert 1 == 2 ::warning::100%\n\ntests/integration/test_x.py:7: AssertionError\n"
+        "=========== short test summary info ===========\nFAILED tests/integration/test_x.py::test_a[x] - assert 1 == 2\n"
+        "1 failed, 2 passed in 3.00s\n"
+    )
+    script = REPO / ".github/scripts/report-tests.sh"
+    out = subprocess.run([script, log, "1"], capture_output=True, text=True, check=True).stdout.splitlines()
+    assert len(out) == 2 and all(line.startswith("::error::") for line in out)  # nothing from the log is a command
+    assert "FAILED tests/integration/test_x.py::test_a[x]" in out[0] and "1 failed, 2 passed" in out[0]
+    assert "test_a[x]%0AE " in out[1] and "100%25" in out[1] and "test_x.py:7: AssertionError" in out[1]
 
 
 # ---- behavioral dry-runs of .github/scripts/chromium-stage.sh -------------------------------------------------------

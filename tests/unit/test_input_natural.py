@@ -176,7 +176,12 @@ class Cdp:
     def __init__(self):
         self.sent = []
 
-    async def send(self, method, params, session=None):
+    async def send(self, method, params, session=None, timeout=None):
+        if method == "Runtime.evaluate":  # the wait for the page's first paint, in LDS's isolated world
+            self.sent.append((asyncio.get_running_loop().time(), "paint", params))
+            return {"result": {"value": 1}}
+        if not method.startswith("Input."):
+            return {"frameTree": {"frame": {"id": "F1", "loaderId": "L1"}}, "executionContextId": 7}
         self.sent.append((asyncio.get_running_loop().time(), method, params))
         return {}
 
@@ -196,6 +201,19 @@ async def test_the_sink_waits_for_each_event_s_time():
     played = await I.run_actions(h, None, [{"do": "key", "key": "Enter"}])
     assert played["input"] == "natural" and 30 <= played["duration_ms"] <= 300 and played["events"] == 2
     assert played["duration_ms"] / 1000 <= h.cdp.sent[-1][0] - h.cdp.sent[-2][0] + 0.03
+
+
+async def test_presses_keys_and_scrolls_wait_for_the_first_paint_and_moves_do_not():
+    """Chromium drops every input but mouse moves until the page's first frame, on every device class."""
+    for action in ({"do": "click", "x": 5, "y": 5}, {"do": "key", "key": "a"}, {"do": "scroll", "x": 5, "y": 5, "dy": 99}):
+        for mode in ("instant", "natural"):
+            h = host()
+            await I.run_actions(h, None, [action], mode)
+            assert [m for _t, m, _p in h.cdp.sent].count("paint") == 1 and h.cdp.sent[0][1] == "paint", (action, mode)
+            assert h.cdp.sent[0][2]["expression"] == I.FIRST_PAINT_JS
+    h = host()
+    await I.run_actions(h, None, [{"do": "move", "x": 10, "y": 10}])
+    assert "paint" not in [m for _t, m, _p in h.cdp.sent]
 
 
 async def test_a_natural_plan_too_long_for_one_call_is_refused_before_any_input():

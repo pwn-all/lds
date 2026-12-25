@@ -67,6 +67,20 @@ async def test_instant_input_still_sends_everything_at_once(api, container, stan
     assert "mousedown" in kinds and kinds.count("pointermove") <= 2  # a jump to the button
 
 
+@pytest.mark.parametrize("mode", ["natural", "instant"])
+async def test_input_waits_for_the_pages_first_paint(api, container, stand, mode):  # noqa: F811
+    """Until a page's first frame is on the screen Chromium drops presses and keys and lets mouse moves through: on a
+    slow host input right after a load reported success and the page got nothing."""
+    chromium_or_skip()
+    pid = await started(api, environment={"noise_seed": SEED}, automation={"cdp_enabled": True})
+    tool = tools(api, pid)
+    await tool("navigate", url=stand.replace("agent_stand", "agent_slow_paint_stand"))
+    await tool("press", key="a", input=mode)
+    await tool("click", target={"css": "#go"}, input=mode)
+    kinds = [e["type"] for e in await page_log(container, pid)]
+    assert [k for k in kinds if k != "pointermove"] == ["keydown", "pointerdown", "mousedown", "click"], kinds
+
+
 async def test_a_phone_profile_taps_without_hover_and_scrolls_with_its_finger(api, container, stand):  # noqa: F811
     """Patch 0042 (touch_input): natural taps are the phone's finger with a tap's hold; a scroll drags, no wheel."""
     chromium_or_skip()

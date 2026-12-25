@@ -244,6 +244,8 @@ async def test_a_huge_target_gets_a_box_test():
 
 
 async def test_every_cdp_method_is_accessibility_dom_input_or_page():
+    """But one: before input, the wait for the page's first paint in LDS's isolated world, which the page cannot see
+    (no Runtime.enable, nothing in the page's own world)."""
     cdp = FakeCdp(
         **{
             "Accessibility.queryAXTree": {"nodes": [{"backendDOMNodeId": 10}]},
@@ -276,7 +278,9 @@ async def test_every_cdp_method_is_accessibility_dom_input_or_page():
     ]:  # fmt: skip
         await call(host, name, **args)
     domains = {m.split(".")[0] for m in cdp.methods()}
-    assert domains <= {"Accessibility", "DOM", "Input", "Page"}, domains
+    assert domains <= {"Accessibility", "DOM", "Input", "Page", "Runtime"}, domains
+    asked = {(m, p.get("contextId"), p.get("expression")) for m, p, _s in cdp.sent if m.startswith("Runtime.")}
+    assert asked == {("Runtime.evaluate", 5, I.FIRST_PAINT_JS)}  # 5: FakeCdp's isolated world
     assert "Input.insertText" not in cdp.methods()
     assert ext.status()["agent"]["calls"] == 15 and ext.status()["agent"]["mode"] == "automation"
 

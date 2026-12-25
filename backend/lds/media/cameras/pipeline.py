@@ -130,6 +130,11 @@ def v4l2_command(ffmpeg: str, src: MediaSource, s: CameraSettings, device: str) 
     ]
 
 
+# 4:2:0, as a camera's frames: Cocoa WebKit's decoder takes no other (native/webkit/mac 0031). JPEG's full range is
+# named here and in the filter: ffmpeg before 7 does not settle it itself and refuses to encode.
+JPEG_420 = ("-pix_fmt", "yuv420p", "-color_range", "pc")
+
+
 def mjpeg_file_command(ffmpeg: str, src: MediaSource, s: CameraSettings, out: str, seconds: int = 20) -> list[str]:
     """Render a clip for the engine's file camera (it loops the file itself); a still photo is one frame, which
     the engine repeats at its rate."""
@@ -144,11 +149,10 @@ def mjpeg_file_command(ffmpeg: str, src: MediaSource, s: CameraSettings, out: st
         *(a for a in input_args(src, s) if a != "-re"),
         *(["-frames:v", "1"] if still else ["-t", str(seconds)]),
         "-vf",
-        video_filter(s),
+        f"{video_filter(s)},scale=out_range=full",
         "-c:v",
         "mjpeg",
-        "-pix_fmt",  # 4:2:0, as a camera's frames: Cocoa WebKit's decoder takes no other (native/webkit/mac 0031)
-        "yuv420p",
+        *JPEG_420,
         "-q:v",
         "5",
         "-f",
@@ -162,7 +166,8 @@ def live_command(ffmpeg: str, src: MediaSource, s: CameraSettings) -> list[str]:
     engine's ring (VideoRing) and the preview; 4:2:0, as mjpeg_file_command's."""
     return [
         ffmpeg, "-hide_banner", "-loglevel", "warning", "-nostdin", *input_args(src, s),
-        "-vf", video_filter(s), "-c:v", "mjpeg", "-pix_fmt", "yuv420p", "-q:v", "5", "-f", "image2pipe", "pipe:1",
+        "-vf", f"{video_filter(s)},scale=out_range=full", "-c:v", "mjpeg", *JPEG_420, "-q:v", "5",
+        "-f", "image2pipe", "pipe:1",
     ]  # fmt: skip
 
 

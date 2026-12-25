@@ -9,6 +9,7 @@ import asyncio
 import base64
 import copy
 import json
+import platform
 import shutil
 import time
 from pathlib import Path
@@ -48,6 +49,19 @@ PERFORMANCE_ONLY = {
     "fonts": False,
     "performance": True,
 }
+
+
+def libm_rows() -> set[str]:
+    """capture-host.json's Linux renders audio with its own libm, glibc 2.41's, and a Linux profile with the host's: an
+    older glibc (Ubuntu 24.04's 2.39) rounds some last bits otherwise, and the report has to say so."""
+    libc, version = platform.libc_ver()
+    older = libc == "glibc" and tuple(int(n) for n in version.split(".")[:2]) < (2, 41)
+    return {"audio.offline_render_hash", "audio.offline_render_masked"} if older else set()
+
+
+def mismatches(got: dict) -> dict:
+    libm = libm_rows()
+    return {p: r for p, r in got.items() if r["result"] == "MISMATCH" and p not in libm}
 
 
 async def need_patched_build(container):
@@ -147,7 +161,7 @@ async def test_a_weaker_device_is_applied_verified_and_not_inherited(api, contai
     if "avx512f" in emulation.host_cpu_flags():
         assert "x64-ml4: the class whose output" in cpu["reason"], cpu
         assert s["application_results"]["env"]["raster_arch"] == "x64-ml4"
-    assert not (bad := {p: r for p, r in got.items() if r["result"] == "MISMATCH"}), bad
+    assert not (bad := mismatches(got)), bad
     # the capture page's engine output in the session against the device's (this host's own capture): V8's
     # Math and the CPU's NaN are the device's here; the rest is APPLIED when equal, UNSUPPORTED with a reason if not
     for p in ("cpu.math", "cpu.nan_sign"):
@@ -156,7 +170,8 @@ async def test_a_weaker_device_is_applied_verified_and_not_inherited(api, contai
         if got[p]["source"] is None:  # a signal of a newer collector than capture-host.json's (1.9.0)
             assert got[p]["result"] == "NOT_REQUESTED", got[p]
         else:
-            assert got[p]["result"] in ("APPLIED", "UNSUPPORTED") and got[p]["observed"] is not None, got[p]
+            told = ("APPLIED", "UNSUPPORTED", "MISMATCH") if p in libm_rows() else ("APPLIED", "UNSUPPORTED")
+            assert got[p]["result"] in told and got[p]["observed"] is not None, got[p]
     assert got["render.canvas_noise"]["result"] == "INFO" and got["render.canvas_noise"]["observed"]["exact"] is True
     for r in got.values():  # accuracy on every row something applies, on no other
         applied = r["result"] not in ("UNSUPPORTED", "NOT_REQUESTED") and accuracy.working(r["mechanism"])
@@ -238,7 +253,7 @@ async def test_a_device_from_a_fresh_capture_of_this_host_comes_back_without_a_m
     assert DeviceSnapshotDoc.model_validate(doc).collector_version != host_doc()["collector_version"]
     s = await session(api, container, (await lab_profile(api, doc, configuration_settings=cfg))["id"])
     got = rows(s)
-    assert not (bad := {p: r for p, r in got.items() if r["result"] == "MISMATCH"}), bad
+    assert not (bad := mismatches(got)), bad
     for p in COMPARED:
         if got[p]["source"] is not None:
             assert got[p]["result"] in ("APPLIED", "UNSUPPORTED", "INFO") and got[p]["reason"], got[p]
@@ -305,7 +320,7 @@ async def test_a_phone_class_on_swiftshader_raises_limits_rounds_mediump_and_dra
         assert (r["result"], r["accuracy"]) == ("INFO", "plausible") and "differs" in r["reason"], r
         assert r["observed"] != r["source"]
         assert got["gpu.webgl.render_check"]["result"] == "APPLIED"
-        assert not [x for x, v in got.items() if v["result"] == "MISMATCH"], got
+        assert not (bad := mismatches(got)), bad
     finally:
         await stop(api, s)
 
@@ -358,7 +373,7 @@ async def test_the_device_extensions_and_msaa_swiftshader_lacks_stock_are_applie
         r = got["gpu.webgl2.msaa_levels"]  # measured by the session's capture page on SwiftShader's 8 and 16 samples
         assert (r["result"], r["accuracy"], r["mechanism"]) == ("APPLIED", "class", "NATIVE (LDS patch)"), r
         assert r["observed"] == {"1": 2, "4": 5, "8": 9, "16": 17}, r
-        assert not [x for x, v in got.items() if v["result"] == "MISMATCH"], got
+        assert not (bad := mismatches(got)), bad
     finally:
         await stop(api, s)
 
@@ -423,7 +438,7 @@ async def test_translated_shaders_and_gpu_drawing_traits_are_applied_and_measure
         assert r["observed"]["rounding"] == "floor" and r["mechanism"] == "NATIVE (LDS patch)", r
         r = got["gpu.webgl.math"]
         assert (r["result"], r["accuracy"]) == ("APPLIED", "plausible") and r["observed"]["sin"] <= -20, r
-        assert not [x for x, v in got.items() if v["result"] == "MISMATCH"], got
+        assert not (bad := mismatches(got)), bad
     finally:
         await stop(api, s)
 

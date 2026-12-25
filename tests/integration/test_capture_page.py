@@ -425,6 +425,7 @@ async def test_file_mode_exports_a_valid_snapshot() -> None:
         await asyncio.to_thread(Path(out).write_text, json.dumps(data, indent=1, ensure_ascii=False) + "\n")
 
 
+@pytest.mark.timing
 async def test_full_and_quick_modes_measure_the_same(lab: dict[str, Any]) -> None:
     """Relative throttling compares a device's full-mode capture with quick-mode session runs, so the control-set
     medians must agree between modes and between the two V8 setups involved: Playwright's default

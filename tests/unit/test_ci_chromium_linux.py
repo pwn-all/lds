@@ -93,13 +93,19 @@ def test_workflow_and_action_correctness_and_docs():
     for pkg in (
         "xvfb",
         "pulseaudio",
+        "ffmpeg",
+        "xdotool",
         "fontconfig",
         "fonts-dejavu-core",
         "fonts-liberation",
         "fonts-noto-core",
         "fonts-noto-color-emoji",
-    ):  # pulseaudio and fc-list: the Device Lab and audio tests skip without them
+    ):  # the Device Lab, audio, camera, video and wheel tests skip or fail without them
         assert pkg in test_run
+    # the tests that open the UI, a shared tab or the capture page need the built web interface
+    names = [s.get("name", "") for s in test_job["steps"]]
+    web = next(i for i, name in enumerate(names) if name.startswith("Web interface"))
+    assert web < names.index("Chromium tests") and "npm run build" in test_job["steps"][web]["run"]
     assert "xvfb-run" not in test_run
     # speeds mean nothing on a shared runner; a failure is reported in annotations and still fails the job
     assert '-m "chromium and not timing"' in test_run and test_run.rstrip().endswith('exit "$rc"')
@@ -117,6 +123,11 @@ def test_workflow_and_action_correctness_and_docs():
     assert "sha256sum -c SHA256SUMS" in readme and "-C /opt" in readme
 
 
+def _report(log: Path) -> list[str]:
+    script = REPO / ".github/scripts/report-tests.sh"
+    return subprocess.run([script, log, "1"], capture_output=True, text=True, check=True).stdout.splitlines()
+
+
 def test_failed_tests_are_reported_as_annotations(tmp_path):
     log = tmp_path / "tests.log"
     log.write_text(
@@ -125,11 +136,31 @@ def test_failed_tests_are_reported_as_annotations(tmp_path):
         "=========== short test summary info ===========\nFAILED tests/integration/test_x.py::test_a[x] - assert 1 == 2\n"
         "1 failed, 2 passed in 3.00s\n"
     )
-    script = REPO / ".github/scripts/report-tests.sh"
-    out = subprocess.run([script, log, "1"], capture_output=True, text=True, check=True).stdout.splitlines()
+    out = _report(log)
     assert len(out) == 2 and all(line.startswith("::error::") for line in out)  # nothing from the log is a command
-    assert "FAILED tests/integration/test_x.py::test_a[x]" in out[0] and "1 failed, 2 passed" in out[0]
+    assert "FAILED test_x.py::test_a[x]" in out[0] and "1 failed, 2 passed" in out[0]
     assert "test_a[x]%0AE " in out[1] and "100%25" in out[1] and "test_x.py:7: AssertionError" in out[1]
+
+
+def test_the_report_names_every_failed_test_and_each_error_once(tmp_path):
+    names = [f"test_the_layers_of_the_hardware[avc1.42001f-L1T2-layers{i}-macos]" for i in range(60)]
+    place = "tests/integration/test_native_hardware_video.py"
+    log = tmp_path / "tests.log"
+    log.write_text(
+        "=========== FAILURES ===========\n"
+        + "".join(f"____ {n} ____\n\nE   FileNotFoundError: 'ffmpeg'\n\n{place}:86: FileNotFoundError\n" for n in names)
+        + "____ test_other ____\n\nE   assert 503 == 200\n\ntests/integration/test_live_share.py:87: AssertionError\n"
+        + "=========== short test summary info ===========\n"
+        + "".join(f"FAILED {place}::{n} - FileNotFoundError: 'ffmpeg'\n" for n in names)
+        + "FAILED tests/integration/test_live_share.py::test_other - assert 503 == 200\n"
+        + "=== 61 failed, 600 passed in 1800.00s (0:30:00) ===\n"
+    )
+    out = _report(log)
+    assert all(len(line) < 4096 for line in out) and len(out) <= 9  # what GitHub shows of a step
+    listed = "".join(line for line in out if "tests failed (exit 1)" in line)
+    assert "61 failed, 600 passed" in listed and all(n in listed for n in [*names, "test_other"])
+    errors = [line for line in out if "tests failed (exit 1)" not in line]
+    assert len(errors) == 2 and "ffmpeg" in errors[0] and "503 == 200" in errors[1]
 
 
 # ---- behavioral dry-runs of .github/scripts/chromium-stage.sh -------------------------------------------------------

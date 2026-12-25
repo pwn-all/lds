@@ -137,14 +137,16 @@ async def test_arm64_with_bionic_renders_the_pixel_9as_samples(port):  # noqa: F
 
 async def test_each_part_of_the_class_changes_the_output(port):  # noqa: F811
     """The NEON code paths and bionic's libm each change the compressor recipe's sum (the knee search compares
-    decibels, so one last bit of log10f moves it): four sums. The capture page's graph depends on the code paths only."""
+    decibels, so one last bit of log10f moves it): four sums. The capture page's graph is the Pixel's with both; the
+    code paths alone give its samples only where the host's libm rounds as bionic (glibc 2.41 does, 2.39 does not)."""
     needs("audio_arch")
     needs("libm_bionic_math")
     host, android = await evaluate(port, GRAPH), await evaluate(port, GRAPH, *ANDROID)
     neon = await evaluate(port, GRAPH, "--lds-audio-arch=arm64")
     bionic = await evaluate(port, GRAPH, "--lds-libm=bionic")
     assert len({host["sum"], android["sum"], neon["sum"], bionic["sum"]}) == 4
-    assert neon["hash"] == android["hash"] == PIXEL_9A and bionic["hash"] == host["hash"]
+    assert android["hash"] == PIXEL_9A
+    assert neon["hash"] != host["hash"] and PIXEL_9A not in (host["hash"], bionic["hash"])
 
 
 async def test_x86_levels_are_fixed_code_paths(port):  # noqa: F811

@@ -80,3 +80,19 @@ runs:
         compression-level: 0
         retention-days: 14
         if-no-files-found: error
+
+    - name: Key of the build
+      id: key
+      if: ${{ steps.build.outputs.status == 'completed' }}
+      shell: bash
+      run: echo "key=$(.github/scripts/build-key.sh)" >> "$GITHUB_OUTPUT"
+
+    - name: Keep the build for later commits with the same key
+      if: ${{ steps.build.outputs.status == 'completed' }}
+      continue-on-error: true # the artifact above is what this run goes on with
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      with:
+        key: lds-chromium-linux-x64-${{ steps.key.outputs.key }}
+        path: |
+          ${{ runner.temp }}/pkg/*.tar.xz
+          ${{ runner.temp }}/pkg/SHA256SUMS

@@ -19,7 +19,7 @@ ACTION = REPO / ".github/actions/chromium-stage/action.yml"
 STAGE_SCRIPT = REPO / ".github/scripts/chromium-stage.sh"
 README = REPO / "native/chromium/README.md"
 
-PINNED_ACTION = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}$")
+PINNED_ACTION = re.compile(r"^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)+@[0-9a-f]{40}$")
 
 
 def _load(path: Path) -> dict:
@@ -36,10 +36,23 @@ def _all_steps(wf: dict, action: dict) -> list[tuple[str, dict]]:
 def test_workflow_and_action_security_invariants():
     wf, action = _load(WORKFLOW), _load(ACTION)
 
-    # Least-privilege token permissions at workflow level; no job escalates.
+    # Least-privilege token permissions at workflow level. Only the release job may write, only on main and only after
+    # the tests passed; it builds and installs nothing, and the token reaches no step but the one that publishes.
     assert wf["permissions"] == {"contents": "read"}
-    for name, job in wf["jobs"].items():
-        assert "permissions" not in job or job["permissions"] == {"contents": "read"}, name
+    assert [name for name, job in wf["jobs"].items() if "permissions" in job] == ["release"]
+    release = wf["jobs"]["release"]
+    assert release["permissions"] == {"contents": "write"} and "test" in release["needs"]
+    assert "needs.test.result == 'success'" in release["if"] and "github.ref == 'refs/heads/main'" in release["if"]
+    assert [step.get("run") or step["uses"].partition("@")[0] for step in release["steps"]] == [
+        "actions/checkout",
+        "actions/download-artifact",
+        '.github/scripts/release.sh "$RUNNER_TEMP/pkg" "$LDS_BUILD_KEY"',
+    ]
+    assert release["steps"][0]["with"] == {"persist-credentials": False}
+    with_token = [
+        where for where, step in _all_steps(wf, action) if "github.token" in str(step) or "secrets." in str(step)
+    ]
+    assert with_token == ["workflow:release"]
 
     # Triggers: no fork-reachable write/secret triggers.
     triggers = wf.get("on") or wf.get(True)
@@ -74,6 +87,18 @@ def test_workflow_and_action_correctness_and_docs():
     assert "!contains(needs.*.result, 'cancelled')" in cond
     for n in range(1, 7):
         assert f"needs.stage-{n}.outputs.status == 'completed'" in cond
+
+    # A finished build of the same inputs is taken from the cache, which other branches cannot write for main: the
+    # stages are skipped, the tests are not. What is saved is what is looked up (the paths are part of the cache's key).
+    check = wf["jobs"]["check"]
+    look = next(s for s in check["steps"] if s.get("uses", "").startswith("actions/cache/restore@"))
+    keep = next(s for s in action["runs"]["steps"] if s.get("uses", "").startswith("actions/cache/save@"))
+    assert look["with"] == keep["with"] and "restore-keys" not in look["with"]
+    assert check["outputs"]["built"] == "${{ steps.cache.outputs.cache-hit }}" and look["id"] == "cache"
+    assert wf["jobs"]["stage-1"]["if"] == "needs.check.outputs.built != 'true'"
+    assert "check" in test_job["needs"] and "needs.check.outputs.built == 'true'" in cond
+    assert keep["continue-on-error"] is True  # hours of building do not depend on the cache service
+    assert wf["concurrency"]["cancel-in-progress"] is False
 
     # Unpack installs into /opt (where LDS discovery looks), sets both env vars, and avoids cat | head SIGPIPE.
     unpack = next(s["run"] for s in test_job["steps"] if s.get("name") == "Unpack")
@@ -163,6 +188,123 @@ def test_the_report_names_every_failed_test_and_each_error_once(tmp_path):
     assert len(errors) == 2 and "ffmpeg" in errors[0] and "503 == 200" in errors[1]
 
 
+def _git(repo: Path, *args: str) -> None:
+    ident = ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"]
+    subprocess.run(["git", *ident, *args], cwd=repo, check=True, capture_output=True)
+
+
+def test_the_build_key_follows_the_inputs_of_the_build_only(tmp_path):
+    for name in (
+        ".github/scripts/chromium-stage.sh",
+        ".github/actions/chromium-stage/action.yml",
+        "native/ninja.sh",
+        "native/preflight.py",
+        "native/chromium/VERSION",
+        "native/chromium/args.gn",
+        "native/chromium/build.sh",
+        "native/chromium/tools/hyphenation.py",
+        "native/chromium/patches/0001-a.patch",
+        "native/chromium/README.md",
+        "native/chromium/win/build.cmd",
+        "backend/lds/app.py",
+    ):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(name)
+    script = tmp_path / ".github/scripts/build-key.sh"
+    shutil.copy2(REPO / ".github/scripts/build-key.sh", script)
+    _git(tmp_path, "init", "-q")
+
+    def key() -> str:
+        _git(tmp_path, "add", "-A")
+        return subprocess.run([script], cwd="/", capture_output=True, text=True, check=True).stdout.strip()
+
+    first = key()
+    assert re.fullmatch(r"[0-9a-f]{10}", first)
+    for name in ("native/chromium/README.md", "native/chromium/win/build.cmd", "backend/lds/app.py"):
+        (tmp_path / name).write_text("changed")
+        assert key() == first, name
+    seen = {first}
+    for name in (
+        "native/chromium/patches/0001-a.patch",
+        "native/chromium/VERSION",
+        "native/chromium/args.gn",
+        "native/chromium/build.sh",
+        "native/chromium/tools/hyphenation.py",
+        "native/ninja.sh",
+        ".github/scripts/chromium-stage.sh",
+        ".github/actions/chromium-stage/action.yml",
+    ):
+        (tmp_path / name).write_text("changed")
+        assert key() not in seen, name
+        seen.add(key())
+
+
+NOTICES = ("CREDITS.html", "LICENSE", "THIRD_PARTY_NOTICES.md")
+
+
+def _release(tmp_path: Path, *, files=NOTICES, published="", key="0123456789", spoil=False):
+    """release.sh on a small package, with a gh that records its arguments and knows the release `published`."""
+    top = tmp_path / "src/lds-chromium-159.0.0.1"
+    top.mkdir(parents=True)
+    for name in ("chrome", *files):
+        (top / name).write_text(name)
+    pkg = tmp_path / "temp/pkg"
+    pkg.mkdir(parents=True)
+    name = "lds-chromium-159.0.0.1-linux-x64.tar.xz"
+    subprocess.run(["tar", "-C", top.parent, "-cJf", pkg / name, top.name], check=True)
+    subprocess.run(f"sha256sum {name} > SHA256SUMS", shell=True, cwd=pkg, check=True)
+    if spoil:
+        (pkg / name).write_bytes(b"other")
+    gh = tmp_path / "bin/gh"
+    gh.parent.mkdir()
+    gh.write_text(
+        '#!/bin/sh\necho "$@" >> "$GH_LOG"\n[ "$2" != view ] || [ "$3" = "$GH_PUBLISHED" ] || exit 1\n'
+        '[ "$2" != create ] || cp ../notes.md "$GH_LOG.notes"\n'
+    )
+    gh.chmod(0o755)
+    log = tmp_path / "gh.log"
+    log.touch()
+    env = {
+        **os.environ,
+        "PATH": f"{gh.parent}:{os.environ['PATH']}",
+        "GH_LOG": str(log),
+        "GH_PUBLISHED": published,
+        "GITHUB_REPOSITORY": "o/r",
+        "GITHUB_SHA": "c" * 40,
+    }
+    r = subprocess.run([REPO / ".github/scripts/release.sh", pkg, key], env=env, capture_output=True, text=True)
+    return r, [line for line in log.read_text().splitlines() if line.startswith("release create")], log
+
+
+def test_a_tested_build_is_released_once(tmp_path):
+    r, created, log = _release(tmp_path / "new")
+    assert r.returncode == 0, r.stderr
+    assert len(created) == 1 and created[0].startswith(
+        "release create chromium-159.0.0.1-0123456789 lds-chromium-159.0.0.1-linux-x64.tar.xz SHA256SUMS --repo o/r "
+        f"--target {'c' * 40} "
+    )
+    notes = log.with_name("gh.log.notes").read_text()
+    assert "sudo tar --no-same-owner -xJf lds-chromium-159.0.0.1-linux-x64.tar.xz -C /opt" in notes
+    assert f"o/r/tree/{'c' * 40}/native/chromium" in notes and "`CREDITS.html`" in notes
+
+    r, created, _ = _release(tmp_path / "again", published="chromium-159.0.0.1-0123456789")
+    assert r.returncode == 0 and created == [] and "already published" in r.stdout
+
+
+@pytest.mark.parametrize(
+    ("change", "says"),
+    [
+        ({"files": NOTICES[1:]}, "the package has no CREDITS.html"),
+        ({"files": NOTICES[:2]}, "the package has no THIRD_PARTY_NOTICES.md"),
+        ({"spoil": True}, "FAILED"),
+        ({"key": "x; id"}, "invalid build key"),
+    ],
+)
+def test_a_damaged_or_incomplete_package_is_not_released(tmp_path, change, says):
+    r, created, _ = _release(tmp_path, **change)
+    assert r.returncode != 0 and created == [] and says in r.stdout
+
+
 # ---- behavioral dry-runs of .github/scripts/chromium-stage.sh -------------------------------------------------------
 
 
@@ -177,6 +319,10 @@ def _stage_fixture(tmp_path: Path, build_sh_body: str) -> tuple[Path, dict[str, 
     (repo / "native/chromium/VERSION").write_text(
         "CHROMIUM_VERSION=159.0.0.1\nTARBALL=chromium-159.0.0.1-lite.tar.xz\n", encoding="utf-8"
     )
+    (repo / "native/chromium/patches").mkdir()
+    (repo / "native/chromium/patches/0001-x.patch").write_text("--- /dev/null\n+++ b/third_party/x/LICENSE\n")
+    for name in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
+        (repo / name).write_text(name)
     stub = repo / "native/chromium/build.sh"
     stub.write_text("#!/usr/bin/env bash\nset -euo pipefail\n" + build_sh_body + "\n", encoding="utf-8")
     stub.chmod(0o755)
@@ -277,7 +423,9 @@ SRC="$WORK/chromium-159.0.0.1"
 test -f "$SRC/.lds-patches"
 test -f "$SRC/out/lds/build.ninja"
 test -s "$SRC/out/lds/.ninja_log"
-mkdir -p "$DEST"
+mkdir -p "$SRC/tools/licenses" "$SRC/third_party/x" "$DEST"
+echo 'import sys; open(sys.argv[-1], "w").write("credits " + " ".join(sys.argv[1:4]))' > "$SRC/tools/licenses/licenses.py"
+echo "licence of x" > "$SRC/third_party/x/LICENSE"
 printf '#!/bin/sh\\necho Chromium 159.0.0.1\\n' > "$DEST/chrome"
 chmod 755 "$DEST/chrome"
 echo '{"chromium_version":"159.0.0.1","patches":[]}' > "$DEST/lds-build.json"
@@ -300,3 +448,18 @@ echo '{"chromium_version":"159.0.0.1","patches":[]}' > "$DEST/lds-build.json"
     ).stdout.splitlines()
     assert "lds-chromium-159.0.0.1/chrome" in tar_list
     assert "lds-chromium-159.0.0.1/lds-build.json" in tar_list
+
+    # The notices of Chromium's components, of the patches and of LDS go with the binary.
+    for name in ("CREDITS.html", "LICENSE", "THIRD_PARTY_NOTICES.md", "licenses/third_party/x/LICENSE"):
+        assert f"lds-chromium-159.0.0.1/{name}" in tar_list
+    assert (pkg / "lds-chromium-159.0.0.1/CREDITS.html").read_text() == "credits credits --target-os linux"
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux stage script")
+def test_a_build_without_its_notices_is_still_handed_to_the_tests(tmp_path):
+    body = 'mkdir -p "$2"; printf "#!/bin/sh\\n" > "$2/chrome"; chmod 755 "$2/chrome"; echo "{}" > "$2/lds-build.json"'
+    script, env = _stage_fixture(tmp_path, body)
+    r = subprocess.run([str(script), "1", "false"], env=env, capture_output=True, text=True)
+    assert r.returncode == 0 and "notices are incomplete" in r.stdout
+    assert _parse_outputs(Path(env["GITHUB_OUTPUT"]))["status"] == "completed"
+    assert not (Path(env["RUNNER_TEMP"]) / "pkg/lds-chromium-159.0.0.1/CREDITS.html").exists()

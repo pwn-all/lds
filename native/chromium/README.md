@@ -21,11 +21,14 @@ The first argument is the work directory (sources and build tree), the second wh
 same command again after an update rebuilds only what changed.
 
 GitHub Actions runs the same recipe (`.github/workflows/chromium-linux.yml`) on pushes to `main` (and `ci/**`) that
-change the Linux build inputs here, and on demand (Actions → Chromium (Linux x64) → Run workflow): the build runs in
-stages of about 5 hours on the 4-core runners, then its tests run against it, and the installed build is attached to
-the run as the artifact `lds-chromium-linux-x64` (`lds-chromium-<version>-linux-x64.tar.xz` with `SHA256SUMS`, kept
-14 days). Verify `sha256sum -c SHA256SUMS` and unpack into `/opt`
-(`sudo tar -xJf lds-chromium-<version>-linux-x64.tar.xz -C /opt`), which creates `/opt/lds-chromium-<version>`.
+change the Linux build inputs here or the browser tests, and on demand (Actions → Chromium (Linux x64) → Run workflow):
+the build runs in stages of about 5 hours on the 4-core runners, then its tests run against it. A commit that changes
+none of the build inputs is tested on the build it already has. The build is attached to the run as the artifact
+`lds-chromium-linux-x64` (kept 14 days), and on `main`, when the tests pass, published under
+[Releases](https://github.com/pwn-all/lds/releases) as `lds-chromium-<version>-linux-x64.tar.xz` with `SHA256SUMS`.
+Verify `sha256sum -c SHA256SUMS` and unpack into `/opt`
+(`sudo tar --no-same-owner -xJf lds-chromium-<version>-linux-x64.tar.xz -C /opt`), which creates
+`/opt/lds-chromium-<version>`. The archive has the licences of what the build contains (`CREDITS.html`, `licenses/`).
 
 ## Windows 11+
 

@@ -1,7 +1,9 @@
 # Builds LDS Chromium for Linux x86_64 from native/chromium (the pinned Stable and the patch series) on GitHub-hosted
 # runners and tests it. The build takes longer than one job may run (6 hours on 4 cores), so it runs in stages: each
 # builds for about 5 hours and hands the build tree to the next one as an artifact; the stage that finishes uploads
-# the installed build (artifact lds-chromium-linux-x64, kept 14 days), which the test job then runs.
+# the installed build (artifact lds-chromium-linux-x64, kept 14 days), which the test job then runs. A build is also
+# kept in the cache: a commit that changes none of its inputs (build-key.sh) is tested without building again. On main,
+# a build whose tests pass is published as a release (release.sh).
 name: Chromium (Linux x64)
 
 on:
@@ -18,20 +20,25 @@ on:
       - native/preflight.py
       - .github/workflows/chromium-linux.yml
       - .github/actions/chromium-stage/**
-      - .github/scripts/chromium-stage.sh
+      - .github/scripts/**
+      - tests/integration/**
+      - tests/support/**
 
 permissions:
   contents: read
 
 concurrency:
   group: chromium-linux-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false # a push waits for the running build instead of throwing hours of it away
 
 jobs:
   check:
     name: Patch series and unit tests
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    outputs:
+      key: ${{ steps.key.outputs.key }}
+      built: ${{ steps.cache.outputs.cache-hit }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
@@ -43,9 +50,31 @@ jobs:
           python -m pip install -q -e '.[dev]'
           python -m pytest -q -p no:cacheprovider tests/unit/test_native_patches.py tests/unit/test_chromium_autobuild.py \
             tests/unit/test_native_preflight.py tests/unit/test_native_stable.py tests/unit/test_ci_chromium_linux.py
+      - id: key
+        run: echo "key=$(.github/scripts/build-key.sh)" >> "$GITHUB_OUTPUT"
+      - name: Look for a finished build of the same inputs
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          key: lds-chromium-linux-x64-${{ steps.key.outputs.key }}
+          path: |
+            ${{ runner.temp }}/pkg/*.tar.xz
+            ${{ runner.temp }}/pkg/SHA256SUMS
+      - name: Hand the finished build to the tests
+        if: steps.cache.outputs.cache-hit == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: lds-chromium-linux-x64
+          path: |
+            ${{ runner.temp }}/pkg/*.tar.xz
+            ${{ runner.temp }}/pkg/SHA256SUMS
+          compression-level: 0
+          retention-days: 14
+          if-no-files-found: error
 
   stage-1:
     needs: check
+    if: needs.check.outputs.built != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 355
     outputs: { status: "${{ steps.stage.outputs.status }}" }
@@ -117,9 +146,10 @@ jobs:
 
   test:
     name: Test the build
-    needs: [stage-1, stage-2, stage-3, stage-4, stage-5, stage-6]
+    needs: [check, stage-1, stage-2, stage-3, stage-4, stage-5, stage-6]
     if: >-
       ${{ !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && (
+        needs.check.outputs.built == 'true' ||
         needs.stage-1.outputs.status == 'completed' || needs.stage-2.outputs.status == 'completed' ||
         needs.stage-3.outputs.status == 'completed' || needs.stage-4.outputs.status == 'completed' ||
         needs.stage-5.outputs.status == 'completed' || needs.stage-6.outputs.status == 'completed'
@@ -166,3 +196,23 @@ jobs:
           set -e
           [ "$rc" -eq 0 ] || .github/scripts/report-tests.sh "$RUNNER_TEMP/tests.log" "$rc"
           exit "$rc"
+
+  release:
+    name: Release
+    needs: [check, test]
+    if: ${{ !cancelled() && needs.test.result == 'success' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions: { contents: write } # creates the release and its tag; no other job may write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: lds-chromium-linux-x64
+          path: ${{ runner.temp }}/pkg
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LDS_BUILD_KEY: ${{ needs.check.outputs.key }}
+        run: .github/scripts/release.sh "$RUNNER_TEMP/pkg" "$LDS_BUILD_KEY"

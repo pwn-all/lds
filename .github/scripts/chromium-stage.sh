@@ -80,7 +80,21 @@ if [ -f "$SRC/.lds-patches" ]; then
 fi
 df -h / /mnt 2>/dev/null || true
 
+# The licences of what the binary contains, which go with it. CREDITS.html comes last: without it the package is
+# incomplete, and release.sh does not publish it.
+notices() {
+  install -m 644 "$REPO/LICENSE" "$REPO/THIRD_PARTY_NOTICES.md" "$DEST/" || return 1
+  local f
+  for f in $(sed -n 's#^+++ b/\(.*/LICENSE\)$#\1#p' "$REPO"/native/chromium/patches/*.patch | sort -u); do
+    install -D -m 644 "$SRC/$f" "$DEST/licenses/$f" || return 1
+  done
+  python3 "$SRC/tools/licenses/licenses.py" credits --target-os linux "$RUNNER_TEMP/CREDITS.html" > /dev/null || return 1
+  install -m 644 "$RUNNER_TEMP/CREDITS.html" "$DEST/CREDITS.html"
+}
+
 if [ "$rc" -eq 0 ] && [ -x "$DEST/chrome" ] && [ -f "$DEST/lds-build.json" ]; then
+  # hours of building are not thrown away for it: the tests still run, only the release does not
+  notices || echo "::warning::stage $STAGE: the third-party notices are incomplete; this build cannot be released"
   tar -C "$RUNNER_TEMP/pkg" -cf - "lds-chromium-$CHROMIUM_VERSION" | xz -T0 -6 > "$RUNNER_TEMP/pkg/lds-chromium-$CHROMIUM_VERSION-linux-x64.tar.xz"
   (cd "$RUNNER_TEMP/pkg" && sha256sum "lds-chromium-$CHROMIUM_VERSION-linux-x64.tar.xz" > SHA256SUMS && cat SHA256SUMS)
   note "build complete: $(cat "$RUNNER_TEMP/pkg/SHA256SUMS")"

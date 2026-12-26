@@ -25,12 +25,18 @@ Action = dict[str, Any]
 MOUSE_EVENTS = {"mouseMoved", "mousePressed", "mouseReleased", "mouseWheel"}
 KEY_EVENTS = {"keyDown", "keyUp", "char"}
 TOUCH_EVENTS = {"touchStart", "touchMove", "touchEnd"}
-# The page's first paint on the screen (its paint timing entry comes with the frame's presentation; two animation frames
-# were not always enough), or 2 s, once, for a page that paints nothing (a hidden one does not paint); in LDS's isolated
-# world, which the page cannot see
+# When a new page takes input: at its first paint on the screen (the paint timing entry comes with the frame's
+# presentation) or, for a page that paints nothing, after 600 ms of frames: Chromium holds a page's commits back for at
+# most 500 ms but ends that only in a frame, and there is none while its GPU process still starts. 10 s at most; a
+# hidden page draws nothing. In LDS's isolated world, which the page cannot see.
+FIRST_PAINT_S = 10
 FIRST_PAINT_JS = (
-    "document.hidden ? 0 : globalThis.ldsFirstPaint ??= new Promise((r) => { "
-    "new PerformanceObserver(() => r(1)).observe({type: 'paint', buffered: true}); setTimeout(() => r(0), 2000) })"
+    "document.hidden ? 0 : globalThis.ldsFirstPaint ??= new Promise((done) => { let start, over; "
+    "const end = (painted) => { over = true; done(painted); }; "
+    "const frame = (t) => { if (over) return; start ??= t; t - start > 600 ? end(0) : requestAnimationFrame(frame); }; "
+    "requestAnimationFrame(frame); new PerformanceObserver(() => end(1)).observe({type: 'paint', buffered: true}); "
+    "document.addEventListener('visibilitychange', () => end(0), {once: true}); "
+    f"setTimeout(() => end(0), {FIRST_PAINT_S * 1000}); }})"
 )
 MOUSE_FORCE = 0.5  # a real mouse's pressure with a button down; CDP's default force 0 gives pointerdown.pressure 0
 MODIFIERS = {"Alt": 1, "Control": 2, "Meta": 4, "Shift": 8}  # CDP's modifiers bits
@@ -546,11 +552,11 @@ class CdpSink:
             raise LdsError("no_page", "no page to send input to", status=404)
         _target, session = found
         touch = touch_profile(self.host)
-        # Until the page's first frame Chromium drops every input but mouse moves (at most half a second when the page
-        # shows nothing); a tap loses its touches (Windows: most taps right after a load).
+        # Until the page's first frame Chromium drops every input but mouse moves; a tap loses its touches (Windows:
+        # most taps right after a load).
         if any(ev.get("type") != "mouseMoved" for ev in events):
             with contextlib.suppress(LdsError, CdpError, TimeoutError):
-                await isolated.evaluate(self.host.cdp, session, FIRST_PAINT_JS, timeout=5)
+                await isolated.evaluate(self.host.cdp, session, FIRST_PAINT_JS, timeout=FIRST_PAINT_S + 2)
         loop = asyncio.get_running_loop()
         start = loop.time()
         timed: list[asyncio.Task[dict[str, Any]]] = []

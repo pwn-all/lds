@@ -3,7 +3,11 @@ tests/support/pages/agent_input_stand.html records what the page sees, with its 
 one-time-code boxes."""
 
 import asyncio
+import signal
+import sys
+import time
 
+import psutil
 import pytest
 
 from tests.conftest import chromium_or_skip
@@ -79,6 +83,43 @@ async def test_input_waits_for_the_pages_first_paint(api, container, stand, mode
     await tool("click", target={"css": "#go"}, input=mode)
     kinds = [e["type"] for e in await page_log(container, pid)]
     assert [k for k in kinds if k != "pointermove"] == ["keydown", "pointerdown", "mousedown", "click"], kinds
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="no SIGSTOP")
+async def test_input_waits_while_the_gpu_process_draws_no_frame(api, container, stand):  # noqa: F811
+    """A machine whose GPU process is late (a cold start, no GPU): the page has loaded and has had no frame for seconds.
+    The mouse moves arrived, the press was dropped."""
+    chromium_or_skip()
+    pid = await started(api, environment={"noise_seed": SEED}, automation={"cdp_enabled": True})
+    tool = tools(api, pid)
+    mine = psutil.Process().children(recursive=True)
+    gpu = [p for p in mine if "--type=gpu-process" in " ".join(p.cmdline())]
+    assert gpu, "the browser has no GPU process"
+
+    def tell(sig: signal.Signals) -> None:
+        for p in gpu:
+            p.send_signal(sig)
+
+    tell(signal.SIGSTOP)
+    late = asyncio.get_running_loop().call_later(4, tell, signal.SIGCONT)
+    try:
+        await tool("navigate", url=stand.replace("agent_stand", "agent_input_stand"))
+        await tool("click", target={"css": "#products"})
+        assert late.when() < asyncio.get_running_loop().time()  # it waited for the frames
+    finally:
+        late.cancel()
+        tell(signal.SIGCONT)
+    assert "mousedown" in [e["type"] for e in await page_log(container, pid)]
+
+
+async def test_input_on_a_page_that_paints_nothing_does_not_wait_long(api, container, stand):  # noqa: F811
+    chromium_or_skip()
+    pid = await started(api, environment={"noise_seed": SEED}, automation={"cdp_enabled": True})
+    tool = tools(api, pid)
+    await tool("navigate", url=stand.replace("agent_stand", "agent_blank_stand"))
+    began = time.monotonic()
+    await tool("press", key="a", input="instant")
+    assert time.monotonic() - began < 3
 
 
 async def test_a_phone_profile_taps_without_hover_and_scrolls_with_its_finger(api, container, stand):  # noqa: F811

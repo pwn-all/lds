@@ -156,6 +156,19 @@ async def settled(sock, expression: str, check, tries: int = 40) -> Any:
     return seen
 
 
+async def at_rest(sock, expression: str) -> Any:
+    """The value once it stops changing: a swipe goes on scrolling after its first pixels, and would take the page
+    away again from where a script then puts it."""
+    last = await run(sock, expression)
+    for _ in range(20):
+        await asyncio.sleep(0.4)
+        seen = await run(sock, expression)
+        if seen == last:
+            break
+        last = seen
+    return last
+
+
 async def session_of(sock) -> tuple[str, str]:
     """(target, a flat DevTools session on it): what the live view's screencast sends its input to, once the page's
     first paint is on the screen, as the live view shows it (a tap before it lost its touches on Windows: only the
@@ -308,7 +321,9 @@ async def test_a_phone_is_touched_and_typed_on_as_a_phone(api, container, port):
         assert scrolled > before, (scrolled, swipe)
         assert "touchstart" in swipe and "wheel" not in swipe, swipe  # a finger's scroll, no WheelEvent
 
-        await run(sock, "scrollTo(0, 0); visualViewport.scale === 1 || window.scrollTo(0, 0)")  # the input in view
+        await at_rest(sock, top)
+        await run(sock, "scrollTo(0, 0)")  # the input in view
+        assert await at_rest(sock, top) == 0
         x = await x_display(api, container, p["id"])
         if shutil.which("xdotool") and "DISPLAY" in x:  # the X display: the mouse is a finger there too
             xenv = {**os.environ, **x}

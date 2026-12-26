@@ -971,6 +971,30 @@ async def test_a_session_ends_with_its_browser_profile(api, container, monkeypat
     assert row.browser_profile_id is None and (await api.get(f"/profiles/{s['browser_profile_id']}")).status_code == 404
 
 
+@needs_page
+async def test_a_browser_that_crashes_during_the_start_is_named_in_the_error(api, container, monkeypatch):
+    """The runtime only closes its socket; Chromium's exit code reaches the browser profile a moment later."""
+    rt = FakeRuntime(monkeypatch, container)
+
+    async def crash(sock, method, params=None, timeout=None):
+        if method != "devicelab.run":
+            return await rt.call(sock, method, params, timeout)
+        pid = (await api.get("/profiles")).json()["items"][0]["id"]
+        change = container.profiles.set_status(pid, "CRASHED", "Chromium exited with code -11", force=True)
+        later.append(asyncio.get_running_loop().call_later(0.3, lambda: later.append(asyncio.ensure_future(change))))
+        raise LdsError("runtime_unreachable", f"runtime closed the socket during {method}", status=503)
+
+    later: list = []
+    monkeypatch.setattr("lds.devicelab.sessions.control", SimpleNamespace(call=crash))
+    prof = await lab_profile(api, host_doc(), enabled_adapters=PERFORMANCE_ONLY)
+    r = await api.post("/device-lab/sessions", json={"profile_id": prof["id"]})
+    job = await container.jobs.wait(r.json()["job_id"], timeout=60)
+    says = "runtime closed the socket during devicelab.run; the browser profile is CRASHED: Chromium exited with code -11"
+    assert job.status == "failed" and job.error["code"] == "runtime_unreachable" and job.error["message"] == says
+    s = (await api.get(f"/device-lab/sessions/{r.json()['id']}")).json()
+    assert s["status"] == "failed" and s["status_reason"] == f"runtime_unreachable: {says}"
+
+
 async def _status(lab, session_id, status):
     return (await lab.get(session_id)).status == status
 

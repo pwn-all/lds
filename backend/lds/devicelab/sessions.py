@@ -678,9 +678,27 @@ class Sessions:
             await changed(self.c, "session", "start", sid, actor, {"browser_profile_id": p.id})
             return {"session_id": sid, "status": "running"}
         except (Exception, asyncio.CancelledError) as e:
-            if not self.closing:  # LDS stopping: the runtime outlives it, recover() ends the session after the restart
-                await self._fail(sid, e, actor)
-            raise
+            if self.closing:  # LDS stopping: the runtime outlives it, recover() ends the session after the restart
+                raise
+            why = await self._why_unreachable(sid, e)
+            await self._fail(sid, why, actor)
+            if why is e:
+                raise
+            raise why from e
+
+    async def _why_unreachable(self, sid: str, error: BaseException) -> BaseException:
+        """`error`, or for a runtime that is gone the same with what its browser profile says a moment later (Chromium's
+        exit code): "closed the socket" alone does not name a crash."""
+        pid = (await self.get(sid)).browser_profile_id
+        if not isinstance(error, LdsError) or error.code != "runtime_unreachable" or pid is None:
+            return error
+        for _ in range(50):
+            p = await self.c.profiles.get(pid)
+            if p.status in ENDED:
+                end = f"the browser profile is {p.status}" + (f": {p.status_reason}" if p.status_reason else "")
+                return LdsError(error.code, f"{error.message}; {end}", status=error.status, hint=error.hint)
+            await asyncio.sleep(0.1)
+        return error
 
     async def _webkit_session(self, ctx: JobContext, sid: str, actor: str) -> dict[str, Any]:
         """A WebKit-engine profile (Safari/iOS) runs on the real WebKit engine: the WebKit verify first (its report),

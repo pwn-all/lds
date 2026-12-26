@@ -560,6 +560,8 @@ async def test_devicelab_run_returns_the_capture_page_document(api, container):
     res = await call(container, pid, "devicelab.run", wait=150, bench=[], fonts=True, timeout=120)
     assert isinstance(res["doc"], dict) and res["doc"].get("format") == "lds.device-snapshot", str(res)[:500]
     assert "applied" in res["emulation"] and res["browser"]
-    assert res["fontconfig"] == ([["DejaVu Serif"]] if shutil.which("fc-list") else None), res["fontconfig"]
+    # each face's names: its first one is the family (fonts-dejavu-extra: "DejaVu Serif,DejaVu Serif Condensed")
+    names = {n[0] for n in res["fontconfig"]} if shutil.which("fc-list") else res["fontconfig"]
+    assert names == ({"DejaVu Serif"} if shutil.which("fc-list") else None), res["fontconfig"]
     status = await call(container, pid, "status")
     assert [p["url"] for p in status["pages"]] == ["about:blank"]  # the verification tab is closed

@@ -11,6 +11,7 @@ import copy
 import json
 import platform
 import shutil
+import subprocess
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -59,9 +60,22 @@ def libm_rows() -> set[str]:
     return {"audio.offline_render_hash", "audio.offline_render_masked"} if older else set()
 
 
+def right_fonts(row: dict) -> bool:
+    """The session shows the requested families. Under this host's own Linux it also finds the further names their
+    files have here (fonts-dejavu-extra's condensed faces: "DejaVu Serif,DejaVu Serif Condensed"), which the device of
+    the fixtures has not, and the report has to say so."""
+    listed = subprocess.run(["fc-list", "--format", "%{family}\\n"], capture_output=True, text=True, check=True).stdout
+    faces = [line.split(",") for line in listed.splitlines()]
+    further = {n for first, *more in faces if first in row["requested"] for n in more}
+    seen, wanted = set(row["observed"] or []), set(row["requested"])
+    return wanted <= seen <= wanted | further and row["result"] == ("APPLIED" if seen == wanted else "MISMATCH")
+
+
 def mismatches(got: dict) -> dict:
-    libm = libm_rows()
-    return {p: r for p, r in got.items() if r["result"] == "MISMATCH" and p not in libm}
+    known = libm_rows()
+    if "fonts.families" in got and right_fonts(got["fonts.families"]):
+        known.add("fonts.families")
+    return {p: r for p, r in got.items() if r["result"] == "MISMATCH" and p not in known}
 
 
 async def need_patched_build(container):
@@ -126,7 +140,6 @@ async def test_a_weaker_device_is_applied_verified_and_not_inherited(api, contai
         "gpu.webgl.extensions",
         "gpu.webgl.limits.MAX_TEXTURE_SIZE",
         "gpu.webgl2.available",
-        "fonts.families",
         "audio.sample_rate",
         "audio.max_channel_count",
         "display.screen",
@@ -145,7 +158,7 @@ async def test_a_weaker_device_is_applied_verified_and_not_inherited(api, contai
     assert (
         "or a worker" in got["gpu.webgl2.available"]["reason"] and got["gpu.webgl.render_check"]["result"] == "APPLIED"
     )
-    assert sorted(got["fonts.families"]["observed"]) == FONTS
+    assert got["fonts.families"]["requested"] == FONTS and right_fonts(got["fonts.families"]), got["fonts.families"]
     assert (got["audio.sample_rate"]["observed"], got["audio.max_channel_count"]["observed"]) == (48000, 6)
     # GPU identity auto is the device's strings, on SwiftShader too; this device is derived from the
     # host's capture, so they are SwiftShader's (the engine's substitution: test_native_identity_farbling.py)
@@ -499,10 +512,10 @@ async def test_a_bundle_imported_on_another_machine_starts_a_session_there(api, 
             for p in (
                 "gpu.webgl.extensions",
                 "gpu.webgl.limits.MAX_TEXTURE_SIZE",
-                "fonts.families",
                 "audio.sample_rate",
             ):
                 assert got[p]["result"] == "APPLIED", got[p]
+            assert right_fonts(got["fonts.families"]), got["fonts.families"]
             assert s["profile_doc"]["profile"]["source_snapshot_id"] == weaker["source_snapshot_id"]
             await stop(api_b, s)
     finally:
